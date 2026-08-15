@@ -131,13 +131,20 @@ behavior, and contract policy.
 ## Model profile as harness ABI
 
 A model profile describes how one model sees and speaks to the semantic
-harness. The implemented V0 deliberately contains only the fields exercised by
-the two current action surfaces:
+harness. The implemented V0 contains the action surface plus the context
+choices used by the current ablations:
 
 ```rust
 struct ModelProfile {
     identity: ProfileIdentity,
+    context: ContextConfig,
     action_surface: ActionSurfaceProfile,
+}
+
+struct ContextConfig {
+    workspace_view: WorkspaceView,
+    history_observations: usize,
+    observation_format: ObservationFormat,
 }
 
 enum ActionSurfaceProfile {
@@ -165,7 +172,7 @@ Future experiments may add independent dimensions such as:
 ```rust
 struct ModelProfile {
     identity: ProfileIdentity,
-    context: ContextProfile,
+    context: ContextConfig,
     action_surface: ActionSurfaceProfile,
     results: ResultProfile,
     prompt: PromptProfile,
@@ -188,7 +195,9 @@ A profile may control:
   constraints.
 
 These are selectable only when the harness implements the corresponding
-semantics. The bootstrap still permits exactly one semantic action per model
+semantics. V0 implements closed workspace views, bounded typed-observation
+history, structured/native-like observation projection, and the two action
+surfaces. The bootstrap still permits exactly one semantic action per model
 iteration; a profile cannot enable hidden multi-action execution merely by
 declaring a different turn convention.
 
@@ -215,9 +224,10 @@ capability layer.
 ## Profile definition and runtime code
 
 Declarative configuration may eventually describe common profiles. The V0
-mapping is deliberately explicit Rust code: there are only two exhaustive
-presets and no stable configuration schema yet. Future executable profile code
-must compile into the same narrow runtime boundary:
+mapping is deliberately explicit Rust code: `ModelProfile` owns a closed
+`ContextConfig` and one of two exhaustive action-surface presets, with no stable
+configuration schema. Future executable profile code must compile into the
+same narrow runtime boundary:
 
 ```text
 ProfileDefinition
@@ -259,6 +269,18 @@ Useful dimensions include:
 Keeping these knobs independent permits meaningful ablations. A result that
 "shell beats tools" otherwise conflates syntax, prompt, naming, result
 rendering, action count, and post-training expectations.
+
+The implemented context dimension is deliberately small:
+
+- `WorkspaceView::None`, `TopLevel`, or `Full` changes only ambient inventory
+  visibility;
+- a bounded observation count selects the newest ordered executor results;
+- `ObservationFormat::Structured` or `NativeLike` changes only their rendering.
+
+History is derived from the trace's ordered typed observations and scoped to
+the current contiguous workspace identity. It is not reconstructed from
+snapshot/search/test collections, and the projected history does not retain
+the complete action contract used to resolve labels.
 
 ## Future declarative surface mappings
 
@@ -683,10 +705,8 @@ The in-memory trace now makes each post-compilation turn explainable:
 
 ```text
 model + resolved profile identity
-authoritative knowledge summary
 exact model context
 semantic ActionContract
-compiled model-facing surface summary
 raw model emission
 lowered typed Action
 typed result or failure classification
@@ -794,9 +814,9 @@ decode them through the exact compiled turn. A real model adapter and .txt
 compiler remain unimplemented.
 
 Profile inheritance/configuration, profile digests, XML/provider-native
-surfaces, result renderers, context profiles, persistent traces, timing, CLI
-selection, evaluation commands, and a generic `Command` action remain design
-work.
+surfaces, provider-native result capture, prompt templates, persistent traces,
+timing, CLI selection, evaluation commands, and a generic `Command` action
+remain design work.
 
 ## Open questions
 
@@ -812,5 +832,5 @@ work.
    without silently changing the safety objective?
 6. Which profile fields must affect the reproducibility digest, and how should
    prompt/template assets be resolved?
-7. Which typed observation rendering should become the first result-surface
-   ablation?
+7. What deterministic truncation/token-budget policy should bound individual
+   observation payloads without corrupting structured JSON?

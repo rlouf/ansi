@@ -5,7 +5,7 @@ use harness::compiler::{
     CompilerError, ConstraintCompiler, DotTxtConstraintCompiler, TestingConstraint,
     TestingConstraintCompiler,
 };
-use harness::context::{ModelContext, project_context};
+use harness::context::{ContextConfig, ModelContext, project_context};
 use harness::contract::{ActionContract, EditFileDomain};
 use harness::knowledge::KnowledgeState;
 use harness::model::{
@@ -429,9 +429,24 @@ fn scripted_model_returns_one_queued_typed_action_per_synchronous_call() {
     let mut compiler = TestingConstraintCompiler::new();
     let profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
     let constraint = compile(&mut compiler, &profile, &contract(file, true));
-    let first_context = project_context("Read retry code", &KnowledgeState::default());
-    let second_context = project_context("Search retry code", &KnowledgeState::default());
-    let finish_context = project_context("Finish", &KnowledgeState::default());
+    let first_context = project_context(
+        "Read retry code",
+        &KnowledgeState::default(),
+        &[],
+        &ContextConfig::default(),
+    );
+    let second_context = project_context(
+        "Search retry code",
+        &KnowledgeState::default(),
+        &[],
+        &ContextConfig::default(),
+    );
+    let finish_context = project_context(
+        "Finish",
+        &KnowledgeState::default(),
+        &[],
+        &ContextConfig::default(),
+    );
     let mut model = ScriptedModel::new(vec![first.clone(), second.clone(), finish.clone()]);
 
     assert_eq!(

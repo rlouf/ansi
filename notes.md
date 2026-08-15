@@ -923,7 +923,12 @@ The next review boundary is one concrete context or typed-result rendering ablat
 
 ---
 
-# First-class context profile implementation plan
+# Superseded first-class context profile plan
+
+This pre-implementation design record is retained for decision history. The
+landed Phase B API is summarized in "Phase B implementation checkpoint" below;
+in particular, it uses `ContextConfig`, trace-derived observation history, and
+exact typed trace contexts rather than the provisional shapes in this section.
 
 ## Current observations
 
@@ -1590,7 +1595,7 @@ enum ContextBlock {
 Add a small in-memory `ContextConfig` only:
 
 - workspace view: none, top-level, or full;
-- bounded history turns;
+- bounded observation history;
 - structured or native-like observation rendering.
 
 No TOML yet. Profiles select concrete context/result behavior in Rust so the ablation is reproducible and exhaustive.
@@ -1707,3 +1712,20 @@ Implemented the approved model/output/lowering seam:
 - historical semantic-loop, ambient refresh, and stale-world behavior remains unchanged.
 
 The next implementation phase is typed context blocks and observation rendering. The first real-model phase still requires choosing and inspecting one concrete endpoint rather than inventing a provider abstraction.
+
+## Phase B implementation checkpoint
+
+Implemented the approved typed-context and observation-rendering slice:
+
+- `ContextConfig` is closed in-memory data selecting `WorkspaceView::{None, TopLevel, Full}`, a bounded count of recent observations, and `ObservationFormat::{Structured, NativeLike}`;
+- `ModelProfile` owns the resolved context configuration independently of its action surface;
+- `ModelContext` is an ordered sequence of typed task, workspace, inspected-file, and observation-history blocks with omission counts kept as typed data rather than sentinel entries;
+- the complete `ActionContract` remains derived only from `KnowledgeState`, so hiding or expanding workspace context cannot grant or revoke actions;
+- recent observations are derived from the ordered trace, not reconstructed from domain-specific knowledge collections, and only the current contiguous workspace segment is eligible;
+- workspace-history epochs advance immediately after ambient reduction, so an identity transition cannot be hidden by a later compiler failure and resurrect older history;
+- exact-turn contracts are borrowed only while resolving native-like labels; the resulting model context retains rendered projection data rather than complete executable domains;
+- structured ambient observations expose counts rather than complete file, edit-policy, and test domains;
+- every `TraceEntry` now stores the exact typed `ModelContext` supplied to the model, its digest, and the workspace identity that scoped the turn;
+- structured and native-like rendering cover every executor observation variant, while rendered text is never reduced back into authoritative knowledge.
+
+Deliberately deferred: arbitrary block transforms, system/prompt blocks, provider roles, per-observation token budgets, summarization, generic conversation history, profile files, and persistent trajectories. Phase C is the next planned slice: represent unconstrained, static-schema, and knowledge-derived dynamic compiler conditions without changing semantic contracts or executor checks.

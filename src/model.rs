@@ -7,7 +7,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::{Action, ActionKind, Read, RunTests, Search};
-use crate::context::ModelContext;
+use crate::context::{ContextConfig, ModelContext};
 use crate::contract::ActionContract;
 use crate::types::{FileRef, TestRef};
 
@@ -205,16 +205,39 @@ pub enum ModelGeneration {
 pub struct ModelProfile {
     identity: ProfileIdentity,
     action_surface: ActionSurfaceProfile,
+    context: ContextConfig,
 }
 
 impl ModelProfile {
-    /// Creates one resolved profile from its identity and action surface.
+    /// Creates one resolved profile with the default bounded context policy.
     #[must_use]
-    pub const fn new(identity: ProfileIdentity, action_surface: ActionSurfaceProfile) -> Self {
+    pub fn new(identity: ProfileIdentity, action_surface: ActionSurfaceProfile) -> Self {
         Self {
             identity,
             action_surface,
+            context: ContextConfig::default(),
         }
+    }
+
+    /// Replaces the model-visible context policy without changing action semantics.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use harness::context::{ContextConfig, ObservationFormat, WorkspaceView};
+    /// use harness::model::{ActionSurfaceProfile, ModelProfile, ProfileIdentity};
+    ///
+    /// let context = ContextConfig::new(WorkspaceView::None, 2, ObservationFormat::NativeLike);
+    /// let profile = ModelProfile::new(
+    ///     ProfileIdentity::new("minimal-shell"),
+    ///     ActionSurfaceProfile::HybridTypedShell,
+    /// ).with_context(context.clone());
+    /// assert_eq!(profile.context(), &context);
+    /// ```
+    #[must_use]
+    pub fn with_context(mut self, context: ContextConfig) -> Self {
+        self.context = context;
+        self
     }
 
     /// Returns the stable profile identity recorded in each trace entry.
@@ -227,6 +250,12 @@ impl ModelProfile {
     #[must_use]
     pub const fn action_surface(&self) -> ActionSurfaceProfile {
         self.action_surface
+    }
+
+    /// Returns the model-visible context policy for this resolved profile.
+    #[must_use]
+    pub const fn context(&self) -> &ContextConfig {
+        &self.context
     }
 }
 

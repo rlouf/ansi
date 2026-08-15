@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use harness::actions::{Action, Edit, Finish, FinishStatus, Read, RunTests};
 use harness::compiler::{TestingConstraint, TestingConstraintCompiler};
-use harness::context::ModelContext;
+use harness::context::{ContextConfig, ModelContext, ObservationFormat, WorkspaceView};
 use harness::harness::{
     ActionOutcome, ActionSelection, AgentHarness, StepOutcome, TraceEntry, TraceOutcome,
 };
@@ -16,6 +16,17 @@ use harness::workspace::{InMemoryWorkspace, Workspace};
 
 fn profile(name: &str, action_surface: ActionSurfaceProfile) -> ModelProfile {
     ModelProfile::new(ProfileIdentity::new(name), action_surface)
+}
+
+fn contextual_profile(context: ContextConfig) -> ModelProfile {
+    profile("context-ablation", ActionSurfaceProfile::StructuredJson).with_context(context)
+}
+
+fn context_digest(context: &ModelContext) -> String {
+    format!(
+        "blake3:{}",
+        blake3::hash(context.render().as_bytes()).to_hex()
+    )
 }
 
 fn output(
@@ -261,6 +272,15 @@ fn step_performs_exactly_one_model_action() {
     assert_eq!(first, StepOutcome::Continue);
     assert_eq!(harness.trace().len(), 1);
     assert_eq!(harness.model().contexts().len(), 1);
+    assert_eq!(harness.trace()[0].context, harness.model().contexts()[0]);
+    assert_eq!(
+        harness.trace()[0].context_digest,
+        context_digest(&harness.trace()[0].context)
+    );
+    assert_eq!(
+        harness.trace()[0].workspace_id_before.as_ref(),
+        harness.knowledge().workspace_id.as_ref()
+    );
 
     let second = harness
         .step("Inspect one file.")
@@ -269,6 +289,189 @@ fn step_performs_exactly_one_model_action() {
     assert_eq!(second, StepOutcome::Finished(finish));
     assert_eq!(harness.trace().len(), 2);
     assert_eq!(harness.model().contexts().len(), 2);
+    assert_eq!(harness.trace()[1].context, harness.model().contexts()[1]);
+    assert_eq!(
+        harness.trace()[1].context_digest,
+        context_digest(&harness.trace()[1].context)
+    );
+}
+
+#[test]
+fn workspace_view_profiles_change_only_model_context() {
+    let files = BTreeMap::from([
+        (String::from("Cargo.toml"), String::from("[package]\n")),
+        (
+            String::from("src/retry.rs"),
+            String::from("pub const RETRY_LIMIT: usize = 3;\n"),
+        ),
+        (
+            String::from("tests/retry.rs"),
+            String::from("fn retry_limit_is_respected() {}\n"),
+        ),
+    ]);
+    let top_level_workspace =
+        InMemoryWorkspace::new(files.clone(), BTreeMap::<String, bool>::new());
+    let no_workspace = InMemoryWorkspace::new(files.clone(), BTreeMap::<String, bool>::new());
+    let full_workspace = InMemoryWorkspace::new(files, BTreeMap::<String, bool>::new());
+    let source = top_level_workspace
+        .file_ref("src/retry.rs")
+        .expect("the top-level condition should expose the source");
+    assert_eq!(
+        no_workspace
+            .file_ref("src/retry.rs")
+            .expect("the no-workspace condition should expose the source"),
+        source
+    );
+    assert_eq!(
+        full_workspace
+            .file_ref("src/retry.rs")
+            .expect("the full-workspace condition should expose the source"),
+        source
+    );
+    let finish = Finish::new(FinishStatus::Blocked, "The context ablation is complete.");
+    let actions = vec![
+        Action::Read(Read::new(source)),
+        Action::Finish(finish.clone()),
+    ];
+    let top_level_config =
+        ContextConfig::new(WorkspaceView::TopLevel, 0, ObservationFormat::Structured);
+    let no_workspace_config =
+        ContextConfig::new(WorkspaceView::None, 0, ObservationFormat::Structured);
+    let full_workspace_config =
+        ContextConfig::new(WorkspaceView::Full, 0, ObservationFormat::Structured);
+    let mut top_level = AgentHarness::new(
+        top_level_workspace,
+        ScriptedModel::new(actions.clone()),
+        TestingConstraintCompiler::new(),
+        contextual_profile(top_level_config.clone()),
+    );
+    let mut none = AgentHarness::new(
+        no_workspace,
+        ScriptedModel::new(actions.clone()),
+        TestingConstraintCompiler::new(),
+        contextual_profile(no_workspace_config.clone()),
+    );
+    let mut full = AgentHarness::new(
+        full_workspace,
+        ScriptedModel::new(actions),
+        TestingConstraintCompiler::new(),
+        contextual_profile(full_workspace_config.clone()),
+    );
+
+    assert_eq!(top_level.run("Inspect retry behavior."), Ok(finish.clone()));
+    assert_eq!(none.run("Inspect retry behavior."), Ok(finish.clone()));
+    assert_eq!(full.run("Inspect retry behavior."), Ok(finish));
+
+    assert_eq!(top_level.profile().context(), &top_level_config);
+    assert_eq!(none.profile().context(), &no_workspace_config);
+    assert_eq!(full.profile().context(), &full_workspace_config);
+    assert_eq!(top_level.trace()[0].profile.context(), &top_level_config);
+    assert_eq!(none.trace()[0].profile.context(), &no_workspace_config);
+    assert_eq!(full.trace()[0].profile.context(), &full_workspace_config);
+
+    let top_level_contexts = top_level.model().contexts();
+    let no_workspace_contexts = none.model().contexts();
+    let full_workspace_contexts = full.model().contexts();
+    assert_ne!(top_level_contexts[0], no_workspace_contexts[0]);
+    assert_ne!(top_level_contexts[0], full_workspace_contexts[0]);
+    assert_ne!(no_workspace_contexts[0], full_workspace_contexts[0]);
+    for context in [
+        &top_level_contexts[1],
+        &no_workspace_contexts[1],
+        &full_workspace_contexts[1],
+    ] {
+        assert!(!context.render().contains("pub const RETRY_LIMIT"));
+    }
+
+    for (entry, context) in std::iter::zip(top_level.trace(), top_level_contexts) {
+        assert_eq!(&entry.context, context);
+    }
+    for (entry, context) in std::iter::zip(none.trace(), no_workspace_contexts) {
+        assert_eq!(&entry.context, context);
+    }
+    for (entry, context) in std::iter::zip(full.trace(), full_workspace_contexts) {
+        assert_eq!(&entry.context, context);
+    }
+
+    let mut top_level_contracts = Vec::new();
+    for entry in top_level.trace() {
+        top_level_contracts.push(&entry.contract);
+    }
+    let mut no_workspace_contracts = Vec::new();
+    for entry in none.trace() {
+        no_workspace_contracts.push(&entry.contract);
+    }
+    let mut full_workspace_contracts = Vec::new();
+    for entry in full.trace() {
+        full_workspace_contracts.push(&entry.contract);
+    }
+    assert_eq!(top_level_contracts, no_workspace_contracts);
+    assert_eq!(top_level_contracts, full_workspace_contracts);
+
+    let mut top_level_outcomes = Vec::new();
+    for entry in top_level.trace() {
+        top_level_outcomes.push(&entry.outcome);
+    }
+    let mut no_workspace_outcomes = Vec::new();
+    for entry in none.trace() {
+        no_workspace_outcomes.push(&entry.outcome);
+    }
+    let mut full_workspace_outcomes = Vec::new();
+    for entry in full.trace() {
+        full_workspace_outcomes.push(&entry.outcome);
+    }
+    assert_eq!(top_level_outcomes, no_workspace_outcomes);
+    assert_eq!(top_level_outcomes, full_workspace_outcomes);
+    assert_eq!(top_level.knowledge(), none.knowledge());
+    assert_eq!(top_level.knowledge(), full.knowledge());
+}
+
+#[test]
+fn configured_history_adds_the_previous_read_observation_to_the_next_context() {
+    let source_content = "pub const RETRY_LIMIT: usize = 3;\n";
+    let workspace = InMemoryWorkspace::new(
+        BTreeMap::from([(String::from("src/retry.rs"), String::from(source_content))]),
+        BTreeMap::new(),
+    );
+    let source = workspace
+        .file_ref("src/retry.rs")
+        .expect("the seeded source should have an opaque reference");
+    let finish = Finish::new(FinishStatus::Blocked, "The read result is visible.");
+    let config = ContextConfig::new(WorkspaceView::TopLevel, 1, ObservationFormat::NativeLike);
+    let selected_profile = contextual_profile(config.clone());
+    let model = ScriptedModel::new(vec![
+        Action::Read(Read::new(source)),
+        Action::Finish(finish.clone()),
+    ]);
+    let mut harness = AgentHarness::new(
+        workspace,
+        model,
+        TestingConstraintCompiler::new(),
+        selected_profile.clone(),
+    );
+
+    assert_eq!(
+        harness.step("Inspect retry behavior."),
+        Ok(StepOutcome::Continue)
+    );
+    assert_eq!(
+        harness.step("Inspect retry behavior."),
+        Ok(StepOutcome::Finished(finish))
+    );
+
+    let contexts = harness.model().contexts();
+    assert_eq!(contexts.len(), 2);
+    assert!(!contexts[0].render().contains(source_content.trim()));
+    assert!(contexts[1].render().contains(source_content.trim()));
+    assert_eq!(harness.profile().context(), &config);
+    assert_eq!(harness.trace()[0].profile, selected_profile);
+    assert_eq!(harness.trace()[1].profile, selected_profile);
+    assert_eq!(harness.trace()[0].context, contexts[0]);
+    assert_eq!(harness.trace()[1].context, contexts[1]);
+    assert_eq!(
+        harness.trace()[0].workspace_id_before,
+        harness.trace()[1].workspace_id_before
+    );
 }
 
 #[test]

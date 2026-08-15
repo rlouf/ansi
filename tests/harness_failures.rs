@@ -3,7 +3,11 @@ use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
 use harness::actions::{Action, ActionKind, Edit, Finish, FinishStatus, Read};
-use harness::compiler::TestingConstraint;
+use harness::compiler::{
+    CompilerError, ConstraintCompiler, TestingConstraint, TestingConstraintCompiler,
+};
+use harness::context::{ContextConfig, ObservationFormat, WorkspaceView};
+use harness::contract::ActionContract;
 use harness::executor::ExecutionError;
 use harness::harness::{
     ActionOutcome, ActionSelection, AgentHarness, HarnessError, TraceEntry, TraceOutcome,
@@ -16,7 +20,7 @@ use harness::model::{
 use harness::observations::{
     Observation, ReadResult, SearchResult, TestRunResult, WorkspaceObserved,
 };
-use harness::types::{FileRef, Revision, TestRef};
+use harness::types::{FileRef, Revision, TestRef, WorkspaceId};
 use harness::workspace::{EditExecutionResult, InMemoryWorkspace, Workspace, WorkspaceError};
 
 #[derive(Clone)]
@@ -79,6 +83,85 @@ impl Workspace for SharedWorkspace {
 
     fn run_tests(&mut self, tests: &[TestRef]) -> Result<TestRunResult, WorkspaceError> {
         self.inner.borrow_mut().run_tests(tests)
+    }
+}
+
+struct IdentitySwitchingWorkspace {
+    inner: InMemoryWorkspace,
+    workspace_ids: VecDeque<WorkspaceId>,
+}
+
+impl IdentitySwitchingWorkspace {
+    fn new(inner: InMemoryWorkspace, workspace_ids: Vec<WorkspaceId>) -> Self {
+        Self {
+            inner,
+            workspace_ids: workspace_ids.into(),
+        }
+    }
+}
+
+impl Workspace for IdentitySwitchingWorkspace {
+    fn observe(&mut self) -> Result<WorkspaceObserved, WorkspaceError> {
+        let mut observation = self.inner.observe()?;
+        let Some(workspace_id) = self.workspace_ids.pop_front() else {
+            return Err(WorkspaceError::Unsupported(
+                "the identity-switching workspace exhausted its script",
+            ));
+        };
+        observation.workspace_id = workspace_id;
+        Ok(observation)
+    }
+
+    fn current_revision(&self, file: FileRef) -> Result<Option<Revision>, WorkspaceError> {
+        self.inner.current_revision(file)
+    }
+
+    fn read(&self, file: FileRef) -> Result<ReadResult, WorkspaceError> {
+        self.inner.read(file)
+    }
+
+    fn search(&mut self, query: &str) -> Result<SearchResult, WorkspaceError> {
+        self.inner.search(query)
+    }
+
+    fn apply_edit(&mut self, edit: Edit) -> Result<EditExecutionResult, WorkspaceError> {
+        self.inner.apply_edit(edit)
+    }
+
+    fn run_tests(&mut self, tests: &[TestRef]) -> Result<TestRunResult, WorkspaceError> {
+        self.inner.run_tests(tests)
+    }
+}
+
+struct FailOnSecondCompile {
+    inner: TestingConstraintCompiler,
+    calls: usize,
+}
+
+impl FailOnSecondCompile {
+    fn new() -> Self {
+        Self {
+            inner: TestingConstraintCompiler::new(),
+            calls: 0,
+        }
+    }
+}
+
+impl ConstraintCompiler for FailOnSecondCompile {
+    type Compiled = TestingConstraint;
+
+    fn compile(
+        &mut self,
+        profile: &ModelProfile,
+        contract: &ActionContract,
+    ) -> Result<Self::Compiled, CompilerError> {
+        self.calls += 1;
+        if self.calls == 2 {
+            return Err(CompilerError::Unsupported {
+                integration: "simulated second-turn failure",
+            });
+        }
+        self.inner.compile(profile, contract)
     }
 }
 
@@ -186,10 +269,11 @@ fn harness_refreshes_ambient_state_before_each_model_action() {
     let source = workspace
         .file_ref("src/retry.rs")
         .expect("the seeded source file should have a reference");
-    let first_workspace_revision = workspace
+    let first_workspace_observation = workspace
         .observe()
-        .expect("the initial workspace observation should succeed")
-        .workspace_revision;
+        .expect("the initial workspace observation should succeed");
+    let first_workspace_id = first_workspace_observation.workspace_id;
+    let first_workspace_revision = first_workspace_observation.workspace_revision;
     let workspace = SharedWorkspace::new(workspace);
     let handle = workspace.handle();
     workspace.mutate_after_next_read(source, "pub fn retry() -> bool { true }\n");
@@ -238,6 +322,10 @@ fn harness_refreshes_ambient_state_before_each_model_action() {
         Some(first_workspace_revision.clone())
     );
     assert_eq!(
+        trace[0].workspace_id_before,
+        Some(first_workspace_id.clone())
+    );
+    assert_eq!(
         trace[0].workspace_revision_after,
         Some(first_workspace_revision)
     );
@@ -251,6 +339,7 @@ fn harness_refreshes_ambient_state_before_each_model_action() {
     );
     for entry in trace {
         assert_eq!(entry.profile, selected_profile);
+        assert_eq!(entry.workspace_id_before, Some(first_workspace_id.clone()));
     }
 }
 
@@ -295,6 +384,7 @@ fn invalid_model_action_returns_a_typed_contract_violation_without_side_effects(
     assert_eq!(content, "pub fn retry() -> bool { false }\n");
     assert_eq!(trace.len(), 1);
     assert_eq!(trace[0].profile, selected_profile);
+    assert!(trace[0].workspace_id_before.is_some());
     assert!(!trace[0].contract.allows(traced_action));
     assert_eq!(
         trace[0].workspace_revision_before,
@@ -329,6 +419,7 @@ fn executor_errors_after_action_selection_are_traced_before_returning() {
     let entry = &harness.trace()[0];
     let (traced_action, outcome) = canonical_action(entry);
     assert_eq!(entry.profile, selected_profile);
+    assert!(entry.workspace_id_before.is_some());
     assert_eq!(traced_action, &action);
     assert_eq!(outcome, &ActionOutcome::ExecutionError(expected));
     assert_eq!(
@@ -411,7 +502,7 @@ fn stale_executor_observation_is_reduced_and_the_loop_can_continue() {
     for (index, step) in trace.iter().enumerate() {
         assert_eq!(step.iteration, index + 1);
         assert!(!step.context_digest.is_empty());
-        assert!(step.context_summary.contains("concurrent changes"));
+        assert!(step.context.render().contains("concurrent changes"));
         assert_eq!(&step.profile, &selected_profile);
         assert_eq!(
             &step.contract,
@@ -419,6 +510,7 @@ fn stale_executor_observation_is_reduced_and_the_loop_can_continue() {
         );
         let (action, _outcome) = canonical_action(step);
         assert_eq!(action, &actions[index]);
+        assert!(step.workspace_id_before.is_some());
         assert!(step.workspace_revision_before.is_some());
         assert!(step.workspace_revision_after.is_some());
     }
@@ -465,6 +557,7 @@ fn malformed_model_output_is_traced_before_executor_dispatch() {
     assert_eq!(output, &expected_output);
     assert_eq!(traced_error, &expected_error);
     assert_eq!(harness.trace()[0].profile, selected_profile);
+    assert!(harness.trace()[0].workspace_id_before.is_some());
     assert_eq!(harness.compiler().history()[0].profile(), &selected_profile);
     assert!(harness.knowledge().file_snapshots.is_empty());
     assert!(harness.knowledge().test_runs.is_empty());
@@ -505,6 +598,7 @@ fn model_generation_failure_is_traced_before_executor_dispatch() {
         }
     );
     assert_eq!(harness.trace()[0].profile, selected_profile);
+    assert!(harness.trace()[0].workspace_id_before.is_some());
     assert_eq!(harness.compiler().history()[0].profile(), &selected_profile);
     assert!(harness.knowledge().file_snapshots.is_empty());
     assert!(harness.knowledge().test_runs.is_empty());
@@ -556,6 +650,7 @@ fn invalid_typed_shell_output_is_rejected_before_executor_dispatch() {
         }
     );
     assert_eq!(harness.trace()[0].profile, selected_profile);
+    assert!(harness.trace()[0].workspace_id_before.is_some());
     assert_eq!(harness.compiler().history()[0].profile(), &selected_profile);
     assert!(harness.knowledge().file_snapshots.is_empty());
     assert!(harness.knowledge().test_runs.is_empty());
@@ -609,6 +704,7 @@ fn hybrid_json_read_is_rejected_before_executor_dispatch() {
         }
     );
     assert_eq!(harness.trace()[0].profile, selected_profile);
+    assert!(harness.trace()[0].workspace_id_before.is_some());
     assert_eq!(harness.compiler().history()[0].profile(), &selected_profile);
     assert!(harness.knowledge().file_snapshots.is_empty());
     assert!(harness.knowledge().test_runs.is_empty());
@@ -660,6 +756,7 @@ fn structured_profile_shell_read_is_rejected_before_executor_dispatch() {
         }
     );
     assert_eq!(harness.trace()[0].profile, selected_profile);
+    assert!(harness.trace()[0].workspace_id_before.is_some());
     assert_eq!(harness.compiler().history()[0].profile(), &selected_profile);
     assert!(harness.knowledge().file_snapshots.is_empty());
     assert!(harness.knowledge().test_runs.is_empty());
@@ -672,4 +769,62 @@ fn structured_profile_shell_read_is_rejected_before_executor_dispatch() {
             .content,
         "pub fn retry() -> bool { false }\n"
     );
+}
+
+#[test]
+fn untraced_workspace_transition_does_not_resurrect_older_history() {
+    let inner = workspace();
+    let source = inner
+        .file_ref("src/retry.rs")
+        .expect("the seeded source should have a reference");
+    let workspace = IdentitySwitchingWorkspace::new(
+        inner,
+        vec![
+            WorkspaceId::new("workspace-a"),
+            WorkspaceId::new("workspace-b"),
+            WorkspaceId::new("workspace-a"),
+        ],
+    );
+    let finish = Finish::new(FinishStatus::Blocked, "The compiler recovered.");
+    let model = ScriptedModel::new(vec![
+        Action::Read(Read::new(source)),
+        Action::Finish(finish.clone()),
+    ]);
+    let selected_profile =
+        profile("generic-tools", ActionSurfaceProfile::StructuredJson).with_context(
+            ContextConfig::new(WorkspaceView::None, 5, ObservationFormat::NativeLike),
+        );
+    let mut harness = AgentHarness::new(
+        workspace,
+        model,
+        FailOnSecondCompile::new(),
+        selected_profile,
+    );
+
+    assert_eq!(
+        harness
+            .step("Inspect retry behavior.")
+            .expect("the first read should succeed"),
+        harness::harness::StepOutcome::Continue
+    );
+    assert_eq!(
+        harness
+            .step("Inspect retry behavior.")
+            .expect_err("the second compilation should fail"),
+        HarnessError::Compiler(CompilerError::Unsupported {
+            integration: "simulated second-turn failure",
+        })
+    );
+    assert_eq!(
+        harness
+            .step("Inspect retry behavior.")
+            .expect("the third step should recover"),
+        harness::harness::StepOutcome::Finished(finish)
+    );
+
+    assert_eq!(harness.trace().len(), 2);
+    assert_eq!(harness.model().contexts().len(), 2);
+    let recovered_context = harness.model().contexts()[1].render();
+    assert!(!recovered_context.contains("pub fn retry() -> bool { false }"));
+    assert!(!recovered_context.contains("Recent observations:"));
 }

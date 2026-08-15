@@ -6,7 +6,7 @@ use std::mem;
 
 use crate::actions::{Action, Finish};
 use crate::compiler::{CompiledConstraint, CompilerError, ConstraintCompiler};
-use crate::context::project_context;
+use crate::context::{ContextObservation, ModelContext, project_context};
 use crate::contract::{ActionContract, build_action_contract};
 use crate::executor::{ExecutionError, Executor};
 use crate::knowledge::{KnowledgeState, reduce_knowledge};
@@ -14,7 +14,7 @@ use crate::model::{
     Model, ModelError, ModelGeneration, ModelOutput, ModelProfile, ModelSurfaceError,
 };
 use crate::observations::Observation;
-use crate::types::WorkspaceRevision;
+use crate::types::{WorkspaceId, WorkspaceRevision};
 use crate::workspace::{Workspace, WorkspaceError};
 
 /// Records how one canonical action entered the semantic harness.
@@ -114,18 +114,63 @@ pub struct TraceEntry {
     pub iteration: usize,
     /// Stores the resolved model-facing ABI used to compile this turn.
     pub profile: ModelProfile,
+    /// Stores the ambient workspace identity used to project this turn.
+    pub workspace_id_before: Option<WorkspaceId>,
     /// Stores the ambient workspace revision used to derive the contract.
     pub workspace_revision_before: Option<WorkspaceRevision>,
     /// Stores a deterministic digest of the model-visible projection.
     pub context_digest: String,
-    /// Stores the concise model-visible projection for human inspection.
-    pub context_summary: String,
+    /// Stores the exact typed projection supplied to the model.
+    pub context: ModelContext,
     /// Stores the independently derived semantic action contract.
     pub contract: ActionContract,
     /// Stores model, lowering, validation, completion, or execution evidence.
     pub outcome: TraceOutcome,
     /// Stores the authoritative workspace revision after reducing the outcome.
     pub workspace_revision_after: Option<WorkspaceRevision>,
+}
+
+fn context_observations<'a>(
+    trace: &'a [TraceEntry],
+    workspace_id: Option<&WorkspaceId>,
+) -> Vec<ContextObservation<'a>> {
+    let Some(workspace_id) = workspace_id else {
+        return Vec::new();
+    };
+    let mut observations = Vec::new();
+    for entry in trace.iter().rev() {
+        let Some(entry_workspace_id) = entry.workspace_id_before.as_ref() else {
+            break;
+        };
+        if entry_workspace_id != workspace_id {
+            break;
+        }
+        match &entry.outcome {
+            TraceOutcome::ModelFailure { error: _error } => {}
+            TraceOutcome::LoweringFailure {
+                output: _output,
+                error: _error,
+            } => {}
+            TraceOutcome::Action {
+                selection: _selection,
+                outcome,
+            } => match outcome {
+                ActionOutcome::ContractViolation => {}
+                ActionOutcome::Finish => {}
+                ActionOutcome::Observation(observation) => {
+                    observations.push(ContextObservation::new(
+                        entry.iteration,
+                        entry_workspace_id,
+                        observation,
+                        &entry.contract,
+                    ));
+                }
+                ActionOutcome::ExecutionError(_error) => {}
+            },
+        }
+    }
+    observations.reverse();
+    observations
 }
 
 /// Reports where one harness iteration failed.
@@ -219,6 +264,8 @@ pub struct AgentHarness<W, M, C> {
     executor: Executor,
     knowledge: KnowledgeState,
     trace: Vec<TraceEntry>,
+    history_workspace_id: Option<WorkspaceId>,
+    history_trace_start: usize,
 }
 
 impl<W, M, C> AgentHarness<W, M, C> {
@@ -233,6 +280,8 @@ impl<W, M, C> AgentHarness<W, M, C> {
             executor: Executor::new(),
             knowledge: KnowledgeState::default(),
             trace: Vec::new(),
+            history_workspace_id: None,
+            history_trace_start: 0,
         }
     }
 
@@ -281,15 +330,24 @@ where
     pub fn step(&mut self, task: &str) -> Result<StepOutcome, HarnessError> {
         let ambient = self.workspace.observe()?;
         self.knowledge = reduce_knowledge(mem::take(&mut self.knowledge), ambient);
-        let context = project_context(task, &self.knowledge);
+        let workspace_id_before = self.knowledge.workspace_id.clone();
+        if self.history_workspace_id != workspace_id_before {
+            self.history_workspace_id = workspace_id_before.clone();
+            self.history_trace_start = self.trace.len();
+        }
+        let history = context_observations(
+            &self.trace[self.history_trace_start..],
+            workspace_id_before.as_ref(),
+        );
+        let context = project_context(task, &self.knowledge, &history, self.profile.context());
         let contract = build_action_contract(&self.knowledge);
         let compiled = self.compiler.compile(&self.profile, &contract)?;
         let iteration = self.trace.len() + 1;
         let workspace_revision_before = self.knowledge.workspace_revision.clone();
-        let context_summary = context.render();
+        let rendered_context = context.render();
         let context_digest = format!(
             "blake3:{}",
-            blake3::hash(context_summary.as_bytes()).to_hex()
+            blake3::hash(rendered_context.as_bytes()).to_hex()
         );
         let generation = match self.model.generate(&context, &compiled) {
             Ok(generation) => generation,
@@ -297,9 +355,10 @@ where
                 self.trace.push(TraceEntry {
                     iteration,
                     profile: self.profile.clone(),
+                    workspace_id_before,
                     workspace_revision_before: workspace_revision_before.clone(),
                     context_digest,
-                    context_summary,
+                    context,
                     contract,
                     outcome: TraceOutcome::ModelFailure {
                         error: error.clone(),
@@ -320,9 +379,10 @@ where
                         self.trace.push(TraceEntry {
                             iteration,
                             profile: self.profile.clone(),
+                            workspace_id_before,
                             workspace_revision_before: workspace_revision_before.clone(),
                             context_digest,
-                            context_summary,
+                            context,
                             contract,
                             outcome: TraceOutcome::LoweringFailure {
                                 output,
@@ -343,9 +403,10 @@ where
             self.trace.push(TraceEntry {
                 iteration,
                 profile: self.profile.clone(),
+                workspace_id_before,
                 workspace_revision_before: workspace_revision_before.clone(),
                 context_digest,
-                context_summary,
+                context,
                 contract,
                 outcome: TraceOutcome::Action {
                     selection,
@@ -361,9 +422,10 @@ where
                 self.trace.push(TraceEntry {
                     iteration,
                     profile: self.profile.clone(),
+                    workspace_id_before,
                     workspace_revision_before: workspace_revision_before.clone(),
                     context_digest,
-                    context_summary,
+                    context,
                     contract,
                     outcome: TraceOutcome::Action {
                         selection,
@@ -385,9 +447,10 @@ where
                 self.trace.push(TraceEntry {
                     iteration,
                     profile: self.profile.clone(),
+                    workspace_id_before,
                     workspace_revision_before: workspace_revision_before.clone(),
                     context_digest,
-                    context_summary,
+                    context,
                     contract,
                     outcome: TraceOutcome::Action {
                         selection,
@@ -403,9 +466,10 @@ where
         self.trace.push(TraceEntry {
             iteration,
             profile: self.profile.clone(),
+            workspace_id_before,
             workspace_revision_before,
             context_digest,
-            context_summary,
+            context,
             contract,
             outcome: TraceOutcome::Action {
                 selection,

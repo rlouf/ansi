@@ -18,7 +18,10 @@ reduce_knowledge ───────────────► KnowledgeState
                                       │
                          ┌────────────┴────────────┐
                          ▼                         ▼
-                  project_context          build_action_contract
+              ContextConfig + trace        build_action_contract
+                         │                         │
+                         ▼                         │
+                  project_context                   │
                          │                         │
                   ModelContext               ActionContract
                     (lossy)               (complete domains)
@@ -48,10 +51,11 @@ text. References become actionable only when a workspace observation has
 established them and the current `ActionContract` includes them.
 
 `Action` and `Observation` form the canonical, model-independent internal DSL.
-A resolved `ModelProfile` maps every `ActionKind` to exactly one implemented
-`ActionPresentation` while the semantic contract stays unchanged. Profiles
-never execute actions or redefine their semantics. Context/result/prompt
-profile dimensions remain future experiments. See
+A resolved `ModelProfile` owns an independent context policy and maps every
+`ActionKind` to exactly one implemented `ActionPresentation` while the semantic
+contract stays unchanged. Profiles never execute actions or redefine their
+semantics. Prompt and provider-specific result dimensions remain future
+experiments. See
 [the model-profile design](docs/typed-shell.md).
 
 ```text
@@ -100,11 +104,17 @@ or reference from another category cannot leak into a typed action by accident.
   into `KnowledgeState`.
 - Current file/test/revision domains plus historical read snapshots and
   revision-scoped test evidence.
-- A bounded top-level `ModelContext` projection, including explicit omitted
-  counts, independent from complete action domains.
+- A typed-block `ModelContext` projection with `None`, bounded `TopLevel`, and
+  `Full` workspace views plus explicit typed omission counts.
+- A bounded recent-observation window derived from the ordered trace rather
+  than reconstructed from authoritative maps. Typed observations render as
+  tagged JSON or deterministic native-like text without becoming authority;
+  ambient workspace observations are summarized rather than expanding hidden
+  file and test domains.
 - A semantic `ActionContract` rebuilt from authoritative state every turn.
-- A minimal resolved `ModelProfile` containing stable identity and an explicit
-  `StructuredJson` or `HybridTypedShell` action-surface choice.
+- A minimal resolved `ModelProfile` containing stable identity, a closed
+  `ContextConfig`, and an explicit `StructuredJson` or `HybridTypedShell`
+  action-surface choice.
 - A closed `ActionKind` discriminator and total per-profile
   `ActionPresentation` mapping for every canonical action.
 - Profile-aware constraint compilation that owns the exact profile, semantic
@@ -133,11 +143,13 @@ or reference from another category cannot leak into a typed action by accident.
 - An executor that rechecks live revisions before side effects and returns a
   typed `StaleRevision` instead of silently retrying.
 - A synchronous one-action `AgentHarness` loop with ambient refresh at the
-  beginning of every iteration.
+  beginning of every iteration. Context history is scoped by every observed
+  workspace identity transition, including transitions on compilation-failure
+  paths that do not create a trace entry.
 - Structured in-memory trace entries containing the complete resolved profile,
-  context digest/summary, semantic contract, raw output and usage, lowered or
-  trusted canonical action, typed lowering/model/contract/executor outcome, and
-  before/after workspace revisions.
+  exact typed model context plus digest, workspace identity, semantic contract,
+  raw output and usage, lowered or trusted canonical action, typed
+  lowering/model/contract/executor outcome, and before/after revisions.
 - A scripted model and testing compiler for deterministic end-to-end tests.
   `ScriptedModel` is an explicit trusted canonical-action seam for semantic
   tests; its actions still pass defensive contract validation.
@@ -169,12 +181,13 @@ but before executor dispatch.
 actual .txt/dotlambda compiler API has not been selected. It does not emulate
 constrained decoding with prompt instructions.
 
-There is no declarative profile loader or inheritance, profile digest, result
-profile, real model adapter, provider-native function calling, persistent trace
-format, timing capture, token-level typed-shell constraint compiler, filesystem
-test discovery/execution, editor or VS Code integration, shell execution,
-general permission system, async runtime, or ratatui interface. Those
-boundaries remain decisions rather than invented APIs.
+There is no declarative profile loader or inheritance, profile digest, prompt
+profile, provider-native result capture, real model adapter, provider-native
+function calling, persistent trace format, timing capture, token-level
+typed-shell constraint compiler, filesystem test discovery/execution, editor or
+VS Code integration, shell execution, general permission system, async runtime,
+or ratatui interface. Those boundaries remain decisions rather than invented
+APIs.
 
 ## Filesystem boundary
 
