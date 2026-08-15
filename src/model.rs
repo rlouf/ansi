@@ -529,10 +529,11 @@ impl TypedShellCodec {
                 return Err(TypedShellError::MissingFileLabel { file: *file });
             };
             let label = label.as_str().to_owned();
-            if let Some(existing) = files_by_label.insert(label.clone(), *file) {
-                if existing != *file {
-                    return Err(TypedShellError::AmbiguousFileLabel { label });
-                }
+            let Some(existing) = files_by_label.insert(label.clone(), *file) else {
+                continue;
+            };
+            if existing != *file {
+                return Err(TypedShellError::AmbiguousFileLabel { label });
             }
         }
 
@@ -542,10 +543,11 @@ impl TypedShellCodec {
                 return Err(TypedShellError::MissingTestLabel { test: *test });
             };
             let label = label.clone();
-            if let Some(existing) = tests_by_label.insert(label.clone(), *test) {
-                if existing != *test {
-                    return Err(TypedShellError::AmbiguousTestLabel { label });
-                }
+            let Some(existing) = tests_by_label.insert(label.clone(), *test) else {
+                continue;
+            };
+            if existing != *test {
+                return Err(TypedShellError::AmbiguousTestLabel { label });
             }
         }
 
