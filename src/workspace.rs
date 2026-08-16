@@ -360,10 +360,16 @@ impl Workspace for InMemoryWorkspace {
 #[derive(Debug)]
 pub struct FilesystemWorkspace {
     root: PathBuf,
-    editable_paths: BTreeSet<String>,
+    edit_mode: FilesystemEditMode,
     files_by_path: BTreeMap<String, FileRef>,
     paths_by_file: BTreeMap<FileRef, RelativePath>,
     next_file_id: u64,
+}
+
+#[derive(Debug)]
+enum FilesystemEditMode {
+    ExactPaths(BTreeSet<String>),
+    AllObservedFiles,
 }
 
 impl FilesystemWorkspace {
@@ -376,33 +382,63 @@ impl FilesystemWorkspace {
         root: impl AsRef<Path>,
         editable_paths: Vec<RelativePath>,
     ) -> Result<Self, WorkspaceError> {
-        let root_input = root.as_ref();
-        let root = match fs::canonicalize(root_input) {
-            Ok(root) => root,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(WorkspaceError::InvalidRoot(
-                    root_input.display().to_string(),
-                ));
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if !root.is_dir() {
-            return Err(WorkspaceError::InvalidRoot(
-                root_input.display().to_string(),
-            ));
-        }
         let mut editable = BTreeSet::new();
         for path in editable_paths {
             validate_relative_path(path.as_str())?;
             editable.insert(path.as_str().to_owned());
         }
+        Self::with_edit_mode(root, FilesystemEditMode::ExactPaths(editable))
+    }
+
+    /// Creates a filesystem adapter that may edit every observed ordinary file.
+    ///
+    /// Revision, exact-search, workspace-root, and symlink checks remain active.
+    /// This constructor only removes the per-path allow-list used by [`Self::new`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the root does not identify an existing directory.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use harness::workspace::FilesystemWorkspace;
+    ///
+    /// let _workspace = FilesystemWorkspace::new_editable(".").unwrap();
+    /// ```
+    pub fn new_editable(root: impl AsRef<Path>) -> Result<Self, WorkspaceError> {
+        Self::with_edit_mode(root, FilesystemEditMode::AllObservedFiles)
+    }
+
+    fn with_edit_mode(
+        root: impl AsRef<Path>,
+        edit_mode: FilesystemEditMode,
+    ) -> Result<Self, WorkspaceError> {
+        let root = root.as_ref();
+        let canonical_root = match fs::canonicalize(root) {
+            Ok(root) => root,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(WorkspaceError::InvalidRoot(root.display().to_string()));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if !canonical_root.is_dir() {
+            return Err(WorkspaceError::InvalidRoot(root.display().to_string()));
+        }
         Ok(Self {
-            root,
-            editable_paths: editable,
+            root: canonical_root,
+            edit_mode,
             files_by_path: BTreeMap::new(),
             paths_by_file: BTreeMap::new(),
             next_file_id: 1,
         })
+    }
+
+    fn is_editable(&self, path: &RelativePath) -> bool {
+        match &self.edit_mode {
+            FilesystemEditMode::ExactPaths(paths) => paths.contains(path.as_str()),
+            FilesystemEditMode::AllObservedFiles => true,
+        }
     }
 
     fn inventory(&mut self) -> Result<Vec<(KnownFile, Revision)>, WorkspaceError> {
@@ -503,7 +539,7 @@ impl Workspace for FilesystemWorkspace {
         let mut editable_files = Vec::new();
         for (file, revision) in &inventory {
             files.push(ObservedFile::new(file.clone(), revision.clone()));
-            if self.editable_paths.contains(file.path.as_str()) {
+            if self.is_editable(&file.path) {
                 editable_files.push(file.reference);
             }
         }
@@ -559,7 +595,7 @@ impl Workspace for FilesystemWorkspace {
         let Some(path) = self.paths_by_file.get(&edit.file) else {
             return Err(WorkspaceError::UnknownFile(edit.file));
         };
-        if !self.editable_paths.contains(path.as_str()) {
+        if !self.is_editable(path) {
             return Ok(EditExecutionResult::Rejected(EditRejected {
                 file: edit.file,
                 revision: edit.base_revision.clone(),

@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::fs;
 use std::io::{Read as IoRead, Write as IoWrite};
 use std::net::{TcpListener, TcpStream};
+use std::process::Command as ProcessCommand;
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -27,6 +29,7 @@ use harness::model::{
 use harness::observations::Observation;
 use harness::types::Revision;
 use harness::workspace::{InMemoryWorkspace, Workspace};
+use tempfile::TempDir;
 
 fn profile(name: &str, action_surface: ActionSurfaceProfile) -> ModelProfile {
     ModelProfile::new(ProfileIdentity::new(name), action_surface)
@@ -220,6 +223,32 @@ fn parse_content_length(header: &str) -> usize {
         }
     }
     panic!("the adapter should send content-length")
+}
+
+fn harness_command() -> ProcessCommand {
+    ProcessCommand::new(env!("CARGO_BIN_EXE_harness"))
+}
+
+fn function_call_response(name: &str, arguments: &str) -> String {
+    serde_json::json!({
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_cli",
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": arguments
+                    }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    })
+    .to_string()
 }
 
 fn compiled_openai_turn(
@@ -1389,4 +1418,146 @@ fn local_qwen_openai_adapter_smoke_test() {
         panic!("the Qwen call should execute as a typed read")
     };
     assert_eq!(result.snapshot.file, source);
+}
+
+#[test]
+fn cli_help_exposes_only_the_implemented_run_surface() {
+    let output = harness_command()
+        .arg("--help")
+        .output()
+        .expect("the harness binary should run");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("help output should be UTF-8");
+    assert!(stdout.contains("run"));
+    assert!(!stdout.contains("--repo"));
+    assert!(!stdout.contains("--profile"));
+    assert!(!stdout.contains("--allow-edit"));
+}
+
+#[test]
+fn cli_no_change_finish_uses_the_current_directory_and_exits_successfully() {
+    let root = TempDir::new().expect("the CLI test should create a temporary repository");
+    fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\n",
+    )
+    .expect("the CLI test should seed a repository file");
+    let response = function_call_response(
+        "finish",
+        "{\"status\":\"no_change_required\",\"summary\":\"Nothing to change.\"}",
+    );
+    let mut server = FakeHttpServer::new("200 OK", Vec::new(), &response);
+
+    let output = harness_command()
+        .current_dir(root.path())
+        .args([
+            "run",
+            "--task",
+            "Inspect the repository and finish without a change.",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .output()
+        .expect("the harness CLI should call the fake model");
+
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("CLI stdout should be UTF-8"),
+        "status: no_change_required\nsummary: Nothing to change.\nturns: 1\n"
+    );
+    assert_eq!(
+        String::from_utf8(output.stderr).expect("CLI stderr should be UTF-8"),
+        "turn 1: finish\n"
+    );
+    let request = server.take_request();
+    let body: serde_json::Value =
+        serde_json::from_str(&request.body).expect("the model request should be JSON");
+    assert!(
+        body["messages"][1]["content"]
+            .as_str()
+            .expect("the user message should contain rendered context")
+            .contains("Cargo.toml")
+    );
+}
+
+#[test]
+fn cli_blocked_finish_and_turn_limit_exit_without_claiming_success() {
+    let blocked_root = TempDir::new().expect("the blocked test should create a repository");
+    let blocked_response = function_call_response(
+        "finish",
+        "{\"status\":\"blocked\",\"summary\":\"More evidence is required.\"}",
+    );
+    let mut blocked_server = FakeHttpServer::new("200 OK", Vec::new(), &blocked_response);
+    let blocked = harness_command()
+        .current_dir(blocked_root.path())
+        .args([
+            "run",
+            "--task",
+            "Inspect the repository.",
+            "--base-url",
+            blocked_server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .output()
+        .expect("the harness CLI should return a blocked finish");
+    assert_eq!(blocked.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(blocked.stdout).expect("CLI stdout should be UTF-8"),
+        "status: blocked\nsummary: More evidence is required.\nturns: 1\n"
+    );
+    blocked_server.take_request();
+
+    let limited_root = TempDir::new().expect("the turn-limit test should create a repository");
+    fs::write(limited_root.path().join("Cargo.toml"), "[package]\n")
+        .expect("the turn-limit test should seed searchable content");
+    let search_response = function_call_response("search", "{\"query\":\"package\"}");
+    let mut search_server = FakeHttpServer::new("200 OK", Vec::new(), &search_response);
+    let limited = harness_command()
+        .current_dir(limited_root.path())
+        .args([
+            "run",
+            "--task",
+            "Search once.",
+            "--base-url",
+            search_server.endpoint(),
+            "--model",
+            "test-model",
+            "--max-turns",
+            "1",
+        ])
+        .output()
+        .expect("the harness CLI should enforce the turn limit");
+    assert_eq!(limited.status.code(), Some(2));
+    assert!(limited.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(limited.stderr).expect("CLI stderr should be UTF-8"),
+        "turn 1: search\nturn limit reached after 1 turn\n"
+    );
+    search_server.take_request();
+}
+
+#[test]
+fn cli_rejects_zero_turns_before_model_generation() {
+    let output = harness_command()
+        .args([
+            "run",
+            "--task",
+            "Inspect the repository.",
+            "--base-url",
+            "http://127.0.0.1:1/v1",
+            "--model",
+            "test-model",
+            "--max-turns",
+            "0",
+        ])
+        .output()
+        .expect("the harness binary should validate its arguments");
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).expect("CLI stderr should be UTF-8");
+    assert!(stderr.contains("invalid value '0'"));
 }
