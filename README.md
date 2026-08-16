@@ -202,6 +202,56 @@ RunTests { tests: [TestRef(17)] }
 Profiles control what the model sees and speaks. They do not change what an
 action means, update authoritative knowledge, or execute side effects.
 
+## OpenAI-compatible models
+
+`OpenAiChatCompletionsModel` connects the harness to any compatible
+`/v1/chat/completions` server. It sends the five canonical actions as native
+function definitions and requires one function call per turn.
+
+The provider call is preserved before the harness trusts it:
+
+```text
+OpenAI tool_call
+  { name: "read", arguments: { file: "src/retry.rs" } }
+        ↓
+SurfaceCall
+  exact provider name, argument JSON, and call ID
+        ↓
+exact-turn CompiledModelSurface
+  resolves "src/retry.rs" only against the current ActionContract
+        ↓
+Action::Read { file: FileRef(7) }
+        ↓
+Executor
+```
+
+The HTTP adapter cannot create a `FileRef` or `TestRef`. A plausible but
+unknown path is rejected during surface lowering and never reaches the
+executor.
+
+The vanilla and constrained conditions share this path. Vanilla exposes broad
+string schemas and performs runtime-domain validation after generation. A
+dynamic compiler narrows those same human-readable values during generation.
+Both produce the same `SurfaceCall`, canonical `Action`, typed observation, and
+trace.
+
+The adapter accepts an API base URL, a model identifier, and an optional bearer
+token. For the local Qwen server used during development:
+
+```text
+base URL: http://127.0.0.1:8080/v1
+model:    mlx-community/Qwen3.8-27B-4bit
+```
+
+Run the ignored live smoke test with:
+
+```bash
+HARNESS_OPENAI_BASE_URL=http://127.0.0.1:8080/v1 \
+HARNESS_OPENAI_MODEL=mlx-community/Qwen3.8-27B-4bit \
+cargo test --test harness local_qwen_openai_adapter_smoke_test \
+  --locked -- --ignored --exact
+```
+
 ## Stateful constraints
 
 The action contract is rebuilt from current knowledge on every turn. The
@@ -278,7 +328,8 @@ This lets evaluations distinguish between:
 - `src/knowledge.rs` owns authoritative state reduction.
 - `src/context.rs` builds the lossy model projection.
 - `src/contract.rs` derives the valid action space.
-- `src/model.rs` defines model profiles and action surfaces.
+- `src/model.rs` defines model profiles, action surfaces, and the
+  OpenAI-compatible model adapter.
 - `src/compiler.rs` connects semantic contracts to decoding constraints.
 - `src/workspace.rs` and `src/executor.rs` own world access and side effects.
 - `src/harness.rs` runs the one-action loop and records traces.

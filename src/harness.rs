@@ -421,10 +421,7 @@ where
         };
         let selection = match generation {
             ModelGeneration::Output(output) => {
-                let action = match compiled
-                    .surface()
-                    .lower(output.presentation, output.text.as_str())
-                {
+                let action = match compiled.surface().lower_output(&output) {
                     Ok(action) => action,
                     Err(error) => {
                         self.trace.push(TraceEntry {

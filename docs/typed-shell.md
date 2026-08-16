@@ -788,6 +788,26 @@ distinct typed `Unsupported` errors until real decoder integrations exist.
 Trace entries record the requested mode and compiler failures before model
 generation.
 
+Provider-native function calls and text surfaces converge before execution:
+
+```text
+ModelEmission::Text ──► text codec ────────┐
+                                           ├──► Action ──► Executor
+ModelEmission::Call ──► SurfaceCallCodec ──┘
+```
+
+`SurfaceCallCodec` is compiled from the exact turn contract. It resolves human
+file paths and test names into the same opaque references used by the typed
+shell and canonical JSON codecs. Provider output therefore cannot mint a
+reference merely by supplying a plausible string.
+
+`OpenAiChatCompletionsModel` implements the unconstrained baseline against an
+OpenAI-compatible API base URL. It exposes broad native schemas for `read`,
+`search`, `edit`, `run_tests`, and `finish`, requires exactly one call, and
+preserves the exact function name, argument JSON, and call ID. It does not
+lower, validate, or execute the call. The same compiled model surface performs
+those steps for both vanilla and future dynamically constrained runs.
+
 Two concrete action surfaces are implemented over the existing action algebra:
 
 - `StructuredJson` uses the canonical serde-tagged JSON representation for all
@@ -824,21 +844,22 @@ The tests prove:
 10. the existing executor, stale-revision, observation, and reducer behavior
    remains unchanged.
 
-A test-local hybrid model emits both surface variants and lets the harness
-decode them through the exact turn surface. A real model adapter, static
-decoder integration, and .txt compiler remain unimplemented.
+A test-local hybrid model emits both text surface variants and lets the harness
+decode them through the exact turn surface. Fake HTTP tests cover the native
+function-call path, and a live smoke test passes through the complete harness
+against `mlx-community/Qwen3.8-27B-4bit` at a local OpenAI-compatible endpoint.
+Static decoder integration and the .txt compiler remain separate boundaries.
 
 Profile inheritance/configuration, profile digests, XML/provider-native
-surfaces, provider-native result capture, prompt templates, persistent traces,
-timing, CLI selection, evaluation commands, and a generic `Command` action
-remain design work.
+result rendering, prompt templates, persistent traces, CLI selection,
+evaluation commands, and a generic `Command` action remain design work.
 
 ## Open questions
 
 1. How should dotlambda compile the explicit per-action presentation mapping
    and return the selected `ActionPresentation` alongside generated text?
-2. Which provider-neutral timing and stop-reason fields belong beside
-   `ModelOutput` before the first real adapter is implemented?
+2. Which provider stop-reason details should be retained beyond typed failures
+   and request wall time?
 3. How should test display names be made unique when an environment reports
    duplicate labels?
 4. Which read-only commands beyond `cat`, `rg`, and `pytest` justify new typed

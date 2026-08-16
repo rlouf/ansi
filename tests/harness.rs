@@ -1,16 +1,28 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::io::{Read as IoRead, Write as IoWrite};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::{self, Receiver};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use harness::actions::{Action, Edit, Finish, FinishStatus, Read, RunTests};
 use harness::compiler::{
-    ConstraintMode, TestingConstraint, TestingConstraintCompiler, UnconstrainedCompiler,
+    ConstraintCompiler, ConstraintMode, TestingConstraint, TestingConstraintCompiler,
+    UnconstrainedCompiler,
 };
-use harness::context::{ContextConfig, ModelContext, ObservationFormat, WorkspaceView};
+use harness::context::{
+    ContextConfig, ModelContext, ObservationFormat, WorkspaceView, project_context,
+};
+use harness::contract::build_action_contract;
 use harness::harness::{
     ActionOutcome, ActionSelection, AgentHarness, StepOutcome, TraceEntry, TraceOutcome,
 };
+use harness::knowledge::{KnowledgeState, reduce_knowledge};
 use harness::model::{
-    ActionPresentation, ActionSurfaceProfile, Model, ModelError, ModelGeneration, ModelOutput,
-    ModelProfile, ModelUsage, ProfileIdentity, ScriptedModel,
+    ActionPresentation, ActionSurfaceProfile, BearerToken, Model, ModelConfigError, ModelEmission,
+    ModelError, ModelGeneration, ModelOutput, ModelProfile, ModelTiming, ModelUsage,
+    OpenAiChatCompletionsConfig, OpenAiChatCompletionsModel, ProfileIdentity, ScriptedModel,
+    SurfaceCall,
 };
 use harness::observations::Observation;
 use harness::types::Revision;
@@ -37,10 +49,213 @@ fn output(
     usage: Option<ModelUsage>,
 ) -> ModelOutput {
     ModelOutput {
-        presentation,
-        text: text.into(),
+        emission: ModelEmission::Text {
+            presentation,
+            text: text.into(),
+        },
         usage,
+        timing: None,
     }
+}
+
+#[derive(Debug)]
+struct RecordedHttpRequest {
+    request_line: String,
+    headers: BTreeMap<String, String>,
+    body: String,
+}
+
+struct FakeHttpServer {
+    endpoint: String,
+    request: Receiver<RecordedHttpRequest>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl FakeHttpServer {
+    fn new(status: &str, headers: Vec<(&str, &str)>, body: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .expect("the fake endpoint should bind an ephemeral local port");
+        let address = listener
+            .local_addr()
+            .expect("the fake endpoint should expose its local address");
+        let endpoint = format!("http://{address}/v1");
+        let status = String::from(status);
+        let mut owned_headers = Vec::new();
+        for (name, value) in headers {
+            owned_headers.push((String::from(name), String::from(value)));
+        }
+        let body = String::from(body);
+        let (sender, request) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            let (mut stream, _address) = listener
+                .accept()
+                .expect("the adapter should connect to the fake endpoint");
+            let request = read_http_request(&mut stream);
+            sender
+                .send(request)
+                .expect("the test should retain its request receiver");
+            let mut response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            for (name, value) in owned_headers {
+                response.push_str(&name);
+                response.push_str(": ");
+                response.push_str(&value);
+                response.push_str("\r\n");
+            }
+            response.push_str("\r\n");
+            response.push_str(&body);
+            stream
+                .write_all(response.as_bytes())
+                .expect("the fake endpoint should return its complete response");
+        });
+        Self {
+            endpoint,
+            request,
+            thread: Some(thread),
+        }
+    }
+
+    fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    fn take_request(&mut self) -> RecordedHttpRequest {
+        let request = self
+            .request
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the adapter should send one request");
+        let Some(thread) = self.thread.take() else {
+            panic!("the fake request should be consumed only once")
+        };
+        thread
+            .join()
+            .expect("the fake endpoint thread should finish cleanly");
+        request
+    }
+}
+
+fn read_http_request(stream: &mut TcpStream) -> RecordedHttpRequest {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("the fake connection should accept a read timeout");
+    let mut bytes = Vec::new();
+    let mut content_length = None;
+    loop {
+        let mut chunk = [0_u8; 4096];
+        let read = stream
+            .read(&mut chunk)
+            .expect("the adapter request should be readable");
+        assert!(
+            read > 0,
+            "the adapter closed before sending its full request"
+        );
+        bytes.extend_from_slice(&chunk[..read]);
+        if content_length.is_none() {
+            let Some(header_end) = find_header_end(&bytes) else {
+                continue;
+            };
+            let header = String::from_utf8(bytes[..header_end].to_vec())
+                .expect("HTTP request headers should be UTF-8");
+            content_length = Some(parse_content_length(&header));
+        }
+        let Some(header_end) = find_header_end(&bytes) else {
+            continue;
+        };
+        let Some(content_length) = content_length else {
+            continue;
+        };
+        if bytes.len() >= header_end + 4 + content_length {
+            break;
+        }
+    }
+
+    let header_end = find_header_end(&bytes).expect("the request should contain HTTP headers");
+    let header = String::from_utf8(bytes[..header_end].to_vec())
+        .expect("HTTP request headers should be UTF-8");
+    let body = String::from_utf8(bytes[header_end + 4..].to_vec())
+        .expect("the JSON request body should be UTF-8");
+    let mut lines = header.split("\r\n");
+    let request_line = lines
+        .next()
+        .expect("the request should contain a request line")
+        .to_owned();
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            panic!("each HTTP header should contain a colon")
+        };
+        headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+    }
+    RecordedHttpRequest {
+        request_line,
+        headers,
+        body,
+    }
+}
+
+fn find_header_end(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    for index in 0..=bytes.len() - 4 {
+        if bytes[index..index + 4] == *b"\r\n\r\n" {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn parse_content_length(header: &str) -> usize {
+    for line in header.split("\r\n") {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            return value
+                .trim()
+                .parse()
+                .expect("the adapter should send a numeric content length");
+        }
+    }
+    panic!("the adapter should send content-length")
+}
+
+fn compiled_openai_turn(
+    workspace: &mut InMemoryWorkspace,
+    task: &str,
+) -> (ModelContext, harness::compiler::UnconstrainedConstraint) {
+    let observed = workspace
+        .observe()
+        .expect("the in-memory workspace should provide ambient state");
+    let knowledge = reduce_knowledge(KnowledgeState::default(), observed);
+    let context = project_context(task, &knowledge, &[], &ContextConfig::default());
+    let contract = build_action_contract(&knowledge);
+    let mut compiler = UnconstrainedCompiler::new();
+    let constraint = compiler
+        .compile(
+            &profile("generic-tools", ActionSurfaceProfile::StructuredJson),
+            &contract,
+        )
+        .expect("the unconstrained surface should compile");
+    (context, constraint)
+}
+
+fn openai_result_for_response(
+    body: &str,
+    response_body_limit: u64,
+) -> Result<ModelGeneration, ModelError> {
+    let mut server = FakeHttpServer::new("200 OK", Vec::new(), body);
+    let config = OpenAiChatCompletionsConfig::new(server.endpoint(), "test-model")
+        .expect("the fake endpoint configuration should be valid")
+        .with_response_body_limit(response_body_limit);
+    let mut model = OpenAiChatCompletionsModel::new(config);
+    let mut workspace = InMemoryWorkspace::new(BTreeMap::new(), BTreeMap::new());
+    let (context, constraint) = compiled_openai_turn(&mut workspace, "Do nothing.");
+    let result = model.generate(&context, &constraint);
+    server.take_request();
+    result
 }
 
 struct HybridScriptedModel {
@@ -583,7 +798,7 @@ fn different_presentations_reach_equal_canonical_execution() {
     let (hybrid_raw, hybrid_action, hybrid_observation) = lowered_observation(&hybrid.trace()[0]);
     assert_eq!(structured_raw, &structured_output);
     assert_eq!(hybrid_raw, &hybrid_output);
-    assert_ne!(structured_raw.text, hybrid_raw.text);
+    assert_ne!(structured_raw.emission, hybrid_raw.emission);
     assert_eq!(structured_action, &read);
     assert_eq!(hybrid_action, structured_action);
     assert_eq!(hybrid_observation, structured_observation);
@@ -708,4 +923,470 @@ fn hybrid_typed_shell_and_structured_actions_complete_one_action_per_turn() {
             profile("generic-shell", ActionSurfaceProfile::HybridTypedShell,)
         );
     }
+}
+
+#[test]
+fn openai_adapter_sends_native_tools_and_preserves_one_exact_call() {
+    let response = serde_json::json!({
+        "id": "chatcmpl_test",
+        "object": "chat.completion",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_read_1",
+                    "type": "function",
+                    "function": {
+                        "name": "read",
+                        "arguments": "{\"file\":\"src/retry.rs\"}"
+                    }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": {
+            "prompt_tokens": 31,
+            "completion_tokens": 8,
+            "total_tokens": 39
+        },
+        "compatible_extension": {"accepted": true}
+    });
+    let mut server = FakeHttpServer::new(
+        "200 OK",
+        vec![("x-request-id", "request_123")],
+        &response.to_string(),
+    );
+    let token = BearerToken::new("local-secret").expect("the bearer token should be valid");
+    let config = OpenAiChatCompletionsConfig::new(server.endpoint(), "test-model")
+        .expect("the fake endpoint configuration should be valid")
+        .with_system_prompt("Choose exactly one action.")
+        .with_bearer_token(token);
+    let mut model = OpenAiChatCompletionsModel::new(config);
+    let mut workspace = InMemoryWorkspace::new(
+        BTreeMap::from([(
+            String::from("src/retry.rs"),
+            String::from("pub fn retry() -> bool { false }\n"),
+        )]),
+        BTreeMap::new(),
+    );
+    let (context, constraint) = compiled_openai_turn(&mut workspace, "Inspect retry behavior.");
+
+    let generation = model
+        .generate(&context, &constraint)
+        .expect("the compatible response should produce one surface call");
+
+    let ModelGeneration::Output(output) = generation else {
+        panic!("a provider adapter must return untrusted model output")
+    };
+    assert_eq!(
+        output.emission,
+        ModelEmission::Call(SurfaceCall {
+            name: String::from("read"),
+            arguments_json: String::from("{\"file\":\"src/retry.rs\"}"),
+            call_id: Some(String::from("call_read_1")),
+        })
+    );
+    assert_eq!(
+        output.usage,
+        Some(ModelUsage {
+            input_tokens: 31,
+            output_tokens: 8,
+        })
+    );
+    let Some(ModelTiming { wall_time_millis }) = output.timing else {
+        panic!("the adapter should measure request wall time")
+    };
+    assert!(wall_time_millis < 5_000);
+
+    let request = server.take_request();
+    assert_eq!(request.request_line, "POST /v1/chat/completions HTTP/1.1");
+    assert_eq!(
+        request.headers.get("content-type").map(String::as_str),
+        Some("application/json; charset=utf-8")
+    );
+    assert_eq!(
+        request.headers.get("authorization").map(String::as_str),
+        Some("Bearer local-secret")
+    );
+    let body: serde_json::Value =
+        serde_json::from_str(&request.body).expect("the request should contain valid JSON");
+    assert_eq!(body["model"], "test-model");
+    assert_eq!(body["n"], 1);
+    assert_eq!(body["stream"], false);
+    assert_eq!(body["parallel_tool_calls"], false);
+    assert_eq!(body["tool_choice"], "required");
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert_eq!(body["messages"][0]["content"], "Choose exactly one action.");
+    assert_eq!(body["messages"][1]["role"], "user");
+    assert_eq!(body["messages"][1]["content"], context.render());
+    let tools = body["tools"]
+        .as_array()
+        .expect("the request should expose native function tools");
+    let mut names = Vec::new();
+    for tool in tools {
+        names.push(
+            tool["function"]["name"]
+                .as_str()
+                .expect("each tool should have a name"),
+        );
+        assert_eq!(tool["type"], "function");
+    }
+    assert_eq!(names, ["read", "search", "edit", "run_tests", "finish"]);
+    assert_eq!(
+        tools[0]["function"]["parameters"]["properties"]["file"]["type"],
+        "string"
+    );
+    assert!(
+        tools[0]["function"]["parameters"]["properties"]["file"]
+            .get("enum")
+            .is_none(),
+        "the vanilla schema must not embed the dynamic file domain"
+    );
+}
+
+#[test]
+fn openai_configuration_rejects_invalid_values_and_redacts_tokens() {
+    assert!(matches!(
+        OpenAiChatCompletionsConfig::new("file:///tmp/socket", "model"),
+        Err(ModelConfigError::InvalidBaseUrl { .. })
+    ));
+    assert_eq!(
+        OpenAiChatCompletionsConfig::new("http://127.0.0.1:8080/v1", ""),
+        Err(ModelConfigError::EmptyModel)
+    );
+    assert_eq!(
+        BearerToken::new("bad\nheader"),
+        Err(ModelConfigError::InvalidBearerToken)
+    );
+    let token = BearerToken::new("do-not-print-me").expect("the token should be valid");
+    assert!(!format!("{token:?}").contains("do-not-print-me"));
+}
+
+#[test]
+fn openai_adapter_rejects_hybrid_profiles_before_network_access() {
+    let config = OpenAiChatCompletionsConfig::new("http://127.0.0.1:1/v1", "test-model")
+        .expect("the unreachable HTTP base URL should still be syntactically valid");
+    let mut model = OpenAiChatCompletionsModel::new(config);
+    let knowledge = KnowledgeState::default();
+    let context = project_context("Do nothing.", &knowledge, &[], &ContextConfig::default());
+    let contract = build_action_contract(&knowledge);
+    let mut compiler = UnconstrainedCompiler::new();
+    let constraint = compiler
+        .compile(
+            &profile("hybrid", ActionSurfaceProfile::HybridTypedShell),
+            &contract,
+        )
+        .expect("the hybrid lowering surface itself should compile");
+    assert_eq!(
+        model.generate(&context, &constraint),
+        Err(ModelError::UnsupportedActionSurface {
+            surface: ActionSurfaceProfile::HybridTypedShell,
+        })
+    );
+}
+
+#[test]
+fn openai_adapter_maps_http_errors_without_losing_request_identity() {
+    let error_body = serde_json::json!({
+        "error": {
+            "message": "rate limit exceeded",
+            "type": "rate_limit_error"
+        }
+    });
+    let mut server = FakeHttpServer::new(
+        "429 Too Many Requests",
+        vec![("x-request-id", "request_rate_limited")],
+        &error_body.to_string(),
+    );
+    let config = OpenAiChatCompletionsConfig::new(server.endpoint(), "test-model")
+        .expect("the fake endpoint configuration should be valid");
+    let mut model = OpenAiChatCompletionsModel::new(config);
+    let mut workspace = InMemoryWorkspace::new(BTreeMap::new(), BTreeMap::new());
+    let (context, constraint) = compiled_openai_turn(&mut workspace, "Do nothing.");
+
+    let error = model
+        .generate(&context, &constraint)
+        .expect_err("the HTTP error must not become model output");
+
+    assert_eq!(
+        error,
+        ModelError::HttpStatus {
+            status: 429,
+            request_id: Some(String::from("request_rate_limited")),
+            message: String::from("rate limit exceeded"),
+        }
+    );
+    server.take_request();
+}
+
+#[test]
+fn openai_adapter_rejects_malformed_oversized_and_non_action_responses() {
+    let malformed = openai_result_for_response("{", 1_024)
+        .expect_err("malformed provider JSON should be rejected");
+    assert!(matches!(malformed, ModelError::MalformedResponse { .. }));
+
+    let oversized = openai_result_for_response(
+        &serde_json::json!({"choices": [], "padding": "x".repeat(256)}).to_string(),
+        32,
+    )
+    .expect_err("an oversized provider response should be rejected while reading");
+    assert_eq!(oversized, ModelError::ResponseTooLarge { limit: 32 });
+
+    let no_choice =
+        openai_result_for_response(&serde_json::json!({"choices": []}).to_string(), 1_024)
+            .expect_err("a response without a choice should be rejected");
+    assert_eq!(
+        no_choice,
+        ModelError::InvalidResponse {
+            message: String::from("expected one choice, received 0"),
+        }
+    );
+
+    let mixed = serde_json::json!({
+        "choices": [{
+            "index": 0,
+            "message": {
+                "content": "I also changed the file.",
+                "tool_calls": [{
+                    "id": "call_mixed",
+                    "type": "function",
+                    "function": {"name": "finish", "arguments": "{}"}
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    });
+    let mixed = openai_result_for_response(&mixed.to_string(), 1_024)
+        .expect_err("mixed prose and a function call should be rejected");
+    assert_eq!(
+        mixed,
+        ModelError::InvalidResponse {
+            message: String::from("response mixed a function call with assistant text or refusal"),
+        }
+    );
+
+    let multiple_calls = serde_json::json!({
+        "choices": [{
+            "index": 0,
+            "message": {
+                "content": null,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "search", "arguments": "{\"query\":\"a\"}"}
+                    },
+                    {
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {"name": "search", "arguments": "{\"query\":\"b\"}"}
+                    }
+                ]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    });
+    let multiple_calls = openai_result_for_response(&multiple_calls.to_string(), 2_048)
+        .expect_err("multiple calls should violate one-action turn semantics");
+    assert_eq!(
+        multiple_calls,
+        ModelError::InvalidResponse {
+            message: String::from("expected one function call, received 2"),
+        }
+    );
+}
+
+#[test]
+fn openai_adapter_reports_refused_connections_as_transport_failures() {
+    let listener =
+        TcpListener::bind("127.0.0.1:0").expect("the test should reserve an ephemeral local port");
+    let address = listener
+        .local_addr()
+        .expect("the ephemeral listener should expose its address");
+    drop(listener);
+    let config = OpenAiChatCompletionsConfig::new(format!("http://{address}/v1"), "test-model")
+        .expect("the now-unreachable URL should remain syntactically valid")
+        .with_timeout(Duration::from_millis(100));
+    let mut model = OpenAiChatCompletionsModel::new(config);
+    let mut workspace = InMemoryWorkspace::new(BTreeMap::new(), BTreeMap::new());
+    let (context, constraint) = compiled_openai_turn(&mut workspace, "Do nothing.");
+
+    let error = model
+        .generate(&context, &constraint)
+        .expect_err("a refused connection should fail at the transport boundary");
+
+    assert!(matches!(error, ModelError::Transport { .. }));
+}
+
+#[test]
+fn openai_function_call_runs_through_harness_lowering_and_executor() {
+    let response = serde_json::json!({
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_read_harness",
+                    "type": "function",
+                    "function": {
+                        "name": "read",
+                        "arguments": "{\"file\":\"src/retry.rs\"}"
+                    }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    });
+    let mut server = FakeHttpServer::new("200 OK", Vec::new(), &response.to_string());
+    let config = OpenAiChatCompletionsConfig::new(server.endpoint(), "test-model")
+        .expect("the fake endpoint configuration should be valid");
+    let model = OpenAiChatCompletionsModel::new(config);
+    let workspace = InMemoryWorkspace::new(
+        BTreeMap::from([(
+            String::from("src/retry.rs"),
+            String::from("pub fn retry() -> bool { false }\n"),
+        )]),
+        BTreeMap::new(),
+    );
+    let source = workspace
+        .file_ref("src/retry.rs")
+        .expect("the source should have an authoritative reference");
+    let mut harness = AgentHarness::new(
+        workspace,
+        model,
+        UnconstrainedCompiler::new(),
+        profile("generic-tools", ActionSurfaceProfile::StructuredJson),
+    );
+
+    assert_eq!(
+        harness.step("Inspect retry behavior."),
+        Ok(StepOutcome::Continue)
+    );
+
+    let (output, action, observation) = lowered_observation(&harness.trace()[0]);
+    assert_eq!(
+        output.emission,
+        ModelEmission::Call(SurfaceCall {
+            name: String::from("read"),
+            arguments_json: String::from("{\"file\":\"src/retry.rs\"}"),
+            call_id: Some(String::from("call_read_harness")),
+        })
+    );
+    assert_eq!(action, &Action::Read(Read::new(source)));
+    let Observation::ReadResult(result) = observation else {
+        panic!("the lowered read should return a typed read observation")
+    };
+    assert_eq!(result.snapshot.file, source);
+    assert!(
+        harness
+            .knowledge()
+            .file_snapshots
+            .contains_key(&(source, result.snapshot.revision.clone()))
+    );
+    server.take_request();
+}
+
+#[test]
+fn openai_call_cannot_mint_a_file_reference_from_a_plausible_path() {
+    let response = serde_json::json!({
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_ghost",
+                    "type": "function",
+                    "function": {
+                        "name": "read",
+                        "arguments": "{\"file\":\"src/plausible_but_missing.rs\"}"
+                    }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    });
+    let mut server = FakeHttpServer::new("200 OK", Vec::new(), &response.to_string());
+    let config = OpenAiChatCompletionsConfig::new(server.endpoint(), "test-model")
+        .expect("the fake endpoint configuration should be valid");
+    let model = OpenAiChatCompletionsModel::new(config);
+    let workspace = InMemoryWorkspace::new(
+        BTreeMap::from([(
+            String::from("src/retry.rs"),
+            String::from("pub fn retry() -> bool { false }\n"),
+        )]),
+        BTreeMap::new(),
+    );
+    let mut harness = AgentHarness::new(
+        workspace,
+        model,
+        UnconstrainedCompiler::new(),
+        profile("generic-tools", ActionSurfaceProfile::StructuredJson),
+    );
+
+    let error = harness
+        .step("Inspect retry behavior.")
+        .expect_err("the unknown path should fail exact-turn lowering");
+
+    let harness::harness::HarnessError::Lowering(harness::model::ModelSurfaceError::SurfaceCall {
+        error,
+    }) = error
+    else {
+        panic!("the valid provider response should fail only at surface lowering")
+    };
+    assert_eq!(
+        error,
+        harness::model::SurfaceCallError::UnknownFileLabel {
+            label: String::from("src/plausible_but_missing.rs"),
+        }
+    );
+    assert!(harness.knowledge().file_snapshots.is_empty());
+    server.take_request();
+}
+
+#[test]
+#[ignore = "requires a local OpenAI-compatible Qwen server"]
+fn local_qwen_openai_adapter_smoke_test() {
+    let base_url = std::env::var("HARNESS_OPENAI_BASE_URL")
+        .unwrap_or_else(|_error| String::from("http://127.0.0.1:8080/v1"));
+    let model_name = std::env::var("HARNESS_OPENAI_MODEL")
+        .unwrap_or_else(|_error| String::from("mlx-community/Qwen3.8-27B-4bit"));
+    let config = OpenAiChatCompletionsConfig::new(base_url, model_name)
+        .expect("the local Qwen configuration should be valid");
+    let model = OpenAiChatCompletionsModel::new(config);
+    let workspace = InMemoryWorkspace::new(
+        BTreeMap::from([(
+            String::from("src/model.rs"),
+            String::from("pub trait Model {}\n"),
+        )]),
+        BTreeMap::new(),
+    );
+    let source = workspace
+        .file_ref("src/model.rs")
+        .expect("the smoke workspace should expose src/model.rs");
+    let mut harness = AgentHarness::new(
+        workspace,
+        model,
+        UnconstrainedCompiler::new(),
+        profile("generic-tools", ActionSurfaceProfile::StructuredJson),
+    );
+
+    assert_eq!(
+        harness.step("Call read for src/model.rs now."),
+        Ok(StepOutcome::Continue)
+    );
+
+    let (output, action, observation) = lowered_observation(&harness.trace()[0]);
+    let ModelEmission::Call(call) = &output.emission else {
+        panic!("the local server should return one native function call")
+    };
+    assert_eq!(call.name, "read");
+    assert_eq!(action, &Action::Read(Read::new(source)));
+    let Observation::ReadResult(result) = observation else {
+        panic!("the Qwen call should execute as a typed read")
+    };
+    assert_eq!(result.snapshot.file, source);
 }

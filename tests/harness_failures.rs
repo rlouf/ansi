@@ -14,9 +14,9 @@ use harness::harness::{
     ActionOutcome, ActionSelection, AgentHarness, HarnessError, TraceEntry, TraceOutcome,
 };
 use harness::model::{
-    ActionPresentation, ActionSurfaceProfile, Model, ModelError, ModelGeneration, ModelOutput,
-    ModelProfile, ModelSurfaceError, ProfileIdentity, ScriptedModel, StructuredJsonError,
-    TypedShellError,
+    ActionPresentation, ActionSurfaceProfile, Model, ModelEmission, ModelError, ModelGeneration,
+    ModelOutput, ModelProfile, ModelSurfaceError, ProfileIdentity, ScriptedModel,
+    StructuredJsonError, TypedShellError,
 };
 use harness::observations::{
     Observation, ReadResult, SearchResult, TestRunResult, WorkspaceObserved,
@@ -214,9 +214,12 @@ impl PresentedTextModel {
     fn new(presentation: ActionPresentation, text: impl Into<String>) -> Self {
         Self {
             output: Some(ModelOutput {
-                presentation,
-                text: text.into(),
+                emission: ModelEmission::Text {
+                    presentation,
+                    text: text.into(),
+                },
                 usage: None,
+                timing: None,
             }),
         }
     }
@@ -665,11 +668,17 @@ fn malformed_model_output_is_traced_before_executor_dispatch() {
         .file_ref("src/retry.rs")
         .expect("the seeded source should have a reference");
     let expected_output = ModelOutput {
-        presentation: ActionPresentation::StructuredJson,
-        text: String::from("{"),
+        emission: ModelEmission::Text {
+            presentation: ActionPresentation::StructuredJson,
+            text: String::from("{"),
+        },
         usage: None,
+        timing: None,
     };
-    let model = PresentedTextModel::new(expected_output.presentation, expected_output.text.clone());
+    let ModelEmission::Text { presentation, text } = &expected_output.emission else {
+        panic!("the fixture should contain text model output")
+    };
+    let model = PresentedTextModel::new(*presentation, text.clone());
     let compiler = harness::compiler::TestingConstraintCompiler::new();
     let selected_profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
     let mut harness = AgentHarness::new(workspace, model, compiler, selected_profile.clone());
@@ -762,11 +771,17 @@ fn invalid_typed_shell_output_is_rejected_before_executor_dispatch() {
         .file_ref("src/retry.rs")
         .expect("the seeded source should have a reference");
     let expected_output = ModelOutput {
-        presentation: ActionPresentation::TypedShell,
-        text: String::from("cat src/missing.rs"),
+        emission: ModelEmission::Text {
+            presentation: ActionPresentation::TypedShell,
+            text: String::from("cat src/missing.rs"),
+        },
         usage: None,
+        timing: None,
     };
-    let model = PresentedTextModel::new(expected_output.presentation, expected_output.text.clone());
+    let ModelEmission::Text { presentation, text } = &expected_output.emission else {
+        panic!("the fixture should contain text model output")
+    };
+    let model = PresentedTextModel::new(*presentation, text.clone());
     let compiler = harness::compiler::TestingConstraintCompiler::new();
     let selected_profile = profile("generic-shell", ActionSurfaceProfile::HybridTypedShell);
     let mut harness = AgentHarness::new(workspace, model, compiler, selected_profile.clone());
@@ -816,11 +831,17 @@ fn hybrid_json_read_is_rejected_before_executor_dispatch() {
     let output = serde_json::to_string(&Action::Read(Read::new(source)))
         .expect("the typed read should serialize");
     let expected_output = ModelOutput {
-        presentation: ActionPresentation::StructuredJson,
-        text: output,
+        emission: ModelEmission::Text {
+            presentation: ActionPresentation::StructuredJson,
+            text: output,
+        },
         usage: None,
+        timing: None,
     };
-    let model = PresentedTextModel::new(expected_output.presentation, expected_output.text.clone());
+    let ModelEmission::Text { presentation, text } = &expected_output.emission else {
+        panic!("the fixture should contain text model output")
+    };
+    let model = PresentedTextModel::new(*presentation, text.clone());
     let compiler = harness::compiler::TestingConstraintCompiler::new();
     let selected_profile = profile("generic-shell", ActionSurfaceProfile::HybridTypedShell);
     let mut harness = AgentHarness::new(workspace, model, compiler, selected_profile.clone());
@@ -868,11 +889,17 @@ fn structured_profile_shell_read_is_rejected_before_executor_dispatch() {
         .file_ref("src/retry.rs")
         .expect("the seeded source should have a reference");
     let expected_output = ModelOutput {
-        presentation: ActionPresentation::TypedShell,
-        text: String::from("cat src/retry.rs"),
+        emission: ModelEmission::Text {
+            presentation: ActionPresentation::TypedShell,
+            text: String::from("cat src/retry.rs"),
+        },
         usage: None,
+        timing: None,
     };
-    let model = PresentedTextModel::new(expected_output.presentation, expected_output.text.clone());
+    let ModelEmission::Text { presentation, text } = &expected_output.emission else {
+        panic!("the fixture should contain text model output")
+    };
+    let model = PresentedTextModel::new(*presentation, text.clone());
     let compiler = harness::compiler::TestingConstraintCompiler::new();
     let selected_profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
     let mut harness = AgentHarness::new(workspace, model, compiler, selected_profile.clone());

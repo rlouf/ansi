@@ -10,9 +10,10 @@ use harness::context::{ContextConfig, ModelContext, project_context};
 use harness::contract::{ActionContract, EditFileDomain};
 use harness::knowledge::KnowledgeState;
 use harness::model::{
-    ActionPresentation, ActionSurfaceProfile, CompiledActionSurface, Model, ModelError,
-    ModelGeneration, ModelProfile, ModelSurfaceError, ProfileIdentity, ScriptedModel,
-    StructuredJsonCodec, StructuredJsonError, TypedShellCodec, TypedShellError,
+    ActionPresentation, ActionSurfaceProfile, CompiledActionSurface, Model, ModelEmission,
+    ModelError, ModelGeneration, ModelOutput, ModelProfile, ModelSurfaceError, ProfileIdentity,
+    ScriptedModel, StructuredJsonCodec, StructuredJsonError, SurfaceCall, SurfaceCallError,
+    TypedShellCodec, TypedShellError,
 };
 use harness::types::{FileId, FileRef, FileSnapshot, RelativePath, Revision, TestId, TestRef};
 
@@ -108,6 +109,18 @@ where
     model.generate(context, constraint)
 }
 
+fn surface_call(name: &str, arguments_json: &str) -> ModelOutput {
+    ModelOutput {
+        emission: ModelEmission::Call(SurfaceCall {
+            name: String::from(name),
+            arguments_json: String::from(arguments_json),
+            call_id: None,
+        }),
+        usage: None,
+        timing: None,
+    }
+}
+
 #[test]
 fn constraint_mode_is_owned_by_the_compiler_not_the_profile() {
     let profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
@@ -142,6 +155,101 @@ fn unconstrained_compilation_retains_the_exact_defensive_surface() {
             .expect("valid output should lower through the defensive surface"),
         Action::Read(Read::new(file))
     );
+}
+
+#[test]
+fn provider_calls_lower_human_labels_through_the_exact_turn_surface() {
+    let (contract, file, test, revision) = structured_json_contract();
+    let selected_profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
+    let mut compiler = UnconstrainedCompiler::new();
+    let compiled = compiler
+        .compile(&selected_profile, &contract)
+        .expect("the unconstrained compiler should retain the turn surface");
+    let cases = [
+        (
+            surface_call("read", r#"{"file":"src/retry.rs"}"#),
+            Action::Read(Read::new(file)),
+        ),
+        (
+            surface_call("search", r#"{"query":"retry"}"#),
+            Action::Search(Search::new("retry")),
+        ),
+        (
+            surface_call(
+                "edit",
+                r#"{"file":"src/retry.rs","base_revision":"rev_42","search":"false","replacement":"true"}"#,
+            ),
+            Action::Edit(Edit::new(file, revision, "false", "true")),
+        ),
+        (
+            surface_call("run_tests", r#"{"tests":["tests/retry.rs::retry_passes"]}"#),
+            Action::RunTests(RunTests::new(vec![test])),
+        ),
+        (
+            surface_call(
+                "finish",
+                r#"{"status":"fixed","summary":"Retry is fixed."}"#,
+            ),
+            Action::Finish(Finish::new(FinishStatus::Fixed, "Retry is fixed.")),
+        ),
+    ];
+
+    for (output, expected) in cases {
+        assert_eq!(compiled.surface().lower_output(&output), Ok(expected));
+    }
+}
+
+#[test]
+fn provider_call_labels_cannot_mint_authoritative_references() {
+    let (contract, _file, _test, _revision) = structured_json_contract();
+    let selected_profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
+    let mut compiler = UnconstrainedCompiler::new();
+    let compiled = compiler
+        .compile(&selected_profile, &contract)
+        .expect("the unconstrained compiler should retain the turn surface");
+    let output = surface_call("read", r#"{"file":"src/missing.rs"}"#);
+
+    assert_eq!(
+        compiled.surface().lower_output(&output),
+        Err(ModelSurfaceError::SurfaceCall {
+            error: SurfaceCallError::UnknownFileLabel {
+                label: String::from("src/missing.rs"),
+            },
+        })
+    );
+}
+
+#[test]
+fn provider_calls_reject_unknown_actions_and_malformed_arguments() {
+    let (contract, _file, _test, _revision) = structured_json_contract();
+    let selected_profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
+    let mut compiler = UnconstrainedCompiler::new();
+    let compiled = compiler
+        .compile(&selected_profile, &contract)
+        .expect("the unconstrained compiler should retain the turn surface");
+
+    assert_eq!(
+        compiled
+            .surface()
+            .lower_output(&surface_call("delete", r#"{"file":"src/retry.rs"}"#)),
+        Err(ModelSurfaceError::SurfaceCall {
+            error: SurfaceCallError::UnknownAction {
+                name: String::from("delete"),
+            },
+        })
+    );
+    let error = compiled
+        .surface()
+        .lower_output(&surface_call("read", r#"{"file":7}"#))
+        .expect_err("the provider argument types must remain structural");
+    let ModelSurfaceError::SurfaceCall { error } = error else {
+        panic!("provider-call failures must retain their boundary")
+    };
+    let SurfaceCallError::MalformedArguments { action, message } = error else {
+        panic!("the invalid argument JSON should be reported as malformed")
+    };
+    assert_eq!(action, "read");
+    assert!(!message.is_empty());
 }
 
 #[test]
@@ -214,6 +322,9 @@ fn unconstrained_output_still_receives_syntax_and_runtime_domain_validation() {
         },
         ModelSurfaceError::TypedShell { error: _error } => {
             panic!("structured input must not produce a typed-shell error")
+        }
+        ModelSurfaceError::SurfaceCall { error: _error } => {
+            panic!("structured text must not produce a provider-call error")
         }
         ModelSurfaceError::PresentationMismatch {
             action_kind: _action_kind,

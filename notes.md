@@ -1750,3 +1750,246 @@ The three modes are now honest, traceable run conditions, but they are not yet
 a three-way decoding ablation. Only the unconstrained condition can execute.
 Static and dynamic comparisons become meaningful after one real model/decoder
 adapter consumes the corresponding compiler artifacts.
+
+## Phase D plan — OpenAI-compatible model adapter
+
+### Decision
+
+Implement one synchronous `OpenAiChatCompletionsModel` against an
+OpenAI-compatible API base URL, appending the standard `/chat/completions`
+operation.
+
+OpenAI recommends the Responses API for new OpenAI-native projects. This first
+adapter deliberately uses Chat Completions because the experiment also needs to
+run against local and hosted OpenAI-compatible servers. Chat Completions is the
+smallest widely implemented common transport. A Responses adapter should be a
+separate concrete adapter rather than a protocol switch hidden inside this one.
+
+The implementation will follow the current official request/response schema:
+
+- https://api.openai.com/v1/chat/completions
+- https://developers.openai.com/api/docs/guides/function-calling
+
+No live API key or remote request is required for this phase. Authentication is
+optional runtime configuration, and all tests use a local fake HTTP server.
+
+### Behavior that must remain unchanged
+
+- `Model<Constraint>::generate` produces one `ModelGeneration` per turn.
+- production model adapters return `ModelGeneration::Output`, never the
+  test-only `Canonical` variant;
+- the adapter does not deserialize provider text into `Action`, consult
+  `KnowledgeState`, lower output, validate the `ActionContract`, or execute
+  side effects;
+- the harness lowers exact output through the exact-turn
+  `CompiledModelSurface`, checks the independent semantic contract, and then
+  dispatches through the executor;
+- raw output that contains a hallucinated reference remains raw output until
+  the surface rejects it;
+- one model failure remains one typed `TraceOutcome::ModelFailure` with no
+  executor dispatch.
+
+### Smallest stable interface
+
+Add a provider-neutral raw call plus a concrete adapter and configuration in
+the existing `src/model.rs`:
+
+```text
+ModelEmission::{Text, Call}
+SurfaceCall
+OpenAiChatCompletionsModel
+OpenAiChatCompletionsConfig
+BearerToken
+ModelTiming
+```
+
+`SurfaceCall` preserves the provider-emitted function name, exact argument JSON
+string, and optional provider call ID. It is not a canonical `Action` and it
+cannot mint typed references. `CompiledModelSurface::lower_output` owns both
+text lowering and call lowering against its exact-turn contract.
+
+`OpenAiChatCompletionsConfig` owns private, validated values for:
+
+- the API base URL resolved once to the complete Chat Completions endpoint;
+- the non-empty model identifier;
+- an explicit optional system prompt;
+- an optional bearer token supplied by the caller;
+- a bounded request timeout and response-body limit.
+
+`BearerToken` has a redacted `Debug` implementation. The adapter does not read
+environment variables, log authorization headers, or include credentials in
+errors. It performs no automatic retries, redirects, streaming, provider
+registry lookup, organization/project routing, or cloud fallback.
+
+The adapter implements only:
+
+```text
+Model<UnconstrainedConstraint>
+```
+
+Do not use a blanket `Model<C: CompiledConstraint>` implementation. Such an
+implementation would silently ignore future static or dynamic compiler payloads
+and prevent later specialized implementations from owning their real decoder
+transport.
+
+The request contains:
+
+- the configured model;
+- at most one explicit system message;
+- one user message containing `ModelContext::render()`;
+- `n = 1` and non-streaming output;
+- five provider-native function definitions using human-readable path and test
+  labels;
+- `tool_choice = required`, `parallel_tool_calls = false`, and broad static
+  argument schemas;
+- no prompt-emulated runtime domains or current file/test enum values.
+
+The first adapter supports the structured action profile and requires exactly
+one provider-native function call. It rejects the hybrid profile before network
+access. Guessing a presentation from text prefixes would move ambiguous profile
+interpretation into the provider adapter.
+
+On success, the adapter preserves the exact function name and argument JSON as
+`ModelEmission::Call(SurfaceCall)`. It maps provider `prompt_tokens` and
+`completion_tokens` to `ModelUsage` and records request wall time as optional
+`ModelTiming`. Timing and provider call IDs are observational metadata and
+cannot affect action lowering.
+
+The exact-turn surface resolves human labels while lowering:
+
+```text
+SurfaceCall { name: "read", arguments: { file: "src/retry.rs" } }
+    -> exact label lookup in the compiled ActionContract
+    -> Action::Read(Read { file: FileRef(7) })
+```
+
+Unknown and ambiguous labels remain typed lowering failures. The OpenAI adapter
+does not consult the contract or synthesize opaque `file_7`/`test_3` values.
+
+### Typed failures
+
+Extend `ModelError` with owned, cloneable, equality-comparable variants rather
+than exposing an HTTP-client error type:
+
+- invalid endpoint/model/token configuration;
+- unsupported action surface;
+- transport failure;
+- non-success HTTP status with a bounded remote error/body summary and optional
+  request ID;
+- oversized response;
+- malformed JSON response;
+- missing or multiple choices;
+- missing, multiple, or mixed executable calls;
+- incomplete output such as length, content-filter, refusal, or tool-call
+  responses without exactly one call.
+
+Errors must never include the bearer token. Non-success and malformed bodies
+are bounded before entering a trace.
+
+### Transport
+
+Add `ureq` with JSON support. It matches the existing synchronous `Model` trait,
+uses a reusable agent, and avoids adding an async runtime solely for one HTTP
+request. Configure it to preserve non-success response bodies for typed errors,
+disable redirects, and enforce explicit time and body limits.
+
+The tradeoff is deliberate: synchronous generation keeps the current harness
+simple, but blocks the calling thread. Revisit async only after a concrete
+parallel or streaming requirement exists.
+
+### Tests first
+
+Use a small `std::net::TcpListener` fake server in existing Rust test files; do
+not add a mock-server framework or make a remote request.
+
+Transport tests must cover:
+
+1. exact request path, method, content type, model, messages, and rendered
+   context;
+2. optional bearer authentication without exposing the token through `Debug`;
+3. exact function name/argument/call-ID preservation plus usage and timing
+   mapping;
+4. unknown response fields accepted for compatible servers;
+5. hybrid profile rejection before network access;
+6. refused connection and timeout as transport failures;
+7. `401`, `429`, and `500` responses with bounded remote errors and request ID;
+8. malformed JSON, zero/multiple choices, zero/multiple calls, mixed text and
+   call output, incomplete finish reasons, and oversized bodies;
+9. invalid configuration rejected before request dispatch.
+
+Add one harness-level fake-endpoint test proving:
+
+```text
+HTTP function call
+    -> ModelGeneration::Output
+    -> exact-turn surface lowering
+    -> independent contract validation
+    -> typed executor observation
+```
+
+Add a second harness-level case where valid HTTP contains a well-formed call
+with an unknown path. It must become a lowering failure rather than an adapter,
+contract, or executor failure.
+
+### One vanilla/dynamic path
+
+Do not synthesize tagged JSON from OpenAI `tool_calls` and claim it is exact raw
+model text. Both vanilla and dynamic runs use the same provider-neutral call
+and exact-turn lowering path:
+
+```text
+ActionContract
+    -> CompiledModelSurface + optional decoder constraint
+    -> model-facing function definitions
+    -> SurfaceCall
+    -> exact-turn label resolution
+    -> canonical Action
+    -> executor
+```
+
+The vanilla condition exposes broad string schemas and rejects invalid labels
+after generation. The dynamic condition compiles the same human-readable label
+domains into generation-time constraints. No second semantic action or
+execution path is introduced.
+
+### Verification
+
+Run focused adapter and harness tests first, then:
+
+```text
+cargo +stable fmt --all -- --check
+RUSTFLAGS='-D warnings' cargo +stable check --all-targets --locked
+cargo +stable test --all-targets --locked
+cargo +stable test --doc --locked
+RUSTFLAGS='-D warnings' cargo +stable clippy --all-targets --all-features --locked -- -D warnings
+RUSTFLAGS='-D warnings' cargo +stable doc --no-deps --locked
+rust-analyzer diagnostics .
+rust-analyzer analysis-stats .
+uv run pytest
+uv run pre-commit run --all-files
+```
+
+The Claude Code planning check was attempted and returned no usable response.
+Three independent repository reviews agreed on preserving transport-only model
+ownership, exact raw output, harness-owned lowering, local fake-server tests,
+and a synchronous Chat Completions baseline.
+
+### Phase D implementation checkpoint
+
+Implemented the provider-neutral `ModelEmission::{Text, Call}` boundary,
+exact-turn `SurfaceCall` lowering, the synchronous OpenAI-compatible adapter,
+bounded typed failures, optional redacted bearer authentication, request usage
+and timing capture, fake HTTP tests, and harness-level reference-safety tests.
+
+The live baseline passed through the real harness using:
+
+```text
+base URL: http://127.0.0.1:8080/v1
+model: mlx-community/Qwen3.8-27B-4bit
+```
+
+The model selected `read("src/model.rs")`; the compiled turn surface resolved
+the path to the existing `FileRef`, and the executor returned a typed
+`ReadResult`. The vanilla adapter exposes broad schemas, while future static
+and dynamic compilers can constrain the same surface labels without adding a
+second model, action, lowering, or execution path.
