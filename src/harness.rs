@@ -5,7 +5,7 @@ use std::fmt;
 use std::mem;
 
 use crate::actions::{Action, Finish};
-use crate::compiler::{CompiledConstraint, CompilerError, ConstraintCompiler};
+use crate::compiler::{CompiledConstraint, CompilerError, ConstraintCompiler, ConstraintMode};
 use crate::context::{ContextObservation, ModelContext, project_context};
 use crate::contract::{ActionContract, build_action_contract};
 use crate::executor::{ExecutionError, Executor};
@@ -74,9 +74,14 @@ pub enum ActionOutcome {
     ExecutionError(ExecutionError),
 }
 
-/// Classifies every post-compilation model-turn outcome.
+/// Classifies every projected turn outcome, including compilation failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TraceOutcome {
+    /// Records a requested generation constraint mode that could not compile.
+    CompilerFailure {
+        /// Stores the typed compiler failure.
+        error: CompilerError,
+    },
     /// Records a model adapter failure before any output was available.
     ModelFailure {
         /// Stores the typed adapter failure.
@@ -114,13 +119,15 @@ pub struct TraceEntry {
     pub iteration: usize,
     /// Stores the resolved model-facing ABI used to compile this turn.
     pub profile: ModelProfile,
+    /// Stores the generation constraint condition requested for this turn.
+    pub constraint_mode: ConstraintMode,
     /// Stores the ambient workspace identity used to project this turn.
     pub workspace_id_before: Option<WorkspaceId>,
     /// Stores the ambient workspace revision used to derive the contract.
     pub workspace_revision_before: Option<WorkspaceRevision>,
     /// Stores a deterministic digest of the model-visible projection.
     pub context_digest: String,
-    /// Stores the exact typed projection supplied to the model.
+    /// Stores the exact typed projection prepared for this compilation attempt.
     pub context: ModelContext,
     /// Stores the independently derived semantic action contract.
     pub contract: ActionContract,
@@ -146,6 +153,7 @@ fn context_observations<'a>(
             break;
         }
         match &entry.outcome {
+            TraceOutcome::CompilerFailure { error: _error } => {}
             TraceOutcome::ModelFailure { error: _error } => {}
             TraceOutcome::LoweringFailure {
                 output: _output,
@@ -309,7 +317,7 @@ impl<W, M, C> AgentHarness<W, M, C> {
         &self.profile
     }
 
-    /// Returns structured entries for every completed model-generation attempt.
+    /// Returns structured entries for every completed projection and compilation attempt.
     #[must_use]
     pub fn trace(&self) -> &[TraceEntry] {
         &self.trace
@@ -341,7 +349,6 @@ where
         );
         let context = project_context(task, &self.knowledge, &history, self.profile.context());
         let contract = build_action_contract(&self.knowledge);
-        let compiled = self.compiler.compile(&self.profile, &contract)?;
         let iteration = self.trace.len() + 1;
         let workspace_revision_before = self.knowledge.workspace_revision.clone();
         let rendered_context = context.render();
@@ -349,12 +356,56 @@ where
             "blake3:{}",
             blake3::hash(rendered_context.as_bytes()).to_hex()
         );
+        let constraint_mode = self.compiler.mode();
+        let compiled = match self.compiler.compile(&self.profile, &contract) {
+            Ok(compiled) => compiled,
+            Err(error) => {
+                self.trace.push(TraceEntry {
+                    iteration,
+                    profile: self.profile.clone(),
+                    constraint_mode,
+                    workspace_id_before,
+                    workspace_revision_before: workspace_revision_before.clone(),
+                    context_digest,
+                    context,
+                    contract,
+                    outcome: TraceOutcome::CompilerFailure {
+                        error: error.clone(),
+                    },
+                    workspace_revision_after: workspace_revision_before,
+                });
+                return Err(HarnessError::Compiler(error));
+            }
+        };
+        let compiled_mode = compiled.mode();
+        if compiled_mode != constraint_mode {
+            let error = CompilerError::ModeMismatch {
+                requested: constraint_mode,
+                compiled: compiled_mode,
+            };
+            self.trace.push(TraceEntry {
+                iteration,
+                profile: self.profile.clone(),
+                constraint_mode,
+                workspace_id_before,
+                workspace_revision_before: workspace_revision_before.clone(),
+                context_digest,
+                context,
+                contract,
+                outcome: TraceOutcome::CompilerFailure {
+                    error: error.clone(),
+                },
+                workspace_revision_after: workspace_revision_before,
+            });
+            return Err(HarnessError::Compiler(error));
+        }
         let generation = match self.model.generate(&context, &compiled) {
             Ok(generation) => generation,
             Err(error) => {
                 self.trace.push(TraceEntry {
                     iteration,
                     profile: self.profile.clone(),
+                    constraint_mode,
                     workspace_id_before,
                     workspace_revision_before: workspace_revision_before.clone(),
                     context_digest,
@@ -379,6 +430,7 @@ where
                         self.trace.push(TraceEntry {
                             iteration,
                             profile: self.profile.clone(),
+                            constraint_mode,
                             workspace_id_before,
                             workspace_revision_before: workspace_revision_before.clone(),
                             context_digest,
@@ -403,6 +455,7 @@ where
             self.trace.push(TraceEntry {
                 iteration,
                 profile: self.profile.clone(),
+                constraint_mode,
                 workspace_id_before,
                 workspace_revision_before: workspace_revision_before.clone(),
                 context_digest,
@@ -422,6 +475,7 @@ where
                 self.trace.push(TraceEntry {
                     iteration,
                     profile: self.profile.clone(),
+                    constraint_mode,
                     workspace_id_before,
                     workspace_revision_before: workspace_revision_before.clone(),
                     context_digest,
@@ -447,6 +501,7 @@ where
                 self.trace.push(TraceEntry {
                     iteration,
                     profile: self.profile.clone(),
+                    constraint_mode,
                     workspace_id_before,
                     workspace_revision_before: workspace_revision_before.clone(),
                     context_digest,
@@ -466,6 +521,7 @@ where
         self.trace.push(TraceEntry {
             iteration,
             profile: self.profile.clone(),
+            constraint_mode,
             workspace_id_before,
             workspace_revision_before,
             context_digest,

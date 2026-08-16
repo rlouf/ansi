@@ -4,7 +4,8 @@ use std::rc::Rc;
 
 use harness::actions::{Action, ActionKind, Edit, Finish, FinishStatus, Read};
 use harness::compiler::{
-    CompilerError, ConstraintCompiler, TestingConstraint, TestingConstraintCompiler,
+    CompilerError, ConstraintCompiler, ConstraintMode, DotTxtConstraintCompiler,
+    StaticSchemaCompiler, TestingConstraint, TestingConstraintCompiler,
 };
 use harness::context::{ContextConfig, ObservationFormat, WorkspaceView};
 use harness::contract::ActionContract;
@@ -138,6 +139,34 @@ struct FailOnSecondCompile {
     calls: usize,
 }
 
+struct MismatchedCompiler {
+    inner: TestingConstraintCompiler,
+}
+
+impl MismatchedCompiler {
+    fn new() -> Self {
+        Self {
+            inner: TestingConstraintCompiler::new(),
+        }
+    }
+}
+
+impl ConstraintCompiler for MismatchedCompiler {
+    type Compiled = TestingConstraint;
+
+    fn mode(&self) -> ConstraintMode {
+        ConstraintMode::Static
+    }
+
+    fn compile(
+        &mut self,
+        profile: &ModelProfile,
+        contract: &ActionContract,
+    ) -> Result<Self::Compiled, CompilerError> {
+        self.inner.compile(profile, contract)
+    }
+}
+
 impl FailOnSecondCompile {
     fn new() -> Self {
         Self {
@@ -149,6 +178,10 @@ impl FailOnSecondCompile {
 
 impl ConstraintCompiler for FailOnSecondCompile {
     type Compiled = TestingConstraint;
+
+    fn mode(&self) -> ConstraintMode {
+        ConstraintMode::Unconstrained
+    }
 
     fn compile(
         &mut self,
@@ -261,6 +294,113 @@ fn workspace() -> InMemoryWorkspace {
 
 fn profile(name: &str, action_surface: ActionSurfaceProfile) -> ModelProfile {
     ModelProfile::new(ProfileIdentity::new(name), action_surface)
+}
+
+fn assert_unsupported_compiler_is_traced<C>(
+    compiler: C,
+    expected_mode: ConstraintMode,
+    expected_integration: &'static str,
+) -> TraceEntry
+where
+    C: ConstraintCompiler,
+{
+    let workspace = workspace();
+    let source = workspace
+        .file_ref("src/retry.rs")
+        .expect("the seeded source should have a reference");
+    let selected_profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
+    let model = ScriptedModel::new(vec![Action::Read(Read::new(source))]);
+    let mut harness = AgentHarness::new(workspace, model, compiler, selected_profile.clone());
+
+    let error = harness
+        .step("Inspect retry behavior.")
+        .expect_err("an unavailable compiler mode should fail before generation");
+    let expected_error = CompilerError::Unsupported {
+        integration: expected_integration,
+    };
+
+    assert_eq!(error, HarnessError::Compiler(expected_error.clone()));
+    assert_eq!(harness.trace().len(), 1);
+    assert!(harness.model().contexts().is_empty());
+    assert!(harness.knowledge().file_snapshots.is_empty());
+    let entry = harness.trace()[0].clone();
+    assert_eq!(entry.constraint_mode, expected_mode);
+    assert_eq!(entry.profile, selected_profile);
+    assert!(entry.workspace_id_before.is_some());
+    assert!(entry.workspace_revision_before.is_some());
+    assert_eq!(
+        entry.workspace_revision_after,
+        entry.workspace_revision_before
+    );
+    assert_eq!(
+        entry.outcome,
+        TraceOutcome::CompilerFailure {
+            error: expected_error,
+        }
+    );
+    entry
+}
+
+#[test]
+fn unsupported_compiler_modes_are_traced_before_model_or_executor_dispatch() {
+    let static_entry = assert_unsupported_compiler_is_traced(
+        StaticSchemaCompiler::new(),
+        ConstraintMode::Static,
+        "static schema constraint compiler",
+    );
+    let dynamic_entry = assert_unsupported_compiler_is_traced(
+        DotTxtConstraintCompiler::new(),
+        ConstraintMode::Dynamic,
+        ".txt constraint compiler",
+    );
+
+    assert_eq!(static_entry.profile, dynamic_entry.profile);
+    assert_eq!(static_entry.context, dynamic_entry.context);
+    assert_eq!(static_entry.context_digest, dynamic_entry.context_digest);
+    assert_eq!(static_entry.contract, dynamic_entry.contract);
+    assert_eq!(
+        static_entry.workspace_id_before,
+        dynamic_entry.workspace_id_before
+    );
+    assert_eq!(
+        static_entry.workspace_revision_before,
+        dynamic_entry.workspace_revision_before
+    );
+    assert_ne!(static_entry.constraint_mode, dynamic_entry.constraint_mode);
+    assert_ne!(static_entry.outcome, dynamic_entry.outcome);
+}
+
+#[test]
+fn compiler_mode_mismatch_is_traced_before_model_or_executor_dispatch() {
+    let workspace = workspace();
+    let source = workspace
+        .file_ref("src/retry.rs")
+        .expect("the seeded source should have a reference");
+    let model = ScriptedModel::new(vec![Action::Read(Read::new(source))]);
+    let mut harness = AgentHarness::new(
+        workspace,
+        model,
+        MismatchedCompiler::new(),
+        profile("generic-tools", ActionSurfaceProfile::StructuredJson),
+    );
+
+    let error = harness
+        .step("Inspect retry behavior.")
+        .expect_err("a compiler must not mislabel its applied generation mode");
+    let expected = CompilerError::ModeMismatch {
+        requested: ConstraintMode::Static,
+        compiled: ConstraintMode::Unconstrained,
+    };
+
+    assert_eq!(error, HarnessError::Compiler(expected.clone()));
+    assert!(harness.model().contexts().is_empty());
+    assert!(harness.knowledge().file_snapshots.is_empty());
+    assert_eq!(harness.trace().len(), 1);
+    assert_eq!(harness.trace()[0].constraint_mode, ConstraintMode::Static);
+    assert_eq!(
+        harness.trace()[0].outcome,
+        TraceOutcome::CompilerFailure { error: expected }
+    );
 }
 
 #[test]
@@ -772,7 +912,7 @@ fn structured_profile_shell_read_is_rejected_before_executor_dispatch() {
 }
 
 #[test]
-fn untraced_workspace_transition_does_not_resurrect_older_history() {
+fn compiler_failure_workspace_transition_does_not_resurrect_older_history() {
     let inner = workspace();
     let source = inner
         .file_ref("src/retry.rs")
@@ -822,9 +962,24 @@ fn untraced_workspace_transition_does_not_resurrect_older_history() {
         harness::harness::StepOutcome::Finished(finish)
     );
 
-    assert_eq!(harness.trace().len(), 2);
+    assert_eq!(harness.trace().len(), 3);
     assert_eq!(harness.model().contexts().len(), 2);
     let recovered_context = harness.model().contexts()[1].render();
     assert!(!recovered_context.contains("pub fn retry() -> bool { false }"));
     assert!(!recovered_context.contains("Recent observations:"));
+    assert_eq!(harness.trace()[0].iteration, 1);
+    assert_eq!(harness.trace()[1].iteration, 2);
+    assert_eq!(harness.trace()[2].iteration, 3);
+    assert_eq!(
+        harness.trace()[1].workspace_id_before,
+        Some(WorkspaceId::new("workspace-b"))
+    );
+    assert_eq!(
+        harness.trace()[1].outcome,
+        TraceOutcome::CompilerFailure {
+            error: CompilerError::Unsupported {
+                integration: "simulated second-turn failure",
+            },
+        }
+    );
 }

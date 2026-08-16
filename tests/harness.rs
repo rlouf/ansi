@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use harness::actions::{Action, Edit, Finish, FinishStatus, Read, RunTests};
-use harness::compiler::{TestingConstraint, TestingConstraintCompiler};
+use harness::compiler::{
+    ConstraintMode, TestingConstraint, TestingConstraintCompiler, UnconstrainedCompiler,
+};
 use harness::context::{ContextConfig, ModelContext, ObservationFormat, WorkspaceView};
 use harness::harness::{
     ActionOutcome, ActionSelection, AgentHarness, StepOutcome, TraceEntry, TraceOutcome,
@@ -261,7 +263,7 @@ fn step_performs_exactly_one_model_action() {
     let mut harness = AgentHarness::new(
         workspace,
         model,
-        TestingConstraintCompiler::new(),
+        UnconstrainedCompiler::new(),
         profile("generic-tools", ActionSurfaceProfile::StructuredJson),
     );
 
@@ -271,6 +273,10 @@ fn step_performs_exactly_one_model_action() {
 
     assert_eq!(first, StepOutcome::Continue);
     assert_eq!(harness.trace().len(), 1);
+    assert_eq!(
+        harness.trace()[0].constraint_mode,
+        ConstraintMode::Unconstrained
+    );
     assert_eq!(harness.model().contexts().len(), 1);
     assert_eq!(harness.trace()[0].context, harness.model().contexts()[0]);
     assert_eq!(
@@ -288,6 +294,10 @@ fn step_performs_exactly_one_model_action() {
 
     assert_eq!(second, StepOutcome::Finished(finish));
     assert_eq!(harness.trace().len(), 2);
+    assert_eq!(
+        harness.trace()[1].constraint_mode,
+        ConstraintMode::Unconstrained
+    );
     assert_eq!(harness.model().contexts().len(), 2);
     assert_eq!(harness.trace()[1].context, harness.model().contexts()[1]);
     assert_eq!(

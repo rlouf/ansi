@@ -1615,7 +1615,9 @@ enum ConstraintMode {
 ```
 
 - `UnconstrainedCompiler` exposes the selected surface without runtime-domain token constraints; defensive lowering and executor checks still apply.
-- `StaticSchemaCompiler` constrains only the stable action syntax/types.
+- `StaticSchemaCompiler` represents the static-syntax condition but must return
+  a typed unsupported error until a real decoder/schema transport can enforce
+  the stable action syntax and argument types.
 - `DotTxtCompiler` compiles live file/test/revision/substring domains when the real API is known.
 
 Do not let compilers own knowledge, context, profiles, execution, or observation rendering. They receive an already instantiated surface/contract and return the model-consumable compiled artifact.
@@ -1729,3 +1731,22 @@ Implemented the approved typed-context and observation-rendering slice:
 - structured and native-like rendering cover every executor observation variant, while rendered text is never reduced back into authoritative knowledge.
 
 Deliberately deferred: arbitrary block transforms, system/prompt blocks, provider roles, per-observation token budgets, summarization, generic conversation history, profile files, and persistent trajectories. Phase C is the next planned slice: represent unconstrained, static-schema, and knowledge-derived dynamic compiler conditions without changing semantic contracts or executor checks.
+
+## Phase C implementation checkpoint
+
+Implemented the experimental compiler-mode boundary without claiming an
+unavailable decoder integration:
+
+- `ConstraintMode::{Unconstrained, Static, Dynamic}` belongs to compilers and compiled artifacts, not model profiles;
+- `UnconstrainedCompiler` is a real baseline that supplies no generation-time constraint while retaining the exact-turn surface for defensive lowering;
+- `TestingConstraintCompiler` self-identifies as unconstrained and remains the deterministic history-preserving test seam;
+- `StaticSchemaCompiler` and `DotTxtConstraintCompiler` are distinct typed unsupported boundaries with uninhabited placeholder artifact types;
+- every successful compiled artifact reports its applied mode, and the harness rejects requested/compiled mode disagreement as `CompilerError::ModeMismatch`;
+- trace entries record the requested constraint mode and now include typed compiler failures before model or executor dispatch;
+- compiler-failure turns still participate in workspace chronology without contributing observation history;
+- every mode keeps the same independently derived `ActionContract`, defensive lowering, canonical-action validation, and executor race checks.
+
+The three modes are now honest, traceable run conditions, but they are not yet
+a three-way decoding ablation. Only the unconstrained condition can execute.
+Static and dynamic comparisons become meaningful after one real model/decoder
+adapter consumes the corresponding compiler artifacts.

@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 
 use harness::actions::{Action, ActionKind, Edit, Finish, FinishStatus, Read, RunTests, Search};
 use harness::compiler::{
-    CompilerError, ConstraintCompiler, DotTxtConstraintCompiler, TestingConstraint,
-    TestingConstraintCompiler,
+    CompiledConstraint, CompilerError, ConstraintCompiler, ConstraintMode,
+    DotTxtConstraintCompiler, StaticSchemaCompiler, TestingConstraint, TestingConstraintCompiler,
+    UnconstrainedCompiler,
 };
 use harness::context::{ContextConfig, ModelContext, project_context};
 use harness::contract::{ActionContract, EditFileDomain};
@@ -105,6 +106,121 @@ where
     M: Model<TestingConstraint>,
 {
     model.generate(context, constraint)
+}
+
+#[test]
+fn constraint_mode_is_owned_by_the_compiler_not_the_profile() {
+    let profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
+    let unconstrained = UnconstrainedCompiler::new();
+    let static_schema = StaticSchemaCompiler::new();
+    let dynamic = DotTxtConstraintCompiler::new();
+
+    assert_eq!(unconstrained.mode(), ConstraintMode::Unconstrained);
+    assert_eq!(static_schema.mode(), ConstraintMode::Static);
+    assert_eq!(dynamic.mode(), ConstraintMode::Dynamic);
+    assert_eq!(profile.identity().as_str(), "generic-tools");
+}
+
+#[test]
+fn unconstrained_compilation_retains_the_exact_defensive_surface() {
+    let (contract, file, _test, _revision) = structured_json_contract();
+    let profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
+    let mut compiler = UnconstrainedCompiler::new();
+
+    let compiled = compiler
+        .compile(&profile, &contract)
+        .expect("the no-generation-constraint baseline should resolve lowering");
+
+    assert_eq!(compiled.mode(), ConstraintMode::Unconstrained);
+    assert_eq!(compiled.surface().profile(), &profile);
+    assert_eq!(compiled.surface().contract(), &contract);
+    let output = r#"{"tool":"read","arguments":{"file":"file_7"}}"#;
+    assert_eq!(
+        compiled
+            .surface()
+            .lower(ActionPresentation::StructuredJson, output)
+            .expect("valid output should lower through the defensive surface"),
+        Action::Read(Read::new(file))
+    );
+}
+
+#[test]
+fn unsupported_constraint_modes_fail_without_emulating_generation_constraints() {
+    let (contract, _file, _test, _revision) = structured_json_contract();
+    let profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
+    let mut static_schema = StaticSchemaCompiler::new();
+    let mut dynamic = DotTxtConstraintCompiler::new();
+
+    assert_eq!(
+        static_schema
+            .compile(&profile, &contract)
+            .expect_err("static syntax constraints require a real decoder integration"),
+        CompilerError::Unsupported {
+            integration: "static schema constraint compiler",
+        }
+    );
+    assert_eq!(
+        dynamic
+            .compile(&profile, &contract)
+            .expect_err("dynamic domains require the real .txt compiler"),
+        CompilerError::Unsupported {
+            integration: ".txt constraint compiler",
+        }
+    );
+}
+
+#[test]
+fn unconstrained_output_still_receives_syntax_and_runtime_domain_validation() {
+    let (contract, _file, _test, _revision) = structured_json_contract();
+    let profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
+    let mut compiler = UnconstrainedCompiler::new();
+    let compiled = compiler
+        .compile(&profile, &contract)
+        .expect("the unconstrained baseline should resolve lowering");
+
+    let unknown = FileRef::new(FileId::new(999));
+    let error = compiled
+        .surface()
+        .lower(
+            ActionPresentation::StructuredJson,
+            r#"{"tool":"read","arguments":{"file":"file_999"}}"#,
+        )
+        .expect_err("unknown references must fail defensive lowering");
+    assert_eq!(
+        error,
+        ModelSurfaceError::StructuredJson {
+            error: StructuredJsonError::ContractViolation {
+                action: Action::Read(Read::new(unknown)),
+            },
+        }
+    );
+
+    let error = compiled
+        .surface()
+        .lower(ActionPresentation::StructuredJson, "not-json")
+        .expect_err("malformed output must remain a syntax failure");
+    match error {
+        ModelSurfaceError::StructuredJson { error } => match error {
+            StructuredJsonError::MalformedJson { message } => assert!(!message.is_empty()),
+            StructuredJsonError::SerializationFailed { message: _message } => {
+                panic!("malformed input must not be a serialization failure")
+            }
+            StructuredJsonError::NonCanonicalJson => {
+                panic!("malformed input must not reach canonicalization")
+            }
+            StructuredJsonError::ContractViolation { action: _action } => {
+                panic!("malformed input must not reach contract validation")
+            }
+        },
+        ModelSurfaceError::TypedShell { error: _error } => {
+            panic!("structured input must not produce a typed-shell error")
+        }
+        ModelSurfaceError::PresentationMismatch {
+            action_kind: _action_kind,
+            expected: _expected,
+            actual: _actual,
+        } => panic!("structured input must not produce a presentation mismatch"),
+    }
 }
 
 #[test]

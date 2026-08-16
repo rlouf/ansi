@@ -1,238 +1,219 @@
 # harness
 
-`harness` is a Rust bootstrap coding-agent runtime for experimenting with one
-idea: the runtime keeps authoritative, typed knowledge of the world while the
-model sees only a deliberately lossy projection of that knowledge.
+`harness` is a small Rust runtime for testing one coding-agent idea:
 
-This is not a complete coding agent. It is the smallest implementation that
-makes the semantic boundaries executable and testable. There is intentionally
-no TUI yet.
+> The runtime should keep authoritative, typed knowledge of the workspace. The
+> model should see only the smaller view it needs for reasoning. The same
+> knowledge should determine which actions are valid on each turn.
+
+The model chooses one typed action. Only the executor can change the world.
+
+This is a research bootstrap, not a production coding agent. There is no real
+model adapter, token-level constraint integration, arbitrary shell, CLI, or TUI
+yet.
+
+## The problem we are testing
+
+A traditional agent harness often sends the model a fixed list of tools. Tool
+arguments are usually broad strings such as a path, test name, revision, or
+shell command. The model must remember which values are real and current.
+
+This harness keeps those facts in runtime state instead:
+
+| Model sees | Harness knows |
+| --- | --- |
+| A short repository summary | Every observed file reference and current revision |
+| A rendered read or test result | The exact typed snapshot or test result |
+| One model-facing action syntax | The complete set of valid actions for this turn |
+
+Prompt text is not authority. Mentioning `file_999` does not create a valid
+`FileRef`. Hiding a known path from the prompt does not remove that file from
+the valid read domain.
+
+## A concrete example
+
+```text
+Ambient workspace observation
+  knows src/retry.rs and tests/retry.rs exist
+  knows retry_passes is a real TestRef
+        ↓
+Read(src/retry.rs)
+  returns FileSnapshot(file_7, revision R1, content)
+        ↓
+Edit(file_7, base_revision R1, search "false", replacement "true")
+  is valid only while R1 is still current
+        ↓
+RunTests([retry_passes])
+  records passing evidence for workspace revision W2
+        ↓
+Finish(Fixed)
+  is valid because the passing evidence matches W2
+```
+
+The model does not need to spend a turn running `ls`. The contract also gives a
+constraint compiler the exact current revision and test identifiers it may
+allow. That generation-time enforcement is not integrated yet; today the
+harness rejects invalid values after generation. If the file changes before
+execution, the executor returns a typed stale-revision result. The harness then
+refreshes its knowledge and builds a new action contract.
+
+This is not a fixed `Read -> Edit -> Test -> Finish` workflow. The contract is
+rebuilt from preconditions. The model can read more files, search again, or run
+more tests whenever those actions remain valid.
 
 ## Architecture
 
 ```text
 Workspace
-    │ ambient WorkspaceObserved
-    ▼
-reduce_knowledge ───────────────► KnowledgeState
-                                      │
-                         ┌────────────┴────────────┐
-                         ▼                         ▼
-              ContextConfig + trace        build_action_contract
-                         │                         │
-                         ▼                         │
-                  project_context                   │
-                         │                         │
-                  ModelContext               ActionContract
-                    (lossy)               (complete domains)
-                                                   │
-                              ModelProfile + ConstraintCompiler
-                                                   │
-                                     compiled model surface
-                                                   │
-                         ┌─────────────────────────┘
-                         ▼
-                    Model adapter
-                         │ ModelGeneration
-                         ├── trusted canonical test action
-                         │
-                         └── raw presentation + text + usage
-                         ▼
-             harness-owned exact-turn lowering
-                         │ one canonical Action
-                         ▼
-                      Executor
-                         │ typed Observation
-                         └──────────────► reduce_knowledge
+   │ typed ambient and action observations
+   ▼
+KnowledgeState
+   ├── project_context(...) ──► ModelContext
+   │                             small, model-visible view
+   │
+   └── build_action_contract ─► ActionContract
+                                 complete valid domains
+                                        │
+                           model-facing surface + model
+                                        │ one canonical Action
+                                        ▼
+                                    Executor
+                                        │ typed Observation
+                                        └──────────────► KnowledgeState
 ```
 
-The model cannot create authority by mentioning a path, revision, or test in
-text. References become actionable only when a workspace observation has
-established them and the current `ActionContract` includes them.
+The important boundary is between `ModelContext` and `ActionContract`:
 
-`Action` and `Observation` form the canonical, model-independent internal DSL.
-A resolved `ModelProfile` owns an independent context policy and maps every
-`ActionKind` to exactly one implemented `ActionPresentation` while the semantic
-contract stays unchanged. Profiles never execute actions or redefine their
-semantics. Prompt and provider-specific result dimensions remain future
-experiments. See
-[the model-profile design](docs/typed-shell.md).
+- `ModelContext` is evidence presented to the model for reasoning. It is
+  deliberately incomplete.
+- `ActionContract` is derived independently from `KnowledgeState`. It contains
+  the exact values that are valid now.
+- `Action` and `Observation` are typed Rust values, not generic string output.
+- Every external effect passes through the executor and is checked again just
+  before execution.
 
-```text
-ActionContract + ModelProfile
-              │
-              ▼
-  exact-turn compiled surface
-              │
-              ▼
-  presentation + model text
-              │ lower with the same contract snapshot
-              ▼
-       canonical typed Action
-```
+The model produces exactly one canonical action per iteration.
 
-The two V0 profiles use this exhaustive mapping:
+## Model-facing action styles
 
-| Profile | Read | Search | Edit | RunTests | Finish |
-| --- | --- | --- | --- | --- | --- |
-| `StructuredJson` | JSON | JSON | JSON | JSON | JSON |
-| `HybridTypedShell` | shell | shell | JSON | shell | JSON |
+The internal action stays the same even when models prefer different syntax.
+Two in-memory profiles are implemented:
 
-Structured JSON is an experimental harness surface, not provider-native
-function calling.
+| Profile | Read, Search, RunTests | Edit, Finish |
+| --- | --- | --- |
+| `StructuredJson` | Tagged JSON | Tagged JSON |
+| `HybridTypedShell` | `cat`, `rg`, and `pytest`-shaped text | Tagged JSON |
 
-Rust defines the static action shape. The contract then refines the inhabitants
-of those types for each model turn:
+The typed-shell form is a small command-shaped language. It is not Bash and it
+never invokes a shell. Both profiles lower into the same `Action` enum and use
+the same executor.
 
-```text
-FileRef                         {file_1, file_7, ...}
-Revision for Edit(file_7)       one exact current revision
-Edit.search                     one unique non-empty snapshot substring
-TestRef                         discovered tests only
-Finish(Fixed)                   current-revision passing evidence required
-```
+Profiles also select how much workspace context is visible (`None`,
+`TopLevel`, or `Full`), how many recent typed observations are shown, and
+whether observations look like structured JSON or native command output.
+These choices cannot change the action contract.
 
-`FileId` and `TestId` are category-specific numeric newtypes. Their model-facing
-serde representation is opaque (`file_7`, `test_3`), so a filename, test name,
-or reference from another category cannot leak into a typed action by accident.
+## Generation constraint modes
 
-## Implemented
+The compiler mode is separate from the model profile:
 
-- A serde-tagged `Action` algebra for `Read`, `Search`, `Edit`, `RunTests`, and
+| Mode | Current status |
+| --- | --- |
+| `Unconstrained` | Implemented baseline. It applies no token-level constraint. Output still goes through exact-turn parsing, contract validation, and executor checks. |
+| `Static` | Explicit stub. It returns `Unsupported` until a real decoder can enforce stable syntax and argument types. |
+| `Dynamic` | Explicit .txt/dotlambda stub. It returns `Unsupported` until the real compiler API is integrated. |
+
+Every trace records the requested mode. Compiler failures are recorded before
+the model or executor runs. The harness also rejects a compiler artifact that
+reports a different mode from the one requested.
+
+`TestingConstraintCompiler` supports deterministic tests. It preserves the
+exact turn surface but does not constrain model logits.
+
+## What works today
+
+- Typed actions for `Read`, `Search`, revision-aware `Edit`, `RunTests`, and
   explicit `Finish`.
-- Typed observations and a deterministic reducer as the only promotion path
-  into `KnowledgeState`.
-- Current file/test/revision domains plus historical read snapshots and
-  revision-scoped test evidence.
-- A typed-block `ModelContext` projection with `None`, bounded `TopLevel`, and
-  `Full` workspace views plus explicit typed omission counts.
-- A bounded recent-observation window derived from the ordered trace rather
-  than reconstructed from authoritative maps. Typed observations render as
-  tagged JSON or deterministic native-like text without becoming authority;
-  ambient workspace observations are summarized rather than expanding hidden
-  file and test domains.
-- A semantic `ActionContract` rebuilt from authoritative state every turn.
-- A minimal resolved `ModelProfile` containing stable identity, a closed
-  `ContextConfig`, and an explicit `StructuredJson` or `HybridTypedShell`
-  action-surface choice.
-- A closed `ActionKind` discriminator and total per-profile
-  `ActionPresentation` mapping for every canonical action.
-- Profile-aware constraint compilation that owns the exact profile, semantic
-  contract, and codecs used for one turn.
-- Authoritative file-path and test-name labels in `ActionContract`, independent
-  from the bounded model context.
-- Unique exact-substring edit refinement and current-revision completion
-  gating.
-- A `TypedShellCodec` for canonical `cat FILE`, `rg QUERY`, and
-  `pytest TEST...` model output. It owns the exact turn contract, rejects
-  unknown or ambiguous labels, and never invokes a shell.
-- A `StructuredJsonCodec` for the canonical serde-tagged form of all five
-  actions, with exact-document and semantic-contract validation.
-- An exhaustive `CompiledModelSurface`: structured profiles own the JSON codec;
-  hybrid profiles own typed-shell and JSON codecs pinned to the same contract.
-  Its single lowering boundary decodes the explicitly selected presentation,
-  validates the action, and rejects profile/presentation mismatches.
-- A provider-neutral `ModelOutput` carrying exact text, explicit presentation,
-  and optional token usage. The harness lowers it through the compiled surface
-  for that same turn; model adapters do not own semantic interpretation.
-- An `InMemoryWorkspace` with stable references, ambient inventory, lazy reads
-  and search, edits, seeded test outcomes, and external mutation.
-- A `FilesystemWorkspace` with recursive UTF-8 inventory, stable opaque IDs,
-  BLAKE3 file/workspace revisions, lazy reads and search, explicit edit
-  allow-listing, and symlink/path checks.
-- An executor that rechecks live revisions before side effects and returns a
-  typed `StaleRevision` instead of silently retrying.
-- A synchronous one-action `AgentHarness` loop with ambient refresh at the
-  beginning of every iteration. Context history is scoped by every observed
-  workspace identity transition, including transitions on compilation-failure
-  paths that do not create a trace entry.
-- Structured in-memory trace entries containing the complete resolved profile,
-  exact typed model context plus digest, workspace identity, semantic contract,
-  raw output and usage, lowered or trusted canonical action, typed
-  lowering/model/contract/executor outcome, and before/after revisions.
-- A scripted model and testing compiler for deterministic end-to-end tests.
-  `ScriptedModel` is an explicit trusted canonical-action seam for semantic
-  tests; its actions still pass defensive contract validation.
-- A hybrid end-to-end test combining typed-shell `Read`/`RunTests` emissions
-  with JSON `Edit`/`Finish` emissions. All five actions pass through the same
-  exact-turn lowering boundary before execution.
+- Typed observations and one deterministic reducer that updates
+  `KnowledgeState`.
+- Ambient file inventory and current revisions without reading every file.
+- Runtime domains for readable files, runnable tests, editable snapshots, and
+  evidence-gated `Finish(Fixed)`.
+- Unique, non-empty edit search spans from the exact file snapshot that was
+  read.
+- An in-memory workspace with seeded tests and external-mutation support.
+- A filesystem adapter for UTF-8 inventory, stable references, lazy reads,
+  literal search, guarded edits, and stale-revision checks.
+- Typed, bounded context blocks and trace-derived observation history.
+- Exact in-memory traces containing context, contract, profile, constraint
+  mode, model output, lowered action, typed result, and workspace revisions.
+- Deterministic end-to-end and concurrency tests.
 
-The end-to-end test demonstrates:
+## What is still stubbed or deferred
 
-```text
-ambient inventory
-    ↓
-Read(src/retry.rs) at revision R1
-    ↓
-Edit(src/retry.rs, base_revision=R1)
-    ↓
-RunTests(test_retry) at workspace revision W2
-    ↓
-Finish(Fixed), enabled by passing evidence for W2
-```
+| Real now | Not implemented yet |
+| --- | --- |
+| Authoritative state, reducer, and contracts | Real LLM/provider adapter |
+| JSON and typed-shell parsing | Static or .txt token-level constraints |
+| Defensive lowering and executor checks | Filesystem test discovery and execution |
+| In-memory test outcomes | Arbitrary shell and sandboxing |
+| Filesystem inventory, read, search, guarded edit | VS Code/editor integration and TUI |
+| In-memory traces | Persistent trace format and evaluation runner |
 
-The concurrency tests separately cover an ambient refresh invalidating an old
-snapshot and the harder race where the world changes after contract compilation
-but before executor dispatch.
+“Native-like” observation output is deterministic rendering of typed results.
+It is not captured `pytest` or shell stdout. The typed result remains the
+authoritative value.
 
-## Explicit stubs
+The filesystem adapter is not a hostile-filesystem sandbox or an operating
+system compare-and-swap implementation. It is read-only by default, ignores
+common generated directories, does not advertise symlinks, and edits only an
+explicit allow-list of canonical relative paths.
 
-`DotTxtConstraintCompiler` returns `CompilerError::Unsupported` because the
-actual .txt/dotlambda compiler API has not been selected. It does not emulate
-constrained decoding with prompt instructions.
+## Try it
 
-There is no declarative profile loader or inheritance, profile digest, prompt
-profile, provider-native result capture, real model adapter, provider-native
-function calling, persistent trace format, timing capture, token-level
-typed-shell constraint compiler, filesystem test discovery/execution, editor or
-VS Code integration, shell execution, general permission system, async runtime,
-or ratatui interface. Those boundaries remain decisions rather than invented
-APIs.
-
-## Filesystem boundary
-
-`FilesystemWorkspace` is read-only by default. Construction accepts an explicit
-list of canonical relative paths that may be edited. Ambient observation hashes
-UTF-8 file bytes without retaining every file's content as a snapshot. Contents
-become authoritative snapshots only through `read`.
-
-`.git`, `.venv`, `.pytest_cache`, and `__pycache__` directories are ignored.
-Symlinks and non-UTF-8 files are not advertised. References resolve through the
-workspace's own ID registry rather than model-supplied paths.
-
-Revision checks exist in both the executor and `apply_edit`. They detect normal
-external mutation but are not an OS-level compare-and-swap or a hostile
-filesystem sandbox.
-
-## Important Rust modules
-
-- `types.rs`, `actions.rs`, and `observations.rs` define the closed typed values.
-- `knowledge.rs` owns authoritative state reduction.
-- `context.rs` and `contract.rs` derive deliberately different views.
-- `workspace.rs` and `executor.rs` own world access and side effects.
-- `compiler.rs` and `model.rs` define model-integration seams.
-- `harness.rs` owns orchestration and structured trajectory tracing.
-
-## Development
-
-The Rust crate uses edition 2024 and the stable toolchain:
+Run the Rust checks:
 
 ```bash
-cargo fmt --check
-cargo test
-cargo clippy --all-targets --all-features -- -D warnings
-cargo doc --no-deps
+cargo test --all-targets --locked
+cargo test --doc --locked
+cargo clippy --all-targets --all-features --locked -- -D warnings
 ```
 
-GitHub Actions runs formatting, all-target tests, and Clippy on every push and
-pull request. Compiler and Clippy warnings fail CI, and the workflow uses
-`Cargo.lock` for reproducible dependency resolution.
+Run the focused end-to-end trajectory:
 
-The original Python implementation remains temporarily under `src/harness` as
-a behavior reference while the Rust replacement is reviewed. It is not a
-compatibility target. Its existing tests still run with:
+```bash
+cargo test --test harness \
+  scripted_harness_rebuilds_runtime_domains_until_fixed_finish_is_evidenced \
+  -- --exact
+```
+
+The original Python bootstrap remains under `src/harness` as a temporary
+behavior reference. It is not a compatibility target. Its tests run with:
 
 ```bash
 uv run pytest
 uv run pre-commit run --all-files
 ```
+
+## Where to read the code
+
+- `src/knowledge.rs`: the authoritative state and typed reducer boundary.
+- `src/context.rs` and `src/contract.rs`: the lossy model view versus the
+  complete executable domain.
+- `src/model.rs` and `src/compiler.rs`: model-facing syntax, defensive
+  lowering, and the unfinished decoder seam.
+- `src/workspace.rs`, `src/executor.rs`, and `src/harness.rs`: world access,
+  side effects, the one-action loop, and traces.
+- `tests/harness.rs` and `tests/harness_failures.rs`: successful trajectories,
+  stale-world races, and failure attribution.
+
+For the deeper rationale behind model-specific action surfaces, see
+[`docs/typed-shell.md`](docs/typed-shell.md).
+
+## Next step
+
+Select one concrete model endpoint and inspect its real decoding and constraint
+API. Then connect the implemented unconstrained baseline to that model. Static
+syntax and knowledge-derived constraints should be added only when the decoder
+actually consumes them, so the experiment measures generation behavior rather
+than differently named post-processing.
