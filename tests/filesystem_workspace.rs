@@ -219,6 +219,43 @@ fn edit_allow_list_is_ambient_and_enforced_at_execution() {
 }
 
 #[test]
+fn editable_filesystem_mode_tracks_every_current_ordinary_file() {
+    let root = TempDir::new().unwrap();
+    fs::write(
+        root.path().join("first.rs"),
+        b"const FIRST: bool = false;\n",
+    )
+    .unwrap();
+    let mut workspace = FilesystemWorkspace::new_editable(root.path())
+        .expect("the temporary workspace should be valid");
+
+    let first_observation = workspace.observe().unwrap();
+    let first = file_ref(&first_observation, "first.rs");
+    assert_eq!(first_observation.editable_files, vec![first]);
+
+    fs::write(
+        root.path().join("second.rs"),
+        b"const SECOND: bool = false;\n",
+    )
+    .unwrap();
+    let second_observation = workspace.observe().unwrap();
+    let second = file_ref(&second_observation, "second.rs");
+    assert_eq!(second_observation.editable_files, vec![first, second]);
+
+    let revision = workspace.current_revision(second).unwrap().unwrap();
+    let result = workspace
+        .apply_edit(Edit::new(second, revision, "false", "true"))
+        .unwrap();
+    let EditExecutionResult::Applied(result) = result else {
+        panic!("an observed ordinary file should be editable in CLI mode")
+    };
+    assert_eq!(
+        result.new_revision,
+        content_revision(b"const SECOND: bool = true;\n")
+    );
+}
+
+#[test]
 fn unknown_file_references_and_noncanonical_paths_are_rejected() {
     let root = TempDir::new().unwrap();
     fs::write(root.path().join("known.rs"), b"pub fn known() {}\n").unwrap();

@@ -1993,3 +1993,260 @@ the path to the existing `FileRef`, and the executor returned a typed
 `ReadResult`. The vanilla adapter exposes broad schemas, while future static
 and dynamic compilers can constrain the same surface labels without adding a
 second model, action, lowering, or execution path.
+
+## Phase E — Small runnable CLI
+
+### Verified starting point
+
+The OpenAI-compatible model path was tested in two ways against:
+
+```text
+base URL: http://127.0.0.1:8080/v1
+model: mlx-community/Qwen3.8-27B-4bit
+```
+
+A direct Chat Completions request confirmed native function calls. The ignored
+Rust smoke test then exercised the actual `AgentHarness`: Qwen selected
+`read("src/model.rs")`, the exact-turn surface resolved the path to the
+authoritative `FileRef`, and the executor returned a typed `ReadResult`.
+
+### Goal
+
+Add the smallest command that can run the existing vanilla harness against a
+real repository and OpenAI-compatible model without creating a separate CLI
+execution path:
+
+```text
+CLI parsing
+    -> FilesystemWorkspace
+    -> OpenAiChatCompletionsModel
+    -> UnconstrainedCompiler
+    -> ModelProfile
+    -> AgentHarness::step
+```
+
+The CLI owns construction, a turn budget, progress rendering, and process exit
+status. It does not lower model output, validate actions, execute side effects,
+or update knowledge.
+
+### Proposed command
+
+```bash
+harness run \
+  --task "Inspect src/model.rs and explain whether a change is needed." \
+  --base-url http://127.0.0.1:8080/v1 \
+  --model mlx-community/Qwen3.8-27B-4bit \
+  --max-turns 20
+```
+
+V0 arguments:
+
+| Argument | Behavior |
+| --- | --- |
+| `run` | Leaves room for later `inspect` and `eval` commands without implementing them now. |
+| `--task TEXT` | Required explicit task. Task files and stdin can be added after a concrete need. |
+| `--base-url URL` | Required OpenAI-compatible API base URL. No provider registry or fallback. |
+| `--model ID` | Required exact server model identifier. |
+| `--max-turns N` | Non-zero hard limit, default 20, enforced by calling the existing one-action `step` method. |
+| `--bearer-token-env NAME` | Optional explicit environment-variable name. The secret value is never accepted as a CLI argument or printed. |
+
+The repository is always the process's current working directory. Targeting a
+different repository means changing directory before invoking the harness. V0
+does not expose a redundant `--repo` option.
+
+The only real adapter currently supports the tools profile, so V0 selects that
+profile directly rather than exposing a one-value `--profile` option.
+
+Do not bake the local Qwen endpoint or model into product defaults. They should
+appear in documentation and manual smoke commands only.
+
+### Profile used by the command
+
+The current default `ModelProfile` shows no observation history. That was
+appropriate for early context-ablation tests but is not sufficient for a real
+multi-turn model: after `Read`, Qwen must see the returned file contents on the
+next turn.
+
+The `tools` CLI preset should therefore remain an ordinary `ModelProfile` but
+use an explicit useful context configuration:
+
+```text
+identity: generic-tools
+action surface: StructuredJson/provider-native tools
+workspace view: TopLevel
+history observations: 8
+observation format: NativeLike
+```
+
+This changes only model context. The full file domain remains in the semantic
+contract. Do not change `ModelProfile::default` or the existing ablation tests.
+
+Eight observations is a reversible starting point, not a token-budget policy.
+Read results are not yet size-bounded, so very large files can still make a
+later prompt too large. Context payload budgeting remains a separate design
+problem.
+
+### Turn loop and output
+
+The command must call `AgentHarness::step` rather than duplicate `run`:
+
+```text
+for turn in 1..=max_turns
+    step(task)
+    print one concise typed progress line to stderr
+    if Finished
+        print final status and summary to stdout
+        return status-derived exit code
+
+return turn-limit failure
+```
+
+Progress should be derived from the newest `TraceEntry`, with explicit matching
+over action and outcome variants. Do not print raw prompts, file contents,
+bearer tokens, or `Debug` dumps by default.
+
+V0 stdout:
+
+```text
+status: no_change_required
+summary: The requested file does not need a change.
+turns: 2
+```
+
+V0 process status:
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | `fixed` or `no_change_required` |
+| `1` | configuration, workspace, model, lowering, contract, or executor failure |
+| `2` | explicit `blocked` finish or exhausted turn budget |
+
+Persistent JSON/JSONL trace output should wait until `TraceEntry` and its
+closed child types have an intentional serialization design. V0 retains the
+complete in-memory trace and prints only a small human progress view.
+
+### Edit behavior
+
+The V0 CLI exposes `Edit` for every ordinary file in the observed repository.
+There is no CLI permission flag, approval request, glob, or per-path allow-list.
+This is an explicit bootstrap behavior, not a general authorization design.
+
+An observed file is not immediately editable. The semantic preconditions
+remain unchanged:
+
+```text
+file exists in the current ambient observation
+    AND its contents were read at the current revision
+    AND search is a unique, non-empty exact snapshot substring
+```
+
+The executor still rechecks the current revision immediately before writing,
+rejects stale edits, refuses symlink escapes, and writes only inside the
+workspace root. Removing an approval step does not remove these world-integrity
+checks.
+
+Keep this implementation concrete. Add an all-observed-files editable
+constructor/mode to `FilesystemWorkspace`; do not introduce a generic approval
+or permission framework. The existing exact-path constructor remains useful
+for workspace-level policy tests.
+
+### Current filesystem test limitation
+
+`FilesystemWorkspace::observe` returns no discovered tests and
+`FilesystemWorkspace::run_tests` is explicitly unsupported. Therefore:
+
+```text
+RunTests domain = empty
+Finish(Fixed) = unavailable
+```
+
+The CLI must not weaken this evidence policy. It can read, search, and edit real
+files, but it can only finish honestly as `no_change_required` or `blocked`
+until typed filesystem test discovery/execution can establish passing evidence
+for the current workspace revision.
+
+Do not add arbitrary shell execution merely to make the demo finish fixed.
+
+### Implementation boundary
+
+Recommended concrete shape:
+
+1. Add `clap` derive support for closed parsing, generated help, and non-zero
+   turn validation. This is justified local machinery for the requested CLI,
+   not a general configuration framework.
+2. Add one thin Rust binary target. All semantic work continues through public
+   library types.
+3. Keep CLI-only configuration, output rendering, and exit-code mapping in the
+   binary until a second caller demonstrates a reusable library boundary.
+4. Add executable integration tests to the existing Rust test suite using a
+   local fake OpenAI server and a temporary repository.
+5. Add the exact local Qwen command to the README and run it manually after
+   deterministic tests pass.
+
+The repository instruction to edit existing files conflicts with the physical
+requirement for a new Rust binary target: there is no existing binary source
+file. Implementation therefore requires explicit approval to add
+`src/main.rs`; reusing a library module as a binary target would create a worse
+and misleading structure.
+
+### Tests first
+
+Lock these behaviors before implementation:
+
+1. help text exposes only implemented V0 choices;
+2. missing task/base URL/model and zero turn limits fail before workspace or
+   network access;
+3. every currently observed ordinary repository file enters ambient edit
+   policy without a CLI authorization flag;
+4. an edit remains unavailable before the file's current revision is read;
+5. an exact read-then-edit trajectory changes only the selected workspace file;
+6. stale, ambiguous, missing, and escaping edits retain their existing typed
+   rejection behavior;
+7. a fake provider `Finish(NoChangeRequired)` produces stdout and exit `0`;
+8. a fake provider `Finish(Blocked)` produces exit `2`;
+9. repeated non-finish actions stop exactly at the turn budget;
+10. a bearer token is read only from the explicitly named environment variable
+   and does not enter output;
+11. the command's model output still goes through `SurfaceCall`, exact-turn
+    lowering, the semantic contract, and the executor.
+
+### Explicit non-goals
+
+- TOML profiles, inheritance, registry, or model aliases;
+- implicit `.env` or provider credential lookup;
+- task files, stdin tasks, interactive prompting, or a TUI;
+- static/dynamic constraint selection before a real compiler exists;
+- shell execution, test discovery, or test command configuration;
+- JSON trace persistence, replay, or eval commands;
+- retries, streaming, cancellation orchestration, or background sessions.
+
+### Approved implementation choices
+
+- add the necessary `src/main.rs` binary target;
+- accept `--task TEXT` without stdin in V0;
+- use the fixed useful tools/context preset;
+- use the current working directory as the repository;
+- expose edits for every observed ordinary repository file without a CLI
+  authorization option.
+
+The required Claude Code second-opinion attempt hung without returning a
+response and was terminated. The design above is based on the concrete current
+workspace, model, profile, compiler, and harness APIs.
+
+### Phase E implementation checkpoint
+
+Implemented the approved CLI as a thin composition root:
+
+- `harness run` uses the current working directory and accepts only the task,
+  OpenAI-compatible endpoint, model identifier, turn limit, and optional bearer
+  token environment-variable name;
+- `FilesystemWorkspace::new_editable` gives every currently observed ordinary
+  file the same edit policy while retaining read-before-edit, exact-revision,
+  exact-search, workspace-root, and symlink checks;
+- every provider response still lowers through the exact compiled model surface
+  into a canonical typed action before the executor sees it;
+- CLI integration tests cover the public help surface, successful and blocked
+  finishes, turn exhaustion, and zero-turn rejection;
+- a real run against `mlx-community/Qwen3.8-27B-4bit` at
+  `http://127.0.0.1:8080/v1` read `Cargo.toml` and correctly finished
+  `no_change_required` in two turns without changing a file.

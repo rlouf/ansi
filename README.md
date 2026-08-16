@@ -252,6 +252,45 @@ cargo test --test harness local_qwen_openai_adapter_smoke_test \
   --locked -- --ignored --exact
 ```
 
+## Run the harness
+
+Run the agent from the repository you want it to work on. The current working
+directory is the workspace, so there is no separate `--repo` option:
+
+```bash
+cd /path/to/repository
+cargo run --manifest-path /path/to/harness/Cargo.toml --locked -- run \
+  --task "Inspect the project and make the requested change." \
+  --base-url http://127.0.0.1:8080/v1 \
+  --model mlx-community/Qwen3.8-27B-4bit \
+  --max-turns 20
+```
+
+Use an explicit environment-variable name when the endpoint requires a bearer
+token:
+
+```bash
+cargo run --manifest-path /path/to/harness/Cargo.toml --locked -- run \
+  --task "Inspect the project and make the requested change." \
+  --base-url https://example.com/v1 \
+  --model example-model \
+  --bearer-token-env OPENAI_API_KEY
+```
+
+The CLI exposes every ordinary observed workspace file to `Read`. A file enters
+the `Edit` domain only after its current revision has been read. Edits still use
+an exact base revision and a unique search span, and the executor rechecks the
+file immediately before writing.
+
+Progress is written to stderr. The final status, summary, and number of turns
+are written to stdout. Exit code `0` means `fixed` or `no_change_required`, `1`
+means the run failed, and `2` means the model reported `blocked` or exhausted
+the turn budget.
+
+The local Qwen configuration above completed a real two-turn smoke task: it
+read `Cargo.toml`, confirmed that `clap` and `ureq` were present, and finished
+with `no_change_required` without editing the repository.
+
 ## Stateful constraints
 
 The action contract is rebuilt from current knowledge on every turn. The
@@ -343,5 +382,5 @@ The detailed model-profile design is in
 cargo test --all-targets --locked
 cargo test --doc --locked
 cargo clippy --all-targets --all-features --locked -- -D warnings
-uv run pre-commit run --all-files
+uvx pre-commit run --all-files
 ```
