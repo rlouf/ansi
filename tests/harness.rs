@@ -15,9 +15,14 @@ use harness::compiler::{
 use harness::context::{
     ContextConfig, ModelContext, ObservationFormat, WorkspaceView, project_context,
 };
-use harness::contract::build_action_contract;
+use harness::contract::{
+    ActionSpaceRefinement, ToolRule, build_action_contract, resolve_refinement,
+};
 use harness::harness::{
-    ActionOutcome, ActionSelection, AgentHarness, StepOutcome, TraceEntry, TraceOutcome,
+    ActionOutcome, ActionSelection, AgentHarness, AgentPolicy, EpisodeSpec, HarnessError,
+    InheritAllPolicy, PolicyError, PolicyEvent, PolicyIdentity, PolicyPlan, PolicyStage,
+    PolicyTransitionTrace, PolicyTurn, StepOutcome, TraceEntry, TraceOutcome, replay_policy_plan,
+    replay_policy_update,
 };
 use harness::knowledge::{KnowledgeState, reduce_knowledge};
 use harness::model::{
@@ -29,6 +34,7 @@ use harness::model::{
 use harness::observations::Observation;
 use harness::types::Revision;
 use harness::workspace::{InMemoryWorkspace, Workspace};
+use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 fn profile(name: &str, action_surface: ActionSurfaceProfile) -> ModelProfile {
@@ -260,7 +266,10 @@ fn compiled_openai_turn(
         .expect("the in-memory workspace should provide ambient state");
     let knowledge = reduce_knowledge(KnowledgeState::default(), observed);
     let context = project_context(task, &knowledge, &[], &ContextConfig::default());
-    let contract = build_action_contract(&knowledge);
+    let semantic = build_action_contract(&knowledge);
+    let contract = resolve_refinement(&semantic, &ActionSpaceRefinement::default())
+        .expect("inherit-all should preserve the semantic contract")
+        .effective;
     let mut compiler = UnconstrainedCompiler::new();
     let constraint = compiler
         .compile(
@@ -375,11 +384,16 @@ fn scripted_harness_rebuilds_runtime_domains_until_fixed_finish_is_evidenced() {
         workspace,
         ScriptedModel::new(actions),
         TestingConstraintCompiler::new(),
-        profile("generic-tools", ActionSurfaceProfile::StructuredJson),
-    );
+        InheritAllPolicy::new(profile(
+            "generic-tools",
+            ActionSurfaceProfile::StructuredJson,
+        )),
+        EpisodeSpec::new("Fix the flaky retry test."),
+    )
+    .expect("the inherit-all policy should initialize");
 
     let finish = harness
-        .run("Fix the flaky retry test.")
+        .run()
         .expect("the valid scripted trajectory should finish");
 
     assert_eq!(finish, expected_finish);
@@ -409,36 +423,61 @@ fn scripted_harness_rebuilds_runtime_domains_until_fixed_finish_is_evidenced() {
 
     let compilations = harness.compiler().history();
     assert_eq!(compilations.len(), 4);
-    assert_eq!(compilations[0].contract().readable_files.len(), 15);
-    assert!(compilations[0].contract().readable_files.contains(&source));
-    assert!(compilations[0].contract().editable_files.is_empty());
+    let initial_read = compilations[0]
+        .contract()
+        .read
+        .as_ref()
+        .expect("the initial turn should allow reading");
+    assert_eq!(initial_read.files.len(), 15);
+    assert!(initial_read.files.contains(&source));
+    assert!(compilations[0].contract().edit.is_none());
     assert!(
         !compilations[0]
             .contract()
-            .finish_statuses
+            .finish
+            .as_ref()
+            .expect("the initial turn should allow evidence-safe completion")
+            .statuses
             .contains(&FinishStatus::Fixed)
     );
 
     let edit_domain = compilations[1]
         .contract()
-        .editable_files
+        .edit
+        .as_ref()
+        .expect("the read snapshot should enable editing")
+        .files
         .get(&source)
         .expect("reading the current editable snapshot should enable edit");
     assert_eq!(edit_domain.revision, base_revision);
     assert_eq!(edit_domain.snapshot.content, original_source);
 
-    assert!(compilations[2].contract().editable_files.is_empty());
-    assert_eq!(compilations[2].contract().runnable_tests, vec![retry_test]);
+    assert!(compilations[2].contract().edit.is_none());
+    assert_eq!(
+        compilations[2]
+            .contract()
+            .run_tests
+            .as_ref()
+            .expect("the discovered test should remain runnable")
+            .tests,
+        vec![retry_test]
+    );
     assert!(
         !compilations[2]
             .contract()
-            .finish_statuses
+            .finish
+            .as_ref()
+            .expect("the turn should allow evidence-safe completion")
+            .statuses
             .contains(&FinishStatus::Fixed)
     );
     assert!(
         compilations[3]
             .contract()
-            .finish_statuses
+            .finish
+            .as_ref()
+            .expect("passing evidence should enable fixed completion")
+            .statuses
             .contains(&FinishStatus::Fixed)
     );
     for compilation in compilations {
@@ -450,7 +489,10 @@ fn scripted_harness_rebuilds_runtime_domains_until_fixed_finish_is_evidenced() {
     for entry in harness.trace() {
         assert_eq!(
             entry.profile,
-            profile("generic-tools", ActionSurfaceProfile::StructuredJson)
+            Some(profile(
+                "generic-tools",
+                ActionSurfaceProfile::StructuredJson,
+            ))
         );
     }
     for (index, expected) in expected_actions.iter().enumerate() {
@@ -508,12 +550,15 @@ fn step_performs_exactly_one_model_action() {
         workspace,
         model,
         UnconstrainedCompiler::new(),
-        profile("generic-tools", ActionSurfaceProfile::StructuredJson),
-    );
+        InheritAllPolicy::new(profile(
+            "generic-tools",
+            ActionSurfaceProfile::StructuredJson,
+        )),
+        EpisodeSpec::new("Inspect one file."),
+    )
+    .expect("the inherit-all policy should initialize");
 
-    let first = harness
-        .step("Inspect one file.")
-        .expect("the read step should execute");
+    let first = harness.step().expect("the read step should execute");
 
     assert_eq!(first, StepOutcome::Continue);
     assert_eq!(harness.trace().len(), 1);
@@ -522,19 +567,20 @@ fn step_performs_exactly_one_model_action() {
         ConstraintMode::Unconstrained
     );
     assert_eq!(harness.model().contexts().len(), 1);
-    assert_eq!(harness.trace()[0].context, harness.model().contexts()[0]);
     assert_eq!(
-        harness.trace()[0].context_digest,
-        context_digest(&harness.trace()[0].context)
+        harness.trace()[0].context.as_ref(),
+        Some(&harness.model().contexts()[0])
+    );
+    assert_eq!(
+        harness.trace()[0].context_digest.as_deref(),
+        Some(context_digest(&harness.model().contexts()[0]).as_str())
     );
     assert_eq!(
         harness.trace()[0].workspace_id_before.as_ref(),
         harness.knowledge().workspace_id.as_ref()
     );
 
-    let second = harness
-        .step("Inspect one file.")
-        .expect("the finish step should execute");
+    let second = harness.step().expect("the finish step should execute");
 
     assert_eq!(second, StepOutcome::Finished(finish));
     assert_eq!(harness.trace().len(), 2);
@@ -543,10 +589,13 @@ fn step_performs_exactly_one_model_action() {
         ConstraintMode::Unconstrained
     );
     assert_eq!(harness.model().contexts().len(), 2);
-    assert_eq!(harness.trace()[1].context, harness.model().contexts()[1]);
     assert_eq!(
-        harness.trace()[1].context_digest,
-        context_digest(&harness.trace()[1].context)
+        harness.trace()[1].context.as_ref(),
+        Some(&harness.model().contexts()[1])
+    );
+    assert_eq!(
+        harness.trace()[1].context_digest.as_deref(),
+        Some(context_digest(&harness.model().contexts()[1]).as_str())
     );
 }
 
@@ -597,31 +646,58 @@ fn workspace_view_profiles_change_only_model_context() {
         top_level_workspace,
         ScriptedModel::new(actions.clone()),
         TestingConstraintCompiler::new(),
-        contextual_profile(top_level_config.clone()),
-    );
+        InheritAllPolicy::new(contextual_profile(top_level_config.clone())),
+        EpisodeSpec::new("Inspect retry behavior."),
+    )
+    .expect("the inherit-all policy should initialize");
     let mut none = AgentHarness::new(
         no_workspace,
         ScriptedModel::new(actions.clone()),
         TestingConstraintCompiler::new(),
-        contextual_profile(no_workspace_config.clone()),
-    );
+        InheritAllPolicy::new(contextual_profile(no_workspace_config.clone())),
+        EpisodeSpec::new("Inspect retry behavior."),
+    )
+    .expect("the inherit-all policy should initialize");
     let mut full = AgentHarness::new(
         full_workspace,
         ScriptedModel::new(actions),
         TestingConstraintCompiler::new(),
-        contextual_profile(full_workspace_config.clone()),
+        InheritAllPolicy::new(contextual_profile(full_workspace_config.clone())),
+        EpisodeSpec::new("Inspect retry behavior."),
+    )
+    .expect("the inherit-all policy should initialize");
+
+    assert_eq!(top_level.run(), Ok(finish.clone()));
+    assert_eq!(none.run(), Ok(finish.clone()));
+    assert_eq!(full.run(), Ok(finish));
+
+    assert_eq!(top_level.policy().profile().context(), &top_level_config);
+    assert_eq!(none.policy().profile().context(), &no_workspace_config);
+    assert_eq!(full.policy().profile().context(), &full_workspace_config);
+    assert_eq!(
+        top_level.trace()[0]
+            .profile
+            .as_ref()
+            .expect("the successful turn should record its profile")
+            .context(),
+        &top_level_config
     );
-
-    assert_eq!(top_level.run("Inspect retry behavior."), Ok(finish.clone()));
-    assert_eq!(none.run("Inspect retry behavior."), Ok(finish.clone()));
-    assert_eq!(full.run("Inspect retry behavior."), Ok(finish));
-
-    assert_eq!(top_level.profile().context(), &top_level_config);
-    assert_eq!(none.profile().context(), &no_workspace_config);
-    assert_eq!(full.profile().context(), &full_workspace_config);
-    assert_eq!(top_level.trace()[0].profile.context(), &top_level_config);
-    assert_eq!(none.trace()[0].profile.context(), &no_workspace_config);
-    assert_eq!(full.trace()[0].profile.context(), &full_workspace_config);
+    assert_eq!(
+        none.trace()[0]
+            .profile
+            .as_ref()
+            .expect("the successful turn should record its profile")
+            .context(),
+        &no_workspace_config
+    );
+    assert_eq!(
+        full.trace()[0]
+            .profile
+            .as_ref()
+            .expect("the successful turn should record its profile")
+            .context(),
+        &full_workspace_config
+    );
 
     let top_level_contexts = top_level.model().contexts();
     let no_workspace_contexts = none.model().contexts();
@@ -638,13 +714,13 @@ fn workspace_view_profiles_change_only_model_context() {
     }
 
     for (entry, context) in std::iter::zip(top_level.trace(), top_level_contexts) {
-        assert_eq!(&entry.context, context);
+        assert_eq!(entry.context.as_ref(), Some(context));
     }
     for (entry, context) in std::iter::zip(none.trace(), no_workspace_contexts) {
-        assert_eq!(&entry.context, context);
+        assert_eq!(entry.context.as_ref(), Some(context));
     }
     for (entry, context) in std::iter::zip(full.trace(), full_workspace_contexts) {
-        assert_eq!(&entry.context, context);
+        assert_eq!(entry.context.as_ref(), Some(context));
     }
 
     let mut top_level_contracts = Vec::new();
@@ -701,27 +777,23 @@ fn configured_history_adds_the_previous_read_observation_to_the_next_context() {
         workspace,
         model,
         TestingConstraintCompiler::new(),
-        selected_profile.clone(),
-    );
+        InheritAllPolicy::new(selected_profile.clone()),
+        EpisodeSpec::new("Inspect retry behavior."),
+    )
+    .expect("the inherit-all policy should initialize");
 
-    assert_eq!(
-        harness.step("Inspect retry behavior."),
-        Ok(StepOutcome::Continue)
-    );
-    assert_eq!(
-        harness.step("Inspect retry behavior."),
-        Ok(StepOutcome::Finished(finish))
-    );
+    assert_eq!(harness.step(), Ok(StepOutcome::Continue));
+    assert_eq!(harness.step(), Ok(StepOutcome::Finished(finish)));
 
     let contexts = harness.model().contexts();
     assert_eq!(contexts.len(), 2);
     assert!(!contexts[0].render().contains(source_content.trim()));
     assert!(contexts[1].render().contains(source_content.trim()));
-    assert_eq!(harness.profile().context(), &config);
-    assert_eq!(harness.trace()[0].profile, selected_profile);
-    assert_eq!(harness.trace()[1].profile, selected_profile);
-    assert_eq!(harness.trace()[0].context, contexts[0]);
-    assert_eq!(harness.trace()[1].context, contexts[1]);
+    assert_eq!(harness.policy().profile().context(), &config);
+    assert_eq!(harness.trace()[0].profile, Some(selected_profile.clone()));
+    assert_eq!(harness.trace()[1].profile, Some(selected_profile));
+    assert_eq!(harness.trace()[0].context.as_ref(), Some(&contexts[0]));
+    assert_eq!(harness.trace()[1].context.as_ref(), Some(&contexts[1]));
     assert_eq!(
         harness.trace()[0].workspace_id_before,
         harness.trace()[1].workspace_id_before
@@ -754,11 +826,16 @@ fn raw_model_output_and_successful_lowering_are_traced() {
         workspace,
         model,
         TestingConstraintCompiler::new(),
-        profile("generic-shell", ActionSurfaceProfile::HybridTypedShell),
-    );
+        InheritAllPolicy::new(profile(
+            "generic-shell",
+            ActionSurfaceProfile::HybridTypedShell,
+        )),
+        EpisodeSpec::new("Inspect retry behavior."),
+    )
+    .expect("the inherit-all policy should initialize");
 
     let result = harness
-        .step("Inspect retry behavior.")
+        .step()
         .expect("the typed-shell read should lower and execute");
 
     assert_eq!(result, StepOutcome::Continue);
@@ -804,23 +881,27 @@ fn different_presentations_reach_equal_canonical_execution() {
         structured_workspace,
         HybridScriptedModel::new(vec![structured_output.clone()]),
         TestingConstraintCompiler::new(),
-        profile("generic-tools", ActionSurfaceProfile::StructuredJson),
-    );
+        InheritAllPolicy::new(profile(
+            "generic-tools",
+            ActionSurfaceProfile::StructuredJson,
+        )),
+        EpisodeSpec::new("Inspect retry behavior."),
+    )
+    .expect("the inherit-all policy should initialize");
     let mut hybrid = AgentHarness::new(
         hybrid_workspace,
         HybridScriptedModel::new(vec![hybrid_output.clone()]),
         TestingConstraintCompiler::new(),
-        profile("generic-shell", ActionSurfaceProfile::HybridTypedShell),
-    );
+        InheritAllPolicy::new(profile(
+            "generic-shell",
+            ActionSurfaceProfile::HybridTypedShell,
+        )),
+        EpisodeSpec::new("Inspect retry behavior."),
+    )
+    .expect("the inherit-all policy should initialize");
 
-    assert_eq!(
-        structured.step("Inspect retry behavior."),
-        Ok(StepOutcome::Continue)
-    );
-    assert_eq!(
-        hybrid.step("Inspect retry behavior."),
-        Ok(StepOutcome::Continue)
-    );
+    assert_eq!(structured.step(), Ok(StepOutcome::Continue));
+    assert_eq!(hybrid.step(), Ok(StepOutcome::Continue));
 
     let (structured_raw, structured_action, structured_observation) =
         lowered_observation(&structured.trace()[0]);
@@ -888,11 +969,16 @@ fn hybrid_typed_shell_and_structured_actions_complete_one_action_per_turn() {
         workspace,
         model,
         TestingConstraintCompiler::new(),
-        profile("generic-shell", ActionSurfaceProfile::HybridTypedShell),
-    );
+        InheritAllPolicy::new(profile(
+            "generic-shell",
+            ActionSurfaceProfile::HybridTypedShell,
+        )),
+        EpisodeSpec::new("Fix retry behavior through the typed shell surface."),
+    )
+    .expect("the inherit-all policy should initialize");
 
     let result = harness
-        .run("Fix retry behavior through the typed shell surface.")
+        .run()
         .expect("the hybrid trajectory should complete");
 
     assert_eq!(result, finish);
@@ -924,7 +1010,10 @@ fn hybrid_typed_shell_and_structured_actions_complete_one_action_per_turn() {
     assert_eq!(
         harness.compiler().history()[0]
             .contract()
-            .readable_file_labels
+            .read
+            .as_ref()
+            .expect("the read action should remain visible")
+            .labels
             .get(&source)
             .expect("the command resolver should receive the full file label")
             .as_str(),
@@ -933,7 +1022,10 @@ fn hybrid_typed_shell_and_structured_actions_complete_one_action_per_turn() {
     assert_eq!(
         harness.compiler().history()[2]
             .contract()
-            .runnable_test_labels
+            .run_tests
+            .as_ref()
+            .expect("the test action should remain visible")
+            .labels
             .get(&retry_test)
             .expect("the command resolver should receive the full test label"),
         test_name
@@ -949,13 +1041,16 @@ fn hybrid_typed_shell_and_structured_actions_complete_one_action_per_turn() {
     for entry in harness.trace() {
         assert_eq!(
             entry.profile,
-            profile("generic-shell", ActionSurfaceProfile::HybridTypedShell,)
+            Some(profile(
+                "generic-shell",
+                ActionSurfaceProfile::HybridTypedShell,
+            ))
         );
     }
 }
 
 #[test]
-fn openai_adapter_sends_native_tools_and_preserves_one_exact_call() {
+fn openai_adapter_sends_the_effective_native_tools_and_preserves_one_exact_call() {
     let response = serde_json::json!({
         "id": "chatcmpl_test",
         "object": "chat.completion",
@@ -1062,16 +1157,22 @@ fn openai_adapter_sends_native_tools_and_preserves_one_exact_call() {
         );
         assert_eq!(tool["type"], "function");
     }
-    assert_eq!(names, ["read", "search", "edit", "run_tests", "finish"]);
+    assert_eq!(names, ["read", "search", "finish"]);
     assert_eq!(
         tools[0]["function"]["parameters"]["properties"]["file"]["type"],
         "string"
     );
-    assert!(
-        tools[0]["function"]["parameters"]["properties"]["file"]
-            .get("enum")
-            .is_none(),
-        "the vanilla schema must not embed the dynamic file domain"
+    assert_eq!(
+        tools[0]["function"]["parameters"]["properties"]["file"]["enum"],
+        serde_json::json!(["src/retry.rs"])
+    );
+    assert_eq!(
+        tools[1]["function"]["parameters"]["properties"]["query"]["minLength"],
+        1
+    );
+    assert_eq!(
+        tools[2]["function"]["parameters"]["properties"]["status"]["enum"],
+        serde_json::json!(["no_change_required", "blocked"])
     );
 }
 
@@ -1100,7 +1201,10 @@ fn openai_adapter_rejects_hybrid_profiles_before_network_access() {
     let mut model = OpenAiChatCompletionsModel::new(config);
     let knowledge = KnowledgeState::default();
     let context = project_context("Do nothing.", &knowledge, &[], &ContextConfig::default());
-    let contract = build_action_contract(&knowledge);
+    let semantic = build_action_contract(&knowledge);
+    let contract = resolve_refinement(&semantic, &ActionSpaceRefinement::default())
+        .expect("inherit-all should preserve the semantic contract")
+        .effective;
     let mut compiler = UnconstrainedCompiler::new();
     let constraint = compiler
         .compile(
@@ -1287,13 +1391,15 @@ fn openai_function_call_runs_through_harness_lowering_and_executor() {
         workspace,
         model,
         UnconstrainedCompiler::new(),
-        profile("generic-tools", ActionSurfaceProfile::StructuredJson),
-    );
+        InheritAllPolicy::new(profile(
+            "generic-tools",
+            ActionSurfaceProfile::StructuredJson,
+        )),
+        EpisodeSpec::new("Inspect retry behavior."),
+    )
+    .expect("the inherit-all policy should initialize");
 
-    assert_eq!(
-        harness.step("Inspect retry behavior."),
-        Ok(StepOutcome::Continue)
-    );
+    assert_eq!(harness.step(), Ok(StepOutcome::Continue));
 
     let (output, action, observation) = lowered_observation(&harness.trace()[0]);
     assert_eq!(
@@ -1353,11 +1459,16 @@ fn openai_call_cannot_mint_a_file_reference_from_a_plausible_path() {
         workspace,
         model,
         UnconstrainedCompiler::new(),
-        profile("generic-tools", ActionSurfaceProfile::StructuredJson),
-    );
+        InheritAllPolicy::new(profile(
+            "generic-tools",
+            ActionSurfaceProfile::StructuredJson,
+        )),
+        EpisodeSpec::new("Inspect retry behavior."),
+    )
+    .expect("the inherit-all policy should initialize");
 
     let error = harness
-        .step("Inspect retry behavior.")
+        .step()
         .expect_err("the unknown path should fail exact-turn lowering");
 
     let harness::harness::HarnessError::Lowering(harness::model::ModelSurfaceError::SurfaceCall {
@@ -1400,13 +1511,15 @@ fn local_qwen_openai_adapter_smoke_test() {
         workspace,
         model,
         UnconstrainedCompiler::new(),
-        profile("generic-tools", ActionSurfaceProfile::StructuredJson),
-    );
+        InheritAllPolicy::new(profile(
+            "generic-tools",
+            ActionSurfaceProfile::StructuredJson,
+        )),
+        EpisodeSpec::new("Call read for src/model.rs now."),
+    )
+    .expect("the inherit-all policy should initialize");
 
-    assert_eq!(
-        harness.step("Call read for src/model.rs now."),
-        Ok(StepOutcome::Continue)
-    );
+    assert_eq!(harness.step(), Ok(StepOutcome::Continue));
 
     let (output, action, observation) = lowered_observation(&harness.trace()[0]);
     let ModelEmission::Call(call) = &output.emission else {
@@ -1560,4 +1673,319 @@ fn cli_rejects_zero_turns_before_model_generation() {
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8(output.stderr).expect("CLI stderr should be UTF-8");
     assert!(stderr.contains("invalid value '0'"));
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RequireTestsState {
+    tests_required: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RequireTestsAfterEditPolicy {
+    profile: ModelProfile,
+}
+
+impl AgentPolicy for RequireTestsAfterEditPolicy {
+    type State = RequireTestsState;
+
+    fn identity(&self) -> Result<PolicyIdentity, PolicyError> {
+        Ok(PolicyIdentity::new(
+            "require_tests_after_edit",
+            "0",
+            serde_json::json!({"profile": self.profile}),
+        ))
+    }
+
+    fn initialize(&self, _episode: &EpisodeSpec) -> Result<Self::State, PolicyError> {
+        Ok(RequireTestsState {
+            tests_required: false,
+        })
+    }
+
+    fn plan(&self, state: &Self::State, _turn: PolicyTurn<'_>) -> Result<PolicyPlan, PolicyError> {
+        let actions = if state.tests_required {
+            ActionSpaceRefinement {
+                read: ToolRule::Disabled,
+                search: ToolRule::Disabled,
+                edit: ToolRule::Disabled,
+                run_tests: ToolRule::Inherit,
+                finish: ToolRule::Disabled,
+            }
+        } else {
+            ActionSpaceRefinement::default()
+        };
+        Ok(PolicyPlan {
+            profile: self.profile.clone(),
+            actions,
+        })
+    }
+
+    fn update(&self, state: &Self::State, event: &PolicyEvent) -> Result<Self::State, PolicyError> {
+        let mut next = state.clone();
+        match event {
+            PolicyEvent::WorkspaceChanged {
+                previous: _previous,
+                current: _current,
+            } => {}
+            PolicyEvent::CompilerFailure => {}
+            PolicyEvent::ModelFailure => {}
+            PolicyEvent::LoweringFailure => {}
+            PolicyEvent::ContractViolation { action: _action } => {}
+            PolicyEvent::Finish { finish: _finish } => {}
+            PolicyEvent::ExecutionFailure { action: _action } => {}
+            PolicyEvent::ActionObserved {
+                action,
+                observation: _observation,
+            } => match action {
+                Action::Edit(_edit) => next.tests_required = true,
+                Action::RunTests(_run_tests) => next.tests_required = false,
+                Action::Read(_read) => {}
+                Action::Search(_search) => {}
+                Action::Finish(_finish) => {}
+            },
+        }
+        Ok(next)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct EmptyActionSpacePolicy {
+    profile: ModelProfile,
+}
+
+impl AgentPolicy for EmptyActionSpacePolicy {
+    type State = ();
+
+    fn identity(&self) -> Result<PolicyIdentity, PolicyError> {
+        Ok(PolicyIdentity::new(
+            "empty_action_space",
+            "0",
+            serde_json::json!({"profile": self.profile}),
+        ))
+    }
+
+    fn initialize(&self, _episode: &EpisodeSpec) -> Result<Self::State, PolicyError> {
+        Ok(())
+    }
+
+    fn plan(&self, _state: &Self::State, _turn: PolicyTurn<'_>) -> Result<PolicyPlan, PolicyError> {
+        Ok(PolicyPlan {
+            profile: self.profile.clone(),
+            actions: ActionSpaceRefinement {
+                read: ToolRule::Disabled,
+                search: ToolRule::Disabled,
+                edit: ToolRule::Disabled,
+                run_tests: ToolRule::Disabled,
+                finish: ToolRule::Disabled,
+            },
+        })
+    }
+
+    fn update(
+        &self,
+        _state: &Self::State,
+        _event: &PolicyEvent,
+    ) -> Result<Self::State, PolicyError> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FailingUpdatePolicy {
+    profile: ModelProfile,
+}
+
+impl AgentPolicy for FailingUpdatePolicy {
+    type State = usize;
+
+    fn identity(&self) -> Result<PolicyIdentity, PolicyError> {
+        Ok(PolicyIdentity::new(
+            "failing_update",
+            "0",
+            serde_json::json!({"profile": self.profile}),
+        ))
+    }
+
+    fn initialize(&self, _episode: &EpisodeSpec) -> Result<Self::State, PolicyError> {
+        Ok(7)
+    }
+
+    fn plan(&self, _state: &Self::State, _turn: PolicyTurn<'_>) -> Result<PolicyPlan, PolicyError> {
+        Ok(PolicyPlan {
+            profile: self.profile.clone(),
+            actions: ActionSpaceRefinement::default(),
+        })
+    }
+
+    fn update(
+        &self,
+        _state: &Self::State,
+        _event: &PolicyEvent,
+    ) -> Result<Self::State, PolicyError> {
+        Err(PolicyError::new(
+            PolicyStage::Update,
+            "simulated transition failure",
+        ))
+    }
+}
+
+#[test]
+fn policy_can_require_tests_after_each_edit_and_replay_the_transition() {
+    let original = "pub fn retry() -> bool { false }\n";
+    let workspace = InMemoryWorkspace::new(
+        BTreeMap::from([(String::from("src/retry.rs"), String::from(original))]),
+        BTreeMap::from([(String::from("tests/retry.rs::retry_passes"), true)]),
+    );
+    let source = workspace
+        .file_ref("src/retry.rs")
+        .expect("the source should have an authoritative reference");
+    let test = workspace
+        .test_ref("tests/retry.rs::retry_passes")
+        .expect("the test should have an authoritative reference");
+    let revision = workspace
+        .current_revision(source)
+        .expect("the source revision should be readable")
+        .expect("the source should exist");
+    let selected_profile = profile("policy-tools", ActionSurfaceProfile::StructuredJson);
+    let policy = RequireTestsAfterEditPolicy {
+        profile: selected_profile,
+    };
+    let actions = vec![
+        Action::Read(Read::new(source)),
+        Action::Edit(Edit::new(source, revision, "false", "true")),
+        Action::RunTests(RunTests::new(vec![test])),
+    ];
+    let mut harness = AgentHarness::new(
+        workspace,
+        ScriptedModel::new(actions),
+        TestingConstraintCompiler::new(),
+        policy.clone(),
+        EpisodeSpec::new("Fix retry behavior."),
+    )
+    .expect("the policy should initialize");
+
+    assert_eq!(harness.step(), Ok(StepOutcome::Continue));
+    assert_eq!(harness.step(), Ok(StepOutcome::Continue));
+    assert_eq!(harness.step(), Ok(StepOutcome::Continue));
+
+    let forced_turn = &harness.trace()[2];
+    let resolution = forced_turn
+        .resolution
+        .as_ref()
+        .expect("the successful plan should have a resolved action space");
+    assert!(resolution.effective.read.is_none());
+    assert!(resolution.effective.search.is_none());
+    assert!(resolution.effective.edit.is_none());
+    assert!(resolution.effective.run_tests.is_some());
+    assert!(resolution.effective.finish.is_none());
+    assert!(!harness.policy_state().tests_required);
+
+    let edit_turn = &harness.trace()[1];
+    assert_eq!(
+        replay_policy_plan(&policy, &edit_turn.state_before, &edit_turn.turn)
+            .expect("the saved planning inputs should replay"),
+        edit_turn
+            .plan
+            .clone()
+            .expect("the edit turn should contain its policy plan")
+    );
+    let PolicyTransitionTrace::Updated {
+        state_before,
+        event,
+        state_after,
+    } = &edit_turn.transition
+    else {
+        panic!("the edit observation should update policy state")
+    };
+    assert_eq!(state_before, &edit_turn.state_before);
+    assert_eq!(
+        replay_policy_update(&policy, state_before, event)
+            .expect("the saved transition should replay"),
+        *state_after
+    );
+}
+
+#[test]
+fn invalid_policy_plan_fails_closed_before_compilation_or_generation() {
+    let workspace = InMemoryWorkspace::new(BTreeMap::new(), BTreeMap::new());
+    let model = ScriptedModel::new(vec![Action::Finish(Finish::new(
+        FinishStatus::Blocked,
+        "No action is possible.",
+    ))]);
+    let policy = EmptyActionSpacePolicy {
+        profile: profile("policy-tools", ActionSurfaceProfile::StructuredJson),
+    };
+    let mut harness = AgentHarness::new(
+        workspace,
+        model,
+        TestingConstraintCompiler::new(),
+        policy,
+        EpisodeSpec::new("Inspect the workspace."),
+    )
+    .expect("the policy should initialize");
+
+    let error = harness
+        .step()
+        .expect_err("an empty action space should fail before generation");
+
+    assert_eq!(
+        error,
+        HarnessError::Refinement(harness::contract::RefinementError::EmptyActionSpace)
+    );
+    assert!(harness.model().contexts().is_empty());
+    assert!(harness.compiler().history().is_empty());
+    assert!(matches!(
+        harness.trace()[0].outcome,
+        TraceOutcome::RefinementFailure { .. }
+    ));
+}
+
+#[test]
+fn failed_policy_update_preserves_prior_state_and_records_real_observation() {
+    let workspace = InMemoryWorkspace::new(
+        BTreeMap::from([(
+            String::from("src/retry.rs"),
+            String::from("pub fn retry() {}\n"),
+        )]),
+        BTreeMap::new(),
+    );
+    let source = workspace
+        .file_ref("src/retry.rs")
+        .expect("the source should have an authoritative reference");
+    let policy = FailingUpdatePolicy {
+        profile: profile("policy-tools", ActionSurfaceProfile::StructuredJson),
+    };
+    let mut harness = AgentHarness::new(
+        workspace,
+        ScriptedModel::new(vec![Action::Read(Read::new(source))]),
+        TestingConstraintCompiler::new(),
+        policy,
+        EpisodeSpec::new("Inspect retry behavior."),
+    )
+    .expect("the policy should initialize");
+
+    let error = harness
+        .step()
+        .expect_err("the policy transition should fail atomically");
+
+    assert_eq!(
+        error,
+        HarnessError::Policy(PolicyError::new(
+            PolicyStage::Update,
+            "simulated transition failure",
+        ))
+    );
+    assert_eq!(*harness.policy_state(), 7);
+    assert_eq!(harness.knowledge().file_snapshots.len(), 1);
+    assert!(matches!(
+        harness.trace()[0].transition,
+        PolicyTransitionTrace::Failed { .. }
+    ));
+    assert!(matches!(
+        harness.trace()[0].outcome,
+        TraceOutcome::Action {
+            outcome: ActionOutcome::Observation(_),
+            ..
+        }
+    ));
 }

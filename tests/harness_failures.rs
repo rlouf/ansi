@@ -8,10 +8,11 @@ use harness::compiler::{
     StaticSchemaCompiler, TestingConstraint, TestingConstraintCompiler,
 };
 use harness::context::{ContextConfig, ObservationFormat, WorkspaceView};
-use harness::contract::ActionContract;
+use harness::contract::EffectiveActionContract;
 use harness::executor::ExecutionError;
 use harness::harness::{
-    ActionOutcome, ActionSelection, AgentHarness, HarnessError, TraceEntry, TraceOutcome,
+    ActionOutcome, ActionSelection, AgentHarness, EpisodeSpec, HarnessError, InheritAllPolicy,
+    TraceEntry, TraceOutcome,
 };
 use harness::model::{
     ActionPresentation, ActionSurfaceProfile, Model, ModelEmission, ModelError, ModelGeneration,
@@ -161,7 +162,7 @@ impl ConstraintCompiler for MismatchedCompiler {
     fn compile(
         &mut self,
         profile: &ModelProfile,
-        contract: &ActionContract,
+        contract: &EffectiveActionContract,
     ) -> Result<Self::Compiled, CompilerError> {
         self.inner.compile(profile, contract)
     }
@@ -186,7 +187,7 @@ impl ConstraintCompiler for FailOnSecondCompile {
     fn compile(
         &mut self,
         profile: &ModelProfile,
-        contract: &ActionContract,
+        contract: &EffectiveActionContract,
     ) -> Result<Self::Compiled, CompilerError> {
         self.calls += 1;
         if self.calls == 2 {
@@ -299,6 +300,23 @@ fn profile(name: &str, action_surface: ActionSurfaceProfile) -> ModelProfile {
     ModelProfile::new(ProfileIdentity::new(name), action_surface)
 }
 
+fn inherit_all_harness<W, M, C>(
+    workspace: W,
+    model: M,
+    compiler: C,
+    profile: ModelProfile,
+    task: &str,
+) -> AgentHarness<W, M, C, InheritAllPolicy> {
+    AgentHarness::new(
+        workspace,
+        model,
+        compiler,
+        InheritAllPolicy::new(profile),
+        EpisodeSpec::new(task),
+    )
+    .expect("the inherit-all policy should initialize")
+}
+
 fn assert_unsupported_compiler_is_traced<C>(
     compiler: C,
     expected_mode: ConstraintMode,
@@ -313,10 +331,16 @@ where
         .expect("the seeded source should have a reference");
     let selected_profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
     let model = ScriptedModel::new(vec![Action::Read(Read::new(source))]);
-    let mut harness = AgentHarness::new(workspace, model, compiler, selected_profile.clone());
+    let mut harness = inherit_all_harness(
+        workspace,
+        model,
+        compiler,
+        selected_profile.clone(),
+        "Inspect retry behavior.",
+    );
 
     let error = harness
-        .step("Inspect retry behavior.")
+        .step()
         .expect_err("an unavailable compiler mode should fail before generation");
     let expected_error = CompilerError::Unsupported {
         integration: expected_integration,
@@ -328,7 +352,7 @@ where
     assert!(harness.knowledge().file_snapshots.is_empty());
     let entry = harness.trace()[0].clone();
     assert_eq!(entry.constraint_mode, expected_mode);
-    assert_eq!(entry.profile, selected_profile);
+    assert_eq!(entry.profile, Some(selected_profile));
     assert!(entry.workspace_id_before.is_some());
     assert!(entry.workspace_revision_before.is_some());
     assert_eq!(
@@ -380,15 +404,16 @@ fn compiler_mode_mismatch_is_traced_before_model_or_executor_dispatch() {
         .file_ref("src/retry.rs")
         .expect("the seeded source should have a reference");
     let model = ScriptedModel::new(vec![Action::Read(Read::new(source))]);
-    let mut harness = AgentHarness::new(
+    let mut harness = inherit_all_harness(
         workspace,
         model,
         MismatchedCompiler::new(),
         profile("generic-tools", ActionSurfaceProfile::StructuredJson),
+        "Inspect retry behavior.",
     );
 
     let error = harness
-        .step("Inspect retry behavior.")
+        .step()
         .expect_err("a compiler must not mislabel its applied generation mode");
     let expected = CompilerError::ModeMismatch {
         requested: ConstraintMode::Static,
@@ -428,10 +453,16 @@ fn harness_refreshes_ambient_state_before_each_model_action() {
     let model = ScriptedModel::new(actions);
     let compiler = harness::compiler::TestingConstraintCompiler::new();
     let selected_profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
-    let mut harness = AgentHarness::new(workspace, model, compiler, selected_profile.clone());
+    let mut harness = inherit_all_harness(
+        workspace,
+        model,
+        compiler,
+        selected_profile.clone(),
+        "Inspect retry behavior.",
+    );
 
     let result = harness
-        .run("Inspect retry behavior.")
+        .run()
         .expect("blocked finish should remain an explicit valid outcome");
 
     let current_revision = handle
@@ -454,12 +485,7 @@ fn harness_refreshes_ambient_state_before_each_model_action() {
         Some(&current_revision)
     );
     assert_eq!(harness.compiler().history().len(), 2);
-    assert!(
-        harness.compiler().history()[1]
-            .contract()
-            .editable_files
-            .is_empty()
-    );
+    assert!(harness.compiler().history()[1].contract().edit.is_none());
     assert_eq!(
         trace[0].workspace_revision_before,
         Some(first_workspace_revision.clone())
@@ -481,7 +507,7 @@ fn harness_refreshes_ambient_state_before_each_model_action() {
         trace[1].workspace_revision_after
     );
     for entry in trace {
-        assert_eq!(entry.profile, selected_profile);
+        assert_eq!(entry.profile, Some(selected_profile.clone()));
         assert_eq!(entry.workspace_id_before, Some(first_workspace_id.clone()));
     }
 }
@@ -503,10 +529,16 @@ fn invalid_model_action_returns_a_typed_contract_violation_without_side_effects(
     let model = ScriptedModel::new(vec![invalid_edit.clone()]);
     let compiler = harness::compiler::TestingConstraintCompiler::new();
     let selected_profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
-    let mut harness = AgentHarness::new(workspace, model, compiler, selected_profile.clone());
+    let mut harness = inherit_all_harness(
+        workspace,
+        model,
+        compiler,
+        selected_profile.clone(),
+        "Fix retry behavior.",
+    );
 
     let error = harness
-        .run("Fix retry behavior.")
+        .run()
         .expect_err("an unread file must not be editable even with the testing compiler");
 
     let HarnessError::ContractViolation { action } = error else {
@@ -526,7 +558,7 @@ fn invalid_model_action_returns_a_typed_contract_violation_without_side_effects(
     assert_eq!(outcome, &ActionOutcome::ContractViolation);
     assert_eq!(content, "pub fn retry() -> bool { false }\n");
     assert_eq!(trace.len(), 1);
-    assert_eq!(trace[0].profile, selected_profile);
+    assert_eq!(trace[0].profile, Some(selected_profile));
     assert!(trace[0].workspace_id_before.is_some());
     assert!(!trace[0].contract.allows(traced_action));
     assert_eq!(
@@ -548,10 +580,16 @@ fn executor_errors_after_action_selection_are_traced_before_returning() {
     let model = ScriptedModel::new(vec![action.clone()]);
     let compiler = harness::compiler::TestingConstraintCompiler::new();
     let selected_profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
-    let mut harness = AgentHarness::new(workspace, model, compiler, selected_profile.clone());
+    let mut harness = inherit_all_harness(
+        workspace,
+        model,
+        compiler,
+        selected_profile.clone(),
+        "Inspect retry behavior.",
+    );
 
     let error = harness
-        .run("Inspect retry behavior.")
+        .run()
         .expect_err("the simulated adapter failure should stop the loop");
 
     let expected = ExecutionError::Workspace(WorkspaceError::Unsupported(
@@ -561,7 +599,7 @@ fn executor_errors_after_action_selection_are_traced_before_returning() {
     assert_eq!(harness.trace().len(), 1);
     let entry = &harness.trace()[0];
     let (traced_action, outcome) = canonical_action(entry);
-    assert_eq!(entry.profile, selected_profile);
+    assert_eq!(entry.profile, Some(selected_profile));
     assert!(entry.workspace_id_before.is_some());
     assert_eq!(traced_action, &action);
     assert_eq!(outcome, &ActionOutcome::ExecutionError(expected));
@@ -602,10 +640,16 @@ fn stale_executor_observation_is_reduced_and_the_loop_can_continue() {
     );
     let compiler = harness::compiler::TestingConstraintCompiler::new();
     let selected_profile = profile("generic-shell", ActionSurfaceProfile::HybridTypedShell);
-    let mut harness = AgentHarness::new(workspace, model, compiler, selected_profile.clone());
+    let mut harness = inherit_all_harness(
+        workspace,
+        model,
+        compiler,
+        selected_profile.clone(),
+        "Fix retry behavior despite concurrent changes.",
+    );
 
     let result = harness
-        .run("Fix retry behavior despite concurrent changes.")
+        .run()
         .expect("a stale observation should not terminate the loop");
 
     let trace = harness.trace();
@@ -635,20 +679,31 @@ fn stale_executor_observation_is_reduced_and_the_loop_can_continue() {
         harness.knowledge().current_revisions.get(&source),
         stale.actual_revision.as_ref()
     );
-    assert!(
-        harness.compiler().history()[2]
-            .contract()
-            .editable_files
-            .is_empty()
-    );
+    assert!(harness.compiler().history()[2].contract().edit.is_none());
 
     for (index, step) in trace.iter().enumerate() {
         assert_eq!(step.iteration, index + 1);
-        assert!(!step.context_digest.is_empty());
-        assert!(step.context.render().contains("concurrent changes"));
-        assert_eq!(&step.profile, &selected_profile);
+        assert!(
+            !step
+                .context_digest
+                .as_ref()
+                .expect("a compiled turn should record its context digest")
+                .is_empty()
+        );
+        assert!(
+            step.context
+                .as_ref()
+                .expect("a compiled turn should record its context")
+                .render()
+                .contains("concurrent changes")
+        );
+        assert_eq!(step.profile.as_ref(), Some(&selected_profile));
         assert_eq!(
-            &step.contract,
+            &step
+                .resolution
+                .as_ref()
+                .expect("a compiled turn should record its policy resolution")
+                .effective,
             harness.compiler().history()[index].contract()
         );
         let (action, _outcome) = canonical_action(step);
@@ -681,10 +736,16 @@ fn malformed_model_output_is_traced_before_executor_dispatch() {
     let model = PresentedTextModel::new(*presentation, text.clone());
     let compiler = harness::compiler::TestingConstraintCompiler::new();
     let selected_profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
-    let mut harness = AgentHarness::new(workspace, model, compiler, selected_profile.clone());
+    let mut harness = inherit_all_harness(
+        workspace,
+        model,
+        compiler,
+        selected_profile.clone(),
+        "Inspect retry behavior.",
+    );
 
     let error = harness
-        .step("Inspect retry behavior.")
+        .step()
         .expect_err("malformed output must fail before execution");
 
     let HarnessError::Lowering(
@@ -705,7 +766,7 @@ fn malformed_model_output_is_traced_before_executor_dispatch() {
     };
     assert_eq!(output, &expected_output);
     assert_eq!(traced_error, &expected_error);
-    assert_eq!(harness.trace()[0].profile, selected_profile);
+    assert_eq!(harness.trace()[0].profile, Some(selected_profile.clone()));
     assert!(harness.trace()[0].workspace_id_before.is_some());
     assert_eq!(harness.compiler().history()[0].profile(), &selected_profile);
     assert!(harness.knowledge().file_snapshots.is_empty());
@@ -732,10 +793,16 @@ fn model_generation_failure_is_traced_before_executor_dispatch() {
     let model = PresentedTextModel { output: None };
     let compiler = harness::compiler::TestingConstraintCompiler::new();
     let selected_profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
-    let mut harness = AgentHarness::new(workspace, model, compiler, selected_profile.clone());
+    let mut harness = inherit_all_harness(
+        workspace,
+        model,
+        compiler,
+        selected_profile.clone(),
+        "Inspect retry behavior.",
+    );
 
     let error = harness
-        .step("Inspect retry behavior.")
+        .step()
         .expect_err("model exhaustion must fail before execution");
 
     assert_eq!(error, HarnessError::Model(ModelError::ScriptExhausted));
@@ -746,7 +813,7 @@ fn model_generation_failure_is_traced_before_executor_dispatch() {
             error: ModelError::ScriptExhausted,
         }
     );
-    assert_eq!(harness.trace()[0].profile, selected_profile);
+    assert_eq!(harness.trace()[0].profile, Some(selected_profile.clone()));
     assert!(harness.trace()[0].workspace_id_before.is_some());
     assert_eq!(harness.compiler().history()[0].profile(), &selected_profile);
     assert!(harness.knowledge().file_snapshots.is_empty());
@@ -784,10 +851,16 @@ fn invalid_typed_shell_output_is_rejected_before_executor_dispatch() {
     let model = PresentedTextModel::new(*presentation, text.clone());
     let compiler = harness::compiler::TestingConstraintCompiler::new();
     let selected_profile = profile("generic-shell", ActionSurfaceProfile::HybridTypedShell);
-    let mut harness = AgentHarness::new(workspace, model, compiler, selected_profile.clone());
+    let mut harness = inherit_all_harness(
+        workspace,
+        model,
+        compiler,
+        selected_profile.clone(),
+        "Inspect retry behavior.",
+    );
 
     let error = harness
-        .step("Inspect retry behavior.")
+        .step()
         .expect_err("an unknown command path must fail before execution");
 
     let expected_error = ModelSurfaceError::TypedShell {
@@ -804,7 +877,7 @@ fn invalid_typed_shell_output_is_rejected_before_executor_dispatch() {
             error: expected_error,
         }
     );
-    assert_eq!(harness.trace()[0].profile, selected_profile);
+    assert_eq!(harness.trace()[0].profile, Some(selected_profile.clone()));
     assert!(harness.trace()[0].workspace_id_before.is_some());
     assert_eq!(harness.compiler().history()[0].profile(), &selected_profile);
     assert!(harness.knowledge().file_snapshots.is_empty());
@@ -844,10 +917,16 @@ fn hybrid_json_read_is_rejected_before_executor_dispatch() {
     let model = PresentedTextModel::new(*presentation, text.clone());
     let compiler = harness::compiler::TestingConstraintCompiler::new();
     let selected_profile = profile("generic-shell", ActionSurfaceProfile::HybridTypedShell);
-    let mut harness = AgentHarness::new(workspace, model, compiler, selected_profile.clone());
+    let mut harness = inherit_all_harness(
+        workspace,
+        model,
+        compiler,
+        selected_profile.clone(),
+        "Inspect retry behavior.",
+    );
 
     let error = harness
-        .step("Inspect retry behavior.")
+        .step()
         .expect_err("hybrid reads must use the profile's typed-shell presentation");
 
     let expected_error = ModelSurfaceError::PresentationMismatch {
@@ -864,7 +943,7 @@ fn hybrid_json_read_is_rejected_before_executor_dispatch() {
             error: expected_error,
         }
     );
-    assert_eq!(harness.trace()[0].profile, selected_profile);
+    assert_eq!(harness.trace()[0].profile, Some(selected_profile.clone()));
     assert!(harness.trace()[0].workspace_id_before.is_some());
     assert_eq!(harness.compiler().history()[0].profile(), &selected_profile);
     assert!(harness.knowledge().file_snapshots.is_empty());
@@ -902,10 +981,16 @@ fn structured_profile_shell_read_is_rejected_before_executor_dispatch() {
     let model = PresentedTextModel::new(*presentation, text.clone());
     let compiler = harness::compiler::TestingConstraintCompiler::new();
     let selected_profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
-    let mut harness = AgentHarness::new(workspace, model, compiler, selected_profile.clone());
+    let mut harness = inherit_all_harness(
+        workspace,
+        model,
+        compiler,
+        selected_profile.clone(),
+        "Inspect retry behavior.",
+    );
 
     let error = harness
-        .step("Inspect retry behavior.")
+        .step()
         .expect_err("structured profiles must reject typed-shell reads");
 
     let expected_error = ModelSurfaceError::PresentationMismatch {
@@ -922,7 +1007,7 @@ fn structured_profile_shell_read_is_rejected_before_executor_dispatch() {
             error: expected_error,
         }
     );
-    assert_eq!(harness.trace()[0].profile, selected_profile);
+    assert_eq!(harness.trace()[0].profile, Some(selected_profile.clone()));
     assert!(harness.trace()[0].workspace_id_before.is_some());
     assert_eq!(harness.compiler().history()[0].profile(), &selected_profile);
     assert!(harness.knowledge().file_snapshots.is_empty());
@@ -961,31 +1046,28 @@ fn compiler_failure_workspace_transition_does_not_resurrect_older_history() {
         profile("generic-tools", ActionSurfaceProfile::StructuredJson).with_context(
             ContextConfig::new(WorkspaceView::None, 5, ObservationFormat::NativeLike),
         );
-    let mut harness = AgentHarness::new(
+    let mut harness = inherit_all_harness(
         workspace,
         model,
         FailOnSecondCompile::new(),
         selected_profile,
+        "Inspect retry behavior.",
     );
 
     assert_eq!(
-        harness
-            .step("Inspect retry behavior.")
-            .expect("the first read should succeed"),
+        harness.step().expect("the first read should succeed"),
         harness::harness::StepOutcome::Continue
     );
     assert_eq!(
         harness
-            .step("Inspect retry behavior.")
+            .step()
             .expect_err("the second compilation should fail"),
         HarnessError::Compiler(CompilerError::Unsupported {
             integration: "simulated second-turn failure",
         })
     );
     assert_eq!(
-        harness
-            .step("Inspect retry behavior.")
-            .expect("the third step should recover"),
+        harness.step().expect("the third step should recover"),
         harness::harness::StepOutcome::Finished(finish)
     );
 

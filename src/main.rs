@@ -10,7 +10,10 @@ use clap::{Args, Parser, Subcommand};
 use harness::actions::{ActionKind, Finish, FinishStatus};
 use harness::compiler::UnconstrainedCompiler;
 use harness::context::{ContextConfig, ObservationFormat, WorkspaceView};
-use harness::harness::{AgentHarness, HarnessError, StepOutcome, TraceEntry, TraceOutcome};
+use harness::harness::{
+    AgentHarness, EpisodeSpec, HarnessError, InheritAllPolicy, StepOutcome, TraceEntry,
+    TraceOutcome,
+};
 use harness::model::{
     ActionSurfaceProfile, BearerToken, ModelConfigError, ModelProfile, OpenAiChatCompletionsConfig,
     OpenAiChatCompletionsModel, ProfileIdentity,
@@ -150,10 +153,19 @@ fn run(args: RunArgs) -> Result<i32, CliError> {
         8,
         ObservationFormat::NativeLike,
     ));
-    let mut harness = AgentHarness::new(workspace, model, UnconstrainedCompiler::new(), profile);
+    let policy = InheritAllPolicy::new(profile);
+    let episode = EpisodeSpec::new(task);
+    let mut harness = AgentHarness::new(
+        workspace,
+        model,
+        UnconstrainedCompiler::new(),
+        policy,
+        episode,
+    )
+    .map_err(HarnessError::from)?;
 
     for turn in 1..=max_turns.get() {
-        let outcome = harness.step(&task)?;
+        let outcome = harness.step()?;
         let Some(entry) = harness.trace().last() else {
             return Err(CliError::MissingTrace);
         };
@@ -175,6 +187,8 @@ fn run(args: RunArgs) -> Result<i32, CliError> {
 
 fn progress_name(entry: &TraceEntry) -> &'static str {
     match &entry.outcome {
+        TraceOutcome::PolicyFailure { error: _error } => "policy failure",
+        TraceOutcome::RefinementFailure { error: _error } => "refinement failure",
         TraceOutcome::CompilerFailure { error: _error } => "compiler failure",
         TraceOutcome::ModelFailure { error: _error } => "model failure",
         TraceOutcome::LoweringFailure {

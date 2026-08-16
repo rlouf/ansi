@@ -5,8 +5,8 @@
 Its main idea is simple:
 
 > The runtime keeps authoritative knowledge of the workspace. The model sees a
-> smaller view for reasoning. The same knowledge defines exactly which actions
-> the model can take next.
+> smaller view for reasoning. That knowledge defines everything semantically
+> valid, and a stateful policy may select the subset available on the next turn.
 
 The model does not need to rediscover facts that the environment already
 knows. It also cannot turn a guess into an executable action.
@@ -38,8 +38,8 @@ edit(
 )
 ```
 
-Rust defines the shape of each action. The current workspace state narrows the
-valid values on every turn.
+Rust defines the shape of each action. The current workspace state defines the
+valid values on every turn; policy may only narrow them further.
 
 For example:
 
@@ -62,35 +62,49 @@ Edit.search
 ```text
 ACTUAL WORLD
   repository, filesystem, tests, diagnostics
-                       │
-                       │ typed observations
-                       ▼
+        │ typed observations
+        ▼
 KNOWLEDGE STATE
   facts established by the runtime
-          │                         │
-          │ lossy projection        │ exact runtime domains
-          ▼                         ▼
-MODEL CONTEXT                 ACTION CONTRACT
-  what the model sees           what is valid now
-          │                         │
-          └──────────┬──────────────┘
-                     ▼
-             CONSTRAINT COMPILER
-                     │
-                     ▼
-                   MODEL
-                     │ one action
-                     ▼
-                  EXECUTOR
-                     │ typed observation
-                     └──────────────► KNOWLEDGE STATE
+        └──► semantic ActionContract
+                    + KnowledgeState + PolicyState
+                         │
+                         ▼
+                  AgentPolicy::plan
+                    ├──► ModelProfile
+                    └──► ActionSpaceRefinement
+
+semantic ActionContract + ActionSpaceRefinement
+                         │
+                         ▼
+                 resolve intersection
+                         │
+                         ▼
+               EffectiveActionContract
+
+KnowledgeState + ModelProfile ──► ModelContext
+EffectiveActionContract + ModelProfile ──► compiled surface
+
+ModelContext + compiled surface ──► MODEL ──► Action
+Action + EffectiveActionContract ──► validator ──► EXECUTOR
+                                                        │
+                                                        └──► typed observation
+                                                               │
+                                                               └──► KNOWLEDGE STATE
 ```
 
-The two outputs of `KnowledgeState` serve different purposes:
+Authoritative knowledge serves two different purposes:
 
 - `ModelContext` is a concise view used for reasoning.
-- `ActionContract` is the complete set of actions and values that are valid
-  now.
+- The semantic `ActionContract` is the complete set of actions and values that
+  are valid now.
+
+An `AgentPolicy` may narrow that semantic space for one turn by hiding tools,
+restricting argument domains, or requiring an exact test set. It also selects
+the model-facing profile before context projection. Refinement resolution
+materializes one normalized `EffectiveActionContract`; both the model surface
+and the post-generation validator consume that same object. A policy cannot
+create a tool, reference, revision, permission, or other semantic capability.
 
 They do not need to contain the same information. The harness may know 10,000
 file references while showing the model a five-line repository summary. All
@@ -107,17 +121,20 @@ Each iteration is deliberately small:
 ```text
 1. Observe cheap workspace state.
 2. Reduce typed observations into KnowledgeState.
-3. Project the model context.
-4. Build the current ActionContract.
-5. Compile the contract for the selected model profile.
-6. Ask the model for exactly one action.
-7. Lower the model output into a canonical typed Action.
-8. Validate and execute the action.
-9. Reduce the typed result into KnowledgeState.
+3. Build the current semantic ActionContract.
+4. Ask the AgentPolicy for a profile and ActionSpaceRefinement.
+5. Validate the refinement and resolve an EffectiveActionContract.
+6. Project model context using the selected profile.
+7. Compile the effective contract into the model-facing action surface.
+8. Ask the model for exactly one action.
+9. Lower and defensively validate a canonical typed Action.
+10. Execute it and reduce the typed result into KnowledgeState.
+11. Update policy state from the typed outcome.
 ```
 
 All external changes pass through the executor. Model prose cannot change the
-workspace.
+workspace. Policy transitions observe outcomes rather than merely selected
+actions, so a rejected or stale edit does not count as a successful edit.
 
 ## Example trajectory
 
@@ -140,9 +157,11 @@ Finish(Fixed)
   is available because passing evidence matches W2
 ```
 
-This is not a fixed workflow. The available actions follow from current
-preconditions. The model can read another file, search again, or run more tests
-at any point where those actions are valid.
+Without additional policy constraints, the available actions follow from
+current semantic preconditions. A stateful policy can further require the next
+model-selected action—for example, after a successful edit it can expose only
+`RunTests` with an exact required test set. V0 does not execute that action on
+the model's behalf.
 
 ## Ambient and lazy knowledge
 
@@ -199,14 +218,17 @@ Both lower to the same semantic action:
 RunTests { tests: [TestRef(17)] }
 ```
 
+The policy selects a profile before context is projected for the turn.
 Profiles control what the model sees and speaks. They do not change what an
 action means, update authoritative knowledge, or execute side effects.
 
 ## OpenAI-compatible models
 
 `OpenAiChatCompletionsModel` connects the harness to any compatible
-`/v1/chat/completions` server. It sends the five canonical actions as native
-function definitions and requires one function call per turn.
+`/v1/chat/completions` server. It derives the native function definitions for
+each request from that turn's `EffectiveActionContract` and requires one
+function call per turn. Disabled tools are omitted; representable argument
+domains and bounds are narrowed in their schemas.
 
 The provider call is preserved before the harness trusts it:
 
@@ -218,7 +240,7 @@ SurfaceCall
   exact provider name, argument JSON, and call ID
         ↓
 exact-turn CompiledModelSurface
-  resolves "src/retry.rs" only against the current ActionContract
+  resolves "src/retry.rs" only against the current EffectiveActionContract
         ↓
 Action::Read { file: FileRef(7) }
         ↓
@@ -229,11 +251,12 @@ The HTTP adapter cannot create a `FileRef` or `TestRef`. A plausible but
 unknown path is rejected during surface lowering and never reaches the
 executor.
 
-The vanilla and constrained conditions share this path. Vanilla exposes broad
-string schemas and performs runtime-domain validation after generation. A
-dynamic compiler narrows those same human-readable values during generation.
-Both produce the same `SurfaceCall`, canonical `Action`, typed observation, and
-trace.
+The unconstrained compiler is still a no-token-mask baseline, but its provider
+schema presents the effective per-turn action space rather than five static,
+broad tools. Constraints that the provider schema cannot express remain
+enforced by exact-turn lowering and defensive validation. Future static and
+dynamic compilers use the same normalized contract and fail explicitly when
+they cannot represent a constraint.
 
 The adapter accepts an API base URL, a model identifier, and an optional bearer
 token. For the local Qwen server used during development:
@@ -282,6 +305,10 @@ the `Edit` domain only after its current revision has been read. Edits still use
 an exact base revision and a unique search span, and the executor rechecks the
 file immediately before writing.
 
+The CLI deliberately uses a fixed-profile, inherit-all policy. V0 adds no
+`--policy` flag or dynamic policy-loading path; custom policies are ordinary
+Rust implementations linked into a runner.
+
 Progress is written to stderr. The final status, summary, and number of turns
 are written to stdout. Exit code `0` means `fixed` or `no_change_required`, `1`
 means the run failed, and `2` means the model reported `blocked` or exhausted
@@ -291,11 +318,21 @@ The local Qwen configuration above completed a real two-turn smoke task: it
 read `Cargo.toml`, confirmed that `clap` and `ureq` were present, and finished
 with `no_change_required` without editing the repository.
 
-## Stateful constraints
+## State-refined agent policies
 
-The action contract is rebuilt from current knowledge on every turn. The
-constraint compiler turns that contract into the model's exact next-action
-space.
+The semantic contract is rebuilt from current knowledge on every turn. A Rust
+`AgentPolicy` returns a per-turn `ActionSpaceRefinement` and model profile.
+Refinement can only narrow semantic validity:
+
+- preserve or hide a canonical tool;
+- restrict files, tests, finish statuses, and finite string values;
+- set string-length or test-cardinality bounds;
+- require an exact, unique test set.
+
+The runtime validates and intersects those constraints once. Empty or invalid
+refinements fail closed rather than falling back to the semantic contract. The
+normalized `EffectiveActionContract` then drives compilation, provider-visible
+tools, lowering, and defensive validation.
 
 This supports dependent constraints such as:
 
@@ -307,9 +344,11 @@ Edit.base_revision is fixed to revision R12
 Edit.search is restricted to valid spans from file_7@R12
 ```
 
-The contract is semantic and model-independent. A profile decides how the
-contract is represented in JSON tools, typed shell syntax, or another
-model-facing language.
+The contract is semantic and model-independent. Policy state is separate from
+`KnowledgeState`: knowledge records authoritative facts, while policy state
+records control intent such as whether tests are due. The policy-selected
+profile decides how the effective contract is represented in JSON tools, typed
+shell syntax, or another implemented model-facing language.
 
 ## Stale-world safety
 
@@ -343,12 +382,14 @@ for W2 do not prove that W3 is correct.
 Each turn records enough typed information to explain what happened:
 
 - workspace identity and revision;
+- policy identity and canonical state checkpoint before the turn;
+- semantic action contract, policy plan, and refinement resolution;
 - exact model context and digest;
-- semantic action contract;
 - model profile and constraint mode;
 - raw model output;
 - lowered canonical action;
 - typed observation or failure;
+- policy event and either the state-after checkpoint or transition failure;
 - resulting workspace revision.
 
 This lets evaluations distinguish between:
@@ -360,20 +401,29 @@ This lets evaluations distinguish between:
 - compiler failure;
 - successful completion.
 
+V0 replay is deliberately scoped to policy determinism. Given the recorded
+episode, turn checkpoint, state, and typed event, a caller-supplied linked
+policy can be checked for the same plan and transition. Replay does not rerun
+workspace side effects, provider calls, or model sampling, and does not claim
+that the world or model is deterministic.
+
 ## Code map
 
 - `src/types.rs`, `src/actions.rs`, and `src/observations.rs` define the typed
   machine.
 - `src/knowledge.rs` owns authoritative state reduction.
 - `src/context.rs` builds the lossy model projection.
-- `src/contract.rs` derives the valid action space.
+- `src/contract.rs` derives semantic domains and resolves policy refinements
+  into normalized effective contracts.
 - `src/model.rs` defines model profiles, action surfaces, and the
   OpenAI-compatible model adapter.
-- `src/compiler.rs` connects semantic contracts to decoding constraints.
+- `src/compiler.rs` connects normalized effective contracts to decoding
+  constraints and exact-turn lowering.
 - `src/workspace.rs` and `src/executor.rs` own world access and side effects.
-- `src/harness.rs` runs the one-action loop and records traces.
+- `src/harness.rs` owns the policy lifecycle, runs the one-action loop, records
+  staged policy traces, and verifies policy replay checkpoints.
 
-The detailed model-profile design is in
+The detailed policy and model-profile design is in
 [`docs/typed-shell.md`](docs/typed-shell.md).
 
 ## Development

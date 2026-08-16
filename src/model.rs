@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::actions::{Action, ActionKind, Edit, Finish, FinishStatus, Read, RunTests, Search};
 use crate::compiler::{CompiledConstraint, UnconstrainedConstraint};
 use crate::context::{ContextConfig, ModelContext};
-use crate::contract::ActionContract;
+use crate::contract::{EffectiveActionContract, StringDomain};
 use crate::types::{FileRef, Revision, TestRef};
 
 /// Identifies the resolved model-facing harness profile used for one run.
@@ -27,7 +27,8 @@ use crate::types::{FileRef, Revision, TestRef};
 /// let identity = ProfileIdentity::new("generic-tools");
 /// assert_eq!(identity.as_str(), "generic-tools");
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct ProfileIdentity(String);
 
 impl ProfileIdentity {
@@ -54,7 +55,8 @@ impl ProfileIdentity {
 /// let surface = ActionSurfaceProfile::StructuredJson;
 /// assert_eq!(surface, ActionSurfaceProfile::StructuredJson);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ActionSurfaceProfile {
     /// Uses the canonical tagged JSON representation for every action.
     StructuredJson,
@@ -285,7 +287,7 @@ pub enum ModelGeneration {
 /// );
 /// assert_eq!(profile.identity().as_str(), "generic-shell");
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelProfile {
     identity: ProfileIdentity,
     action_surface: ActionSurfaceProfile,
@@ -396,7 +398,7 @@ impl fmt::Display for StructuredJsonError {
 
 impl Error for StructuredJsonError {}
 
-/// Encodes canonical tagged JSON against one owned semantic turn contract.
+/// Encodes canonical tagged JSON against one owned effective turn contract.
 ///
 /// The codec accepts only the exact serialization emitted by the harness. This
 /// gives model adapters one unambiguous document while the semantic contract
@@ -405,31 +407,33 @@ impl Error for StructuredJsonError {}
 /// # Examples
 ///
 /// ```
-/// use harness::contract::build_action_contract;
+/// use harness::contract::{ActionSpaceRefinement, build_action_contract, resolve_refinement};
 /// use harness::knowledge::KnowledgeState;
 /// use harness::model::StructuredJsonCodec;
 ///
-/// let contract = build_action_contract(&KnowledgeState::default());
+/// let semantic = build_action_contract(&KnowledgeState::default());
+/// let contract = resolve_refinement(&semantic, &ActionSpaceRefinement::default())
+///     .unwrap().effective;
 /// let codec = StructuredJsonCodec::new(&contract);
 /// assert!(codec.decode("{}").is_err());
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructuredJsonCodec {
-    contract: ActionContract,
+    contract: EffectiveActionContract,
 }
 
 impl StructuredJsonCodec {
-    /// Creates a codec pinned to one exact semantic action contract.
+    /// Creates a codec pinned to one exact effective action contract.
     #[must_use]
-    pub fn new(contract: &ActionContract) -> Self {
+    pub fn new(contract: &EffectiveActionContract) -> Self {
         Self {
             contract: contract.clone(),
         }
     }
 
-    /// Returns the semantic contract owned by this turn codec.
+    /// Returns the effective contract owned by this turn codec.
     #[must_use]
-    pub const fn contract(&self) -> &ActionContract {
+    pub const fn contract(&self) -> &EffectiveActionContract {
         &self.contract
     }
 
@@ -602,23 +606,25 @@ impl Error for TypedShellError {}
 /// # Examples
 ///
 /// ```
-/// use harness::contract::build_action_contract;
+/// use harness::contract::{ActionSpaceRefinement, build_action_contract, resolve_refinement};
 /// use harness::knowledge::KnowledgeState;
 /// use harness::model::TypedShellCodec;
 ///
-/// let contract = build_action_contract(&KnowledgeState::default());
+/// let semantic = build_action_contract(&KnowledgeState::default());
+/// let contract = resolve_refinement(&semantic, &ActionSpaceRefinement::default())
+///     .unwrap().effective;
 /// let codec = TypedShellCodec::new(&contract).unwrap();
 /// assert!(codec.decode("cat missing.rs").is_err());
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedShellCodec {
-    contract: ActionContract,
+    contract: EffectiveActionContract,
     files_by_label: BTreeMap<String, FileRef>,
     tests_by_label: BTreeMap<String, TestRef>,
 }
 
 impl TypedShellCodec {
-    /// Creates an owned resolver for one exact semantic action contract.
+    /// Creates an owned resolver for one exact effective action contract.
     ///
     /// # Errors
     ///
@@ -628,39 +634,45 @@ impl TypedShellCodec {
     /// # Examples
     ///
     /// ```
-    /// use harness::contract::build_action_contract;
+    /// use harness::contract::{ActionSpaceRefinement, build_action_contract, resolve_refinement};
     /// use harness::knowledge::KnowledgeState;
     /// use harness::model::TypedShellCodec;
     ///
-    /// let contract = build_action_contract(&KnowledgeState::default());
+    /// let semantic = build_action_contract(&KnowledgeState::default());
+    /// let contract = resolve_refinement(&semantic, &ActionSpaceRefinement::default())
+    ///     .unwrap().effective;
     /// assert!(TypedShellCodec::new(&contract).is_ok());
     /// ```
-    pub fn new(contract: &ActionContract) -> Result<Self, TypedShellError> {
+    pub fn new(contract: &EffectiveActionContract) -> Result<Self, TypedShellError> {
         let mut files_by_label = BTreeMap::new();
-        for file in &contract.readable_files {
-            let Some(label) = contract.readable_file_labels.get(file) else {
-                return Err(TypedShellError::MissingFileLabel { file: *file });
-            };
-            let label = label.as_str().to_owned();
-            let Some(existing) = files_by_label.insert(label.clone(), *file) else {
-                continue;
-            };
-            if existing != *file {
-                return Err(TypedShellError::AmbiguousFileLabel { label });
+        if let Some(read) = &contract.read {
+            for file in &read.files {
+                let Some(label) = read.labels.get(file) else {
+                    return Err(TypedShellError::MissingFileLabel { file: *file });
+                };
+                let label = label.as_str().to_owned();
+                let Some(existing) = files_by_label.insert(label.clone(), *file) else {
+                    continue;
+                };
+                if existing != *file {
+                    return Err(TypedShellError::AmbiguousFileLabel { label });
+                }
             }
         }
 
         let mut tests_by_label = BTreeMap::new();
-        for test in &contract.runnable_tests {
-            let Some(label) = contract.runnable_test_labels.get(test) else {
-                return Err(TypedShellError::MissingTestLabel { test: *test });
-            };
-            let label = label.clone();
-            let Some(existing) = tests_by_label.insert(label.clone(), *test) else {
-                continue;
-            };
-            if existing != *test {
-                return Err(TypedShellError::AmbiguousTestLabel { label });
+        if let Some(run_tests) = &contract.run_tests {
+            for test in &run_tests.tests {
+                let Some(label) = run_tests.labels.get(test) else {
+                    return Err(TypedShellError::MissingTestLabel { test: *test });
+                };
+                let label = label.clone();
+                let Some(existing) = tests_by_label.insert(label.clone(), *test) else {
+                    continue;
+                };
+                if existing != *test {
+                    return Err(TypedShellError::AmbiguousTestLabel { label });
+                }
             }
         }
 
@@ -682,7 +694,7 @@ impl TypedShellCodec {
     ///
     /// ```
     /// use harness::actions::{Action, Search};
-    /// use harness::contract::build_action_contract;
+    /// use harness::contract::{ActionSpaceRefinement, build_action_contract, resolve_refinement};
     /// use harness::knowledge::KnowledgeState;
     /// use harness::model::TypedShellCodec;
     ///
@@ -694,14 +706,22 @@ impl TypedShellCodec {
     ///         harness::types::RelativePath::new("src/lib.rs"),
     ///     ),
     /// );
-    /// let codec = TypedShellCodec::new(&build_action_contract(&state)).unwrap();
+    /// let semantic = build_action_contract(&state);
+    /// let contract = resolve_refinement(&semantic, &ActionSpaceRefinement::default())
+    ///     .unwrap().effective;
+    /// let codec = TypedShellCodec::new(&contract).unwrap();
     /// assert_eq!(codec.encode(&Action::Search(Search::new("retry"))).unwrap(), "rg retry");
     /// ```
     pub fn encode(&self, action: &Action) -> Result<String, TypedShellError> {
         match action {
             Action::Read(read) => {
                 self.ensure_allowed(action)?;
-                let Some(label) = self.contract.readable_file_labels.get(&read.file) else {
+                let Some(domain) = &self.contract.read else {
+                    return Err(TypedShellError::ContractViolation {
+                        action: action.clone(),
+                    });
+                };
+                let Some(label) = domain.labels.get(&read.file) else {
                     return Err(TypedShellError::MissingFileLabel { file: read.file });
                 };
                 Ok(shell_words::join(["cat", label.as_str()]))
@@ -717,7 +737,12 @@ impl TypedShellCodec {
                 self.ensure_allowed(action)?;
                 let mut words = vec![String::from("pytest")];
                 for test in &run.tests {
-                    let Some(label) = self.contract.runnable_test_labels.get(test) else {
+                    let Some(domain) = &self.contract.run_tests else {
+                        return Err(TypedShellError::ContractViolation {
+                            action: action.clone(),
+                        });
+                    };
+                    let Some(label) = domain.labels.get(test) else {
                         return Err(TypedShellError::MissingTestLabel { test: *test });
                     };
                     words.push(label.clone());
@@ -740,11 +765,14 @@ impl TypedShellCodec {
     /// # Examples
     ///
     /// ```
-    /// use harness::contract::build_action_contract;
+    /// use harness::contract::{ActionSpaceRefinement, build_action_contract, resolve_refinement};
     /// use harness::knowledge::KnowledgeState;
     /// use harness::model::{TypedShellCodec, TypedShellError};
     ///
-    /// let codec = TypedShellCodec::new(&build_action_contract(&KnowledgeState::default())).unwrap();
+    /// let semantic = build_action_contract(&KnowledgeState::default());
+    /// let contract = resolve_refinement(&semantic, &ActionSpaceRefinement::default())
+    ///     .unwrap().effective;
+    /// let codec = TypedShellCodec::new(&contract).unwrap();
     /// assert_eq!(
     ///     codec.decode("ls"),
     ///     Err(TypedShellError::UnsupportedCommand { command: "ls".to_owned() }),
@@ -921,7 +949,7 @@ impl Error for SurfaceCallError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SurfaceCallCodec {
-    contract: ActionContract,
+    contract: EffectiveActionContract,
     files_by_label: BTreeMap<String, FileRef>,
     tests_by_label: BTreeMap<String, TestRef>,
 }
@@ -961,33 +989,39 @@ struct FinishCallArguments {
 }
 
 impl SurfaceCallCodec {
-    fn new(contract: &ActionContract) -> Result<Self, SurfaceCallError> {
+    fn new(contract: &EffectiveActionContract) -> Result<Self, SurfaceCallError> {
         let mut files_by_label = BTreeMap::new();
-        for file in &contract.readable_files {
-            let Some(label) = contract.readable_file_labels.get(file) else {
-                return Err(SurfaceCallError::MissingFileLabel { file: *file });
-            };
-            let label = label.as_str().to_owned();
-            let Some(existing) = files_by_label.insert(label.clone(), *file) else {
-                continue;
-            };
-            if existing != *file {
-                return Err(SurfaceCallError::AmbiguousFileLabel { label });
+        if let Some(read) = &contract.read {
+            for file in &read.files {
+                let Some(label) = read.labels.get(file) else {
+                    return Err(SurfaceCallError::MissingFileLabel { file: *file });
+                };
+                insert_surface_file_label(&mut files_by_label, *file, label.as_str())?;
+            }
+        }
+        if let Some(edit) = &contract.edit {
+            for file in edit.files.keys() {
+                let Some(label) = edit.labels.get(file) else {
+                    return Err(SurfaceCallError::MissingFileLabel { file: *file });
+                };
+                insert_surface_file_label(&mut files_by_label, *file, label.as_str())?;
             }
         }
 
         let mut tests_by_label = BTreeMap::new();
-        for test in &contract.runnable_tests {
-            let Some(label) = contract.runnable_test_labels.get(test) else {
-                return Err(SurfaceCallError::MissingTestLabel { test: *test });
-            };
-            let Some(existing) = tests_by_label.insert(label.clone(), *test) else {
-                continue;
-            };
-            if existing != *test {
-                return Err(SurfaceCallError::AmbiguousTestLabel {
-                    label: label.clone(),
-                });
+        if let Some(run_tests) = &contract.run_tests {
+            for test in &run_tests.tests {
+                let Some(label) = run_tests.labels.get(test) else {
+                    return Err(SurfaceCallError::MissingTestLabel { test: *test });
+                };
+                let Some(existing) = tests_by_label.insert(label.clone(), *test) else {
+                    continue;
+                };
+                if existing != *test {
+                    return Err(SurfaceCallError::AmbiguousTestLabel {
+                        label: label.clone(),
+                    });
+                }
             }
         }
 
@@ -1085,6 +1119,21 @@ impl SurfaceCallCodec {
     }
 }
 
+fn insert_surface_file_label(
+    files_by_label: &mut BTreeMap<String, FileRef>,
+    file: FileRef,
+    label: &str,
+) -> Result<(), SurfaceCallError> {
+    let label = label.to_owned();
+    let Some(existing) = files_by_label.insert(label.clone(), file) else {
+        return Ok(());
+    };
+    if existing == file {
+        return Ok(());
+    }
+    Err(SurfaceCallError::AmbiguousFileLabel { label })
+}
+
 /// Reports compilation or decoding failures at the model-facing ABI boundary.
 ///
 /// # Examples
@@ -1168,7 +1217,7 @@ impl Error for ModelSurfaceError {
 /// # Examples
 ///
 /// ```
-/// use harness::contract::build_action_contract;
+/// use harness::contract::{ActionSpaceRefinement, build_action_contract, resolve_refinement};
 /// use harness::knowledge::KnowledgeState;
 /// use harness::model::{
 ///     ActionSurfaceProfile, CompiledActionSurface, CompiledModelSurface, ModelProfile,
@@ -1179,7 +1228,9 @@ impl Error for ModelSurfaceError {
 ///     ProfileIdentity::new("generic-tools"),
 ///     ActionSurfaceProfile::StructuredJson,
 /// );
-/// let contract = build_action_contract(&KnowledgeState::default());
+/// let semantic = build_action_contract(&KnowledgeState::default());
+/// let contract = resolve_refinement(&semantic, &ActionSpaceRefinement::default())
+///     .unwrap().effective;
 /// let surface = CompiledModelSurface::new(&profile, &contract).unwrap();
 /// assert!(matches!(
 ///     surface.action_surface(),
@@ -1196,18 +1247,18 @@ pub enum CompiledActionSurface {
     /// Uses typed shell for read/search/tests alongside structured JSON actions.
     HybridTypedShell {
         /// Stores the turn-pinned typed shell command codec.
-        typed_shell: TypedShellCodec,
+        typed_shell: Box<TypedShellCodec>,
         /// Stores the turn-pinned structured codec for edit and finish actions.
         structured_json: StructuredJsonCodec,
     },
 }
 
-/// Compiles one semantic contract into a resolved model-facing action ABI.
+/// Compiles one effective contract into a resolved model-facing action ABI.
 ///
 /// # Examples
 ///
 /// ```
-/// use harness::contract::build_action_contract;
+/// use harness::contract::{ActionSpaceRefinement, build_action_contract, resolve_refinement};
 /// use harness::knowledge::KnowledgeState;
 /// use harness::model::{
 ///     ActionSurfaceProfile, CompiledModelSurface, ModelProfile, ProfileIdentity,
@@ -1217,14 +1268,16 @@ pub enum CompiledActionSurface {
 ///     ProfileIdentity::new("generic-tools"),
 ///     ActionSurfaceProfile::StructuredJson,
 /// );
-/// let contract = build_action_contract(&KnowledgeState::default());
+/// let semantic = build_action_contract(&KnowledgeState::default());
+/// let contract = resolve_refinement(&semantic, &ActionSpaceRefinement::default())
+///     .unwrap().effective;
 /// let surface = CompiledModelSurface::new(&profile, &contract).unwrap();
 /// assert_eq!(surface.profile(), &profile);
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledModelSurface {
     profile: ModelProfile,
-    contract: ActionContract,
+    contract: EffectiveActionContract,
     action_surface: CompiledActionSurface,
     surface_call: SurfaceCallCodec,
 }
@@ -1235,10 +1288,10 @@ impl CompiledModelSurface {
     /// # Errors
     ///
     /// Returns a typed surface error when the selected codec cannot resolve
-    /// the authoritative labels present in the semantic contract.
+    /// the authoritative labels present in the effective contract.
     pub fn new(
         profile: &ModelProfile,
-        contract: &ActionContract,
+        contract: &EffectiveActionContract,
     ) -> Result<Self, ModelSurfaceError> {
         let action_surface = match profile.action_surface() {
             ActionSurfaceProfile::StructuredJson => CompiledActionSurface::StructuredJson {
@@ -1248,7 +1301,7 @@ impl CompiledModelSurface {
                 let typed_shell = TypedShellCodec::new(contract)
                     .map_err(|error| ModelSurfaceError::TypedShell { error })?;
                 CompiledActionSurface::HybridTypedShell {
-                    typed_shell,
+                    typed_shell: Box::new(typed_shell),
                     structured_json: StructuredJsonCodec::new(contract),
                 }
             }
@@ -1269,9 +1322,9 @@ impl CompiledModelSurface {
         &self.profile
     }
 
-    /// Returns the model-independent semantic contract for this turn.
+    /// Returns the model-independent effective contract for this turn.
     #[must_use]
-    pub const fn contract(&self) -> &ActionContract {
+    pub const fn contract(&self) -> &EffectiveActionContract {
         &self.contract
     }
 
@@ -1296,7 +1349,7 @@ impl CompiledModelSurface {
     ///
     /// ```
     /// use harness::actions::{Action, Finish, FinishStatus};
-    /// use harness::contract::build_action_contract;
+    /// use harness::contract::{ActionSpaceRefinement, build_action_contract, resolve_refinement};
     /// use harness::knowledge::KnowledgeState;
     /// use harness::model::{
     ///     ActionPresentation, ActionSurfaceProfile, CompiledModelSurface, ModelProfile,
@@ -1307,7 +1360,9 @@ impl CompiledModelSurface {
     ///     ProfileIdentity::new("generic-tools"),
     ///     ActionSurfaceProfile::StructuredJson,
     /// );
-    /// let contract = build_action_contract(&KnowledgeState::default());
+    /// let semantic = build_action_contract(&KnowledgeState::default());
+    /// let contract = resolve_refinement(&semantic, &ActionSpaceRefinement::default())
+    ///     .unwrap().effective;
     /// let surface = CompiledModelSurface::new(&profile, &contract).unwrap();
     /// let output = r#"{"tool":"finish","arguments":{"status":"blocked","summary":"Blocked."}}"#;
     /// assert_eq!(
@@ -1353,7 +1408,7 @@ impl CompiledModelSurface {
     ///
     /// ```
     /// use harness::actions::{Action, Finish, FinishStatus};
-    /// use harness::contract::build_action_contract;
+    /// use harness::contract::{ActionSpaceRefinement, build_action_contract, resolve_refinement};
     /// use harness::knowledge::KnowledgeState;
     /// use harness::model::{
     ///     ActionSurfaceProfile, CompiledModelSurface, ModelEmission, ModelOutput,
@@ -1364,7 +1419,9 @@ impl CompiledModelSurface {
     ///     ProfileIdentity::new("generic-tools"),
     ///     ActionSurfaceProfile::StructuredJson,
     /// );
-    /// let contract = build_action_contract(&KnowledgeState::default());
+    /// let semantic = build_action_contract(&KnowledgeState::default());
+    /// let contract = resolve_refinement(&semantic, &ActionSpaceRefinement::default())
+    ///     .unwrap().effective;
     /// let surface = CompiledModelSurface::new(&profile, &contract).unwrap();
     /// let output = ModelOutput {
     ///     emission: ModelEmission::Call(SurfaceCall {
@@ -1733,7 +1790,7 @@ impl OpenAiChatCompletionsModel {
         &self.config
     }
 
-    fn request(&self, context: &ModelContext) -> serde_json::Value {
+    fn request(&self, context: &ModelContext, surface: &CompiledModelSurface) -> serde_json::Value {
         let mut messages = Vec::new();
         if !self.config.system_prompt.is_empty() {
             messages.push(serde_json::json!({
@@ -1748,7 +1805,7 @@ impl OpenAiChatCompletionsModel {
         serde_json::json!({
             "model": self.config.model,
             "messages": messages,
-            "tools": openai_function_tools(),
+            "tools": openai_function_tools(surface.contract()),
             "tool_choice": "required",
             "parallel_tool_calls": false,
             "n": 1,
@@ -1756,8 +1813,12 @@ impl OpenAiChatCompletionsModel {
         })
     }
 
-    fn send(&self, context: &ModelContext) -> Result<ModelOutput, ModelError> {
-        let request_body = self.request(context);
+    fn send(
+        &self,
+        context: &ModelContext,
+        surface: &CompiledModelSurface,
+    ) -> Result<ModelOutput, ModelError> {
+        let request_body = self.request(context, surface);
         let started = Instant::now();
         let mut request = self
             .agent
@@ -1834,7 +1895,8 @@ impl Model<UnconstrainedConstraint> for OpenAiChatCompletionsModel {
         if surface != ActionSurfaceProfile::StructuredJson {
             return Err(ModelError::UnsupportedActionSurface { surface });
         }
-        self.send(context).map(ModelGeneration::Output)
+        self.send(context, constraint.surface())
+            .map(ModelGeneration::Output)
     }
 }
 
@@ -1970,44 +2032,81 @@ fn bounded_text(value: &str, maximum_chars: usize) -> String {
     bounded
 }
 
-fn openai_function_tools() -> Vec<serde_json::Value> {
-    vec![
-        openai_function_tool(
+fn openai_function_tools(contract: &EffectiveActionContract) -> Vec<serde_json::Value> {
+    let mut tools = Vec::new();
+    if let Some(read) = &contract.read {
+        let mut labels = Vec::new();
+        for file in &read.files {
+            let Some(label) = read.labels.get(file) else {
+                continue;
+            };
+            labels.push(serde_json::Value::String(label.as_str().to_owned()));
+        }
+        tools.push(openai_function_tool(
             "read",
             "Read one existing workspace file.",
             serde_json::json!({
                 "type": "object",
-                "properties": {"file": {"type": "string"}},
+                "properties": {"file": {"type": "string", "enum": labels}},
                 "required": ["file"],
                 "additionalProperties": false
             }),
-        ),
-        openai_function_tool(
+        ));
+    }
+    if let Some(search) = &contract.search {
+        tools.push(openai_function_tool(
             "search",
             "Search the current workspace for exact text.",
             serde_json::json!({
                 "type": "object",
-                "properties": {"query": {"type": "string", "minLength": 1}},
+                "properties": {"query": openai_string_schema(&search.query)},
                 "required": ["query"],
                 "additionalProperties": false
             }),
-        ),
-        openai_function_tool(
+        ));
+    }
+    if let Some(edit) = &contract.edit {
+        let mut files = Vec::new();
+        let mut revisions = BTreeMap::new();
+        for (file, domain) in &edit.files {
+            let Some(label) = edit.labels.get(file) else {
+                continue;
+            };
+            files.push(serde_json::Value::String(label.as_str().to_owned()));
+            revisions.insert(
+                domain.revision.as_str().to_owned(),
+                serde_json::Value::String(domain.revision.as_str().to_owned()),
+            );
+        }
+        let mut revisions_values = Vec::new();
+        for revision in revisions.into_values() {
+            revisions_values.push(revision);
+        }
+        tools.push(openai_function_tool(
             "edit",
             "Replace one exact span in a file snapshot that is still current.",
             serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file": {"type": "string"},
-                    "base_revision": {"type": "string"},
-                    "search": {"type": "string", "minLength": 1},
-                    "replacement": {"type": "string"}
+                    "file": {"type": "string", "enum": files},
+                    "base_revision": {"type": "string", "enum": revisions_values},
+                    "search": openai_string_schema(&edit.search),
+                    "replacement": openai_string_schema(&edit.replacement)
                 },
                 "required": ["file", "base_revision", "search", "replacement"],
                 "additionalProperties": false
             }),
-        ),
-        openai_function_tool(
+        ));
+    }
+    if let Some(run_tests) = &contract.run_tests {
+        let mut labels = Vec::new();
+        for test in &run_tests.tests {
+            let Some(label) = run_tests.labels.get(test) else {
+                continue;
+            };
+            labels.push(serde_json::Value::String(label.clone()));
+        }
+        tools.push(openai_function_tool(
             "run_tests",
             "Run one or more tests already known to the workspace.",
             serde_json::json!({
@@ -2015,15 +2114,25 @@ fn openai_function_tools() -> Vec<serde_json::Value> {
                 "properties": {
                     "tests": {
                         "type": "array",
-                        "items": {"type": "string"},
-                        "minItems": 1
+                        "items": {"type": "string", "enum": labels},
+                        "minItems": run_tests.min_tests,
+                        "maxItems": run_tests.max_tests,
+                        "uniqueItems": true
                     }
                 },
                 "required": ["tests"],
                 "additionalProperties": false
             }),
-        ),
-        openai_function_tool(
+        ));
+    }
+    if let Some(finish) = &contract.finish {
+        let mut statuses = Vec::new();
+        for status in &finish.statuses {
+            statuses.push(serde_json::Value::String(
+                finish_status_name(*status).to_owned(),
+            ));
+        }
+        tools.push(openai_function_tool(
             "finish",
             "Finish the task with a typed status and concise summary.",
             serde_json::json!({
@@ -2031,15 +2140,50 @@ fn openai_function_tools() -> Vec<serde_json::Value> {
                 "properties": {
                     "status": {
                         "type": "string",
-                        "enum": ["fixed", "no_change_required", "blocked"]
+                        "enum": statuses
                     },
-                    "summary": {"type": "string"}
+                    "summary": openai_string_schema(&finish.summary)
                 },
                 "required": ["status", "summary"],
                 "additionalProperties": false
             }),
-        ),
-    ]
+        ));
+    }
+    tools
+}
+
+fn openai_string_schema(domain: &StringDomain) -> serde_json::Value {
+    let mut schema = serde_json::Map::new();
+    schema.insert(
+        String::from("type"),
+        serde_json::Value::String(String::from("string")),
+    );
+    schema.insert(
+        String::from("minLength"),
+        serde_json::Value::from(domain.min_chars),
+    );
+    if let Some(max_chars) = domain.max_chars {
+        schema.insert(
+            String::from("maxLength"),
+            serde_json::Value::from(max_chars),
+        );
+    }
+    if let Some(values) = &domain.values {
+        let mut variants = Vec::new();
+        for value in values {
+            variants.push(serde_json::Value::String(value.clone()));
+        }
+        schema.insert(String::from("enum"), serde_json::Value::Array(variants));
+    }
+    serde_json::Value::Object(schema)
+}
+
+const fn finish_status_name(status: FinishStatus) -> &'static str {
+    match status {
+        FinishStatus::Fixed => "fixed",
+        FinishStatus::NoChangeRequired => "no_change_required",
+        FinishStatus::Blocked => "blocked",
+    }
 }
 
 fn openai_function_tool(

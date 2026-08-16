@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::contract::ActionContract;
 use crate::knowledge::KnowledgeState;
@@ -29,7 +29,8 @@ const INSPECTED_FILES_LIMIT: usize = 10;
 /// let view = WorkspaceView::TopLevel;
 /// assert_eq!(view, WorkspaceView::TopLevel);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WorkspaceView {
     /// Omits the ambient workspace inventory from model context.
     None,
@@ -51,7 +52,8 @@ pub enum WorkspaceView {
 /// let format = ObservationFormat::NativeLike;
 /// assert_eq!(format, ObservationFormat::NativeLike);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ObservationFormat {
     /// Uses tagged JSON, summarizing ambient workspace domains rather than expanding them.
     Structured,
@@ -73,7 +75,7 @@ pub enum ObservationFormat {
 /// assert_eq!(config.workspace_view(), WorkspaceView::Full);
 /// assert_eq!(config.history_observations(), 3);
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextConfig {
     workspace_view: WorkspaceView,
     history_observations: usize,

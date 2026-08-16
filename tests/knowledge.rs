@@ -271,3 +271,101 @@ fn changing_workspace_identity_clears_workspace_scoped_history() {
     );
     assert_eq!(state.current_revisions.get(&first_ref), Some(&revision));
 }
+
+#[test]
+fn knowledge_state_round_trips_through_json_with_snapshot_entries() {
+    let source = file(1, "src/retry.rs");
+    let tests_file = file(2, "tests/retry.rs");
+    let source_ref = source.reference;
+    let tests_file_ref = tests_file.reference;
+    let retry_test = test(1, "retry::retries_transient_failure");
+    let source_revision = Revision::new("source_revision_1");
+    let tests_revision = Revision::new("tests_revision_1");
+    let state = reduce_knowledge(
+        KnowledgeState::default(),
+        workspace_observed(
+            "workspace_revision_1",
+            vec![
+                ObservedFile::new(source, source_revision.clone()),
+                ObservedFile::new(tests_file, tests_revision.clone()),
+            ],
+            vec![source_ref],
+            vec![retry_test.clone()],
+        ),
+    );
+    let state = reduce_knowledge(
+        state,
+        ReadResult::new(FileSnapshot::new(
+            tests_file_ref,
+            tests_revision,
+            "#[test]\nfn retry_succeeds() {}\n",
+        )),
+    );
+    let state = reduce_knowledge(
+        state,
+        ReadResult::new(FileSnapshot::new(
+            source_ref,
+            source_revision,
+            "const RETRIES: usize = 1;\n",
+        )),
+    );
+    let state = reduce_knowledge(
+        state,
+        TestRunResult {
+            outcomes: vec![TestOutcome {
+                test: retry_test.reference,
+                status: TestStatus::Passed,
+                detail: String::new(),
+            }],
+            workspace_revision: WorkspaceRevision::new("workspace_revision_1"),
+        },
+    );
+
+    let value = serde_json::to_value(&state).expect("knowledge should serialize");
+    let snapshots = value
+        .get("file_snapshots")
+        .expect("serialized knowledge should contain snapshots");
+    assert!(snapshots.is_array());
+    let restored: KnowledgeState =
+        serde_json::from_value(value).expect("serialized knowledge should deserialize");
+
+    assert_eq!(restored, state);
+}
+
+#[test]
+fn knowledge_state_serialization_is_stable_across_snapshot_insertion_order() {
+    let source_ref = FileRef::new(FileId::new(1));
+    let tests_ref = FileRef::new(FileId::new(2));
+    let source_revision = Revision::new("source_revision_1");
+    let tests_revision = Revision::new("tests_revision_1");
+    let source_snapshot = FileSnapshot::new(
+        source_ref,
+        source_revision.clone(),
+        "const RETRIES: usize = 1;\n",
+    );
+    let tests_snapshot = FileSnapshot::new(
+        tests_ref,
+        tests_revision.clone(),
+        "#[test]\nfn retry_succeeds() {}\n",
+    );
+    let mut source_first = KnowledgeState::default();
+    source_first.file_snapshots.insert(
+        (source_ref, source_revision.clone()),
+        source_snapshot.clone(),
+    );
+    source_first
+        .file_snapshots
+        .insert((tests_ref, tests_revision.clone()), tests_snapshot.clone());
+    let mut tests_first = KnowledgeState::default();
+    tests_first
+        .file_snapshots
+        .insert((tests_ref, tests_revision), tests_snapshot);
+    tests_first
+        .file_snapshots
+        .insert((source_ref, source_revision), source_snapshot);
+
+    let source_first = serde_json::to_value(source_first).expect("knowledge should serialize");
+    let tests_first = serde_json::to_value(tests_first).expect("knowledge should serialize");
+
+    assert_eq!(source_first, tests_first);
+}

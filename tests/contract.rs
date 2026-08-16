@@ -1,7 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use harness::actions::{Action, Edit, Finish, FinishStatus, Read, RunTests};
-use harness::contract::build_action_contract;
+use harness::actions::{Action, Edit, Finish, FinishStatus, Read, RunTests, Search};
+use harness::contract::{
+    ActionContract, ActionSpaceRefinement, CollectionSelection, EditConstraints, FinishConstraints,
+    ReadConstraints, RunTestsConstraints, SearchConstraints, Selection, StringConstraints,
+    ToolRule, build_action_contract, resolve_refinement,
+};
 use harness::knowledge::{KnowledgeState, reduce_knowledge};
 use harness::observations::{
     Observation, ObservedFile, ReadResult, TestOutcome, TestRunResult, TestStatus,
@@ -24,6 +28,96 @@ fn retry_test() -> KnownTest {
         TestRef::new(TestId::new(1)),
         "tests/retry.rs::retry_succeeds",
     )
+}
+
+fn docs_file() -> KnownFile {
+    KnownFile::new(
+        FileRef::new(FileId::new(2)),
+        RelativePath::new("docs/retry.md"),
+    )
+}
+
+fn docs_test() -> KnownTest {
+    KnownTest::new(
+        TestRef::new(TestId::new(2)),
+        "tests/docs.rs::retry_documented",
+    )
+}
+
+struct PolicyFixture {
+    contract: ActionContract,
+    source: FileRef,
+    docs: FileRef,
+    retry_test: TestRef,
+    docs_test: TestRef,
+    revision: Revision,
+}
+
+fn policy_fixture() -> PolicyFixture {
+    let source = source_file();
+    let docs = docs_file();
+    let source_ref = source.reference();
+    let docs_ref = docs.reference();
+    let retry_test = retry_test();
+    let docs_test = docs_test();
+    let revision = Revision::new("1");
+    let mut state = reduce_knowledge(
+        KnowledgeState::default(),
+        Observation::WorkspaceObserved(WorkspaceObserved {
+            workspace_id: WorkspaceId::new("workspace-1"),
+            root: String::from("/workspace"),
+            workspace_revision: WorkspaceRevision::new("workspace-revision-1"),
+            files: vec![
+                ObservedFile {
+                    file: source,
+                    revision: revision.clone(),
+                },
+                ObservedFile {
+                    file: docs,
+                    revision: Revision::new("2"),
+                },
+            ],
+            editable_files: vec![source_ref, docs_ref],
+            tests: vec![retry_test.clone(), docs_test.clone()],
+        }),
+    );
+    state = reduce_knowledge(
+        state,
+        Observation::ReadResult(ReadResult {
+            snapshot: FileSnapshot::new(source_ref, revision.clone(), "RETRIES = 1\nretry()\n"),
+        }),
+    );
+    state = reduce_knowledge(
+        state,
+        Observation::ReadResult(ReadResult {
+            snapshot: FileSnapshot::new(docs_ref, Revision::new("2"), "Document retry behavior\n"),
+        }),
+    );
+
+    PolicyFixture {
+        contract: build_action_contract(&state),
+        source: source_ref,
+        docs: docs_ref,
+        retry_test: retry_test.reference(),
+        docs_test: docs_test.reference(),
+        revision,
+    }
+}
+
+fn any_string_constraints() -> StringConstraints {
+    StringConstraints {
+        values: Selection::AnyValid,
+        min_chars: None,
+        max_chars: None,
+    }
+}
+
+fn exact_string_constraints(value: &str) -> StringConstraints {
+    StringConstraints {
+        values: Selection::Only(BTreeSet::from([String::from(value)])),
+        min_chars: None,
+        max_chars: None,
+    }
 }
 
 fn observe_workspace(
@@ -340,4 +434,355 @@ fn empty_passing_test_run_does_not_prove_fixed() {
             .finish_statuses
             .contains(&FinishStatus::Fixed)
     );
+}
+
+#[test]
+fn inherit_refinement_preserves_semantic_action_validity() {
+    let fixture = policy_fixture();
+    let resolution = resolve_refinement(&fixture.contract, &ActionSpaceRefinement::default())
+        .expect("an inherit-all refinement should resolve");
+    let actions = [
+        Action::Read(Read::new(fixture.source)),
+        Action::Read(Read::new(FileRef::new(FileId::new(99)))),
+        Action::Search(Search::new("retry")),
+        Action::Search(Search::new("")),
+        Action::Edit(Edit::new(
+            fixture.source,
+            fixture.revision.clone(),
+            "RETRIES = 1",
+            "RETRIES = 2",
+        )),
+        Action::RunTests(RunTests::new(vec![fixture.retry_test])),
+        Action::Finish(Finish::new(FinishStatus::Blocked, "Cannot continue")),
+    ];
+
+    for action in actions {
+        assert_eq!(
+            resolution.effective.allows(&action),
+            fixture.contract.allows(&action)
+        );
+    }
+}
+
+#[test]
+fn disabled_tool_is_hidden_from_the_effective_action_contract() {
+    let fixture = policy_fixture();
+    let refinement = ActionSpaceRefinement {
+        read: ToolRule::Disabled,
+        ..ActionSpaceRefinement::default()
+    };
+    let resolution = resolve_refinement(&fixture.contract, &refinement)
+        .expect("other inherited actions should keep the action space non-empty");
+    let read = Action::Read(Read::new(fixture.source));
+    let search = Action::Search(Search::new("retry"));
+
+    assert!(fixture.contract.allows(&read));
+    assert!(!resolution.effective.allows(&read));
+    assert!(resolution.effective.allows(&search));
+}
+
+#[test]
+fn known_file_and_test_constraints_narrow_effective_domains() {
+    let fixture = policy_fixture();
+    let refinement = ActionSpaceRefinement {
+        read: ToolRule::Refine(ReadConstraints {
+            files: Selection::Only(BTreeSet::from([fixture.source])),
+        }),
+        run_tests: ToolRule::Refine(RunTestsConstraints {
+            tests: CollectionSelection::SubsetOf(BTreeSet::from([fixture.retry_test])),
+            min_tests: 1,
+            max_tests: Some(1),
+        }),
+        ..ActionSpaceRefinement::default()
+    };
+    let resolution = resolve_refinement(&fixture.contract, &refinement)
+        .expect("known semantic references should resolve");
+
+    assert!(
+        resolution
+            .effective
+            .allows(&Action::Read(Read::new(fixture.source)))
+    );
+    assert!(
+        !resolution
+            .effective
+            .allows(&Action::Read(Read::new(fixture.docs)))
+    );
+    assert!(
+        resolution
+            .effective
+            .allows(&Action::RunTests(RunTests::new(vec![fixture.retry_test])))
+    );
+    assert!(
+        !resolution
+            .effective
+            .allows(&Action::RunTests(RunTests::new(vec![fixture.docs_test])))
+    );
+}
+
+#[test]
+fn unknown_file_and_test_constraints_fail_closed() {
+    let fixture = policy_fixture();
+    let file_refinement = ActionSpaceRefinement {
+        read: ToolRule::Refine(ReadConstraints {
+            files: Selection::Only(BTreeSet::from([FileRef::new(FileId::new(99))])),
+        }),
+        ..ActionSpaceRefinement::default()
+    };
+    let test_refinement = ActionSpaceRefinement {
+        run_tests: ToolRule::Refine(RunTestsConstraints {
+            tests: CollectionSelection::SubsetOf(BTreeSet::from([TestRef::new(TestId::new(99))])),
+            min_tests: 1,
+            max_tests: None,
+        }),
+        ..ActionSpaceRefinement::default()
+    };
+
+    assert!(resolve_refinement(&fixture.contract, &file_refinement).is_err());
+    assert!(resolve_refinement(&fixture.contract, &test_refinement).is_err());
+}
+
+#[test]
+fn empty_only_selection_is_rejected() {
+    let fixture = policy_fixture();
+    let refinement = ActionSpaceRefinement {
+        read: ToolRule::Refine(ReadConstraints {
+            files: Selection::Only(BTreeSet::new()),
+        }),
+        ..ActionSpaceRefinement::default()
+    };
+
+    assert!(resolve_refinement(&fixture.contract, &refinement).is_err());
+}
+
+#[test]
+fn invalid_string_bounds_are_rejected() {
+    let fixture = policy_fixture();
+    let refinement = ActionSpaceRefinement {
+        search: ToolRule::Refine(SearchConstraints {
+            query: StringConstraints {
+                values: Selection::AnyValid,
+                min_chars: Some(5),
+                max_chars: Some(4),
+            },
+        }),
+        ..ActionSpaceRefinement::default()
+    };
+
+    assert!(resolve_refinement(&fixture.contract, &refinement).is_err());
+}
+
+#[test]
+fn string_constraints_reject_values_outside_the_selected_domain_and_bounds() {
+    let fixture = policy_fixture();
+    let refinement = ActionSpaceRefinement {
+        search: ToolRule::Refine(SearchConstraints {
+            query: StringConstraints {
+                values: Selection::Only(BTreeSet::from([
+                    String::from("retry"),
+                    String::from("workspace"),
+                ])),
+                min_chars: Some(5),
+                max_chars: Some(5),
+            },
+        }),
+        ..ActionSpaceRefinement::default()
+    };
+    let resolution = resolve_refinement(&fixture.contract, &refinement)
+        .expect("at least one selected query satisfies the length bounds");
+
+    assert!(
+        resolution
+            .effective
+            .allows(&Action::Search(Search::new("retry")))
+    );
+    assert!(
+        !resolution
+            .effective
+            .allows(&Action::Search(Search::new("workspace")))
+    );
+    assert!(
+        !resolution
+            .effective
+            .allows(&Action::Search(Search::new("other")))
+    );
+}
+
+#[test]
+fn invalid_test_cardinality_is_rejected() {
+    let fixture = policy_fixture();
+    let refinement = ActionSpaceRefinement {
+        run_tests: ToolRule::Refine(RunTestsConstraints {
+            tests: CollectionSelection::AnySubset,
+            min_tests: 2,
+            max_tests: Some(1),
+        }),
+        ..ActionSpaceRefinement::default()
+    };
+
+    assert!(resolve_refinement(&fixture.contract, &refinement).is_err());
+}
+
+#[test]
+fn subset_test_selection_allows_unique_subsets_within_cardinality() {
+    let fixture = policy_fixture();
+    let refinement = ActionSpaceRefinement {
+        run_tests: ToolRule::Refine(RunTestsConstraints {
+            tests: CollectionSelection::SubsetOf(BTreeSet::from([
+                fixture.retry_test,
+                fixture.docs_test,
+            ])),
+            min_tests: 1,
+            max_tests: Some(2),
+        }),
+        ..ActionSpaceRefinement::default()
+    };
+    let resolution = resolve_refinement(&fixture.contract, &refinement)
+        .expect("the selected tests are runnable");
+
+    assert!(
+        resolution
+            .effective
+            .allows(&Action::RunTests(RunTests::new(vec![fixture.retry_test])))
+    );
+    assert!(
+        resolution
+            .effective
+            .allows(&Action::RunTests(RunTests::new(vec![
+                fixture.retry_test,
+                fixture.docs_test
+            ],)))
+    );
+}
+
+#[test]
+fn exact_test_selection_requires_the_complete_selected_set() {
+    let fixture = policy_fixture();
+    let refinement = ActionSpaceRefinement {
+        run_tests: ToolRule::Refine(RunTestsConstraints {
+            tests: CollectionSelection::Exactly(BTreeSet::from([
+                fixture.retry_test,
+                fixture.docs_test,
+            ])),
+            min_tests: 1,
+            max_tests: Some(2),
+        }),
+        ..ActionSpaceRefinement::default()
+    };
+    let resolution = resolve_refinement(&fixture.contract, &refinement)
+        .expect("the exact selected test set is runnable");
+
+    assert!(
+        !resolution
+            .effective
+            .allows(&Action::RunTests(RunTests::new(vec![fixture.retry_test])))
+    );
+    assert!(
+        resolution
+            .effective
+            .allows(&Action::RunTests(RunTests::new(vec![
+                fixture.retry_test,
+                fixture.docs_test
+            ],)))
+    );
+}
+
+#[test]
+fn duplicate_run_test_references_are_rejected_by_both_contract_layers() {
+    let fixture = policy_fixture();
+    let duplicate = Action::RunTests(RunTests::new(vec![fixture.retry_test, fixture.retry_test]));
+    let resolution = resolve_refinement(&fixture.contract, &ActionSpaceRefinement::default())
+        .expect("an inherit-all refinement should resolve");
+
+    assert!(!fixture.contract.allows(&duplicate));
+    assert!(!resolution.effective.allows(&duplicate));
+}
+
+#[test]
+fn policy_constraints_reject_otherwise_semantically_valid_actions() {
+    let fixture = policy_fixture();
+    let refinement = ActionSpaceRefinement {
+        finish: ToolRule::Refine(FinishConstraints {
+            statuses: Selection::Only(BTreeSet::from([FinishStatus::Blocked])),
+            summary: StringConstraints {
+                values: Selection::AnyValid,
+                min_chars: Some(5),
+                max_chars: Some(20),
+            },
+        }),
+        ..ActionSpaceRefinement::default()
+    };
+    let resolution = resolve_refinement(&fixture.contract, &refinement)
+        .expect("the blocked finish domain should remain inhabited");
+    let short = Action::Finish(Finish::new(FinishStatus::Blocked, "stop"));
+    let valid = Action::Finish(Finish::new(FinishStatus::Blocked, "Cannot proceed"));
+    let no_change = Action::Finish(Finish::new(
+        FinishStatus::NoChangeRequired,
+        "Already correct",
+    ));
+
+    assert!(fixture.contract.allows(&short));
+    assert!(fixture.contract.allows(&no_change));
+    assert!(!resolution.effective.allows(&short));
+    assert!(resolution.effective.allows(&valid));
+    assert!(!resolution.effective.allows(&no_change));
+}
+
+#[test]
+fn edit_constraints_preserve_the_semantic_base_revision() {
+    let fixture = policy_fixture();
+    let refinement = ActionSpaceRefinement {
+        edit: ToolRule::Refine(EditConstraints {
+            files: Selection::Only(BTreeSet::from([fixture.source])),
+            search: exact_string_constraints("RETRIES = 1"),
+            replacement: any_string_constraints(),
+        }),
+        ..ActionSpaceRefinement::default()
+    };
+    let resolution = resolve_refinement(&fixture.contract, &refinement)
+        .expect("the constrained edit exists in the semantic domain");
+    let valid = Action::Edit(Edit::new(
+        fixture.source,
+        fixture.revision,
+        "RETRIES = 1",
+        "RETRIES = 2",
+    ));
+    let wrong_revision = Action::Edit(Edit::new(
+        fixture.source,
+        Revision::new("policy-selected"),
+        "RETRIES = 1",
+        "RETRIES = 2",
+    ));
+
+    assert!(resolution.effective.allows(&valid));
+    assert!(!resolution.effective.allows(&wrong_revision));
+}
+
+#[test]
+fn edit_constraints_with_no_semantically_valid_search_are_rejected() {
+    let fixture = policy_fixture();
+    let refinement = ActionSpaceRefinement {
+        edit: ToolRule::Refine(EditConstraints {
+            files: Selection::Only(BTreeSet::from([fixture.source])),
+            search: exact_string_constraints("missing()"),
+            replacement: any_string_constraints(),
+        }),
+        ..ActionSpaceRefinement::default()
+    };
+
+    assert!(resolve_refinement(&fixture.contract, &refinement).is_err());
+}
+
+#[test]
+fn disabling_every_tool_rejects_an_empty_total_action_space() {
+    let fixture = policy_fixture();
+    let refinement = ActionSpaceRefinement {
+        read: ToolRule::Disabled,
+        search: ToolRule::Disabled,
+        edit: ToolRule::Disabled,
+        run_tests: ToolRule::Disabled,
+        finish: ToolRule::Disabled,
+    };
+
+    assert!(resolve_refinement(&fixture.contract, &refinement).is_err());
 }

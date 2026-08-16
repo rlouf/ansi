@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fmt;
 
-use crate::contract::ActionContract;
+use crate::contract::EffectiveActionContract;
 use crate::model::{CompiledModelSurface, ModelProfile, ModelSurfaceError};
 
 /// Identifies the requested generation-time constraint condition.
@@ -98,7 +98,7 @@ pub trait CompiledConstraint {
     fn mode(&self) -> ConstraintMode;
 }
 
-/// Compiles a semantic contract into one model-specific constraint value.
+/// Compiles an effective contract into one model-specific constraint value.
 pub trait ConstraintCompiler {
     /// Names the representation consumed by its corresponding model adapter.
     type Compiled: CompiledConstraint;
@@ -106,7 +106,7 @@ pub trait ConstraintCompiler {
     /// Returns the generation constraint condition requested from this compiler.
     fn mode(&self) -> ConstraintMode;
 
-    /// Compiles one turn's independently derived semantic contract.
+    /// Compiles one turn's normalized effective contract.
     ///
     /// # Errors
     ///
@@ -114,11 +114,11 @@ pub trait ConstraintCompiler {
     fn compile(
         &mut self,
         profile: &ModelProfile,
-        contract: &ActionContract,
+        contract: &EffectiveActionContract,
     ) -> Result<Self::Compiled, CompilerError>;
 }
 
-/// Preserves a resolved profile and semantic contract as a test constraint.
+/// Preserves a resolved profile and effective contract as a test constraint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestingConstraint {
     surface: CompiledModelSurface,
@@ -131,9 +131,9 @@ impl TestingConstraint {
         self.surface.profile()
     }
 
-    /// Returns the semantic contract preserved for deterministic tests.
+    /// Returns the effective contract preserved for deterministic tests.
     #[must_use]
-    pub const fn contract(&self) -> &ActionContract {
+    pub const fn contract(&self) -> &EffectiveActionContract {
         self.surface.contract()
     }
 
@@ -186,7 +186,7 @@ impl ConstraintCompiler for TestingConstraintCompiler {
     fn compile(
         &mut self,
         profile: &ModelProfile,
-        contract: &ActionContract,
+        contract: &EffectiveActionContract,
     ) -> Result<Self::Compiled, CompilerError> {
         let surface = CompiledModelSurface::new(profile, contract)
             .map_err(|error| CompilerError::Surface { error })?;
@@ -203,7 +203,7 @@ impl ConstraintCompiler for TestingConstraintCompiler {
 /// ```
 /// use harness::compiler::{CompiledConstraint, ConstraintCompiler, ConstraintMode,
 ///     UnconstrainedCompiler};
-/// use harness::contract::build_action_contract;
+/// use harness::contract::{ActionSpaceRefinement, build_action_contract, resolve_refinement};
 /// use harness::knowledge::KnowledgeState;
 /// use harness::model::{ActionSurfaceProfile, ModelProfile, ProfileIdentity};
 ///
@@ -211,7 +211,9 @@ impl ConstraintCompiler for TestingConstraintCompiler {
 ///     ProfileIdentity::new("baseline"),
 ///     ActionSurfaceProfile::StructuredJson,
 /// );
-/// let contract = build_action_contract(&KnowledgeState::default());
+/// let semantic = build_action_contract(&KnowledgeState::default());
+/// let contract = resolve_refinement(&semantic, &ActionSpaceRefinement::default())
+///     .unwrap().effective;
 /// let compiled = UnconstrainedCompiler::new().compile(&profile, &contract).unwrap();
 /// assert_eq!(compiled.mode(), ConstraintMode::Unconstrained);
 /// ```
@@ -264,7 +266,7 @@ impl ConstraintCompiler for UnconstrainedCompiler {
     fn compile(
         &mut self,
         profile: &ModelProfile,
-        contract: &ActionContract,
+        contract: &EffectiveActionContract,
     ) -> Result<Self::Compiled, CompilerError> {
         let surface = CompiledModelSurface::new(profile, contract)
             .map_err(|error| CompilerError::Surface { error })?;
@@ -320,7 +322,7 @@ impl ConstraintCompiler for StaticSchemaCompiler {
     fn compile(
         &mut self,
         _profile: &ModelProfile,
-        _contract: &ActionContract,
+        _contract: &EffectiveActionContract,
     ) -> Result<Self::Compiled, CompilerError> {
         Err(CompilerError::Unsupported {
             integration: "static schema constraint compiler",
@@ -366,7 +368,7 @@ impl ConstraintCompiler for DotTxtConstraintCompiler {
     fn compile(
         &mut self,
         _profile: &ModelProfile,
-        _contract: &ActionContract,
+        _contract: &EffectiveActionContract,
     ) -> Result<Self::Compiled, CompilerError> {
         Err(CompilerError::Unsupported {
             integration: ".txt constraint compiler",

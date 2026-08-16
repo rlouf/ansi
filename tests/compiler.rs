@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use harness::actions::{Action, ActionKind, Edit, Finish, FinishStatus, Read, RunTests, Search};
 use harness::compiler::{
@@ -7,7 +7,10 @@ use harness::compiler::{
     UnconstrainedCompiler,
 };
 use harness::context::{ContextConfig, ModelContext, project_context};
-use harness::contract::{ActionContract, EditFileDomain};
+use harness::contract::{
+    ActionContract, ActionSpaceRefinement, EditFileDomain, EffectiveActionContract,
+    PolicyResolution, ReadConstraints, Selection, ToolRule, resolve_refinement,
+};
 use harness::knowledge::KnowledgeState;
 use harness::model::{
     ActionPresentation, ActionSurfaceProfile, CompiledActionSurface, Model, ModelEmission,
@@ -93,9 +96,45 @@ fn compile<C>(compiler: &mut C, profile: &ModelProfile, contract: &ActionContrac
 where
     C: ConstraintCompiler,
 {
+    let contract = effective_contract(contract, ActionSpaceRefinement::default());
+    compiler
+        .compile(profile, &contract)
+        .expect("the testing compiler should compile the effective contract")
+}
+
+fn effective_contract(
+    semantic: &ActionContract,
+    refinement: ActionSpaceRefinement,
+) -> EffectiveActionContract {
+    let PolicyResolution {
+        semantic: _semantic,
+        refinement: _refinement,
+        effective,
+    } = resolve_refinement(semantic, &refinement).expect("the test refinement should resolve");
+    effective
+}
+
+fn compile_effective<C>(
+    compiler: &mut C,
+    profile: &ModelProfile,
+    contract: &EffectiveActionContract,
+) -> C::Compiled
+where
+    C: ConstraintCompiler,
+{
     compiler
         .compile(profile, contract)
-        .expect("the testing compiler should compile the semantic contract")
+        .expect("the testing compiler should compile the effective contract")
+}
+
+fn structured_codec(contract: &ActionContract) -> StructuredJsonCodec {
+    let contract = effective_contract(contract, ActionSpaceRefinement::default());
+    StructuredJsonCodec::new(&contract)
+}
+
+fn typed_shell_codec(contract: &ActionContract) -> Result<TypedShellCodec, TypedShellError> {
+    let contract = effective_contract(contract, ActionSpaceRefinement::default());
+    TypedShellCodec::new(&contract)
 }
 
 fn generate<M>(
@@ -137,6 +176,7 @@ fn constraint_mode_is_owned_by_the_compiler_not_the_profile() {
 #[test]
 fn unconstrained_compilation_retains_the_exact_defensive_surface() {
     let (contract, file, _test, _revision) = structured_json_contract();
+    let contract = effective_contract(&contract, ActionSpaceRefinement::default());
     let profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
     let mut compiler = UnconstrainedCompiler::new();
 
@@ -158,13 +198,101 @@ fn unconstrained_compilation_retains_the_exact_defensive_surface() {
 }
 
 #[test]
+fn testing_and_unconstrained_compilers_retain_the_normalized_effective_contract() {
+    let (semantic, _file, _test, _revision) = structured_json_contract();
+    let effective = effective_contract(&semantic, ActionSpaceRefinement::default());
+    let selected_profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
+    let mut testing_compiler = TestingConstraintCompiler::new();
+    let mut unconstrained_compiler = UnconstrainedCompiler::new();
+
+    let testing = compile_effective(&mut testing_compiler, &selected_profile, &effective);
+    let unconstrained =
+        compile_effective(&mut unconstrained_compiler, &selected_profile, &effective);
+
+    assert_eq!(testing.surface().contract(), &effective);
+    assert_eq!(unconstrained.surface().contract(), &effective);
+    assert_eq!(testing_compiler.history(), &[testing]);
+}
+
+#[test]
+fn structured_json_codec_rejects_a_tool_disabled_by_the_effective_contract() {
+    let (semantic, file, _test, _revision) = structured_json_contract();
+    let refinement = ActionSpaceRefinement {
+        read: ToolRule::Disabled,
+        ..ActionSpaceRefinement::default()
+    };
+    let effective = effective_contract(&semantic, refinement);
+    let codec = StructuredJsonCodec::new(&effective);
+    let action = Action::Read(Read::new(file));
+
+    assert_eq!(
+        codec.decode(r#"{"tool":"read","arguments":{"file":"file_7"}}"#),
+        Err(StructuredJsonError::ContractViolation {
+            action: action.clone(),
+        })
+    );
+    assert_eq!(
+        codec.encode(&action),
+        Err(StructuredJsonError::ContractViolation { action })
+    );
+}
+
+#[test]
+fn typed_shell_codec_rejects_arguments_narrowed_by_the_effective_contract() {
+    let (semantic, source, quoted_source, _retry_test, _quoted_test) = typed_shell_contract();
+    let refinement = ActionSpaceRefinement {
+        read: ToolRule::Refine(ReadConstraints {
+            files: Selection::Only(BTreeSet::from([source])),
+        }),
+        ..ActionSpaceRefinement::default()
+    };
+    let effective = effective_contract(&semantic, refinement);
+    let codec = TypedShellCodec::new(&effective)
+        .expect("the effective contract should retain the selected file label");
+    let narrowed_action = Action::Read(Read::new(quoted_source));
+
+    assert_eq!(
+        codec.decode("cat 'src/owner'\\''s retry.rs'"),
+        Err(TypedShellError::UnknownFileLabel {
+            label: String::from("src/owner's retry.rs"),
+        })
+    );
+    assert_eq!(
+        codec.encode(&narrowed_action),
+        Err(TypedShellError::ContractViolation {
+            action: narrowed_action,
+        })
+    );
+}
+
+#[test]
+fn effective_codec_keeps_the_exact_turn_labels_after_semantic_state_changes() {
+    let (mut semantic, source, _quoted_source, _retry_test, _quoted_test) = typed_shell_contract();
+    let effective = effective_contract(&semantic, ActionSpaceRefinement::default());
+    let codec = TypedShellCodec::new(&effective)
+        .expect("the effective turn should compile an owned label resolver");
+    let new_file = FileRef::new(FileId::new(99));
+    semantic.readable_files = vec![new_file];
+    semantic.readable_file_labels = BTreeMap::from([(new_file, RelativePath::new("src/new.rs"))]);
+
+    assert_eq!(
+        codec.decode("cat src/retry.rs"),
+        Ok(Action::Read(Read::new(source)))
+    );
+    assert_eq!(
+        codec.decode("cat src/new.rs"),
+        Err(TypedShellError::UnknownFileLabel {
+            label: String::from("src/new.rs"),
+        })
+    );
+}
+
+#[test]
 fn provider_calls_lower_human_labels_through_the_exact_turn_surface() {
     let (contract, file, test, revision) = structured_json_contract();
     let selected_profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
     let mut compiler = UnconstrainedCompiler::new();
-    let compiled = compiler
-        .compile(&selected_profile, &contract)
-        .expect("the unconstrained compiler should retain the turn surface");
+    let compiled = compile(&mut compiler, &selected_profile, &contract);
     let cases = [
         (
             surface_call("read", r#"{"file":"src/retry.rs"}"#),
@@ -204,9 +332,7 @@ fn provider_call_labels_cannot_mint_authoritative_references() {
     let (contract, _file, _test, _revision) = structured_json_contract();
     let selected_profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
     let mut compiler = UnconstrainedCompiler::new();
-    let compiled = compiler
-        .compile(&selected_profile, &contract)
-        .expect("the unconstrained compiler should retain the turn surface");
+    let compiled = compile(&mut compiler, &selected_profile, &contract);
     let output = surface_call("read", r#"{"file":"src/missing.rs"}"#);
 
     assert_eq!(
@@ -224,9 +350,7 @@ fn provider_calls_reject_unknown_actions_and_malformed_arguments() {
     let (contract, _file, _test, _revision) = structured_json_contract();
     let selected_profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
     let mut compiler = UnconstrainedCompiler::new();
-    let compiled = compiler
-        .compile(&selected_profile, &contract)
-        .expect("the unconstrained compiler should retain the turn surface");
+    let compiled = compile(&mut compiler, &selected_profile, &contract);
 
     assert_eq!(
         compiled
@@ -255,6 +379,7 @@ fn provider_calls_reject_unknown_actions_and_malformed_arguments() {
 #[test]
 fn unsupported_constraint_modes_fail_without_emulating_generation_constraints() {
     let (contract, _file, _test, _revision) = structured_json_contract();
+    let contract = effective_contract(&contract, ActionSpaceRefinement::default());
     let profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
     let mut static_schema = StaticSchemaCompiler::new();
     let mut dynamic = DotTxtConstraintCompiler::new();
@@ -282,9 +407,7 @@ fn unconstrained_output_still_receives_syntax_and_runtime_domain_validation() {
     let (contract, _file, _test, _revision) = structured_json_contract();
     let profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
     let mut compiler = UnconstrainedCompiler::new();
-    let compiled = compiler
-        .compile(&profile, &contract)
-        .expect("the unconstrained baseline should resolve lowering");
+    let compiled = compile(&mut compiler, &profile, &contract);
 
     let unknown = FileRef::new(FileId::new(999));
     let error = compiled
@@ -345,6 +468,8 @@ fn testing_compiler_clones_profiles_and_contracts_into_exact_turn_history() {
 
     let first_compiled = compile(&mut compiler, &structured, &first);
     let second_compiled = compile(&mut compiler, &shell, &second);
+    let first = effective_contract(&first, ActionSpaceRefinement::default());
+    let second = effective_contract(&second, ActionSpaceRefinement::default());
 
     assert_eq!(first_compiled.profile(), &structured);
     assert_eq!(first_compiled.contract(), &first);
@@ -374,6 +499,7 @@ fn profile_choice_does_not_change_the_semantic_action_contract() {
 
     let structured = compile(&mut compiler, &structured, &contract);
     let shell = compile(&mut compiler, &shell, &contract);
+    let contract = effective_contract(&contract, ActionSpaceRefinement::default());
 
     assert_eq!(structured.contract(), shell.contract());
     assert_eq!(structured.contract(), &contract);
@@ -557,8 +683,24 @@ fn compiled_lowering_retains_the_exact_turn_contract_and_label_resolver() {
             .lower(ActionPresentation::TypedShell, "cat src/retry.rs"),
         Ok(Action::Read(Read::new(old_file)))
     );
-    assert_eq!(structured.contract().readable_files, vec![old_file]);
-    assert_eq!(hybrid.contract().readable_files, vec![old_file]);
+    assert_eq!(
+        structured
+            .contract()
+            .read
+            .as_ref()
+            .expect("read should remain visible")
+            .files,
+        vec![old_file]
+    );
+    assert_eq!(
+        hybrid
+            .contract()
+            .read
+            .as_ref()
+            .expect("read should remain visible")
+            .files,
+        vec![old_file]
+    );
 }
 
 #[test]
@@ -614,6 +756,7 @@ fn testing_compiler_reports_a_typed_profile_surface_compilation_error() {
     let profile = profile("generic-shell", ActionSurfaceProfile::HybridTypedShell);
     let mut compiler = TestingConstraintCompiler::new();
 
+    let contract = effective_contract(&contract, ActionSpaceRefinement::default());
     assert_eq!(
         compiler.compile(&profile, &contract),
         Err(CompilerError::Surface {
@@ -632,6 +775,7 @@ fn dot_txt_compiler_reports_unsupported_integration_without_prompt_emulation() {
     let profile = profile("generic-tools", ActionSurfaceProfile::StructuredJson);
     let mut compiler = DotTxtConstraintCompiler::new();
 
+    let contract = effective_contract(&contract, ActionSpaceRefinement::default());
     let error = compiler
         .compile(&profile, &contract)
         .expect_err("the real .txt compiler integration is intentionally unavailable");
@@ -715,7 +859,7 @@ fn scripted_model_returns_one_queued_typed_action_per_synchronous_call() {
 #[test]
 fn structured_json_codec_round_trips_every_action_with_canonical_tagged_json() {
     let (contract, file, test, revision) = structured_json_contract();
-    let codec = StructuredJsonCodec::new(&contract);
+    let codec = structured_codec(&contract);
     let cases = [
         (
             Action::Read(Read::new(file)),
@@ -748,7 +892,7 @@ fn structured_json_codec_round_trips_every_action_with_canonical_tagged_json() {
 #[test]
 fn structured_json_codec_rejects_malformed_and_noncanonical_documents() {
     let (contract, _file, _test, _revision) = structured_json_contract();
-    let codec = StructuredJsonCodec::new(&contract);
+    let codec = structured_codec(&contract);
 
     for json in [
         "{",
@@ -778,7 +922,7 @@ fn structured_json_codec_rejects_malformed_and_noncanonical_documents() {
 #[test]
 fn structured_json_codec_defensively_enforces_the_exact_turn_contract() {
     let (contract, file, test, revision) = structured_json_contract();
-    let codec = StructuredJsonCodec::new(&contract);
+    let codec = structured_codec(&contract);
     let violations = [
         Action::Read(Read::new(FileRef::new(FileId::new(99)))),
         Action::Search(Search::new("")),
@@ -807,7 +951,7 @@ fn structured_json_codec_defensively_enforces_the_exact_turn_contract() {
     no_fixed_finish
         .finish_statuses
         .retain(|status| *status != FinishStatus::Fixed);
-    let codec = StructuredJsonCodec::new(&no_fixed_finish);
+    let codec = structured_codec(&no_fixed_finish);
     let finish = Action::Finish(Finish::new(FinishStatus::Fixed, "Unsupported evidence."));
     assert_eq!(
         codec.encode(&finish),
@@ -818,7 +962,7 @@ fn structured_json_codec_defensively_enforces_the_exact_turn_contract() {
 #[test]
 fn structured_json_codec_keeps_the_exact_contract_snapshot_used_for_its_turn() {
     let (mut old_contract, old_file, _test, _revision) = structured_json_contract();
-    let codec = StructuredJsonCodec::new(&old_contract);
+    let codec = structured_codec(&old_contract);
     let new_file = FileRef::new(FileId::new(99));
     old_contract.readable_files = vec![new_file];
 
@@ -837,7 +981,7 @@ fn structured_json_codec_keeps_the_exact_contract_snapshot_used_for_its_turn() {
 #[test]
 fn typed_shell_codec_round_trips_supported_actions_with_canonical_words() {
     let (contract, source, quoted_source, retry_test, quoted_test) = typed_shell_contract();
-    let codec = TypedShellCodec::new(&contract)
+    let codec = typed_shell_codec(&contract)
         .expect("the complete unambiguous contract should define a codec");
     let cases = [
         (
@@ -877,7 +1021,7 @@ fn typed_shell_codec_round_trips_supported_actions_with_canonical_words() {
 #[test]
 fn typed_shell_codec_rejects_noncanonical_or_unsupported_commands() {
     let (contract, _source, _quoted_source, _retry_test, _quoted_test) = typed_shell_contract();
-    let codec = TypedShellCodec::new(&contract)
+    let codec = typed_shell_codec(&contract)
         .expect("the complete unambiguous contract should define a codec");
 
     for command in [
@@ -912,7 +1056,7 @@ fn typed_shell_codec_rejects_noncanonical_or_unsupported_commands() {
 #[test]
 fn typed_shell_codec_reports_arity_unknown_labels_and_contract_violations() {
     let (mut contract, source, _quoted_source, _retry_test, _quoted_test) = typed_shell_contract();
-    let codec = TypedShellCodec::new(&contract)
+    let codec = typed_shell_codec(&contract)
         .expect("the complete unambiguous contract should define a codec");
 
     assert_eq!(
@@ -948,7 +1092,7 @@ fn typed_shell_codec_reports_arity_unknown_labels_and_contract_violations() {
 
     contract.can_search = false;
     let codec =
-        TypedShellCodec::new(&contract).expect("search policy does not affect label resolution");
+        typed_shell_codec(&contract).expect("search policy does not affect label resolution");
     assert_eq!(
         codec.decode("rg retry"),
         Err(TypedShellError::ContractViolation {
@@ -978,7 +1122,7 @@ fn typed_shell_codec_rejects_missing_and_ambiguous_contract_labels() {
     let (mut contract, source, _quoted_source, _retry_test, _quoted_test) = typed_shell_contract();
     contract.readable_file_labels.remove(&source);
     assert_eq!(
-        TypedShellCodec::new(&contract),
+        typed_shell_codec(&contract),
         Err(TypedShellError::MissingFileLabel { file: source })
     );
 
@@ -987,7 +1131,7 @@ fn typed_shell_codec_rejects_missing_and_ambiguous_contract_labels() {
         .readable_file_labels
         .insert(quoted_source, RelativePath::new("src/retry.rs"));
     assert_eq!(
-        TypedShellCodec::new(&contract),
+        typed_shell_codec(&contract),
         Err(TypedShellError::AmbiguousFileLabel {
             label: String::from("src/retry.rs"),
         })
@@ -996,7 +1140,7 @@ fn typed_shell_codec_rejects_missing_and_ambiguous_contract_labels() {
     let (mut contract, _source, _quoted_source, retry_test, _quoted_test) = typed_shell_contract();
     contract.runnable_test_labels.remove(&retry_test);
     assert_eq!(
-        TypedShellCodec::new(&contract),
+        typed_shell_codec(&contract),
         Err(TypedShellError::MissingTestLabel { test: retry_test })
     );
 
@@ -1005,7 +1149,7 @@ fn typed_shell_codec_rejects_missing_and_ambiguous_contract_labels() {
         .runnable_test_labels
         .insert(quoted_test, String::from("tests/retry.rs::retry_passes"));
     assert_eq!(
-        TypedShellCodec::new(&contract),
+        typed_shell_codec(&contract),
         Err(TypedShellError::AmbiguousTestLabel {
             label: String::from("tests/retry.rs::retry_passes"),
         })
@@ -1016,7 +1160,7 @@ fn typed_shell_codec_rejects_missing_and_ambiguous_contract_labels() {
 fn typed_shell_codec_keeps_the_exact_contract_snapshot_used_for_its_turn() {
     let (mut old_contract, old_file, _quoted_source, _retry_test, _quoted_test) =
         typed_shell_contract();
-    let codec = TypedShellCodec::new(&old_contract)
+    let codec = typed_shell_codec(&old_contract)
         .expect("the old contract should define an owned turn codec");
     let new_file = FileRef::new(FileId::new(99));
     old_contract.readable_files = vec![new_file];

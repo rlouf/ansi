@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::observations::{EditRejected, Observation, SearchResult, TestRunResult};
 use crate::types::{
     FileId, FileRef, FileSnapshot, KnownFile, KnownTest, Revision, TestId, WorkspaceId,
@@ -9,7 +11,7 @@ use crate::types::{
 };
 
 /// Stores facts established by workspace observations and executed actions.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct KnowledgeState {
     /// Stores the currently observed workspace identity.
     pub workspace_id: Option<WorkspaceId>,
@@ -24,6 +26,7 @@ pub struct KnowledgeState {
     /// Stores the current revision of each observed file.
     pub current_revisions: BTreeMap<FileRef, Revision>,
     /// Retains every exact snapshot that the harness has read.
+    #[serde(with = "file_snapshots")]
     pub file_snapshots: BTreeMap<(FileRef, Revision), FileSnapshot>,
     /// Stores tests currently discovered by the workspace.
     pub discovered_tests: BTreeMap<TestId, KnownTest>,
@@ -33,6 +36,65 @@ pub struct KnowledgeState {
     pub editable_files: BTreeSet<FileRef>,
     /// Retains typed lazy search results.
     pub search_results: Vec<SearchResult>,
+}
+
+mod file_snapshots {
+    use std::collections::BTreeMap;
+
+    use serde::de::Error as _;
+    use serde::ser::SerializeSeq;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use crate::types::{FileRef, FileSnapshot, Revision};
+
+    #[derive(Serialize)]
+    struct SnapshotEntryRef<'a> {
+        file: FileRef,
+        revision: &'a Revision,
+        snapshot: &'a FileSnapshot,
+    }
+
+    #[derive(Deserialize)]
+    struct SnapshotEntry {
+        file: FileRef,
+        revision: Revision,
+        snapshot: FileSnapshot,
+    }
+
+    pub(super) fn serialize<S>(
+        snapshots: &BTreeMap<(FileRef, Revision), FileSnapshot>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut sequence = serializer.serialize_seq(Some(snapshots.len()))?;
+        for ((file, revision), snapshot) in snapshots {
+            sequence.serialize_element(&SnapshotEntryRef {
+                file: *file,
+                revision,
+                snapshot,
+            })?;
+        }
+        sequence.end()
+    }
+
+    pub(super) fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<(FileRef, Revision), FileSnapshot>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let entries = Vec::<SnapshotEntry>::deserialize(deserializer)?;
+        let mut snapshots = BTreeMap::new();
+        for entry in entries {
+            let key = (entry.file, entry.revision);
+            if snapshots.insert(key, entry.snapshot).is_some() {
+                return Err(D::Error::custom("duplicate file snapshot key"));
+            }
+        }
+        Ok(snapshots)
+    }
 }
 
 /// Promotes one typed observation into a new authoritative state.
