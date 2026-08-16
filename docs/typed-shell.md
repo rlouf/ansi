@@ -869,6 +869,14 @@ initialized once, its per-turn plan selects an immutable `ModelProfile` and
 outcome. A fixed-profile inherit-all policy preserves the original runtime and
 CLI behavior.
 
+`run_cli` is the compile-time linkage boundary for policy-specific binaries.
+It supplies the standard structured-tools `ModelProfile` to one policy factory,
+then constructs the same filesystem workspace, OpenAI-compatible model,
+unconstrained compiler, episode, and bounded step loop as the packaged binary.
+The packaged binary passes `InheritAllPolicy::new`; another binary can pass a
+different linked Rust factory without copying the CLI or changing
+`AgentHarness`.
+
 Refinement resolution intersects policy constraints with the semantic
 `ActionContract` and materializes one normalized `EffectiveActionContract`.
 `PolicyResolution` retains all three separately for inspection. Only the
@@ -962,11 +970,13 @@ function-call path, and a live smoke test passes through the complete harness
 against `mlx-community/Qwen3.8-27B-4bit` at a local OpenAI-compatible endpoint.
 Static decoder integration and the .txt compiler remain separate boundaries.
 
-The CLI intentionally uses the fixed-profile inherit-all policy and exposes no
-policy-selection or policy-loading option. Dynamically loaded policies, custom
-tools, automatic policy actions, profile inheritance/configuration, profile
-digests, XML/provider-native result rendering, prompt templates, persistent
-traces, evaluation commands, and a generic `Command` action remain design work.
+The packaged CLI intentionally uses the fixed-profile inherit-all policy and
+exposes no policy-selection or policy-loading option. `run_cli` permits a
+separately compiled binary to substitute one linked policy factory. Dynamically
+loaded policies, custom tools, automatic policy actions, profile
+inheritance/configuration, profile digests, XML/provider-native result
+rendering, prompt templates, persistent traces, evaluation commands, and a
+generic `Command` action remain design work.
 
 ## Open questions
 

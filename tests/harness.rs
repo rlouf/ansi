@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{Read as IoRead, Write as IoWrite};
 use std::net::{TcpListener, TcpStream};
-use std::process::Command as ProcessCommand;
+use std::process::{Command as ProcessCommand, ExitCode};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -1546,6 +1546,12 @@ fn cli_help_exposes_only_the_implemented_run_surface() {
     assert!(!stdout.contains("--repo"));
     assert!(!stdout.contains("--profile"));
     assert!(!stdout.contains("--allow-edit"));
+}
+
+#[test]
+fn linked_policy_factory_typechecks_against_cli_entry_point() {
+    let entry_point = harness::run_cli::<InheritAllPolicy, fn(ModelProfile) -> InheritAllPolicy>;
+    let _: fn(fn(ModelProfile) -> InheritAllPolicy) -> ExitCode = entry_point;
 }
 
 #[test]

@@ -305,9 +305,23 @@ the `Edit` domain only after its current revision has been read. Edits still use
 an exact base revision and a unique search span, and the executor rechecks the
 file immediately before writing.
 
-The CLI deliberately uses a fixed-profile, inherit-all policy. V0 adds no
-`--policy` flag or dynamic policy-loading path; custom policies are ordinary
-Rust implementations linked into a runner.
+The packaged CLI uses a fixed-profile, inherit-all policy. V0 adds no
+`--policy` flag or dynamic policy-loading path. A custom Rust policy can link
+the same CLI entry point into its own binary:
+
+```rust
+use std::process::ExitCode;
+
+use harness::harness::InheritAllPolicy;
+
+fn main() -> ExitCode {
+    harness::run_cli(InheritAllPolicy::new)
+}
+```
+
+Replace `InheritAllPolicy::new` with a function that accepts the supplied
+`ModelProfile` and returns the custom policy. See
+[`docs/linked-policy-cli.md`](docs/linked-policy-cli.md) for a short guide.
 
 Progress is written to stderr. The final status, summary, and number of turns
 are written to stdout. Exit code `0` means `fixed` or `no_change_required`, `1`
