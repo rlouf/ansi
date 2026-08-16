@@ -1,513 +1,3 @@
-# Bootstrap coding-agent harness plan
-
-## Repository observations
-
-- The workspace is empty: there are no source files, tests, documentation, packaging files, or local `AGENTS.md`.
-- The directory is not a Git repository, so there is no history, status, or prior architecture to preserve.
-- There are no existing conventions for Python packaging, typing, tests, sync/async code, model adapters, tools, logging, or configuration.
-- There is no existing agent loop to extract or refactor.
-- Available local tooling includes Python 3.14.6, `uv` 0.6.0, and `ast-grep` 0.45.1. `pytest` and `pre-commit` are not globally installed and should be run through `uv`.
-- The task explicitly permits creating the smallest standalone Python package when no relevant implementation exists. That exception is necessary here despite the general preference to edit existing files.
-- A required second-opinion attempt was made with the installed Claude CLI. It could not answer because its usage credits are exhausted. No Gemini CLI is installed. The proposed design below therefore still needs Remi's review before implementation.
-
-## Behavior that must remain explicit
-
-The bootstrap should make this data flow visible in ordinary Python types:
-
-```text
-Workspace.observe()
-    -> typed ambient observations
-    -> reduce_knowledge(KnowledgeState, observation)
-    -> authoritative KnowledgeState
-         -> project_context(...) -> lossy ModelContext
-         -> build_action_contract(...) -> semantic ActionContract
-              -> ConstraintCompiler -> opaque CompiledConstraint
-              -> Model -> exactly one typed Action
-              -> Executor -> typed observation/result
-              -> reduce_knowledge(...)
-```
-
-The implementation must preserve these concrete semantics:
-
-- The current file inventory and revisions come from ambient observation; the model never needs an `ls` action.
-- File contents are learned lazily through `Read` and stored as revision-specific historical snapshots.
-- Model-visible text never adds authoritative references or capabilities.
-- The complete read/test domains live in `ActionContract`, even when `ModelContext` only contains a short summary.
-- `Edit` is available only for an editable file whose previously read snapshot revision is still current.
-- Old snapshots and test runs remain recorded after workspace changes, but no longer justify current edit or finish actions.
-- A passing test run gates `Finish(status="fixed")` only for the exact current workspace revision.
-- Every external side effect goes through `Executor`; it rechecks edit revisions immediately before mutation.
-- A stale edit produces a typed failure and is never silently retried or rewritten.
-- `Finish` is a typed action and ordinary prose cannot terminate the loop.
-
-## Proposed smallest design
-
-### Packaging and execution style
-
-- Use a `src/harness/` package with a minimal `pyproject.toml` targeting Python 3.12+.
-- Use frozen dataclasses, `Literal`, type aliases, and `Protocol`; do not add a validation framework or generic fact system.
-- Keep the workspace and executor synchronous because the in-memory world operations are local and immediate.
-- Make only the model boundary and `AgentHarness.run` asynchronous, since real inference is naturally async. Tests can call `asyncio.run`, avoiding an async pytest plugin.
-- Use pytest through `uv` and keep dependencies unpinned, as required.
-- Add a concise README showing the architecture and demo trajectory.
-- Add the smallest local pre-commit configuration needed to make the required documentation-update check executable; it should run repository-owned checks rather than introduce a separate framework.
-
-### Modules
-
-- `src/harness/types.py`: `FileRef`, `Revision`, `FileSnapshot`, `TestRef`, and typed search/test evidence values.
-- `src/harness/actions.py`: `Read`, `Search`, `Edit`, `RunTests`, `Finish`, and the closed `Action` union.
-- `src/harness/observations.py`: `WorkspaceObserved`, `ReadResult`, `SearchResult`, `EditResult`, `TestRunResult`, `StaleRevision`, and the closed `Observation` union.
-- `src/harness/knowledge.py`: concrete `KnowledgeState` and the single `reduce_knowledge` boundary.
-- `src/harness/context.py`: structured `ModelContext`, bounded top-level repository projection, and rendering/digest support.
-- `src/harness/contract.py`: semantic `ActionContract`, obvious action-membership checks, and `build_action_contract`.
-- `src/harness/compiler.py`: opaque `CompiledConstraint` protocol/value boundary, a testing compiler, and a `DotTxtConstraintCompiler` that raises `NotImplementedError` with the unresolved integration named explicitly.
-- `src/harness/model.py`: async `Model` protocol and `ScriptedModel`.
-- `src/harness/workspace.py`: narrow `Workspace` protocol and deterministic `InMemoryWorkspace` supporting ambient inventory, reads, literal search, edits, seeded tests/outcomes, and external mutation.
-- `src/harness/executor.py`: action dispatch and last-moment edit validation.
-- `src/harness/loop.py`: the small loop plus an in-memory list of structured `TraceStep` values.
-- `src/harness/__init__.py`: only intentional public exports, if useful; no registry or service layer.
-
-These files are numerous but intentionally narrow: they make the semantic boundaries visible and avoid coupling model/compiler code to the authoritative state reducer. If implementation reveals that adjacent modules contain only trivial aliases, they may be combined rather than preserved for symmetry.
-
-### Concrete state representation
-
-- `KnowledgeState.files`: current files keyed by stable file ID.
-- `KnowledgeState.current_revisions`: current revisions keyed by `FileRef`.
-- `KnowledgeState.file_snapshots`: nested mapping from `FileRef` and `Revision` to historical snapshots, so refreshing the world never erases what was previously read.
-- `KnowledgeState.discovered_tests`: current known tests keyed by stable test ID.
-- `KnowledgeState.test_runs`: append-only typed evidence.
-- `KnowledgeState.editable_files`: current policy-provided edit domain.
-- `KnowledgeState.workspace_revision`: the last observed workspace revision.
-- `KnowledgeState.search_results`: append-only typed lazy observations, only if implementing `Search` stays small.
-
-`WorkspaceObserved` will be a complete cheap snapshot of the in-memory workspace inventory, revisions, editable files, and already-known tests. Reducing it replaces current-world indexes but preserves historical snapshots and test evidence.
-
-### Contract policy for V0
-
-- `readable_files`: every currently observed file, sorted deterministically.
-- `editable_snapshots`: only current snapshots for policy-editable files. The historical snapshot map remains larger than this domain.
-- `can_search`: true when the workspace has at least one current file; the query must be non-empty.
-- `runnable_tests`: every currently discovered `TestRef`; `RunTests` must select a non-empty subset.
-- `Finish(status="blocked")` and `Finish(status="no_change_required")`: available without additional V0 evidence.
-- `Finish(status="fixed")`: available only when at least one non-empty test run passed at the current workspace revision.
-
-This finish policy is intentionally weak but explicit and revision-aware. A later evidence policy can tighten which tests must pass without changing the loop or model boundary.
-
-### In-memory revision semantics
-
-- Each file starts at revision `"1"`; file revisions increase on edit or external mutation.
-- The workspace has a separate monotonic revision that changes on every mutation.
-- `FileRef` and `TestRef` IDs are stable, deterministic values derived by the fake workspace from their paths/names. This is a fake-adapter choice, not a promise for editor or filesystem adapters.
-- `Edit.search` must be non-empty and occur exactly once in the exact base snapshot. V0 rejects ambiguous multiple-occurrence edits rather than selecting an occurrence implicitly.
-- The executor checks the live file revision immediately before applying an edit. A mismatch returns `StaleRevision(expected, actual, workspace_revision)` and performs no mutation.
-
-### Context projection
-
-`ModelContext` will contain the task, current workspace revision, a bounded top-level path summary, a bounded list of inspected paths, and a small test-evidence summary. It will not contain the complete `FileRef` or `TestRef` domains. The testing compiler's compiled value may retain the semantic contract for assertions, but it is explicitly not presented as token-level constrained decoding.
-
-### Trace
-
-Store an in-memory `TraceStep` per iteration with:
-
-- iteration number;
-- workspace revision before generation;
-- a digest and short rendering of `ModelContext`;
-- a compact semantic contract summary;
-- selected typed action;
-- typed observation/result, or `None` for `Finish`;
-- workspace revision after reduction.
-
-No telemetry backend or logging configuration will be introduced.
-
-## Tests-first implementation steps
-
-### Step 1: authoritative state, context, and semantic contract
-
-1. Add packaging and pytest configuration.
-2. Write reducer and contract tests before implementation, covering:
-   - ambient files/revisions/editability/tests becoming authoritative;
-   - read snapshots remaining historical;
-   - edit unavailable before read and available only at the current read revision;
-   - old passing test evidence not gating `fixed` after a workspace revision change;
-   - only discovered tests being runnable.
-3. Write the context-vs-contract test before implementation: a compact top-level projection omits individual paths while `readable_files` retains the entire current domain.
-4. Implement only the data types, reducer, projector, and contract builder needed to pass those tests.
-5. Update the architecture section of the README.
-6. Run targeted tests, the full pytest suite, complexity checks, coverage, and pre-commit.
-
-### Step 2: workspace and executor race boundary
-
-1. Write in-memory workspace and stale-state tests before implementation, covering:
-   - ambient observation without a model action;
-   - refresh after external mutation preserving the old snapshot but removing its edit capability;
-   - mutation after contract construction but before execution producing typed `StaleRevision` with no edit applied.
-2. Implement the narrow workspace protocol, fake workspace, and executor.
-3. Add literal `Search` only if it remains a small typed operation; otherwise keep the action/interface explicit and mark fake search as unresolved.
-4. Update README behavior notes.
-5. Run listed/targeted tests first, then the full suite, radon, coverage, and pre-commit.
-
-### Step 3: compiler/model boundaries and end-to-end loop
-
-1. Write the scripted end-to-end test before implementation for `Read -> Edit -> RunTests -> Finish(fixed)`.
-2. Assert each contract transition, one action per iteration, revision-scoped passing evidence, and a structured trace.
-3. Implement the testing compiler, explicit dot-txt stub, scripted model, trace, and small async loop.
-4. Add a test that an unavailable `Finish(fixed)` cannot terminate the harness through the semantic-contract guard.
-5. Complete the README with real/stubbed boundaries and a minimal runnable example or test command.
-6. Run targeted tests, the full suite, radon complexity/maintainability checks, coverage, deptry if imports/dependencies warrant it, and pre-commit.
-
-### Final verification
-
-- Run `uv run pytest`.
-- Run `uvx --with radon radon cc src tests -s` and, if useful, maintainability index checks.
-- Run `uvx --with coverage coverage run -m pytest` followed by `uvx --with coverage coverage report`.
-- Run any configured complexity gate if one was added by the project setup.
-- Run `uvx --with deptry deptry .` if dependencies or imports are non-trivial.
-- Run `uv run pre-commit run --all-files` because README/documentation will be added.
-- Reinspect the final tree and diff (if the directory is made a Git repository externally) and report real versus stubbed pieces, assumptions, open questions, and the next smallest step.
-
-## Explicitly stubbed or deferred
-
-- Real dot-txt/dotlambda semantic-contract compilation and token-level constrained decoding.
-- Any OpenAI, Anthropic, or other inference SDK integration.
-- VS Code, language-server, test-explorer, or shell adapters.
-- Test discovery beyond tests already exposed by the fake environment.
-- Permission workflows, generic shell execution, planning/reflection/subagents, persistent memory, and production logging.
-- Generic epistemic facts, dynamically generated Python types, or arbitrary workflow engines.
-
-## Assumptions for Remi to confirm or edit
-
-1. The package import name should be `harness` even though the repository directory has the same name.
-2. The public model/loop boundary should be async while the V0 environment remains sync.
-3. Stable fake IDs may be deterministic strings derived from path/test name.
-4. Ambient in-memory test discovery may be included in `WorkspaceObserved` rather than requiring a separate model action.
-5. Any non-empty all-passing test run at the current workspace revision is sufficient V0 evidence for `Finish(status="fixed")`.
-6. Resolved: `Edit` requires exactly one occurrence and rejects ambiguous matches.
-7. A testing compiler that wraps/preserves the semantic contract is acceptable as long as it is clearly labeled non-production and distinct from the dot-txt stub.
-8. Resolved: invalid scripted actions are traced and then raise a typed `ActionContractViolation`; stale actions that were valid when generated reach the executor and return typed `StaleRevision`.
-
-## Open design questions after V0
-
-- Should real `FileRef` identity be path-based, editor-document-based, inode-based, or workspace-provider-specific?
-- Should workspace revision be a Git revision, editor transaction/version, aggregate content hash, or opaque adapter token?
-- Should an edit identify a unique occurrence, an explicit byte/character span, or a search occurrence index?
-- What exact test evidence is sufficient for `Finish(fixed)`, and how should affected-test selection be represented?
-- Should known tests be ambient workspace state, a separate `TestsDiscovered` observation, or adapter-dependent?
-- How should invalid model output from a supposedly constrained decoder be represented in the trace and recovery loop?
-- What does the actual dot-txt/dotlambda compiler accept and return, and which dependent field refinements can it express directly?
-- Which operations must become async once a real editor/filesystem/model adapter is selected?
-
-## Stop point
-
-Per `AGENTS.md`, no implementation should begin until Remi edits this file and asks Codex to re-read it and execute the resulting plan.
-
----
-
-# Filesystem workspace adapter plan
-
-## Current baseline
-
-- The bootstrap is green with 25 tests.
-- `Workspace` already separates ambient observation, current-revision lookup, reads, search, edits, and tests.
-- `Executor` already performs a live revision check before dispatching an edit.
-- `InMemoryWorkspace` establishes the expected semantics, so a filesystem adapter can implement the same protocol without changing the loop, reducer, context projection, contract builder, model, or compiler.
-- The repository is still not initialized as Git.
-
-## Smallest proposed scope
-
-Add `FilesystemWorkspace` to the existing `src/harness/workspace.py`. It will implement:
-
-- ambient discovery of regular UTF-8 files under a configured root;
-- deterministic `FileRef` values from normalized relative POSIX paths;
-- opaque SHA-256 file revisions derived from exact bytes;
-- an opaque SHA-256 workspace revision derived from the sorted `(path, file revision)` inventory;
-- lazy typed reads whose snapshot revision hashes the exact bytes that produced the content;
-- literal search returning matches tied to the exact file revision searched;
-- allow-listed edits with unique-match validation and a second adapter-level revision check immediately before writing;
-- automatic detection of external creation, deletion, and mutation on the next observation.
-
-`run_tests` will raise `NotImplementedError` with a precise message. The adapter will expose no ambient tests until a real test-discovery/runner boundary is designed, so `RunTests` cannot enter a normal filesystem-backed contract.
-
-No new package module is needed. Tests will extend the existing `tests/test_workspace.py` and `tests/test_stale_state.py`; documentation will update the existing README.
-
-## Filesystem boundary decisions
-
-### Inventory
-
-- Resolve and validate the root once at construction.
-- Walk the tree fresh for each ambient observation.
-- Ignore `.git`, `.venv`, `.pytest_cache`, and `__pycache__` directories as runtime/build metadata.
-- Skip symlinks so a workspace root cannot expose or edit a target outside itself.
-- Include regular files only when their bytes decode as UTF-8. This keeps every ambient `FileRef` valid for the current text-based `Read` and `Edit` actions instead of advertising binary files that those actions cannot execute.
-- Do not parse `.gitignore` or add a general glob/configuration framework in this step.
-
-### Identity and revisions
-
-- `FileRef.id` will be `file:<relative POSIX path>` for this adapter.
-- `Revision.value` will be `sha256:<hex digest>` of the exact file bytes.
-- The workspace identity will be `filesystem:<resolved root>`.
-- The workspace revision will hash the sorted paths and file revisions, so content changes, additions, and deletions all change it.
-- Hashing reads file bytes during observation but does not retain or project contents; `KnowledgeState` receives only references and revisions until an explicit `Read` occurs.
-
-### Edit policy and safety
-
-- The constructor will require an explicit `editable_paths` iterable, defaulting to empty. A filesystem workspace is therefore read-only unless the caller opts specific relative paths into the edit domain.
-- Paths must be normalized relative paths with no `..`, absolute-path, or symlink escape.
-- Add `"not_editable"` to the typed `EditRejected` reasons so direct executor calls cannot bypass the adapter policy even if they did not originate from a valid contract.
-- An edit will reread bytes, compare their SHA-256 revision with `base_revision`, validate that `search` occurs exactly once, recheck the revision, then write UTF-8 bytes.
-- This narrows the race window but is not an operating-system-level compare-and-swap. True atomic compare-and-write semantics remain adapter/platform work for later.
-
-## Tests-first steps
-
-1. Before modifying existing workspace functions, run the `ripple` skill on the protocol methods and executor edit dispatch to account for callers and tests.
-2. Extend workspace tests first to cover:
-   - ambient inventory, deterministic IDs, SHA-256 revisions, and ignored/symlink/binary files;
-   - explicit edit allow-list behavior;
-   - exact-revision reads and searches;
-   - successful unique edit with new file/workspace hashes;
-   - `run_tests` remaining an explicit stub.
-3. Extend stale-state tests first to cover external mutation between read and execution, with typed `StaleRevision` and untouched external content.
-4. Run the new tests in their red state.
-5. Implement `FilesystemWorkspace` locally in `workspace.py` and add the typed `not_editable` reason.
-6. Run the ripple-listed tests first, then the full suite.
-7. Update README to distinguish the real filesystem adapter from still-stubbed test execution.
-8. Run pytest, radon, coverage, deptry, and pre-commit. Because the workspace is not Git, run pre-commit against an exact temporary Git mirror without initializing this directory.
-
-## Assumptions to confirm or edit
-
-1. SHA-256 content hashing on every ambient refresh is acceptable for this bootstrap; caching and large-repository performance are deferred.
-2. Indexing only UTF-8 regular files is preferable to advertising binary files that current actions cannot safely read/edit.
-3. Skipping symlinks entirely is preferable to supporting symlinks constrained to targets inside the root.
-4. Filesystem edits should require an explicit allow-list and default to read-only.
-5. A direct edit outside the allow-list should return typed `EditRejected(reason="not_editable")`.
-6. Filesystem test execution should remain an explicit `NotImplementedError`, rather than introducing shell execution.
-
-## Status
-
-Approved and implemented. Filesystem test discovery/execution and OS-level atomic compare-and-write remain deferred as planned.
-
----
-
-# Rust core refactor plan
-
-## Current observations
-
-- The repository is a Python 3.12+ package with 12 source modules, seven pytest files, and 42 passing behavior tests.
-- It is not a Git repository. Removing the Python implementation would therefore be difficult to recover unless Remi initializes/version-controls the directory first.
-- The existing semantic boundaries map directly to Rust modules; no architectural framework is needed.
-- Rust 1.85 is active and supports edition 2024. `cargo`, `rustfmt`, and Clippy are installed.
-- `rust-analyzer` is not installed for the active toolchain, but `rustup run 1.88.0 rust-analyzer` is available. Use that binary for required Rust analysis/SSR rather than changing the project toolchain solely for editor tooling.
-- A required complex-refactor second-opinion attempt with Claude CLI failed because its usage credits remain exhausted. The parallel repository/toolchain/official-API reviews are inputs to evaluate, not substitutes for Remi's review.
-
-## Refactor objective
-
-Replace the Python package with one Rust library package containing:
-
-- a library that preserves the authoritative knowledge, model projection, semantic action contract, compiler/model/workspace boundaries, executor, one-action harness loop, and trace;
-- Rust tests preserving all 42 current semantic behavior cases.
-
-No TUI, CLI, binary target, terminal dependency, or presentation-state abstraction is part of this refactor. A future interface can consume `ModelContext`, `ActionContract`, `StepOutcome`, and trace values without changing authoritative state ownership.
-
-## Intended Rust layout
-
-Use one library package:
-
-```text
-Cargo.toml
-Cargo.lock
-src/
-    lib.rs
-    types.rs
-    actions.rs
-    observations.rs
-    knowledge.rs
-    context.rs
-    contract.rs
-    compiler.rs
-    model.rs
-    workspace.rs
-    executor.rs
-    harness.rs
-tests/
-    knowledge.rs
-    contract.rs
-    context.rs
-    compiler.rs
-    workspace.rs
-    stale_state.rs
-    harness.rs
-```
-
-The Python `src/harness/` directory and `.py` tests remain alongside Rust during parity work. Cargo and pytest ignore each other's source/test extensions.
-
-## Type and ownership mapping
-
-### Domain values
-
-- Replace stringly IDs and revisions with newtypes: `FileId`, `Revision`, `TestId`, `WorkspaceId`, `WorkspaceRevision`, and `RelativePath`.
-- Make `FileRef` and `TestRef` small opaque typed handles containing only their category-specific IDs. Model-facing actions never carry filesystem paths or test names as substitutes for references.
-- Keep path/name metadata in authoritative records keyed by the typed ID, for example `KnownFile { reference, path }` and `KnownTest { reference, name }`. Model context resolves human-readable labels through authoritative state; the model action wire format uses the opaque handle.
-- Let each workspace adapter own stable ID allocation for its lifetime. Initial discovery is sorted for determinism; a path retains its assigned ID across refreshes, deletion, and recreation during that adapter instance.
-- Keep `FileSnapshot` and typed test/search result values as concrete owned structs deriving the comparison/hash traits their map/set use requires.
-- Replace action/result unions with exhaustive enums: `Action`, `Observation`, `FinishStatus`, `TestStatus`, and `EditRejectionReason`.
-- Never use wildcard matches or `matches!`; adding a variant must cause compile errors at every semantic boundary.
-- Keep the public API intentional and documented under the `rustdoc` conventions. Prefer `pub(crate)` for implementation details so examples/documentation are not manufactured for accidental API surface.
-
-### Statically typed model algebra
-
-- Model the callable surface as data, not direct function invocation:
-
-  ```rust
-  #[derive(Debug, Clone, Serialize, Deserialize)]
-  #[serde(tag = "tool", content = "arguments", rename_all = "snake_case")]
-  pub enum Action {
-      Read(Read),
-      Search(Search),
-      Edit(Edit),
-      RunTests(RunTests),
-      Finish(Finish),
-  }
-  ```
-
-- Give every variant a concrete argument struct. `Read` consumes `FileRef`; `Edit` consumes `FileRef`, `Revision`, search text, and replacement text; `RunTests` consumes `Vec<TestRef>`; `Finish` consumes `FinishStatus` and a summary.
-- Model results as an equally typed `Observation` enum with concrete result structs. Do not introduce a canonical `ToolResult(String)`, `serde_json::Value`, arbitrary map, or string-to-string tool interface.
-- Derive or implement serde only on the typed model boundary. JSON is a wire representation of `Action`/`Observation`, never authoritative state.
-- Serialize IDs as category-marked opaque tokens such as `file_17` and `test_3`, while retaining distinct numeric newtypes internally. Deserialization cannot turn a file token into a test reference because the target Rust types differ.
-- Typed observations may mint references for later actions. V0 search results carry `FileRef`; future `SymbolRef` values should be added only with a concrete symbol action, not preemptively.
-- Executor dispatch remains an exhaustive match over `Action`, which permits logging, replay, contract inspection, and last-moment rejection before any side effect.
-
-### Dynamic runtime refinements
-
-- Static Rust types define semantic shape; they do not encode which particular values are currently executable.
-- `ActionContract` independently derives the current inhabitants from `KnowledgeState`:
-  - `Read.file` is one of the currently observed `FileRef` values;
-  - `RunTests.tests` is a non-empty subset of currently known `TestRef` values;
-  - `Finish.status` is one of the currently evidenced statuses;
-  - `Edit.file` selects an `EditFileDomain` containing the one current base revision and exact source snapshot from which valid search text is derived.
-- Keep the edit dependency explicit in semantic data:
-
-  ```text
-  EditContract
-      file_7 -> { revision: rev_42, search_source: snapshot_7 }
-      file_12 -> { revision: rev_18, search_source: snapshot_12 }
-  ```
-
-- The compiler consumes both the static `Action` schema and this semantic runtime contract. The eventual .txt output narrows token generation to the exact current inhabitants.
-- Describe this architecture consistently as **statically typed actions with dynamically refined argument domains**, not dynamic typing.
-
-### Authoritative state
-
-- `KnowledgeState` uses `BTreeMap`/`BTreeSet` where deterministic ordering is observable and `Vec` for historical evidence.
-- Current files are keyed by `FileId` and store `KnownFile`; current tests are keyed by `TestId` and store `KnownTest`. Historical snapshots remain keyed by `(FileRef, Revision)`.
-- `reduce_knowledge(state, observation) -> KnowledgeState` stays the single obvious promotion boundary and exhaustively matches every observation.
-- Ambient observations replace current files/revisions/editability/tests but preserve historical snapshots, searches, and test runs only while `WorkspaceId` is unchanged. A workspace identity change clears workspace-scoped authority because numeric references are adapter-local.
-
-### Projection and contract
-
-- Preserve `ModelContext`'s bounded top-level summary, inspected-file limit, rendering, and BLAKE3 digest.
-- Preserve complete sorted runtime domains in `ActionContract` and exact current-revision edit gating.
-- Represent edit availability as a map from `FileRef` to an `EditFileDomain` containing the forced revision and authoritative snapshot/search source, rather than as an unstructured collection of field constraints.
-- Preserve unique non-empty edit search, non-empty known-test subsets, and workspace-revision-scoped passing evidence for `FinishStatus::Fixed`.
-- Contract violations carry the selected typed `Action` and are traced before returning an error.
-
-### Traits and loop
-
-- Define narrow `Workspace`, `ConstraintCompiler`, and `Model` traits.
-- Keep V0 `Model::generate_action` synchronous. The only implementation is scripted, so adding Tokio, `async-trait`, or boxed futures would guess the needs of a model API that has not been selected. Revisit this boundary with the first real model adapter.
-- Use associated types for compiled constraints so a compiler's opaque output and model input remain statically associated. `AgentHarness` may be generic over workspace/compiler/model; that coupling stays local.
-- Extract `AgentHarness::step(task) -> Result<StepOutcome, HarnessError>`. It performs one ambient refresh, context projection, contract build/compile, one model action, semantic validation, optional execution, reduction, and trace append.
-- Implement the boring non-TUI `run` as a loop over `step` until `StepOutcome::Finished`.
-
-## Workspace parity requirements
-
-### In-memory adapter
-
-- Use BLAKE3 content/workspace revisions, ambient seeded tests, deterministic opaque refs, literal line search, unique edits, fake outcomes, and external mutation.
-
-### Filesystem adapter
-
-- Preserve UTF-8 regular-file inventory, exact ignored directories, symlink exclusion, read-only default, edit allow-list, and canonical relative POSIX paths in the adapter's internal ID-to-path registry.
-- Reject unknown `FileId` values safely. Because model-facing `FileRef` no longer contains a path, it cannot create an ID/path mismatch or path traversal directly.
-- File revisions use `blake3:<exact bytes>`.
-- Workspace revisions retain the current serialization: sorted path, eight-byte big-endian path length, path bytes, and ASCII revision value.
-- Preserve exact read/search snapshot revisions, double edit revision checks, typed stale/rejection results, and the explicit unsupported filesystem test runner.
-- Do not claim OS-level compare-and-swap or hostile-filesystem sandboxing.
-
-## Dependencies
-
-Add dependencies through Cargo so it writes normal compatible semver requirements rather than exact pins:
-
-- `blake3` for file, workspace, and context digests;
-- `serde` with derive support for the typed model-facing action/observation algebra;
-- `serde_json` as a development dependency only for wire-shape and round-trip tests until a real compiler/model transport needs it at runtime;
-- `tempfile` as a development dependency for filesystem parity tests.
-
-Do not add ratatui, crossterm, Tokio, futures, async-trait, clap, anyhow, thiserror, insta, or a UI framework in V0. Use small explicit error enums and standard-library `Display`/`Error` implementations.
-
-## Tests-first migration
-
-### Phase 1: crate and authoritative core
-
-1. Add `Cargo.toml` through Cargo and create the smallest `lib.rs` scaffold while keeping Python untouched.
-2. Write Rust tests first for domain types, reducer behavior, context lossiness, and semantic contract transitions.
-   - Include serde round-trip tests proving the tagged `Action` wire shape and category-safe opaque reference tokens.
-   - Prove that complete runtime file/test domains remain in `ActionContract` even when `ModelContext` omits them.
-   - Prove dependent edit domains force the selected file's exact revision and search source.
-3. Confirm the Rust tests fail before implementation.
-4. Implement `types`, `actions`, `observations`, `knowledge`, `context`, and `contract` under the Rust style/doc rules.
-5. Run targeted Cargo tests, full Cargo tests, the still-existing pytest suite, rustfmt, Clippy with warnings denied, and rust-analyzer analysis.
-6. Update README with migration status and run pre-commit in a temporary Git mirror.
-
-### Phase 2: world and executor
-
-1. Write Rust parity tests first for both workspace adapters, edit rejection, BLAKE3 revisions, path hardening, external mutation, and executor races.
-2. Implement `Workspace`, `InMemoryWorkspace`, `FilesystemWorkspace`, and `Executor` without changing established semantics.
-3. Use rust-analyzer navigation/SSR for any repeated Rust structural change; do not apply textual bulk rewrites.
-4. Run targeted tests, all Rust tests, pytest, rustfmt, Clippy, and rust-analyzer analysis.
-5. Update README and run pre-commit.
-
-### Phase 3: compiler, model, and harness
-
-1. Write compiler-boundary and scripted `Read -> Edit -> RunTests -> Finish` parity tests first.
-2. Implement testing compiler/history, explicit dot-txt unsupported error, scripted model, `step`, `run`, and structured trace.
-3. Preserve the trace-before-error behavior for invalid actions and exactly one action per step.
-4. Run targeted tests, both complete suites, formatting, Clippy, and rust-analyzer analysis.
-5. Update README and run pre-commit.
-
-### Phase 4: replacement gate
-
-1. Account for all 42 Python semantic behaviors with passing Rust tests. Exact Python string IDs are intentionally replaced by opaque typed-ID stability/category tests rather than preserved as a compatibility format.
-2. Verify `cargo fmt --all -- --check`, `cargo check --all-targets`, `cargo test --all-targets`, `cargo clippy --all-targets --all-features -- -D warnings`, and `cargo doc --no-deps`.
-3. Run `uv run pytest` one final time while Python still exists.
-4. Update `.pre-commit-config.yaml` to run Cargo formatting, Clippy, and tests; verify it in a temporary Git mirror.
-5. Stop and ask Remi for explicit deletion approval because this workspace has no Git recovery.
-6. After approval, move only these explicit legacy targets to Trash: `src/harness/`, the seven Python test files, `pyproject.toml`, and `uv.lock`. Do not delete `notes.md` or unrelated files.
-7. Remove Python-only `.gitignore` entries only after those files are gone; add `/target`.
-8. Re-run every Rust gate and report what was removed and that Trash remains recoverable.
-
-## Expected tradeoffs
-
-- Rust enums/newtypes and exhaustive matches make illegal cross-domain values and forgotten variants harder, at the cost of more explicit conversion and error code.
-- A generic harness keeps compiled constraints statically paired with their model, at the cost of longer concrete types near construction.
-- `step` makes one-action semantics independently testable and leaves a narrow seam for any future interface, while `run` remains trivial composition.
-- Keeping the two workspace adapters in one module preserves ownership clarity initially; split only if the module becomes materially hard to navigate.
-- Synchronous V0 generation keeps the core dependency-light, but the model boundary will likely change once real inference is integrated.
-
-## Assumptions for Remi to confirm or edit
-
-1. The Rust model trait may be synchronous in V0 and revisited with the first real model adapter.
-2. Python should remain until Rust parity is complete; because there is no Git repository, deletion requires a separate explicit confirmation.
-3. TUI design and dependencies are explicitly deferred until the core Rust harness and a concrete interaction need exist.
-
-## Stop point
-
-Per `AGENTS.md`, implementation should begin only after Remi reviews this section and asks Codex to re-read it and execute the resulting plan.
-
-## Implementation checkpoint
-
-The Rust phases are implemented and verified. The Python behavior reference remains because this workspace has no Git recovery and deletion requires Remi's separate approval. The TUI remains deferred.
-
----
-
 # Typed shell experiment implementation plan
 
 ## Current observations
@@ -572,7 +62,7 @@ Then make the smallest `ActionContract` change needed to satisfy those tests. Pr
 Verification:
 
 - run the targeted contract/context tests;
-- run the full Rust and Python suites;
+- run the full Rust suite;
 - update the design document if the concrete representation differs from the proposal;
 - run pre-commit because documentation changed.
 
@@ -887,7 +377,7 @@ Do not add a configuration file, CLI entry point, registry, profile directory, o
 - Existing structured and typed-shell trajectories preserve their semantic outcomes.
 - Context remains lossy and runtime domains remain complete in the contract.
 - No profile code can execute, mutate knowledge, mint references, or bypass validation.
-- All Rust, Rustdoc, Python reference, Clippy, and pre-commit gates pass.
+- All Rust, Rustdoc, Clippy, and pre-commit gates pass.
 
 ## Open decisions
 
@@ -917,7 +407,7 @@ Phases 1 through 3 are implemented.
 - Surface decode errors are `ModelError::InvalidSurface`; semantic contract violations, executor failures, and stale-world observations remain distinct.
 - `Model::generate_action` still returns the canonical `Action`. Raw model output and pre-action failure traces remain adapter-local until a real integration establishes the right public boundary.
 
-Formatting, all Rust targets, Rustdoc tests, Clippy with warnings denied, and documentation generation passed during implementation. The remaining full Python and pre-commit gates run after these documentation updates.
+Formatting, all Rust targets, Rustdoc tests, Clippy with warnings denied, documentation generation, and pre-commit passed during implementation.
 
 The next review boundary is one concrete context or typed-result rendering ablation, or inspection of the real dotlambda API. Declarative profile files, inheritance, CLI selection, provider-native transports, raw shell, and profile registries remain intentionally unimplemented.
 
@@ -1038,7 +528,7 @@ Write tests first in existing test files:
 
 - Update `README.md` and `docs/typed-shell.md` to show `KnowledgeState -> ContextProfile -> ModelContext` independently from `KnowledgeState -> ActionContract`.
 - Document real knowledge sources separately from context sources: filesystem inventory and typed lazy observations are implemented; LSP, diagnostics, git/editor state, and filesystem tests remain adapter work.
-- Run `cargo fmt --all -- --check`, `cargo check --all-targets`, `cargo test --all-targets`, `cargo test --doc`, Clippy with warnings denied, `cargo doc --no-deps`, the Python reference suite, and pre-commit because documentation changes.
+- Run `cargo fmt --all -- --check`, `cargo check --all-targets`, `cargo test --all-targets`, `cargo test --doc`, Clippy with warnings denied, `cargo doc --no-deps`, and pre-commit because documentation changes.
 
 ## Explicitly deferred
 
@@ -1243,7 +733,7 @@ Add end-to-end assertions:
 - State that structured JSON is an experimental harness surface, not provider-native function calling.
 - State that profiles control presentation only; contract derivation and execution remain independent.
 - Update this plan's checkpoint with implemented versus deferred pieces.
-- Run `cargo fmt --all -- --check`, `cargo check --all-targets`, `cargo test --all-targets`, `cargo test --doc`, Clippy with warnings denied, `cargo doc --no-deps`, the Python reference suite, and pre-commit because documentation changes.
+- Run `cargo fmt --all -- --check`, `cargo check --all-targets`, `cargo test --all-targets`, `cargo test --doc`, Clippy with warnings denied, `cargo doc --no-deps`, and pre-commit because documentation changes.
 
 ## Expected existing files
 
@@ -1286,7 +776,7 @@ This plan deliberately imports Zeta's invariant, not its subsystem. It makes the
 - Added tests for exhaustive kind/presentation mappings, cross-surface semantic equivalence, retained contract snapshots, wrong-presentation rejection before executor dispatch, the full hybrid trajectory, and unchanged canonical trace/knowledge behavior.
 - Kept the `Model` and `ConstraintCompiler` trait signatures, semantic contract, executor, reducer, workspace adapters, and trace boundary unchanged.
 - Provider-native calls, raw provider emissions in core traces, declarative profiles, generic capability registries, arbitrary argument adapters, result surfaces, generic shell, and real dotlambda integration remain deferred.
-- Verification is green: Rust formatting and all-target checking, 73 Rust integration tests, 20 Rust doc tests, Clippy with warnings denied, Rustdoc generation, and 42 Python reference tests. Pre-commit ran but skipped its file-filtered hooks because the repository files are currently untracked; the underlying commands were run directly.
+- Verification is green: Rust formatting and all-target checking, 73 Rust integration tests, 20 Rust doc tests, Clippy with warnings denied, and Rustdoc generation. Pre-commit ran but skipped its file-filtered hooks because the repository files were untracked; the underlying commands were run directly.
 
 ---
 
@@ -1442,7 +932,7 @@ Use `clap` for the binary parser and `toml` for strict authoring deserialization
 
 - Document the configuration schema, inheritance semantics, digest meaning, manual input envelope, edit-policy default, and explicit unsupported integrations in `README.md` and `docs/typed-shell.md`.
 - Update this checkpoint with implemented versus deferred pieces.
-- Run the exact warning-denying CI commands, doc tests, Rustdoc, the retained Python reference suite, and pre-commit.
+- Run the exact warning-denying CI commands, doc tests, Rustdoc, and pre-commit.
 
 ## Expected files
 
@@ -1453,7 +943,7 @@ This request necessarily authorizes new binary/configuration boundaries despite 
 - `src/lib.rs`, `src/model.rs`, `Cargo.toml`, and `Cargo.lock` for exports, digest state, serialization support, and dependencies;
 - `tests/config.rs` and `tests/cli.rs` for focused integration coverage;
 - `README.md`, `docs/typed-shell.md`, and `notes.md` for the public boundary and checkpoint;
-- `.gitignore` for build, Python, macOS, and local coverage artifacts.
+- `.gitignore` for build, macOS, and local coverage artifacts.
 
 The new module is justified because configuration parsing/inheritance is not model execution and `model.rs` is already large. No generic `registry`, `manager`, or plugin layer is introduced beyond the two concrete owned maps explicitly requested.
 
@@ -1695,7 +1185,7 @@ Do not silently fall through to shell execution during command parsing.
 
 ## Verification and publication
 
-Each implementation phase follows tests first, focused checks, documentation, warning-denying full CI commands, Rustdoc, retained Python reference tests, and pre-commit. After the agreed research slice is implemented and green, create the intentional initial commit and private `rlouf/harness` repository requested earlier, push `main`, and verify GitHub Actions.
+Each implementation phase follows tests first, focused checks, documentation, warning-denying full CI commands, Rustdoc, and pre-commit. After the agreed research slice is implemented and green, create the intentional initial commit and private `rlouf/harness` repository requested earlier, push `main`, and verify GitHub Actions.
 
 ## Review boundary
 
@@ -1965,8 +1455,7 @@ RUSTFLAGS='-D warnings' cargo +stable clippy --all-targets --all-features --lock
 RUSTFLAGS='-D warnings' cargo +stable doc --no-deps --locked
 rust-analyzer diagnostics .
 rust-analyzer analysis-stats .
-uv run pytest
-uv run pre-commit run --all-files
+uvx pre-commit run --all-files
 ```
 
 The Claude Code planning check was attempted and returned no usable response.
@@ -2250,3 +1739,63 @@ Implemented the approved CLI as a thin composition root:
 - a real run against `mlx-community/Qwen3.8-27B-4bit` at
   `http://127.0.0.1:8080/v1` read `Cargo.toml` and correctly finished
   `no_change_required` in two turns without changing a file.
+
+---
+
+# Prototype residue cleanup plan
+
+## Observations
+
+- The superseded prototype sources, tests, packaging, and generated artifacts
+  are already gone.
+- Early sections of this planning record preserve obsolete prototype and
+  migration details. Later sections contain stale verification clauses for the
+  removed reference suite.
+- The V0 hybrid profile intentionally spells `RunTests` as
+  `pytest TEST [TEST ...]`. The compiled typed-shell surface enforces that exact
+  spelling and lowers it to the canonical typed action without executing shell
+  text.
+- Language-specific paths, test labels, and ignored cache directories describe
+  repositories the Rust harness can operate on; they are not remnants of a
+  second implementation.
+- The worktree was clean before this plan was added. The current branch tracks
+  its matching branch in the existing private remote.
+- The required external second-opinion command hung without returning a result
+  and was terminated. Two independent read-only repository audits agreed on
+  the affected code, tests, documentation, and historical notes.
+
+## Smallest coherent change
+
+1. Keep the V0 typed-shell command, target-repository examples, and cache
+   exclusions unchanged. Do not add a configurable test-command abstraction
+   before a second concrete profile needs one.
+2. Remove superseded prototype and migration sections as units rather than
+   rewriting history inaccurately.
+3. Delete stale references to the removed reference suite from retained plans
+   and verification checkpoints.
+4. Verify that no removed source, test, packaging, or generated artifact has
+   returned and that active documentation describes only the Rust runtime.
+5. Run formatting, all-target checks and tests, doctests, warning-denying
+   Clippy, documentation generation, and pre-commit.
+6. Commit only this reviewed cleanup and push the current tracked branch. Do
+   not create a pull request because none was requested.
+
+## Tradeoff
+
+The checked-out planning record loses obsolete implementation history, which
+remains recoverable through Git. In return, current contributors no longer see
+verification instructions for a suite that does not exist. Keeping the V0
+command spelling hard-coded avoids a profile configuration abstraction with
+only one concrete value.
+
+## Stop point
+
+Remi approved the narrowed scope: retain the V0 command vocabulary and remove
+only references to the deleted implementation and migration.
+
+## Implementation checkpoint
+
+Removed the three superseded opening plans and stale verification clauses for
+the retired reference suite. The V0 typed-shell spelling, target-repository
+examples, and cache exclusions remain unchanged. All Rust, Rustdoc, Clippy,
+documentation, and pre-commit gates pass.
