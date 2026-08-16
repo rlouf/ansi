@@ -1,219 +1,296 @@
 # harness
 
-`harness` is a small Rust runtime for testing one coding-agent idea:
+`harness` is a Rust runtime for coding agents.
 
-> The runtime should keep authoritative, typed knowledge of the workspace. The
-> model should see only the smaller view it needs for reasoning. The same
-> knowledge should determine which actions are valid on each turn.
+Its main idea is simple:
 
-The model chooses one typed action. Only the executor can change the world.
+> The runtime keeps authoritative knowledge of the workspace. The model sees a
+> smaller view for reasoning. The same knowledge defines exactly which actions
+> the model can take next.
 
-This is a research bootstrap, not a production coding agent. There is no real
-model adapter, token-level constraint integration, arbitrary shell, CLI, or TUI
-yet.
+The model does not need to rediscover facts that the environment already
+knows. It also cannot turn a guess into an executable action.
 
-## The problem we are testing
+## Why this matters
 
-A traditional agent harness often sends the model a fixed list of tools. Tool
-arguments are usually broad strings such as a path, test name, revision, or
-shell command. The model must remember which values are real and current.
-
-This harness keeps those facts in runtime state instead:
-
-| Model sees | Harness knows |
-| --- | --- |
-| A short repository summary | Every observed file reference and current revision |
-| A rendered read or test result | The exact typed snapshot or test result |
-| One model-facing action syntax | The complete set of valid actions for this turn |
-
-Prompt text is not authority. Mentioning `file_999` does not create a valid
-`FileRef`. Hiding a known path from the prompt does not remove that file from
-the valid read domain.
-
-## A concrete example
+Most coding-agent harnesses give the model a fixed set of tools with broad
+string arguments:
 
 ```text
-Ambient workspace observation
-  knows src/retry.rs and tests/retry.rs exist
-  knows retry_passes is a real TestRef
-        ↓
-Read(src/retry.rs)
-  returns FileSnapshot(file_7, revision R1, content)
-        ↓
-Edit(file_7, base_revision R1, search "false", replacement "true")
-  is valid only while R1 is still current
-        ↓
-RunTests([retry_passes])
-  records passing evidence for workspace revision W2
-        ↓
-Finish(Fixed)
-  is valid because the passing evidence matches W2
+read(path: String)
+run_tests(names: Vec<String>)
+edit(path: String, search: String, replacement: String)
 ```
 
-The model does not need to spend a turn running `ls`. The contract also gives a
-constraint compiler the exact current revision and test identifiers it may
-allow. That generation-time enforcement is not integrated yet; today the
-harness rejects invalid values after generation. If the file changes before
-execution, the executor returns a typed stale-revision result. The harness then
-refreshes its knowledge and builds a new action contract.
+The model must remember which paths exist, which tests are real, and which file
+revision it read. Mistakes are discovered only after a tool call fails.
 
-This is not a fixed `Read -> Edit -> Test -> Finish` workflow. The contract is
-rebuilt from preconditions. The model can read more files, search again, or run
-more tests whenever those actions remain valid.
+This harness keeps those facts as typed runtime state:
+
+```text
+read(file: FileRef)
+run_tests(tests: Vec<TestRef>)
+edit(
+    file: FileRef,
+    base_revision: Revision,
+    search: String,
+    replacement: String,
+)
+```
+
+Rust defines the shape of each action. The current workspace state narrows the
+valid values on every turn.
+
+For example:
+
+```text
+FileRef
+  ∈ files that currently exist
+
+TestRef
+  ∈ tests discovered by the workspace
+
+Edit.base_revision
+  = the exact revision previously read
+
+Edit.search
+  ∈ unique, non-empty substrings of that file snapshot
+```
 
 ## Architecture
 
 ```text
-Workspace
-   │ typed ambient and action observations
-   ▼
-KnowledgeState
-   ├── project_context(...) ──► ModelContext
-   │                             small, model-visible view
-   │
-   └── build_action_contract ─► ActionContract
-                                 complete valid domains
-                                        │
-                           model-facing surface + model
-                                        │ one canonical Action
-                                        ▼
-                                    Executor
-                                        │ typed Observation
-                                        └──────────────► KnowledgeState
+ACTUAL WORLD
+  repository, filesystem, tests, diagnostics
+                       │
+                       │ typed observations
+                       ▼
+KNOWLEDGE STATE
+  facts established by the runtime
+          │                         │
+          │ lossy projection        │ exact runtime domains
+          ▼                         ▼
+MODEL CONTEXT                 ACTION CONTRACT
+  what the model sees           what is valid now
+          │                         │
+          └──────────┬──────────────┘
+                     ▼
+             CONSTRAINT COMPILER
+                     │
+                     ▼
+                   MODEL
+                     │ one action
+                     ▼
+                  EXECUTOR
+                     │ typed observation
+                     └──────────────► KNOWLEDGE STATE
 ```
 
-The important boundary is between `ModelContext` and `ActionContract`:
+The two outputs of `KnowledgeState` serve different purposes:
 
-- `ModelContext` is evidence presented to the model for reasoning. It is
-  deliberately incomplete.
-- `ActionContract` is derived independently from `KnowledgeState`. It contains
-  the exact values that are valid now.
-- `Action` and `Observation` are typed Rust values, not generic string output.
-- Every external effect passes through the executor and is checked again just
-  before execution.
+- `ModelContext` is a concise view used for reasoning.
+- `ActionContract` is the complete set of actions and values that are valid
+  now.
 
-The model produces exactly one canonical action per iteration.
+They do not need to contain the same information. The harness may know 10,000
+file references while showing the model a five-line repository summary. All
+10,000 files can still remain valid `Read` targets.
 
-## Model-facing action styles
+Prompt text is never authoritative. Mentioning `file_999` does not create a
+`FileRef`. Hiding a file from the prompt does not remove it from the action
+contract.
 
-The internal action stays the same even when models prefer different syntax.
-Two in-memory profiles are implemented:
+## One turn
 
-| Profile | Read, Search, RunTests | Edit, Finish |
-| --- | --- | --- |
-| `StructuredJson` | Tagged JSON | Tagged JSON |
-| `HybridTypedShell` | `cat`, `rg`, and `pytest`-shaped text | Tagged JSON |
+Each iteration is deliberately small:
 
-The typed-shell form is a small command-shaped language. It is not Bash and it
-never invokes a shell. Both profiles lower into the same `Action` enum and use
-the same executor.
+```text
+1. Observe cheap workspace state.
+2. Reduce typed observations into KnowledgeState.
+3. Project the model context.
+4. Build the current ActionContract.
+5. Compile the contract for the selected model profile.
+6. Ask the model for exactly one action.
+7. Lower the model output into a canonical typed Action.
+8. Validate and execute the action.
+9. Reduce the typed result into KnowledgeState.
+```
 
-Profiles also select how much workspace context is visible (`None`,
-`TopLevel`, or `Full`), how many recent typed observations are shown, and
-whether observations look like structured JSON or native command output.
-These choices cannot change the action contract.
+All external changes pass through the executor. Model prose cannot change the
+workspace.
 
-## Generation constraint modes
+## Example trajectory
 
-The compiler mode is separate from the model profile:
+```text
+Ambient observation
+  src/retry.rs exists at revision R1
+  tests/retry.rs::retry_passes is a known TestRef
+        ↓
+Read(src/retry.rs)
+  returns the exact snapshot at R1
+        ↓
+Edit(src/retry.rs, base_revision=R1, ...)
+  is available because the model read the current revision
+  produces workspace revision W2
+        ↓
+RunTests([retry_passes])
+  records passing evidence for W2
+        ↓
+Finish(Fixed)
+  is available because passing evidence matches W2
+```
 
-| Mode | Current status |
-| --- | --- |
-| `Unconstrained` | Implemented baseline. It applies no token-level constraint. Output still goes through exact-turn parsing, contract validation, and executor checks. |
-| `Static` | Explicit stub. It returns `Unsupported` until a real decoder can enforce stable syntax and argument types. |
-| `Dynamic` | Explicit .txt/dotlambda stub. It returns `Unsupported` until the real compiler API is integrated. |
+This is not a fixed workflow. The available actions follow from current
+preconditions. The model can read another file, search again, or run more tests
+at any point where those actions are valid.
 
-Every trace records the requested mode. Compiler failures are recorded before
-the model or executor runs. The harness also rejects a compiler artifact that
-reports a different mode from the one requested.
+## Ambient and lazy knowledge
 
-`TestingConstraintCompiler` supports deterministic tests. It preserves the
-exact turn surface but does not constrain model logits.
+The harness learns through both ambient observation and explicit actions.
 
-## What works today
+Ambient observations capture cheap facts the runtime already has:
 
-- Typed actions for `Read`, `Search`, revision-aware `Edit`, `RunTests`, and
-  explicit `Finish`.
-- Typed observations and one deterministic reducer that updates
-  `KnowledgeState`.
-- Ambient file inventory and current revisions without reading every file.
-- Runtime domains for readable files, runnable tests, editable snapshots, and
-  evidence-gated `Finish(Fixed)`.
-- Unique, non-empty edit search spans from the exact file snapshot that was
-  read.
-- An in-memory workspace with seeded tests and external-mutation support.
-- A filesystem adapter for UTF-8 inventory, stable references, lazy reads,
-  literal search, guarded edits, and stale-revision checks.
-- Typed, bounded context blocks and trace-derived observation history.
-- Exact in-memory traces containing context, contract, profile, constraint
-  mode, model output, lowered action, typed result, and workspace revisions.
-- Deterministic end-to-end and concurrency tests.
+- workspace identity and revision;
+- files that currently exist;
+- current file revisions;
+- edit policy;
+- discovered tests.
 
-## What is still stubbed or deferred
+Lazy actions collect information that is more expensive:
 
-| Real now | Not implemented yet |
-| --- | --- |
-| Authoritative state, reducer, and contracts | Real LLM/provider adapter |
-| JSON and typed-shell parsing | Static or .txt token-level constraints |
-| Defensive lowering and executor checks | Filesystem test discovery and execution |
-| In-memory test outcomes | Arbitrary shell and sandboxing |
-| Filesystem inventory, read, search, guarded edit | VS Code/editor integration and TUI |
-| In-memory traces | Persistent trace format and evaluation runner |
+- file contents;
+- search results;
+- test results;
+- runtime values and diagnostics supplied by environment adapters.
 
-“Native-like” observation output is deterministic rendering of typed results.
-It is not captured `pytest` or shell stdout. The typed result remains the
-authoritative value.
+This means the model does not need to spend a turn calling `ls` before it can
+read a file.
 
-The filesystem adapter is not a hostile-filesystem sandbox or an operating
-system compare-and-swap implementation. It is read-only by default, ignores
-common generated directories, does not advertise symlinks, and edits only an
-explicit allow-list of canonical relative paths.
+## Canonical actions and model profiles
 
-## Try it
+The executor receives the same canonical Rust action regardless of the syntax
+preferred by a model:
 
-Run the Rust checks:
+```rust
+enum Action {
+    Read(Read),
+    Search(Search),
+    Edit(Edit),
+    RunTests(RunTests),
+    Finish(Finish),
+}
+```
+
+A structured-tool profile may expose:
+
+```json
+{"tool":"run_tests","arguments":{"tests":["test_17"]}}
+```
+
+A shell-oriented profile may expose:
+
+```text
+pytest tests/retry.rs::retry_passes
+```
+
+Both lower to the same semantic action:
+
+```text
+RunTests { tests: [TestRef(17)] }
+```
+
+Profiles control what the model sees and speaks. They do not change what an
+action means, update authoritative knowledge, or execute side effects.
+
+## Stateful constraints
+
+The action contract is rebuilt from current knowledge on every turn. The
+constraint compiler turns that contract into the model's exact next-action
+space.
+
+This supports dependent constraints such as:
+
+```text
+choose Edit.file = file_7
+        ↓
+Edit.base_revision is fixed to revision R12
+        ↓
+Edit.search is restricted to valid spans from file_7@R12
+```
+
+The contract is semantic and model-independent. A profile decides how the
+contract is represented in JSON tools, typed shell syntax, or another
+model-facing language.
+
+## Stale-world safety
+
+Generation-time constraints do not remove execution-time race conditions.
+
+```text
+contract compiled against R12
+        ↓
+model selects an edit against R12
+        ↓
+another process changes the file to R13
+        ↓
+executor rejects the edit as stale
+        ↓
+typed stale observation updates KnowledgeState
+        ↓
+next turn is compiled against R13
+```
+
+The executor never silently retries or changes the model's action.
+
+Historical knowledge is preserved. A snapshot read at R12 remains a true
+historical observation after the file changes, but it no longer makes an edit
+against R12 valid.
+
+Passing test evidence is also tied to a workspace revision. Tests that passed
+for W2 do not prove that W3 is correct.
+
+## Traces
+
+Each turn records enough typed information to explain what happened:
+
+- workspace identity and revision;
+- exact model context and digest;
+- semantic action contract;
+- model profile and constraint mode;
+- raw model output;
+- lowered canonical action;
+- typed observation or failure;
+- resulting workspace revision.
+
+This lets evaluations distinguish between:
+
+- a wrong but valid model choice;
+- invalid output blocked by the contract;
+- stale-world rejection;
+- executor failure;
+- compiler failure;
+- successful completion.
+
+## Code map
+
+- `src/types.rs`, `src/actions.rs`, and `src/observations.rs` define the typed
+  machine.
+- `src/knowledge.rs` owns authoritative state reduction.
+- `src/context.rs` builds the lossy model projection.
+- `src/contract.rs` derives the valid action space.
+- `src/model.rs` defines model profiles and action surfaces.
+- `src/compiler.rs` connects semantic contracts to decoding constraints.
+- `src/workspace.rs` and `src/executor.rs` own world access and side effects.
+- `src/harness.rs` runs the one-action loop and records traces.
+
+The detailed model-profile design is in
+[`docs/typed-shell.md`](docs/typed-shell.md).
+
+## Development
 
 ```bash
 cargo test --all-targets --locked
 cargo test --doc --locked
 cargo clippy --all-targets --all-features --locked -- -D warnings
-```
-
-Run the focused end-to-end trajectory:
-
-```bash
-cargo test --test harness \
-  scripted_harness_rebuilds_runtime_domains_until_fixed_finish_is_evidenced \
-  -- --exact
-```
-
-The original Python bootstrap remains under `src/harness` as a temporary
-behavior reference. It is not a compatibility target. Its tests run with:
-
-```bash
-uv run pytest
 uv run pre-commit run --all-files
 ```
-
-## Where to read the code
-
-- `src/knowledge.rs`: the authoritative state and typed reducer boundary.
-- `src/context.rs` and `src/contract.rs`: the lossy model view versus the
-  complete executable domain.
-- `src/model.rs` and `src/compiler.rs`: model-facing syntax, defensive
-  lowering, and the unfinished decoder seam.
-- `src/workspace.rs`, `src/executor.rs`, and `src/harness.rs`: world access,
-  side effects, the one-action loop, and traces.
-- `tests/harness.rs` and `tests/harness_failures.rs`: successful trajectories,
-  stale-world races, and failure attribution.
-
-For the deeper rationale behind model-specific action surfaces, see
-[`docs/typed-shell.md`](docs/typed-shell.md).
-
-## Next step
-
-Select one concrete model endpoint and inspect its real decoding and constraint
-API. Then connect the implemented unconstrained baseline to that model. Static
-syntax and knowledge-derived constraints should be added only when the decoder
-actually consumes them, so the experiment measures generation behavior rather
-than differently named post-processing.
