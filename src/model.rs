@@ -12,6 +12,7 @@ use crate::actions::{Action, ActionKind, Edit, Finish, FinishStatus, Read, RunTe
 use crate::compiler::{CompiledConstraint, UnconstrainedConstraint};
 use crate::context::{ContextConfig, ModelContext};
 use crate::contract::{EffectiveActionContract, StringDomain};
+use crate::conversation::{AssistantMessage, Conversation, ConversationMessage, ToolCall};
 use crate::types::{FileRef, Revision, TestRef};
 
 /// Identifies the resolved model-facing harness profile used for one run.
@@ -1759,6 +1760,75 @@ pub trait Model<Constraint> {
     ) -> Result<ModelGeneration, ModelError>;
 }
 
+/// Describes one provider-visible function tool for a conversation model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelToolDefinition {
+    name: String,
+    description: String,
+    parameters: serde_json::Value,
+}
+
+impl ModelToolDefinition {
+    /// Creates one function definition from its JSON Schema parameters.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: serde_json::Value,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            parameters,
+        }
+    }
+
+    /// Returns the exact provider-visible function name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the provider-visible function description.
+    #[must_use]
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
+    /// Returns the JSON Schema for the function arguments.
+    #[must_use]
+    pub const fn parameters(&self) -> &serde_json::Value {
+        &self.parameters
+    }
+}
+
+/// Preserves one complete assistant turn and its provider metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationModelOutput {
+    /// Stores the assistant text and provider-native calls verbatim.
+    pub message: AssistantMessage,
+    /// Stores provider usage when the adapter can establish it.
+    pub usage: Option<ModelUsage>,
+    /// Stores provider-request timing when the adapter can establish it.
+    pub timing: Option<ModelTiming>,
+}
+
+/// Generates a complete assistant turn from an append-only conversation.
+pub trait ConversationModel {
+    /// Produces one assistant message using the supplied system prompt and tools.
+    ///
+    /// # Errors
+    ///
+    /// Returns a model error for transport failures or invalid provider output.
+    /// A failed call must not mutate the borrowed conversation.
+    fn generate_message(
+        &mut self,
+        system_prompt: &str,
+        conversation: &Conversation,
+        tools: &[ModelToolDefinition],
+    ) -> Result<ConversationModelOutput, ModelError>;
+}
+
 /// Calls an OpenAI-compatible Chat Completions endpoint synchronously.
 ///
 /// This adapter owns only transport and provider response validation. It emits
@@ -1813,12 +1883,82 @@ impl OpenAiChatCompletionsModel {
         })
     }
 
+    fn conversation_request(
+        &self,
+        system_prompt: &str,
+        conversation: &Conversation,
+        tools: &[ModelToolDefinition],
+    ) -> Result<serde_json::Value, ModelError> {
+        if !conversation.is_ready_for_model() {
+            return Err(ModelError::InvalidResponse {
+                message: String::from(
+                    "conversation has unresolved tool calls and cannot be sent to the model",
+                ),
+            });
+        }
+
+        let mut messages = Vec::new();
+        if !system_prompt.is_empty() {
+            messages.push(serde_json::json!({
+                "role": "system",
+                "content": system_prompt,
+            }));
+        }
+        for message in conversation.messages() {
+            messages.push(openai_conversation_message(message));
+        }
+
+        let tools = tools
+            .iter()
+            .map(|tool| {
+                openai_function_tool(tool.name(), tool.description(), tool.parameters().clone())
+            })
+            .collect::<Vec<_>>();
+        Ok(serde_json::json!({
+            "model": self.config.model,
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": "auto",
+            "n": 1,
+            "stream": false,
+        }))
+    }
+
     fn send(
         &self,
         context: &ModelContext,
         surface: &CompiledModelSurface,
     ) -> Result<ModelOutput, ModelError> {
         let request_body = self.request(context, surface);
+        let (response, timing) = self.post_chat(&request_body)?;
+        let (call, usage) = one_openai_call(response)?;
+        Ok(ModelOutput {
+            emission: ModelEmission::Call(call),
+            usage,
+            timing: Some(timing),
+        })
+    }
+
+    fn send_conversation(
+        &self,
+        system_prompt: &str,
+        conversation: &Conversation,
+        tools: &[ModelToolDefinition],
+    ) -> Result<ConversationModelOutput, ModelError> {
+        let request_body = self.conversation_request(system_prompt, conversation, tools)?;
+        let (response, timing) = self.post_chat(&request_body)?;
+        let (message, usage) = one_openai_message(response)?;
+        Ok(ConversationModelOutput {
+            message,
+            usage,
+            timing: Some(timing),
+        })
+    }
+
+    fn post_chat(
+        &self,
+        request_body: &serde_json::Value,
+    ) -> Result<(OpenAiChatResponse, ModelTiming), ModelError> {
         let started = Instant::now();
         let mut request = self
             .agent
@@ -1829,7 +1969,7 @@ impl OpenAiChatCompletionsModel {
         }
         let mut response =
             request
-                .send_json(&request_body)
+                .send_json(request_body)
                 .map_err(|error| ModelError::Transport {
                     message: error.to_string(),
                 })?;
@@ -1859,20 +1999,18 @@ impl OpenAiChatCompletionsModel {
                 message: openai_error_message(&body),
             });
         }
-        let response: OpenAiChatResponse =
+        let response =
             serde_json::from_str(&body).map_err(|error| ModelError::MalformedResponse {
                 message: error.to_string(),
             })?;
-        let (call, usage) = one_openai_call(response)?;
         let elapsed = started.elapsed();
         let millis = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
-        Ok(ModelOutput {
-            emission: ModelEmission::Call(call),
-            usage,
-            timing: Some(ModelTiming {
+        Ok((
+            response,
+            ModelTiming {
                 wall_time_millis: millis,
-            }),
-        })
+            },
+        ))
     }
 }
 
@@ -1900,6 +2038,17 @@ impl Model<UnconstrainedConstraint> for OpenAiChatCompletionsModel {
     }
 }
 
+impl ConversationModel for OpenAiChatCompletionsModel {
+    fn generate_message(
+        &mut self,
+        system_prompt: &str,
+        conversation: &Conversation,
+        tools: &[ModelToolDefinition],
+    ) -> Result<ConversationModelOutput, ModelError> {
+        self.send_conversation(system_prompt, conversation, tools)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct OpenAiChatResponse {
     choices: Vec<OpenAiChoice>,
@@ -1915,6 +2064,7 @@ struct OpenAiChoice {
 
 #[derive(Debug, Deserialize)]
 struct OpenAiMessage {
+    role: Option<String>,
     content: Option<serde_json::Value>,
     refusal: Option<String>,
     tool_calls: Option<Vec<OpenAiToolCall>>,
@@ -2005,6 +2155,169 @@ fn one_openai_call(
         },
         usage,
     ))
+}
+
+fn one_openai_message(
+    response: OpenAiChatResponse,
+) -> Result<(AssistantMessage, Option<ModelUsage>), ModelError> {
+    let [choice] = response.choices.as_slice() else {
+        return Err(ModelError::InvalidResponse {
+            message: format!("expected one choice, received {}", response.choices.len()),
+        });
+    };
+    if choice.index != 0 {
+        return Err(ModelError::InvalidResponse {
+            message: format!("expected choice index 0, received {}", choice.index),
+        });
+    }
+    if choice.message.role.as_deref() != Some("assistant") {
+        return Err(ModelError::InvalidResponse {
+            message: format!(
+                "expected assistant response role, received {:?}",
+                choice.message.role
+            ),
+        });
+    }
+
+    let mut content = openai_assistant_text(choice.message.content.as_ref())?;
+    if let Some(refusal) = choice
+        .message
+        .refusal
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        if !content.trim().is_empty() {
+            return Err(ModelError::InvalidResponse {
+                message: String::from("assistant response contained both text and a refusal"),
+            });
+        }
+        content = refusal.to_owned();
+    }
+
+    let provider_calls = choice.message.tool_calls.as_deref().unwrap_or_default();
+    let mut calls = Vec::with_capacity(provider_calls.len());
+    let mut call_ids = BTreeMap::new();
+    for call in provider_calls {
+        if call.kind != "function" {
+            return Err(ModelError::InvalidResponse {
+                message: format!("unsupported tool call type: {}", call.kind),
+            });
+        }
+        let Some(id) = call.id.as_deref().filter(|id| !id.trim().is_empty()) else {
+            return Err(ModelError::InvalidResponse {
+                message: String::from("assistant tool call is missing a nonempty id"),
+            });
+        };
+        if call.function.name.trim().is_empty() {
+            return Err(ModelError::InvalidResponse {
+                message: String::from("assistant tool call is missing a nonempty function name"),
+            });
+        }
+        if call_ids.insert(id, ()).is_some() {
+            return Err(ModelError::InvalidResponse {
+                message: format!("assistant repeated tool call id {id}"),
+            });
+        }
+        calls.push(ToolCall::new(
+            id,
+            &call.function.name,
+            &call.function.arguments,
+        ));
+    }
+
+    let expected_finish_reason = if calls.is_empty() {
+        "stop"
+    } else {
+        "tool_calls"
+    };
+    if choice.finish_reason.as_deref() != Some(expected_finish_reason) {
+        return Err(ModelError::InvalidResponse {
+            message: format!(
+                "expected finish_reason {expected_finish_reason}, received {:?}",
+                choice.finish_reason
+            ),
+        });
+    }
+    if calls.is_empty() && content.trim().is_empty() {
+        return Err(ModelError::InvalidResponse {
+            message: String::from("terminal assistant response did not contain text"),
+        });
+    }
+
+    let usage = response.usage.map(|usage| ModelUsage {
+        input_tokens: usage.prompt_tokens,
+        output_tokens: usage.completion_tokens,
+    });
+    Ok((AssistantMessage::new(content, calls), usage))
+}
+
+fn openai_assistant_text(content: Option<&serde_json::Value>) -> Result<String, ModelError> {
+    match content {
+        None | Some(serde_json::Value::Null) => Ok(String::new()),
+        Some(serde_json::Value::String(value)) => Ok(value.clone()),
+        Some(other) => Err(ModelError::InvalidResponse {
+            message: format!("unsupported assistant content shape: {other}"),
+        }),
+    }
+}
+
+fn openai_conversation_message(message: &ConversationMessage) -> serde_json::Value {
+    match message {
+        ConversationMessage::User(message) => serde_json::json!({
+            "role": "user",
+            "content": message.content(),
+        }),
+        ConversationMessage::Assistant(message) => {
+            let mut value = serde_json::Map::new();
+            value.insert(
+                String::from("role"),
+                serde_json::Value::String(String::from("assistant")),
+            );
+            value.insert(
+                String::from("content"),
+                if message.content().is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::String(message.content().to_owned())
+                },
+            );
+            if message.has_tool_calls() {
+                value.insert(
+                    String::from("tool_calls"),
+                    serde_json::Value::Array(
+                        message
+                            .tool_calls()
+                            .iter()
+                            .map(|call| {
+                                serde_json::json!({
+                                    "id": call.id(),
+                                    "type": "function",
+                                    "function": {
+                                        "name": call.name(),
+                                        "arguments": call.arguments_json(),
+                                    }
+                                })
+                            })
+                            .collect(),
+                    ),
+                );
+            }
+            serde_json::Value::Object(value)
+        }
+        ConversationMessage::ToolResult(message) => {
+            let content = if message.is_error() {
+                format!("Error: {}", message.content())
+            } else {
+                message.content().to_owned()
+            };
+            serde_json::json!({
+                "role": "tool",
+                "tool_call_id": message.tool_call_id(),
+                "name": message.tool_name(),
+                "content": content,
+            })
+        }
+    }
 }
 
 fn has_model_text(content: Option<&serde_json::Value>) -> bool {
@@ -2236,5 +2549,129 @@ impl<Constraint> Model<Constraint> for ScriptedModel {
             .pop_front()
             .map(ModelGeneration::Canonical)
             .ok_or(ModelError::ScriptExhausted)
+    }
+}
+
+#[cfg(test)]
+mod conversation_model_tests {
+    use super::*;
+    use crate::conversation::ToolResultMessage;
+
+    #[test]
+    fn conversation_request_preserves_all_native_roles() {
+        let config =
+            OpenAiChatCompletionsConfig::new("http://localhost:8080/v1", "test-model").unwrap();
+        let model = OpenAiChatCompletionsModel::new(config);
+        let mut conversation = Conversation::new("inspect the parser").unwrap();
+        conversation
+            .push_assistant(AssistantMessage::new(
+                "Looking now.",
+                vec![ToolCall::new(
+                    "call_1",
+                    "read",
+                    r#"{"file_path":"src/parser.rs"}"#,
+                )],
+            ))
+            .unwrap();
+        conversation
+            .push_tool_result(ToolResultMessage::error(
+                "call_1",
+                "read",
+                "file does not exist",
+            ))
+            .unwrap();
+        let tools = vec![ModelToolDefinition::new(
+            "read",
+            "Read a file.",
+            serde_json::json!({"type": "object"}),
+        )];
+
+        let request = model
+            .conversation_request("You are a coding agent.", &conversation, &tools)
+            .unwrap();
+
+        assert_eq!(request["tool_choice"], "auto");
+        assert!(request.get("parallel_tool_calls").is_none());
+        assert_eq!(request["tools"][0]["function"]["name"], "read");
+        assert_eq!(request["messages"][0]["role"], "system");
+        assert_eq!(request["messages"][1]["role"], "user");
+        assert_eq!(request["messages"][2]["role"], "assistant");
+        assert_eq!(request["messages"][2]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(request["messages"][3]["role"], "tool");
+        assert_eq!(request["messages"][3]["tool_call_id"], "call_1");
+        assert_eq!(
+            request["messages"][3]["content"],
+            "Error: file does not exist"
+        );
+    }
+
+    #[test]
+    fn response_accepts_text_with_multiple_tool_calls() {
+        let response: OpenAiChatResponse = serde_json::from_value(serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "I'll inspect both.",
+                    "tool_calls": [
+                        {
+                            "id": "call_a",
+                            "type": "function",
+                            "function": {"name": "read", "arguments": "{not yet parsed}"}
+                        },
+                        {
+                            "id": "call_b",
+                            "type": "function",
+                            "function": {"name": "grep", "arguments": "{}"}
+                        }
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+        }))
+        .unwrap();
+
+        let (message, usage) = one_openai_message(response).unwrap();
+
+        assert_eq!(message.content(), "I'll inspect both.");
+        assert_eq!(message.tool_calls().len(), 2);
+        assert_eq!(message.tool_calls()[0].arguments_json(), "{not yet parsed}");
+        assert_eq!(usage.unwrap().output_tokens, 5);
+    }
+
+    #[test]
+    fn response_accepts_terminal_text_and_rejects_call_protocol_errors() {
+        let terminal: OpenAiChatResponse = serde_json::from_value(serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "Done."},
+                "finish_reason": "stop"
+            }]
+        }))
+        .unwrap();
+        let (message, _usage) = one_openai_message(terminal).unwrap();
+        assert_eq!(message, AssistantMessage::text("Done."));
+
+        let duplicate_ids: OpenAiChatResponse =
+            serde_json::from_value(serde_json::json!({
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [
+                            {"id": "same", "type": "function", "function": {"name": "read", "arguments": "{}"}},
+                            {"id": "same", "type": "function", "function": {"name": "grep", "arguments": "{}"}}
+                        ]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            }))
+            .unwrap();
+        assert!(matches!(
+            one_openai_message(duplicate_ids),
+            Err(ModelError::InvalidResponse { .. })
+        ));
     }
 }

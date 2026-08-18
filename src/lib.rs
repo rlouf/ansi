@@ -27,6 +27,7 @@ pub mod actions;
 pub mod compiler;
 pub mod context;
 pub mod contract;
+pub mod conversation;
 pub mod executor;
 pub mod harness;
 pub mod knowledge;
