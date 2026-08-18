@@ -1,313 +1,248 @@
 # harness
 
-`harness` is a Rust runtime for coding agents.
-
-Its main idea is simple:
-
-> The runtime keeps authoritative knowledge of the workspace. The model sees a
-> smaller view for reasoning. That knowledge defines everything semantically
-> valid, and a stateful policy may select the subset available on the next turn.
-
-The model does not need to rediscover facts that the environment already
-knows. It also cannot turn a guess into an executable action.
-
-## Why this matters
-
-Most coding-agent harnesses give the model a fixed set of tools with broad
-string arguments:
+`harness` is a small, conversation-first coding agent written in Rust. The
+packaged CLI uses provider-native user, assistant, and tool-result messages and
+exposes exactly six local coding tools:
 
 ```text
-read(path: String)
-run_tests(names: Vec<String>)
-edit(path: String, search: String, replacement: String)
+Read  Write  Edit  Glob  Grep  Bash
 ```
 
-The model must remember which paths exist, which tests are real, and which file
-revision it read. Mistakes are discovered only after a tool call fails.
+That is the core local coding surface associated with Claude Code, combined
+with a deliberately small Pi-style system prompt and loop. There is no
+model-visible `Finish`, `RunTests`, generic `Search`, browser, notebook, task,
+or subagent tool. Tests and builds run through `Bash`; completion is an
+ordinary assistant text turn with no tool calls.
 
-This harness keeps those facts as typed runtime state:
+The repository also retains its earlier state-refined typed kernel as a public
+library compatibility API. It is useful for policy and constraint research,
+but it is not the path used by the `harness` binary.
 
-```text
-read(file: FileRef)
-run_tests(tests: Vec<TestRef>)
-edit(
-    file: FileRef,
-    base_revision: Revision,
-    search: String,
-    replacement: String,
-)
-```
+## Run it
 
-Rust defines the shape of each action. The current workspace state defines the
-valid values on every turn; policy may only narrow them further.
-
-For example:
-
-```text
-FileRef
-  ∈ files that currently exist
-
-TestRef
-  ∈ tests discovered by the workspace
-
-Edit.base_revision
-  = the exact revision previously read
-
-Edit.search
-  ∈ unique, non-empty substrings of that file snapshot
-```
-
-## Architecture
-
-```text
-ACTUAL WORLD
-  repository, filesystem, tests, diagnostics
-        │ typed observations
-        ▼
-KNOWLEDGE STATE
-  facts established by the runtime
-        └──► semantic ActionContract
-                    + KnowledgeState + PolicyState
-                         │
-                         ▼
-                  AgentPolicy::plan
-                    ├──► ModelProfile
-                    └──► ActionSpaceRefinement
-
-semantic ActionContract + ActionSpaceRefinement
-                         │
-                         ▼
-                 resolve intersection
-                         │
-                         ▼
-               EffectiveActionContract
-
-KnowledgeState + ModelProfile ──► ModelContext
-EffectiveActionContract + ModelProfile ──► compiled surface
-
-ModelContext + compiled surface ──► MODEL ──► Action
-Action + EffectiveActionContract ──► validator ──► EXECUTOR
-                                                        │
-                                                        └──► typed observation
-                                                               │
-                                                               └──► KNOWLEDGE STATE
-```
-
-Authoritative knowledge serves two different purposes:
-
-- `ModelContext` is a concise view used for reasoning.
-- The semantic `ActionContract` is the complete set of actions and values that
-  are valid now.
-
-An `AgentPolicy` may narrow that semantic space for one turn by hiding tools,
-restricting argument domains, or requiring an exact test set. It also selects
-the model-facing profile before context projection. Refinement resolution
-materializes one normalized `EffectiveActionContract`; both the model surface
-and the post-generation validator consume that same object. A policy cannot
-create a tool, reference, revision, permission, or other semantic capability.
-
-They do not need to contain the same information. The harness may know 10,000
-file references while showing the model a five-line repository summary. All
-10,000 files can still remain valid `Read` targets.
-
-Prompt text is never authoritative. Mentioning `file_999` does not create a
-`FileRef`. Hiding a file from the prompt does not remove it from the action
-contract.
-
-## One turn
-
-Each iteration is deliberately small:
-
-```text
-1. Observe cheap workspace state.
-2. Reduce typed observations into KnowledgeState.
-3. Build the current semantic ActionContract.
-4. Ask the AgentPolicy for a profile and ActionSpaceRefinement.
-5. Validate the refinement and resolve an EffectiveActionContract.
-6. Project model context using the selected profile.
-7. Compile the effective contract into the model-facing action surface.
-8. Ask the model for exactly one action.
-9. Lower and defensively validate a canonical typed Action.
-10. Execute it and reduce the typed result into KnowledgeState.
-11. Update policy state from the typed outcome.
-```
-
-All external changes pass through the executor. Model prose cannot change the
-workspace. Policy transitions observe outcomes rather than merely selected
-actions, so a rejected or stale edit does not count as a successful edit.
-
-## Example trajectory
-
-```text
-Ambient observation
-  src/retry.rs exists at revision R1
-  tests/retry.rs::retry_passes is a known TestRef
-        ↓
-Read(src/retry.rs)
-  returns the exact snapshot at R1
-        ↓
-Edit(src/retry.rs, base_revision=R1, ...)
-  is available because the model read the current revision
-  produces workspace revision W2
-        ↓
-RunTests([retry_passes])
-  records passing evidence for W2
-        ↓
-Finish(Fixed)
-  is available because passing evidence matches W2
-```
-
-Without additional policy constraints, the available actions follow from
-current semantic preconditions. A stateful policy can further require the next
-model-selected action—for example, after a successful edit it can expose only
-`RunTests` with an exact required test set. V0 does not execute that action on
-the model's behalf.
-
-## Ambient and lazy knowledge
-
-The harness learns through both ambient observation and explicit actions.
-
-Ambient observations capture cheap facts the runtime already has:
-
-- workspace identity and revision;
-- files that currently exist;
-- current file revisions;
-- edit policy;
-- discovered tests.
-
-Lazy actions collect information that is more expensive:
-
-- file contents;
-- search results;
-- test results;
-- runtime values and diagnostics supplied by environment adapters.
-
-This means the model does not need to spend a turn calling `ls` before it can
-read a file.
-
-## Canonical actions and model profiles
-
-The executor receives the same canonical Rust action regardless of the syntax
-preferred by a model:
-
-```rust
-enum Action {
-    Read(Read),
-    Search(Search),
-    Edit(Edit),
-    RunTests(RunTests),
-    Finish(Finish),
-}
-```
-
-A structured-tool profile may expose:
-
-```json
-{"tool":"run_tests","arguments":{"tests":["test_17"]}}
-```
-
-A shell-oriented profile may expose:
-
-```text
-pytest tests/retry.rs::retry_passes
-```
-
-Both lower to the same semantic action:
-
-```text
-RunTests { tests: [TestRef(17)] }
-```
-
-The policy selects a profile before context is projected for the turn.
-Profiles control what the model sees and speaks. They do not change what an
-action means, update authoritative knowledge, or execute side effects.
-
-## OpenAI-compatible models
-
-`OpenAiChatCompletionsModel` connects the harness to any compatible
-`/v1/chat/completions` server. It derives the native function definitions for
-each request from that turn's `EffectiveActionContract` and requires one
-function call per turn. Disabled tools are omitted; representable argument
-domains and bounds are narrowed in their schemas.
-
-The provider call is preserved before the harness trusts it:
-
-```text
-OpenAI tool_call
-  { name: "read", arguments: { file: "src/retry.rs" } }
-        ↓
-SurfaceCall
-  exact provider name, argument JSON, and call ID
-        ↓
-exact-turn CompiledModelSurface
-  resolves "src/retry.rs" only against the current EffectiveActionContract
-        ↓
-Action::Read { file: FileRef(7) }
-        ↓
-Executor
-```
-
-The HTTP adapter cannot create a `FileRef` or `TestRef`. A plausible but
-unknown path is rejected during surface lowering and never reaches the
-executor.
-
-The unconstrained compiler is still a no-token-mask baseline, but its provider
-schema presents the effective per-turn action space rather than five static,
-broad tools. Constraints that the provider schema cannot express remain
-enforced by exact-turn lowering and defensive validation. Future static and
-dynamic compilers use the same normalized contract and fail explicitly when
-they cannot represent a constraint.
-
-The adapter accepts an API base URL, a model identifier, and an optional bearer
-token. For the local Qwen server used during development:
-
-```text
-base URL: http://127.0.0.1:8080/v1
-model:    mlx-community/Qwen3.8-27B-4bit
-```
-
-Run the ignored live smoke test with:
-
-```bash
-HARNESS_OPENAI_BASE_URL=http://127.0.0.1:8080/v1 \
-HARNESS_OPENAI_MODEL=mlx-community/Qwen3.8-27B-4bit \
-cargo test --test harness local_qwen_openai_adapter_smoke_test \
-  --locked -- --ignored --exact
-```
-
-## Run the harness
-
-Run the agent from the repository you want it to work on. The current working
-directory is the workspace, so there is no separate `--repo` option:
+Run the agent from the repository it should modify. The current directory is
+the workspace:
 
 ```bash
 cd /path/to/repository
 cargo run --manifest-path /path/to/harness/Cargo.toml --locked -- run \
-  --task "Inspect the project and make the requested change." \
+  --task "Fix the failing parser tests." \
   --base-url http://127.0.0.1:8080/v1 \
-  --model mlx-community/Qwen3.8-27B-4bit \
+  --model your-model \
   --max-turns 20
 ```
 
-Use an explicit environment-variable name when the endpoint requires a bearer
-token:
+For an authenticated OpenAI-compatible endpoint, name the environment
+variable containing the token:
 
 ```bash
 cargo run --manifest-path /path/to/harness/Cargo.toml --locked -- run \
-  --task "Inspect the project and make the requested change." \
+  --task "Fix the failing parser tests." \
   --base-url https://example.com/v1 \
-  --model example-model \
+  --model your-model \
   --bearer-token-env OPENAI_API_KEY
 ```
 
-The CLI exposes every ordinary observed workspace file to `Read`. A file enters
-the `Edit` domain only after its current revision has been read. Edits still use
-an exact base revision and a unique search span, and the executor rechecks the
-file immediately before writing.
+Progress goes to stderr and the terminal assistant response goes to stdout.
+Exit code `0` means the model returned a final response, `1` means an ambient
+or provider failure stopped the run, and `2` means the turn budget expired.
 
-The packaged CLI uses a fixed-profile, inherit-all policy. V0 adds no
-`--policy` flag or dynamic policy-loading path. A custom Rust policy can link
-the same CLI entry point into its own binary:
+## Conversation ontology
+
+The system prompt is request configuration, not a synthetic chat message. The
+persisted conversation contains only three message types:
+
+```text
+Conversation
+  ├─ User(UserMessage { content })
+  ├─ Assistant(AssistantMessage {
+  │    content,
+  │    tool_calls: [ToolCall { id, name, arguments_json }]
+  │  })
+  └─ ToolResult(ToolResultMessage {
+       tool_call_id,
+       tool_name,
+       content,
+       is_error
+     })
+```
+
+The protocol enforces nonempty call IDs and names, unique IDs, and exactly one
+correlated result for every call before the next provider request. An
+assistant turn may contain prose plus multiple calls. Calls execute in order
+and all receive results. A text-only assistant turn completes the run.
+
+The default prompt is intentionally short:
+
+```text
+You are an expert coding assistant. Help the user by reading files, searching
+code, running commands, and editing or writing files. Use the available tools
+when needed. Keep working until the task is complete, then reply with a concise
+summary and the checks you ran.
+
+Current working directory: ...
+```
+
+The complete conversation is serialized to OpenAI-compatible Chat Completions
+on every generation. Requests use `tool_choice: "auto"`, accept zero or
+multiple calls, and preserve assistant text alongside calls.
+
+## The six tools
+
+### Read
+
+`Read(file_path, offset?, limit?)` reads UTF-8 text with numbered lines.
+Offsets are one-based, the default is 2,000 lines, and truncated results tell
+the model which offset to request next. A successful read records an internal
+content digest used to authorize a later mutation. The model never authors
+that digest.
+
+### Write
+
+`Write(file_path, content)` creates a file and missing parent directories. An
+existing file must have a current read stamp before it can be overwritten.
+Creation uses no-clobber persistence, overwrites preserve permissions, and
+content is written to a same-directory temporary file before replacement.
+
+### Edit
+
+`Edit(file_path, old_string, new_string, replace_all?)` performs exact string
+replacement. The file must have a current read stamp. A normal edit requires
+one unique match; `replace_all: true` permits multiple matches. The live file
+digest is rechecked before replacement, and successful edits refresh the
+stamp so another edit can follow without a redundant read.
+
+### Glob
+
+`Glob(pattern, path?)` performs gitignore-aware file discovery without
+following symbolic links. Results are sorted and capped at 100 paths; a
+truncation note asks the model to narrow the pattern or scope.
+
+### Grep
+
+`Grep` searches UTF-8 files with Rust regular expressions. It supports:
+
+- `path` and `glob` scoping;
+- `content`, `files_with_matches`, and `count` output modes;
+- before/after/symmetric context;
+- line numbers and case-insensitive search;
+- common file-type filters;
+- result offset, head limit, and multiline matching.
+
+Output has both an entry limit and a hard character cap.
+
+### Bash
+
+`Bash(command, timeout?, description?)` runs foreground Bash in the workspace.
+The default timeout is 120 seconds and the maximum is 600 seconds. Stdout and
+stderr are drained concurrently, bounded, and returned with exit status and
+elapsed time. Timeout kills the process group, not only the immediate shell.
+A nonzero exit is a normal command result; a timeout is a recoverable tool
+error.
+
+Because Bash may change any workspace file, starting it invalidates all read
+stamps. The model must read a file again before a subsequent `Write` or `Edit`.
+
+## Path and mutation safety
+
+File-oriented tools accept absolute paths under the canonical workspace or
+workspace-relative paths. They reject `..`, NUL, paths outside the root, and
+symbolic links in any component. Every operation verifies that the canonical
+root and its filesystem identity still match the directory opened for the
+session. Atomic replacement also avoids modifying an external inode through a
+hard link.
+
+This is not a security sandbox. `Bash` is a general shell running with the
+same operating-system authority as `harness`, so use an OS/container boundary
+when the model or repository is untrusted. The model cannot enable a sandbox
+override because no such argument is exposed.
+
+The initial surface intentionally omits Claude-specific features that are not
+truthfully implemented: PDF page reads, background shell jobs, sandbox
+override flags, IDE/LSP integrations, browser access, and subagents.
+
+## Recovery semantics
+
+Expected mistakes stay inside the conversation:
+
+```text
+assistant tool call
+        │
+        ├─ invalid JSON / unknown tool
+        ├─ missing or unsafe path
+        ├─ invalid glob / regex
+        ├─ unread or stale mutation target
+        ├─ ambiguous edit
+        └─ command timeout
+        │
+        ▼
+correlated ToolResult { is_error: true }
+        │
+        ▼
+model sees the error and can try another approach
+```
+
+Transient transport failures, rate limits, server errors, malformed provider
+responses, and invalid assistant protocol turns retry the exact unchanged
+conversation prefix up to a fixed bound. Authentication/configuration errors
+stop immediately. Retry exhaustion is a typed error rather than an infinite
+loop.
+
+One assistant response may request many calls, but only the first 16 execute.
+Every excess call still receives a correlated `call_limit` error so the
+conversation never contains an unresolved tool call.
+
+## Delta-backed history
+
+Large content has one owner: `Conversation`. The execution trace never clones
+the cumulative transcript or tool payloads. Instead it stores append-only
+events containing:
+
+- the turn and provider-attempt number;
+- a message count plus domain-separated BLAKE3 history-chain digest;
+- assistant message and tool-call indexes;
+- tool-result message indexes and small error codes;
+- provider usage and timing metadata.
+
+Each new message advances the digest from the previous prefix. This makes
+trace memory grow with new metadata rather than `turns × accumulated context`,
+while still committing every event to an exact conversation prefix.
+
+## Architecture
+
+```text
+minimal system prompt ──────────────────────────────────────┐
+                                                           │
+User ──► Conversation ──► OpenAI-compatible model ──► Assistant
+             ▲                                      text │ calls
+             │                                           │
+             │                        Read / Write / Edit  │
+             └──── correlated ToolResult ◄─ Glob / Grep / Bash
+
+Conversation ──► prefix cursor/digest ──► payload-free TraceEvent journal
+```
+
+The model adapter is stateless. `CodingAgent` owns the conversation and loop;
+`FilesystemCodingTools` owns workspace access and read stamps. This keeps
+provider protocol, orchestration, and side effects as separate seams.
+
+Key files:
+
+- `src/conversation.rs`: protocol-checked user, assistant, call, and result
+  messages plus incremental prefix digests.
+- `src/coding_agent.rs`: generation loop, bounded recovery, completion, and
+  delta trace.
+- `src/coding_tools.rs`: schemas and execution for the six tools.
+- `src/model.rs`: OpenAI-compatible transport and bidirectional conversation
+  mapping.
+- `src/lib.rs` and `src/main.rs`: CLI configuration and packaged entry point.
+
+## Legacy typed kernel
+
+The earlier research kernel remains available under `actions`, `knowledge`,
+`contract`, `compiler`, `context`, `workspace`, `executor`, and `harness`. It
+models state-refined `Read`, `Search`, `Edit`, `RunTests`, and `Finish` actions
+with linked Rust policies. Existing consumers can still build a custom binary:
 
 ```rust
 use std::process::ExitCode;
@@ -319,132 +254,21 @@ fn main() -> ExitCode {
 }
 ```
 
-Replace `InheritAllPolicy::new` with a function that accepts the supplied
-`ModelProfile` and returns the custom policy. See
-[`docs/linked-policy-cli.md`](docs/linked-policy-cli.md) for a short guide.
-
-Progress is written to stderr. The final status, summary, and number of turns
-are written to stdout. Exit code `0` means `fixed` or `no_change_required`, `1`
-means the run failed, and `2` means the model reported `blocked` or exhausted
-the turn budget.
-
-The local Qwen configuration above completed a real two-turn smoke task: it
-read `Cargo.toml`, confirmed that `clap` and `ureq` were present, and finished
-with `no_change_required` without editing the repository.
-
-## State-refined agent policies
-
-The semantic contract is rebuilt from current knowledge on every turn. A Rust
-`AgentPolicy` returns a per-turn `ActionSpaceRefinement` and model profile.
-Refinement can only narrow semantic validity:
-
-- preserve or hide a canonical tool;
-- restrict files, tests, finish statuses, and finite string values;
-- set string-length or test-cardinality bounds;
-- require an exact, unique test set.
-
-The runtime validates and intersects those constraints once. Empty or invalid
-refinements fail closed rather than falling back to the semantic contract. The
-normalized `EffectiveActionContract` then drives compilation, provider-visible
-tools, lowering, and defensive validation.
-
-This supports dependent constraints such as:
-
-```text
-choose Edit.file = file_7
-        ↓
-Edit.base_revision is fixed to revision R12
-        ↓
-Edit.search is restricted to valid spans from file_7@R12
-```
-
-The contract is semantic and model-independent. Policy state is separate from
-`KnowledgeState`: knowledge records authoritative facts, while policy state
-records control intent such as whether tests are due. The policy-selected
-profile decides how the effective contract is represented in JSON tools, typed
-shell syntax, or another implemented model-facing language.
-
-## Stale-world safety
-
-Generation-time constraints do not remove execution-time race conditions.
-
-```text
-contract compiled against R12
-        ↓
-model selects an edit against R12
-        ↓
-another process changes the file to R13
-        ↓
-executor rejects the edit as stale
-        ↓
-typed stale observation updates KnowledgeState
-        ↓
-next turn is compiled against R13
-```
-
-The executor never silently retries or changes the model's action.
-
-Historical knowledge is preserved. A snapshot read at R12 remains a true
-historical observation after the file changes, but it no longer makes an edit
-against R12 valid.
-
-Passing test evidence is also tied to a workspace revision. Tests that passed
-for W2 do not prove that W3 is correct.
-
-## Traces
-
-Each turn records enough typed information to explain what happened:
-
-- workspace identity and revision;
-- policy identity and canonical state checkpoint before the turn;
-- semantic action contract, policy plan, and refinement resolution;
-- exact model context and digest;
-- model profile and constraint mode;
-- raw model output;
-- lowered canonical action;
-- typed observation or failure;
-- policy event and either the state-after checkpoint or transition failure;
-- resulting workspace revision.
-
-This lets evaluations distinguish between:
-
-- a wrong but valid model choice;
-- invalid output blocked by the contract;
-- stale-world rejection;
-- executor failure;
-- compiler failure;
-- successful completion.
-
-V0 replay is deliberately scoped to policy determinism. Given the recorded
-episode, turn checkpoint, state, and typed event, a caller-supplied linked
-policy can be checked for the same plan and transition. Replay does not rerun
-workspace side effects, provider calls, or model sampling, and does not claim
-that the world or model is deterministic.
-
-## Code map
-
-- `src/types.rs`, `src/actions.rs`, and `src/observations.rs` define the typed
-  machine.
-- `src/knowledge.rs` owns authoritative state reduction.
-- `src/context.rs` builds the lossy model projection.
-- `src/contract.rs` derives semantic domains and resolves policy refinements
-  into normalized effective contracts.
-- `src/model.rs` defines model profiles, action surfaces, and the
-  OpenAI-compatible model adapter.
-- `src/compiler.rs` connects normalized effective contracts to decoding
-  constraints and exact-turn lowering.
-- `src/workspace.rs` and `src/executor.rs` own world access and side effects.
-- `src/harness.rs` owns the policy lifecycle, runs the one-action loop, records
-  staged policy traces, and verifies policy replay checkpoints.
-
-The detailed policy and model-profile design is in
-[`docs/typed-shell.md`](docs/typed-shell.md).
+That compatibility surface is deliberately not advertised to the model by
+the packaged CLI. See [`docs/linked-policy-cli.md`](docs/linked-policy-cli.md)
+and [`docs/typed-shell.md`](docs/typed-shell.md) for its design.
 
 ## Development
 
 ```bash
+cargo fmt --all -- --check
 cargo test --all-targets --locked
 cargo test --doc --locked
-cargo clippy --all-targets --all-features --locked -- -D warnings
-uvx pre-commit run --all-files
+cargo clippy --all-targets --locked -- -D warnings
 ```
+
+The provider protocol is modeled after [Pi's conversation-first coding
+loop](https://github.com/badlogic/pi-mono/tree/main/packages/agent), and the
+initial tool set follows the core local coding tools in the [Claude Code tools
+reference](https://code.claude.com/docs/en/tools-reference). This project does
+not claim full behavioral or product parity with either system.
