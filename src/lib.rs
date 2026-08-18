@@ -24,6 +24,7 @@ use crate::model::{
 use crate::workspace::{FilesystemWorkspace, WorkspaceError};
 
 pub mod actions;
+pub mod coding_tools;
 pub mod compiler;
 pub mod context;
 pub mod contract;
