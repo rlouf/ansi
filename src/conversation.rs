@@ -199,6 +199,29 @@ pub enum ConversationMessage {
     ToolResult(ToolResultMessage),
 }
 
+/// Identifies one immutable prefix of an append-only conversation.
+///
+/// Traces store this small cursor instead of cloning the cumulative transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationCursor {
+    message_count: usize,
+    chain_digest: String,
+}
+
+impl ConversationCursor {
+    /// Returns the number of messages committed by this prefix.
+    #[must_use]
+    pub const fn message_count(&self) -> usize {
+        self.message_count
+    }
+
+    /// Returns the domain-separated history-chain digest for this prefix.
+    #[must_use]
+    pub fn chain_digest(&self) -> &str {
+        &self.chain_digest
+    }
+}
+
 /// Reports an invalid transition in the conversation protocol.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConversationError {
@@ -274,6 +297,8 @@ pub struct Conversation {
     pending_calls: BTreeMap<String, String>,
     #[serde(skip)]
     used_call_ids: BTreeSet<String>,
+    #[serde(skip)]
+    chain_digest: blake3::Hash,
 }
 
 impl Conversation {
@@ -287,6 +312,7 @@ impl Conversation {
             messages: Vec::new(),
             pending_calls: BTreeMap::new(),
             used_call_ids: BTreeSet::new(),
+            chain_digest: empty_conversation_digest(),
         };
         conversation.push_user(UserMessage::new(task))?;
         Ok(conversation)
@@ -304,6 +330,7 @@ impl Conversation {
             messages: Vec::new(),
             pending_calls: BTreeMap::new(),
             used_call_ids: BTreeSet::new(),
+            chain_digest: empty_conversation_digest(),
         };
         for message in messages {
             match message {
@@ -332,7 +359,7 @@ impl Conversation {
         if !self.pending_calls.is_empty() {
             return Err(ConversationError::PendingToolResults);
         }
-        self.messages.push(ConversationMessage::User(message));
+        self.append(ConversationMessage::User(message));
         Ok(())
     }
 
@@ -370,7 +397,7 @@ impl Conversation {
                 .insert(call.id.clone(), call.name.clone());
             self.used_call_ids.insert(call.id.clone());
         }
-        self.messages.push(ConversationMessage::Assistant(message));
+        self.append(ConversationMessage::Assistant(message));
         Ok(())
     }
 
@@ -399,7 +426,7 @@ impl Conversation {
             });
         }
         self.pending_calls.remove(&message.tool_call_id);
-        self.messages.push(ConversationMessage::ToolResult(message));
+        self.append(ConversationMessage::ToolResult(message));
         Ok(())
     }
 
@@ -420,6 +447,20 @@ impl Conversation {
     pub fn is_ready_for_model(&self) -> bool {
         !self.messages.is_empty() && self.pending_calls.is_empty()
     }
+
+    /// Returns a compact commitment to the current immutable message prefix.
+    #[must_use]
+    pub fn cursor(&self) -> ConversationCursor {
+        ConversationCursor {
+            message_count: self.messages.len(),
+            chain_digest: format!("blake3:{}", self.chain_digest.to_hex()),
+        }
+    }
+
+    fn append(&mut self, message: ConversationMessage) {
+        self.chain_digest = next_conversation_digest(self.chain_digest, &message);
+        self.messages.push(message);
+    }
 }
 
 impl<'de> Deserialize<'de> for Conversation {
@@ -435,4 +476,60 @@ impl<'de> Deserialize<'de> for Conversation {
         let wire = WireConversation::deserialize(deserializer)?;
         Self::from_messages(wire.messages).map_err(serde::de::Error::custom)
     }
+}
+
+fn empty_conversation_digest() -> blake3::Hash {
+    blake3::hash(b"harness-conversation-v1")
+}
+
+fn next_conversation_digest(previous: blake3::Hash, message: &ConversationMessage) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"harness-conversation-message-v1\0");
+    hasher.update(previous.as_bytes());
+    match message {
+        ConversationMessage::User(message) => {
+            hash_field(&mut hasher, b"user", message.content.as_bytes());
+        }
+        ConversationMessage::Assistant(message) => {
+            hash_field(&mut hasher, b"assistant", message.content.as_bytes());
+            for call in &message.tool_calls {
+                hash_field(&mut hasher, b"call_id", call.id.as_bytes());
+                hash_field(&mut hasher, b"call_name", call.name.as_bytes());
+                hash_field(
+                    &mut hasher,
+                    b"call_arguments",
+                    call.arguments_json.as_bytes(),
+                );
+            }
+        }
+        ConversationMessage::ToolResult(message) => {
+            hash_field(
+                &mut hasher,
+                b"tool_result_id",
+                message.tool_call_id.as_bytes(),
+            );
+            hash_field(
+                &mut hasher,
+                b"tool_result_name",
+                message.tool_name.as_bytes(),
+            );
+            hash_field(
+                &mut hasher,
+                if message.is_error {
+                    b"tool_error"
+                } else {
+                    b"tool_success"
+                },
+                message.content.as_bytes(),
+            );
+        }
+    }
+    hasher.finalize()
+}
+
+fn hash_field(hasher: &mut blake3::Hasher, label: &[u8], value: &[u8]) {
+    hasher.update(&(label.len() as u64).to_le_bytes());
+    hasher.update(label);
+    hasher.update(&(value.len() as u64).to_le_bytes());
+    hasher.update(value);
 }

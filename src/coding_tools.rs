@@ -87,6 +87,8 @@ pub enum ToolErrorCode {
     SpawnFailed,
     /// A shell process exceeded its deadline and was terminated.
     Timeout,
+    /// One assistant turn requested more calls than the execution safety bound.
+    CallLimit,
 }
 
 impl ToolErrorCode {
@@ -112,6 +114,7 @@ impl ToolErrorCode {
             Self::Io => "io",
             Self::SpawnFailed => "spawn_failed",
             Self::Timeout => "timeout",
+            Self::CallLimit => "call_limit",
         }
     }
 }
@@ -161,6 +164,12 @@ impl ToolExecution {
     #[must_use]
     pub const fn error_code(&self) -> Option<ToolErrorCode> {
         self.error_code
+    }
+
+    /// Consumes the result and returns its model-visible content without cloning it.
+    #[must_use]
+    pub fn into_content(self) -> String {
+        self.content
     }
 }
 

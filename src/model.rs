@@ -2305,11 +2305,12 @@ fn openai_conversation_message(message: &ConversationMessage) -> serde_json::Val
             serde_json::Value::Object(value)
         }
         ConversationMessage::ToolResult(message) => {
-            let content = if message.is_error() {
-                format!("Error: {}", message.content())
-            } else {
-                message.content().to_owned()
-            };
+            let content =
+                if message.is_error() && !message.content().trim_start().starts_with("Error") {
+                    format!("Error: {}", message.content())
+                } else {
+                    message.content().to_owned()
+                };
             serde_json::json!({
                 "role": "tool",
                 "tool_call_id": message.tool_call_id(),

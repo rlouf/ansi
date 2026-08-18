@@ -1,0 +1,312 @@
+use std::collections::VecDeque;
+use std::num::NonZeroUsize;
+
+use harness::coding_agent::{
+    CodingAgent, CodingAgentError, CodingStepOutcome, CodingTraceEvent, RecoveryConfig,
+};
+use harness::coding_tools::{CODING_TOOL_NAMES, FilesystemCodingTools};
+use harness::conversation::{
+    AssistantMessage, Conversation, ConversationCursor, ConversationMessage, ToolCall,
+};
+use harness::model::{ConversationModel, ConversationModelOutput, ModelError, ModelToolDefinition};
+use serde_json::json;
+use tempfile::TempDir;
+
+#[derive(Debug, Clone)]
+struct RequestRecord {
+    cursor: ConversationCursor,
+    tool_names: Vec<String>,
+    system_prompt: String,
+    last_result_is_error: Option<bool>,
+}
+
+#[derive(Debug)]
+struct ScriptedConversationModel {
+    outputs: VecDeque<Result<ConversationModelOutput, ModelError>>,
+    requests: Vec<RequestRecord>,
+}
+
+impl ScriptedConversationModel {
+    fn new(outputs: Vec<Result<ConversationModelOutput, ModelError>>) -> Self {
+        Self {
+            outputs: outputs.into(),
+            requests: Vec::new(),
+        }
+    }
+}
+
+impl ConversationModel for ScriptedConversationModel {
+    fn generate_message(
+        &mut self,
+        system_prompt: &str,
+        conversation: &Conversation,
+        tools: &[ModelToolDefinition],
+    ) -> Result<ConversationModelOutput, ModelError> {
+        self.requests.push(RequestRecord {
+            cursor: conversation.cursor(),
+            tool_names: tools
+                .iter()
+                .map(|definition| definition.name().to_owned())
+                .collect(),
+            system_prompt: system_prompt.to_owned(),
+            last_result_is_error: conversation.messages().last().and_then(
+                |message| match message {
+                    ConversationMessage::ToolResult(result) => Some(result.is_error()),
+                    ConversationMessage::User(_) | ConversationMessage::Assistant(_) => None,
+                },
+            ),
+        });
+        self.outputs
+            .pop_front()
+            .unwrap_or(Err(ModelError::ScriptExhausted))
+    }
+}
+
+fn output(message: AssistantMessage) -> Result<ConversationModelOutput, ModelError> {
+    Ok(ConversationModelOutput {
+        message,
+        usage: None,
+        timing: None,
+    })
+}
+
+fn call(id: &str, name: &str, arguments: serde_json::Value) -> ToolCall {
+    ToolCall::new(id, name, serde_json::to_string(&arguments).unwrap())
+}
+
+fn agent(
+    workspace: &TempDir,
+    outputs: Vec<Result<ConversationModelOutput, ModelError>>,
+) -> CodingAgent<ScriptedConversationModel> {
+    CodingAgent::new(
+        ScriptedConversationModel::new(outputs),
+        FilesystemCodingTools::new(workspace.path()).unwrap(),
+        "Fix the workspace.",
+    )
+    .unwrap()
+}
+
+#[test]
+fn tool_failures_are_correlated_results_and_the_next_turn_recovers() {
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(workspace.path().join("input.txt"), "hello\n").unwrap();
+    let first = AssistantMessage::new(
+        "I'll inspect it.",
+        vec![
+            call("read_1", "Read", json!({"file_path": "input.txt"})),
+            call("bad_1", "Finish", json!({"summary": "too early"})),
+        ],
+    );
+    let mut agent = agent(
+        &workspace,
+        vec![output(first), output(AssistantMessage::text("Done."))],
+    );
+
+    assert_eq!(
+        agent.step().unwrap(),
+        CodingStepOutcome::Continue {
+            tool_results: 2,
+            tool_errors: 1,
+        }
+    );
+    assert_eq!(agent.conversation().messages().len(), 4);
+    let ConversationMessage::ToolResult(success) = &agent.conversation().messages()[2] else {
+        panic!("the first call should have a result")
+    };
+    assert_eq!(success.tool_call_id(), "read_1");
+    assert!(!success.is_error());
+    let ConversationMessage::ToolResult(error) = &agent.conversation().messages()[3] else {
+        panic!("the unsupported call should have a result")
+    };
+    assert_eq!(error.tool_call_id(), "bad_1");
+    assert!(error.is_error());
+    assert!(error.content().contains("unknown_tool"));
+
+    let finished = agent.step().unwrap();
+    let CodingStepOutcome::Finished { message_index } = finished else {
+        panic!("text without calls should complete the task")
+    };
+    assert_eq!(agent.assistant_text(message_index), Some("Done."));
+    assert_eq!(agent.model().requests.len(), 2);
+    assert_eq!(
+        agent.model().requests[0].tool_names,
+        CODING_TOOL_NAMES.map(String::from)
+    );
+    assert_eq!(agent.model().requests[1].last_result_is_error, Some(true));
+    assert!(
+        agent.model().requests[0]
+            .system_prompt
+            .contains("expert coding assistant")
+    );
+}
+
+#[test]
+fn transient_model_failures_retry_the_exact_unchanged_prefix() {
+    let workspace = TempDir::new().unwrap();
+    let mut agent = agent(
+        &workspace,
+        vec![
+            Err(ModelError::Transport {
+                message: String::from("connection reset"),
+            }),
+            Err(ModelError::InvalidResponse {
+                message: String::from("truncated tool call"),
+            }),
+            output(AssistantMessage::text("Recovered.")),
+        ],
+    );
+
+    let outcome = agent.step().unwrap();
+
+    assert!(matches!(outcome, CodingStepOutcome::Finished { .. }));
+    assert_eq!(agent.model().requests.len(), 3);
+    assert_eq!(
+        agent.model().requests[0].cursor,
+        agent.model().requests[1].cursor
+    );
+    assert_eq!(
+        agent.model().requests[1].cursor,
+        agent.model().requests[2].cursor
+    );
+    assert_eq!(agent.conversation().messages().len(), 2);
+    assert!(matches!(
+        &agent.trace()[0],
+        CodingTraceEvent::ModelAttemptFailed {
+            attempt: 1,
+            retryable: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &agent.trace()[1],
+        CodingTraceEvent::ModelAttemptFailed {
+            attempt: 2,
+            retryable: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn permanent_model_failures_stop_without_mutating_the_conversation() {
+    let workspace = TempDir::new().unwrap();
+    let failure = ModelError::HttpStatus {
+        status: 401,
+        request_id: Some(String::from("request_unauthorized")),
+        message: String::from("unauthorized"),
+    };
+    let mut agent = agent(&workspace, vec![Err(failure.clone())]);
+    let initial = agent.conversation().cursor();
+
+    assert_eq!(agent.step(), Err(CodingAgentError::Model(failure)));
+    assert_eq!(agent.conversation().cursor(), initial);
+    assert_eq!(agent.model().requests.len(), 1);
+    assert!(matches!(
+        &agent.trace()[0],
+        CodingTraceEvent::ModelAttemptFailed {
+            retryable: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn transient_model_retries_are_bounded_and_typed() {
+    let workspace = TempDir::new().unwrap();
+    let failure = || ModelError::Transport {
+        message: String::from("offline"),
+    };
+    let mut agent = agent(
+        &workspace,
+        vec![Err(failure()), Err(failure()), Err(failure())],
+    );
+
+    let error = agent.step().unwrap_err();
+
+    assert_eq!(
+        error,
+        CodingAgentError::ModelRetriesExhausted {
+            attempts: 3,
+            last_error: failure(),
+        }
+    );
+    assert_eq!(agent.model().requests.len(), 3);
+    assert_eq!(agent.conversation().messages().len(), 1);
+}
+
+#[test]
+fn trace_uses_cursors_and_indexes_without_copying_message_payloads() {
+    const SENTINEL: &str = "UNIQUE_LARGE_TOOL_PAYLOAD_7d50af9b";
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(
+        workspace.path().join("payload.txt"),
+        format!("prefix\n{SENTINEL}\nsuffix\n"),
+    )
+    .unwrap();
+    let mut agent = agent(
+        &workspace,
+        vec![
+            output(AssistantMessage::new(
+                "",
+                vec![call(
+                    "read_payload",
+                    "Read",
+                    json!({"file_path": "payload.txt"}),
+                )],
+            )),
+            output(AssistantMessage::text("Inspected.")),
+        ],
+    );
+
+    assert!(matches!(
+        agent.step().unwrap(),
+        CodingStepOutcome::Continue { .. }
+    ));
+    let conversation_json = serde_json::to_string(agent.conversation()).unwrap();
+    let trace_json = serde_json::to_string(agent.trace()).unwrap();
+    assert_eq!(conversation_json.matches(SENTINEL).count(), 1);
+    assert!(!trace_json.contains(SENTINEL));
+    let first_cursor = &agent.model().requests[0].cursor;
+    assert_eq!(first_cursor.message_count(), 1);
+    assert!(matches!(
+        &agent.trace()[0],
+        CodingTraceEvent::AssistantAppended { before, after, .. }
+            if before.message_count() == 1
+                && after.message_count() == 2
+                && before.chain_digest() != after.chain_digest()
+    ));
+
+    assert!(matches!(
+        agent.step().unwrap(),
+        CodingStepOutcome::Finished { .. }
+    ));
+}
+
+#[test]
+fn excess_calls_receive_results_but_do_not_execute() {
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(workspace.path().join("a.txt"), "a\n").unwrap();
+    std::fs::write(workspace.path().join("b.txt"), "b\n").unwrap();
+    let first = AssistantMessage::new(
+        "",
+        vec![
+            call("a", "Read", json!({"file_path": "a.txt"})),
+            call("b", "Read", json!({"file_path": "b.txt"})),
+        ],
+    );
+    let mut agent = agent(&workspace, vec![output(first)])
+        .with_recovery_config(RecoveryConfig::new(NonZeroUsize::MIN, NonZeroUsize::MIN));
+
+    assert_eq!(
+        agent.step().unwrap(),
+        CodingStepOutcome::Continue {
+            tool_results: 2,
+            tool_errors: 1,
+        }
+    );
+    let ConversationMessage::ToolResult(second) = &agent.conversation().messages()[3] else {
+        panic!("the second call should receive a bounded error result")
+    };
+    assert_eq!(second.tool_call_id(), "b");
+    assert!(second.content().contains("call_limit"));
+}
