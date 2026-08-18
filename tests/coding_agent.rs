@@ -9,6 +9,7 @@ use harness::conversation::{
     AssistantMessage, Conversation, ConversationCursor, ConversationMessage, ToolCall,
 };
 use harness::model::{ConversationModel, ConversationModelOutput, ModelError, ModelToolDefinition};
+use harness::model_profile::{ModelProfile, ProfileIdentity};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -80,10 +81,11 @@ fn agent(
     workspace: &TempDir,
     outputs: Vec<Result<ConversationModelOutput, ModelError>>,
 ) -> CodingAgent<ScriptedConversationModel> {
-    CodingAgent::new(
+    CodingAgent::with_profile(
         ScriptedConversationModel::new(outputs),
         FilesystemCodingTools::new(workspace.path()).unwrap(),
         "Fix the workspace.",
+        ModelProfile::claude_code(),
     )
     .unwrap()
 }
@@ -130,6 +132,7 @@ fn tool_failures_are_correlated_results_and_the_next_turn_recovers() {
     };
     assert_eq!(agent.assistant_text(message_index), Some("Done."));
     assert_eq!(agent.model().requests.len(), 2);
+    assert_eq!(agent.profile(), &ModelProfile::claude_code());
     assert_eq!(
         agent.model().requests[0].tool_names,
         CODING_TOOL_NAMES.map(String::from)
@@ -140,6 +143,71 @@ fn tool_failures_are_correlated_results_and_the_next_turn_recovers() {
             .system_prompt
             .contains("expert coding assistant")
     );
+    assert!(
+        agent.model().requests[0]
+            .system_prompt
+            .contains("Run tests and other checks through Bash")
+    );
+}
+
+#[test]
+fn new_agent_uses_the_pi_profile_by_default() {
+    let workspace = TempDir::new().unwrap();
+    let mut agent = CodingAgent::new(
+        ScriptedConversationModel::new(vec![output(AssistantMessage::text("Done."))]),
+        FilesystemCodingTools::new(workspace.path()).unwrap(),
+        "Inspect the workspace.",
+    )
+    .unwrap();
+
+    assert!(matches!(
+        agent.step().unwrap(),
+        CodingStepOutcome::Finished { .. }
+    ));
+    assert_eq!(agent.profile(), &ModelProfile::pi());
+    assert_eq!(
+        agent.model().requests[0].tool_names,
+        ["read", "bash", "edit", "write"].map(String::from)
+    );
+}
+
+#[test]
+fn user_defined_profile_enforces_its_tool_allowlist() {
+    let workspace = TempDir::new().unwrap();
+    let profile = ModelProfile::new(
+        ProfileIdentity::new("read-only"),
+        ["read"],
+        "Inspect files without modifying them.",
+    )
+    .unwrap();
+    let mut agent = CodingAgent::with_profile(
+        ScriptedConversationModel::new(vec![output(AssistantMessage::new(
+            "",
+            vec![call(
+                "write_1",
+                "write",
+                json!({"path": "created.txt", "content": "no"}),
+            )],
+        ))]),
+        FilesystemCodingTools::new(workspace.path()).unwrap(),
+        "Inspect the workspace.",
+        profile,
+    )
+    .unwrap();
+
+    assert_eq!(
+        agent.step().unwrap(),
+        CodingStepOutcome::Continue {
+            tool_results: 1,
+            tool_errors: 1,
+        }
+    );
+    assert!(!workspace.path().join("created.txt").exists());
+    let ConversationMessage::ToolResult(result) = &agent.conversation().messages()[2] else {
+        panic!("the rejected call should receive a correlated result")
+    };
+    assert_eq!(result.tool_name(), "write");
+    assert!(result.content().contains("profile read-only exposes read"));
 }
 
 #[test]

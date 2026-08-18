@@ -2,7 +2,7 @@ use std::fs;
 use std::time::{Duration, Instant};
 
 use harness::coding_tools::{
-    CODING_TOOL_NAMES, FilesystemCodingTools, ToolErrorCode, ToolExecution,
+    CODING_TOOL_NAMES, FilesystemCodingTools, PI_CODING_TOOL_NAMES, ToolErrorCode, ToolExecution,
 };
 use harness::conversation::ToolCall;
 use serde_json::{Value, json};
@@ -51,6 +51,79 @@ fn provider_surface_contains_exactly_the_six_claude_style_tools() {
             .get("dangerouslyDisableSandbox")
             .is_none()
     );
+}
+
+#[test]
+fn pi_surface_contains_four_lowercase_tools_with_pi_arguments() {
+    let definitions = FilesystemCodingTools::pi_definitions();
+    let names = definitions
+        .iter()
+        .map(|definition| definition.name())
+        .collect::<Vec<_>>();
+
+    assert_eq!(names, PI_CODING_TOOL_NAMES);
+    let read = definitions
+        .iter()
+        .find(|definition| definition.name() == "read")
+        .unwrap();
+    assert!(read.parameters()["properties"].get("path").is_some());
+    assert!(read.parameters()["properties"].get("file_path").is_none());
+    let edit = definitions
+        .iter()
+        .find(|definition| definition.name() == "edit")
+        .unwrap();
+    assert_eq!(edit.parameters()["properties"]["edits"]["type"], "array");
+}
+
+#[test]
+fn pi_tools_execute_lowercase_calls_and_batched_exact_edits() {
+    let workspace = TempDir::new().unwrap();
+    let path = workspace.path().join("values.txt");
+    fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
+    let mut tools = FilesystemCodingTools::new(workspace.path()).unwrap();
+
+    let read = execute(&mut tools, "read", json!({"path": "values.txt"}));
+    assert!(!read.is_error(), "{}", read.content());
+    let edit = execute(
+        &mut tools,
+        "edit",
+        json!({
+            "path": "values.txt",
+            "edits": [
+                {"oldText": "alpha", "newText": "ALPHA"},
+                {"oldText": "gamma", "newText": "GAMMA"}
+            ]
+        }),
+    );
+    assert!(!edit.is_error(), "{}", edit.content());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "ALPHA\nbeta\nGAMMA\n");
+
+    let write = execute(
+        &mut tools,
+        "write",
+        json!({"path": "new.txt", "content": "created\n"}),
+    );
+    assert!(!write.is_error(), "{}", write.content());
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("new.txt")).unwrap(),
+        "created\n"
+    );
+}
+
+#[test]
+fn pi_bash_timeout_is_measured_in_seconds() {
+    let workspace = TempDir::new().unwrap();
+    let mut tools = FilesystemCodingTools::new(workspace.path()).unwrap();
+    let started = Instant::now();
+
+    let timeout = execute(
+        &mut tools,
+        "bash",
+        json!({"command": "sleep 5", "timeout": 0.05}),
+    );
+
+    assert_eq!(timeout.error_code(), Some(ToolErrorCode::Timeout));
+    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 #[test]

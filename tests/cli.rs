@@ -146,7 +146,19 @@ fn help_exposes_only_the_run_command() {
 }
 
 #[test]
-fn terminal_turn_sends_minimal_prompt_and_exact_six_tool_surface() {
+fn run_help_exposes_the_claude_code_profile() {
+    let output = command().args(["run", "--help"]).output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("--profile <PROFILE>"));
+    assert!(stdout.contains("pi"));
+    assert!(stdout.contains("claude-code"));
+    assert!(!stdout.contains("run-tests"));
+    assert!(!stdout.contains("finish"));
+}
+
+#[test]
+fn terminal_turn_defaults_to_the_exact_pi_tool_surface() {
     let root = TempDir::new().unwrap();
     let server = FakeServer::new(vec![assistant_text("Done.")]);
     let output = command()
@@ -184,7 +196,7 @@ fn terminal_turn_sends_minimal_prompt_and_exact_six_tool_surface() {
         .iter()
         .map(|tool| tool["function"]["name"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(names, ["Read", "Write", "Edit", "Glob", "Grep", "Bash"]);
+    assert_eq!(names, ["read", "bash", "edit", "write"]);
     assert_eq!(body["tool_choice"], "auto");
     assert!(body.get("parallel_tool_calls").is_none());
 }
@@ -194,7 +206,7 @@ fn second_request_contains_call_and_correlated_result() {
     let root = TempDir::new().unwrap();
     fs::write(root.path().join("input.txt"), "alpha\nbeta\n").unwrap();
     let server = FakeServer::new(vec![
-        tool_call("Read", r#"{"file_path":"input.txt"}"#),
+        tool_call("read", r#"{"path":"input.txt"}"#),
         assistant_text("Read completed."),
     ]);
     let output = command()
@@ -253,6 +265,8 @@ fn tool_turn_respects_the_generation_limit() {
             server.endpoint(),
             "--model",
             "test-model",
+            "--profile",
+            "claude-code",
             "--max-turns",
             "1",
         ])

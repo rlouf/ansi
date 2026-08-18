@@ -1,8 +1,8 @@
-//! Implements the six local coding tools exposed by the packaged agent.
+//! Implements the local coding tools exposed by the packaged profiles.
 //!
-//! The provider surface is deliberately static: `Read`, `Write`, `Edit`,
-//! `Glob`, `Grep`, and `Bash`. Runtime path checks and read-before-write stamps
-//! provide the authority that must not be delegated to model-authored JSON.
+//! The executor supports Pi's lowercase four-tool surface and a six-tool
+//! Claude Code compatibility surface. Runtime path checks and read-before-write
+//! stamps provide authority that must not be delegated to model-authored JSON.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -27,8 +27,11 @@ use wait_timeout::ChildExt;
 use crate::conversation::ToolCall;
 use crate::model::ModelToolDefinition;
 
-/// The complete provider-visible coding tool set, in stable display order.
+/// The Claude Code compatibility tool set, in stable display order.
 pub const CODING_TOOL_NAMES: [&str; 6] = ["Read", "Write", "Edit", "Glob", "Grep", "Bash"];
+
+/// The default Pi coding tool set, in stable display order.
+pub const PI_CODING_TOOL_NAMES: [&str; 4] = ["read", "bash", "edit", "write"];
 
 const DEFAULT_READ_LINES: usize = 2_000;
 const MAX_READ_LINES: usize = 10_000;
@@ -47,7 +50,7 @@ const MAX_BASH_INLINE_CHARS: usize = 30_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolErrorCode {
-    /// The function name is outside the six-tool surface.
+    /// The function name is outside the executor's supported surfaces.
     UnknownTool,
     /// The provider arguments do not match the tool schema.
     InvalidArguments,
@@ -218,7 +221,7 @@ impl RootIdentity {
     }
 }
 
-/// Executes the six coding tools inside one canonical workspace root.
+/// Executes the packaged profile tools inside one canonical workspace root.
 ///
 /// File mutations require a current full-file digest established by `Read`.
 /// `Bash` is intentionally a general shell capability and therefore clears all
@@ -259,7 +262,7 @@ impl FilesystemCodingTools {
         &self.root
     }
 
-    /// Returns exactly the six provider definitions supported by this executor.
+    /// Returns the six provider definitions used by the Claude Code profile.
     #[must_use]
     pub fn definitions() -> Vec<ModelToolDefinition> {
         vec![
@@ -360,6 +363,78 @@ impl FilesystemCodingTools {
         ]
     }
 
+    /// Returns the four lowercase provider definitions used by the Pi profile.
+    #[must_use]
+    pub fn pi_definitions() -> Vec<ModelToolDefinition> {
+        vec![
+            ModelToolDefinition::new(
+                "read",
+                "Read a UTF-8 file with line numbers. Read a file before overwriting or editing it.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path to the file to read (relative or absolute)"},
+                        "offset": {"type": "integer", "minimum": 1, "description": "Line number to start reading from (1-indexed)"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": MAX_READ_LINES, "description": "Maximum number of lines to read"}
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }),
+            ),
+            ModelToolDefinition::new(
+                "bash",
+                "Execute a Bash command in the workspace and return bounded stdout, stderr, and exit status.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string", "minLength": 1, "description": "Bash command to execute"},
+                        "timeout": {"type": "number", "exclusiveMinimum": 0, "maximum": MAX_BASH_TIMEOUT_MILLIS / 1_000, "description": "Timeout in seconds"}
+                    },
+                    "required": ["command"],
+                    "additionalProperties": false
+                }),
+            ),
+            ModelToolDefinition::new(
+                "edit",
+                "Edit one file with one or more exact, unique, non-overlapping text replacements.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path to the file to edit (relative or absolute)"},
+                        "edits": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "oldText": {"type": "string", "minLength": 1},
+                                    "newText": {"type": "string"}
+                                },
+                                "required": ["oldText", "newText"],
+                                "additionalProperties": false
+                            }
+                        }
+                    },
+                    "required": ["path", "edits"],
+                    "additionalProperties": false
+                }),
+            ),
+            ModelToolDefinition::new(
+                "write",
+                "Create a file or overwrite a file previously read in this conversation.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path to the file to write (relative or absolute)"},
+                        "content": {"type": "string", "description": "Content to write to the file"}
+                    },
+                    "required": ["path", "content"],
+                    "additionalProperties": false
+                }),
+            ),
+        ]
+    }
+
     /// Parses and executes one provider call, always returning a correlated-safe result.
     #[must_use]
     pub fn execute(&mut self, call: &ToolCall) -> ToolExecution {
@@ -382,11 +457,35 @@ impl FilesystemCodingTools {
             "Bash" => self
                 .parse::<BashArgs>(call)
                 .and_then(|arguments| self.bash(arguments)),
+            "read" => self.parse::<PiReadArgs>(call).and_then(|arguments| {
+                self.read(ReadArgs {
+                    file_path: arguments.path,
+                    offset: arguments.offset,
+                    limit: arguments.limit,
+                })
+            }),
+            "write" => self.parse::<PiWriteArgs>(call).and_then(|arguments| {
+                self.write(WriteArgs {
+                    file_path: arguments.path,
+                    content: arguments.content,
+                })
+            }),
+            "edit" => self
+                .parse::<PiEditArgs>(call)
+                .and_then(|arguments| self.edit_exact(arguments.path, arguments.edits, false)),
+            "bash" => self
+                .parse::<PiBashArgs>(call)
+                .and_then(|arguments| self.pi_bash(arguments)),
             name => Err(ToolFailure::new(
                 ToolErrorCode::UnknownTool,
                 format!(
                     "unsupported tool {name}; available tools are {}",
-                    CODING_TOOL_NAMES.join(", ")
+                    CODING_TOOL_NAMES
+                        .iter()
+                        .chain(PI_CODING_TOOL_NAMES.iter())
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ),
             )),
         };
@@ -529,19 +628,43 @@ impl FilesystemCodingTools {
     }
 
     fn edit(&mut self, arguments: EditArgs) -> Result<ToolExecution, ToolFailure> {
-        if arguments.old_string.is_empty() {
+        self.edit_exact(
+            arguments.file_path,
+            vec![ExactEdit {
+                old_text: arguments.old_string,
+                new_text: arguments.new_string,
+            }],
+            arguments.replace_all,
+        )
+    }
+
+    fn edit_exact(
+        &mut self,
+        file_path: String,
+        edits: Vec<ExactEdit>,
+        replace_all: bool,
+    ) -> Result<ToolExecution, ToolFailure> {
+        if edits.is_empty() {
             return Err(ToolFailure::new(
                 ToolErrorCode::InvalidArguments,
-                "old_string cannot be empty",
+                "edits must contain at least one replacement",
             ));
         }
-        if arguments.old_string == arguments.new_string {
-            return Err(ToolFailure::new(
-                ToolErrorCode::NoChange,
-                "old_string and new_string are identical",
-            ));
+        for edit in &edits {
+            if edit.old_text.is_empty() {
+                return Err(ToolFailure::new(
+                    ToolErrorCode::InvalidArguments,
+                    "edit target cannot be empty",
+                ));
+            }
+            if edit.old_text == edit.new_text {
+                return Err(ToolFailure::new(
+                    ToolErrorCode::NoChange,
+                    "edit target and replacement are identical",
+                ));
+            }
         }
-        let relative = self.file_path(&arguments.file_path, false)?;
+        let relative = self.file_path(&file_path, false)?;
         let absolute = self.root.join(&relative);
         let Some(expected) = self.read_stamps.get(&relative).copied() else {
             return Err(ToolFailure::new(
@@ -573,26 +696,53 @@ impl FilesystemCodingTools {
                 format!("{} is not a UTF-8 text file", absolute.display()),
             )
         })?;
-        let matches = content.match_indices(&arguments.old_string).count();
-        if matches == 0 {
+        let mut spans = Vec::new();
+        for edit in &edits {
+            let matches = content
+                .match_indices(&edit.old_text)
+                .map(|(start, _matched)| start)
+                .collect::<Vec<_>>();
+            if matches.is_empty() {
+                return Err(ToolFailure::new(
+                    ToolErrorCode::EditTargetNotFound,
+                    "edit target was not found in the file",
+                ));
+            }
+            if matches.len() > 1 && !replace_all {
+                return Err(ToolFailure::new(
+                    ToolErrorCode::AmbiguousEditTarget,
+                    format!(
+                        "edit target matched {} spans; include more context",
+                        matches.len()
+                    ),
+                ));
+            }
+            for start in matches
+                .into_iter()
+                .take(if replace_all { usize::MAX } else { 1 })
+            {
+                spans.push(EditSpan {
+                    start,
+                    end: start + edit.old_text.len(),
+                    new_text: edit.new_text.as_str(),
+                });
+            }
+        }
+        spans.sort_by_key(|span| span.start);
+        if spans.windows(2).any(|pair| pair[0].end > pair[1].start) {
             return Err(ToolFailure::new(
-                ToolErrorCode::EditTargetNotFound,
-                "old_string was not found in the file",
+                ToolErrorCode::InvalidArguments,
+                "edit targets overlap; merge them into one replacement",
             ));
         }
-        if matches > 1 && !arguments.replace_all {
-            return Err(ToolFailure::new(
-                ToolErrorCode::AmbiguousEditTarget,
-                format!(
-                    "old_string matched {matches} spans; include more context or set replace_all"
-                ),
-            ));
+        let mut replacement = String::with_capacity(content.len());
+        let mut cursor = 0;
+        for span in &spans {
+            replacement.push_str(&content[cursor..span.start]);
+            replacement.push_str(span.new_text);
+            cursor = span.end;
         }
-        let replacement = if arguments.replace_all {
-            content.replace(&arguments.old_string, &arguments.new_string)
-        } else {
-            content.replacen(&arguments.old_string, &arguments.new_string, 1)
-        };
+        replacement.push_str(&content[cursor..]);
         if replacement.len() > MAX_WRITE_BYTES {
             return Err(ToolFailure::new(
                 ToolErrorCode::InputTooLarge,
@@ -608,12 +758,42 @@ impl FilesystemCodingTools {
         )?;
         self.read_stamps
             .insert(relative, blake3::hash(replacement.as_bytes()));
-        let replacements = if arguments.replace_all { matches } else { 1 };
+        let replacements = spans.len();
         Ok(ToolExecution::success(format!(
             "Updated {} ({replacements} replacement{}).",
             absolute.display(),
             if replacements == 1 { "" } else { "s" }
         )))
+    }
+
+    fn pi_bash(&mut self, arguments: PiBashArgs) -> Result<ToolExecution, ToolFailure> {
+        let timeout = arguments
+            .timeout
+            .map(|seconds| {
+                if !seconds.is_finite() || seconds <= 0.0 {
+                    return Err(ToolFailure::new(
+                        ToolErrorCode::InvalidArguments,
+                        "timeout must be a positive finite number of seconds",
+                    ));
+                }
+                let millis = seconds * 1_000.0;
+                if millis > MAX_BASH_TIMEOUT_MILLIS as f64 {
+                    return Err(ToolFailure::new(
+                        ToolErrorCode::InvalidArguments,
+                        format!(
+                            "timeout must not exceed {} seconds",
+                            MAX_BASH_TIMEOUT_MILLIS / 1_000
+                        ),
+                    ));
+                }
+                Ok(millis.ceil() as u64)
+            })
+            .transpose()?;
+        self.bash(BashArgs {
+            command: arguments.command,
+            timeout,
+            _description: None,
+        })
     }
 
     fn glob(&self, arguments: GlobArgs) -> Result<ToolExecution, ToolFailure> {
@@ -1170,6 +1350,42 @@ struct EditArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PiReadArgs {
+    path: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PiWriteArgs {
+    path: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PiEditArgs {
+    path: String,
+    edits: Vec<ExactEdit>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ExactEdit {
+    old_text: String,
+    new_text: String,
+}
+
+#[derive(Debug)]
+struct EditSpan<'a> {
+    start: usize,
+    end: usize,
+    new_text: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GlobArgs {
     pattern: String,
     path: Option<String>,
@@ -1217,6 +1433,13 @@ struct BashArgs {
     timeout: Option<u64>,
     #[serde(rename = "description")]
     _description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PiBashArgs {
+    command: String,
+    timeout: Option<f64>,
 }
 
 fn compile_glob(pattern: &str) -> Result<GlobSet, ToolFailure> {

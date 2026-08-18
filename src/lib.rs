@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-//! A conversation-first coding agent with six model-visible tools.
+//! A conversation-first coding agent with model-facing tool profiles.
 
 use std::env;
 use std::error::Error;
@@ -16,11 +16,13 @@ use crate::coding_tools::FilesystemCodingTools;
 use crate::model::{
     BearerToken, ModelConfigError, OpenAiChatCompletionsConfig, OpenAiChatCompletionsModel,
 };
+use crate::model_profile::BuiltinModelProfile;
 
 pub mod coding_agent;
 pub mod coding_tools;
 pub mod conversation;
 pub mod model;
+pub mod model_profile;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -46,6 +48,8 @@ struct RunArgs {
     base_url: String,
     #[arg(long)]
     model: String,
+    #[arg(long, value_enum, default_value = "pi")]
+    profile: BuiltinModelProfile,
     #[arg(long, default_value = "20")]
     max_turns: NonZeroUsize,
     #[arg(long)]
@@ -103,11 +107,11 @@ impl From<CodingAgentError> for CliError {
     }
 }
 
-/// Runs the packaged conversation agent with exactly six coding tools.
+/// Runs the packaged conversation agent with a selected model-facing profile.
 ///
-/// The provider receives a minimal system prompt followed by native user,
-/// assistant, and correlated tool-result messages. The visible tools are
-/// `Read`, `Write`, `Edit`, `Glob`, `Grep`, and `Bash`.
+/// The provider receives a profile-selected system prompt followed by native
+/// user, assistant, and correlated tool-result messages. The default Pi
+/// profile exposes `read`, `bash`, `edit`, and `write`.
 ///
 /// # Examples
 ///
@@ -141,6 +145,7 @@ fn run(args: RunArgs) -> Result<u8, CliError> {
         task,
         base_url,
         model,
+        profile,
         max_turns,
         bearer_token_env,
     } = args;
@@ -154,7 +159,8 @@ fn run(args: RunArgs) -> Result<u8, CliError> {
     }
     let tools = FilesystemCodingTools::new(".").map_err(CliError::CodingTools)?;
     let model = OpenAiChatCompletionsModel::new(config);
-    let mut agent = CodingAgent::new(model, tools, task).map_err(CodingAgentError::from)?;
+    let mut agent = CodingAgent::with_profile(model, tools, task, profile.resolve())
+        .map_err(CodingAgentError::from)?;
 
     for turn in 1..=max_turns.get() {
         match agent.step()? {

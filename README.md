@@ -2,17 +2,16 @@
 
 `harness` is a small, conversation-first coding agent written in Rust. The
 packaged CLI uses provider-native user, assistant, and tool-result messages and
-exposes exactly six local coding tools:
+defaults to the `pi` model profile, which exposes Pi's four core coding tools:
 
 ```text
-Read  Write  Edit  Glob  Grep  Bash
+read  bash  edit  write
 ```
 
-That is the core local coding surface associated with Claude Code, combined
-with a deliberately small Pi-style system prompt and loop. There are no extra
-model-visible completion, test-runner, browser, notebook, task, or subagent
-tools. Tests and builds run through `Bash`; completion is an ordinary
-assistant text turn with no tool calls.
+The packaged `claude-code` compatibility profile instead exposes `Read`,
+`Write`, `Edit`, `Glob`, `Grep`, and `Bash`. Neither profile adds dedicated
+completion or test-runner tools: checks run through the shell, and completion
+is an ordinary assistant text turn with no tool calls.
 
 ## Run it
 
@@ -25,8 +24,12 @@ cargo run --manifest-path /path/to/harness/Cargo.toml --locked -- run \
   --task "Fix the failing parser tests." \
   --base-url http://127.0.0.1:8080/v1 \
   --model your-model \
+  --profile pi \
   --max-turns 20
 ```
+
+`--profile` defaults to `pi`; use `--profile claude-code` for the six-tool
+Claude Code compatibility surface.
 
 For an authenticated OpenAI-compatible endpoint, name the environment
 variable containing the token:
@@ -68,13 +71,44 @@ correlated result for every call before the next provider request. An
 assistant turn may contain prose plus multiple calls. Calls execute in order
 and all receive results. A text-only assistant turn completes the run.
 
-The default prompt is intentionally short:
+## Model profiles
+
+The CLI packages two profiles:
+
+| Profile | Provider-visible tools |
+| --- | --- |
+| `pi` (default) | `read`, `bash`, `edit`, `write` |
+| `claude-code` | `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Bash` |
+
+`ModelProfile` is also extensible programmatically. A custom profile supplies
+its own stable identity, system prompt, and ordered allowlist drawn from the
+tool implementations supported by the harness:
+
+```rust
+use harness::model_profile::{ModelProfile, ProfileIdentity};
+
+let reviewer = ModelProfile::new(
+    ProfileIdentity::new("reviewer"),
+    ["read", "bash"],
+    "Review the workspace without modifying files.",
+)?;
+# Ok::<(), harness::model_profile::ModelProfileError>(())
+```
+
+Unknown and duplicate tools are rejected when the profile is constructed.
+The profile allowlist is also enforced when calls execute, so a model cannot
+invoke another implemented tool merely by guessing its name. Custom executable
+tools still require a runtime/tool implementation; a profile only selects
+among implementations the harness actually has.
+
+The default Pi prompt describes the four tool roles and ordinary text
+completion:
 
 ```text
-You are an expert coding assistant. Help the user by reading files, searching
-code, running commands, and editing or writing files. Use the available tools
-when needed. Keep working until the task is complete, then reply with a concise
-summary and the checks you ran.
+You are an expert coding assistant operating inside a Pi-style coding agent
+harness. Use read to examine files, bash to run commands and search the
+workspace, edit for precise changes to existing files, and write for new files
+or complete rewrites. ...
 
 Current working directory: ...
 ```
@@ -83,7 +117,14 @@ The complete conversation is serialized to OpenAI-compatible Chat Completions
 on every generation. Requests use `tool_choice: "auto"`, accept zero or
 multiple calls, and preserve assistant text alongside calls.
 
-## The six tools
+## Tool implementations
+
+The Pi tools use lowercase names and Pi-style arguments: `read(path, ...)`,
+`write(path, content)`, `edit(path, edits[])`, and `bash(command, timeout?)`,
+where timeout is measured in seconds. Batched Pi edits are validated against
+the original file and applied atomically. The Claude Code profile uses the
+uppercase forms documented below; both surfaces share the same bounded local
+executor and mutation checks.
 
 ### Read
 
@@ -212,15 +253,17 @@ minimal system prompt ───────────────────�
 User ──► Conversation ──► OpenAI-compatible model ──► Assistant
              ▲                                      text │ calls
              │                                           │
-             │                        Read / Write / Edit  │
-             └──── correlated ToolResult ◄─ Glob / Grep / Bash
+             │                         profile tool calls │
+             └──── correlated ToolResult ◄───────────────┘
 
 Conversation ──► prefix cursor/digest ──► payload-free TraceEvent journal
 ```
 
-The model adapter is stateless. `CodingAgent` owns the conversation and loop;
+The model adapter is stateless. `ModelProfile` selects the prompt and exposed
+tool definitions, `CodingAgent` owns the conversation and loop, and
 `FilesystemCodingTools` owns workspace access and read stamps. This keeps
-provider protocol, orchestration, and side effects as separate seams.
+provider protocol, model-facing configuration, orchestration, and side effects
+as separate seams.
 
 Key files:
 
@@ -228,9 +271,10 @@ Key files:
   messages plus incremental prefix digests.
 - `src/coding_agent.rs`: generation loop, bounded recovery, completion, and
   delta trace.
-- `src/coding_tools.rs`: schemas and execution for the six tools.
+- `src/coding_tools.rs`: schemas and execution for both packaged tool surfaces.
 - `src/model.rs`: OpenAI-compatible transport and bidirectional conversation
   mapping.
+- `src/model_profile.rs`: model-facing prompt and tool-surface profiles.
 - `src/lib.rs` and `src/main.rs`: CLI configuration and packaged entry point.
 
 ## Development
@@ -242,8 +286,7 @@ cargo test --doc --locked
 cargo clippy --all-targets --locked -- -D warnings
 ```
 
-The provider protocol is modeled after [Pi's conversation-first coding
-loop](https://github.com/badlogic/pi-mono/tree/main/packages/agent), and the
-initial tool set follows the core local coding tools in the [Claude Code tools
-reference](https://code.claude.com/docs/en/tools-reference). This project does
-not claim full behavioral or product parity with either system.
+The default tool set follows [Pi's coding agent](https://github.com/earendil-works/pi/tree/main/packages/coding-agent),
+and the compatibility profile follows the core local tools in the
+[Claude Code tools reference](https://code.claude.com/docs/en/tools-reference).
+This project does not claim full behavioral or product parity with either.

@@ -1,4 +1,4 @@
-//! Runs a conversation-first coding loop over the six local coding tools.
+//! Runs a profile-selected conversation-first coding loop.
 //!
 //! The conversation owns each large payload exactly once. The trace is an
 //! append-only journal of message indexes, prefix digests, and small metadata;
@@ -19,6 +19,7 @@ use crate::model::{
     ConversationModel, ConversationModelOutput, ModelError, ModelTiming, ModelToolDefinition,
     ModelUsage,
 };
+use crate::model_profile::ModelProfile;
 
 const DEFAULT_MODEL_ATTEMPTS: usize = 3;
 const DEFAULT_TOOL_CALLS_PER_TURN: usize = 16;
@@ -26,10 +27,7 @@ const DEFAULT_TOOL_CALLS_PER_TURN: usize = 16;
 /// The small Pi-style instruction used by the packaged coding agent.
 #[must_use]
 pub fn default_system_prompt(workspace_root: &Path) -> String {
-    format!(
-        "You are an expert coding assistant. Help the user by reading files, searching code, running commands, and editing or writing files. Use the available tools when needed. Keep working until the task is complete, then reply with a concise summary and the checks you ran.\n\nCurrent working directory: {}",
-        workspace_root.display()
-    )
+    ModelProfile::default().system_prompt(workspace_root)
 }
 
 /// Bounds retries and per-turn tool execution without expanding tool authority.
@@ -202,6 +200,7 @@ impl From<ConversationError> for CodingAgentError {
 pub struct CodingAgent<M> {
     model: M,
     tools: FilesystemCodingTools,
+    profile: ModelProfile,
     tool_definitions: Vec<ModelToolDefinition>,
     system_prompt: String,
     conversation: Conversation,
@@ -224,11 +223,27 @@ where
         tools: FilesystemCodingTools,
         task: impl Into<String>,
     ) -> Result<Self, ConversationError> {
-        let system_prompt = default_system_prompt(tools.root());
+        Self::with_profile(model, tools, task, ModelProfile::default())
+    }
+
+    /// Starts one agent session using an explicit model-facing profile.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conversation error when the task is blank.
+    pub fn with_profile(
+        model: M,
+        tools: FilesystemCodingTools,
+        task: impl Into<String>,
+        profile: ModelProfile,
+    ) -> Result<Self, ConversationError> {
+        let system_prompt = profile.system_prompt(tools.root());
+        let tool_definitions = profile.tool_definitions().to_vec();
         Ok(Self {
             model,
             tools,
-            tool_definitions: FilesystemCodingTools::definitions(),
+            profile,
+            tool_definitions,
             system_prompt,
             conversation: Conversation::new(task)?,
             recovery: RecoveryConfig::default(),
@@ -351,7 +366,17 @@ where
                     ));
                 }
             };
-            let execution = if call_index < self.recovery.tool_calls_per_turn() {
+            let execution = if !self.profile.allows_tool(call.name()) {
+                ToolExecution::error(
+                    ToolErrorCode::UnknownTool,
+                    format!(
+                        "unsupported tool {}; profile {} exposes {}",
+                        call.name(),
+                        self.profile.identity().as_str(),
+                        self.profile.tool_names().collect::<Vec<_>>().join(", ")
+                    ),
+                )
+            } else if call_index < self.recovery.tool_calls_per_turn() {
                 self.tools.execute(&call)
             } else {
                 ToolExecution::error(
@@ -402,7 +427,13 @@ where
         &self.system_prompt
     }
 
-    /// Returns the six static provider definitions used for every turn.
+    /// Returns the model-facing profile selected for this session.
+    #[must_use]
+    pub const fn profile(&self) -> &ModelProfile {
+        &self.profile
+    }
+
+    /// Returns the profile-selected provider definitions used for every turn.
     #[must_use]
     pub fn tool_definitions(&self) -> &[ModelToolDefinition] {
         &self.tool_definitions
