@@ -20,38 +20,37 @@ use nix::sys::signal::{Signal, killpg};
 #[cfg(unix)]
 use nix::unistd::Pid;
 use regex::{Regex, RegexBuilder};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 use wait_timeout::ChildExt;
 
-use crate::conversation::ToolCall;
 use crate::model::ModelToolDefinition;
+use crate::tool::{
+    SessionContext, ToolContract, ToolExecutor as CanonicalToolExecutor, ToolId, ToolInvocation,
+    ToolOutcome, ToolProvider as CanonicalToolProvider, ToolSetupError,
+};
 
-/// Executes the tools selected for one coding-agent session.
-pub trait CodingToolExecutor {
-    /// Returns the canonical workspace root used for prompt context.
-    fn root(&self) -> &Path;
-
-    /// Executes one already-authorized provider call.
-    fn execute(&mut self, call: &ToolCall) -> ToolExecution;
-}
-
-/// Contributes named function definitions and their implementation to a harness.
-///
-/// A provider may own multiple functions so related tools can share state.
-pub trait ToolProvider {
-    /// Returns every provider-visible function implemented by this provider.
-    fn definitions(&self) -> Vec<ModelToolDefinition>;
-
-    /// Executes a call whose name belongs to one of the returned definitions.
-    fn execute(&mut self, call: &ToolCall) -> ToolExecution;
-}
+pub use crate::presentation::ToolExecution;
+pub use crate::tool::ToolErrorCode;
 
 /// The Claude Code compatibility tool set, in stable display order.
 pub const CODING_TOOL_NAMES: [&str; 6] = ["Read", "Write", "Edit", "Glob", "Grep", "Bash"];
 
 /// The default Pi coding tool set, in stable display order.
 pub const PI_CODING_TOOL_NAMES: [&str; 4] = ["read", "bash", "edit", "write"];
+
+/// Canonical internal identity for file reads.
+pub const FS_READ_TOOL_ID: &str = "fs.read";
+/// Canonical internal identity for file writes.
+pub const FS_WRITE_TOOL_ID: &str = "fs.write";
+/// Canonical internal identity for exact file edits.
+pub const FS_EDIT_TOOL_ID: &str = "fs.edit";
+/// Canonical internal identity for file globbing.
+pub const FS_GLOB_TOOL_ID: &str = "fs.glob";
+/// Canonical internal identity for content search.
+pub const FS_SEARCH_TOOL_ID: &str = "fs.search";
+/// Canonical internal identity for Bash execution.
+pub const PROCESS_BASH_TOOL_ID: &str = "process.bash";
 
 const DEFAULT_READ_LINES: usize = 2_000;
 const MAX_READ_LINES: usize = 10_000;
@@ -65,139 +64,6 @@ const DEFAULT_BASH_TIMEOUT_MILLIS: u64 = 120_000;
 const MAX_BASH_TIMEOUT_MILLIS: u64 = 600_000;
 const MAX_BASH_CAPTURE_BYTES: usize = 1_048_576;
 const MAX_BASH_INLINE_CHARS: usize = 30_000;
-
-/// Classifies a recoverable coding-tool failure with a stable model-facing code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolErrorCode {
-    /// The function name is outside the executor's supported surfaces.
-    UnknownTool,
-    /// The provider arguments do not match the tool schema.
-    InvalidArguments,
-    /// A valid action used a presentation excluded by the selected profile.
-    PresentationMismatch,
-    /// A path is empty, escapes the root, or traverses a symbolic link.
-    InvalidPath,
-    /// The requested path does not exist.
-    NotFound,
-    /// A file operation targeted something other than an ordinary file.
-    NotAFile,
-    /// A directory operation targeted something other than a directory.
-    NotADirectory,
-    /// The operating system denied the requested operation.
-    PermissionDenied,
-    /// A text tool encountered content that is not UTF-8.
-    InvalidUtf8,
-    /// A glob expression is invalid.
-    InvalidGlob,
-    /// A regular expression is invalid.
-    InvalidRegex,
-    /// An existing file must be read before `Write` may overwrite it.
-    MustReadBeforeWrite,
-    /// A file must be read before `Edit` may modify it.
-    MustReadBeforeEdit,
-    /// A file changed after the read that authorized a mutation.
-    StaleRevision,
-    /// An edit target string was not found.
-    EditTargetNotFound,
-    /// A single edit target matched more than one span.
-    AmbiguousEditTarget,
-    /// A requested mutation would not change the file.
-    NoChange,
-    /// Model input or filesystem content exceeded a configured bound.
-    InputTooLarge,
-    /// A filesystem operation failed for another reason.
-    Io,
-    /// A shell process could not be started.
-    SpawnFailed,
-    /// A shell process exceeded its deadline and was terminated.
-    Timeout,
-    /// One assistant turn requested more calls than the execution safety bound.
-    CallLimit,
-}
-
-impl ToolErrorCode {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::UnknownTool => "unknown_tool",
-            Self::InvalidArguments => "invalid_arguments",
-            Self::PresentationMismatch => "presentation_mismatch",
-            Self::InvalidPath => "invalid_path",
-            Self::NotFound => "not_found",
-            Self::NotAFile => "not_a_file",
-            Self::NotADirectory => "not_a_directory",
-            Self::PermissionDenied => "permission_denied",
-            Self::InvalidUtf8 => "invalid_utf8",
-            Self::InvalidGlob => "invalid_glob",
-            Self::InvalidRegex => "invalid_regex",
-            Self::MustReadBeforeWrite => "must_read_before_write",
-            Self::MustReadBeforeEdit => "must_read_before_edit",
-            Self::StaleRevision => "stale_revision",
-            Self::EditTargetNotFound => "edit_target_not_found",
-            Self::AmbiguousEditTarget => "ambiguous_edit_target",
-            Self::NoChange => "no_change",
-            Self::InputTooLarge => "input_too_large",
-            Self::Io => "io",
-            Self::SpawnFailed => "spawn_failed",
-            Self::Timeout => "timeout",
-            Self::CallLimit => "call_limit",
-        }
-    }
-}
-
-/// One bounded model-visible result from a coding tool.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolExecution {
-    content: String,
-    is_error: bool,
-    error_code: Option<ToolErrorCode>,
-}
-
-impl ToolExecution {
-    /// Creates a successful tool result.
-    #[must_use]
-    pub fn success(content: impl Into<String>) -> Self {
-        Self {
-            content: content.into(),
-            is_error: false,
-            error_code: None,
-        }
-    }
-
-    /// Creates a recoverable result with a stable error code.
-    #[must_use]
-    pub fn error(code: ToolErrorCode, message: impl AsRef<str>) -> Self {
-        Self {
-            content: format!("Error [{}]: {}", code.as_str(), message.as_ref()),
-            is_error: true,
-            error_code: Some(code),
-        }
-    }
-
-    /// Returns the exact text to append to the conversation.
-    #[must_use]
-    pub fn content(&self) -> &str {
-        &self.content
-    }
-
-    /// Returns whether the model should treat this observation as a tool error.
-    #[must_use]
-    pub const fn is_error(&self) -> bool {
-        self.is_error
-    }
-
-    /// Returns the stable failure category when execution failed.
-    #[must_use]
-    pub const fn error_code(&self) -> Option<ToolErrorCode> {
-        self.error_code
-    }
-
-    /// Consumes the result and returns its model-visible content without cloning it.
-    #[must_use]
-    pub fn into_content(self) -> String {
-        self.content
-    }
-}
 
 #[derive(Debug)]
 struct ToolFailure {
@@ -254,6 +120,138 @@ pub struct FilesystemCodingTools {
     root: PathBuf,
     root_identity: RootIdentity,
     read_stamps: BTreeMap<PathBuf, blake3::Hash>,
+}
+
+/// Workspace-independent provider of the canonical filesystem/process tools.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FilesystemTools;
+
+impl FilesystemTools {
+    /// Creates the stateless provider configuration.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Returns the canonical contracts implemented by this provider.
+    #[must_use]
+    pub fn contracts() -> Vec<ToolContract> {
+        vec![
+            ToolContract::new(
+                ToolId::new(FS_READ_TOOL_ID),
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "offset": {"type": "integer", "minimum": 1},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": MAX_READ_LINES}
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }),
+            ),
+            ToolContract::new(
+                ToolId::new(FS_WRITE_TOOL_ID),
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"}
+                    },
+                    "required": ["path", "content"],
+                    "additionalProperties": false
+                }),
+            ),
+            ToolContract::new(
+                ToolId::new(FS_EDIT_TOOL_ID),
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "edits": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "old_text": {"type": "string", "minLength": 1},
+                                    "new_text": {"type": "string"}
+                                },
+                                "required": ["old_text", "new_text"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "replace_all": {"type": "boolean", "default": false}
+                    },
+                    "required": ["path", "edits"],
+                    "additionalProperties": false
+                }),
+            ),
+            ToolContract::new(
+                ToolId::new(FS_GLOB_TOOL_ID),
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "pattern": {"type": "string"},
+                        "path": {"type": "string"}
+                    },
+                    "required": ["pattern"],
+                    "additionalProperties": false
+                }),
+            ),
+            ToolContract::new(
+                ToolId::new(FS_SEARCH_TOOL_ID),
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "pattern": {"type": "string"},
+                        "path": {"type": "string"},
+                        "glob": {"type": "string"},
+                        "output_mode": {"type": "string", "enum": ["content", "files_with_matches", "count"]},
+                        "before": {"type": "integer", "minimum": 0},
+                        "after": {"type": "integer", "minimum": 0},
+                        "context": {"type": "integer", "minimum": 0},
+                        "line_numbers": {"type": "boolean"},
+                        "case_insensitive": {"type": "boolean"},
+                        "file_type": {"type": "string"},
+                        "head_limit": {"type": "integer", "minimum": 0},
+                        "offset": {"type": "integer", "minimum": 0},
+                        "multiline": {"type": "boolean"}
+                    },
+                    "required": ["pattern"],
+                    "additionalProperties": false
+                }),
+            ),
+            ToolContract::new(
+                ToolId::new(PROCESS_BASH_TOOL_ID),
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string", "minLength": 1},
+                        "timeout_millis": {"type": "integer", "minimum": 1, "maximum": MAX_BASH_TIMEOUT_MILLIS},
+                        "description": {"type": "string"}
+                    },
+                    "required": ["command"],
+                    "additionalProperties": false
+                }),
+            ),
+        ]
+    }
+}
+
+impl CanonicalToolProvider for FilesystemTools {
+    fn contracts(&self) -> Vec<ToolContract> {
+        Self::contracts()
+    }
+
+    fn start(
+        &self,
+        context: &SessionContext,
+    ) -> Result<Box<dyn CanonicalToolExecutor>, ToolSetupError> {
+        Ok(Box::new(FilesystemCodingTools::new(
+            context.workspace_root(),
+        )?))
+    }
 }
 
 impl FilesystemCodingTools {
@@ -458,72 +456,6 @@ impl FilesystemCodingTools {
         ]
     }
 
-    /// Parses and executes one provider call, always returning a correlated-safe result.
-    #[must_use]
-    pub fn execute(&mut self, call: &ToolCall) -> ToolExecution {
-        let result = match call.name() {
-            "Read" => self
-                .parse::<ReadArgs>(call)
-                .and_then(|arguments| self.read(arguments)),
-            "Write" => self
-                .parse::<WriteArgs>(call)
-                .and_then(|arguments| self.write(arguments)),
-            "Edit" => self
-                .parse::<EditArgs>(call)
-                .and_then(|arguments| self.edit(arguments)),
-            "Glob" => self
-                .parse::<GlobArgs>(call)
-                .and_then(|arguments| self.glob(arguments)),
-            "Grep" => self
-                .parse::<GrepArgs>(call)
-                .and_then(|arguments| self.grep(arguments)),
-            "Bash" => self
-                .parse::<BashArgs>(call)
-                .and_then(|arguments| self.bash(arguments)),
-            "read" => self.parse::<PiReadArgs>(call).and_then(|arguments| {
-                self.read(ReadArgs {
-                    file_path: arguments.path,
-                    offset: arguments.offset,
-                    limit: arguments.limit,
-                })
-            }),
-            "write" => self.parse::<PiWriteArgs>(call).and_then(|arguments| {
-                self.write(WriteArgs {
-                    file_path: arguments.path,
-                    content: arguments.content,
-                })
-            }),
-            "edit" => self
-                .parse::<PiEditArgs>(call)
-                .and_then(|arguments| self.edit_exact(arguments.path, arguments.edits, false)),
-            "bash" => self
-                .parse::<PiBashArgs>(call)
-                .and_then(|arguments| self.pi_bash(arguments)),
-            name => Err(ToolFailure::new(
-                ToolErrorCode::UnknownTool,
-                format!(
-                    "unsupported tool {name}; available tools are {}",
-                    CODING_TOOL_NAMES
-                        .iter()
-                        .chain(PI_CODING_TOOL_NAMES.iter())
-                        .copied()
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            )),
-        };
-        result.unwrap_or_else(ToolFailure::into_execution)
-    }
-
-    fn parse<T: DeserializeOwned>(&self, call: &ToolCall) -> Result<T, ToolFailure> {
-        serde_json::from_str(call.arguments_json()).map_err(|error| {
-            ToolFailure::new(
-                ToolErrorCode::InvalidArguments,
-                format!("{} arguments are invalid: {error}", call.name()),
-            )
-        })
-    }
-
     fn read(&mut self, arguments: ReadArgs) -> Result<ToolExecution, ToolFailure> {
         let relative = self.file_path(&arguments.file_path, false)?;
         let absolute = self.root.join(&relative);
@@ -648,17 +580,6 @@ impl FilesystemCodingTools {
             "File {verb} successfully at: {}",
             absolute.display()
         )))
-    }
-
-    fn edit(&mut self, arguments: EditArgs) -> Result<ToolExecution, ToolFailure> {
-        self.edit_exact(
-            arguments.file_path,
-            vec![ExactEdit {
-                old_text: arguments.old_string,
-                new_text: arguments.new_string,
-            }],
-            arguments.replace_all,
-        )
     }
 
     fn edit_exact(
@@ -787,36 +708,6 @@ impl FilesystemCodingTools {
             absolute.display(),
             if replacements == 1 { "" } else { "s" }
         )))
-    }
-
-    fn pi_bash(&mut self, arguments: PiBashArgs) -> Result<ToolExecution, ToolFailure> {
-        let timeout = arguments
-            .timeout
-            .map(|seconds| {
-                if !seconds.is_finite() || seconds <= 0.0 {
-                    return Err(ToolFailure::new(
-                        ToolErrorCode::InvalidArguments,
-                        "timeout must be a positive finite number of seconds",
-                    ));
-                }
-                let millis = seconds * 1_000.0;
-                if millis > MAX_BASH_TIMEOUT_MILLIS as f64 {
-                    return Err(ToolFailure::new(
-                        ToolErrorCode::InvalidArguments,
-                        format!(
-                            "timeout must not exceed {} seconds",
-                            MAX_BASH_TIMEOUT_MILLIS / 1_000
-                        ),
-                    ));
-                }
-                Ok(millis.ceil() as u64)
-            })
-            .transpose()?;
-        self.bash(BashArgs {
-            command: arguments.command,
-            timeout,
-            _description: None,
-        })
     }
 
     fn glob(&self, arguments: GlobArgs) -> Result<ToolExecution, ToolFailure> {
@@ -1346,26 +1237,168 @@ impl FilesystemCodingTools {
     }
 }
 
-impl CodingToolExecutor for FilesystemCodingTools {
-    fn root(&self) -> &Path {
-        self.root()
-    }
-
-    fn execute(&mut self, call: &ToolCall) -> ToolExecution {
-        Self::execute(self, call)
+impl CanonicalToolExecutor for FilesystemCodingTools {
+    fn execute(&mut self, invocation: ToolInvocation) -> ToolOutcome {
+        let (tool, arguments) = invocation.into_parts();
+        let result = match tool.as_str() {
+            FS_READ_TOOL_ID => parse_canonical::<CanonicalReadArgs>(arguments, tool.as_str())
+                .and_then(|arguments| {
+                    self.read(ReadArgs {
+                        file_path: arguments.path,
+                        offset: arguments.offset,
+                        limit: arguments.limit,
+                    })
+                }),
+            FS_WRITE_TOOL_ID => parse_canonical::<CanonicalWriteArgs>(arguments, tool.as_str())
+                .and_then(|arguments| {
+                    self.write(WriteArgs {
+                        file_path: arguments.path,
+                        content: arguments.content,
+                    })
+                }),
+            FS_EDIT_TOOL_ID => parse_canonical::<CanonicalEditArgs>(arguments, tool.as_str())
+                .and_then(|arguments| {
+                    self.edit_exact(
+                        arguments.path,
+                        arguments
+                            .edits
+                            .into_iter()
+                            .map(|edit| ExactEdit {
+                                old_text: edit.old_text,
+                                new_text: edit.new_text,
+                            })
+                            .collect(),
+                        arguments.replace_all,
+                    )
+                }),
+            FS_GLOB_TOOL_ID => parse_canonical::<CanonicalGlobArgs>(arguments, tool.as_str())
+                .and_then(|arguments| {
+                    self.glob(GlobArgs {
+                        pattern: arguments.pattern,
+                        path: arguments.path,
+                    })
+                }),
+            FS_SEARCH_TOOL_ID => parse_canonical::<CanonicalSearchArgs>(arguments, tool.as_str())
+                .and_then(|arguments| {
+                    self.grep(GrepArgs {
+                        pattern: arguments.pattern,
+                        path: arguments.path,
+                        glob: arguments.glob,
+                        output_mode: arguments.output_mode,
+                        before_context: arguments.before,
+                        after_context: arguments.after,
+                        context_alias: None,
+                        context: arguments.context,
+                        line_numbers: arguments.line_numbers,
+                        case_insensitive: arguments.case_insensitive.unwrap_or(false),
+                        file_type: arguments.file_type,
+                        head_limit: arguments.head_limit,
+                        offset: arguments.offset,
+                        multiline: arguments.multiline.unwrap_or(false),
+                    })
+                }),
+            PROCESS_BASH_TOOL_ID => parse_canonical::<CanonicalBashArgs>(arguments, tool.as_str())
+                .and_then(|arguments| {
+                    self.bash(BashArgs {
+                        command: arguments.command,
+                        timeout: arguments.timeout_millis,
+                        _description: arguments.description,
+                    })
+                }),
+            name => Err(ToolFailure::new(
+                ToolErrorCode::UnknownTool,
+                format!("unsupported internal tool {name}"),
+            )),
+        };
+        execution_into_outcome(result.unwrap_or_else(ToolFailure::into_execution))
     }
 }
 
-impl ToolProvider for FilesystemCodingTools {
-    fn definitions(&self) -> Vec<ModelToolDefinition> {
-        let mut definitions = Self::pi_definitions();
-        definitions.extend(Self::definitions());
-        definitions
+fn execution_into_outcome(execution: ToolExecution) -> ToolOutcome {
+    let is_error = execution.is_error();
+    let error_code = execution.error_code();
+    let content = execution.into_content();
+    if is_error {
+        ToolOutcome::error(error_code.unwrap_or(ToolErrorCode::Io), content)
+    } else {
+        ToolOutcome::success(content)
     }
+}
 
-    fn execute(&mut self, call: &ToolCall) -> ToolExecution {
-        Self::execute(self, call)
-    }
+fn parse_canonical<T: DeserializeOwned>(
+    arguments: serde_json::Value,
+    tool: &str,
+) -> Result<T, ToolFailure> {
+    serde_json::from_value(arguments).map_err(|error| {
+        ToolFailure::new(
+            ToolErrorCode::InvalidArguments,
+            format!("{tool} canonical arguments are invalid: {error}"),
+        )
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CanonicalReadArgs {
+    path: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CanonicalWriteArgs {
+    path: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CanonicalEditArgs {
+    path: String,
+    edits: Vec<CanonicalExactEdit>,
+    #[serde(default)]
+    replace_all: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CanonicalExactEdit {
+    old_text: String,
+    new_text: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CanonicalGlobArgs {
+    pattern: String,
+    path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CanonicalSearchArgs {
+    pattern: String,
+    path: Option<String>,
+    glob: Option<String>,
+    output_mode: Option<GrepOutputMode>,
+    before: Option<usize>,
+    after: Option<usize>,
+    context: Option<usize>,
+    line_numbers: Option<bool>,
+    case_insensitive: Option<bool>,
+    file_type: Option<String>,
+    head_limit: Option<usize>,
+    offset: Option<usize>,
+    multiline: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CanonicalBashArgs {
+    command: String,
+    timeout_millis: Option<u64>,
+    description: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1381,38 +1414,6 @@ struct ReadArgs {
 struct WriteArgs {
     file_path: String,
     content: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EditArgs {
-    file_path: String,
-    old_string: String,
-    new_string: String,
-    #[serde(default)]
-    replace_all: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PiReadArgs {
-    path: String,
-    offset: Option<usize>,
-    limit: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PiWriteArgs {
-    path: String,
-    content: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PiEditArgs {
-    path: String,
-    edits: Vec<ExactEdit>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1478,13 +1479,6 @@ struct BashArgs {
     timeout: Option<u64>,
     #[serde(rename = "description")]
     _description: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PiBashArgs {
-    command: String,
-    timeout: Option<f64>,
 }
 
 fn compile_glob(pattern: &str) -> Result<GlobSet, ToolFailure> {

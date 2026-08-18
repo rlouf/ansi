@@ -1,170 +1,118 @@
 use std::path::Path;
 
-use harness::coding_tools::{CODING_TOOL_NAMES, PI_CODING_TOOL_NAMES};
-use harness::model_profile::{
-    ActionKind, ActionSurface, ModelProfile, ModelProfileError, ProfileIdentity, ToolPresentation,
-};
+use harness::Harness;
+use harness::coding_tools::{FS_READ_TOOL_ID, FilesystemTools};
+use harness::conversation::ToolCall;
+use harness::model::ModelToolDefinition;
+use harness::model_profile::{ModelProfile, claude, pi, shell};
+use harness::presentation::{StructuredTool, SurfaceError, ToolPresentation};
+use harness::tool::ToolId;
 
 #[test]
-fn pi_profile_has_only_its_four_default_tools() {
-    let profile = ModelProfile::pi();
-
-    assert_eq!(profile.identity().as_str(), "pi");
-    assert_eq!(
-        profile.tool_names().collect::<Vec<_>>(),
-        PI_CODING_TOOL_NAMES
-    );
-    assert_eq!(
-        profile
-            .tool_definitions()
-            .iter()
-            .map(|definition| definition.name())
-            .collect::<Vec<_>>(),
-        PI_CODING_TOOL_NAMES
-    );
-    assert!(!profile.allows_tool("grep"));
-    assert!(!profile.allows_tool("find"));
-    assert!(!profile.allows_tool("RunTests"));
-    assert!(!profile.allows_tool("Finish"));
-}
-
-#[test]
-fn claude_code_profile_retains_the_six_tool_compatibility_surface() {
-    let profile = ModelProfile::claude_code();
-
-    assert_eq!(profile.identity().as_str(), "claude-code");
-    assert_eq!(profile.tool_names().collect::<Vec<_>>(), CODING_TOOL_NAMES);
-    assert_eq!(
-        profile
-            .tool_definitions()
-            .iter()
-            .map(|definition| definition.name())
-            .collect::<Vec<_>>(),
-        CODING_TOOL_NAMES
-    );
-    assert!(!profile.allows_tool("RunTests"));
-    assert!(!profile.allows_tool("Finish"));
-}
-
-#[test]
-fn claude_code_profile_uses_bash_for_checks_and_text_for_completion() {
-    let prompt = ModelProfile::claude_code().system_prompt(Path::new("/workspace"));
-
-    assert!(prompt.contains("Run tests and other checks through Bash"));
-    assert!(prompt.contains("ordinary assistant response"));
-    assert!(prompt.contains("/workspace"));
-}
-
-#[test]
-fn pi_profile_prompt_describes_its_tool_roles() {
-    let prompt = ModelProfile::pi().system_prompt(Path::new("/workspace"));
-
+fn packaged_profiles_keep_their_identity_and_prompt_roles() {
+    let pi = ModelProfile::pi();
+    assert_eq!(pi.identity().as_str(), "pi");
+    let prompt = pi.system_prompt(Path::new("/workspace"));
     assert!(prompt.contains("Pi-style coding agent harness"));
-    assert!(prompt.contains("read to examine files"));
     assert!(prompt.contains("bash to run commands"));
     assert!(prompt.contains("/workspace"));
+
+    let claude = ModelProfile::claude_code();
+    assert_eq!(claude.identity().as_str(), "claude-code");
+    assert!(
+        claude
+            .system_prompt(Path::new("/workspace"))
+            .contains("Run tests and other checks through Bash")
+    );
+    assert_eq!(ModelProfile::default().identity().as_str(), "pi");
 }
 
 #[test]
-fn pi_is_the_default_profile() {
-    assert_eq!(ModelProfile::default(), ModelProfile::pi());
+fn pi_and_claude_read_presentations_lower_to_the_same_capability() {
+    let pi = pi::read();
+    let pi_call = ToolCall::new("pi", "read", r#"{"path":"src/lib.rs","limit":10}"#);
+    let pi_invocation = pi.decode_call(&pi_call).unwrap().unwrap();
+
+    let claude = claude::read();
+    let claude_call = ToolCall::new("claude", "Read", r#"{"file_path":"src/lib.rs","limit":10}"#);
+    let claude_invocation = claude.decode_call(&claude_call).unwrap().unwrap();
+
+    assert_eq!(pi_invocation.tool().as_str(), FS_READ_TOOL_ID);
+    assert_eq!(claude_invocation.tool(), pi_invocation.tool());
+    assert_eq!(
+        claude_invocation.arguments()["path"],
+        pi_invocation.arguments()["path"]
+    );
+    assert_eq!(
+        claude_invocation.arguments()["limit"],
+        pi_invocation.arguments()["limit"]
+    );
 }
 
 #[test]
-fn users_can_define_profiles_programmatically() {
-    let profile = ModelProfile::new(
-        ProfileIdentity::new("reviewer"),
-        ["read", "bash"],
-        "Review the workspace without modifying files.",
-    )
-    .unwrap();
+fn constrained_commands_lower_without_executing_a_shell() {
+    let cat = shell::cat_read();
+    let read = cat.decode_text("cat src/lib.rs").unwrap().unwrap();
+    assert_eq!(read.tool().as_str(), FS_READ_TOOL_ID);
+    assert_eq!(read.arguments(), &serde_json::json!({"path": "src/lib.rs"}));
+    assert!(cat.decode_text("cat").is_err());
 
+    let rg = shell::rg_search();
+    let search = rg.decode_text("rg retry").unwrap().unwrap();
+    assert_eq!(search.tool().as_str(), "fs.search");
+    assert_eq!(
+        search.arguments(),
+        &serde_json::json!({"pattern": "retry", "output_mode": "content"})
+    );
+}
+
+#[test]
+fn users_author_profiles_by_binding_presentations() {
+    let lookup = StructuredTool::new(
+        ToolId::new("project.lookup"),
+        ModelToolDefinition::new(
+            "lookup",
+            "Look up a value.",
+            serde_json::json!({"type": "object"}),
+        ),
+    );
+    let profile = ModelProfile::new("reviewer", "Review the workspace.").bind(lookup);
     assert_eq!(profile.identity().as_str(), "reviewer");
-    assert_eq!(profile.tool_names().collect::<Vec<_>>(), ["read", "bash"]);
     assert!(profile.system_prompt(Path::new("/repo")).contains("/repo"));
-    assert!(!profile.allows_tool("write"));
 }
 
 #[test]
-fn user_profiles_reject_unknown_and_duplicate_tools() {
-    assert_eq!(
-        ModelProfile::new(
-            ProfileIdentity::new("bad"),
-            ["deploy"],
-            "Try an unsupported tool.",
-        ),
-        Err(ModelProfileError::UnsupportedTool {
-            name: "deploy".to_owned(),
+fn harness_rejects_unknown_targets_and_duplicate_model_names() {
+    let missing =
+        ModelProfile::new("missing", "Use one missing capability.").bind(StructuredTool::new(
+            ToolId::new("missing"),
+            ModelToolDefinition::new("missing", "Missing.", serde_json::json!({"type":"object"})),
+        ));
+    assert!(matches!(
+        Harness::builder()
+            .provider(FilesystemTools)
+            .profile(missing)
+            .build(),
+        Err(harness::harness::HarnessError::Profile {
+            source: SurfaceError::UnknownTarget { .. },
+            ..
         })
-    );
-    assert_eq!(
-        ModelProfile::new(
-            ProfileIdentity::new("duplicate"),
-            ["read", "read"],
-            "Do the same thing twice.",
-        ),
-        Err(ModelProfileError::DuplicateTool {
-            name: "read".to_owned(),
+    ));
+
+    let duplicate = ModelProfile::new("duplicate", "Duplicate names.")
+        .bind(pi::read())
+        .bind(StructuredTool::new(
+            ToolId::new(FS_READ_TOOL_ID),
+            ModelToolDefinition::new("read", "Again.", serde_json::json!({"type":"object"})),
+        ));
+    assert!(matches!(
+        Harness::builder()
+            .provider(FilesystemTools)
+            .profile(duplicate)
+            .build(),
+        Err(harness::harness::HarnessError::Profile {
+            source: SurfaceError::DuplicateStructuredName { .. },
+            ..
         })
-    );
-}
-
-#[test]
-fn action_surface_can_be_extended_one_supported_presentation_at_a_time() {
-    let surface = ActionSurface::structured_calls()
-        .with_presentation(ActionKind::Read, ToolPresentation::ShellCommand)
-        .unwrap()
-        .with_presentation(ActionKind::Search, ToolPresentation::ShellCommand)
-        .unwrap();
-
-    assert_eq!(
-        surface.presentation_for(ActionKind::Read),
-        ToolPresentation::ShellCommand
-    );
-    assert_eq!(
-        surface.presentation_for(ActionKind::Search),
-        ToolPresentation::ShellCommand
-    );
-    for kind in [ActionKind::Edit, ActionKind::Write, ActionKind::Bash] {
-        assert_eq!(
-            surface.presentation_for(kind),
-            ToolPresentation::StructuredCall
-        );
-    }
-
-    let error = ActionSurface::structured_calls()
-        .with_presentation(ActionKind::Edit, ToolPresentation::ShellCommand)
-        .unwrap_err();
-    assert_eq!(error.kind(), ActionKind::Edit);
-    assert_eq!(error.presentation(), ToolPresentation::ShellCommand);
-}
-
-#[test]
-fn shell_command_profile_hides_command_actions_from_provider_tool_definitions() {
-    let profile = ModelProfile::shell_command();
-
-    assert_eq!(profile.identity().as_str(), "shell-command");
-    assert_eq!(
-        profile.tool_names().collect::<Vec<_>>(),
-        ["Read", "Grep", "Edit", "Write", "Bash"]
-    );
-    assert_eq!(
-        profile
-            .model_tool_definitions()
-            .iter()
-            .map(|definition| definition.name())
-            .collect::<Vec<_>>(),
-        ["Edit", "Write", "Bash"]
-    );
-    let read = profile
-        .lower_shell_command("call_read", "cat src/lib.rs")
-        .unwrap();
-    assert_eq!(read.name(), "Read");
-    assert!(read.arguments_json().contains("src/lib.rs"));
-    let search = profile.lower_shell_command("call_rg", "rg retry").unwrap();
-    assert_eq!(search.name(), "Grep");
-    assert!(search.arguments_json().contains("retry"));
-    assert!(!profile.allows_structured_tool("Read"));
-    assert!(!profile.allows_structured_tool("Grep"));
-    assert!(profile.allows_structured_tool("Edit"));
+    ));
 }

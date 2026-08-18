@@ -4,50 +4,70 @@ use std::error::Error;
 use std::process::ExitCode;
 
 use harness::Harness;
-use harness::coding_tools::{ToolErrorCode, ToolExecution, ToolProvider};
-use harness::conversation::ToolCall;
+use harness::coding_tools::FilesystemTools;
 use harness::model::ModelToolDefinition;
-use harness::model_profile::{ModelProfileConfig, ProfileIdentity};
+use harness::model_profile::{ModelProfile, pi};
+use harness::presentation::StructuredTool;
+use harness::tool::{
+    Function, FunctionExecutor, SessionContext, ToolContract, ToolErrorCode, ToolId, ToolOutcome,
+    ToolSetupError,
+};
 
-struct ProjectTools;
+struct LookupTicket;
 
-impl ToolProvider for ProjectTools {
-    fn definitions(&self) -> Vec<ModelToolDefinition> {
-        vec![ModelToolDefinition::new(
-            "lookup_ticket",
-            "Look up a project ticket by identifier.",
+impl Function for LookupTicket {
+    fn contract(&self) -> ToolContract {
+        ToolContract::new(
+            ToolId::new("project.lookup_ticket"),
             serde_json::json!({
                 "type": "object",
                 "properties": {"id": {"type": "string", "minLength": 1}},
                 "required": ["id"],
                 "additionalProperties": false
             }),
-        )]
+        )
     }
 
-    fn execute(&mut self, call: &ToolCall) -> ToolExecution {
-        let ticket_id = serde_json::from_str::<serde_json::Value>(call.arguments_json())
-            .ok()
-            .and_then(|arguments| arguments["id"].as_str().map(str::to_owned));
-        let Some(ticket_id) = ticket_id else {
-            return ToolExecution::error(ToolErrorCode::InvalidArguments, "id is required");
+    fn start(
+        &self,
+        _context: &SessionContext,
+    ) -> Result<Box<dyn FunctionExecutor>, ToolSetupError> {
+        Ok(Box::new(LookupTicketExecutor))
+    }
+}
+
+struct LookupTicketExecutor;
+
+impl FunctionExecutor for LookupTicketExecutor {
+    fn execute(&mut self, arguments: serde_json::Value) -> ToolOutcome {
+        let Some(ticket_id) = arguments.get("id").and_then(serde_json::Value::as_str) else {
+            return ToolOutcome::error(ToolErrorCode::InvalidArguments, "id is required");
         };
-        ToolExecution::success(format!("{ticket_id}: example ticket"))
+        ToolOutcome::success(format!("{ticket_id}: example ticket"))
     }
 }
 
 fn build_harness() -> Result<Harness, Box<dyn Error>> {
-    let profile = ModelProfileConfig::new(
-        ProfileIdentity::new("project-agent"),
-        ["read", "bash", "lookup_ticket"],
+    let lookup = StructuredTool::new(
+        ToolId::new("project.lookup_ticket"),
+        ModelToolDefinition::new(
+            "lookup_ticket",
+            "Look up a project ticket by identifier.",
+            LookupTicket.contract().canonical_parameters().clone(),
+        ),
+    );
+    let profile = ModelProfile::new(
+        "project-agent",
         "Use the compiled project and filesystem functions to complete the task.",
-    )?;
+    )
+    .bind(pi::read())
+    .bind(pi::bash())
+    .bind(lookup);
 
-    Ok(Harness::builder(".")
-        .with_builtin_tools()
-        .tool_provider(ProjectTools)
+    Ok(Harness::builder()
+        .provider(FilesystemTools)
+        .function(LookupTicket)
         .profile(profile)
-        .default_profile("project-agent")
         .build()?)
 }
 

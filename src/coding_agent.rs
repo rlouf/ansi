@@ -4,6 +4,7 @@
 //! append-only journal of message indexes, prefix digests, and small metadata;
 //! it never snapshots the cumulative transcript.
 
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -11,9 +12,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::coding_tools::{
-    CodingToolExecutor, FilesystemCodingTools, ToolErrorCode, ToolExecution,
-};
+use crate::coding_tools::{FilesystemCodingTools, FilesystemTools};
 use crate::conversation::{
     AssistantMessage, Conversation, ConversationCursor, ConversationError, ConversationMessage,
     ToolCall, ToolResultMessage,
@@ -22,7 +21,11 @@ use crate::model::{
     ConversationModel, ConversationModelOutput, ModelError, ModelTiming, ModelToolDefinition,
     ModelUsage,
 };
-use crate::model_profile::{ModelProfile, SHELL_COMMAND_CALL_NAME};
+use crate::model_profile::ModelProfile;
+use crate::presentation::{ModelSurface, ToolExecution};
+use crate::tool::{ToolErrorCode, ToolExecutor};
+
+const TEXT_CALL_ID_PREFIX: &str = "presentation_text_";
 
 const DEFAULT_MODEL_ATTEMPTS: usize = 3;
 const DEFAULT_TOOL_CALLS_PER_TURN: usize = 16;
@@ -199,11 +202,11 @@ impl From<ConversationError> for CodingAgentError {
 }
 
 /// A stateful conversation agent with stateless model and tool adapters.
-#[derive(Debug)]
 pub struct CodingAgent<M, T = FilesystemCodingTools> {
     model: M,
     tools: T,
     profile: ModelProfile,
+    surface: ModelSurface,
     tool_definitions: Vec<ModelToolDefinition>,
     system_prompt: String,
     conversation: Conversation,
@@ -212,37 +215,60 @@ pub struct CodingAgent<M, T = FilesystemCodingTools> {
     turns: usize,
 }
 
+impl<M> CodingAgent<M, FilesystemCodingTools>
+where
+    M: ConversationModel,
+{
+    /// Starts a filesystem-backed session with the packaged Pi profile.
+    pub fn new(
+        model: M,
+        tools: FilesystemCodingTools,
+        task: impl Into<String>,
+    ) -> Result<Self, ConversationError> {
+        Self::with_profile(model, tools, task, ModelProfile::pi())
+    }
+
+    /// Starts a filesystem-backed session with an authored profile.
+    ///
+    /// Profile target validation normally happens in [`crate::HarnessBuilder::build`].
+    /// This convenience constructor validates against the built-in provider.
+    pub fn with_profile(
+        model: M,
+        tools: FilesystemCodingTools,
+        task: impl Into<String>,
+        profile: ModelProfile,
+    ) -> Result<Self, ConversationError> {
+        let registered = FilesystemTools::contracts()
+            .into_iter()
+            .map(|contract| contract.id().clone())
+            .collect::<BTreeSet<_>>();
+        let surface = ModelSurface::compile(profile.bindings(), &registered)
+            .expect("profile targets must belong to the built-in filesystem provider");
+        let root = tools.root().to_path_buf();
+        Self::from_session(model, tools, task, profile, surface, &root)
+    }
+}
+
 impl<M, T> CodingAgent<M, T>
 where
     M: ConversationModel,
-    T: CodingToolExecutor,
+    T: ToolExecutor,
 {
-    /// Starts one agent session with the exact user task and default prompt.
-    ///
-    /// # Errors
-    ///
-    /// Returns a conversation error when the task is blank.
-    pub fn new(model: M, tools: T, task: impl Into<String>) -> Result<Self, ConversationError> {
-        Self::with_profile(model, tools, task, ModelProfile::default())
-    }
-
-    /// Starts one agent session using an explicit model-facing profile.
-    ///
-    /// # Errors
-    ///
-    /// Returns a conversation error when the task is blank.
-    pub fn with_profile(
+    pub(crate) fn from_session(
         model: M,
         tools: T,
         task: impl Into<String>,
         profile: ModelProfile,
+        surface: ModelSurface,
+        workspace_root: &Path,
     ) -> Result<Self, ConversationError> {
-        let system_prompt = profile.system_prompt(tools.root());
-        let tool_definitions = profile.model_tool_definitions();
+        let system_prompt = profile.system_prompt(workspace_root);
+        let tool_definitions = surface.definitions().to_vec();
         Ok(Self {
             model,
             tools,
             profile,
+            surface,
             tool_definitions,
             system_prompt,
             conversation: Conversation::new(task)?,
@@ -305,18 +331,22 @@ where
                         usage,
                         timing,
                     } = output;
-                    if !message.has_tool_calls()
-                        && self.profile.recognizes_shell_command(message.content())
-                    {
+                    if !message.has_tool_calls() {
                         let content = message.content().to_owned();
-                        message = AssistantMessage::new(
-                            &content,
-                            vec![ToolCall::new(
-                                format!("shell_command_{turn}_{attempt}"),
-                                SHELL_COMMAND_CALL_NAME,
-                                serde_json::json!({"command": content}).to_string(),
-                            )],
-                        );
+                        if let Ok(Some(binding_index)) = self.surface.text_binding(&content) {
+                            let name = self
+                                .surface
+                                .synthetic_name(binding_index)
+                                .unwrap_or("presented_command");
+                            message = AssistantMessage::new(
+                                &content,
+                                vec![ToolCall::new(
+                                    format!("{TEXT_CALL_ID_PREFIX}{turn}_{attempt}"),
+                                    name,
+                                    serde_json::json!({"command": content}).to_string(),
+                                )],
+                            );
+                        }
                     }
                     let tool_call_count = message.tool_calls().len();
                     let validation = self.conversation.push_assistant(message);
@@ -387,39 +417,8 @@ where
                         self.recovery.tool_calls_per_turn()
                     ),
                 )
-            } else if call.name() == SHELL_COMMAND_CALL_NAME
-                && call.id().starts_with("shell_command_")
-                && self.profile.recognizes_shell_command(
-                    match &self.conversation.messages()[assistant_message_index] {
-                        ConversationMessage::Assistant(message) => message.content(),
-                        ConversationMessage::User(_) | ConversationMessage::ToolResult(_) => "",
-                    },
-                )
-            {
-                self.execute_shell_command(&call)
-            } else if self.profile.allows_tool(call.name())
-                && !self.profile.allows_structured_tool(call.name())
-            {
-                ToolExecution::error(
-                    ToolErrorCode::PresentationMismatch,
-                    format!(
-                        "tool {} requires a shell-command presentation under profile {}",
-                        call.name(),
-                        self.profile.identity().as_str()
-                    ),
-                )
-            } else if !self.profile.allows_tool(call.name()) {
-                ToolExecution::error(
-                    ToolErrorCode::UnknownTool,
-                    format!(
-                        "unsupported tool {}; profile {} exposes {}",
-                        call.name(),
-                        self.profile.identity().as_str(),
-                        self.profile.tool_names().collect::<Vec<_>>().join(", ")
-                    ),
-                )
             } else {
-                self.tools.execute(&call)
+                self.execute_presented_call(&call, assistant_message_index)
             };
             let is_error = execution.is_error();
             let error_code = execution.error_code();
@@ -516,23 +515,36 @@ where
         None
     }
 
-    fn execute_shell_command(&mut self, call: &ToolCall) -> ToolExecution {
-        let command = serde_json::from_str::<serde_json::Value>(call.arguments_json())
-            .ok()
-            .and_then(|arguments| arguments.get("command")?.as_str().map(str::to_owned));
-        let Some(command) = command else {
-            return ToolExecution::error(
-                ToolErrorCode::InvalidArguments,
-                "shell-command call is missing its command text",
-            );
+    fn execute_presented_call(
+        &mut self,
+        call: &ToolCall,
+        assistant_message_index: usize,
+    ) -> ToolExecution {
+        let decoded = if call.id().starts_with(TEXT_CALL_ID_PREFIX) {
+            let text = match &self.conversation.messages()[assistant_message_index] {
+                ConversationMessage::Assistant(message) => message.content(),
+                ConversationMessage::User(_) | ConversationMessage::ToolResult(_) => "",
+            };
+            self.surface.decode_text(text)
+        } else {
+            self.surface.decode_call(call)
         };
-        let lowered = match self.profile.lower_shell_command(call.id(), &command) {
-            Ok(lowered) => lowered,
-            Err(error) => {
-                return ToolExecution::error(ToolErrorCode::InvalidArguments, error.to_string());
+        match decoded {
+            Ok(Some(decoded)) => {
+                let binding_index = decoded.binding_index();
+                let outcome = self.tools.execute(decoded.into_invocation());
+                self.surface.encode_result(binding_index, outcome)
             }
-        };
-        self.tools.execute(&lowered)
+            Ok(None) => ToolExecution::error(
+                ToolErrorCode::UnknownTool,
+                format!(
+                    "unsupported tool {}; profile {} does not expose it",
+                    call.name(),
+                    self.profile.identity().as_str()
+                ),
+            ),
+            Err(error) => ToolExecution::error(ToolErrorCode::InvalidArguments, error.to_string()),
+        }
     }
 }
 

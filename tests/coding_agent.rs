@@ -9,7 +9,7 @@ use harness::conversation::{
     AssistantMessage, Conversation, ConversationCursor, ConversationMessage, ToolCall,
 };
 use harness::model::{ConversationModel, ConversationModelOutput, ModelError, ModelToolDefinition};
-use harness::model_profile::{ModelProfile, ProfileIdentity};
+use harness::model_profile::{ModelProfile, pi};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -132,7 +132,7 @@ fn tool_failures_are_correlated_results_and_the_next_turn_recovers() {
     };
     assert_eq!(agent.assistant_text(message_index), Some("Done."));
     assert_eq!(agent.model().requests.len(), 2);
-    assert_eq!(agent.profile(), &ModelProfile::claude_code());
+    assert_eq!(agent.profile().identity().as_str(), "claude-code");
     assert_eq!(
         agent.model().requests[0].tool_names,
         CODING_TOOL_NAMES.map(String::from)
@@ -164,7 +164,7 @@ fn new_agent_uses_the_pi_profile_by_default() {
         agent.step().unwrap(),
         CodingStepOutcome::Finished { .. }
     ));
-    assert_eq!(agent.profile(), &ModelProfile::pi());
+    assert_eq!(agent.profile().identity().as_str(), "pi");
     assert_eq!(
         agent.model().requests[0].tool_names,
         ["read", "bash", "edit", "write"].map(String::from)
@@ -174,12 +174,8 @@ fn new_agent_uses_the_pi_profile_by_default() {
 #[test]
 fn user_defined_profile_enforces_its_tool_allowlist() {
     let workspace = TempDir::new().unwrap();
-    let profile = ModelProfile::new(
-        ProfileIdentity::new("read-only"),
-        ["read"],
-        "Inspect files without modifying them.",
-    )
-    .unwrap();
+    let profile =
+        ModelProfile::new("read-only", "Inspect files without modifying them.").bind(pi::read());
     let mut agent = CodingAgent::with_profile(
         ScriptedConversationModel::new(vec![output(AssistantMessage::new(
             "",
@@ -207,7 +203,11 @@ fn user_defined_profile_enforces_its_tool_allowlist() {
         panic!("the rejected call should receive a correlated result")
     };
     assert_eq!(result.tool_name(), "write");
-    assert!(result.content().contains("profile read-only exposes read"));
+    assert!(
+        result
+            .content()
+            .contains("profile read-only does not expose it")
+    );
 }
 
 #[test]
@@ -277,7 +277,7 @@ fn malformed_shell_command_is_a_recoverable_tool_error() {
 }
 
 #[test]
-fn shell_command_profile_rejects_structured_calls_for_command_actions() {
+fn shell_command_profile_rejects_unexposed_structured_calls() {
     let workspace = TempDir::new().unwrap();
     std::fs::write(workspace.path().join("input.txt"), "secret\n").unwrap();
     let mut agent = CodingAgent::with_profile(
@@ -303,14 +303,10 @@ fn shell_command_profile_rejects_structured_calls_for_command_actions() {
         }
     );
     let ConversationMessage::ToolResult(result) = &agent.conversation().messages()[2] else {
-        panic!("presentation mismatch should receive an error result")
+        panic!("unexposed call should receive an error result")
     };
-    assert!(result.content().contains("presentation_mismatch"));
-    assert!(
-        result
-            .content()
-            .contains("requires a shell-command presentation")
-    );
+    assert!(result.content().contains("unknown_tool"));
+    assert!(result.content().contains("does not expose it"));
     assert!(!result.content().contains("secret"));
 }
 

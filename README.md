@@ -89,89 +89,98 @@ The CLI packages three profiles:
 | `claude-code` | `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Bash` |
 | `shell-command` | constrained `cat`/`rg` text plus structured `Edit`, `Write`, `Bash` |
 
-Each profile owns a resolved `ActionSurface`, so an embedder can select the
-presentation of each action independently:
-
-| Built-in surface | Read | Search | Edit | Write | Bash |
-| --- | --- | --- | --- | --- | --- |
-| `structured_calls()` | structured call | structured call | structured call | structured call | structured call |
-| `familiar_shell_commands()` | shell command | shell command | structured call | structured call | structured call |
+Each profile owns its system prompt and an ordered set of presentation
+bindings. A binding maps a model-visible function or constrained text command
+to a stable internal capability such as `fs.read`. Pi's `read`, Claude Code's
+`Read`, and constrained `cat PATH` therefore share one executor without sharing
+their model-facing names or argument shapes.
 
 There are deliberately no dedicated `RunTests` or `Finish` actions. Tests run
 through structured `Bash`, and ordinary assistant prose completes the task.
 Under the shell-command profile, a text-only `cat PATH` or `rg QUERY` response is
 converted into a correlated tool call. The grammar is strict and never invokes
 a shell; malformed candidate commands return recoverable tool errors.
-`ShellCommand` describes this constrained model-facing syntax, not general
-shell authority. An action can select it only when the harness implements a
-strict codec for that action; currently that is `Read` and `Search`.
+The constrained command codec is model-facing syntax, not general shell
+authority. It parses syntax but never executes a command itself.
 
-`ModelProfile` is also extensible programmatically. A custom profile supplies
-its own stable identity, system prompt, and ordered allowlist drawn from the
-tool implementations supported by the harness:
+`ModelProfile` is authored programmatically from a stable identity, system
+prompt, and model-presentation bindings:
 
 ```rust
-use harness::model_profile::{
-    ActionKind, ActionSurface, ModelProfile, ProfileIdentity, ToolPresentation,
-};
-
-let surface = ActionSurface::structured_calls()
-    .with_presentation(ActionKind::Read, ToolPresentation::ShellCommand)?;
+use harness::model_profile::{ModelProfile, claude, shell};
 
 let reviewer = ModelProfile::new(
-    ProfileIdentity::new("reviewer"),
-    ["Read", "Edit"],
+    "reviewer",
     "Review files with canonical `cat PATH` commands and suggest precise edits.",
-)?.with_action_surface(surface);
-# Ok::<(), Box<dyn std::error::Error>>(())
+)
+.bind(shell::cat_read())
+.bind(claude::edit());
 ```
 
-Unknown and duplicate tools are rejected when the profile is constructed.
-Unsupported action/presentation pairings are rejected when the surface is
-built, rather than falling back silently.
-The profile allowlist is also enforced when calls execute, so a model cannot
-invoke another implemented tool merely by guessing its name. Custom executable
-tools still require a runtime/tool implementation; a profile only selects
-among implementations the harness actually has.
+`HarnessBuilder::build()` rejects unknown internal targets, duplicate exposed
+names, ambiguous text triggers, and malformed definitions. The compiled
+surface is also the runtime allowlist, so guessing an internal ID or a name
+from another profile cannot execute it.
 
 ## Compile a custom harness
 
-`Harness` statically composes function providers and profile definitions into
-the same CLI. A provider owns both its JSON Schema definitions and execution,
-so related functions can share state. Profiles are resolved against the full
-compiled registry when `build()` runs:
+`Harness` statically composes canonical capability providers, individual
+functions, and authored profiles into the same CLI. Providers are
+workspace-independent; mutable executors are created only when a session
+starts. Related functions can share state in one provider, while the common
+single-function case uses `.function(...)`:
 
 ```rust,no_run
-use harness::coding_tools::ToolProvider;
-use harness::model_profile::{ModelProfileConfig, ProfileIdentity};
+use harness::coding_tools::FilesystemTools;
+use harness::model::ModelToolDefinition;
+use harness::model_profile::{ModelProfile, pi};
+use harness::presentation::StructuredTool;
+use harness::tool::{Function, FunctionExecutor, SessionContext, ToolContract,
+    ToolId, ToolOutcome, ToolSetupError};
 use harness::Harness;
 
-# struct ProjectTools;
-# impl ToolProvider for ProjectTools {
-#     fn definitions(&self) -> Vec<harness::model::ModelToolDefinition> { vec![] }
-#     fn execute(&mut self, _call: &harness::conversation::ToolCall) -> harness::coding_tools::ToolExecution {
-#         unreachable!()
+# struct LookupTicket;
+# struct LookupExecutor;
+# impl FunctionExecutor for LookupExecutor {
+#     fn execute(&mut self, _arguments: serde_json::Value) -> ToolOutcome {
+#         ToolOutcome::success("example")
 #     }
 # }
-let profile = ModelProfileConfig::new(
-    ProfileIdentity::new("project-agent"),
-    ["read", "bash", "lookup_ticket"],
+# impl Function for LookupTicket {
+#     fn contract(&self) -> ToolContract {
+#         ToolContract::new(ToolId::new("project.lookup_ticket"), serde_json::json!({"type":"object"}))
+#     }
+#     fn start(&self, _context: &SessionContext) -> Result<Box<dyn FunctionExecutor>, ToolSetupError> {
+#         Ok(Box::new(LookupExecutor))
+#     }
+# }
+let lookup = StructuredTool::new(
+    ToolId::new("project.lookup_ticket"),
+    ModelToolDefinition::new("lookup_ticket", "Look up a ticket.", serde_json::json!({"type":"object"})),
+);
+let profile = ModelProfile::new(
+    "project-agent",
     "Use the compiled project and filesystem functions.",
-)?;
+)
+.bind(pi::read())
+.bind(pi::bash())
+.bind(lookup);
 
-let custom = Harness::builder(".")
-    .with_builtin_tools()
-    .tool_provider(ProjectTools)
+let custom = Harness::builder()
+    .provider(FilesystemTools)
+    .function(LookupTicket)
     .profile(profile)
-    .default_profile("project-agent")
     .build()?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 The custom binary calls `custom.run_cli()`. Its `--profile` possible values are
-derived from that harness rather than hard-coded in the CLI. Duplicate function
-names, unknown profile functions, duplicate profile identities, and invalid
-defaults are rejected before any model request. See
+derived from that harness rather than hard-coded in the CLI. A sole profile is
+the automatic default. With multiple profiles, use
+`.default_profile(profile)` to register an explicit default object; otherwise
+the CLI requires `--profile`. Duplicate internal IDs, unknown binding targets,
+duplicate profile identities, and invalid defaults are rejected before any
+model request. See
 [`examples/custom_harness.rs`](examples/custom_harness.rs) for a complete
 compilable binary.
 

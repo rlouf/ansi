@@ -2,13 +2,11 @@
 
 ## Status
 
-This document is the implementation plan for the next refactor. The public
-composition API on `agent/package-composition` should not be merged in its
-current form: it still treats provider-visible function definitions as if they
-were internal tool definitions.
-
-The abstraction refactor comes first. The public `Harness` interface is built
-only after the internal capability and model-presentation layers are separate.
+Implemented on `agent/package-composition`. The public composition API now
+separates canonical capabilities from model-visible presentations, and the
+agent executes only through the compiled surface pipeline described below.
+The remaining text records the design and implementation phases used for the
+refactor.
 
 ## Goals
 
@@ -439,6 +437,7 @@ into canonical arguments.
 let cat_read = CommandTool::new(
     ToolId::new("fs.read"),
     CommandTrigger::new("cat"),
+    "shell_command",
     CatCodec,
 );
 ```
@@ -495,8 +494,9 @@ the resulting CLI requires `--profile`.
 Static composition does not capture the current directory:
 
 ```rust
-let mut session = harness.session("/workspace", "project-agent")?;
-let outcome = session.step()?;
+let session = harness.session("/workspace", Some("project-agent"))?;
+let mut agent = session.into_agent(model, "Complete the task")?;
+let outcome = agent.step()?;
 ```
 
 `run_cli()` uses the process current directory as the workspace and applies the

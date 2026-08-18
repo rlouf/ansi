@@ -12,14 +12,14 @@ use std::process::ExitCode;
 use clap::builder::PossibleValuesParser;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
-use crate::coding_agent::{CodingAgent, CodingAgentError, CodingStepOutcome};
+use crate::coding_agent::{CodingAgentError, CodingStepOutcome};
 use crate::harness::HarnessError;
 use crate::model::{
     BearerToken, ModelConfigError, OpenAiChatCompletionsConfig, OpenAiChatCompletionsModel,
     ReasoningEffort,
 };
 
-pub use crate::harness::{Harness, HarnessBuilder};
+pub use crate::harness::{Harness, HarnessBuilder, HarnessSession, SessionTools};
 
 pub mod coding_agent;
 pub mod coding_tools;
@@ -27,7 +27,9 @@ pub mod conversation;
 pub mod harness;
 pub mod model;
 pub mod model_profile;
+pub mod presentation;
 pub mod shell_command;
+pub mod tool;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -140,7 +142,7 @@ impl From<HarnessError> for CliError {
 /// ```
 #[must_use]
 pub fn run_coding_cli() -> ExitCode {
-    let harness = match Harness::builtin(".") {
+    let harness = match Harness::builtin() {
         Ok(harness) => harness,
         Err(error) => {
             eprintln!("error: {error}");
@@ -157,14 +159,18 @@ pub fn run_coding_cli_with(harness: Harness) -> ExitCode {
         .profile_selectors()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let default_profile = harness.default_profile().to_owned();
+    let default_profile = harness.default_profile().map(str::to_owned);
     let command = Cli::command().mut_subcommand("run", |command| {
         command.mut_arg("profile", |argument| {
-            argument
+            let argument = argument
                 .value_parser(PossibleValuesParser::new(profile_names))
-                .help(format!(
-                    "Compiled profile identity [default: {default_profile}]"
-                ))
+                .required(default_profile.is_none());
+            match &default_profile {
+                Some(default) => {
+                    argument.help(format!("Compiled profile identity [default: {default}]"))
+                }
+                None => argument.help("Compiled profile identity (required by this harness)"),
+            }
         })
     });
     let matches = command.get_matches();
@@ -195,7 +201,7 @@ fn run(args: RunArgs, harness: Harness) -> Result<u8, CliError> {
         max_turns,
         bearer_token_env,
     } = args;
-    let (tools, profile) = harness.into_session(profile.as_deref())?;
+    let session = harness.session(".", profile.as_deref())?;
     let mut config = OpenAiChatCompletionsConfig::new(base_url, model)?;
     if let Some(effort) = reasoning_effort {
         config = config.with_reasoning_effort(effort);
@@ -208,8 +214,9 @@ fn run(args: RunArgs, harness: Harness) -> Result<u8, CliError> {
         config = config.with_bearer_token(BearerToken::new(value)?);
     }
     let model = OpenAiChatCompletionsModel::new(config);
-    let mut agent =
-        CodingAgent::with_profile(model, tools, task, profile).map_err(CodingAgentError::from)?;
+    let mut agent = session
+        .into_agent(model, task)
+        .map_err(CodingAgentError::from)?;
 
     for turn in 1..=max_turns.get() {
         match agent.step()? {

@@ -5,6 +5,9 @@ use harness::coding_tools::{
     CODING_TOOL_NAMES, FilesystemCodingTools, PI_CODING_TOOL_NAMES, ToolErrorCode, ToolExecution,
 };
 use harness::conversation::ToolCall;
+use harness::model_profile::{claude, pi};
+use harness::presentation::{StructuredTool, ToolPresentation};
+use harness::tool::ToolExecutor;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -17,7 +20,24 @@ fn call(name: &str, arguments: Value) -> ToolCall {
 }
 
 fn execute(tools: &mut FilesystemCodingTools, name: &str, arguments: Value) -> ToolExecution {
-    tools.execute(&call(name, arguments))
+    let presentation: StructuredTool = match name {
+        "read" => pi::read(),
+        "bash" => pi::bash(),
+        "edit" => pi::edit(),
+        "write" => pi::write(),
+        "Read" => claude::read(),
+        "Write" => claude::write(),
+        "Edit" => claude::edit(),
+        "Glob" => claude::glob(),
+        "Grep" => claude::grep(),
+        "Bash" => claude::bash(),
+        _ => return ToolExecution::error(ToolErrorCode::UnknownTool, "unexposed test tool"),
+    };
+    let invocation = presentation
+        .decode_call(&call(name, arguments))
+        .unwrap()
+        .unwrap();
+    presentation.encode_result(ToolExecutor::execute(tools, invocation))
 }
 
 #[test]
@@ -402,11 +422,8 @@ fn malformed_and_unknown_calls_return_errors_instead_of_panicking() {
     let workspace = TempDir::new().unwrap();
     let mut tools = FilesystemCodingTools::new(workspace.path()).unwrap();
 
-    let malformed = tools.execute(&ToolCall::new("bad", "Read", "{not json}"));
-    assert_eq!(
-        malformed.error_code(),
-        Some(ToolErrorCode::InvalidArguments)
-    );
+    let malformed = claude::read().decode_call(&ToolCall::new("bad", "Read", "{not json}"));
+    assert!(malformed.is_err());
     let unknown = execute(&mut tools, "Unknown", json!({"summary": "done"}));
     assert_eq!(unknown.error_code(), Some(ToolErrorCode::UnknownTool));
 }

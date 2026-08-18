@@ -1,48 +1,73 @@
-//! Statically composes tool providers and model profiles into one CLI runtime.
+//! Statically composes capability providers and authored model profiles.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use crate::coding_tools::{
-    CodingToolExecutor, FilesystemCodingTools, ToolErrorCode, ToolExecution, ToolProvider,
+use crate::coding_agent::CodingAgent;
+use crate::coding_tools::FilesystemTools;
+use crate::conversation::ConversationError;
+use crate::model::ConversationModel;
+use crate::model_profile::ModelProfile;
+use crate::presentation::{ModelSurface, SurfaceError};
+use crate::tool::{
+    Function, FunctionExecutor, SessionContext, ToolContract, ToolErrorCode, ToolExecutor, ToolId,
+    ToolInvocation, ToolOutcome, ToolProvider, ToolSetupError,
 };
-use crate::conversation::ToolCall;
-use crate::model::ModelToolDefinition;
-use crate::model_profile::{ModelProfile, ModelProfileConfig, ModelProfileError};
 
-/// Reports an invalid statically composed harness.
+/// Reports an invalid composition, selection, or session setup.
 #[derive(Debug)]
 pub enum HarnessError {
-    /// The workspace root could not be opened as a canonical directory.
-    Workspace(std::io::Error),
-    /// Two providers registered the same provider-visible function name.
+    /// A provider registered an empty internal identity.
+    EmptyToolId,
+    /// Two providers registered the same internal capability.
     DuplicateTool {
-        /// Stores the duplicated function name.
-        name: String,
+        /// Stores the duplicated internal identity.
+        tool: ToolId,
     },
-    /// A profile definition could not be resolved against the tool registry.
+    /// A canonical contract did not contain an object-shaped parameter schema.
+    InvalidContract {
+        /// Stores the invalid internal identity.
+        tool: ToolId,
+    },
+    /// A profile identity was empty.
+    EmptyProfileIdentity,
+    /// A profile prompt was empty.
+    EmptySystemPrompt {
+        /// Stores the invalid profile identity.
+        identity: String,
+    },
+    /// A profile contained no presentation bindings.
+    EmptyProfile {
+        /// Stores the invalid profile identity.
+        identity: String,
+    },
+    /// A profile surface could not be compiled.
     Profile {
-        /// Stores the profile identity being resolved.
+        /// Stores the invalid profile identity.
         identity: String,
-        /// Stores the underlying profile error.
-        source: ModelProfileError,
+        /// Stores the surface compilation error.
+        source: SurfaceError,
     },
-    /// Two compiled profiles have the same stable identity.
+    /// Two profiles have the same stable identity.
     DuplicateProfile {
-        /// Stores the duplicated profile identity.
+        /// Stores the duplicated identity.
         identity: String,
     },
-    /// No default profile was configured.
-    MissingDefaultProfile,
-    /// A default, alias target, or CLI selection names no compiled profile.
+    /// No profiles were registered.
+    NoProfiles,
+    /// More than one profile exists and neither the harness nor caller selected one.
+    ProfileRequired {
+        /// Stores the selectable profile identities.
+        available: Vec<String>,
+    },
+    /// A default, alias target, or caller selection names no compiled profile.
     UnknownProfile {
-        /// Stores the unresolved identity or alias.
+        /// Stores the unresolved selector.
         identity: String,
-        /// Stores the compiled profile identities for diagnostics.
+        /// Stores the selectable profile identities.
         available: Vec<String>,
     },
     /// An alias conflicts with a profile identity or another alias.
@@ -50,20 +75,41 @@ pub enum HarnessError {
         /// Stores the conflicting alias.
         alias: String,
     },
+    /// The workspace or one provider could not initialize for a session.
+    SessionSetup(ToolSetupError),
 }
 
 impl fmt::Display for HarnessError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Workspace(error) => write!(formatter, "workspace setup failed: {error}"),
-            Self::DuplicateTool { name } => write!(formatter, "duplicate compiled tool {name}"),
+            Self::EmptyToolId => formatter.write_str("internal tool IDs cannot be empty"),
+            Self::DuplicateTool { tool } => {
+                write!(formatter, "duplicate internal tool {}", tool.as_str())
+            }
+            Self::InvalidContract { tool } => write!(
+                formatter,
+                "internal tool {} has a non-object parameter schema",
+                tool.as_str()
+            ),
+            Self::EmptyProfileIdentity => formatter.write_str("profile identity cannot be empty"),
+            Self::EmptySystemPrompt { identity } => {
+                write!(formatter, "profile {identity} has an empty system prompt")
+            }
+            Self::EmptyProfile { identity } => {
+                write!(formatter, "profile {identity} has no presentation bindings")
+            }
             Self::Profile { identity, source } => {
                 write!(formatter, "profile {identity} is invalid: {source}")
             }
             Self::DuplicateProfile { identity } => {
-                write!(formatter, "duplicate compiled profile {identity}")
+                write!(formatter, "duplicate profile {identity}")
             }
-            Self::MissingDefaultProfile => formatter.write_str("harness has no default profile"),
+            Self::NoProfiles => formatter.write_str("harness has no model profiles"),
+            Self::ProfileRequired { available } => write!(
+                formatter,
+                "--profile is required; compiled profiles are {}",
+                available.join(", ")
+            ),
             Self::UnknownProfile {
                 identity,
                 available,
@@ -73,8 +119,9 @@ impl fmt::Display for HarnessError {
                 available.join(", ")
             ),
             Self::DuplicateProfileAlias { alias } => {
-                write!(formatter, "duplicate compiled profile alias {alias}")
+                write!(formatter, "duplicate profile alias {alias}")
             }
+            Self::SessionSetup(error) => write!(formatter, "tool session setup failed: {error}"),
         }
     }
 }
@@ -82,37 +129,66 @@ impl fmt::Display for HarnessError {
 impl Error for HarnessError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Workspace(error) => Some(error),
             Self::Profile { source, .. } => Some(source),
-            Self::DuplicateTool { .. }
-            | Self::DuplicateProfile { .. }
-            | Self::MissingDefaultProfile
-            | Self::UnknownProfile { .. }
-            | Self::DuplicateProfileAlias { .. } => None,
+            Self::SessionSetup(source) => Some(source),
+            _ => None,
         }
     }
 }
 
-enum PendingProfile {
-    Config(ModelProfileConfig),
-    Resolved(ModelProfile),
+struct FunctionProvider<F> {
+    function: F,
+    contract: ToolContract,
 }
 
-/// Builds one statically configured [`Harness`].
+impl<F> ToolProvider for FunctionProvider<F>
+where
+    F: Function,
+{
+    fn contracts(&self) -> Vec<ToolContract> {
+        vec![self.contract.clone()]
+    }
+
+    fn start(&self, context: &SessionContext) -> Result<Box<dyn ToolExecutor>, ToolSetupError> {
+        Ok(Box::new(SingleFunctionExecutor {
+            tool: self.contract.id().clone(),
+            executor: self.function.start(context)?,
+        }))
+    }
+}
+
+struct SingleFunctionExecutor {
+    tool: ToolId,
+    executor: Box<dyn FunctionExecutor>,
+}
+
+impl ToolExecutor for SingleFunctionExecutor {
+    fn execute(&mut self, invocation: ToolInvocation) -> ToolOutcome {
+        if invocation.tool() != &self.tool {
+            return ToolOutcome::error(
+                ToolErrorCode::UnknownTool,
+                format!(
+                    "function executor does not own {}",
+                    invocation.tool().as_str()
+                ),
+            );
+        }
+        let (_tool, arguments) = invocation.into_parts();
+        self.executor.execute(arguments)
+    }
+}
+
+/// Builds one reusable, workspace-independent [`Harness`].
 pub struct HarnessBuilder {
-    root: PathBuf,
-    include_builtin_tools: bool,
     providers: Vec<Box<dyn ToolProvider>>,
-    profiles: Vec<PendingProfile>,
+    profiles: Vec<ModelProfile>,
     aliases: Vec<(String, String)>,
     default_profile: Option<String>,
 }
 
 impl HarnessBuilder {
-    fn new(root: impl AsRef<Path>) -> Self {
+    fn new() -> Self {
         Self {
-            root: root.as_ref().to_path_buf(),
-            include_builtin_tools: false,
             providers: Vec::new(),
             profiles: Vec::new(),
             aliases: Vec::new(),
@@ -120,112 +196,115 @@ impl HarnessBuilder {
         }
     }
 
-    /// Includes the built-in Pi and Claude-compatible filesystem functions.
+    /// Adds a provider of one or more canonical capabilities.
     #[must_use]
-    pub const fn with_builtin_tools(mut self) -> Self {
-        self.include_builtin_tools = true;
-        self
-    }
-
-    /// Adds a compiled provider of one or more functions.
-    #[must_use]
-    pub fn tool_provider(mut self, provider: impl ToolProvider + 'static) -> Self {
+    pub fn provider(mut self, provider: impl ToolProvider + 'static) -> Self {
         self.providers.push(Box::new(provider));
         self
     }
 
-    /// Adds a profile definition to resolve against all compiled providers.
+    /// Adds one canonical function, automatically adapting it to a provider.
     #[must_use]
-    pub fn profile(mut self, profile: ModelProfileConfig) -> Self {
-        self.profiles.push(PendingProfile::Config(profile));
+    pub fn function(mut self, function: impl Function + 'static) -> Self {
+        let contract = function.contract();
+        self.providers
+            .push(Box::new(FunctionProvider { function, contract }));
         self
     }
 
-    /// Adds an already-resolved profile, primarily for packaged built-ins.
+    /// Registers one authored profile.
     #[must_use]
-    pub fn resolved_profile(mut self, profile: ModelProfile) -> Self {
-        self.profiles.push(PendingProfile::Resolved(profile));
+    pub fn profile(mut self, profile: ModelProfile) -> Self {
+        self.profiles.push(profile);
         self
     }
 
-    /// Adds a backwards-compatible name for one compiled profile identity.
+    /// Registers a profile and selects it when the CLI omits `--profile`.
+    #[must_use]
+    pub fn default_profile(mut self, profile: ModelProfile) -> Self {
+        self.default_profile = Some(profile.identity().as_str().to_owned());
+        self.profiles.push(profile);
+        self
+    }
+
+    /// Adds a backwards-compatible selector for one profile identity.
     #[must_use]
     pub fn profile_alias(mut self, alias: impl Into<String>, profile: impl Into<String>) -> Self {
         self.aliases.push((alias.into(), profile.into()));
         self
     }
 
-    /// Selects the profile used when the CLI omits `--profile`.
-    #[must_use]
-    pub fn default_profile(mut self, identity: impl Into<String>) -> Self {
-        self.default_profile = Some(identity.into());
-        self
-    }
-
-    /// Validates and resolves all compiled tools, profiles, aliases, and defaults.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for an invalid workspace, duplicate registrations,
-    /// unresolved profile tools, or an invalid default or alias target.
-    pub fn build(mut self) -> Result<Harness, HarnessError> {
-        let root = fs::canonicalize(&self.root).map_err(HarnessError::Workspace)?;
-        if !fs::metadata(&root)
-            .map_err(HarnessError::Workspace)?
-            .is_dir()
-        {
-            return Err(HarnessError::Workspace(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "workspace root is not a directory",
-            )));
-        }
-        if self.include_builtin_tools {
-            let tools = FilesystemCodingTools::new(&root).map_err(HarnessError::Workspace)?;
-            self.providers.insert(0, Box::new(tools));
+    /// Validates all internal contracts, profiles, aliases, and default semantics.
+    pub fn build(self) -> Result<Harness, HarnessError> {
+        let mut registered_tools = BTreeSet::new();
+        let mut provider_tools = Vec::with_capacity(self.providers.len());
+        for provider in &self.providers {
+            let mut owned = Vec::new();
+            for contract in provider.contracts() {
+                if contract.id().as_str().trim().is_empty() {
+                    return Err(HarnessError::EmptyToolId);
+                }
+                if !contract.canonical_parameters().is_object() {
+                    return Err(HarnessError::InvalidContract {
+                        tool: contract.id().clone(),
+                    });
+                }
+                if !registered_tools.insert(contract.id().clone()) {
+                    return Err(HarnessError::DuplicateTool {
+                        tool: contract.id().clone(),
+                    });
+                }
+                owned.push(contract.id().clone());
+            }
+            provider_tools.push(owned);
         }
 
-        let tools = ToolRouter::new(root, self.providers)?;
         let mut profiles = BTreeMap::new();
-        for pending in self.profiles {
-            let profile = match pending {
-                PendingProfile::Config(config) => {
-                    let identity = config.identity().as_str().to_owned();
-                    config
-                        .resolve(tools.definitions())
-                        .map_err(|source| HarnessError::Profile { identity, source })?
-                }
-                PendingProfile::Resolved(profile) => {
-                    for name in profile.tool_names() {
-                        if !tools.has_tool(name) {
-                            return Err(HarnessError::Profile {
-                                identity: profile.identity().as_str().to_owned(),
-                                source: ModelProfileError::UnsupportedTool {
-                                    name: name.to_owned(),
-                                },
-                            });
-                        }
-                    }
-                    profile
-                }
-            };
+        for profile in self.profiles {
             let identity = profile.identity().as_str().to_owned();
-            if profiles.insert(identity.clone(), profile).is_some() {
+            if identity.trim().is_empty() {
+                return Err(HarnessError::EmptyProfileIdentity);
+            }
+            if profile.base_system_prompt().trim().is_empty() {
+                return Err(HarnessError::EmptySystemPrompt { identity });
+            }
+            if profile.bindings().is_empty() {
+                return Err(HarnessError::EmptyProfile { identity });
+            }
+            let surface =
+                ModelSurface::compile(profile.bindings(), &registered_tools).map_err(|source| {
+                    HarnessError::Profile {
+                        identity: identity.clone(),
+                        source,
+                    }
+                })?;
+            if profiles
+                .insert(identity.clone(), CompiledProfile { profile, surface })
+                .is_some()
+            {
                 return Err(HarnessError::DuplicateProfile { identity });
             }
         }
+        if profiles.is_empty() {
+            return Err(HarnessError::NoProfiles);
+        }
         let available = profiles.keys().cloned().collect::<Vec<_>>();
-        let Some(default_profile) = self.default_profile else {
-            return Err(HarnessError::MissingDefaultProfile);
-        };
-        if !profiles.contains_key(&default_profile) {
+        let default_profile = self.default_profile.or_else(|| {
+            (profiles.len() == 1).then(|| profiles.keys().next().expect("one profile").clone())
+        });
+        if let Some(default) = &default_profile
+            && !profiles.contains_key(default)
+        {
             return Err(HarnessError::UnknownProfile {
-                identity: default_profile,
+                identity: default.clone(),
                 available,
             });
         }
+
         let mut aliases = BTreeMap::new();
         for (alias, target) in self.aliases {
-            if profiles.contains_key(&alias)
+            if alias.trim().is_empty()
+                || profiles.contains_key(&alias)
                 || aliases.insert(alias.clone(), target.clone()).is_some()
             {
                 return Err(HarnessError::DuplicateProfileAlias { alias });
@@ -237,8 +316,10 @@ impl HarnessBuilder {
                 });
             }
         }
+
         Ok(Harness {
-            tools,
+            providers: self.providers,
+            provider_tools,
             profiles,
             aliases,
             default_profile,
@@ -246,35 +327,35 @@ impl HarnessBuilder {
     }
 }
 
-/// A validated runtime composed from statically compiled tools and profiles.
+struct CompiledProfile {
+    profile: ModelProfile,
+    surface: ModelSurface,
+}
+
+/// A validated, reusable runtime composed from static providers and profiles.
 pub struct Harness {
-    tools: ToolRouter,
-    profiles: BTreeMap<String, ModelProfile>,
+    providers: Vec<Box<dyn ToolProvider>>,
+    provider_tools: Vec<Vec<ToolId>>,
+    profiles: BTreeMap<String, CompiledProfile>,
     aliases: BTreeMap<String, String>,
-    default_profile: String,
+    default_profile: Option<String>,
 }
 
 impl Harness {
-    /// Starts a harness builder for one workspace root.
+    /// Starts a workspace-independent harness builder.
     #[must_use]
-    pub fn builder(root: impl AsRef<Path>) -> HarnessBuilder {
-        HarnessBuilder::new(root)
+    pub fn builder() -> HarnessBuilder {
+        HarnessBuilder::new()
     }
 
     /// Builds the packaged Pi-default harness used by the repository binary.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the workspace cannot be opened or a packaged
-    /// invariant is invalid.
-    pub fn builtin(root: impl AsRef<Path>) -> Result<Self, HarnessError> {
-        Self::builder(root)
-            .with_builtin_tools()
-            .resolved_profile(ModelProfile::pi())
-            .resolved_profile(ModelProfile::claude_code())
-            .resolved_profile(ModelProfile::shell_command())
+    pub fn builtin() -> Result<Self, HarnessError> {
+        Self::builder()
+            .provider(FilesystemTools)
+            .default_profile(ModelProfile::pi())
+            .profile(ModelProfile::claude_code())
+            .profile(ModelProfile::shell_command())
             .profile_alias("hybrid-typed-shell", "shell-command")
-            .default_profile("pi")
             .build()
     }
 
@@ -283,10 +364,10 @@ impl Harness {
         self.profiles.keys().map(String::as_str)
     }
 
-    /// Returns the profile selected when `--profile` is omitted.
+    /// Returns the profile selected when `--profile` is omitted, if configured.
     #[must_use]
-    pub fn default_profile(&self) -> &str {
-        &self.default_profile
+    pub fn default_profile(&self) -> Option<&str> {
+        self.default_profile.as_deref()
     }
 
     pub(crate) fn profile_selectors(&self) -> impl Iterator<Item = &str> {
@@ -302,172 +383,144 @@ impl Harness {
         crate::run_coding_cli_with(self)
     }
 
-    pub(crate) fn into_session(
-        self,
+    /// Creates a workspace-bound session using a profile identity or harness default.
+    pub fn session(
+        &self,
+        root: impl AsRef<Path>,
         requested: Option<&str>,
-    ) -> Result<(ToolRouter, ModelProfile), HarnessError> {
-        let requested = requested.unwrap_or(&self.default_profile);
+    ) -> Result<HarnessSession, HarnessError> {
+        let (tools, profile, surface) = self.start_session(root, requested)?;
+        Ok(HarnessSession {
+            tools: SessionTools(tools),
+            profile,
+            surface,
+        })
+    }
+
+    pub(crate) fn start_session(
+        &self,
+        root: impl AsRef<Path>,
+        requested: Option<&str>,
+    ) -> Result<(ToolRouter, ModelProfile, ModelSurface), HarnessError> {
+        let identity = self.resolve_profile(requested)?;
+        let compiled = self.profiles.get(identity).expect("resolved profile");
+        let context = SessionContext::new(root).map_err(HarnessError::SessionSetup)?;
+        let mut executors = Vec::with_capacity(self.providers.len());
+        for provider in &self.providers {
+            executors.push(
+                provider
+                    .start(&context)
+                    .map_err(HarnessError::SessionSetup)?,
+            );
+        }
+        let mut routes = BTreeMap::new();
+        for (provider_index, tools) in self.provider_tools.iter().enumerate() {
+            for tool in tools {
+                routes.insert(tool.clone(), provider_index);
+            }
+        }
+        Ok((
+            ToolRouter {
+                root: context.workspace_root().to_path_buf(),
+                executors,
+                routes,
+            },
+            compiled.profile.clone(),
+            compiled.surface.clone(),
+        ))
+    }
+
+    fn resolve_profile<'a>(&'a self, requested: Option<&'a str>) -> Result<&'a str, HarnessError> {
+        let requested =
+            match requested {
+                Some(requested) => requested,
+                None => self.default_profile.as_deref().ok_or_else(|| {
+                    HarnessError::ProfileRequired {
+                        available: self.profiles.keys().cloned().collect(),
+                    }
+                })?,
+            };
         let identity = self
             .aliases
             .get(requested)
             .map_or(requested, String::as_str);
-        let Some(profile) = self.profiles.get(identity).cloned() else {
+        if !self.profiles.contains_key(identity) {
             return Err(HarnessError::UnknownProfile {
                 identity: requested.to_owned(),
                 available: self.profiles.keys().cloned().collect(),
             });
-        };
-        Ok((self.tools, profile))
+        }
+        Ok(identity)
     }
 }
 
-/// Routes calls to the provider that registered each function name.
+/// A validated workspace-bound session ready to attach to a conversation model.
+pub struct HarnessSession {
+    tools: SessionTools,
+    profile: ModelProfile,
+    surface: ModelSurface,
+}
+
+impl HarnessSession {
+    /// Creates a coding agent using this session's executor, profile, and workspace.
+    pub fn into_agent<M>(
+        self,
+        model: M,
+        task: impl Into<String>,
+    ) -> Result<CodingAgent<M, SessionTools>, ConversationError>
+    where
+        M: ConversationModel,
+    {
+        let root = self.tools.0.root().to_path_buf();
+        CodingAgent::from_session(model, self.tools, task, self.profile, self.surface, &root)
+    }
+
+    /// Returns the selected authored profile.
+    #[must_use]
+    pub const fn profile(&self) -> &ModelProfile {
+        &self.profile
+    }
+
+    /// Returns the canonical workspace root.
+    #[must_use]
+    pub fn workspace_root(&self) -> &Path {
+        self.tools.0.root()
+    }
+}
+
+/// Opaque workspace-bound executor used by agents created from a harness session.
+pub struct SessionTools(ToolRouter);
+
+impl ToolExecutor for SessionTools {
+    fn execute(&mut self, invocation: ToolInvocation) -> ToolOutcome {
+        self.0.execute(invocation)
+    }
+}
+
+/// Routes canonical invocations to workspace-bound provider executors.
 pub(crate) struct ToolRouter {
     root: PathBuf,
-    providers: Vec<Box<dyn ToolProvider>>,
-    routes: BTreeMap<String, usize>,
-    definitions: Vec<ModelToolDefinition>,
+    executors: Vec<Box<dyn ToolExecutor>>,
+    routes: BTreeMap<ToolId, usize>,
 }
 
 impl ToolRouter {
-    fn new(root: PathBuf, providers: Vec<Box<dyn ToolProvider>>) -> Result<Self, HarnessError> {
-        let mut routes = BTreeMap::new();
-        let mut definitions = Vec::new();
-        for (provider_index, provider) in providers.iter().enumerate() {
-            for definition in provider.definitions() {
-                let name = definition.name().to_owned();
-                if routes.insert(name.clone(), provider_index).is_some() {
-                    return Err(HarnessError::DuplicateTool { name });
-                }
-                definitions.push(definition);
-            }
-        }
-        Ok(Self {
-            root,
-            providers,
-            routes,
-            definitions,
-        })
-    }
-
-    fn definitions(&self) -> &[ModelToolDefinition] {
-        &self.definitions
-    }
-
-    fn has_tool(&self, name: &str) -> bool {
-        self.routes.contains_key(name)
-    }
-}
-
-impl CodingToolExecutor for ToolRouter {
-    fn root(&self) -> &Path {
+    pub(crate) fn root(&self) -> &Path {
         &self.root
     }
-
-    fn execute(&mut self, call: &ToolCall) -> ToolExecution {
-        let Some(provider_index) = self.routes.get(call.name()).copied() else {
-            return ToolExecution::error(
-                ToolErrorCode::UnknownTool,
-                format!("no compiled provider owns tool {}", call.name()),
-            );
-        };
-        self.providers[provider_index].execute(call)
-    }
 }
 
-#[cfg(test)]
-mod tests {
-    use tempfile::TempDir;
-
-    use super::*;
-    use crate::model_profile::ProfileIdentity;
-
-    struct EchoTools;
-
-    impl ToolProvider for EchoTools {
-        fn definitions(&self) -> Vec<ModelToolDefinition> {
-            vec![ModelToolDefinition::new(
-                "echo",
-                "Return one value.",
-                serde_json::json!({
-                    "type": "object",
-                    "properties": {"value": {"type": "string"}},
-                    "required": ["value"],
-                    "additionalProperties": false
-                }),
-            )]
-        }
-
-        fn execute(&mut self, call: &ToolCall) -> ToolExecution {
-            let value = serde_json::from_str::<serde_json::Value>(call.arguments_json())
-                .ok()
-                .and_then(|arguments| arguments["value"].as_str().map(str::to_owned));
-            value.map_or_else(
-                || ToolExecution::error(ToolErrorCode::InvalidArguments, "value is required"),
-                ToolExecution::success,
-            )
-        }
-    }
-
-    fn echo_profile() -> ModelProfileConfig {
-        ModelProfileConfig::new(
-            crate::model_profile::ProfileIdentity::new("echo-agent"),
-            ["echo"],
-            "Use echo when requested.",
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn custom_provider_and_profile_resolve_and_route() {
-        let workspace = TempDir::new().unwrap();
-        let harness = Harness::builder(workspace.path())
-            .tool_provider(EchoTools)
-            .profile(echo_profile())
-            .default_profile("echo-agent")
-            .build()
-            .unwrap();
-
-        assert_eq!(harness.profile_names().collect::<Vec<_>>(), ["echo-agent"]);
-        let (mut tools, profile) = harness.into_session(None).unwrap();
-        assert_eq!(profile.tool_names().collect::<Vec<_>>(), ["echo"]);
-        let result = CodingToolExecutor::execute(
-            &mut tools,
-            &ToolCall::new("call_1", "echo", r#"{"value":"hello"}"#),
-        );
-        assert_eq!(result.content(), "hello");
-        assert!(!result.is_error());
-    }
-
-    #[test]
-    fn harness_validation_rejects_unknown_profile_tools_and_duplicate_providers() {
-        let workspace = TempDir::new().unwrap();
-        let missing = ModelProfileConfig::new(
-            ProfileIdentity::new("missing"),
-            ["not_compiled"],
-            "Try a missing function.",
-        )
-        .unwrap();
-        assert!(matches!(
-            Harness::builder(workspace.path())
-                .tool_provider(EchoTools)
-                .profile(missing)
-                .default_profile("missing")
-                .build(),
-            Err(HarnessError::Profile {
-                source: ModelProfileError::UnsupportedTool { .. },
-                ..
-            })
-        ));
-
-        assert!(matches!(
-            Harness::builder(workspace.path())
-                .tool_provider(EchoTools)
-                .tool_provider(EchoTools)
-                .profile(echo_profile())
-                .default_profile("echo-agent")
-                .build(),
-            Err(HarnessError::DuplicateTool { name }) if name == "echo"
-        ));
+impl ToolExecutor for ToolRouter {
+    fn execute(&mut self, invocation: ToolInvocation) -> ToolOutcome {
+        let Some(provider_index) = self.routes.get(invocation.tool()).copied() else {
+            return ToolOutcome::error(
+                ToolErrorCode::UnknownTool,
+                format!(
+                    "no provider owns internal tool {}",
+                    invocation.tool().as_str()
+                ),
+            );
+        };
+        self.executors[provider_index].execute(invocation)
     }
 }

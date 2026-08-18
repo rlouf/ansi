@@ -1,166 +1,24 @@
-//! Defines model-facing coding profiles independently of provider model names.
+//! Defines authored model profiles and their presentation bindings.
 
-use std::collections::BTreeSet;
-use std::error::Error;
-use std::fmt;
 use std::path::Path;
 
 use clap::ValueEnum;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::coding_tools::{FilesystemCodingTools, PI_CODING_TOOL_NAMES};
-use crate::conversation::ToolCall;
+use crate::coding_tools::{
+    FS_EDIT_TOOL_ID, FS_GLOB_TOOL_ID, FS_READ_TOOL_ID, FS_SEARCH_TOOL_ID, FS_WRITE_TOOL_ID,
+    FilesystemCodingTools, PROCESS_BASH_TOOL_ID,
+};
 use crate::model::ModelToolDefinition;
-use crate::shell_command::{ShellCommandAction, ShellCommandCodec, ShellCommandError};
+use crate::presentation::{
+    CommandCodec, CommandTool, CommandTrigger, PresentationError, StructuredTool, ToolBinding,
+    ToolPresentation,
+};
+use crate::shell_command::{ShellCommandAction, ShellCommandCodec};
+use crate::tool::ToolId;
 
-/// The internal correlation name used for assistant-authored shell-command text.
-pub(crate) const SHELL_COMMAND_CALL_NAME: &str = "shell_command";
-
-/// Identifies one current coding action independently of its presentation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ActionKind {
-    /// Reads one file.
-    Read,
-    /// Searches workspace paths or contents.
-    Search,
-    /// Performs exact file mutation.
-    Edit,
-    /// Creates or completely rewrites a file.
-    Write,
-    /// Runs a general shell command.
-    Bash,
-}
-
-/// Identifies one model-facing representation of a current coding action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolPresentation {
-    /// Uses a provider-native function call with JSON Schema arguments.
-    StructuredCall,
-    /// Uses one familiar command from a constrained shell-like language.
-    ShellCommand,
-}
-
-/// Reports an action/presentation pairing without an implemented codec.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActionSurfaceError {
-    kind: ActionKind,
-    presentation: ToolPresentation,
-}
-
-impl fmt::Display for ActionSurfaceError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{:?} cannot use {:?}: no codec is implemented",
-            self.kind, self.presentation
-        )
-    }
-}
-
-impl Error for ActionSurfaceError {}
-
-impl ActionSurfaceError {
-    /// Returns the action whose requested presentation is unsupported.
-    #[must_use]
-    pub const fn kind(&self) -> ActionKind {
-        self.kind
-    }
-
-    /// Returns the unsupported presentation requested for the action.
-    #[must_use]
-    pub const fn presentation(&self) -> ToolPresentation {
-        self.presentation
-    }
-}
-
-/// Stores the resolved presentation of every current coding action.
-///
-/// Explicit fields preserve exhaustive compiler pressure when a new action is
-/// added. Construction rejects presentation choices without an implemented
-/// codec rather than silently falling back to structured calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct ActionSurface {
-    read: ToolPresentation,
-    search: ToolPresentation,
-    edit: ToolPresentation,
-    write: ToolPresentation,
-    bash: ToolPresentation,
-}
-
-impl ActionSurface {
-    /// Returns a surface using provider-native structured calls for every action.
-    #[must_use]
-    pub const fn structured_calls() -> Self {
-        Self {
-            read: ToolPresentation::StructuredCall,
-            search: ToolPresentation::StructuredCall,
-            edit: ToolPresentation::StructuredCall,
-            write: ToolPresentation::StructuredCall,
-            bash: ToolPresentation::StructuredCall,
-        }
-    }
-
-    /// Returns the familiar-command preset for reads and searches.
-    #[must_use]
-    pub const fn familiar_shell_commands() -> Self {
-        Self {
-            read: ToolPresentation::ShellCommand,
-            search: ToolPresentation::ShellCommand,
-            edit: ToolPresentation::StructuredCall,
-            write: ToolPresentation::StructuredCall,
-            bash: ToolPresentation::StructuredCall,
-        }
-    }
-
-    /// Replaces one action's presentation after verifying codec support.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the requested action/presentation pairing has no
-    /// implementation. Currently only reads and searches support shell commands.
-    pub fn with_presentation(
-        mut self,
-        kind: ActionKind,
-        presentation: ToolPresentation,
-    ) -> Result<Self, ActionSurfaceError> {
-        if presentation == ToolPresentation::ShellCommand
-            && !matches!(kind, ActionKind::Read | ActionKind::Search)
-        {
-            return Err(ActionSurfaceError { kind, presentation });
-        }
-        match kind {
-            ActionKind::Read => self.read = presentation,
-            ActionKind::Search => self.search = presentation,
-            ActionKind::Edit => self.edit = presentation,
-            ActionKind::Write => self.write = presentation,
-            ActionKind::Bash => self.bash = presentation,
-        }
-        Ok(self)
-    }
-
-    /// Returns the resolved presentation for one current action kind.
-    #[must_use]
-    pub const fn presentation_for(self, kind: ActionKind) -> ToolPresentation {
-        match kind {
-            ActionKind::Read => self.read,
-            ActionKind::Search => self.search,
-            ActionKind::Edit => self.edit,
-            ActionKind::Write => self.write,
-            ActionKind::Bash => self.bash,
-        }
-    }
-}
-
-impl Default for ActionSurface {
-    fn default() -> Self {
-        Self::structured_calls()
-    }
-}
-
-/// Identifies a resolved model-facing profile independently of provider model names.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Identifies a model-facing profile independently of provider model names.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ProfileIdentity(String);
 
@@ -178,235 +36,48 @@ impl ProfileIdentity {
     }
 }
 
-/// Reports why a user-defined model profile could not be resolved.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ModelProfileError {
-    /// The stable identity was empty or whitespace-only.
-    EmptyIdentity,
-    /// The profile system prompt was empty or whitespace-only.
-    EmptySystemPrompt,
-    /// The profile did not select any executable tools.
-    EmptyToolSet,
-    /// A requested tool has no implementation in this harness.
-    UnsupportedTool {
-        /// Stores the unrecognized provider-visible name.
-        name: String,
-    },
-    /// A provider-visible tool name appeared more than once.
-    DuplicateTool {
-        /// Stores the duplicated provider-visible name.
-        name: String,
-    },
-}
-
-impl fmt::Display for ModelProfileError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyIdentity => formatter.write_str("profile identity cannot be empty"),
-            Self::EmptySystemPrompt => formatter.write_str("profile system prompt cannot be empty"),
-            Self::EmptyToolSet => formatter.write_str("profile must expose at least one tool"),
-            Self::UnsupportedTool { name } => write!(formatter, "unsupported profile tool {name}"),
-            Self::DuplicateTool { name } => write!(formatter, "duplicate profile tool {name}"),
-        }
+impl From<&str> for ProfileIdentity {
+    fn from(value: &str) -> Self {
+        Self::new(value)
     }
 }
 
-impl Error for ModelProfileError {}
-
-/// Defines a profile before its tool names are resolved against a harness.
-///
-/// This is the form user packages compile into a [`crate::Harness`]. Resolution
-/// verifies that every selected name has a registered implementation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ModelProfileConfig {
-    identity: ProfileIdentity,
-    tool_names: Vec<String>,
-    system_prompt: String,
-    action_surface: ActionSurface,
-}
-
-impl ModelProfileConfig {
-    /// Defines a profile using ordered provider-visible tool names.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for a blank identity or prompt, an empty tool set, or
-    /// duplicate tool names. Tool availability is checked when resolved.
-    pub fn new<I, S>(
-        identity: ProfileIdentity,
-        tool_names: I,
-        system_prompt: impl Into<String>,
-    ) -> Result<Self, ModelProfileError>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        if identity.as_str().trim().is_empty() {
-            return Err(ModelProfileError::EmptyIdentity);
-        }
-        let system_prompt = system_prompt.into();
-        if system_prompt.trim().is_empty() {
-            return Err(ModelProfileError::EmptySystemPrompt);
-        }
-        let mut seen = BTreeSet::new();
-        let mut resolved_names = Vec::new();
-        for requested in tool_names {
-            let name = requested.as_ref();
-            if !seen.insert(name.to_owned()) {
-                return Err(ModelProfileError::DuplicateTool {
-                    name: name.to_owned(),
-                });
-            }
-            resolved_names.push(name.to_owned());
-        }
-        if resolved_names.is_empty() {
-            return Err(ModelProfileError::EmptyToolSet);
-        }
-        Ok(Self {
-            identity,
-            tool_names: resolved_names,
-            system_prompt,
-            action_surface: ActionSurface::structured_calls(),
-        })
-    }
-
-    /// Replaces the action presentation selected by this profile definition.
-    #[must_use]
-    pub const fn with_action_surface(mut self, action_surface: ActionSurface) -> Self {
-        self.action_surface = action_surface;
-        self
-    }
-
-    /// Returns this definition's stable identity.
-    #[must_use]
-    pub const fn identity(&self) -> &ProfileIdentity {
-        &self.identity
-    }
-
-    /// Resolves this definition against compiled provider tool definitions.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when any selected name lacks an implementation.
-    pub fn resolve(
-        self,
-        supported: &[ModelToolDefinition],
-    ) -> Result<ModelProfile, ModelProfileError> {
-        let mut tool_definitions = Vec::with_capacity(self.tool_names.len());
-        for name in self.tool_names {
-            let Some(definition) = supported
-                .iter()
-                .find(|definition| definition.name() == name)
-            else {
-                return Err(ModelProfileError::UnsupportedTool { name });
-            };
-            tool_definitions.push(definition.clone());
-        }
-        Ok(ModelProfile {
-            identity: self.identity,
-            tool_definitions,
-            system_prompt: self.system_prompt,
-            action_surface: self.action_surface,
-        })
+impl From<String> for ProfileIdentity {
+    fn from(value: String) -> Self {
+        Self::new(value)
     }
 }
 
-/// Identifies one built-in model-facing profile for programmatic resolution.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
-pub enum BuiltinModelProfile {
-    /// Pi's minimal default surface: read, bash, edit, and write.
-    #[default]
-    Pi,
-    /// The core local Claude Code surface: Read, Write, Edit, Glob, Grep, and Bash.
-    ClaudeCode,
-    /// Constrained `cat`/`rg` commands with structured mutation and Bash calls.
-    #[value(alias = "hybrid-typed-shell")]
-    ShellCommand,
-}
-
-impl BuiltinModelProfile {
-    /// Resolves this packaged selection into a complete profile.
-    #[must_use]
-    pub fn resolve(self) -> ModelProfile {
-        match self {
-            Self::Pi => ModelProfile::pi(),
-            Self::ClaudeCode => ModelProfile::claude_code(),
-            Self::ShellCommand => ModelProfile::shell_command(),
-        }
-    }
-}
-
-/// A resolved prompt and executable provider-tool allowlist for one agent session.
-///
-/// Use [`Self::pi`], [`Self::claude_code`], or [`Self::shell_command`] for
-/// packaged behavior. Embedders can use [`Self::new`] to define their own
-/// identity, prompt, tool ordering, and [`ActionSurface`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// An authored prompt and ordered set of model-to-capability bindings.
+#[derive(Debug, Clone)]
 pub struct ModelProfile {
     identity: ProfileIdentity,
-    tool_definitions: Vec<ModelToolDefinition>,
     system_prompt: String,
-    action_surface: ActionSurface,
+    bindings: Vec<ToolBinding>,
 }
 
 impl ModelProfile {
-    /// Resolves a user-defined profile from supported provider-visible tool names.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for blank identity or prompt values, an empty tool set,
-    /// duplicate names, or names not implemented by this harness.
-    pub fn new<I, S>(
-        identity: ProfileIdentity,
-        tool_names: I,
-        system_prompt: impl Into<String>,
-    ) -> Result<Self, ModelProfileError>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let supported = supported_tool_definitions();
-        ModelProfileConfig::new(identity, tool_names, system_prompt)?.resolve(&supported)
+    /// Creates an authored profile. The harness validates it during `build()`.
+    #[must_use]
+    pub fn new(identity: impl Into<ProfileIdentity>, system_prompt: impl Into<String>) -> Self {
+        Self {
+            identity: identity.into(),
+            system_prompt: system_prompt.into(),
+            bindings: Vec::new(),
+        }
     }
 
-    /// Returns the packaged Pi profile used by default.
+    /// Adds one model presentation of an internal capability.
     #[must_use]
-    pub fn pi() -> Self {
-        Self::new(
-            ProfileIdentity::new("pi"),
-            PI_CODING_TOOL_NAMES,
-            "You are an expert coding assistant operating inside a Pi-style coding agent harness. Use read to examine files, bash to run commands and search the workspace, edit for precise changes to existing files, and write for new files or complete rewrites. Read an existing file before editing or overwriting it. Keep working until the task is complete, then finish with an ordinary assistant response containing a concise summary and the checks you ran.",
-        )
-        .expect("the built-in Pi profile must remain valid")
+    pub fn bind(mut self, presentation: impl ToolPresentation + 'static) -> Self {
+        self.bindings.push(ToolBinding::new(presentation));
+        self
     }
 
-    /// Returns the packaged Claude Code compatibility profile.
+    /// Adds an already type-erased presentation binding.
     #[must_use]
-    pub fn claude_code() -> Self {
-        Self::new(
-            ProfileIdentity::new("claude-code"),
-            ["Read", "Write", "Edit", "Glob", "Grep", "Bash"],
-            "You are an expert coding assistant. Help the user by reading files, searching code, running commands, and editing or writing files. Use the available tools when needed. Run tests and other checks through Bash. Keep working until the task is complete, then finish with an ordinary assistant response containing a concise summary and the checks you ran.",
-        )
-        .expect("the built-in Claude Code profile must remain valid")
-    }
-
-    /// Returns the profile that presents reads and searches as familiar commands.
-    #[must_use]
-    pub fn shell_command() -> Self {
-        Self::new(
-            ProfileIdentity::new("shell-command"),
-            ["Read", "Grep", "Edit", "Write", "Bash"],
-            "You are an expert coding assistant using a constrained shell-command interface for familiar operations. To read a file, respond with exactly one canonical `cat PATH` command and no other text. To search file contents, respond with exactly one canonical `rg QUERY` command and no other text. Use the structured Edit and Write tools for mutations and Bash for general commands, including tests. Do not wrap shell commands in Markdown fences. Any ordinary assistant response without a command or tool call completes the task.",
-        )
-        .expect("the built-in shell-command profile must remain valid")
-        .with_action_surface(ActionSurface::familiar_shell_commands())
-    }
-
-    /// Replaces the action presentation while preserving identity, prompt, and tools.
-    #[must_use]
-    pub const fn with_action_surface(mut self, action_surface: ActionSurface) -> Self {
-        self.action_surface = action_surface;
+    pub fn bind_binding(mut self, binding: ToolBinding) -> Self {
+        self.bindings.push(binding);
         self
     }
 
@@ -416,118 +87,10 @@ impl ModelProfile {
         &self.identity
     }
 
-    /// Returns how this profile presents current coding actions to the model.
+    /// Returns the authored system prompt without workspace context.
     #[must_use]
-    pub const fn action_surface(&self) -> ActionSurface {
-        self.action_surface
-    }
-
-    /// Returns the ordered names exposed to the model by this profile.
-    #[must_use]
-    pub fn tool_names(&self) -> impl ExactSizeIterator<Item = &str> {
-        self.tool_definitions.iter().map(ModelToolDefinition::name)
-    }
-
-    /// Returns the provider definitions exposed by this profile.
-    #[must_use]
-    pub fn tool_definitions(&self) -> &[ModelToolDefinition] {
-        &self.tool_definitions
-    }
-
-    /// Returns only the structured definitions visible in provider requests.
-    #[must_use]
-    pub fn model_tool_definitions(&self) -> Vec<ModelToolDefinition> {
-        self.tool_definitions
-            .iter()
-            .filter(|definition| {
-                tool_action_kind(definition.name()).is_none_or(|kind| {
-                    self.action_surface.presentation_for(kind) == ToolPresentation::StructuredCall
-                })
-            })
-            .cloned()
-            .collect()
-    }
-
-    /// Returns whether this profile authorizes a provider-emitted tool name.
-    #[must_use]
-    pub fn allows_tool(&self, name: &str) -> bool {
-        self.tool_definitions
-            .iter()
-            .any(|definition| definition.name() == name)
-    }
-
-    /// Returns whether a provider-native structured call uses the selected presentation.
-    #[must_use]
-    pub fn allows_structured_tool(&self, name: &str) -> bool {
-        self.allows_tool(name)
-            && tool_action_kind(name).is_none_or(|kind| {
-                self.action_surface.presentation_for(kind) == ToolPresentation::StructuredCall
-            })
-    }
-
-    /// Returns whether assistant text should be interpreted as a shell command.
-    #[must_use]
-    pub fn recognizes_shell_command(&self, text: &str) -> bool {
-        let kind = if starts_with_command(text, "cat") {
-            Some(ActionKind::Read)
-        } else if starts_with_command(text, "rg") {
-            Some(ActionKind::Search)
-        } else {
-            None
-        };
-        kind.is_some_and(|kind| {
-            self.action_surface.presentation_for(kind) == ToolPresentation::ShellCommand
-                && ShellCommandCodec::recognizes(text)
-        })
-    }
-
-    /// Lowers canonical shell-command text into one executable internal tool call.
-    ///
-    /// # Errors
-    ///
-    /// Returns a typed syntax error or an unavailable-action error when this
-    /// profile does not include the decoded implementation.
-    pub fn lower_shell_command(
-        &self,
-        call_id: impl Into<String>,
-        command: &str,
-    ) -> Result<ToolCall, ShellCommandError> {
-        let call_id = call_id.into();
-        match ShellCommandCodec::decode(command)? {
-            ShellCommandAction::Read { .. }
-                if self.action_surface.presentation_for(ActionKind::Read)
-                    != ToolPresentation::ShellCommand =>
-            {
-                Err(ShellCommandError::UnavailableAction { action: "read" })
-            }
-            ShellCommandAction::Read { path } if self.allows_tool("Read") => Ok(ToolCall::new(
-                call_id,
-                "Read",
-                serde_json::json!({"file_path": path}).to_string(),
-            )),
-            ShellCommandAction::Read { path } if self.allows_tool("read") => Ok(ToolCall::new(
-                call_id,
-                "read",
-                serde_json::json!({"path": path}).to_string(),
-            )),
-            ShellCommandAction::Read { .. } => {
-                Err(ShellCommandError::UnavailableAction { action: "read" })
-            }
-            ShellCommandAction::Search { .. }
-                if self.action_surface.presentation_for(ActionKind::Search)
-                    != ToolPresentation::ShellCommand =>
-            {
-                Err(ShellCommandError::UnavailableAction { action: "search" })
-            }
-            ShellCommandAction::Search { query } if self.allows_tool("Grep") => Ok(ToolCall::new(
-                call_id,
-                "Grep",
-                serde_json::json!({"pattern": query, "output_mode": "content"}).to_string(),
-            )),
-            ShellCommandAction::Search { .. } => {
-                Err(ShellCommandError::UnavailableAction { action: "search" })
-            }
-        }
+    pub fn base_system_prompt(&self) -> &str {
+        &self.system_prompt
     }
 
     /// Builds the system prompt for a concrete workspace.
@@ -539,6 +102,52 @@ impl ModelProfile {
             workspace_root.display()
         )
     }
+
+    pub(crate) fn bindings(&self) -> &[ToolBinding] {
+        &self.bindings
+    }
+
+    /// Returns the packaged Pi profile used by default.
+    #[must_use]
+    pub fn pi() -> Self {
+        Self::new(
+            "pi",
+            "You are an expert coding assistant operating inside a Pi-style coding agent harness. Use read to examine files, bash to run commands and search the workspace, edit for precise changes to existing files, and write for new files or complete rewrites. Read an existing file before editing or overwriting it. Keep working until the task is complete, then finish with an ordinary assistant response containing a concise summary and the checks you ran.",
+        )
+        .bind(pi::read())
+        .bind(pi::bash())
+        .bind(pi::edit())
+        .bind(pi::write())
+    }
+
+    /// Returns the packaged Claude Code compatibility profile.
+    #[must_use]
+    pub fn claude_code() -> Self {
+        Self::new(
+            "claude-code",
+            "You are an expert coding assistant. Help the user by reading files, searching code, running commands, and editing or writing files. Use the available tools when needed. Run tests and other checks through Bash. Keep working until the task is complete, then finish with an ordinary assistant response containing a concise summary and the checks you ran.",
+        )
+        .bind(claude::read())
+        .bind(claude::write())
+        .bind(claude::edit())
+        .bind(claude::glob())
+        .bind(claude::grep())
+        .bind(claude::bash())
+    }
+
+    /// Returns the profile that presents reads and searches as constrained commands.
+    #[must_use]
+    pub fn shell_command() -> Self {
+        Self::new(
+            "shell-command",
+            "You are an expert coding assistant using a constrained shell-command interface for familiar operations. To read a file, respond with exactly one canonical `cat PATH` command and no other text. To search file contents, respond with exactly one canonical `rg QUERY` command and no other text. Use the structured Edit and Write tools for mutations and Bash for general commands, including tests. Do not wrap shell commands in Markdown fences. Any ordinary assistant response without a command or tool call completes the task.",
+        )
+        .bind(shell::cat_read())
+        .bind(shell::rg_search())
+        .bind(claude::edit())
+        .bind(claude::write())
+        .bind(claude::bash())
+    }
 }
 
 impl Default for ModelProfile {
@@ -547,26 +156,328 @@ impl Default for ModelProfile {
     }
 }
 
-fn supported_tool_definitions() -> Vec<ModelToolDefinition> {
-    let mut definitions = FilesystemCodingTools::pi_definitions();
-    definitions.extend(FilesystemCodingTools::definitions());
-    definitions
+/// Identifies one packaged model-facing profile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum BuiltinModelProfile {
+    /// Pi's minimal default surface.
+    #[default]
+    Pi,
+    /// The core local Claude Code surface.
+    ClaudeCode,
+    /// Constrained `cat`/`rg` commands with structured mutations and Bash.
+    #[value(alias = "hybrid-typed-shell")]
+    ShellCommand,
 }
 
-fn tool_action_kind(name: &str) -> Option<ActionKind> {
-    match name {
-        "Read" | "read" => Some(ActionKind::Read),
-        "Glob" | "Grep" => Some(ActionKind::Search),
-        "Edit" | "edit" => Some(ActionKind::Edit),
-        "Write" | "write" => Some(ActionKind::Write),
-        "Bash" | "bash" => Some(ActionKind::Bash),
-        _ => None,
+impl BuiltinModelProfile {
+    /// Resolves this packaged selection into a complete authored profile.
+    #[must_use]
+    pub fn resolve(self) -> ModelProfile {
+        match self {
+            Self::Pi => ModelProfile::pi(),
+            Self::ClaudeCode => ModelProfile::claude_code(),
+            Self::ShellCommand => ModelProfile::shell_command(),
+        }
     }
 }
 
-fn starts_with_command(text: &str, command: &str) -> bool {
-    text == command
-        || text
-            .strip_prefix(command)
-            .is_some_and(|rest| rest.chars().next().is_some_and(char::is_whitespace))
+/// Packaged Pi-compatible presentation bindings.
+pub mod pi {
+    use super::*;
+
+    /// Presents canonical file reads as Pi's lowercase `read` function.
+    pub fn read() -> StructuredTool {
+        let definitions = FilesystemCodingTools::pi_definitions();
+        identity(FS_READ_TOOL_ID, definition(&definitions, "read"))
+    }
+
+    /// Presents canonical process execution as Pi's lowercase `bash` function.
+    pub fn bash() -> StructuredTool {
+        let definitions = FilesystemCodingTools::pi_definitions();
+        mapped(PROCESS_BASH_TOOL_ID, &definitions, "bash", pi_bash)
+    }
+
+    /// Presents canonical exact edits as Pi's batched lowercase `edit` function.
+    pub fn edit() -> StructuredTool {
+        let definitions = FilesystemCodingTools::pi_definitions();
+        mapped(FS_EDIT_TOOL_ID, &definitions, "edit", pi_edit)
+    }
+
+    /// Presents canonical file writes as Pi's lowercase `write` function.
+    pub fn write() -> StructuredTool {
+        let definitions = FilesystemCodingTools::pi_definitions();
+        identity(FS_WRITE_TOOL_ID, definition(&definitions, "write"))
+    }
+}
+
+/// Packaged Claude Code-compatible presentation bindings.
+pub mod claude {
+    use super::*;
+
+    /// Presents canonical reads as `Read`.
+    pub fn read() -> StructuredTool {
+        let definitions = FilesystemCodingTools::definitions();
+        mapped(FS_READ_TOOL_ID, &definitions, "Read", claude_read)
+    }
+
+    /// Presents canonical writes as `Write`.
+    pub fn write() -> StructuredTool {
+        let definitions = FilesystemCodingTools::definitions();
+        mapped(FS_WRITE_TOOL_ID, &definitions, "Write", claude_write)
+    }
+
+    /// Presents canonical exact edits as `Edit`.
+    pub fn edit() -> StructuredTool {
+        let definitions = FilesystemCodingTools::definitions();
+        mapped(FS_EDIT_TOOL_ID, &definitions, "Edit", claude_edit)
+    }
+
+    /// Presents canonical globbing as `Glob`.
+    pub fn glob() -> StructuredTool {
+        let definitions = FilesystemCodingTools::definitions();
+        identity(FS_GLOB_TOOL_ID, definition(&definitions, "Glob"))
+    }
+
+    /// Presents canonical content search as `Grep`.
+    pub fn grep() -> StructuredTool {
+        let definitions = FilesystemCodingTools::definitions();
+        mapped(FS_SEARCH_TOOL_ID, &definitions, "Grep", claude_grep)
+    }
+
+    /// Presents canonical process execution as `Bash`.
+    pub fn bash() -> StructuredTool {
+        let definitions = FilesystemCodingTools::definitions();
+        mapped(PROCESS_BASH_TOOL_ID, &definitions, "Bash", claude_bash)
+    }
+}
+
+/// Packaged constrained-command presentation bindings.
+pub mod shell {
+    use super::*;
+
+    /// Presents canonical reads as strict `cat PATH` assistant text.
+    pub fn cat_read() -> impl ToolPresentation {
+        CommandTool::new(
+            ToolId::new(FS_READ_TOOL_ID),
+            CommandTrigger::new("cat"),
+            "shell_command",
+            CatCodec,
+        )
+    }
+
+    /// Presents canonical searches as strict `rg QUERY` assistant text.
+    pub fn rg_search() -> impl ToolPresentation {
+        CommandTool::new(
+            ToolId::new(FS_SEARCH_TOOL_ID),
+            CommandTrigger::new("rg"),
+            "shell_command",
+            RgCodec,
+        )
+    }
+}
+
+fn definition(definitions: &[ModelToolDefinition], name: &str) -> ModelToolDefinition {
+    definitions
+        .iter()
+        .find(|definition| definition.name() == name)
+        .cloned()
+        .unwrap_or_else(|| panic!("missing packaged definition {name}"))
+}
+
+fn identity(target: &str, definition: ModelToolDefinition) -> StructuredTool {
+    StructuredTool::new(ToolId::new(target), definition)
+}
+
+fn mapped(
+    target: &str,
+    definitions: &[ModelToolDefinition],
+    name: &str,
+    decoder: fn(serde_json::Value) -> Result<serde_json::Value, PresentationError>,
+) -> StructuredTool {
+    StructuredTool::new(ToolId::new(target), definition(definitions, name)).decode_with(decoder)
+}
+
+fn decode<T: DeserializeOwned>(
+    value: serde_json::Value,
+    name: &str,
+) -> Result<T, PresentationError> {
+    serde_json::from_value(value)
+        .map_err(|error| PresentationError::new(format!("{name} arguments are invalid: {error}")))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PiBash {
+    command: String,
+    timeout: Option<f64>,
+}
+
+fn pi_bash(value: serde_json::Value) -> Result<serde_json::Value, PresentationError> {
+    let arguments: PiBash = decode(value, "bash")?;
+    let timeout_millis = arguments
+        .timeout
+        .map(|seconds| {
+            if !seconds.is_finite() || seconds <= 0.0 || seconds * 1_000.0 > u64::MAX as f64 {
+                Err(PresentationError::new(
+                    "bash timeout must be a positive finite number",
+                ))
+            } else {
+                Ok((seconds * 1_000.0).round() as u64)
+            }
+        })
+        .transpose()?;
+    Ok(serde_json::json!({"command": arguments.command, "timeout_millis": timeout_millis}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PiEditOperation {
+    old_text: String,
+    new_text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PiEdit {
+    path: String,
+    edits: Vec<PiEditOperation>,
+}
+
+fn pi_edit(value: serde_json::Value) -> Result<serde_json::Value, PresentationError> {
+    let arguments: PiEdit = decode(value, "edit")?;
+    let edits = arguments
+        .edits
+        .into_iter()
+        .map(|edit| serde_json::json!({"old_text": edit.old_text, "new_text": edit.new_text}))
+        .collect::<Vec<_>>();
+    Ok(serde_json::json!({"path": arguments.path, "edits": edits, "replace_all": false}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaudeRead {
+    file_path: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+fn claude_read(value: serde_json::Value) -> Result<serde_json::Value, PresentationError> {
+    let a: ClaudeRead = decode(value, "Read")?;
+    Ok(serde_json::json!({"path": a.file_path, "offset": a.offset, "limit": a.limit}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaudeWrite {
+    file_path: String,
+    content: String,
+}
+
+fn claude_write(value: serde_json::Value) -> Result<serde_json::Value, PresentationError> {
+    let a: ClaudeWrite = decode(value, "Write")?;
+    Ok(serde_json::json!({"path": a.file_path, "content": a.content}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaudeEdit {
+    file_path: String,
+    old_string: String,
+    new_string: String,
+    #[serde(default)]
+    replace_all: bool,
+}
+
+fn claude_edit(value: serde_json::Value) -> Result<serde_json::Value, PresentationError> {
+    let a: ClaudeEdit = decode(value, "Edit")?;
+    Ok(serde_json::json!({
+        "path": a.file_path,
+        "edits": [{"old_text": a.old_string, "new_text": a.new_string}],
+        "replace_all": a.replace_all
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaudeGrep {
+    pattern: String,
+    path: Option<String>,
+    glob: Option<String>,
+    output_mode: Option<String>,
+    #[serde(rename = "-B")]
+    before: Option<usize>,
+    #[serde(rename = "-A")]
+    after: Option<usize>,
+    #[serde(rename = "-C")]
+    context_alias: Option<usize>,
+    context: Option<usize>,
+    #[serde(rename = "-n")]
+    line_numbers: Option<bool>,
+    #[serde(rename = "-i")]
+    case_insensitive: Option<bool>,
+    #[serde(rename = "type")]
+    file_type: Option<String>,
+    head_limit: Option<usize>,
+    offset: Option<usize>,
+    multiline: Option<bool>,
+}
+
+fn claude_grep(value: serde_json::Value) -> Result<serde_json::Value, PresentationError> {
+    let a: ClaudeGrep = decode(value, "Grep")?;
+    Ok(serde_json::json!({
+        "pattern": a.pattern, "path": a.path, "glob": a.glob,
+        "output_mode": a.output_mode, "before": a.before, "after": a.after,
+        "context": a.context.or(a.context_alias), "line_numbers": a.line_numbers,
+        "case_insensitive": a.case_insensitive, "file_type": a.file_type,
+        "head_limit": a.head_limit, "offset": a.offset, "multiline": a.multiline
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaudeBash {
+    command: String,
+    timeout: Option<u64>,
+    description: Option<String>,
+}
+
+fn claude_bash(value: serde_json::Value) -> Result<serde_json::Value, PresentationError> {
+    let a: ClaudeBash = decode(value, "Bash")?;
+    Ok(serde_json::json!({
+        "command": a.command, "timeout_millis": a.timeout, "description": a.description
+    }))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CatCodec;
+
+impl CommandCodec for CatCodec {
+    fn decode(&self, text: &str) -> Result<serde_json::Value, PresentationError> {
+        match ShellCommandCodec::decode(text)
+            .map_err(|error| PresentationError::new(error.to_string()))?
+        {
+            ShellCommandAction::Read { path } => Ok(serde_json::json!({"path": path})),
+            ShellCommandAction::Search { .. } => Err(PresentationError::new(
+                "cat binding decoded a search command",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RgCodec;
+
+impl CommandCodec for RgCodec {
+    fn decode(&self, text: &str) -> Result<serde_json::Value, PresentationError> {
+        match ShellCommandCodec::decode(text)
+            .map_err(|error| PresentationError::new(error.to_string()))?
+        {
+            ShellCommandAction::Search { query } => {
+                Ok(serde_json::json!({"pattern": query, "output_mode": "content"}))
+            }
+            ShellCommandAction::Read { .. } => {
+                Err(PresentationError::new("rg binding decoded a read command"))
+            }
+        }
+    }
 }
