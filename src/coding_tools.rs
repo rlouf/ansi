@@ -73,10 +73,10 @@ pub enum ToolErrorCode {
     MustReadBeforeEdit,
     /// A file changed after the read that authorized a mutation.
     StaleRevision,
-    /// An edit search string was not found.
-    SearchNotFound,
-    /// A single edit search matched more than one span.
-    AmbiguousSearch,
+    /// An edit target string was not found.
+    EditTargetNotFound,
+    /// A single edit target matched more than one span.
+    AmbiguousEditTarget,
     /// A requested mutation would not change the file.
     NoChange,
     /// Model input or filesystem content exceeded a configured bound.
@@ -107,8 +107,8 @@ impl ToolErrorCode {
             Self::MustReadBeforeWrite => "must_read_before_write",
             Self::MustReadBeforeEdit => "must_read_before_edit",
             Self::StaleRevision => "stale_revision",
-            Self::SearchNotFound => "search_not_found",
-            Self::AmbiguousSearch => "ambiguous_search",
+            Self::EditTargetNotFound => "edit_target_not_found",
+            Self::AmbiguousEditTarget => "ambiguous_edit_target",
             Self::NoChange => "no_change",
             Self::InputTooLarge => "input_too_large",
             Self::Io => "io",
@@ -320,7 +320,7 @@ impl FilesystemCodingTools {
             ),
             ModelToolDefinition::new(
                 "Grep",
-                "Search UTF-8 files with a regular expression. Supports content, files_with_matches, and count output.",
+                "Find regular-expression matches in UTF-8 files. Supports content, files_with_matches, and count output.",
                 serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -576,13 +576,13 @@ impl FilesystemCodingTools {
         let matches = content.match_indices(&arguments.old_string).count();
         if matches == 0 {
             return Err(ToolFailure::new(
-                ToolErrorCode::SearchNotFound,
+                ToolErrorCode::EditTargetNotFound,
                 "old_string was not found in the file",
             ));
         }
         if matches > 1 && !arguments.replace_all {
             return Err(ToolFailure::new(
-                ToolErrorCode::AmbiguousSearch,
+                ToolErrorCode::AmbiguousEditTarget,
                 format!(
                     "old_string matched {matches} spans; include more context or set replace_all"
                 ),

@@ -96,7 +96,7 @@ fn tool_failures_are_correlated_results_and_the_next_turn_recovers() {
         "I'll inspect it.",
         vec![
             call("read_1", "Read", json!({"file_path": "input.txt"})),
-            call("bad_1", "Finish", json!({"summary": "too early"})),
+            call("bad_1", "Unknown", json!({"summary": "too early"})),
         ],
     );
     let mut agent = agent(

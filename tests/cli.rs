@@ -248,7 +248,7 @@ fn tool_turn_respects_the_generation_limit() {
         .args([
             "run",
             "--task",
-            "Search once.",
+            "Find the package declaration.",
             "--base-url",
             server.endpoint(),
             "--model",

@@ -9,14 +9,10 @@ Read  Write  Edit  Glob  Grep  Bash
 ```
 
 That is the core local coding surface associated with Claude Code, combined
-with a deliberately small Pi-style system prompt and loop. There is no
-model-visible `Finish`, `RunTests`, generic `Search`, browser, notebook, task,
-or subagent tool. Tests and builds run through `Bash`; completion is an
-ordinary assistant text turn with no tool calls.
-
-The repository also retains its earlier state-refined typed kernel as a public
-library compatibility API. It is useful for policy and constraint research,
-but it is not the path used by the `harness` binary.
+with a deliberately small Pi-style system prompt and loop. There are no extra
+model-visible completion, test-runner, browser, notebook, task, or subagent
+tools. Tests and builds run through `Bash`; completion is an ordinary
+assistant text turn with no tool calls.
 
 ## Run it
 
@@ -236,27 +232,6 @@ Key files:
 - `src/model.rs`: OpenAI-compatible transport and bidirectional conversation
   mapping.
 - `src/lib.rs` and `src/main.rs`: CLI configuration and packaged entry point.
-
-## Legacy typed kernel
-
-The earlier research kernel remains available under `actions`, `knowledge`,
-`contract`, `compiler`, `context`, `workspace`, `executor`, and `harness`. It
-models state-refined `Read`, `Search`, `Edit`, `RunTests`, and `Finish` actions
-with linked Rust policies. Existing consumers can still build a custom binary:
-
-```rust
-use std::process::ExitCode;
-
-use harness::harness::InheritAllPolicy;
-
-fn main() -> ExitCode {
-    harness::run_cli(InheritAllPolicy::new)
-}
-```
-
-That compatibility surface is deliberately not advertised to the model by
-the packaged CLI. See [`docs/linked-policy-cli.md`](docs/linked-policy-cli.md)
-and [`docs/typed-shell.md`](docs/typed-shell.md) for its design.
 
 ## Development
 

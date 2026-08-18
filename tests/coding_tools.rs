@@ -129,7 +129,7 @@ fn write_creates_parents_but_existing_files_require_a_current_read() {
 }
 
 #[test]
-fn mutations_reject_stale_reads_and_ambiguous_searches() {
+fn mutations_reject_stale_reads_and_ambiguous_targets() {
     let workspace = TempDir::new().unwrap();
     let path = workspace.path().join("values.txt");
     fs::write(&path, "same\nsame\n").unwrap();
@@ -141,7 +141,10 @@ fn mutations_reject_stale_reads_and_ambiguous_searches() {
         "Edit",
         json!({"file_path": "values.txt", "old_string": "same", "new_string": "other"}),
     );
-    assert_eq!(ambiguous.error_code(), Some(ToolErrorCode::AmbiguousSearch));
+    assert_eq!(
+        ambiguous.error_code(),
+        Some(ToolErrorCode::AmbiguousEditTarget)
+    );
 
     let all = execute(
         &mut tools,
@@ -331,6 +334,6 @@ fn malformed_and_unknown_calls_return_errors_instead_of_panicking() {
         malformed.error_code(),
         Some(ToolErrorCode::InvalidArguments)
     );
-    let unknown = execute(&mut tools, "Finish", json!({"summary": "done"}));
+    let unknown = execute(&mut tools, "Unknown", json!({"summary": "done"}));
     assert_eq!(unknown.error_code(), Some(ToolErrorCode::UnknownTool));
 }
