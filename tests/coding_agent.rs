@@ -56,9 +56,11 @@ impl ConversationModel for ScriptedConversationModel {
                 },
             ),
         });
-        self.outputs
-            .pop_front()
-            .unwrap_or(Err(ModelError::ScriptExhausted))
+        self.outputs.pop_front().unwrap_or_else(|| {
+            Err(ModelError::InvalidResponse {
+                message: "script exhausted".to_owned(),
+            })
+        })
     }
 }
 

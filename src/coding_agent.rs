@@ -462,9 +462,6 @@ fn model_error_is_retryable(error: &ModelError) -> bool {
             request_id: _request_id,
             message: _message,
         } => matches!(*status, 408 | 409 | 425 | 429 | 500..=599),
-        ModelError::ScriptExhausted
-        | ModelError::Unsupported { .. }
-        | ModelError::UnsupportedActionSurface { .. }
-        | ModelError::ResponseTooLarge { .. } => false,
+        ModelError::ResponseTooLarge { .. } => false,
     }
 }
