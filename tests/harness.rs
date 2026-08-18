@@ -80,6 +80,67 @@ struct FakeHttpServer {
     thread: Option<JoinHandle<()>>,
 }
 
+struct FakeHttpSequenceServer {
+    endpoint: String,
+    requests: Receiver<RecordedHttpRequest>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl FakeHttpSequenceServer {
+    fn new(bodies: Vec<String>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .expect("the sequence endpoint should bind an ephemeral local port");
+        let address = listener
+            .local_addr()
+            .expect("the sequence endpoint should expose its local address");
+        let endpoint = format!("http://{address}/v1");
+        let (sender, requests) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            for body in bodies {
+                let (mut stream, _address) = listener
+                    .accept()
+                    .expect("the adapter should make every scripted request");
+                sender
+                    .send(read_http_request(&mut stream))
+                    .expect("the test should retain its sequence request receiver");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("the sequence endpoint should return its complete response");
+            }
+        });
+        Self {
+            endpoint,
+            requests,
+            thread: Some(thread),
+        }
+    }
+
+    fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    fn take_requests(mut self, count: usize) -> Vec<RecordedHttpRequest> {
+        let mut requests = Vec::new();
+        for _index in 0..count {
+            requests.push(
+                self.requests
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("the adapter should send every scripted request"),
+            );
+        }
+        self.thread
+            .take()
+            .expect("the sequence thread should be present")
+            .join()
+            .expect("the sequence endpoint should finish cleanly");
+        requests
+    }
+}
+
 impl FakeHttpServer {
     fn new(status: &str, headers: Vec<(&str, &str)>, body: &str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -252,6 +313,20 @@ fn function_call_response(name: &str, arguments: &str) -> String {
                 }]
             },
             "finish_reason": "tool_calls"
+        }]
+    })
+    .to_string()
+}
+
+fn assistant_text_response(content: &str) -> String {
+    serde_json::json!({
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": content
+            },
+            "finish_reason": "stop"
         }]
     })
     .to_string()
@@ -1555,17 +1630,14 @@ fn linked_policy_factory_typechecks_against_cli_entry_point() {
 }
 
 #[test]
-fn cli_no_change_finish_uses_the_current_directory_and_exits_successfully() {
+fn cli_terminal_text_uses_native_conversation_and_six_tools() {
     let root = TempDir::new().expect("the CLI test should create a temporary repository");
     fs::write(
         root.path().join("Cargo.toml"),
         "[package]\nname = \"demo\"\n",
     )
     .expect("the CLI test should seed a repository file");
-    let response = function_call_response(
-        "finish",
-        "{\"status\":\"no_change_required\",\"summary\":\"Nothing to change.\"}",
-    );
+    let response = assistant_text_response("Nothing to change.");
     let mut server = FakeHttpServer::new("200 OK", Vec::new(), &response);
 
     let output = harness_command()
@@ -1585,55 +1657,43 @@ fn cli_no_change_finish_uses_the_current_directory_and_exits_successfully() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).expect("CLI stdout should be UTF-8"),
-        "status: no_change_required\nsummary: Nothing to change.\nturns: 1\n"
+        "Nothing to change.\n"
     );
     assert_eq!(
         String::from_utf8(output.stderr).expect("CLI stderr should be UTF-8"),
-        "turn 1: finish\n"
+        "turn 1: complete\n"
     );
     let request = server.take_request();
     let body: serde_json::Value =
         serde_json::from_str(&request.body).expect("the model request should be JSON");
-    assert!(
-        body["messages"][1]["content"]
-            .as_str()
-            .expect("the user message should contain rendered context")
-            .contains("Cargo.toml")
+    assert_eq!(
+        body["messages"][1]["content"],
+        "Inspect the repository and finish without a change."
     );
+    assert!(
+        body["messages"][0]["content"]
+            .as_str()
+            .expect("the system message should contain the prompt")
+            .contains(root.path().to_str().unwrap())
+    );
+    let names = body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["Read", "Write", "Edit", "Glob", "Grep", "Bash"]);
+    assert_eq!(body["tool_choice"], "auto");
+    assert!(body.get("parallel_tool_calls").is_none());
 }
 
 #[test]
-fn cli_blocked_finish_and_turn_limit_exit_without_claiming_success() {
-    let blocked_root = TempDir::new().expect("the blocked test should create a repository");
-    let blocked_response = function_call_response(
-        "finish",
-        "{\"status\":\"blocked\",\"summary\":\"More evidence is required.\"}",
-    );
-    let mut blocked_server = FakeHttpServer::new("200 OK", Vec::new(), &blocked_response);
-    let blocked = harness_command()
-        .current_dir(blocked_root.path())
-        .args([
-            "run",
-            "--task",
-            "Inspect the repository.",
-            "--base-url",
-            blocked_server.endpoint(),
-            "--model",
-            "test-model",
-        ])
-        .output()
-        .expect("the harness CLI should return a blocked finish");
-    assert_eq!(blocked.status.code(), Some(2));
-    assert_eq!(
-        String::from_utf8(blocked.stdout).expect("CLI stdout should be UTF-8"),
-        "status: blocked\nsummary: More evidence is required.\nturns: 1\n"
-    );
-    blocked_server.take_request();
-
+fn cli_tool_turn_respects_the_generation_limit() {
     let limited_root = TempDir::new().expect("the turn-limit test should create a repository");
     fs::write(limited_root.path().join("Cargo.toml"), "[package]\n")
         .expect("the turn-limit test should seed searchable content");
-    let search_response = function_call_response("search", "{\"query\":\"package\"}");
+    let search_response =
+        function_call_response("Grep", "{\"pattern\":\"package\",\"path\":\"Cargo.toml\"}");
     let mut search_server = FakeHttpServer::new("200 OK", Vec::new(), &search_response);
     let limited = harness_command()
         .current_dir(limited_root.path())
@@ -1654,9 +1714,61 @@ fn cli_blocked_finish_and_turn_limit_exit_without_claiming_success() {
     assert!(limited.stdout.is_empty());
     assert_eq!(
         String::from_utf8(limited.stderr).expect("CLI stderr should be UTF-8"),
-        "turn 1: search\nturn limit reached after 1 turn\n"
+        "turn 1: 1 tool result (0 errors)\nturn limit reached after 1 turn\n"
     );
     search_server.take_request();
+}
+
+#[test]
+fn cli_second_request_contains_assistant_call_and_correlated_tool_result() {
+    let root = TempDir::new().expect("the CLI test should create a temporary repository");
+    fs::write(root.path().join("input.txt"), "alpha\nbeta\n")
+        .expect("the CLI test should seed a readable file");
+    let server = FakeHttpSequenceServer::new(vec![
+        function_call_response("Read", "{\"file_path\":\"input.txt\"}"),
+        assistant_text_response("Read completed."),
+    ]);
+
+    let output = harness_command()
+        .current_dir(root.path())
+        .args([
+            "run",
+            "--task",
+            "Read input.txt.",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .output()
+        .expect("the conversation CLI should complete two model turns");
+
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "Read completed.\n"
+    );
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "turn 1: 1 tool result (0 errors)\nturn 2: complete\n"
+    );
+    let requests = server.take_requests(2);
+    let second: serde_json::Value = serde_json::from_str(&requests[1].body).unwrap();
+    let roles = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["role"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(roles, ["system", "user", "assistant", "tool"]);
+    assert_eq!(second["messages"][2]["tool_calls"][0]["id"], "call_cli");
+    assert_eq!(second["messages"][3]["tool_call_id"], "call_cli");
+    assert!(
+        second["messages"][3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("alpha")
+    );
 }
 
 #[test]

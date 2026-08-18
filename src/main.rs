@@ -2,8 +2,6 @@
 
 use std::process::ExitCode;
 
-use harness::harness::InheritAllPolicy;
-
 fn main() -> ExitCode {
-    harness::run_cli(InheritAllPolicy::new)
+    harness::run_coding_cli()
 }
