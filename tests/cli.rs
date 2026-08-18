@@ -146,14 +146,14 @@ fn help_exposes_only_the_run_command() {
 }
 
 #[test]
-fn run_help_exposes_the_claude_code_profile() {
+fn run_help_exposes_the_packaged_profiles() {
     let output = command().args(["run", "--help"]).output().unwrap();
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("--profile <PROFILE>"));
     assert!(stdout.contains("pi"));
     assert!(stdout.contains("claude-code"));
-    assert!(stdout.contains("hybrid-typed-shell"));
+    assert!(stdout.contains("shell-command"));
     assert!(!stdout.contains("run-tests"));
     assert!(!stdout.contains("finish"));
 }
@@ -249,7 +249,7 @@ fn second_request_contains_call_and_correlated_result() {
 }
 
 #[test]
-fn hybrid_profile_executes_typed_shell_text_without_exposing_read_or_search_tools() {
+fn shell_command_profile_executes_command_text_without_exposing_read_or_search_tools() {
     let root = TempDir::new().unwrap();
     fs::write(root.path().join("input.txt"), "alpha\nbeta\n").unwrap();
     let server = FakeServer::new(vec![
@@ -267,7 +267,7 @@ fn hybrid_profile_executes_typed_shell_text_without_exposing_read_or_search_tool
             "--model",
             "test-model",
             "--profile",
-            "hybrid-typed-shell",
+            "shell-command",
         ])
         .output()
         .unwrap();
@@ -287,7 +287,7 @@ fn hybrid_profile_executes_typed_shell_text_without_exposing_read_or_search_tool
     assert_eq!(second["messages"][2]["content"], "cat input.txt");
     assert_eq!(
         second["messages"][2]["tool_calls"][0]["function"]["name"],
-        "typed_shell"
+        "shell_command"
     );
     assert!(
         second["messages"][3]["content"]

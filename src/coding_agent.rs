@@ -20,7 +20,7 @@ use crate::model::{
     ConversationModel, ConversationModelOutput, ModelError, ModelTiming, ModelToolDefinition,
     ModelUsage,
 };
-use crate::model_profile::{ModelProfile, TYPED_SHELL_CALL_NAME};
+use crate::model_profile::{ModelProfile, SHELL_COMMAND_CALL_NAME};
 
 const DEFAULT_MODEL_ATTEMPTS: usize = 3;
 const DEFAULT_TOOL_CALLS_PER_TURN: usize = 16;
@@ -307,14 +307,14 @@ where
                         timing,
                     } = output;
                     if !message.has_tool_calls()
-                        && self.profile.recognizes_typed_shell(message.content())
+                        && self.profile.recognizes_shell_command(message.content())
                     {
                         let content = message.content().to_owned();
                         message = AssistantMessage::new(
                             &content,
                             vec![ToolCall::new(
-                                format!("typed_shell_{turn}_{attempt}"),
-                                TYPED_SHELL_CALL_NAME,
+                                format!("shell_command_{turn}_{attempt}"),
+                                SHELL_COMMAND_CALL_NAME,
                                 serde_json::json!({"command": content}).to_string(),
                             )],
                         );
@@ -388,23 +388,23 @@ where
                         self.recovery.tool_calls_per_turn()
                     ),
                 )
-            } else if call.name() == TYPED_SHELL_CALL_NAME
-                && call.id().starts_with("typed_shell_")
-                && self.profile.recognizes_typed_shell(
+            } else if call.name() == SHELL_COMMAND_CALL_NAME
+                && call.id().starts_with("shell_command_")
+                && self.profile.recognizes_shell_command(
                     match &self.conversation.messages()[assistant_message_index] {
                         ConversationMessage::Assistant(message) => message.content(),
                         ConversationMessage::User(_) | ConversationMessage::ToolResult(_) => "",
                     },
                 )
             {
-                self.execute_typed_shell(&call)
+                self.execute_shell_command(&call)
             } else if self.profile.allows_tool(call.name())
                 && !self.profile.allows_structured_tool(call.name())
             {
                 ToolExecution::error(
                     ToolErrorCode::PresentationMismatch,
                     format!(
-                        "tool {} requires typed shell under profile {}",
+                        "tool {} requires a shell-command presentation under profile {}",
                         call.name(),
                         self.profile.identity().as_str()
                     ),
@@ -517,17 +517,17 @@ where
         None
     }
 
-    fn execute_typed_shell(&mut self, call: &ToolCall) -> ToolExecution {
+    fn execute_shell_command(&mut self, call: &ToolCall) -> ToolExecution {
         let command = serde_json::from_str::<serde_json::Value>(call.arguments_json())
             .ok()
             .and_then(|arguments| arguments.get("command")?.as_str().map(str::to_owned));
         let Some(command) = command else {
             return ToolExecution::error(
                 ToolErrorCode::InvalidArguments,
-                "typed shell call is missing its command text",
+                "shell-command call is missing its command text",
             );
         };
-        let lowered = match self.profile.lower_typed_shell(call.id(), &command) {
+        let lowered = match self.profile.lower_shell_command(call.id(), &command) {
             Ok(lowered) => lowered,
             Err(error) => {
                 return ToolExecution::error(ToolErrorCode::InvalidArguments, error.to_string());

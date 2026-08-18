@@ -11,10 +11,10 @@ use serde::{Deserialize, Serialize};
 use crate::coding_tools::{FilesystemCodingTools, PI_CODING_TOOL_NAMES};
 use crate::conversation::ToolCall;
 use crate::model::ModelToolDefinition;
-use crate::typed_shell::{TypedShellAction, TypedShellCodec, TypedShellError};
+use crate::shell_command::{ShellCommandAction, ShellCommandCodec, ShellCommandError};
 
-/// The internal correlation name used for assistant-authored typed-shell text.
-pub(crate) const TYPED_SHELL_CALL_NAME: &str = "typed_shell";
+/// The internal correlation name used for assistant-authored shell-command text.
+pub(crate) const SHELL_COMMAND_CALL_NAME: &str = "shell_command";
 
 /// Identifies one current coding action independently of its presentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,37 +35,127 @@ pub enum ActionKind {
 /// Identifies one model-facing representation of a current coding action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ActionPresentation {
-    /// Uses a provider-native call with JSON Schema arguments.
-    StructuredJson,
-    /// Uses one canonical command from the bounded typed-shell language.
-    TypedShell,
+pub enum ToolPresentation {
+    /// Uses a provider-native function call with JSON Schema arguments.
+    StructuredCall,
+    /// Uses one familiar command from a constrained shell-like language.
+    ShellCommand,
 }
 
-/// Selects how current coding actions are represented to the model.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ActionSurfaceProfile {
-    /// Uses provider-native structured calls for every action.
-    #[default]
-    StructuredJson,
-    /// Uses typed shell for reads/searches and structured calls for mutations/Bash.
-    HybridTypedShell,
+/// Reports an action/presentation pairing without an implemented codec.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionSurfaceError {
+    kind: ActionKind,
+    presentation: ToolPresentation,
 }
 
-impl ActionSurfaceProfile {
-    /// Returns the presentation selected for one current action kind.
+impl fmt::Display for ActionSurfaceError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{:?} cannot use {:?}: no codec is implemented",
+            self.kind, self.presentation
+        )
+    }
+}
+
+impl Error for ActionSurfaceError {}
+
+impl ActionSurfaceError {
+    /// Returns the action whose requested presentation is unsupported.
     #[must_use]
-    pub const fn presentation_for(self, kind: ActionKind) -> ActionPresentation {
-        match self {
-            Self::StructuredJson => ActionPresentation::StructuredJson,
-            Self::HybridTypedShell => match kind {
-                ActionKind::Read | ActionKind::Search => ActionPresentation::TypedShell,
-                ActionKind::Edit | ActionKind::Write | ActionKind::Bash => {
-                    ActionPresentation::StructuredJson
-                }
-            },
+    pub const fn kind(&self) -> ActionKind {
+        self.kind
+    }
+
+    /// Returns the unsupported presentation requested for the action.
+    #[must_use]
+    pub const fn presentation(&self) -> ToolPresentation {
+        self.presentation
+    }
+}
+
+/// Stores the resolved presentation of every current coding action.
+///
+/// Explicit fields preserve exhaustive compiler pressure when a new action is
+/// added. Construction rejects presentation choices without an implemented
+/// codec rather than silently falling back to structured calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ActionSurface {
+    read: ToolPresentation,
+    search: ToolPresentation,
+    edit: ToolPresentation,
+    write: ToolPresentation,
+    bash: ToolPresentation,
+}
+
+impl ActionSurface {
+    /// Returns a surface using provider-native structured calls for every action.
+    #[must_use]
+    pub const fn structured_calls() -> Self {
+        Self {
+            read: ToolPresentation::StructuredCall,
+            search: ToolPresentation::StructuredCall,
+            edit: ToolPresentation::StructuredCall,
+            write: ToolPresentation::StructuredCall,
+            bash: ToolPresentation::StructuredCall,
         }
+    }
+
+    /// Returns the familiar-command preset for reads and searches.
+    #[must_use]
+    pub const fn familiar_shell_commands() -> Self {
+        Self {
+            read: ToolPresentation::ShellCommand,
+            search: ToolPresentation::ShellCommand,
+            edit: ToolPresentation::StructuredCall,
+            write: ToolPresentation::StructuredCall,
+            bash: ToolPresentation::StructuredCall,
+        }
+    }
+
+    /// Replaces one action's presentation after verifying codec support.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the requested action/presentation pairing has no
+    /// implementation. Currently only reads and searches support shell commands.
+    pub fn with_presentation(
+        mut self,
+        kind: ActionKind,
+        presentation: ToolPresentation,
+    ) -> Result<Self, ActionSurfaceError> {
+        if presentation == ToolPresentation::ShellCommand
+            && !matches!(kind, ActionKind::Read | ActionKind::Search)
+        {
+            return Err(ActionSurfaceError { kind, presentation });
+        }
+        match kind {
+            ActionKind::Read => self.read = presentation,
+            ActionKind::Search => self.search = presentation,
+            ActionKind::Edit => self.edit = presentation,
+            ActionKind::Write => self.write = presentation,
+            ActionKind::Bash => self.bash = presentation,
+        }
+        Ok(self)
+    }
+
+    /// Returns the resolved presentation for one current action kind.
+    #[must_use]
+    pub const fn presentation_for(self, kind: ActionKind) -> ToolPresentation {
+        match kind {
+            ActionKind::Read => self.read,
+            ActionKind::Search => self.search,
+            ActionKind::Edit => self.edit,
+            ActionKind::Write => self.write,
+            ActionKind::Bash => self.bash,
+        }
+    }
+}
+
+impl Default for ActionSurface {
+    fn default() -> Self {
+        Self::structured_calls()
     }
 }
 
@@ -131,8 +221,9 @@ pub enum BuiltinModelProfile {
     Pi,
     /// The core local Claude Code surface: Read, Write, Edit, Glob, Grep, and Bash.
     ClaudeCode,
-    /// Typed `cat`/`rg` reads and searches with structured mutation and Bash calls.
-    HybridTypedShell,
+    /// Constrained `cat`/`rg` commands with structured mutation and Bash calls.
+    #[value(alias = "hybrid-typed-shell")]
+    ShellCommand,
 }
 
 impl BuiltinModelProfile {
@@ -142,22 +233,22 @@ impl BuiltinModelProfile {
         match self {
             Self::Pi => ModelProfile::pi(),
             Self::ClaudeCode => ModelProfile::claude_code(),
-            Self::HybridTypedShell => ModelProfile::hybrid_typed_shell(),
+            Self::ShellCommand => ModelProfile::shell_command(),
         }
     }
 }
 
 /// A resolved prompt and executable provider-tool allowlist for one agent session.
 ///
-/// Use [`Self::pi`] or [`Self::claude_code`] for packaged behavior. Embedders can
-/// use [`Self::new`] to define their own identity, prompt, and subset or ordering
-/// of the tools implemented by this harness.
+/// Use [`Self::pi`], [`Self::claude_code`], or [`Self::shell_command`] for
+/// packaged behavior. Embedders can use [`Self::new`] to define their own
+/// identity, prompt, tool ordering, and [`ActionSurface`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModelProfile {
     identity: ProfileIdentity,
     tool_definitions: Vec<ModelToolDefinition>,
     system_prompt: String,
-    action_surface: ActionSurfaceProfile,
+    action_surface: ActionSurface,
 }
 
 impl ModelProfile {
@@ -210,7 +301,7 @@ impl ModelProfile {
             identity,
             tool_definitions,
             system_prompt,
-            action_surface: ActionSurfaceProfile::StructuredJson,
+            action_surface: ActionSurface::structured_calls(),
         })
     }
 
@@ -236,21 +327,21 @@ impl ModelProfile {
         .expect("the built-in Claude Code profile must remain valid")
     }
 
-    /// Returns the hybrid typed-shell profile adapted to the current tool set.
+    /// Returns the profile that presents reads and searches as familiar commands.
     #[must_use]
-    pub fn hybrid_typed_shell() -> Self {
+    pub fn shell_command() -> Self {
         Self::new(
-            ProfileIdentity::new("hybrid-typed-shell"),
+            ProfileIdentity::new("shell-command"),
             ["Read", "Grep", "Edit", "Write", "Bash"],
-            "You are an expert coding assistant using a hybrid typed-shell interface. To read a file, respond with exactly one canonical `cat PATH` command and no other text. To search file contents, respond with exactly one canonical `rg QUERY` command and no other text. Use the structured Edit and Write tools for mutations and Bash for general commands, including tests. Do not wrap typed-shell commands in Markdown fences. Any ordinary assistant response without a command or tool call completes the task.",
+            "You are an expert coding assistant using a constrained shell-command interface for familiar operations. To read a file, respond with exactly one canonical `cat PATH` command and no other text. To search file contents, respond with exactly one canonical `rg QUERY` command and no other text. Use the structured Edit and Write tools for mutations and Bash for general commands, including tests. Do not wrap shell commands in Markdown fences. Any ordinary assistant response without a command or tool call completes the task.",
         )
-        .expect("the built-in hybrid typed-shell profile must remain valid")
-        .with_action_surface(ActionSurfaceProfile::HybridTypedShell)
+        .expect("the built-in shell-command profile must remain valid")
+        .with_action_surface(ActionSurface::familiar_shell_commands())
     }
 
     /// Replaces the action presentation while preserving identity, prompt, and tools.
     #[must_use]
-    pub const fn with_action_surface(mut self, action_surface: ActionSurfaceProfile) -> Self {
+    pub const fn with_action_surface(mut self, action_surface: ActionSurface) -> Self {
         self.action_surface = action_surface;
         self
     }
@@ -263,7 +354,7 @@ impl ModelProfile {
 
     /// Returns how this profile presents current coding actions to the model.
     #[must_use]
-    pub const fn action_surface(&self) -> ActionSurfaceProfile {
+    pub const fn action_surface(&self) -> ActionSurface {
         self.action_surface
     }
 
@@ -286,7 +377,7 @@ impl ModelProfile {
             .iter()
             .filter(|definition| {
                 tool_action_kind(definition.name()).is_none_or(|kind| {
-                    self.action_surface.presentation_for(kind) == ActionPresentation::StructuredJson
+                    self.action_surface.presentation_for(kind) == ToolPresentation::StructuredCall
                 })
             })
             .cloned()
@@ -306,50 +397,71 @@ impl ModelProfile {
     pub fn allows_structured_tool(&self, name: &str) -> bool {
         self.allows_tool(name)
             && tool_action_kind(name).is_none_or(|kind| {
-                self.action_surface.presentation_for(kind) == ActionPresentation::StructuredJson
+                self.action_surface.presentation_for(kind) == ToolPresentation::StructuredCall
             })
     }
 
-    /// Returns whether assistant text should be interpreted as typed shell.
+    /// Returns whether assistant text should be interpreted as a shell command.
     #[must_use]
-    pub fn recognizes_typed_shell(&self, text: &str) -> bool {
-        self.action_surface == ActionSurfaceProfile::HybridTypedShell
-            && TypedShellCodec::recognizes(text)
+    pub fn recognizes_shell_command(&self, text: &str) -> bool {
+        let kind = if starts_with_command(text, "cat") {
+            Some(ActionKind::Read)
+        } else if starts_with_command(text, "rg") {
+            Some(ActionKind::Search)
+        } else {
+            None
+        };
+        kind.is_some_and(|kind| {
+            self.action_surface.presentation_for(kind) == ToolPresentation::ShellCommand
+                && ShellCommandCodec::recognizes(text)
+        })
     }
 
-    /// Lowers canonical typed-shell text into one executable internal tool call.
+    /// Lowers canonical shell-command text into one executable internal tool call.
     ///
     /// # Errors
     ///
     /// Returns a typed syntax error or an unavailable-action error when this
     /// profile does not include the decoded implementation.
-    pub fn lower_typed_shell(
+    pub fn lower_shell_command(
         &self,
         call_id: impl Into<String>,
         command: &str,
-    ) -> Result<ToolCall, TypedShellError> {
+    ) -> Result<ToolCall, ShellCommandError> {
         let call_id = call_id.into();
-        match TypedShellCodec::decode(command)? {
-            TypedShellAction::Read { path } if self.allows_tool("Read") => Ok(ToolCall::new(
+        match ShellCommandCodec::decode(command)? {
+            ShellCommandAction::Read { .. }
+                if self.action_surface.presentation_for(ActionKind::Read)
+                    != ToolPresentation::ShellCommand =>
+            {
+                Err(ShellCommandError::UnavailableAction { action: "read" })
+            }
+            ShellCommandAction::Read { path } if self.allows_tool("Read") => Ok(ToolCall::new(
                 call_id,
                 "Read",
                 serde_json::json!({"file_path": path}).to_string(),
             )),
-            TypedShellAction::Read { path } if self.allows_tool("read") => Ok(ToolCall::new(
+            ShellCommandAction::Read { path } if self.allows_tool("read") => Ok(ToolCall::new(
                 call_id,
                 "read",
                 serde_json::json!({"path": path}).to_string(),
             )),
-            TypedShellAction::Read { .. } => {
-                Err(TypedShellError::UnavailableAction { action: "read" })
+            ShellCommandAction::Read { .. } => {
+                Err(ShellCommandError::UnavailableAction { action: "read" })
             }
-            TypedShellAction::Search { query } if self.allows_tool("Grep") => Ok(ToolCall::new(
+            ShellCommandAction::Search { .. }
+                if self.action_surface.presentation_for(ActionKind::Search)
+                    != ToolPresentation::ShellCommand =>
+            {
+                Err(ShellCommandError::UnavailableAction { action: "search" })
+            }
+            ShellCommandAction::Search { query } if self.allows_tool("Grep") => Ok(ToolCall::new(
                 call_id,
                 "Grep",
                 serde_json::json!({"pattern": query, "output_mode": "content"}).to_string(),
             )),
-            TypedShellAction::Search { .. } => {
-                Err(TypedShellError::UnavailableAction { action: "search" })
+            ShellCommandAction::Search { .. } => {
+                Err(ShellCommandError::UnavailableAction { action: "search" })
             }
         }
     }
@@ -386,4 +498,11 @@ fn tool_action_kind(name: &str) -> Option<ActionKind> {
         "Bash" | "bash" => Some(ActionKind::Bash),
         _ => None,
     }
+}
+
+fn starts_with_command(text: &str, command: &str) -> bool {
+    text == command
+        || text
+            .strip_prefix(command)
+            .is_some_and(|rest| rest.chars().next().is_some_and(char::is_whitespace))
 }

@@ -23,7 +23,7 @@ pub mod coding_tools;
 pub mod conversation;
 pub mod model;
 pub mod model_profile;
-pub mod typed_shell;
+pub mod shell_command;
 
 #[derive(Debug, Parser)]
 #[command(

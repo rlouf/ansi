@@ -2,8 +2,7 @@ use std::path::Path;
 
 use harness::coding_tools::{CODING_TOOL_NAMES, PI_CODING_TOOL_NAMES};
 use harness::model_profile::{
-    ActionKind, ActionPresentation, ActionSurfaceProfile, ModelProfile, ModelProfileError,
-    ProfileIdentity,
+    ActionKind, ActionSurface, ModelProfile, ModelProfileError, ProfileIdentity, ToolPresentation,
 };
 
 #[test]
@@ -111,30 +110,40 @@ fn user_profiles_reject_unknown_and_duplicate_tools() {
 }
 
 #[test]
-fn hybrid_surface_restores_the_typed_shell_mapping_without_test_or_finish_actions() {
-    let surface = ActionSurfaceProfile::HybridTypedShell;
+fn action_surface_can_be_extended_one_supported_presentation_at_a_time() {
+    let surface = ActionSurface::structured_calls()
+        .with_presentation(ActionKind::Read, ToolPresentation::ShellCommand)
+        .unwrap()
+        .with_presentation(ActionKind::Search, ToolPresentation::ShellCommand)
+        .unwrap();
 
     assert_eq!(
         surface.presentation_for(ActionKind::Read),
-        ActionPresentation::TypedShell
+        ToolPresentation::ShellCommand
     );
     assert_eq!(
         surface.presentation_for(ActionKind::Search),
-        ActionPresentation::TypedShell
+        ToolPresentation::ShellCommand
     );
     for kind in [ActionKind::Edit, ActionKind::Write, ActionKind::Bash] {
         assert_eq!(
             surface.presentation_for(kind),
-            ActionPresentation::StructuredJson
+            ToolPresentation::StructuredCall
         );
     }
+
+    let error = ActionSurface::structured_calls()
+        .with_presentation(ActionKind::Edit, ToolPresentation::ShellCommand)
+        .unwrap_err();
+    assert_eq!(error.kind(), ActionKind::Edit);
+    assert_eq!(error.presentation(), ToolPresentation::ShellCommand);
 }
 
 #[test]
-fn hybrid_profile_hides_typed_actions_from_provider_tool_definitions() {
-    let profile = ModelProfile::hybrid_typed_shell();
+fn shell_command_profile_hides_command_actions_from_provider_tool_definitions() {
+    let profile = ModelProfile::shell_command();
 
-    assert_eq!(profile.identity().as_str(), "hybrid-typed-shell");
+    assert_eq!(profile.identity().as_str(), "shell-command");
     assert_eq!(
         profile.tool_names().collect::<Vec<_>>(),
         ["Read", "Grep", "Edit", "Write", "Bash"]
@@ -148,11 +157,11 @@ fn hybrid_profile_hides_typed_actions_from_provider_tool_definitions() {
         ["Edit", "Write", "Bash"]
     );
     let read = profile
-        .lower_typed_shell("call_read", "cat src/lib.rs")
+        .lower_shell_command("call_read", "cat src/lib.rs")
         .unwrap();
     assert_eq!(read.name(), "Read");
     assert!(read.arguments_json().contains("src/lib.rs"));
-    let search = profile.lower_typed_shell("call_rg", "rg retry").unwrap();
+    let search = profile.lower_shell_command("call_rg", "rg retry").unwrap();
     assert_eq!(search.name(), "Grep");
     assert!(search.arguments_json().contains("retry"));
     assert!(!profile.allows_structured_tool("Read"));

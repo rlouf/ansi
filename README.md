@@ -9,7 +9,7 @@ read  bash  edit  write
 ```
 
 The packaged `claude-code` compatibility profile instead exposes `Read`,
-`Write`, `Edit`, `Glob`, `Grep`, and `Bash`. Neither profile adds dedicated
+`Write`, `Edit`, `Glob`, `Grep`, and `Bash`. No packaged profile adds dedicated
 completion or test-runner tools: checks run through the shell, and completion
 is an ordinary assistant text turn with no tool calls.
 
@@ -29,7 +29,8 @@ cargo run --manifest-path /path/to/harness/Cargo.toml --locked -- run \
 ```
 
 `--profile` defaults to `pi`; use `--profile claude-code` for the six-tool
-Claude Code compatibility surface.
+Claude Code compatibility surface or `--profile shell-command` for constrained
+`cat`/`rg` text. The former `hybrid-typed-shell` name remains a CLI alias.
 
 For an authenticated OpenAI-compatible endpoint, name the environment
 variable containing the token:
@@ -73,26 +74,30 @@ and all receive results. A text-only assistant turn completes the run.
 
 ## Model profiles
 
-The CLI packages two profiles:
+The CLI packages three profiles:
 
 | Profile | Provider-visible tools |
 | --- | --- |
 | `pi` (default) | `read`, `bash`, `edit`, `write` |
 | `claude-code` | `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Bash` |
-| `hybrid-typed-shell` | typed `cat`/`rg` text plus structured `Edit`, `Write`, `Bash` |
+| `shell-command` | constrained `cat`/`rg` text plus structured `Edit`, `Write`, `Bash` |
 
-The restored hybrid mapping is adapted to the current action set:
+Each profile owns a resolved `ActionSurface`, so an embedder can select the
+presentation of each action independently:
 
-| Action | Read | Search | Edit | Write | Bash |
+| Built-in surface | Read | Search | Edit | Write | Bash |
 | --- | --- | --- | --- | --- | --- |
-| `StructuredJson` | structured | structured | structured | structured | structured |
-| `HybridTypedShell` | typed shell | typed shell | structured | structured | structured |
+| `structured_calls()` | structured call | structured call | structured call | structured call | structured call |
+| `familiar_shell_commands()` | shell command | shell command | structured call | structured call | structured call |
 
 There are deliberately no dedicated `RunTests` or `Finish` actions. Tests run
 through structured `Bash`, and ordinary assistant prose completes the task.
-Under the hybrid profile, a text-only `cat PATH` or `rg QUERY` response is
+Under the shell-command profile, a text-only `cat PATH` or `rg QUERY` response is
 converted into a correlated tool call. The grammar is strict and never invokes
 a shell; malformed candidate commands return recoverable tool errors.
+`ShellCommand` describes this constrained model-facing syntax, not general
+shell authority. An action can select it only when the harness implements a
+strict codec for that action; currently that is `Read` and `Search`.
 
 `ModelProfile` is also extensible programmatically. A custom profile supplies
 its own stable identity, system prompt, and ordered allowlist drawn from the
@@ -100,22 +105,23 @@ tool implementations supported by the harness:
 
 ```rust
 use harness::model_profile::{
-    ActionSurfaceProfile, ModelProfile, ProfileIdentity,
+    ActionKind, ActionSurface, ModelProfile, ProfileIdentity, ToolPresentation,
 };
+
+let surface = ActionSurface::structured_calls()
+    .with_presentation(ActionKind::Read, ToolPresentation::ShellCommand)?;
 
 let reviewer = ModelProfile::new(
     ProfileIdentity::new("reviewer"),
-    ["read", "bash"],
-    "Review the workspace without modifying files.",
-)?;
-
-let custom_hybrid = reviewer
-    .clone()
-    .with_action_surface(ActionSurfaceProfile::HybridTypedShell);
-# Ok::<(), harness::model_profile::ModelProfileError>(())
+    ["Read", "Edit"],
+    "Review files with canonical `cat PATH` commands and suggest precise edits.",
+)?.with_action_surface(surface);
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 Unknown and duplicate tools are rejected when the profile is constructed.
+Unsupported action/presentation pairings are rejected when the surface is
+built, rather than falling back silently.
 The profile allowlist is also enforced when calls execute, so a model cannot
 invoke another implemented tool merely by guessing its name. Custom executable
 tools still require a runtime/tool implementation; a profile only selects
@@ -300,7 +306,7 @@ Key files:
 - `src/model.rs`: OpenAI-compatible transport and bidirectional conversation
   mapping.
 - `src/model_profile.rs`: model-facing prompt and tool-surface profiles.
-- `src/typed_shell.rs`: strict `cat`/`rg` action encoding and decoding.
+- `src/shell_command.rs`: strict `cat`/`rg` action encoding and decoding.
 - `src/lib.rs` and `src/main.rs`: CLI configuration and packaged entry point.
 
 ## Development

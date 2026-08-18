@@ -1,14 +1,14 @@
-//! Encodes and decodes the deliberately small typed-shell action language.
+//! Encodes and decodes familiar commands from a constrained shell-like surface.
 
 use std::error::Error;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// One semantic action supported by the typed-shell presentation.
+/// One semantic action supported by the constrained command presentation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum TypedShellAction {
+pub enum ShellCommandAction {
     /// Reads one workspace file through canonical `cat PATH` syntax.
     Read {
         /// Stores the workspace-relative or absolute file path.
@@ -21,14 +21,14 @@ pub enum TypedShellAction {
     },
 }
 
-/// Reports why typed-shell text could not become one supported action.
+/// Reports why command-shaped text could not become one supported action.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TypedShellError {
+pub enum ShellCommandError {
     /// Shell-word syntax could not be parsed.
     MalformedSyntax,
     /// Parsed shell words were not written in the one canonical spelling.
     NonCanonicalSyntax,
-    /// The command is outside the small typed language.
+    /// The command is outside the constrained command language.
     UnsupportedCommand {
         /// Stores the unsupported command name.
         command: String,
@@ -50,13 +50,18 @@ pub enum TypedShellError {
     },
 }
 
-impl fmt::Display for TypedShellError {
+impl fmt::Display for ShellCommandError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MalformedSyntax => formatter.write_str("malformed typed shell syntax"),
-            Self::NonCanonicalSyntax => formatter.write_str("typed shell syntax is not canonical"),
+            Self::MalformedSyntax => formatter.write_str("malformed shell command syntax"),
+            Self::NonCanonicalSyntax => {
+                formatter.write_str("shell command syntax is not canonical")
+            }
             Self::UnsupportedCommand { command } => {
-                write!(formatter, "unsupported typed shell command: {command}")
+                write!(
+                    formatter,
+                    "unsupported constrained shell command: {command}"
+                )
             }
             Self::WrongArity { command } => {
                 write!(
@@ -68,22 +73,22 @@ impl fmt::Display for TypedShellError {
                 write!(formatter, "{command} received an empty argument")
             }
             Self::UnavailableAction { action } => {
-                write!(formatter, "typed shell action is unavailable: {action}")
+                write!(formatter, "shell-command action is unavailable: {action}")
             }
         }
     }
 }
 
-impl Error for TypedShellError {}
+impl Error for ShellCommandError {}
 
 /// Strict codec for canonical `cat PATH` and `rg QUERY` actions.
 ///
 /// The codec parses shell words but never invokes a shell.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct TypedShellCodec;
+pub struct ShellCommandCodec;
 
-impl TypedShellCodec {
-    /// Returns whether text begins with a supported typed-shell command.
+impl ShellCommandCodec {
+    /// Returns whether text begins with a supported constrained command.
     #[must_use]
     pub fn recognizes(command: &str) -> bool {
         ["cat", "rg"].iter().any(|name| {
@@ -96,49 +101,49 @@ impl TypedShellCodec {
 
     /// Encodes a supported semantic action using canonical shell words.
     #[must_use]
-    pub fn encode(action: &TypedShellAction) -> String {
+    pub fn encode(action: &ShellCommandAction) -> String {
         match action {
-            TypedShellAction::Read { path } => shell_words::join(["cat", path]),
-            TypedShellAction::Search { query } => shell_words::join(["rg", query]),
+            ShellCommandAction::Read { path } => shell_words::join(["cat", path]),
+            ShellCommandAction::Search { query } => shell_words::join(["rg", query]),
         }
     }
 
-    /// Decodes exactly one canonical typed-shell action.
+    /// Decodes exactly one canonical constrained shell command.
     ///
     /// # Errors
     ///
     /// Returns a typed syntax, command, arity, or empty-argument error.
-    pub fn decode(command: &str) -> Result<TypedShellAction, TypedShellError> {
+    pub fn decode(command: &str) -> Result<ShellCommandAction, ShellCommandError> {
         let words =
-            shell_words::split(command).map_err(|_error| TypedShellError::MalformedSyntax)?;
+            shell_words::split(command).map_err(|_error| ShellCommandError::MalformedSyntax)?;
         if shell_words::join(&words) != command {
-            return Err(TypedShellError::NonCanonicalSyntax);
+            return Err(ShellCommandError::NonCanonicalSyntax);
         }
         let Some((name, arguments)) = words.split_first() else {
-            return Err(TypedShellError::MalformedSyntax);
+            return Err(ShellCommandError::MalformedSyntax);
         };
         match name.as_str() {
             "cat" => {
                 let [path] = arguments else {
-                    return Err(TypedShellError::WrongArity { command: "cat" });
+                    return Err(ShellCommandError::WrongArity { command: "cat" });
                 };
                 if path.is_empty() {
-                    return Err(TypedShellError::EmptyArgument { command: "cat" });
+                    return Err(ShellCommandError::EmptyArgument { command: "cat" });
                 }
-                Ok(TypedShellAction::Read { path: path.clone() })
+                Ok(ShellCommandAction::Read { path: path.clone() })
             }
             "rg" => {
                 let [query] = arguments else {
-                    return Err(TypedShellError::WrongArity { command: "rg" });
+                    return Err(ShellCommandError::WrongArity { command: "rg" });
                 };
                 if query.is_empty() {
-                    return Err(TypedShellError::EmptyArgument { command: "rg" });
+                    return Err(ShellCommandError::EmptyArgument { command: "rg" });
                 }
-                Ok(TypedShellAction::Search {
+                Ok(ShellCommandAction::Search {
                     query: query.clone(),
                 })
             }
-            command => Err(TypedShellError::UnsupportedCommand {
+            command => Err(ShellCommandError::UnsupportedCommand {
                 command: command.to_owned(),
             }),
         }

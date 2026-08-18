@@ -211,7 +211,7 @@ fn user_defined_profile_enforces_its_tool_allowlist() {
 }
 
 #[test]
-fn hybrid_profile_lowers_typed_shell_text_and_continues_the_conversation() {
+fn shell_command_profile_lowers_command_text_and_continues_the_conversation() {
     let workspace = TempDir::new().unwrap();
     std::fs::write(workspace.path().join("input.txt"), "alpha\nbeta\n").unwrap();
     let model = ScriptedConversationModel::new(vec![
@@ -222,7 +222,7 @@ fn hybrid_profile_lowers_typed_shell_text_and_continues_the_conversation() {
         model,
         FilesystemCodingTools::new(workspace.path()).unwrap(),
         "Inspect input.txt.",
-        ModelProfile::hybrid_typed_shell(),
+        ModelProfile::shell_command(),
     )
     .unwrap();
 
@@ -234,12 +234,12 @@ fn hybrid_profile_lowers_typed_shell_text_and_continues_the_conversation() {
         }
     );
     let ConversationMessage::Assistant(command) = &agent.conversation().messages()[1] else {
-        panic!("typed shell text should remain an assistant message")
+        panic!("shell command text should remain an assistant message")
     };
     assert_eq!(command.content(), "cat input.txt");
-    assert_eq!(command.tool_calls()[0].name(), "typed_shell");
+    assert_eq!(command.tool_calls()[0].name(), "shell_command");
     let ConversationMessage::ToolResult(result) = &agent.conversation().messages()[2] else {
-        panic!("typed shell should receive a correlated result")
+        panic!("shell command should receive a correlated result")
     };
     assert!(result.content().contains("alpha"));
     assert_eq!(
@@ -253,13 +253,13 @@ fn hybrid_profile_lowers_typed_shell_text_and_continues_the_conversation() {
 }
 
 #[test]
-fn malformed_typed_shell_is_a_recoverable_tool_error() {
+fn malformed_shell_command_is_a_recoverable_tool_error() {
     let workspace = TempDir::new().unwrap();
     let mut agent = CodingAgent::with_profile(
         ScriptedConversationModel::new(vec![output(AssistantMessage::text("cat"))]),
         FilesystemCodingTools::new(workspace.path()).unwrap(),
         "Inspect a file.",
-        ModelProfile::hybrid_typed_shell(),
+        ModelProfile::shell_command(),
     )
     .unwrap();
 
@@ -271,13 +271,13 @@ fn malformed_typed_shell_is_a_recoverable_tool_error() {
         }
     );
     let ConversationMessage::ToolResult(result) = &agent.conversation().messages()[2] else {
-        panic!("invalid typed shell should receive an error result")
+        panic!("invalid shell command should receive an error result")
     };
     assert!(result.content().contains("wrong number of arguments"));
 }
 
 #[test]
-fn hybrid_profile_rejects_structured_calls_for_typed_shell_actions() {
+fn shell_command_profile_rejects_structured_calls_for_command_actions() {
     let workspace = TempDir::new().unwrap();
     std::fs::write(workspace.path().join("input.txt"), "secret\n").unwrap();
     let mut agent = CodingAgent::with_profile(
@@ -291,7 +291,7 @@ fn hybrid_profile_rejects_structured_calls_for_typed_shell_actions() {
         ))]),
         FilesystemCodingTools::new(workspace.path()).unwrap(),
         "Inspect a file.",
-        ModelProfile::hybrid_typed_shell(),
+        ModelProfile::shell_command(),
     )
     .unwrap();
 
@@ -306,7 +306,11 @@ fn hybrid_profile_rejects_structured_calls_for_typed_shell_actions() {
         panic!("presentation mismatch should receive an error result")
     };
     assert!(result.content().contains("presentation_mismatch"));
-    assert!(result.content().contains("requires typed shell"));
+    assert!(
+        result
+            .content()
+            .contains("requires a shell-command presentation")
+    );
     assert!(!result.content().contains("secret"));
 }
 
