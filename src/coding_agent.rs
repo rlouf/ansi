@@ -11,7 +11,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::coding_tools::{FilesystemCodingTools, ToolErrorCode, ToolExecution};
+use crate::coding_tools::{
+    CodingToolExecutor, FilesystemCodingTools, ToolErrorCode, ToolExecution,
+};
 use crate::conversation::{
     AssistantMessage, Conversation, ConversationCursor, ConversationError, ConversationMessage,
     ToolCall, ToolResultMessage,
@@ -198,9 +200,9 @@ impl From<ConversationError> for CodingAgentError {
 
 /// A stateful conversation agent with stateless model and tool adapters.
 #[derive(Debug)]
-pub struct CodingAgent<M> {
+pub struct CodingAgent<M, T = FilesystemCodingTools> {
     model: M,
-    tools: FilesystemCodingTools,
+    tools: T,
     profile: ModelProfile,
     tool_definitions: Vec<ModelToolDefinition>,
     system_prompt: String,
@@ -210,20 +212,17 @@ pub struct CodingAgent<M> {
     turns: usize,
 }
 
-impl<M> CodingAgent<M>
+impl<M, T> CodingAgent<M, T>
 where
     M: ConversationModel,
+    T: CodingToolExecutor,
 {
     /// Starts one agent session with the exact user task and default prompt.
     ///
     /// # Errors
     ///
     /// Returns a conversation error when the task is blank.
-    pub fn new(
-        model: M,
-        tools: FilesystemCodingTools,
-        task: impl Into<String>,
-    ) -> Result<Self, ConversationError> {
+    pub fn new(model: M, tools: T, task: impl Into<String>) -> Result<Self, ConversationError> {
         Self::with_profile(model, tools, task, ModelProfile::default())
     }
 
@@ -234,7 +233,7 @@ where
     /// Returns a conversation error when the task is blank.
     pub fn with_profile(
         model: M,
-        tools: FilesystemCodingTools,
+        tools: T,
         task: impl Into<String>,
         profile: ModelProfile,
     ) -> Result<Self, ConversationError> {

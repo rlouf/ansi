@@ -27,6 +27,26 @@ use wait_timeout::ChildExt;
 use crate::conversation::ToolCall;
 use crate::model::ModelToolDefinition;
 
+/// Executes the tools selected for one coding-agent session.
+pub trait CodingToolExecutor {
+    /// Returns the canonical workspace root used for prompt context.
+    fn root(&self) -> &Path;
+
+    /// Executes one already-authorized provider call.
+    fn execute(&mut self, call: &ToolCall) -> ToolExecution;
+}
+
+/// Contributes named function definitions and their implementation to a harness.
+///
+/// A provider may own multiple functions so related tools can share state.
+pub trait ToolProvider {
+    /// Returns every provider-visible function implemented by this provider.
+    fn definitions(&self) -> Vec<ModelToolDefinition>;
+
+    /// Executes a call whose name belongs to one of the returned definitions.
+    fn execute(&mut self, call: &ToolCall) -> ToolExecution;
+}
+
 /// The Claude Code compatibility tool set, in stable display order.
 pub const CODING_TOOL_NAMES: [&str; 6] = ["Read", "Write", "Edit", "Glob", "Grep", "Bash"];
 
@@ -1323,6 +1343,28 @@ impl FilesystemCodingTools {
             _ => ToolErrorCode::Io,
         };
         ToolFailure::new(code, format!("{}: {error}", path.display()))
+    }
+}
+
+impl CodingToolExecutor for FilesystemCodingTools {
+    fn root(&self) -> &Path {
+        self.root()
+    }
+
+    fn execute(&mut self, call: &ToolCall) -> ToolExecution {
+        Self::execute(self, call)
+    }
+}
+
+impl ToolProvider for FilesystemCodingTools {
+    fn definitions(&self) -> Vec<ModelToolDefinition> {
+        let mut definitions = Self::pi_definitions();
+        definitions.extend(Self::definitions());
+        definitions
+    }
+
+    fn execute(&mut self, call: &ToolCall) -> ToolExecution {
+        Self::execute(self, call)
     }
 }
 

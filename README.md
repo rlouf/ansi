@@ -134,6 +134,47 @@ invoke another implemented tool merely by guessing its name. Custom executable
 tools still require a runtime/tool implementation; a profile only selects
 among implementations the harness actually has.
 
+## Compile a custom harness
+
+`Harness` statically composes function providers and profile definitions into
+the same CLI. A provider owns both its JSON Schema definitions and execution,
+so related functions can share state. Profiles are resolved against the full
+compiled registry when `build()` runs:
+
+```rust,no_run
+use harness::coding_tools::ToolProvider;
+use harness::model_profile::{ModelProfileConfig, ProfileIdentity};
+use harness::Harness;
+
+# struct ProjectTools;
+# impl ToolProvider for ProjectTools {
+#     fn definitions(&self) -> Vec<harness::model::ModelToolDefinition> { vec![] }
+#     fn execute(&mut self, _call: &harness::conversation::ToolCall) -> harness::coding_tools::ToolExecution {
+#         unreachable!()
+#     }
+# }
+let profile = ModelProfileConfig::new(
+    ProfileIdentity::new("project-agent"),
+    ["read", "bash", "lookup_ticket"],
+    "Use the compiled project and filesystem functions.",
+)?;
+
+let custom = Harness::builder(".")
+    .with_builtin_tools()
+    .tool_provider(ProjectTools)
+    .profile(profile)
+    .default_profile("project-agent")
+    .build()?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The custom binary calls `custom.run_cli()`. Its `--profile` possible values are
+derived from that harness rather than hard-coded in the CLI. Duplicate function
+names, unknown profile functions, duplicate profile identities, and invalid
+defaults are rejected before any model request. See
+[`examples/custom_harness.rs`](examples/custom_harness.rs) for a complete
+compilable binary.
+
 The default Pi prompt describes the four tool roles and ordinary text
 completion:
 
@@ -310,6 +351,7 @@ Key files:
 - `src/coding_agent.rs`: generation loop, bounded recovery, completion, and
   delta trace.
 - `src/coding_tools.rs`: schemas and execution for both packaged tool surfaces.
+- `src/harness.rs`: static tool/profile composition, validation, and routing.
 - `src/model.rs`: OpenAI-compatible transport and bidirectional conversation
   mapping.
 - `src/model_profile.rs`: model-facing prompt and tool-surface profiles.

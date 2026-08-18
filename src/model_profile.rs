@@ -213,7 +213,105 @@ impl fmt::Display for ModelProfileError {
 
 impl Error for ModelProfileError {}
 
-/// Selects one packaged model-facing profile from the CLI.
+/// Defines a profile before its tool names are resolved against a harness.
+///
+/// This is the form user packages compile into a [`crate::Harness`]. Resolution
+/// verifies that every selected name has a registered implementation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelProfileConfig {
+    identity: ProfileIdentity,
+    tool_names: Vec<String>,
+    system_prompt: String,
+    action_surface: ActionSurface,
+}
+
+impl ModelProfileConfig {
+    /// Defines a profile using ordered provider-visible tool names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a blank identity or prompt, an empty tool set, or
+    /// duplicate tool names. Tool availability is checked when resolved.
+    pub fn new<I, S>(
+        identity: ProfileIdentity,
+        tool_names: I,
+        system_prompt: impl Into<String>,
+    ) -> Result<Self, ModelProfileError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        if identity.as_str().trim().is_empty() {
+            return Err(ModelProfileError::EmptyIdentity);
+        }
+        let system_prompt = system_prompt.into();
+        if system_prompt.trim().is_empty() {
+            return Err(ModelProfileError::EmptySystemPrompt);
+        }
+        let mut seen = BTreeSet::new();
+        let mut resolved_names = Vec::new();
+        for requested in tool_names {
+            let name = requested.as_ref();
+            if !seen.insert(name.to_owned()) {
+                return Err(ModelProfileError::DuplicateTool {
+                    name: name.to_owned(),
+                });
+            }
+            resolved_names.push(name.to_owned());
+        }
+        if resolved_names.is_empty() {
+            return Err(ModelProfileError::EmptyToolSet);
+        }
+        Ok(Self {
+            identity,
+            tool_names: resolved_names,
+            system_prompt,
+            action_surface: ActionSurface::structured_calls(),
+        })
+    }
+
+    /// Replaces the action presentation selected by this profile definition.
+    #[must_use]
+    pub const fn with_action_surface(mut self, action_surface: ActionSurface) -> Self {
+        self.action_surface = action_surface;
+        self
+    }
+
+    /// Returns this definition's stable identity.
+    #[must_use]
+    pub const fn identity(&self) -> &ProfileIdentity {
+        &self.identity
+    }
+
+    /// Resolves this definition against compiled provider tool definitions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when any selected name lacks an implementation.
+    pub fn resolve(
+        self,
+        supported: &[ModelToolDefinition],
+    ) -> Result<ModelProfile, ModelProfileError> {
+        let mut tool_definitions = Vec::with_capacity(self.tool_names.len());
+        for name in self.tool_names {
+            let Some(definition) = supported
+                .iter()
+                .find(|definition| definition.name() == name)
+            else {
+                return Err(ModelProfileError::UnsupportedTool { name });
+            };
+            tool_definitions.push(definition.clone());
+        }
+        Ok(ModelProfile {
+            identity: self.identity,
+            tool_definitions,
+            system_prompt: self.system_prompt,
+            action_surface: self.action_surface,
+        })
+    }
+}
+
+/// Identifies one built-in model-facing profile for programmatic resolution.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub enum BuiltinModelProfile {
     /// Pi's minimal default surface: read, bash, edit, and write.
@@ -267,42 +365,8 @@ impl ModelProfile {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        if identity.as_str().trim().is_empty() {
-            return Err(ModelProfileError::EmptyIdentity);
-        }
-        let system_prompt = system_prompt.into();
-        if system_prompt.trim().is_empty() {
-            return Err(ModelProfileError::EmptySystemPrompt);
-        }
         let supported = supported_tool_definitions();
-        let mut seen = BTreeSet::new();
-        let mut tool_definitions = Vec::new();
-        for requested in tool_names {
-            let name = requested.as_ref();
-            if !seen.insert(name.to_owned()) {
-                return Err(ModelProfileError::DuplicateTool {
-                    name: name.to_owned(),
-                });
-            }
-            let Some(definition) = supported
-                .iter()
-                .find(|definition| definition.name() == name)
-            else {
-                return Err(ModelProfileError::UnsupportedTool {
-                    name: name.to_owned(),
-                });
-            };
-            tool_definitions.push(definition.clone());
-        }
-        if tool_definitions.is_empty() {
-            return Err(ModelProfileError::EmptyToolSet);
-        }
-        Ok(Self {
-            identity,
-            tool_definitions,
-            system_prompt,
-            action_surface: ActionSurface::structured_calls(),
-        })
+        ModelProfileConfig::new(identity, tool_names, system_prompt)?.resolve(&supported)
     }
 
     /// Returns the packaged Pi profile used by default.

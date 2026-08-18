@@ -9,19 +9,22 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::process::ExitCode;
 
-use clap::{Args, Parser, Subcommand};
+use clap::builder::PossibleValuesParser;
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use crate::coding_agent::{CodingAgent, CodingAgentError, CodingStepOutcome};
-use crate::coding_tools::FilesystemCodingTools;
+use crate::harness::HarnessError;
 use crate::model::{
     BearerToken, ModelConfigError, OpenAiChatCompletionsConfig, OpenAiChatCompletionsModel,
     ReasoningEffort,
 };
-use crate::model_profile::BuiltinModelProfile;
+
+pub use crate::harness::{Harness, HarnessBuilder};
 
 pub mod coding_agent;
 pub mod coding_tools;
 pub mod conversation;
+pub mod harness;
 pub mod model;
 pub mod model_profile;
 pub mod shell_command;
@@ -52,8 +55,11 @@ struct RunArgs {
     model: String,
     #[arg(long, value_enum)]
     reasoning_effort: Option<ReasoningEffort>,
-    #[arg(long, value_enum, default_value = "pi")]
-    profile: BuiltinModelProfile,
+    #[arg(
+        long,
+        help = "Compiled profile identity; defaults to the harness default"
+    )]
+    profile: Option<String>,
     #[arg(long, default_value = "20")]
     max_turns: NonZeroUsize,
     #[arg(long)]
@@ -64,7 +70,7 @@ struct RunArgs {
 enum CliError {
     Configuration(ModelConfigError),
     CodingAgent(CodingAgentError),
-    CodingTools(std::io::Error),
+    Harness(HarnessError),
     MissingBearerToken { name: String, message: String },
     MissingTerminalMessage,
 }
@@ -74,7 +80,7 @@ impl fmt::Display for CliError {
         match self {
             Self::Configuration(error) => write!(formatter, "model configuration failed: {error}"),
             Self::CodingAgent(error) => error.fmt(formatter),
-            Self::CodingTools(error) => write!(formatter, "coding tool setup failed: {error}"),
+            Self::Harness(error) => error.fmt(formatter),
             Self::MissingBearerToken { name, message } => {
                 write!(
                     formatter,
@@ -93,7 +99,7 @@ impl Error for CliError {
         match self {
             Self::Configuration(error) => Some(error),
             Self::CodingAgent(error) => Some(error),
-            Self::CodingTools(error) => Some(error),
+            Self::Harness(error) => Some(error),
             Self::MissingBearerToken { .. } | Self::MissingTerminalMessage => None,
         }
     }
@@ -108,6 +114,12 @@ impl From<ModelConfigError> for CliError {
 impl From<CodingAgentError> for CliError {
     fn from(error: CodingAgentError) -> Self {
         Self::CodingAgent(error)
+    }
+}
+
+impl From<HarnessError> for CliError {
+    fn from(error: HarnessError) -> Self {
+        Self::Harness(error)
     }
 }
 
@@ -128,7 +140,36 @@ impl From<CodingAgentError> for CliError {
 /// ```
 #[must_use]
 pub fn run_coding_cli() -> ExitCode {
-    let exit_code = match execute(Cli::parse()) {
+    let harness = match Harness::builtin(".") {
+        Ok(harness) => harness,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    run_coding_cli_with(harness)
+}
+
+/// Runs the standard CLI using statically composed tools and profiles.
+#[must_use]
+pub fn run_coding_cli_with(harness: Harness) -> ExitCode {
+    let profile_names = harness
+        .profile_selectors()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let default_profile = harness.default_profile().to_owned();
+    let command = Cli::command().mut_subcommand("run", |command| {
+        command.mut_arg("profile", |argument| {
+            argument
+                .value_parser(PossibleValuesParser::new(profile_names))
+                .help(format!(
+                    "Compiled profile identity [default: {default_profile}]"
+                ))
+        })
+    });
+    let matches = command.get_matches();
+    let cli = Cli::from_arg_matches(&matches).expect("clap matches must decode into the CLI");
+    let exit_code = match execute(cli, harness) {
         Ok(exit_code) => exit_code,
         Err(error) => {
             eprintln!("error: {error}");
@@ -138,13 +179,13 @@ pub fn run_coding_cli() -> ExitCode {
     ExitCode::from(exit_code)
 }
 
-fn execute(cli: Cli) -> Result<u8, CliError> {
+fn execute(cli: Cli, harness: Harness) -> Result<u8, CliError> {
     match cli.command {
-        Command::Run(args) => run(args),
+        Command::Run(args) => run(args, harness),
     }
 }
 
-fn run(args: RunArgs) -> Result<u8, CliError> {
+fn run(args: RunArgs, harness: Harness) -> Result<u8, CliError> {
     let RunArgs {
         task,
         base_url,
@@ -154,6 +195,7 @@ fn run(args: RunArgs) -> Result<u8, CliError> {
         max_turns,
         bearer_token_env,
     } = args;
+    let (tools, profile) = harness.into_session(profile.as_deref())?;
     let mut config = OpenAiChatCompletionsConfig::new(base_url, model)?;
     if let Some(effort) = reasoning_effort {
         config = config.with_reasoning_effort(effort);
@@ -165,10 +207,9 @@ fn run(args: RunArgs) -> Result<u8, CliError> {
         })?;
         config = config.with_bearer_token(BearerToken::new(value)?);
     }
-    let tools = FilesystemCodingTools::new(".").map_err(CliError::CodingTools)?;
     let model = OpenAiChatCompletionsModel::new(config);
-    let mut agent = CodingAgent::with_profile(model, tools, task, profile.resolve())
-        .map_err(CodingAgentError::from)?;
+    let mut agent =
+        CodingAgent::with_profile(model, tools, task, profile).map_err(CodingAgentError::from)?;
 
     for turn in 1..=max_turns.get() {
         match agent.step()? {
