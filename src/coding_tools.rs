@@ -54,6 +54,8 @@ pub enum ToolErrorCode {
     UnknownTool,
     /// The provider arguments do not match the tool schema.
     InvalidArguments,
+    /// A valid action used a presentation excluded by the selected profile.
+    PresentationMismatch,
     /// A path is empty, escapes the root, or traverses a symbolic link.
     InvalidPath,
     /// The requested path does not exist.
@@ -99,6 +101,7 @@ impl ToolErrorCode {
         match self {
             Self::UnknownTool => "unknown_tool",
             Self::InvalidArguments => "invalid_arguments",
+            Self::PresentationMismatch => "presentation_mismatch",
             Self::InvalidPath => "invalid_path",
             Self::NotFound => "not_found",
             Self::NotAFile => "not_a_file",

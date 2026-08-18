@@ -9,7 +9,65 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::coding_tools::{FilesystemCodingTools, PI_CODING_TOOL_NAMES};
+use crate::conversation::ToolCall;
 use crate::model::ModelToolDefinition;
+use crate::typed_shell::{TypedShellAction, TypedShellCodec, TypedShellError};
+
+/// The internal correlation name used for assistant-authored typed-shell text.
+pub(crate) const TYPED_SHELL_CALL_NAME: &str = "typed_shell";
+
+/// Identifies one current coding action independently of its presentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionKind {
+    /// Reads one file.
+    Read,
+    /// Searches workspace paths or contents.
+    Search,
+    /// Performs exact file mutation.
+    Edit,
+    /// Creates or completely rewrites a file.
+    Write,
+    /// Runs a general shell command.
+    Bash,
+}
+
+/// Identifies one model-facing representation of a current coding action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionPresentation {
+    /// Uses a provider-native call with JSON Schema arguments.
+    StructuredJson,
+    /// Uses one canonical command from the bounded typed-shell language.
+    TypedShell,
+}
+
+/// Selects how current coding actions are represented to the model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionSurfaceProfile {
+    /// Uses provider-native structured calls for every action.
+    #[default]
+    StructuredJson,
+    /// Uses typed shell for reads/searches and structured calls for mutations/Bash.
+    HybridTypedShell,
+}
+
+impl ActionSurfaceProfile {
+    /// Returns the presentation selected for one current action kind.
+    #[must_use]
+    pub const fn presentation_for(self, kind: ActionKind) -> ActionPresentation {
+        match self {
+            Self::StructuredJson => ActionPresentation::StructuredJson,
+            Self::HybridTypedShell => match kind {
+                ActionKind::Read | ActionKind::Search => ActionPresentation::TypedShell,
+                ActionKind::Edit | ActionKind::Write | ActionKind::Bash => {
+                    ActionPresentation::StructuredJson
+                }
+            },
+        }
+    }
+}
 
 /// Identifies a resolved model-facing profile independently of provider model names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +131,8 @@ pub enum BuiltinModelProfile {
     Pi,
     /// The core local Claude Code surface: Read, Write, Edit, Glob, Grep, and Bash.
     ClaudeCode,
+    /// Typed `cat`/`rg` reads and searches with structured mutation and Bash calls.
+    HybridTypedShell,
 }
 
 impl BuiltinModelProfile {
@@ -82,6 +142,7 @@ impl BuiltinModelProfile {
         match self {
             Self::Pi => ModelProfile::pi(),
             Self::ClaudeCode => ModelProfile::claude_code(),
+            Self::HybridTypedShell => ModelProfile::hybrid_typed_shell(),
         }
     }
 }
@@ -96,6 +157,7 @@ pub struct ModelProfile {
     identity: ProfileIdentity,
     tool_definitions: Vec<ModelToolDefinition>,
     system_prompt: String,
+    action_surface: ActionSurfaceProfile,
 }
 
 impl ModelProfile {
@@ -148,6 +210,7 @@ impl ModelProfile {
             identity,
             tool_definitions,
             system_prompt,
+            action_surface: ActionSurfaceProfile::StructuredJson,
         })
     }
 
@@ -173,10 +236,35 @@ impl ModelProfile {
         .expect("the built-in Claude Code profile must remain valid")
     }
 
+    /// Returns the hybrid typed-shell profile adapted to the current tool set.
+    #[must_use]
+    pub fn hybrid_typed_shell() -> Self {
+        Self::new(
+            ProfileIdentity::new("hybrid-typed-shell"),
+            ["Read", "Grep", "Edit", "Write", "Bash"],
+            "You are an expert coding assistant using a hybrid typed-shell interface. To read a file, respond with exactly one canonical `cat PATH` command and no other text. To search file contents, respond with exactly one canonical `rg QUERY` command and no other text. Use the structured Edit and Write tools for mutations and Bash for general commands, including tests. Do not wrap typed-shell commands in Markdown fences. Any ordinary assistant response without a command or tool call completes the task.",
+        )
+        .expect("the built-in hybrid typed-shell profile must remain valid")
+        .with_action_surface(ActionSurfaceProfile::HybridTypedShell)
+    }
+
+    /// Replaces the action presentation while preserving identity, prompt, and tools.
+    #[must_use]
+    pub const fn with_action_surface(mut self, action_surface: ActionSurfaceProfile) -> Self {
+        self.action_surface = action_surface;
+        self
+    }
+
     /// Returns this profile's stable identity.
     #[must_use]
     pub const fn identity(&self) -> &ProfileIdentity {
         &self.identity
+    }
+
+    /// Returns how this profile presents current coding actions to the model.
+    #[must_use]
+    pub const fn action_surface(&self) -> ActionSurfaceProfile {
+        self.action_surface
     }
 
     /// Returns the ordered names exposed to the model by this profile.
@@ -191,12 +279,79 @@ impl ModelProfile {
         &self.tool_definitions
     }
 
+    /// Returns only the structured definitions visible in provider requests.
+    #[must_use]
+    pub fn model_tool_definitions(&self) -> Vec<ModelToolDefinition> {
+        self.tool_definitions
+            .iter()
+            .filter(|definition| {
+                tool_action_kind(definition.name()).is_none_or(|kind| {
+                    self.action_surface.presentation_for(kind) == ActionPresentation::StructuredJson
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Returns whether this profile authorizes a provider-emitted tool name.
     #[must_use]
     pub fn allows_tool(&self, name: &str) -> bool {
         self.tool_definitions
             .iter()
             .any(|definition| definition.name() == name)
+    }
+
+    /// Returns whether a provider-native structured call uses the selected presentation.
+    #[must_use]
+    pub fn allows_structured_tool(&self, name: &str) -> bool {
+        self.allows_tool(name)
+            && tool_action_kind(name).is_none_or(|kind| {
+                self.action_surface.presentation_for(kind) == ActionPresentation::StructuredJson
+            })
+    }
+
+    /// Returns whether assistant text should be interpreted as typed shell.
+    #[must_use]
+    pub fn recognizes_typed_shell(&self, text: &str) -> bool {
+        self.action_surface == ActionSurfaceProfile::HybridTypedShell
+            && TypedShellCodec::recognizes(text)
+    }
+
+    /// Lowers canonical typed-shell text into one executable internal tool call.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed syntax error or an unavailable-action error when this
+    /// profile does not include the decoded implementation.
+    pub fn lower_typed_shell(
+        &self,
+        call_id: impl Into<String>,
+        command: &str,
+    ) -> Result<ToolCall, TypedShellError> {
+        let call_id = call_id.into();
+        match TypedShellCodec::decode(command)? {
+            TypedShellAction::Read { path } if self.allows_tool("Read") => Ok(ToolCall::new(
+                call_id,
+                "Read",
+                serde_json::json!({"file_path": path}).to_string(),
+            )),
+            TypedShellAction::Read { path } if self.allows_tool("read") => Ok(ToolCall::new(
+                call_id,
+                "read",
+                serde_json::json!({"path": path}).to_string(),
+            )),
+            TypedShellAction::Read { .. } => {
+                Err(TypedShellError::UnavailableAction { action: "read" })
+            }
+            TypedShellAction::Search { query } if self.allows_tool("Grep") => Ok(ToolCall::new(
+                call_id,
+                "Grep",
+                serde_json::json!({"pattern": query, "output_mode": "content"}).to_string(),
+            )),
+            TypedShellAction::Search { .. } => {
+                Err(TypedShellError::UnavailableAction { action: "search" })
+            }
+        }
     }
 
     /// Builds the system prompt for a concrete workspace.
@@ -220,4 +375,15 @@ fn supported_tool_definitions() -> Vec<ModelToolDefinition> {
     let mut definitions = FilesystemCodingTools::pi_definitions();
     definitions.extend(FilesystemCodingTools::definitions());
     definitions
+}
+
+fn tool_action_kind(name: &str) -> Option<ActionKind> {
+    match name {
+        "Read" | "read" => Some(ActionKind::Read),
+        "Glob" | "Grep" => Some(ActionKind::Search),
+        "Edit" | "edit" => Some(ActionKind::Edit),
+        "Write" | "write" => Some(ActionKind::Write),
+        "Bash" | "bash" => Some(ActionKind::Bash),
+        _ => None,
+    }
 }

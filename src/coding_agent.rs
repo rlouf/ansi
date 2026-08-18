@@ -13,13 +13,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::coding_tools::{FilesystemCodingTools, ToolErrorCode, ToolExecution};
 use crate::conversation::{
-    Conversation, ConversationCursor, ConversationError, ConversationMessage, ToolResultMessage,
+    AssistantMessage, Conversation, ConversationCursor, ConversationError, ConversationMessage,
+    ToolCall, ToolResultMessage,
 };
 use crate::model::{
     ConversationModel, ConversationModelOutput, ModelError, ModelTiming, ModelToolDefinition,
     ModelUsage,
 };
-use crate::model_profile::ModelProfile;
+use crate::model_profile::{ModelProfile, TYPED_SHELL_CALL_NAME};
 
 const DEFAULT_MODEL_ATTEMPTS: usize = 3;
 const DEFAULT_TOOL_CALLS_PER_TURN: usize = 16;
@@ -238,7 +239,7 @@ where
         profile: ModelProfile,
     ) -> Result<Self, ConversationError> {
         let system_prompt = profile.system_prompt(tools.root());
-        let tool_definitions = profile.tool_definitions().to_vec();
+        let tool_definitions = profile.model_tool_definitions();
         Ok(Self {
             model,
             tools,
@@ -301,10 +302,23 @@ where
             match generated {
                 Ok(output) => {
                     let ConversationModelOutput {
-                        message,
+                        mut message,
                         usage,
                         timing,
                     } = output;
+                    if !message.has_tool_calls()
+                        && self.profile.recognizes_typed_shell(message.content())
+                    {
+                        let content = message.content().to_owned();
+                        message = AssistantMessage::new(
+                            &content,
+                            vec![ToolCall::new(
+                                format!("typed_shell_{turn}_{attempt}"),
+                                TYPED_SHELL_CALL_NAME,
+                                serde_json::json!({"command": content}).to_string(),
+                            )],
+                        );
+                    }
                     let tool_call_count = message.tool_calls().len();
                     let validation = self.conversation.push_assistant(message);
                     match validation {
@@ -366,7 +380,36 @@ where
                     ));
                 }
             };
-            let execution = if !self.profile.allows_tool(call.name()) {
+            let execution = if call_index >= self.recovery.tool_calls_per_turn() {
+                ToolExecution::error(
+                    ToolErrorCode::CallLimit,
+                    format!(
+                        "only {} tool calls may execute in one assistant turn",
+                        self.recovery.tool_calls_per_turn()
+                    ),
+                )
+            } else if call.name() == TYPED_SHELL_CALL_NAME
+                && call.id().starts_with("typed_shell_")
+                && self.profile.recognizes_typed_shell(
+                    match &self.conversation.messages()[assistant_message_index] {
+                        ConversationMessage::Assistant(message) => message.content(),
+                        ConversationMessage::User(_) | ConversationMessage::ToolResult(_) => "",
+                    },
+                )
+            {
+                self.execute_typed_shell(&call)
+            } else if self.profile.allows_tool(call.name())
+                && !self.profile.allows_structured_tool(call.name())
+            {
+                ToolExecution::error(
+                    ToolErrorCode::PresentationMismatch,
+                    format!(
+                        "tool {} requires typed shell under profile {}",
+                        call.name(),
+                        self.profile.identity().as_str()
+                    ),
+                )
+            } else if !self.profile.allows_tool(call.name()) {
                 ToolExecution::error(
                     ToolErrorCode::UnknownTool,
                     format!(
@@ -376,16 +419,8 @@ where
                         self.profile.tool_names().collect::<Vec<_>>().join(", ")
                     ),
                 )
-            } else if call_index < self.recovery.tool_calls_per_turn() {
-                self.tools.execute(&call)
             } else {
-                ToolExecution::error(
-                    ToolErrorCode::CallLimit,
-                    format!(
-                        "only {} tool calls may execute in one assistant turn",
-                        self.recovery.tool_calls_per_turn()
-                    ),
-                )
+                self.tools.execute(&call)
             };
             let is_error = execution.is_error();
             let error_code = execution.error_code();
@@ -480,6 +515,25 @@ where
             });
         }
         None
+    }
+
+    fn execute_typed_shell(&mut self, call: &ToolCall) -> ToolExecution {
+        let command = serde_json::from_str::<serde_json::Value>(call.arguments_json())
+            .ok()
+            .and_then(|arguments| arguments.get("command")?.as_str().map(str::to_owned));
+        let Some(command) = command else {
+            return ToolExecution::error(
+                ToolErrorCode::InvalidArguments,
+                "typed shell call is missing its command text",
+            );
+        };
+        let lowered = match self.profile.lower_typed_shell(call.id(), &command) {
+            Ok(lowered) => lowered,
+            Err(error) => {
+                return ToolExecution::error(ToolErrorCode::InvalidArguments, error.to_string());
+            }
+        };
+        self.tools.execute(&lowered)
     }
 }
 

@@ -153,6 +153,7 @@ fn run_help_exposes_the_claude_code_profile() {
     assert!(stdout.contains("--profile <PROFILE>"));
     assert!(stdout.contains("pi"));
     assert!(stdout.contains("claude-code"));
+    assert!(stdout.contains("hybrid-typed-shell"));
     assert!(!stdout.contains("run-tests"));
     assert!(!stdout.contains("finish"));
 }
@@ -239,6 +240,55 @@ fn second_request_contains_call_and_correlated_result() {
     assert_eq!(roles, ["system", "user", "assistant", "tool"]);
     assert_eq!(second["messages"][2]["tool_calls"][0]["id"], "call_1");
     assert_eq!(second["messages"][3]["tool_call_id"], "call_1");
+    assert!(
+        second["messages"][3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("alpha")
+    );
+}
+
+#[test]
+fn hybrid_profile_executes_typed_shell_text_without_exposing_read_or_search_tools() {
+    let root = TempDir::new().unwrap();
+    fs::write(root.path().join("input.txt"), "alpha\nbeta\n").unwrap();
+    let server = FakeServer::new(vec![
+        assistant_text("cat input.txt"),
+        assistant_text("Inspected."),
+    ]);
+    let output = command()
+        .current_dir(root.path())
+        .args([
+            "run",
+            "--task",
+            "Inspect input.txt.",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+            "--profile",
+            "hybrid-typed-shell",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "Inspected.\n");
+    let requests = server.finish(2);
+    let first: Value = serde_json::from_str(&requests[0].body).unwrap();
+    let names = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["Edit", "Write", "Bash"]);
+    let second: Value = serde_json::from_str(&requests[1].body).unwrap();
+    assert_eq!(second["messages"][2]["content"], "cat input.txt");
+    assert_eq!(
+        second["messages"][2]["tool_calls"][0]["function"]["name"],
+        "typed_shell"
+    );
     assert!(
         second["messages"][3]["content"]
             .as_str()

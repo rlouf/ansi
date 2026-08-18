@@ -79,19 +79,39 @@ The CLI packages two profiles:
 | --- | --- |
 | `pi` (default) | `read`, `bash`, `edit`, `write` |
 | `claude-code` | `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Bash` |
+| `hybrid-typed-shell` | typed `cat`/`rg` text plus structured `Edit`, `Write`, `Bash` |
+
+The restored hybrid mapping is adapted to the current action set:
+
+| Action | Read | Search | Edit | Write | Bash |
+| --- | --- | --- | --- | --- | --- |
+| `StructuredJson` | structured | structured | structured | structured | structured |
+| `HybridTypedShell` | typed shell | typed shell | structured | structured | structured |
+
+There are deliberately no dedicated `RunTests` or `Finish` actions. Tests run
+through structured `Bash`, and ordinary assistant prose completes the task.
+Under the hybrid profile, a text-only `cat PATH` or `rg QUERY` response is
+converted into a correlated tool call. The grammar is strict and never invokes
+a shell; malformed candidate commands return recoverable tool errors.
 
 `ModelProfile` is also extensible programmatically. A custom profile supplies
 its own stable identity, system prompt, and ordered allowlist drawn from the
 tool implementations supported by the harness:
 
 ```rust
-use harness::model_profile::{ModelProfile, ProfileIdentity};
+use harness::model_profile::{
+    ActionSurfaceProfile, ModelProfile, ProfileIdentity,
+};
 
 let reviewer = ModelProfile::new(
     ProfileIdentity::new("reviewer"),
     ["read", "bash"],
     "Review the workspace without modifying files.",
 )?;
+
+let custom_hybrid = reviewer
+    .clone()
+    .with_action_surface(ActionSurfaceProfile::HybridTypedShell);
 # Ok::<(), harness::model_profile::ModelProfileError>(())
 ```
 
@@ -125,6 +145,11 @@ where timeout is measured in seconds. Batched Pi edits are validated against
 the original file and applied atomically. The Claude Code profile uses the
 uppercase forms documented below; both surfaces share the same bounded local
 executor and mutation checks.
+
+The hybrid codec supports only canonical single-action commands. For example,
+paths and queries containing spaces must use the canonical quoting produced by
+the codec. Markdown fences, pipelines, redirects, command substitution, and
+multiple commands are not part of this typed language.
 
 ### Read
 
@@ -275,6 +300,7 @@ Key files:
 - `src/model.rs`: OpenAI-compatible transport and bidirectional conversation
   mapping.
 - `src/model_profile.rs`: model-facing prompt and tool-surface profiles.
+- `src/typed_shell.rs`: strict `cat`/`rg` action encoding and decoding.
 - `src/lib.rs` and `src/main.rs`: CLI configuration and packaged entry point.
 
 ## Development

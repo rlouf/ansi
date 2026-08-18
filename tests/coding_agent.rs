@@ -211,6 +211,106 @@ fn user_defined_profile_enforces_its_tool_allowlist() {
 }
 
 #[test]
+fn hybrid_profile_lowers_typed_shell_text_and_continues_the_conversation() {
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(workspace.path().join("input.txt"), "alpha\nbeta\n").unwrap();
+    let model = ScriptedConversationModel::new(vec![
+        output(AssistantMessage::text("cat input.txt")),
+        output(AssistantMessage::text("Inspected.")),
+    ]);
+    let mut agent = CodingAgent::with_profile(
+        model,
+        FilesystemCodingTools::new(workspace.path()).unwrap(),
+        "Inspect input.txt.",
+        ModelProfile::hybrid_typed_shell(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        agent.step().unwrap(),
+        CodingStepOutcome::Continue {
+            tool_results: 1,
+            tool_errors: 0,
+        }
+    );
+    let ConversationMessage::Assistant(command) = &agent.conversation().messages()[1] else {
+        panic!("typed shell text should remain an assistant message")
+    };
+    assert_eq!(command.content(), "cat input.txt");
+    assert_eq!(command.tool_calls()[0].name(), "typed_shell");
+    let ConversationMessage::ToolResult(result) = &agent.conversation().messages()[2] else {
+        panic!("typed shell should receive a correlated result")
+    };
+    assert!(result.content().contains("alpha"));
+    assert_eq!(
+        agent.model().requests[0].tool_names,
+        ["Edit", "Write", "Bash"].map(String::from)
+    );
+    assert!(matches!(
+        agent.step().unwrap(),
+        CodingStepOutcome::Finished { .. }
+    ));
+}
+
+#[test]
+fn malformed_typed_shell_is_a_recoverable_tool_error() {
+    let workspace = TempDir::new().unwrap();
+    let mut agent = CodingAgent::with_profile(
+        ScriptedConversationModel::new(vec![output(AssistantMessage::text("cat"))]),
+        FilesystemCodingTools::new(workspace.path()).unwrap(),
+        "Inspect a file.",
+        ModelProfile::hybrid_typed_shell(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        agent.step().unwrap(),
+        CodingStepOutcome::Continue {
+            tool_results: 1,
+            tool_errors: 1,
+        }
+    );
+    let ConversationMessage::ToolResult(result) = &agent.conversation().messages()[2] else {
+        panic!("invalid typed shell should receive an error result")
+    };
+    assert!(result.content().contains("wrong number of arguments"));
+}
+
+#[test]
+fn hybrid_profile_rejects_structured_calls_for_typed_shell_actions() {
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(workspace.path().join("input.txt"), "secret\n").unwrap();
+    let mut agent = CodingAgent::with_profile(
+        ScriptedConversationModel::new(vec![output(AssistantMessage::new(
+            "",
+            vec![call(
+                "guessed_read",
+                "Read",
+                json!({"file_path": "input.txt"}),
+            )],
+        ))]),
+        FilesystemCodingTools::new(workspace.path()).unwrap(),
+        "Inspect a file.",
+        ModelProfile::hybrid_typed_shell(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        agent.step().unwrap(),
+        CodingStepOutcome::Continue {
+            tool_results: 1,
+            tool_errors: 1,
+        }
+    );
+    let ConversationMessage::ToolResult(result) = &agent.conversation().messages()[2] else {
+        panic!("presentation mismatch should receive an error result")
+    };
+    assert!(result.content().contains("presentation_mismatch"));
+    assert!(result.content().contains("requires typed shell"));
+    assert!(!result.content().contains("secret"));
+}
+
+#[test]
 fn transient_model_failures_retry_the_exact_unchanged_prefix() {
     let workspace = TempDir::new().unwrap();
     let mut agent = agent(

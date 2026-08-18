@@ -1,7 +1,10 @@
 use std::path::Path;
 
 use harness::coding_tools::{CODING_TOOL_NAMES, PI_CODING_TOOL_NAMES};
-use harness::model_profile::{ModelProfile, ModelProfileError, ProfileIdentity};
+use harness::model_profile::{
+    ActionKind, ActionPresentation, ActionSurfaceProfile, ModelProfile, ModelProfileError,
+    ProfileIdentity,
+};
 
 #[test]
 fn pi_profile_has_only_its_four_default_tools() {
@@ -105,4 +108,54 @@ fn user_profiles_reject_unknown_and_duplicate_tools() {
             name: "read".to_owned(),
         })
     );
+}
+
+#[test]
+fn hybrid_surface_restores_the_typed_shell_mapping_without_test_or_finish_actions() {
+    let surface = ActionSurfaceProfile::HybridTypedShell;
+
+    assert_eq!(
+        surface.presentation_for(ActionKind::Read),
+        ActionPresentation::TypedShell
+    );
+    assert_eq!(
+        surface.presentation_for(ActionKind::Search),
+        ActionPresentation::TypedShell
+    );
+    for kind in [ActionKind::Edit, ActionKind::Write, ActionKind::Bash] {
+        assert_eq!(
+            surface.presentation_for(kind),
+            ActionPresentation::StructuredJson
+        );
+    }
+}
+
+#[test]
+fn hybrid_profile_hides_typed_actions_from_provider_tool_definitions() {
+    let profile = ModelProfile::hybrid_typed_shell();
+
+    assert_eq!(profile.identity().as_str(), "hybrid-typed-shell");
+    assert_eq!(
+        profile.tool_names().collect::<Vec<_>>(),
+        ["Read", "Grep", "Edit", "Write", "Bash"]
+    );
+    assert_eq!(
+        profile
+            .model_tool_definitions()
+            .iter()
+            .map(|definition| definition.name())
+            .collect::<Vec<_>>(),
+        ["Edit", "Write", "Bash"]
+    );
+    let read = profile
+        .lower_typed_shell("call_read", "cat src/lib.rs")
+        .unwrap();
+    assert_eq!(read.name(), "Read");
+    assert!(read.arguments_json().contains("src/lib.rs"));
+    let search = profile.lower_typed_shell("call_rg", "rg retry").unwrap();
+    assert_eq!(search.name(), "Grep");
+    assert!(search.arguments_json().contains("retry"));
+    assert!(!profile.allows_structured_tool("Read"));
+    assert!(!profile.allows_structured_tool("Grep"));
+    assert!(profile.allows_structured_tool("Edit"));
 }
