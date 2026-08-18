@@ -485,7 +485,7 @@ impl FilesystemCodingTools {
             Err(error) => return Err(self.io_failure(&absolute, error)),
         };
 
-        let permissions = if let Some(metadata) = &existing {
+        let (permissions, expected_revision) = if let Some(metadata) = &existing {
             if metadata.file_type().is_symlink() {
                 return Err(self.invalid_symlink(&absolute));
             }
@@ -502,9 +502,9 @@ impl FilesystemCodingTools {
                 ));
             };
             self.ensure_current_revision(&relative, expected)?;
-            Some(metadata.permissions())
+            (Some(metadata.permissions()), Some(expected))
         } else {
-            None
+            (None, None)
         };
 
         self.ensure_parent_directories(&relative)?;
@@ -513,6 +513,7 @@ impl FilesystemCodingTools {
             arguments.content.as_bytes(),
             permissions,
             existing.is_none(),
+            expected_revision,
         )?;
         self.read_stamps
             .insert(relative, blake3::hash(arguments.content.as_bytes()));
@@ -603,6 +604,7 @@ impl FilesystemCodingTools {
             replacement.as_bytes(),
             Some(metadata.permissions()),
             false,
+            Some(expected),
         )?;
         self.read_stamps
             .insert(relative, blake3::hash(replacement.as_bytes()));
@@ -1003,11 +1005,12 @@ impl FilesystemCodingTools {
     }
 
     fn atomic_write(
-        &self,
+        &mut self,
         relative: &Path,
         content: &[u8],
         permissions: Option<Permissions>,
         create_new: bool,
+        expected_revision: Option<blake3::Hash>,
     ) -> Result<(), ToolFailure> {
         self.verify_root()?;
         self.ensure_no_symlinks(relative, create_new)?;
@@ -1025,6 +1028,32 @@ impl FilesystemCodingTools {
                 .as_file()
                 .set_permissions(permissions)
                 .map_err(|error| self.io_failure(&absolute, error))?;
+        }
+        if let Some(expected) = expected_revision {
+            let current = match fs::read(&absolute) {
+                Ok(current) => current,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    self.read_stamps.remove(relative);
+                    return Err(ToolFailure::new(
+                        ToolErrorCode::StaleRevision,
+                        format!(
+                            "{} disappeared after it was read; read it again",
+                            absolute.display()
+                        ),
+                    ));
+                }
+                Err(error) => return Err(self.io_failure(&absolute, error)),
+            };
+            if blake3::hash(&current) != expected {
+                self.read_stamps.remove(relative);
+                return Err(ToolFailure::new(
+                    ToolErrorCode::StaleRevision,
+                    format!(
+                        "{} changed while preparing the update; read it again",
+                        absolute.display()
+                    ),
+                ));
+            }
         }
         let persisted = if create_new {
             temporary.persist_noclobber(&absolute)
