@@ -151,6 +151,10 @@ fn run_help_exposes_the_packaged_profiles() {
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("--profile <PROFILE>"));
+    assert!(stdout.contains("--reasoning-effort <REASONING_EFFORT>"));
+    for effort in ["none", "minimal", "low", "medium", "high", "xhigh"] {
+        assert!(stdout.contains(effort));
+    }
     assert!(stdout.contains("pi"));
     assert!(stdout.contains("claude-code"));
     assert!(stdout.contains("shell-command"));
@@ -199,7 +203,57 @@ fn terminal_turn_defaults_to_the_exact_pi_tool_surface() {
         .collect::<Vec<_>>();
     assert_eq!(names, ["read", "bash", "edit", "write"]);
     assert_eq!(body["tool_choice"], "auto");
+    assert!(body.get("reasoning_effort").is_none());
     assert!(body.get("parallel_tool_calls").is_none());
+}
+
+#[test]
+fn explicit_reasoning_effort_is_forwarded_to_the_api() {
+    let root = TempDir::new().unwrap();
+    let server = FakeServer::new(vec![assistant_text("Done.")]);
+    let output = command()
+        .current_dir(root.path())
+        .args([
+            "run",
+            "--task",
+            "Inspect this repository.",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+            "--reasoning-effort",
+            "high",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    let requests = server.finish(1);
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(body["reasoning_effort"], "high");
+}
+
+#[test]
+fn unsupported_reasoning_effort_is_rejected_before_generation() {
+    let output = command()
+        .args([
+            "run",
+            "--task",
+            "Inspect.",
+            "--base-url",
+            "http://127.0.0.1:1/v1",
+            "--model",
+            "test-model",
+            "--reasoning-effort",
+            "ultra",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("invalid value 'ultra'"));
+    assert!(stderr.contains("xhigh"));
 }
 
 #[test]

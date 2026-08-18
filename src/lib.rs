@@ -15,6 +15,7 @@ use crate::coding_agent::{CodingAgent, CodingAgentError, CodingStepOutcome};
 use crate::coding_tools::FilesystemCodingTools;
 use crate::model::{
     BearerToken, ModelConfigError, OpenAiChatCompletionsConfig, OpenAiChatCompletionsModel,
+    ReasoningEffort,
 };
 use crate::model_profile::BuiltinModelProfile;
 
@@ -49,6 +50,8 @@ struct RunArgs {
     base_url: String,
     #[arg(long)]
     model: String,
+    #[arg(long, value_enum)]
+    reasoning_effort: Option<ReasoningEffort>,
     #[arg(long, value_enum, default_value = "pi")]
     profile: BuiltinModelProfile,
     #[arg(long, default_value = "20")]
@@ -146,11 +149,15 @@ fn run(args: RunArgs) -> Result<u8, CliError> {
         task,
         base_url,
         model,
+        reasoning_effort,
         profile,
         max_turns,
         bearer_token_env,
     } = args;
     let mut config = OpenAiChatCompletionsConfig::new(base_url, model)?;
+    if let Some(effort) = reasoning_effort {
+        config = config.with_reasoning_effort(effort);
+    }
     if let Some(name) = bearer_token_env {
         let value = env::var(&name).map_err(|error| CliError::MissingBearerToken {
             name,

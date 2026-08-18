@@ -24,6 +24,7 @@ cargo run --manifest-path /path/to/harness/Cargo.toml --locked -- run \
   --task "Fix the failing parser tests." \
   --base-url http://127.0.0.1:8080/v1 \
   --model your-model \
+  --reasoning-effort high \
   --profile pi \
   --max-turns 20
 ```
@@ -31,6 +32,12 @@ cargo run --manifest-path /path/to/harness/Cargo.toml --locked -- run \
 `--profile` defaults to `pi`; use `--profile claude-code` for the six-tool
 Claude Code compatibility surface or `--profile shell-command` for constrained
 `cat`/`rg` text. The former `hybrid-typed-shell` name remains a CLI alias.
+
+`--reasoning-effort` accepts `none`, `minimal`, `low`, `medium`, `high`, or
+`xhigh` and forwards the selected value as the optional Chat Completions
+`reasoning_effort` field. The field is omitted when the flag is absent, leaving
+the provider and model to choose their default. Supported levels vary by model;
+an incompatible selection is reported by the provider.
 
 For an authenticated OpenAI-compatible endpoint, name the environment
 variable containing the token:

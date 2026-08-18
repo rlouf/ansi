@@ -5,6 +5,7 @@ use std::error::Error;
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::conversation::{AssistantMessage, Conversation, ConversationMessage, ToolCall};
@@ -86,12 +87,49 @@ impl fmt::Debug for BearerToken {
     }
 }
 
+/// Selects how much reasoning work a compatible model should perform.
+///
+/// Individual models may support only a subset of these provider-defined
+/// values. Leaving the setting unset preserves the provider's model default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    /// Requests no reasoning work on models that support it.
+    None,
+    /// Requests the smallest nonzero reasoning budget.
+    Minimal,
+    /// Requests a low reasoning budget.
+    Low,
+    /// Requests a medium reasoning budget.
+    Medium,
+    /// Requests a high reasoning budget.
+    High,
+    /// Requests the highest reasoning budget on models that support it.
+    Xhigh,
+}
+
+impl ReasoningEffort {
+    /// Returns the provider-visible request value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+        }
+    }
+}
+
 /// Configures one synchronous OpenAI-compatible Chat Completions adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenAiChatCompletionsConfig {
     endpoint: String,
     model: String,
     bearer_token: Option<BearerToken>,
+    reasoning_effort: Option<ReasoningEffort>,
     timeout: Duration,
     response_body_limit: u64,
 }
@@ -125,6 +163,7 @@ impl OpenAiChatCompletionsConfig {
             endpoint,
             model,
             bearer_token: None,
+            reasoning_effort: None,
             timeout: DEFAULT_OPENAI_TIMEOUT,
             response_body_limit: DEFAULT_OPENAI_RESPONSE_LIMIT,
         })
@@ -134,6 +173,13 @@ impl OpenAiChatCompletionsConfig {
     #[must_use]
     pub fn with_bearer_token(mut self, token: BearerToken) -> Self {
         self.bearer_token = Some(token);
+        self
+    }
+
+    /// Requests an explicit reasoning effort from compatible models.
+    #[must_use]
+    pub const fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
+        self.reasoning_effort = Some(effort);
         self
     }
 
@@ -161,6 +207,12 @@ impl OpenAiChatCompletionsConfig {
     #[must_use]
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// Returns the explicit reasoning effort, if one was selected.
+    #[must_use]
+    pub const fn reasoning_effort(&self) -> Option<ReasoningEffort> {
+        self.reasoning_effort
     }
 }
 
@@ -363,14 +415,24 @@ impl OpenAiChatCompletionsModel {
                 })
             })
             .collect::<Vec<_>>();
-        Ok(serde_json::json!({
+        let mut request = serde_json::json!({
             "model": self.config.model,
             "messages": messages,
             "tools": tools,
             "tool_choice": "auto",
             "n": 1,
             "stream": false,
-        }))
+        });
+        if let Some(effort) = self.config.reasoning_effort {
+            request
+                .as_object_mut()
+                .expect("the request root must remain an object")
+                .insert(
+                    "reasoning_effort".to_owned(),
+                    serde_json::Value::String(effort.as_str().to_owned()),
+                );
+        }
+        Ok(request)
     }
 
     fn send(
@@ -717,12 +779,27 @@ mod tests {
             .unwrap();
 
         assert_eq!(request["tool_choice"], "auto");
+        assert!(request.get("reasoning_effort").is_none());
         assert!(request.get("parallel_tool_calls").is_none());
         assert_eq!(request["messages"][0]["role"], "system");
         assert_eq!(request["messages"][1]["role"], "user");
         assert_eq!(request["messages"][2]["role"], "assistant");
         assert_eq!(request["messages"][3]["role"], "tool");
         assert_eq!(request["messages"][3]["tool_call_id"], "call_1");
+    }
+
+    #[test]
+    fn request_includes_explicit_reasoning_effort() {
+        let config = OpenAiChatCompletionsConfig::new("http://localhost:8080/v1", "test-model")
+            .unwrap()
+            .with_reasoning_effort(ReasoningEffort::High);
+        assert_eq!(config.reasoning_effort(), Some(ReasoningEffort::High));
+        let model = OpenAiChatCompletionsModel::new(config);
+        let conversation = Conversation::new("inspect").unwrap();
+
+        let request = model.request("", &conversation, &[]).unwrap();
+
+        assert_eq!(request["reasoning_effort"], "high");
     }
 
     #[test]
