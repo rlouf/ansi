@@ -1,4 +1,4 @@
-//! Defines opaque capability contracts, invocations, and session lifecycles.
+//! Defines capability contracts, invocations, outcomes, and session lifecycles.
 
 use std::error::Error;
 use std::fmt;
@@ -9,13 +9,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::world::World;
 
-/// Classifies a recoverable opaque-capability failure.
+/// Classifies a recoverable capability failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum OpaqueErrorCode {
+pub enum CapabilityErrorCode {
     /// The function or internal capability is unavailable.
     UnknownCapability,
-    /// Arguments do not match the registered opaque contract.
+    /// Arguments do not match the registered capability contract.
     InvalidArguments,
     /// The capability failed for an implementation-specific reason.
     Io,
@@ -27,7 +27,7 @@ pub enum OpaqueErrorCode {
 pub struct CapabilityId(String);
 
 impl CapabilityId {
-    /// Creates an opaque internal identity.
+    /// Creates a stable internal identity.
     #[must_use]
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
@@ -48,7 +48,7 @@ pub struct CapabilityContract {
 }
 
 impl CapabilityContract {
-    /// Creates a canonical opaque capability contract.
+    /// Creates a canonical capability contract.
     #[must_use]
     pub fn new(id: CapabilityId, canonical_parameters: serde_json::Value) -> Self {
         Self {
@@ -72,22 +72,25 @@ impl CapabilityContract {
 
 /// One canonical invocation produced only through a validated presentation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpaqueInvocation {
-    tool: CapabilityId,
+pub struct CapabilityInvocation {
+    capability_id: CapabilityId,
     arguments: serde_json::Value,
 }
 
-impl OpaqueInvocation {
+impl CapabilityInvocation {
     /// Creates a canonical invocation for one internal capability.
     #[must_use]
-    pub fn new(tool: CapabilityId, arguments: serde_json::Value) -> Self {
-        Self { tool, arguments }
+    pub fn new(capability_id: CapabilityId, arguments: serde_json::Value) -> Self {
+        Self {
+            capability_id,
+            arguments,
+        }
     }
 
     /// Returns the internal capability identity.
     #[must_use]
-    pub const fn tool(&self) -> &CapabilityId {
-        &self.tool
+    pub const fn capability_id(&self) -> &CapabilityId {
+        &self.capability_id
     }
 
     /// Returns the canonical arguments.
@@ -99,19 +102,19 @@ impl OpaqueInvocation {
     /// Splits this invocation into its identity and canonical arguments.
     #[must_use]
     pub fn into_parts(self) -> (CapabilityId, serde_json::Value) {
-        (self.tool, self.arguments)
+        (self.capability_id, self.arguments)
     }
 }
 
-/// One opaque result before model-specific rendering.
+/// Stores one capability result before model-specific rendering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpaqueOutcome {
+pub struct CapabilityOutcome {
     content: String,
     is_error: bool,
-    error_code: Option<OpaqueErrorCode>,
+    error_code: Option<CapabilityErrorCode>,
 }
 
-impl OpaqueOutcome {
+impl CapabilityOutcome {
     /// Creates a successful internal result.
     #[must_use]
     pub fn success(content: impl Into<String>) -> Self {
@@ -124,7 +127,7 @@ impl OpaqueOutcome {
 
     /// Creates a failed internal result.
     #[must_use]
-    pub fn error(code: OpaqueErrorCode, content: impl Into<String>) -> Self {
+    pub fn error(code: CapabilityErrorCode, content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
             is_error: true,
@@ -146,11 +149,11 @@ impl OpaqueOutcome {
 
     /// Returns the stable error category when execution failed.
     #[must_use]
-    pub const fn error_code(&self) -> Option<OpaqueErrorCode> {
+    pub const fn error_code(&self) -> Option<CapabilityErrorCode> {
         self.error_code
     }
 
-    pub(crate) fn into_parts(self) -> (String, bool, Option<OpaqueErrorCode>) {
+    pub(crate) fn into_parts(self) -> (String, bool, Option<CapabilityErrorCode>) {
         (self.content, self.is_error, self.error_code)
     }
 }
@@ -218,9 +221,9 @@ impl From<std::io::Error> for CapabilitySetupError {
 }
 
 /// Executes canonical invocations for one provider during one session.
-pub trait OpaqueExecutor {
+pub trait CapabilityExecutor {
     /// Executes one invocation whose identity belongs to this executor.
-    fn execute(&mut self, invocation: OpaqueInvocation) -> OpaqueOutcome;
+    fn execute(&mut self, invocation: CapabilityInvocation) -> CapabilityOutcome;
 }
 
 /// Describes internal capabilities and creates their session executor.
@@ -236,13 +239,13 @@ pub trait CapabilityProvider: Send + Sync {
     fn start(
         &self,
         _context: &SessionContext,
-    ) -> Result<Option<Box<dyn OpaqueExecutor>>, CapabilitySetupError> {
+    ) -> Result<Option<Box<dyn CapabilityExecutor>>, CapabilitySetupError> {
         Ok(None)
     }
 
     /// Creates the session's authoritative semantic world when this provider owns it.
     ///
-    /// Ordinary opaque providers return no world.
+    /// Ordinary capability providers return no world.
     fn start_world(
         &self,
         _context: &SessionContext,
@@ -251,24 +254,11 @@ pub trait CapabilityProvider: Send + Sync {
     }
 }
 
-/// Describes one capability that can be registered without a grouped provider.
-pub trait OpaqueFunction: Send + Sync {
-    /// Returns this function's canonical internal contract.
+/// Describes and executes one independently registered capability.
+pub trait Capability: Send + Sync {
+    /// Returns this capability's canonical internal contract.
     fn contract(&self) -> CapabilityContract;
 
-    /// Creates mutable per-session function state.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the function cannot initialize for this session.
-    fn start(
-        &self,
-        context: &SessionContext,
-    ) -> Result<Box<dyn OpaqueFunctionExecutor>, CapabilitySetupError>;
-}
-
-/// Executes canonical arguments for one function during one session.
-pub trait OpaqueFunctionExecutor {
-    /// Executes one canonical argument object.
-    fn execute(&mut self, arguments: serde_json::Value) -> OpaqueOutcome;
+    /// Executes one canonical argument object in a workspace session.
+    fn execute(&self, context: &SessionContext, arguments: serde_json::Value) -> CapabilityOutcome;
 }

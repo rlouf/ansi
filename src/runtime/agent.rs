@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::capability::opaque::{OpaqueErrorCode, OpaqueInvocation, OpaqueOutcome};
+use crate::capability::{CapabilityErrorCode, CapabilityInvocation, CapabilityOutcome};
 use crate::provider::conversation::{
     AssistantMessage, Conversation, ConversationCursor, ConversationError, ConversationMessage,
     ToolCall, ToolResultMessage,
@@ -662,8 +662,8 @@ where
                         }
                         render_observation(&observation, &self.knowledge)
                     }
-                    Ok(LoweredInvocation::Opaque(invocation)) => {
-                        let outcome = self.tools.execute_opaque(invocation);
+                    Ok(LoweredInvocation::Capability(invocation)) => {
+                        let outcome = self.tools.execute_capability(invocation);
                         self.surface.encode_result(binding_index, outcome)
                     }
                     Err(error) => ModelVisibleResult::error(
@@ -726,7 +726,7 @@ where
     }
 }
 
-/// Combined semantic-world and opaque-capability environment used by the agent.
+/// Combined semantic-world and capability environment used by the agent.
 pub trait AgentEnvironment {
     /// Observes the authoritative ambient workspace.
     fn observe_world(
@@ -739,11 +739,11 @@ pub trait AgentEnvironment {
         action: Action,
     ) -> Result<crate::semantic::observation::Observation, WorldError>;
 
-    /// Executes one explicitly opaque custom capability invocation.
-    fn execute_opaque(&mut self, invocation: OpaqueInvocation) -> OpaqueOutcome {
-        OpaqueOutcome::error(
-            OpaqueErrorCode::UnknownCapability,
-            format!("no opaque provider owns {}", invocation.tool().as_str()),
+    /// Executes one custom capability invocation.
+    fn execute_capability(&mut self, invocation: CapabilityInvocation) -> CapabilityOutcome {
+        CapabilityOutcome::error(
+            CapabilityErrorCode::UnknownCapability,
+            format!("no provider owns {}", invocation.capability_id().as_str()),
         )
     }
 }

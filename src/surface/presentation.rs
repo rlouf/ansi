@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::capability::opaque::{CapabilityId, OpaqueErrorCode, OpaqueInvocation, OpaqueOutcome};
+use crate::capability::{
+    CapabilityErrorCode, CapabilityId, CapabilityInvocation, CapabilityOutcome,
+};
 use crate::provider::conversation::ToolCall;
 use crate::provider::model::ModelToolDefinition;
 
@@ -137,13 +139,13 @@ impl ModelVisibleResult {
         self.content
     }
 
-    pub(crate) fn from_outcome(outcome: OpaqueOutcome) -> Self {
+    pub(crate) fn from_outcome(outcome: CapabilityOutcome) -> Self {
         let (content, is_error, error_code) = outcome.into_parts();
         if let Some(code) = error_code.filter(|_code| is_error) {
             let code = match code {
-                OpaqueErrorCode::UnknownCapability => ModelResultErrorCode::UnknownTool,
-                OpaqueErrorCode::InvalidArguments => ModelResultErrorCode::InvalidArguments,
-                OpaqueErrorCode::Io => ModelResultErrorCode::Io,
+                CapabilityErrorCode::UnknownCapability => ModelResultErrorCode::UnknownTool,
+                CapabilityErrorCode::InvalidArguments => ModelResultErrorCode::InvalidArguments,
+                CapabilityErrorCode::Io => ModelResultErrorCode::Io,
             };
             return Self::error(code, content);
         }
@@ -284,7 +286,10 @@ pub trait ToolPresentation: Send + Sync {
     ///
     /// Returns an error when this binding owns the call name but its arguments
     /// are malformed.
-    fn decode_call(&self, call: &ToolCall) -> Result<Option<OpaqueInvocation>, PresentationError>;
+    fn decode_call(
+        &self,
+        call: &ToolCall,
+    ) -> Result<Option<CapabilityInvocation>, PresentationError>;
 
     /// Attempts to decode constrained assistant text.
     ///
@@ -292,10 +297,10 @@ pub trait ToolPresentation: Send + Sync {
     ///
     /// Returns an error when this binding owns the text trigger but its syntax
     /// is malformed.
-    fn decode_text(&self, text: &str) -> Result<Option<OpaqueInvocation>, PresentationError>;
+    fn decode_text(&self, text: &str) -> Result<Option<CapabilityInvocation>, PresentationError>;
 
     /// Converts an internal outcome into model-visible result content.
-    fn encode_result(&self, outcome: OpaqueOutcome) -> ModelVisibleResult {
+    fn encode_result(&self, outcome: CapabilityOutcome) -> ModelVisibleResult {
         ModelVisibleResult::from_outcome(outcome)
     }
 }
@@ -385,7 +390,10 @@ impl ToolPresentation for StructuredTool {
         None
     }
 
-    fn decode_call(&self, call: &ToolCall) -> Result<Option<OpaqueInvocation>, PresentationError> {
+    fn decode_call(
+        &self,
+        call: &ToolCall,
+    ) -> Result<Option<CapabilityInvocation>, PresentationError> {
         if call.name() != self.definition.name() {
             return Ok(None);
         }
@@ -393,10 +401,13 @@ impl ToolPresentation for StructuredTool {
             PresentationError::new(format!("{} arguments are invalid: {error}", call.name()))
         })?;
         let arguments = (self.decoder)(arguments)?;
-        Ok(Some(OpaqueInvocation::new(self.target.clone(), arguments)))
+        Ok(Some(CapabilityInvocation::new(
+            self.target.clone(),
+            arguments,
+        )))
     }
 
-    fn decode_text(&self, _text: &str) -> Result<Option<OpaqueInvocation>, PresentationError> {
+    fn decode_text(&self, _text: &str) -> Result<Option<CapabilityInvocation>, PresentationError> {
         Ok(None)
     }
 }
@@ -457,15 +468,18 @@ where
         Some(&self.synthetic_name)
     }
 
-    fn decode_call(&self, _call: &ToolCall) -> Result<Option<OpaqueInvocation>, PresentationError> {
+    fn decode_call(
+        &self,
+        _call: &ToolCall,
+    ) -> Result<Option<CapabilityInvocation>, PresentationError> {
         Ok(None)
     }
 
-    fn decode_text(&self, text: &str) -> Result<Option<OpaqueInvocation>, PresentationError> {
+    fn decode_text(&self, text: &str) -> Result<Option<CapabilityInvocation>, PresentationError> {
         if !self.trigger.matches(text) {
             return Ok(None);
         }
-        Ok(Some(OpaqueInvocation::new(
+        Ok(Some(CapabilityInvocation::new(
             self.target.clone(),
             self.codec.decode(text)?,
         )))
@@ -476,7 +490,7 @@ where
 #[derive(Debug)]
 pub(crate) struct DecodedInvocation {
     binding_index: usize,
-    invocation: OpaqueInvocation,
+    invocation: CapabilityInvocation,
 }
 
 impl DecodedInvocation {
@@ -484,7 +498,7 @@ impl DecodedInvocation {
         self.binding_index
     }
 
-    pub(crate) fn into_invocation(self) -> OpaqueInvocation {
+    pub(crate) fn into_invocation(self) -> CapabilityInvocation {
         self.invocation
     }
 }
@@ -646,7 +660,7 @@ impl ModelSurface {
     pub(crate) fn encode_result(
         &self,
         binding_index: usize,
-        outcome: OpaqueOutcome,
+        outcome: CapabilityOutcome,
     ) -> ModelVisibleResult {
         self.bindings[binding_index]
             .presentation()
@@ -697,7 +711,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .into_invocation();
-        assert_eq!(structured.tool(), &tool);
+        assert_eq!(structured.capability_id(), &tool);
         assert_eq!(
             structured.arguments(),
             &serde_json::json!({"value": "hello"})

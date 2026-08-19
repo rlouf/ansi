@@ -1,12 +1,12 @@
-//! Compiles one project function and profile into the standard harness CLI.
+//! Compiles one project capability and profile into the standard harness CLI.
 
 use std::error::Error;
 use std::process::ExitCode;
 
 use harness::Harness;
-use harness::capability::opaque::{
-    CapabilityContract, CapabilityId, CapabilitySetupError, OpaqueErrorCode, OpaqueFunction,
-    OpaqueFunctionExecutor, OpaqueOutcome, SessionContext,
+use harness::capability::{
+    Capability, CapabilityContract, CapabilityErrorCode, CapabilityId, CapabilityOutcome,
+    SessionContext,
 };
 use harness::provider::model::ModelToolDefinition;
 use harness::surface::presentation::StructuredTool;
@@ -15,7 +15,7 @@ use harness::world::filesystem::FilesystemProvider;
 
 struct LookupTicket;
 
-impl OpaqueFunction for LookupTicket {
+impl Capability for LookupTicket {
     fn contract(&self) -> CapabilityContract {
         CapabilityContract::new(
             CapabilityId::new("project.lookup_ticket"),
@@ -28,22 +28,18 @@ impl OpaqueFunction for LookupTicket {
         )
     }
 
-    fn start(
+    fn execute(
         &self,
         _context: &SessionContext,
-    ) -> Result<Box<dyn OpaqueFunctionExecutor>, CapabilitySetupError> {
-        Ok(Box::new(LookupTicketExecutor))
-    }
-}
-
-struct LookupTicketExecutor;
-
-impl OpaqueFunctionExecutor for LookupTicketExecutor {
-    fn execute(&mut self, arguments: serde_json::Value) -> OpaqueOutcome {
+        arguments: serde_json::Value,
+    ) -> CapabilityOutcome {
         let Some(ticket_id) = arguments.get("id").and_then(serde_json::Value::as_str) else {
-            return OpaqueOutcome::error(OpaqueErrorCode::InvalidArguments, "id is required");
+            return CapabilityOutcome::error(
+                CapabilityErrorCode::InvalidArguments,
+                "id is required",
+            );
         };
-        OpaqueOutcome::success(format!("{ticket_id}: example ticket"))
+        CapabilityOutcome::success(format!("{ticket_id}: example ticket"))
     }
 }
 
@@ -66,7 +62,7 @@ fn build_harness() -> Result<Harness, Box<dyn Error>> {
 
     Ok(Harness::builder()
         .provider(FilesystemProvider)
-        .function(LookupTicket)
+        .capability(LookupTicket)
         .profile(profile)
         .build()?)
 }
