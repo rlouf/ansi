@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use harness::action::{Action, Edit, Finish, FinishStatus, Read, RunTests};
+use harness::action::{Action, Edit, Finish, FinishStatus, Read, Replacement, RunTests};
 use harness::contract::{ContractViolation, build_contract};
 use harness::knowledge::KnowledgeState;
 use harness::observation::{
@@ -77,16 +77,22 @@ fn read_snapshot_unlocks_only_a_revision_bound_exact_edit() {
     let valid = Action::Edit(Edit {
         file: source,
         base_revision: revision("file-1"),
-        search: "return False".to_owned(),
-        replacement: "return True".to_owned(),
+        replacements: vec![Replacement {
+            search: "return False".to_owned(),
+            replacement: "return True".to_owned(),
+        }],
+        replace_all: false,
     });
     assert_eq!(after_read.validate(&valid), Ok(()));
 
     let invented_search = Action::Edit(Edit {
         file: source,
         base_revision: revision("file-1"),
-        search: "return Maybe".to_owned(),
-        replacement: "return True".to_owned(),
+        replacements: vec![Replacement {
+            search: "return Maybe".to_owned(),
+            replacement: "return True".to_owned(),
+        }],
+        replace_all: false,
     });
     assert_eq!(
         after_read.validate(&invented_search),
@@ -146,8 +152,11 @@ fn stale_action_updates_current_revision_without_erasing_the_old_snapshot() {
     let edit = Action::Edit(Edit {
         file: source,
         base_revision: revision("file-1"),
-        search: "old".to_owned(),
-        replacement: "new".to_owned(),
+        replacements: vec![Replacement {
+            search: "old".to_owned(),
+            replacement: "new".to_owned(),
+        }],
+        replace_all: false,
     });
     state.apply(&Observation::StaleAction(StaleAction {
         action: edit,
@@ -276,7 +285,11 @@ fn contract_can_hold_large_hidden_reference_domains() {
     let contract = build_contract(&state);
     assert_eq!(contract.readable_files().len(), 1_000);
     assert_eq!(
-        contract.validate(&Action::Read(Read { file: file(999) })),
+        contract.validate(&Action::Read(Read {
+            file: file(999),
+            offset: None,
+            limit: None,
+        })),
         Ok(())
     );
 }

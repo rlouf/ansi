@@ -6,7 +6,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::action::{Action, FinishStatus};
+use crate::action::{Action, FinishStatus, WriteTarget};
 use crate::knowledge::KnowledgeState;
 use crate::refs::{FileRef, Revision, TestRef, WorkspaceRevision};
 
@@ -46,6 +46,8 @@ pub struct ActionContract {
     editable_files: BTreeMap<FileRef, EditTargetContract>,
     runnable_tests: BTreeSet<TestRef>,
     search_available: bool,
+    glob_available: bool,
+    create_available: bool,
     bash_available: bool,
     finish_statuses: BTreeSet<FinishStatus>,
 }
@@ -81,6 +83,18 @@ impl ActionContract {
         self.search_available
     }
 
+    /// Returns whether file creation is available.
+    #[must_use]
+    pub const fn create_available(&self) -> bool {
+        self.create_available
+    }
+
+    /// Returns whether glob discovery is available.
+    #[must_use]
+    pub const fn glob_available(&self) -> bool {
+        self.glob_available
+    }
+
     /// Returns whether general Bash fallback is available.
     #[must_use]
     pub const fn bash_available(&self) -> bool {
@@ -97,16 +111,53 @@ impl ActionContract {
     pub fn validate(&self, action: &Action) -> Result<(), ContractViolation> {
         match action {
             Action::Read(read) => {
-                if self.readable_files.contains(&read.file) {
+                if !self.readable_files.contains(&read.file) {
+                    return Err(ContractViolation::UnreadableFile { file: read.file });
+                }
+                if read.offset == Some(0) || read.limit == Some(0) {
+                    return Err(ContractViolation::InvalidReadRange);
+                }
+                Ok(())
+            }
+            Action::Write(write) => match &write.target {
+                WriteTarget::Create { path } => {
+                    if !self.create_available {
+                        return Err(ContractViolation::UnavailableAction { action: "write" });
+                    }
+                    if path.as_os_str().is_empty() || path.is_absolute() {
+                        return Err(ContractViolation::InvalidCreatePath);
+                    }
                     Ok(())
+                }
+                WriteTarget::Overwrite {
+                    file,
+                    base_revision,
+                } => {
+                    let Some(target) = self.editable_files.get(file) else {
+                        return Err(ContractViolation::UneditableFile { file: *file });
+                    };
+                    if base_revision != &target.base_revision {
+                        return Err(ContractViolation::StaleEditRevision {
+                            expected: target.base_revision.clone(),
+                            supplied: base_revision.clone(),
+                        });
+                    }
+                    Ok(())
+                }
+            },
+            Action::Glob(glob) => {
+                if !self.glob_available {
+                    Err(ContractViolation::UnavailableAction { action: "glob" })
+                } else if glob.pattern.is_empty() {
+                    Err(ContractViolation::EmptyGlobPattern)
                 } else {
-                    Err(ContractViolation::UnreadableFile { file: read.file })
+                    Ok(())
                 }
             }
             Action::Search(search) => {
                 if !self.search_available {
                     Err(ContractViolation::UnavailableAction { action: "search" })
-                } else if search.query.is_empty() {
+                } else if search.pattern.is_empty() {
                     Err(ContractViolation::EmptySearchQuery)
                 } else {
                     Ok(())
@@ -122,11 +173,19 @@ impl ActionContract {
                         supplied: edit.base_revision.clone(),
                     });
                 }
-                if edit.search.is_empty() {
-                    return Err(ContractViolation::EmptyEditSearch);
+                if edit.replacements.is_empty() {
+                    return Err(ContractViolation::EmptyEditBatch);
                 }
-                if !target.contents.contains(&edit.search) {
-                    return Err(ContractViolation::EditSearchNotInSnapshot);
+                for replacement in &edit.replacements {
+                    if replacement.search.is_empty() {
+                        return Err(ContractViolation::EmptyEditSearch);
+                    }
+                    if replacement.search == replacement.replacement {
+                        return Err(ContractViolation::NoChange);
+                    }
+                    if !target.contents.contains(&replacement.search) {
+                        return Err(ContractViolation::EditSearchNotInSnapshot);
+                    }
                 }
                 Ok(())
             }
@@ -211,6 +270,8 @@ pub fn build_contract(state: &KnowledgeState) -> ActionContract {
         editable_files,
         runnable_tests,
         search_available: true,
+        glob_available: true,
+        create_available: true,
         bash_available: true,
         finish_statuses,
     }
@@ -243,10 +304,20 @@ pub enum ContractViolation {
     },
     /// A search query was empty.
     EmptySearchQuery,
+    /// A glob pattern was empty.
+    EmptyGlobPattern,
+    /// A read range used zero for a one-based/bounded field.
+    InvalidReadRange,
+    /// A create path was empty or absolute.
+    InvalidCreatePath,
+    /// An edit contained no replacements.
+    EmptyEditBatch,
     /// An edit search string was empty.
     EmptyEditSearch,
     /// An edit search string is not a substring of its fresh snapshot.
     EditSearchNotInSnapshot,
+    /// An edit replacement would not change contents.
+    NoChange,
     /// No tests were selected.
     EmptyTestSelection,
     /// One test was selected more than once.
@@ -283,10 +354,17 @@ impl fmt::Display for ContractViolation {
                 "edit revision {supplied} does not match current snapshot {expected}"
             ),
             Self::EmptySearchQuery => formatter.write_str("search query cannot be empty"),
+            Self::EmptyGlobPattern => formatter.write_str("glob pattern cannot be empty"),
+            Self::InvalidReadRange => formatter.write_str("read offset and limit must be nonzero"),
+            Self::InvalidCreatePath => {
+                formatter.write_str("create path must be nonempty and workspace-relative")
+            }
+            Self::EmptyEditBatch => formatter.write_str("edit requires at least one replacement"),
             Self::EmptyEditSearch => formatter.write_str("edit search cannot be empty"),
             Self::EditSearchNotInSnapshot => {
                 formatter.write_str("edit search is not present in the fresh snapshot")
             }
+            Self::NoChange => formatter.write_str("edit replacement would not change contents"),
             Self::EmptyTestSelection => formatter.write_str("at least one test must be selected"),
             Self::DuplicateTest { test } => write!(formatter, "{test} was selected more than once"),
             Self::UnknownTest { test } => write!(formatter, "{test} is not currently discovered"),

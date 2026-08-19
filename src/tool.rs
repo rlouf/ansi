@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::observation::Observation;
+use crate::world::World;
 
 /// Classifies a recoverable tool failure with a stable model-facing code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,6 +352,16 @@ pub trait ToolProvider: Send + Sync {
     ///
     /// Returns an error when the provider cannot initialize for this session.
     fn start(&self, context: &SessionContext) -> Result<Box<dyn ToolExecutor>, ToolSetupError>;
+
+    /// Creates the session's authoritative semantic world when this provider owns it.
+    ///
+    /// Ordinary opaque providers return no world.
+    fn start_world(
+        &self,
+        _context: &SessionContext,
+    ) -> Result<Option<Box<dyn World>>, ToolSetupError> {
+        Ok(None)
+    }
 }
 
 /// Describes one capability that can be registered without a grouped provider.

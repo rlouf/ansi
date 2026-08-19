@@ -151,6 +151,15 @@ impl KnowledgeState {
                     self.current_revisions.insert(file.id(), actual.clone());
                 }
             }
+            Observation::ActionRejected(rejected) => {
+                self.workspace_revision = Some(rejected.workspace_revision.clone());
+                if let (Some(file), Some(current)) = (
+                    stale_action_file(&rejected.action),
+                    &rejected.current_revision,
+                ) {
+                    self.current_revisions.insert(file.id(), current.clone());
+                }
+            }
         }
     }
 
@@ -328,8 +337,13 @@ impl KnowledgeState {
 fn stale_action_file(action: &crate::action::Action) -> Option<FileRef> {
     match action {
         crate::action::Action::Read(read) => Some(read.file),
+        crate::action::Action::Write(write) => match &write.target {
+            crate::action::WriteTarget::Create { .. } => None,
+            crate::action::WriteTarget::Overwrite { file, .. } => Some(*file),
+        },
         crate::action::Action::Edit(edit) => Some(edit.file),
-        crate::action::Action::Search(_)
+        crate::action::Action::Glob(_)
+        | crate::action::Action::Search(_)
         | crate::action::Action::RunTests(_)
         | crate::action::Action::Bash(_)
         | crate::action::Action::Finish(_) => None,

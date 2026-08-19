@@ -1,31 +1,43 @@
-//! Semantic boundary between the harness and an executable environment.
+//! Semantic boundary between the harness and one authoritative environment.
+
+use std::error::Error;
+use std::fmt;
+
+use crate::action::Action;
+use crate::observation::{Observation, WorkspaceObserved};
 
 /// Filesystem-backed implementation used by the packaged coding harness.
 pub mod filesystem;
 
-use crate::action::{Bash, Edit, Read, RunTests, Search};
-use crate::observation::{Observation, WorkspaceObserved};
-
-/// Executes typed canonical actions against an environment.
-///
-/// A world must revalidate state-changing actions even when generation was
-/// constrained by a freshly built action contract.
-pub trait World {
+/// Executes canonical actions and observes ambient state for one session.
+pub trait World: Send {
     /// Observes ambient workspace state without requiring a model action.
-    fn observe(&self) -> WorkspaceObserved;
+    fn observe(&mut self) -> Result<WorkspaceObserved, WorldError>;
 
-    /// Reads one known file.
-    fn read(&mut self, action: Read) -> Observation;
-
-    /// Searches the workspace.
-    fn search(&mut self, action: Search) -> Observation;
-
-    /// Applies one revision-bound exact edit.
-    fn edit(&mut self, action: Edit) -> Observation;
-
-    /// Runs discovered tests.
-    fn run_tests(&mut self, action: RunTests) -> Observation;
-
-    /// Runs a general command.
-    fn bash(&mut self, action: Bash) -> Observation;
+    /// Executes exactly one typed canonical action.
+    fn execute(&mut self, action: Action) -> Result<Observation, WorldError>;
 }
+
+/// Fatal inability to observe or interact with the world at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorldError {
+    message: String,
+}
+
+impl WorldError {
+    /// Creates a bounded fatal world error.
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for WorldError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl Error for WorldError {}

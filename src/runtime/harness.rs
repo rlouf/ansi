@@ -6,16 +6,21 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use crate::action::Action;
 use crate::coding_agent::CodingAgent;
 use crate::coding_tools::FilesystemTools;
 use crate::conversation::ConversationError;
 use crate::model::ConversationModel;
 use crate::model_profile::ModelProfile;
+use crate::observation::{ActionRejected, Observation, RejectionReason, WorkspaceObserved};
 use crate::presentation::{ModelSurface, SurfaceError};
+use crate::refs::WorkspaceRevision;
+use crate::runtime::agent::AgentEnvironment;
 use crate::tool::{
     Function, FunctionExecutor, SessionContext, ToolContract, ToolErrorCode, ToolExecutor, ToolId,
     ToolInvocation, ToolOutcome, ToolProvider, ToolResult, ToolSetupError,
 };
+use crate::world::{World, WorldError};
 
 /// Reports an invalid composition, selection, or session setup.
 #[derive(Debug)]
@@ -77,6 +82,8 @@ pub enum HarnessError {
     },
     /// The workspace or one provider could not initialize for a session.
     SessionSetup(ToolSetupError),
+    /// More than one provider attempted to own ambient world state.
+    MultipleWorlds,
 }
 
 impl fmt::Display for HarnessError {
@@ -122,6 +129,9 @@ impl fmt::Display for HarnessError {
                 write!(formatter, "duplicate profile alias {alias}")
             }
             Self::SessionSetup(error) => write!(formatter, "tool session setup failed: {error}"),
+            Self::MultipleWorlds => {
+                formatter.write_str("only one provider may own the session world")
+            }
         }
     }
 }
@@ -389,9 +399,12 @@ impl Harness {
         root: impl AsRef<Path>,
         requested: Option<&str>,
     ) -> Result<HarnessSession, HarnessError> {
-        let (tools, profile, surface) = self.start_session(root, requested)?;
+        let (tools, world, profile, surface) = self.start_session(root, requested)?;
         Ok(HarnessSession {
-            tools: SessionTools(tools),
+            tools: SessionTools {
+                router: tools,
+                world,
+            },
             profile,
             surface,
         })
@@ -401,12 +414,20 @@ impl Harness {
         &self,
         root: impl AsRef<Path>,
         requested: Option<&str>,
-    ) -> Result<(ToolRouter, ModelProfile, ModelSurface), HarnessError> {
+    ) -> Result<(ToolRouter, Box<dyn World>, ModelProfile, ModelSurface), HarnessError> {
         let identity = self.resolve_profile(requested)?;
         let compiled = self.profiles.get(identity).expect("resolved profile");
         let context = SessionContext::new(root).map_err(HarnessError::SessionSetup)?;
         let mut executors = Vec::with_capacity(self.providers.len());
+        let mut world = None;
         for provider in &self.providers {
+            if let Some(candidate) = provider
+                .start_world(&context)
+                .map_err(HarnessError::SessionSetup)?
+                && world.replace(candidate).is_some()
+            {
+                return Err(HarnessError::MultipleWorlds);
+            }
             executors.push(
                 provider
                     .start(&context)
@@ -425,6 +446,7 @@ impl Harness {
                 executors,
                 routes,
             },
+            world.unwrap_or_else(|| Box::new(OpaqueWorld)),
             compiled.profile.clone(),
             compiled.surface.clone(),
         ))
@@ -471,7 +493,7 @@ impl HarnessSession {
     where
         M: ConversationModel,
     {
-        let root = self.tools.0.root().to_path_buf();
+        let root = self.tools.router.root().to_path_buf();
         CodingAgent::from_session(model, self.tools, task, self.profile, self.surface, &root)
     }
 
@@ -484,20 +506,40 @@ impl HarnessSession {
     /// Returns the canonical workspace root.
     #[must_use]
     pub fn workspace_root(&self) -> &Path {
-        self.tools.0.root()
+        self.tools.router.root()
     }
 }
 
 /// Opaque workspace-bound executor used by agents created from a harness session.
-pub struct SessionTools(ToolRouter);
+pub struct SessionTools {
+    router: ToolRouter,
+    world: Box<dyn World>,
+}
 
 impl ToolExecutor for SessionTools {
     fn observe(&mut self) -> Result<Vec<crate::observation::Observation>, ToolOutcome> {
-        self.0.observe()
+        self.world
+            .observe()
+            .map(|workspace| vec![Observation::WorkspaceObserved(workspace)])
+            .map_err(|error| ToolOutcome::error(ToolErrorCode::Io, error.to_string()))
     }
 
     fn execute(&mut self, invocation: ToolInvocation) -> ToolResult {
-        self.0.execute(invocation)
+        self.router.execute(invocation)
+    }
+}
+
+impl AgentEnvironment for SessionTools {
+    fn observe_world(&mut self) -> Result<WorkspaceObserved, WorldError> {
+        self.world.observe()
+    }
+
+    fn execute_action(&mut self, action: Action) -> Result<Observation, WorldError> {
+        self.world.execute(action)
+    }
+
+    fn execute_opaque(&mut self, invocation: ToolInvocation) -> ToolResult {
+        self.router.execute(invocation)
     }
 }
 
@@ -515,14 +557,6 @@ impl ToolRouter {
 }
 
 impl ToolExecutor for ToolRouter {
-    fn observe(&mut self) -> Result<Vec<crate::observation::Observation>, ToolOutcome> {
-        let mut observations = Vec::new();
-        for executor in &mut self.executors {
-            observations.extend(executor.observe()?);
-        }
-        Ok(observations)
-    }
-
     fn execute(&mut self, invocation: ToolInvocation) -> ToolResult {
         let Some(provider_index) = self.routes.get(invocation.tool()).copied() else {
             return ToolResult::opaque(ToolOutcome::error(
@@ -534,5 +568,28 @@ impl ToolExecutor for ToolRouter {
             ));
         };
         self.executors[provider_index].execute(invocation)
+    }
+}
+
+#[derive(Default)]
+struct OpaqueWorld;
+
+impl World for OpaqueWorld {
+    fn observe(&mut self) -> Result<WorkspaceObserved, WorldError> {
+        Ok(WorkspaceObserved {
+            files: Vec::new(),
+            tests: Vec::new(),
+            workspace_revision: WorkspaceRevision::new("opaque"),
+        })
+    }
+
+    fn execute(&mut self, action: Action) -> Result<Observation, WorldError> {
+        Ok(Observation::ActionRejected(ActionRejected {
+            action,
+            reason: RejectionReason::Unsupported,
+            message: "this harness has no semantic world".to_owned(),
+            current_revision: None,
+            workspace_revision: WorkspaceRevision::new("opaque"),
+        }))
     }
 }

@@ -24,16 +24,18 @@ use serde::{Deserialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 use wait_timeout::ChildExt;
 
+use crate::action::{Action, SearchOutput, WriteTarget};
 use crate::model::ModelToolDefinition;
 use crate::observation::{
-    CommandFinished, EditApplied, FileRead, FileWritten, FilesFound, Observation, ObservedFile,
-    SearchCompleted, SearchMatch, WorkspaceObserved,
+    ActionRejected, CommandFinished, EditApplied, FileRead, FileWritten, FilesFound, Observation,
+    ObservedFile, RejectionReason, SearchCompleted, SearchMatch, WorkspaceObserved,
 };
 use crate::refs::{FileId, FileRef, Revision, WorkspaceRevision};
 use crate::tool::{
     SessionContext, ToolContract, ToolExecutor as CanonicalToolExecutor, ToolId, ToolInvocation,
     ToolOutcome, ToolProvider as CanonicalToolProvider, ToolResult, ToolSetupError,
 };
+use crate::world::{World, WorldError};
 
 pub use crate::presentation::ToolExecution;
 pub use crate::tool::ToolErrorCode;
@@ -121,7 +123,7 @@ impl RootIdentity {
 /// `Bash` is intentionally a general shell capability and therefore clears all
 /// such stamps after it starts.
 #[derive(Debug)]
-pub struct FilesystemCodingTools {
+pub struct FilesystemWorld {
     root: PathBuf,
     root_identity: RootIdentity,
     read_stamps: BTreeMap<PathBuf, blake3::Hash>,
@@ -129,6 +131,9 @@ pub struct FilesystemCodingTools {
     next_file_id: u64,
     pending_observations: Vec<Observation>,
 }
+
+/// Compatibility name for the packaged filesystem world.
+pub type FilesystemCodingTools = FilesystemWorld;
 
 /// Workspace-independent provider of the canonical filesystem/process tools.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -256,13 +261,20 @@ impl CanonicalToolProvider for FilesystemTools {
         &self,
         context: &SessionContext,
     ) -> Result<Box<dyn CanonicalToolExecutor>, ToolSetupError> {
-        Ok(Box::new(FilesystemCodingTools::new(
+        Ok(Box::new(FilesystemWorld::new(context.workspace_root())?))
+    }
+
+    fn start_world(
+        &self,
+        context: &SessionContext,
+    ) -> Result<Option<Box<dyn World>>, ToolSetupError> {
+        Ok(Some(Box::new(FilesystemWorld::new(
             context.workspace_root(),
-        )?))
+        )?)))
     }
 }
 
-impl FilesystemCodingTools {
+impl FilesystemWorld {
     /// Opens an existing directory as the coding workspace.
     ///
     /// # Errors
@@ -1369,7 +1381,7 @@ impl FilesystemCodingTools {
     }
 }
 
-impl CanonicalToolExecutor for FilesystemCodingTools {
+impl CanonicalToolExecutor for FilesystemWorld {
     fn observe(&mut self) -> Result<Vec<Observation>, ToolOutcome> {
         self.observe_workspace()
             .map(|workspace| vec![Observation::WorkspaceObserved(workspace)])
@@ -1451,6 +1463,199 @@ impl CanonicalToolExecutor for FilesystemCodingTools {
         };
         let outcome = result.unwrap_or_else(ToolFailure::into_outcome);
         ToolResult::observed(outcome, std::mem::take(&mut self.pending_observations))
+    }
+}
+
+impl World for FilesystemWorld {
+    fn observe(&mut self) -> Result<WorkspaceObserved, WorldError> {
+        self.observe_workspace()
+            .map_err(|failure| WorldError::new(failure.message))
+    }
+
+    fn execute(&mut self, action: Action) -> Result<Observation, WorldError> {
+        self.pending_observations.clear();
+        let attempted = action.clone();
+        let result = match action {
+            Action::Read(read) => self.path_for_reference(read.file).and_then(|path| {
+                self.read(ReadArgs {
+                    file_path: path,
+                    offset: read.offset,
+                    limit: read.limit,
+                })
+            }),
+            Action::Write(write) => match write.target {
+                WriteTarget::Create { path } => self.write(WriteArgs {
+                    file_path: path.to_string_lossy().into_owned(),
+                    content: write.content,
+                }),
+                WriteTarget::Overwrite {
+                    file,
+                    base_revision,
+                } => self.path_for_reference(file).and_then(|path| {
+                    self.ensure_supplied_revision(&path, &base_revision)?;
+                    self.write(WriteArgs {
+                        file_path: path,
+                        content: write.content,
+                    })
+                }),
+            },
+            Action::Edit(edit) => self.path_for_reference(edit.file).and_then(|path| {
+                self.ensure_supplied_revision(&path, &edit.base_revision)?;
+                self.edit_exact(
+                    path,
+                    edit.replacements
+                        .into_iter()
+                        .map(|replacement| ExactEdit {
+                            old_text: replacement.search,
+                            new_text: replacement.replacement,
+                        })
+                        .collect(),
+                    edit.replace_all,
+                )
+            }),
+            Action::Glob(glob) => self.glob(GlobArgs {
+                pattern: glob.pattern,
+                path: glob.path.map(|path| path.to_string_lossy().into_owned()),
+            }),
+            Action::Search(search) => self.grep(GrepArgs {
+                pattern: search.pattern,
+                path: search.path.map(|path| path.to_string_lossy().into_owned()),
+                glob: search.glob,
+                output_mode: Some(match search.output {
+                    SearchOutput::Content => GrepOutputMode::Content,
+                    SearchOutput::FilesWithMatches => GrepOutputMode::FilesWithMatches,
+                    SearchOutput::Count => GrepOutputMode::Count,
+                }),
+                before_context: Some(search.before),
+                after_context: Some(search.after),
+                context_alias: None,
+                context: None,
+                line_numbers: Some(true),
+                case_insensitive: search.case_insensitive,
+                file_type: search.file_type,
+                head_limit: search.head_limit,
+                offset: Some(search.offset),
+                multiline: search.multiline,
+            }),
+            Action::Bash(bash) => self.bash(BashArgs {
+                command: bash.command,
+                timeout: bash.timeout_millis,
+                _description: None,
+            }),
+            Action::RunTests(_) | Action::Finish(_) => Err(ToolFailure::new(
+                ToolErrorCode::UnknownTool,
+                "the filesystem world does not implement this action",
+            )),
+        };
+
+        match result {
+            Ok(_rendering) => std::mem::take(&mut self.pending_observations)
+                .into_iter()
+                .find(|observation| !matches!(observation, Observation::WorkspaceObserved(_)))
+                .ok_or_else(|| WorldError::new("world action produced no semantic observation")),
+            Err(failure) => {
+                let current_revision = self.current_revision_for_action(&attempted);
+                let workspace_revision = self
+                    .observe_workspace()
+                    .map_err(|ambient| WorldError::new(ambient.message))?
+                    .workspace_revision;
+                Ok(Observation::ActionRejected(ActionRejected {
+                    action: attempted,
+                    reason: rejection_reason(failure.code),
+                    message: failure.message,
+                    current_revision,
+                    workspace_revision,
+                }))
+            }
+        }
+    }
+}
+
+impl FilesystemWorld {
+    fn path_for_reference(&self, file: FileRef) -> Result<String, ToolFailure> {
+        self.file_references
+            .iter()
+            .find_map(|(path, reference)| (*reference == file).then_some(path))
+            .map(|path| path.to_string_lossy().into_owned())
+            .ok_or_else(|| {
+                ToolFailure::new(
+                    ToolErrorCode::NotFound,
+                    format!("{file} is not present in this workspace"),
+                )
+            })
+    }
+
+    fn ensure_supplied_revision(
+        &mut self,
+        path: &str,
+        supplied: &Revision,
+    ) -> Result<(), ToolFailure> {
+        let relative = self.file_path(path, false)?;
+        let absolute = self.root.join(&relative);
+        let bytes = fs::read(&absolute).map_err(|error| self.io_failure(&absolute, error))?;
+        let current = blake3::hash(&bytes).to_hex().to_string();
+        if supplied.as_str() == current {
+            Ok(())
+        } else {
+            self.read_stamps.remove(&relative);
+            Err(ToolFailure::new(
+                ToolErrorCode::StaleRevision,
+                format!(
+                    "{} changed after the action was generated",
+                    absolute.display()
+                ),
+            ))
+        }
+    }
+
+    fn current_revision_for_action(&self, action: &Action) -> Option<Revision> {
+        let file = match action {
+            Action::Read(read) => Some(read.file),
+            Action::Write(write) => match &write.target {
+                WriteTarget::Create { .. } => None,
+                WriteTarget::Overwrite { file, .. } => Some(*file),
+            },
+            Action::Edit(edit) => Some(edit.file),
+            Action::Glob(_)
+            | Action::Search(_)
+            | Action::RunTests(_)
+            | Action::Bash(_)
+            | Action::Finish(_) => None,
+        }?;
+        let path = self
+            .file_references
+            .iter()
+            .find_map(|(path, reference)| (*reference == file).then_some(path))?;
+        let bytes = fs::read(self.root.join(path)).ok()?;
+        Some(Revision::new(blake3::hash(&bytes).to_hex().to_string()))
+    }
+}
+
+fn rejection_reason(code: ToolErrorCode) -> RejectionReason {
+    match code {
+        ToolErrorCode::UnknownTool => RejectionReason::Unsupported,
+        ToolErrorCode::InvalidArguments | ToolErrorCode::CallLimit => {
+            RejectionReason::InvalidArguments
+        }
+        ToolErrorCode::InvalidPath => RejectionReason::InvalidPath,
+        ToolErrorCode::NotFound => RejectionReason::NotFound,
+        ToolErrorCode::NotAFile => RejectionReason::NotAFile,
+        ToolErrorCode::NotADirectory => RejectionReason::NotADirectory,
+        ToolErrorCode::PermissionDenied => RejectionReason::PermissionDenied,
+        ToolErrorCode::InvalidUtf8 => RejectionReason::InvalidUtf8,
+        ToolErrorCode::InvalidGlob => RejectionReason::InvalidGlob,
+        ToolErrorCode::InvalidRegex => RejectionReason::InvalidRegex,
+        ToolErrorCode::MustReadBeforeWrite | ToolErrorCode::MustReadBeforeEdit => {
+            RejectionReason::MissingSnapshot
+        }
+        ToolErrorCode::StaleRevision => RejectionReason::StaleRevision,
+        ToolErrorCode::EditTargetNotFound => RejectionReason::EditTargetNotFound,
+        ToolErrorCode::AmbiguousEditTarget => RejectionReason::AmbiguousEditTarget,
+        ToolErrorCode::NoChange => RejectionReason::NoChange,
+        ToolErrorCode::InputTooLarge => RejectionReason::InputTooLarge,
+        ToolErrorCode::Io => RejectionReason::Io,
+        ToolErrorCode::SpawnFailed => RejectionReason::SpawnFailed,
+        ToolErrorCode::Timeout => RejectionReason::Timeout,
     }
 }
 

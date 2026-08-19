@@ -172,6 +172,65 @@ pub struct StaleAction {
     pub workspace_revision: WorkspaceRevision,
 }
 
+/// Stable model-independent reason an otherwise well-formed action was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectionReason {
+    /// Action fields violate semantic bounds.
+    InvalidArguments,
+    /// A path is outside the workspace or traverses a symbolic link.
+    InvalidPath,
+    /// A selected file or path no longer exists.
+    NotFound,
+    /// A selected path is not an ordinary file.
+    NotAFile,
+    /// A selected path is not a directory.
+    NotADirectory,
+    /// The operation lacks operating-system permission.
+    PermissionDenied,
+    /// Text content is not valid UTF-8.
+    InvalidUtf8,
+    /// A glob expression is invalid.
+    InvalidGlob,
+    /// A regular expression is invalid.
+    InvalidRegex,
+    /// A file lacks a fresh read snapshot required for mutation.
+    MissingSnapshot,
+    /// A selected revision is no longer current.
+    StaleRevision,
+    /// An exact edit target was not found.
+    EditTargetNotFound,
+    /// An exact edit target matched ambiguously.
+    AmbiguousEditTarget,
+    /// An action would not change the world.
+    NoChange,
+    /// Input exceeded a configured semantic bound.
+    InputTooLarge,
+    /// A process could not be started.
+    SpawnFailed,
+    /// A process exceeded its deadline.
+    Timeout,
+    /// The world does not implement this semantic action.
+    Unsupported,
+    /// Another recoverable I/O failure occurred.
+    Io,
+}
+
+/// Recoverable result of executor revalidation or semantic failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionRejected {
+    /// Rejected canonical action.
+    pub action: Action,
+    /// Stable semantic category.
+    pub reason: RejectionReason,
+    /// Bounded diagnostic for context and tracing.
+    pub message: String,
+    /// Current relevant file revision when available.
+    pub current_revision: Option<Revision>,
+    /// Current workspace revision at rejection time.
+    pub workspace_revision: WorkspaceRevision,
+}
+
 /// Authoritative world output applied to knowledge after execution or observation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "observation", rename_all = "snake_case")]
@@ -194,4 +253,6 @@ pub enum Observation {
     CommandFinished(CommandFinished),
     /// Reports executor revalidation against newer state.
     StaleAction(StaleAction),
+    /// Reports a recoverable semantic action rejection.
+    ActionRejected(ActionRejected),
 }

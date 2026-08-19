@@ -8,10 +8,11 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::action::Action;
 use crate::coding_tools::{FilesystemCodingTools, FilesystemTools};
 use crate::contract::{ActionContract, build_contract};
 use crate::conversation::{
@@ -25,7 +26,9 @@ use crate::model::{
 };
 use crate::model_profile::ModelProfile;
 use crate::presentation::{ModelSurface, ToolExecution};
-use crate::tool::{ToolErrorCode, ToolExecutor};
+use crate::surface::lowering::{LoweredInvocation, lower_invocation, render_observation};
+use crate::tool::{ToolErrorCode, ToolExecutor, ToolInvocation, ToolResult};
+use crate::world::{World, WorldError};
 
 const TEXT_CALL_ID_PREFIX: &str = "presentation_text_";
 
@@ -225,6 +228,7 @@ pub struct CodingAgent<M, T = FilesystemCodingTools> {
     surface: ModelSurface,
     tool_definitions: Vec<ModelToolDefinition>,
     system_prompt: String,
+    workspace_root: PathBuf,
     conversation: Conversation,
     knowledge: KnowledgeState,
     recovery: RecoveryConfig,
@@ -269,7 +273,7 @@ where
 impl<M, T> CodingAgent<M, T>
 where
     M: ConversationModel,
-    T: ToolExecutor,
+    T: AgentEnvironment,
 {
     pub(crate) fn from_session(
         model: M,
@@ -288,6 +292,7 @@ where
             surface,
             tool_definitions,
             system_prompt,
+            workspace_root: workspace_root.to_path_buf(),
             conversation: Conversation::new(task)?,
             knowledge: KnowledgeState::new(),
             recovery: RecoveryConfig::default(),
@@ -563,12 +568,46 @@ where
         match decoded {
             Ok(Some(decoded)) => {
                 let binding_index = decoded.binding_index();
-                let result = self.tools.execute(decoded.into_invocation());
-                let (outcome, observations) = result.into_parts();
-                for observation in &observations {
-                    self.knowledge.apply(observation);
+                match lower_invocation(
+                    decoded.into_invocation(),
+                    &self.knowledge,
+                    &self.workspace_root,
+                ) {
+                    Ok(LoweredInvocation::Semantic(action)) => {
+                        if let Err(error) = self.action_contract().validate(&action) {
+                            return ToolExecution::error(
+                                ToolErrorCode::InvalidArguments,
+                                error.to_string(),
+                            );
+                        }
+                        let refresh_after =
+                            matches!(action, Action::Write(_) | Action::Edit(_) | Action::Bash(_));
+                        let observation = match self.tools.execute_action(action) {
+                            Ok(observation) => observation,
+                            Err(error) => {
+                                return ToolExecution::error(ToolErrorCode::Io, error.to_string());
+                            }
+                        };
+                        self.knowledge.apply(&observation);
+                        if refresh_after && let Ok(workspace) = self.tools.observe_world() {
+                            self.knowledge.apply(
+                                &crate::observation::Observation::WorkspaceObserved(workspace),
+                            );
+                        }
+                        render_observation(&observation, &self.knowledge)
+                    }
+                    Ok(LoweredInvocation::Opaque(invocation)) => {
+                        let result = self.tools.execute_opaque(invocation);
+                        let (outcome, observations) = result.into_parts();
+                        for observation in &observations {
+                            self.knowledge.apply(observation);
+                        }
+                        self.surface.encode_result(binding_index, outcome)
+                    }
+                    Err(error) => {
+                        ToolExecution::error(ToolErrorCode::InvalidArguments, error.to_string())
+                    }
                 }
-                self.surface.encode_result(binding_index, outcome)
             }
             Ok(None) => ToolExecution::error(
                 ToolErrorCode::UnknownTool,
@@ -583,17 +622,50 @@ where
     }
 
     fn refresh_knowledge(&mut self) -> Result<(), CodingAgentError> {
-        let observations =
+        let workspace =
             self.tools
-                .observe()
-                .map_err(|outcome| CodingAgentError::Observation {
-                    code: outcome.error_code().unwrap_or(ToolErrorCode::Io),
-                    message: outcome.content().to_owned(),
+                .observe_world()
+                .map_err(|error| CodingAgentError::Observation {
+                    code: ToolErrorCode::Io,
+                    message: error.to_string(),
                 })?;
-        for observation in &observations {
-            self.knowledge.apply(observation);
-        }
+        self.knowledge
+            .apply(&crate::observation::Observation::WorkspaceObserved(
+                workspace,
+            ));
         Ok(())
+    }
+}
+
+/// Combined semantic-world and opaque-capability environment used by the agent.
+pub trait AgentEnvironment {
+    /// Observes the authoritative ambient workspace.
+    fn observe_world(&mut self) -> Result<crate::observation::WorkspaceObserved, WorldError>;
+
+    /// Executes one canonical semantic action.
+    fn execute_action(
+        &mut self,
+        action: Action,
+    ) -> Result<crate::observation::Observation, WorldError>;
+
+    /// Executes one explicitly opaque custom capability invocation.
+    fn execute_opaque(&mut self, invocation: ToolInvocation) -> ToolResult;
+}
+
+impl AgentEnvironment for FilesystemCodingTools {
+    fn observe_world(&mut self) -> Result<crate::observation::WorkspaceObserved, WorldError> {
+        World::observe(self)
+    }
+
+    fn execute_action(
+        &mut self,
+        action: Action,
+    ) -> Result<crate::observation::Observation, WorldError> {
+        World::execute(self, action)
+    }
+
+    fn execute_opaque(&mut self, invocation: ToolInvocation) -> ToolResult {
+        ToolExecutor::execute(self, invocation)
     }
 }
 
