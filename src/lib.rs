@@ -32,8 +32,12 @@ pub mod model;
 pub mod model_profile;
 pub mod observation;
 pub mod presentation;
+pub mod provider;
 pub mod refs;
+pub mod runtime;
+pub mod semantic;
 pub mod shell_command;
+pub mod surface;
 pub mod tool;
 pub mod world;
 

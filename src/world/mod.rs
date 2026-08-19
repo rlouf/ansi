@@ -1,5 +1,8 @@
 //! Semantic boundary between the harness and an executable environment.
 
+/// Filesystem-backed implementation used by the packaged coding harness.
+pub mod filesystem;
+
 use crate::action::{Bash, Edit, Read, RunTests, Search};
 use crate::observation::{Observation, WorkspaceObserved};
 
