@@ -1,4 +1,4 @@
-//! Semantic boundary between the harness and one authoritative environment.
+//! Semantic boundary between ansi and one authoritative environment.
 
 use std::error::Error;
 use std::fmt;
@@ -6,7 +6,7 @@ use std::fmt;
 use crate::semantic::action::Action;
 use crate::semantic::observation::{Observation, WorkspaceObserved};
 
-/// Filesystem-backed implementation used by the packaged coding harness.
+/// Filesystem-backed implementation used by the packaged ansi runtime.
 pub mod filesystem;
 
 /// Executes canonical actions and observes ambient state for one session.

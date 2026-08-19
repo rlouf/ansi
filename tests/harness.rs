@@ -1,13 +1,13 @@
-use harness::Harness;
-use harness::capability::opaque::{
+use ansi::Harness;
+use ansi::capability::opaque::{
     CapabilityContract, CapabilityId, CapabilitySetupError, OpaqueFunction, OpaqueFunctionExecutor,
     OpaqueOutcome, SessionContext,
 };
-use harness::provider::model::ModelToolDefinition;
-use harness::runtime::harness::HarnessError;
-use harness::surface::presentation::StructuredTool;
-use harness::surface::profile::{ModelProfile, pi};
-use harness::world::filesystem::FilesystemProvider;
+use ansi::provider::model::ModelToolDefinition;
+use ansi::runtime::harness::HarnessError;
+use ansi::surface::presentation::StructuredTool;
+use ansi::surface::profile::{ModelProfile, pi};
+use ansi::world::filesystem::FilesystemProvider;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;

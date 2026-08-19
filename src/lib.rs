@@ -34,7 +34,7 @@ pub mod world;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "harness",
+    name = "ansi",
     version,
     about = "Runs the conversation-first coding agent"
 )]
@@ -60,10 +60,7 @@ struct RunArgs {
     reasoning_effort: Option<ReasoningEffort>,
     #[arg(long, value_enum, default_value = "unconstrained")]
     constraints: ConstraintMode,
-    #[arg(
-        long,
-        help = "Compiled profile identity; defaults to the harness default"
-    )]
+    #[arg(long, help = "Compiled profile identity; defaults to the ansi default")]
     profile: Option<String>,
     #[arg(long, default_value = "20")]
     max_turns: NonZeroUsize,
@@ -140,7 +137,7 @@ impl From<HarnessError> for CliError {
 /// use std::process::ExitCode;
 ///
 /// fn main() -> ExitCode {
-///     harness::run_coding_cli()
+///     ansi::run_coding_cli()
 /// }
 /// ```
 #[must_use]
@@ -172,7 +169,7 @@ pub fn run_coding_cli_with(harness: Harness) -> ExitCode {
                 Some(default) => {
                     argument.help(format!("Compiled profile identity [default: {default}]"))
                 }
-                None => argument.help("Compiled profile identity (required by this harness)"),
+                None => argument.help("Compiled profile identity (required by this ansi build)"),
             }
         })
     });

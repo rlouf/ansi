@@ -1,21 +1,21 @@
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 
-use harness::provider::conversation::{
+use ansi::provider::conversation::{
     AssistantMessage, Conversation, ConversationCursor, ConversationMessage, ToolCall,
 };
-use harness::provider::model::{
+use ansi::provider::model::{
     ConversationModel, ConversationModelOutput, ModelError, ModelToolDefinition,
 };
-use harness::runtime::agent::{
+use ansi::runtime::agent::{
     CodingAgent, CodingAgentError, CodingStepOutcome, CodingTraceEvent, RecoveryConfig,
 };
-use harness::semantic::action::Action;
-use harness::semantic::observation::Observation;
-use harness::surface::builtin::CLAUDE_TOOL_NAMES;
-use harness::surface::profile::{ModelProfile, pi};
-use harness::world::filesystem::FilesystemWorld;
-use harness::{ConstraintMode, StaticSchemaCompiler};
+use ansi::semantic::action::Action;
+use ansi::semantic::observation::Observation;
+use ansi::surface::builtin::CLAUDE_TOOL_NAMES;
+use ansi::surface::profile::{ModelProfile, pi};
+use ansi::world::filesystem::FilesystemWorld;
+use ansi::{ConstraintMode, StaticSchemaCompiler};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -99,7 +99,7 @@ fn agent(
 fn known_file(
     agent: &CodingAgent<ScriptedConversationModel>,
     path: &str,
-) -> harness::semantic::refs::FileRef {
+) -> ansi::semantic::refs::FileRef {
     agent
         .knowledge()
         .files()

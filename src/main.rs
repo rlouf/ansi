@@ -3,5 +3,5 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    harness::run_coding_cli()
+    ansi::run_coding_cli()
 }

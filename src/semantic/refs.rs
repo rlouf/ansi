@@ -4,7 +4,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// Stable identity of one file known to the harness.
+/// Stable identity of one file known to the runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct FileId(u64);
@@ -29,7 +29,7 @@ impl fmt::Display for FileId {
     }
 }
 
-/// Model-selectable reference to a file known by the harness.
+/// Model-selectable reference to a file known by the runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FileRef {
     id: FileId,

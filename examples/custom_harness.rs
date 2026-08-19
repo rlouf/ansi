@@ -1,17 +1,17 @@
-//! Compiles one project function and profile into the standard harness CLI.
+//! Compiles one project function and profile into the standard ansi CLI.
 
 use std::error::Error;
 use std::process::ExitCode;
 
-use harness::Harness;
-use harness::capability::opaque::{
+use ansi::Harness;
+use ansi::capability::opaque::{
     CapabilityContract, CapabilityId, CapabilitySetupError, OpaqueErrorCode, OpaqueFunction,
     OpaqueFunctionExecutor, OpaqueOutcome, SessionContext,
 };
-use harness::provider::model::ModelToolDefinition;
-use harness::surface::presentation::StructuredTool;
-use harness::surface::profile::{ModelProfile, pi};
-use harness::world::filesystem::FilesystemProvider;
+use ansi::provider::model::ModelToolDefinition;
+use ansi::surface::presentation::StructuredTool;
+use ansi::surface::profile::{ModelProfile, pi};
+use ansi::world::filesystem::FilesystemProvider;
 
 struct LookupTicket;
 

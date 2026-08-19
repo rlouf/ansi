@@ -102,7 +102,7 @@ fn find_header_end(bytes: &[u8]) -> Option<usize> {
 }
 
 fn command() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_harness"))
+    Command::new(env!("CARGO_BIN_EXE_ansi"))
 }
 
 fn assistant_text(content: &str) -> String {

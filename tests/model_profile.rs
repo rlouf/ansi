@@ -1,20 +1,20 @@
 use std::path::Path;
 
-use harness::Harness;
-use harness::capability::builtin::FS_READ;
-use harness::capability::opaque::CapabilityId;
-use harness::provider::conversation::ToolCall;
-use harness::provider::model::ModelToolDefinition;
-use harness::surface::presentation::{StructuredTool, SurfaceError, ToolPresentation};
-use harness::surface::profile::{ModelProfile, claude, pi, shell};
-use harness::world::filesystem::FilesystemProvider;
+use ansi::Harness;
+use ansi::capability::builtin::FS_READ;
+use ansi::capability::opaque::CapabilityId;
+use ansi::provider::conversation::ToolCall;
+use ansi::provider::model::ModelToolDefinition;
+use ansi::surface::presentation::{StructuredTool, SurfaceError, ToolPresentation};
+use ansi::surface::profile::{ModelProfile, claude, pi, shell};
+use ansi::world::filesystem::FilesystemProvider;
 
 #[test]
 fn packaged_profiles_keep_their_identity_and_prompt_roles() {
     let pi = ModelProfile::pi();
     assert_eq!(pi.identity().as_str(), "pi");
     let prompt = pi.system_prompt(Path::new("/workspace"));
-    assert!(prompt.contains("Pi-style coding agent harness"));
+    assert!(prompt.contains("inside ansi"));
     assert!(prompt.contains("bash to run commands"));
     assert!(prompt.contains("/workspace"));
 
@@ -94,7 +94,7 @@ fn harness_rejects_unknown_targets_and_duplicate_model_names() {
             .provider(FilesystemProvider)
             .profile(missing)
             .build(),
-        Err(harness::runtime::harness::HarnessError::Profile {
+        Err(ansi::runtime::harness::HarnessError::Profile {
             source: SurfaceError::UnknownTarget { .. },
             ..
         })
@@ -111,7 +111,7 @@ fn harness_rejects_unknown_targets_and_duplicate_model_names() {
             .provider(FilesystemProvider)
             .profile(duplicate)
             .build(),
-        Err(harness::runtime::harness::HarnessError::Profile {
+        Err(ansi::runtime::harness::HarnessError::Profile {
             source: SurfaceError::DuplicateStructuredName { .. },
             ..
         })

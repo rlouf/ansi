@@ -1,8 +1,8 @@
-# `harness`: codebase map
+# ansi: codebase map
 
 ## Short version
 
-`harness` is a small Rust coding-agent runtime and, more specifically, a
+**ansi** is a small Rust coding-agent runtime and, more specifically, a
 reference harness for testing **knowledge-derived action constraints**.
 
 It runs a model against a local workspace, but its central experiment is not
@@ -15,7 +15,7 @@ the chat loop itself. It is this question:
 ordinary coding agent
   prompt + tool schemas -> model -> tool calls
 
-this harness
+ansi
   observed world -> typed knowledge -> legal-action contract
                                   -> compiled model surface -> model
   model output -> canonical action -> revalidation -> observed result
@@ -205,7 +205,7 @@ Important protections include:
 - clearing read authority after Bash, because it may mutate anything.
 
 This is still **not a sandbox**: Bash has the operating-system permissions of
-the `harness` process.
+the `ansi` process.
 
 ### `surface/`: model dialects without semantic duplication
 
@@ -287,7 +287,7 @@ JSON hook.
   produce typed observations.
 - Knowledge-derived contracts are rebuilt and pinned on every model turn.
 - File mutations are read- and revision-gated, then revalidated by the world.
-- Custom profiles and opaque custom functions can be compiled into a harness.
+- Custom profiles and opaque custom functions can be compiled into an ansi runtime.
 - Exact semantic trajectories are retained in memory and serializable.
 - The test suite covers the semantic state machine, runtime, profiles,
   filesystem safety, conversation protocol, CLI, and composition API.

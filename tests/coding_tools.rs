@@ -2,19 +2,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use harness::semantic::action::{
+use ansi::semantic::action::{
     Action, Bash, Edit, Glob, Read, Replacement, Search, SearchOutput, Write, WriteTarget,
 };
-use harness::semantic::knowledge::KnowledgeState;
-use harness::semantic::observation::{Observation, RejectionReason};
-use harness::semantic::refs::{FileRef, Revision};
-use harness::surface::builtin::{
+use ansi::semantic::knowledge::KnowledgeState;
+use ansi::semantic::observation::{Observation, RejectionReason};
+use ansi::semantic::refs::{FileRef, Revision};
+use ansi::surface::builtin::{
     CLAUDE_TOOL_NAMES, PI_TOOL_NAMES, claude_definitions, pi_definitions,
 };
-use harness::surface::presentation::ToolPresentation;
-use harness::surface::profile::{claude, pi};
-use harness::world::World;
-use harness::world::filesystem::FilesystemWorld;
+use ansi::surface::presentation::ToolPresentation;
+use ansi::surface::profile::{claude, pi};
+use ansi::world::World;
+use ansi::world::filesystem::FilesystemWorld;
 use tempfile::TempDir;
 
 fn observe(world: &mut FilesystemWorld, knowledge: &mut KnowledgeState) {

@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 
-use harness::semantic::action::{Action, Edit, Read, Replacement};
-use harness::semantic::contract::{ContractViolation, build_contract};
-use harness::semantic::knowledge::KnowledgeState;
-use harness::semantic::observation::{
+use ansi::semantic::action::{Action, Edit, Read, Replacement};
+use ansi::semantic::contract::{ContractViolation, build_contract};
+use ansi::semantic::knowledge::KnowledgeState;
+use ansi::semantic::observation::{
     FileRead, Observation, ObservedFile, StaleAction, WorkspaceObserved,
 };
-use harness::semantic::refs::{FileId, FileRef, Revision, WorkspaceRevision};
+use ansi::semantic::refs::{FileId, FileRef, Revision, WorkspaceRevision};
 
 fn file(value: u64) -> FileRef {
     FileRef::new(FileId::new(value))

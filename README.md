@@ -1,6 +1,6 @@
-# harness
+# ansi
 
-`harness` is a small Rust reference harness for measuring knowledge-derived
+**ansi** is a small Rust reference harness for measuring knowledge-derived
 coding-agent action contracts. Its runtime separates the world, authoritative
 knowledge, model-facing profiles, and canonical actions:
 
@@ -29,7 +29,7 @@ Run the agent from the repository it should modify:
 
 ```bash
 cd /path/to/repository
-cargo run --manifest-path /path/to/harness/Cargo.toml --locked -- run \
+cargo run --manifest-path /path/to/ansi/Cargo.toml --locked -- run \
   --task "Fix the failing parser tests." \
   --base-url http://127.0.0.1:8080/v1 \
   --model your-model \
@@ -100,7 +100,7 @@ Generation constraints never replace live executor revalidation.
 Profiles are authored programmatically:
 
 ```rust
-use harness::surface::profile::{ModelProfile, claude, shell};
+use ansi::surface::profile::{ModelProfile, claude, shell};
 
 let reviewer = ModelProfile::new(
     "reviewer",
@@ -116,22 +116,22 @@ Code `Read`, and `cat PATH` therefore lower to the same canonical `Action::Read`
 Unknown profile targets, duplicate model-visible names, and ambiguous text
 triggers are rejected when the harness is built.
 
-## Compile a custom harness
+## Compile a custom ansi runtime
 
 Opaque project functions remain deliberately separate from semantic actions.
 Their output can affect the model transcript, but they cannot inject facts into
 `KnowledgeState`.
 
 ```rust,no_run
-use harness::Harness;
-use harness::capability::opaque::{
+use ansi::Harness;
+use ansi::capability::opaque::{
     CapabilityContract, CapabilityId, CapabilitySetupError, OpaqueFunction,
     OpaqueFunctionExecutor, OpaqueOutcome, SessionContext,
 };
-use harness::provider::model::ModelToolDefinition;
-use harness::surface::presentation::StructuredTool;
-use harness::surface::profile::{ModelProfile, pi};
-use harness::world::filesystem::FilesystemProvider;
+use ansi::provider::model::ModelToolDefinition;
+use ansi::surface::presentation::StructuredTool;
+use ansi::surface::profile::{ModelProfile, pi};
+use ansi::world::filesystem::FilesystemProvider;
 
 # struct LookupTicket;
 # struct LookupExecutor;
@@ -190,7 +190,7 @@ authority, captures bounded stdout/stderr concurrently, enforces a deadline,
 and kills the process group on timeout.
 
 This is not a security sandbox. Bash has the operating-system authority of the
-`harness` process; use an OS or container boundary for untrusted models or
+`ansi` process; use an OS or container boundary for untrusted models or
 repositories.
 
 ## Source layout

@@ -109,7 +109,7 @@ impl AssistantMessage {
         &self.tool_calls
     }
 
-    /// Returns whether the turn asks the harness to execute tools.
+    /// Returns whether the turn asks ansi to execute tools.
     #[must_use]
     pub fn has_tool_calls(&self) -> bool {
         !self.tool_calls.is_empty()
@@ -479,12 +479,12 @@ impl<'de> Deserialize<'de> for Conversation {
 }
 
 fn empty_conversation_digest() -> blake3::Hash {
-    blake3::hash(b"harness-conversation-v1")
+    blake3::hash(b"ansi-conversation-v1")
 }
 
 fn next_conversation_digest(previous: blake3::Hash, message: &ConversationMessage) -> blake3::Hash {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"harness-conversation-message-v1\0");
+    hasher.update(b"ansi-conversation-message-v1\0");
     hasher.update(previous.as_bytes());
     match message {
         ConversationMessage::User(message) => {

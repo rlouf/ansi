@@ -66,7 +66,7 @@ pub enum HarnessError {
     },
     /// No profiles were registered.
     NoProfiles,
-    /// More than one profile exists and neither the harness nor caller selected one.
+    /// More than one profile exists and neither ansi nor the caller selected one.
     ProfileRequired {
         /// Stores the selectable profile identities.
         available: Vec<String>,
@@ -116,7 +116,7 @@ impl fmt::Display for HarnessError {
             Self::DuplicateProfile { identity } => {
                 write!(formatter, "duplicate profile {identity}")
             }
-            Self::NoProfiles => formatter.write_str("harness has no model profiles"),
+            Self::NoProfiles => formatter.write_str("ansi has no model profiles"),
             Self::ProfileRequired { available } => write!(
                 formatter,
                 "--profile is required; compiled profiles are {}",
@@ -593,7 +593,7 @@ impl World for OpaqueWorld {
         Ok(Observation::ActionRejected(ActionRejected {
             action,
             reason: RejectionReason::Unsupported,
-            message: "this harness has no semantic world".to_owned(),
+            message: "this ansi runtime has no semantic world".to_owned(),
             current_revision: None,
             workspace_revision: WorkspaceRevision::new("opaque"),
         }))

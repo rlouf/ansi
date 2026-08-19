@@ -1,4 +1,4 @@
-//! Harness composition and the coding-agent runtime loop.
+//! ansi composition and the coding-agent runtime loop.
 
 pub mod agent;
 pub mod harness;
