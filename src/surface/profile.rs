@@ -5,17 +5,15 @@ use std::path::Path;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::coding_tools::{
-    FS_EDIT_TOOL_ID, FS_GLOB_TOOL_ID, FS_READ_TOOL_ID, FS_SEARCH_TOOL_ID, FS_WRITE_TOOL_ID,
-    FilesystemCodingTools, PROCESS_BASH_TOOL_ID,
-};
-use crate::model::ModelToolDefinition;
-use crate::presentation::{
+use crate::capability::builtin::{FS_EDIT, FS_GLOB, FS_READ, FS_SEARCH, FS_WRITE, PROCESS_BASH};
+use crate::capability::opaque::CapabilityId;
+use crate::provider::model::ModelToolDefinition;
+use crate::surface::builtin::{claude_definitions, pi_definitions};
+use crate::surface::presentation::{
     CommandCodec, CommandTool, CommandTrigger, PresentationError, StructuredTool, ToolBinding,
     ToolPresentation,
 };
-use crate::shell_command::{ShellCommandAction, ShellCommandCodec};
-use crate::tool::ToolId;
+use crate::surface::shell::{ShellCommandAction, ShellCommandCodec};
 
 /// Identifies a model-facing profile independently of provider model names.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -187,26 +185,26 @@ pub mod pi {
 
     /// Presents canonical file reads as Pi's lowercase `read` function.
     pub fn read() -> StructuredTool {
-        let definitions = FilesystemCodingTools::pi_definitions();
-        identity(FS_READ_TOOL_ID, definition(&definitions, "read"))
+        let definitions = pi_definitions();
+        identity(FS_READ, definition(&definitions, "read"))
     }
 
     /// Presents canonical process execution as Pi's lowercase `bash` function.
     pub fn bash() -> StructuredTool {
-        let definitions = FilesystemCodingTools::pi_definitions();
-        mapped(PROCESS_BASH_TOOL_ID, &definitions, "bash", pi_bash)
+        let definitions = pi_definitions();
+        mapped(PROCESS_BASH, &definitions, "bash", pi_bash)
     }
 
     /// Presents canonical exact edits as Pi's batched lowercase `edit` function.
     pub fn edit() -> StructuredTool {
-        let definitions = FilesystemCodingTools::pi_definitions();
-        mapped(FS_EDIT_TOOL_ID, &definitions, "edit", pi_edit)
+        let definitions = pi_definitions();
+        mapped(FS_EDIT, &definitions, "edit", pi_edit)
     }
 
     /// Presents canonical file writes as Pi's lowercase `write` function.
     pub fn write() -> StructuredTool {
-        let definitions = FilesystemCodingTools::pi_definitions();
-        identity(FS_WRITE_TOOL_ID, definition(&definitions, "write"))
+        let definitions = pi_definitions();
+        identity(FS_WRITE, definition(&definitions, "write"))
     }
 }
 
@@ -216,38 +214,38 @@ pub mod claude {
 
     /// Presents canonical reads as `Read`.
     pub fn read() -> StructuredTool {
-        let definitions = FilesystemCodingTools::definitions();
-        mapped(FS_READ_TOOL_ID, &definitions, "Read", claude_read)
+        let definitions = claude_definitions();
+        mapped(FS_READ, &definitions, "Read", claude_read)
     }
 
     /// Presents canonical writes as `Write`.
     pub fn write() -> StructuredTool {
-        let definitions = FilesystemCodingTools::definitions();
-        mapped(FS_WRITE_TOOL_ID, &definitions, "Write", claude_write)
+        let definitions = claude_definitions();
+        mapped(FS_WRITE, &definitions, "Write", claude_write)
     }
 
     /// Presents canonical exact edits as `Edit`.
     pub fn edit() -> StructuredTool {
-        let definitions = FilesystemCodingTools::definitions();
-        mapped(FS_EDIT_TOOL_ID, &definitions, "Edit", claude_edit)
+        let definitions = claude_definitions();
+        mapped(FS_EDIT, &definitions, "Edit", claude_edit)
     }
 
     /// Presents canonical globbing as `Glob`.
     pub fn glob() -> StructuredTool {
-        let definitions = FilesystemCodingTools::definitions();
-        identity(FS_GLOB_TOOL_ID, definition(&definitions, "Glob"))
+        let definitions = claude_definitions();
+        identity(FS_GLOB, definition(&definitions, "Glob"))
     }
 
     /// Presents canonical content search as `Grep`.
     pub fn grep() -> StructuredTool {
-        let definitions = FilesystemCodingTools::definitions();
-        mapped(FS_SEARCH_TOOL_ID, &definitions, "Grep", claude_grep)
+        let definitions = claude_definitions();
+        mapped(FS_SEARCH, &definitions, "Grep", claude_grep)
     }
 
     /// Presents canonical process execution as `Bash`.
     pub fn bash() -> StructuredTool {
-        let definitions = FilesystemCodingTools::definitions();
-        mapped(PROCESS_BASH_TOOL_ID, &definitions, "Bash", claude_bash)
+        let definitions = claude_definitions();
+        mapped(PROCESS_BASH, &definitions, "Bash", claude_bash)
     }
 }
 
@@ -258,7 +256,7 @@ pub mod shell {
     /// Presents canonical reads as strict `cat PATH` assistant text.
     pub fn cat_read() -> impl ToolPresentation {
         CommandTool::new(
-            ToolId::new(FS_READ_TOOL_ID),
+            CapabilityId::new(FS_READ),
             CommandTrigger::new("cat"),
             "shell_command",
             CatCodec,
@@ -268,7 +266,7 @@ pub mod shell {
     /// Presents canonical searches as strict `rg QUERY` assistant text.
     pub fn rg_search() -> impl ToolPresentation {
         CommandTool::new(
-            ToolId::new(FS_SEARCH_TOOL_ID),
+            CapabilityId::new(FS_SEARCH),
             CommandTrigger::new("rg"),
             "shell_command",
             RgCodec,
@@ -285,7 +283,7 @@ fn definition(definitions: &[ModelToolDefinition], name: &str) -> ModelToolDefin
 }
 
 fn identity(target: &str, definition: ModelToolDefinition) -> StructuredTool {
-    StructuredTool::new(ToolId::new(target), definition)
+    StructuredTool::new(CapabilityId::new(target), definition)
 }
 
 fn mapped(
@@ -294,7 +292,8 @@ fn mapped(
     name: &str,
     decoder: fn(serde_json::Value) -> Result<serde_json::Value, PresentationError>,
 ) -> StructuredTool {
-    StructuredTool::new(ToolId::new(target), definition(definitions, name)).decode_with(decoder)
+    StructuredTool::new(CapabilityId::new(target), definition(definitions, name))
+        .decode_with(decoder)
 }
 
 fn decode<T: DeserializeOwned>(

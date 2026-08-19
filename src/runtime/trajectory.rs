@@ -2,12 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::action::Action;
-use crate::contract::ActionContract;
-use crate::conversation::ConversationCursor;
-use crate::model::{ModelTiming, ModelToolDefinition, ModelUsage};
-use crate::observation::Observation;
-use crate::refs::WorkspaceRevision;
+use crate::provider::conversation::ConversationCursor;
+use crate::provider::model::{ModelTiming, ModelToolDefinition, ModelUsage};
+use crate::semantic::action::Action;
+use crate::semantic::contract::ActionContract;
+use crate::semantic::observation::Observation;
+use crate::semantic::refs::WorkspaceRevision;
 use crate::surface::compiler::ConstraintMode;
 
 /// One model turn with the exact semantic domain and resulting world events.

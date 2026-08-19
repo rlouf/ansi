@@ -1,4 +1,4 @@
-use harness::shell_command::{ShellCommandAction, ShellCommandCodec, ShellCommandError};
+use harness::surface::shell::{ShellCommandAction, ShellCommandCodec, ShellCommandError};
 
 #[test]
 fn canonical_commands_round_trip() {

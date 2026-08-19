@@ -1,4 +1,4 @@
-use harness::conversation::{
+use harness::provider::conversation::{
     AssistantMessage, Conversation, ConversationError, ConversationMessage, ToolCall,
     ToolResultMessage, UserMessage,
 };

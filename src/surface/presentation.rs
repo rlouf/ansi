@@ -7,19 +7,92 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::conversation::ToolCall;
-use crate::model::ModelToolDefinition;
-use crate::tool::{ToolErrorCode, ToolId, ToolInvocation, ToolOutcome};
+use crate::capability::opaque::{CapabilityId, OpaqueErrorCode, OpaqueInvocation, OpaqueOutcome};
+use crate::provider::conversation::ToolCall;
+use crate::provider::model::ModelToolDefinition;
+
+/// Stable model-visible category for a recoverable call result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelResultErrorCode {
+    /// No presented capability owns the call.
+    UnknownTool,
+    /// Model-authored arguments or syntax are invalid.
+    InvalidArguments,
+    /// A selected path violates workspace rules.
+    InvalidPath,
+    /// A selected entity does not exist.
+    NotFound,
+    /// A selected path is not a file.
+    NotAFile,
+    /// A selected path is not a directory.
+    NotADirectory,
+    /// The operation lacks permission.
+    PermissionDenied,
+    /// Content is not valid UTF-8.
+    InvalidUtf8,
+    /// A glob is invalid.
+    InvalidGlob,
+    /// A regular expression is invalid.
+    InvalidRegex,
+    /// A mutation lacks a fresh snapshot.
+    MissingSnapshot,
+    /// A generated revision is stale.
+    StaleRevision,
+    /// An edit target is absent.
+    EditTargetNotFound,
+    /// An edit target is ambiguous.
+    AmbiguousEditTarget,
+    /// The action would make no change.
+    NoChange,
+    /// Input exceeded a configured bound.
+    InputTooLarge,
+    /// Execution failed for another I/O reason.
+    Io,
+    /// A process could not start.
+    SpawnFailed,
+    /// A process exceeded its deadline.
+    Timeout,
+    /// A response exceeded the per-turn call bound.
+    CallLimit,
+}
+
+impl ModelResultErrorCode {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownTool => "unknown_tool",
+            Self::InvalidArguments => "invalid_arguments",
+            Self::InvalidPath => "invalid_path",
+            Self::NotFound => "not_found",
+            Self::NotAFile => "not_a_file",
+            Self::NotADirectory => "not_a_directory",
+            Self::PermissionDenied => "permission_denied",
+            Self::InvalidUtf8 => "invalid_utf8",
+            Self::InvalidGlob => "invalid_glob",
+            Self::InvalidRegex => "invalid_regex",
+            Self::MissingSnapshot => "missing_snapshot",
+            Self::StaleRevision => "stale_revision",
+            Self::EditTargetNotFound => "edit_target_not_found",
+            Self::AmbiguousEditTarget => "ambiguous_edit_target",
+            Self::NoChange => "no_change",
+            Self::InputTooLarge => "input_too_large",
+            Self::Io => "io",
+            Self::SpawnFailed => "spawn_failed",
+            Self::Timeout => "timeout",
+            Self::CallLimit => "call_limit",
+        }
+    }
+}
 
 /// One bounded model-visible result emitted by a presentation binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolExecution {
+pub struct ModelVisibleResult {
     content: String,
     is_error: bool,
-    error_code: Option<ToolErrorCode>,
+    error_code: Option<ModelResultErrorCode>,
 }
 
-impl ToolExecution {
+impl ModelVisibleResult {
     /// Creates a successful model-visible result.
     #[must_use]
     pub fn success(content: impl Into<String>) -> Self {
@@ -32,7 +105,7 @@ impl ToolExecution {
 
     /// Creates a recoverable result with a stable error code.
     #[must_use]
-    pub fn error(code: ToolErrorCode, message: impl AsRef<str>) -> Self {
+    pub fn error(code: ModelResultErrorCode, message: impl AsRef<str>) -> Self {
         Self {
             content: format!("Error [{}]: {}", code.as_str(), message.as_ref()),
             is_error: true,
@@ -54,7 +127,7 @@ impl ToolExecution {
 
     /// Returns the stable failure category when one exists.
     #[must_use]
-    pub const fn error_code(&self) -> Option<ToolErrorCode> {
+    pub const fn error_code(&self) -> Option<ModelResultErrorCode> {
         self.error_code
     }
 
@@ -64,15 +137,20 @@ impl ToolExecution {
         self.content
     }
 
-    pub(crate) fn from_outcome(outcome: ToolOutcome) -> Self {
+    pub(crate) fn from_outcome(outcome: OpaqueOutcome) -> Self {
         let (content, is_error, error_code) = outcome.into_parts();
         if let Some(code) = error_code.filter(|_code| is_error) {
+            let code = match code {
+                OpaqueErrorCode::UnknownCapability => ModelResultErrorCode::UnknownTool,
+                OpaqueErrorCode::InvalidArguments => ModelResultErrorCode::InvalidArguments,
+                OpaqueErrorCode::Io => ModelResultErrorCode::Io,
+            };
             return Self::error(code, content);
         }
         Self {
             content,
             is_error,
-            error_code,
+            error_code: None,
         }
     }
 }
@@ -83,7 +161,7 @@ pub enum SurfaceError {
     /// A binding targets no registered internal capability.
     UnknownTarget {
         /// Stores the unresolved internal identity.
-        tool: ToolId,
+        tool: CapabilityId,
     },
     /// Two structured bindings expose the same model-visible name.
     DuplicateStructuredName {
@@ -189,7 +267,7 @@ impl CommandTrigger {
 /// One profile-owned mapping from model representation to internal capability.
 pub trait ToolPresentation: Send + Sync {
     /// Returns the canonical capability targeted by this binding.
-    fn target(&self) -> &ToolId;
+    fn target(&self) -> &CapabilityId;
 
     /// Returns a provider-visible structured definition, when applicable.
     fn model_definition(&self) -> Option<ModelToolDefinition>;
@@ -206,7 +284,7 @@ pub trait ToolPresentation: Send + Sync {
     ///
     /// Returns an error when this binding owns the call name but its arguments
     /// are malformed.
-    fn decode_call(&self, call: &ToolCall) -> Result<Option<ToolInvocation>, PresentationError>;
+    fn decode_call(&self, call: &ToolCall) -> Result<Option<OpaqueInvocation>, PresentationError>;
 
     /// Attempts to decode constrained assistant text.
     ///
@@ -214,11 +292,11 @@ pub trait ToolPresentation: Send + Sync {
     ///
     /// Returns an error when this binding owns the text trigger but its syntax
     /// is malformed.
-    fn decode_text(&self, text: &str) -> Result<Option<ToolInvocation>, PresentationError>;
+    fn decode_text(&self, text: &str) -> Result<Option<OpaqueInvocation>, PresentationError>;
 
     /// Converts an internal outcome into model-visible result content.
-    fn encode_result(&self, outcome: ToolOutcome) -> ToolExecution {
-        ToolExecution::from_outcome(outcome)
+    fn encode_result(&self, outcome: OpaqueOutcome) -> ModelVisibleResult {
+        ModelVisibleResult::from_outcome(outcome)
     }
 }
 
@@ -260,7 +338,7 @@ type ArgumentDecoder =
 
 /// Presents one internal capability as a provider-native structured function.
 pub struct StructuredTool {
-    target: ToolId,
+    target: CapabilityId,
     definition: ModelToolDefinition,
     decoder: Arc<ArgumentDecoder>,
 }
@@ -268,7 +346,7 @@ pub struct StructuredTool {
 impl StructuredTool {
     /// Creates an identity-argument structured presentation.
     #[must_use]
-    pub fn new(target: ToolId, definition: ModelToolDefinition) -> Self {
+    pub fn new(target: CapabilityId, definition: ModelToolDefinition) -> Self {
         Self {
             target,
             definition,
@@ -291,7 +369,7 @@ impl StructuredTool {
 }
 
 impl ToolPresentation for StructuredTool {
-    fn target(&self) -> &ToolId {
+    fn target(&self) -> &CapabilityId {
         &self.target
     }
 
@@ -307,7 +385,7 @@ impl ToolPresentation for StructuredTool {
         None
     }
 
-    fn decode_call(&self, call: &ToolCall) -> Result<Option<ToolInvocation>, PresentationError> {
+    fn decode_call(&self, call: &ToolCall) -> Result<Option<OpaqueInvocation>, PresentationError> {
         if call.name() != self.definition.name() {
             return Ok(None);
         }
@@ -315,10 +393,10 @@ impl ToolPresentation for StructuredTool {
             PresentationError::new(format!("{} arguments are invalid: {error}", call.name()))
         })?;
         let arguments = (self.decoder)(arguments)?;
-        Ok(Some(ToolInvocation::new(self.target.clone(), arguments)))
+        Ok(Some(OpaqueInvocation::new(self.target.clone(), arguments)))
     }
 
-    fn decode_text(&self, _text: &str) -> Result<Option<ToolInvocation>, PresentationError> {
+    fn decode_text(&self, _text: &str) -> Result<Option<OpaqueInvocation>, PresentationError> {
         Ok(None)
     }
 }
@@ -335,7 +413,7 @@ pub trait CommandCodec: Send + Sync {
 
 /// Presents one internal capability as constrained assistant command text.
 pub struct CommandTool<C> {
-    target: ToolId,
+    target: CapabilityId,
     trigger: CommandTrigger,
     synthetic_name: String,
     codec: C,
@@ -345,7 +423,7 @@ impl<C> CommandTool<C> {
     /// Creates one constrained text binding.
     #[must_use]
     pub fn new(
-        target: ToolId,
+        target: CapabilityId,
         trigger: CommandTrigger,
         synthetic_name: impl Into<String>,
         codec: C,
@@ -363,7 +441,7 @@ impl<C> ToolPresentation for CommandTool<C>
 where
     C: CommandCodec,
 {
-    fn target(&self) -> &ToolId {
+    fn target(&self) -> &CapabilityId {
         &self.target
     }
 
@@ -379,15 +457,15 @@ where
         Some(&self.synthetic_name)
     }
 
-    fn decode_call(&self, _call: &ToolCall) -> Result<Option<ToolInvocation>, PresentationError> {
+    fn decode_call(&self, _call: &ToolCall) -> Result<Option<OpaqueInvocation>, PresentationError> {
         Ok(None)
     }
 
-    fn decode_text(&self, text: &str) -> Result<Option<ToolInvocation>, PresentationError> {
+    fn decode_text(&self, text: &str) -> Result<Option<OpaqueInvocation>, PresentationError> {
         if !self.trigger.matches(text) {
             return Ok(None);
         }
-        Ok(Some(ToolInvocation::new(
+        Ok(Some(OpaqueInvocation::new(
             self.target.clone(),
             self.codec.decode(text)?,
         )))
@@ -398,7 +476,7 @@ where
 #[derive(Debug)]
 pub(crate) struct DecodedInvocation {
     binding_index: usize,
-    invocation: ToolInvocation,
+    invocation: OpaqueInvocation,
 }
 
 impl DecodedInvocation {
@@ -406,7 +484,7 @@ impl DecodedInvocation {
         self.binding_index
     }
 
-    pub(crate) fn into_invocation(self) -> ToolInvocation {
+    pub(crate) fn into_invocation(self) -> OpaqueInvocation {
         self.invocation
     }
 }
@@ -427,7 +505,7 @@ pub struct ModelSurface {
 impl ModelSurface {
     pub(crate) fn compile(
         bindings: &[ToolBinding],
-        registered_tools: &BTreeSet<ToolId>,
+        registered_tools: &BTreeSet<CapabilityId>,
     ) -> Result<Self, SurfaceError> {
         let mut structured_definitions = Vec::new();
         let mut structured_bindings = BTreeMap::new();
@@ -496,7 +574,7 @@ impl ModelSurface {
 
     /// Returns the canonical capability targeted by one model-visible tool.
     #[must_use]
-    pub fn target_for(&self, model_name: &str) -> Option<&ToolId> {
+    pub fn target_for(&self, model_name: &str) -> Option<&CapabilityId> {
         let binding = *self.structured_bindings.get(model_name)?;
         Some(self.bindings[binding].presentation().target())
     }
@@ -568,8 +646,8 @@ impl ModelSurface {
     pub(crate) fn encode_result(
         &self,
         binding_index: usize,
-        outcome: ToolOutcome,
-    ) -> ToolExecution {
+        outcome: OpaqueOutcome,
+    ) -> ModelVisibleResult {
         self.bindings[binding_index]
             .presentation()
             .encode_result(outcome)
@@ -597,7 +675,7 @@ mod tests {
 
     #[test]
     fn surface_decodes_structured_and_text_presentations() {
-        let tool = ToolId::new("test.echo");
+        let tool = CapabilityId::new("test.echo");
         let registered = BTreeSet::from([tool.clone()]);
         let bindings = vec![
             ToolBinding::new(
@@ -635,7 +713,7 @@ mod tests {
     #[test]
     fn surface_rejects_missing_targets_and_conflicting_names() {
         let missing = ToolBinding::new(StructuredTool::new(
-            ToolId::new("missing"),
+            CapabilityId::new("missing"),
             definition("echo"),
         ));
         assert!(matches!(
@@ -643,7 +721,7 @@ mod tests {
             Err(SurfaceError::UnknownTarget { .. })
         ));
 
-        let tool = ToolId::new("test.echo");
+        let tool = CapabilityId::new("test.echo");
         let registered = BTreeSet::from([tool.clone()]);
         let duplicate = vec![
             ToolBinding::new(StructuredTool::new(tool.clone(), definition("echo"))),

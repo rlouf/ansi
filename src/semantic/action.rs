@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::refs::{FileRef, Revision, TestRef};
+use crate::semantic::refs::{FileRef, Revision, TestRef};
 
 /// Exactly one semantic action selected during one model call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

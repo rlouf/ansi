@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::observation::{
+use crate::semantic::observation::{
     EditApplied, FileRead, FileWritten, Observation, ObservedFile, ObservedTest, TestStatus,
     TestsFinished, WorkspaceObserved,
 };
-use crate::refs::{FileId, FileRef, Revision, TestId, TestRef, WorkspaceRevision};
+use crate::semantic::refs::{FileId, FileRef, Revision, TestId, TestRef, WorkspaceRevision};
 
 /// Current and historical metadata known about one file identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,18 +310,18 @@ impl KnowledgeState {
     }
 }
 
-fn stale_action_file(action: &crate::action::Action) -> Option<FileRef> {
+fn stale_action_file(action: &crate::semantic::action::Action) -> Option<FileRef> {
     match action {
-        crate::action::Action::Read(read) => Some(read.file),
-        crate::action::Action::Write(write) => match &write.target {
-            crate::action::WriteTarget::Create { .. } => None,
-            crate::action::WriteTarget::Overwrite { file, .. } => Some(*file),
+        crate::semantic::action::Action::Read(read) => Some(read.file),
+        crate::semantic::action::Action::Write(write) => match &write.target {
+            crate::semantic::action::WriteTarget::Create { .. } => None,
+            crate::semantic::action::WriteTarget::Overwrite { file, .. } => Some(*file),
         },
-        crate::action::Action::Edit(edit) => Some(edit.file),
-        crate::action::Action::Glob(_)
-        | crate::action::Action::Search(_)
-        | crate::action::Action::RunTests(_)
-        | crate::action::Action::Bash(_)
-        | crate::action::Action::Finish(_) => None,
+        crate::semantic::action::Action::Edit(edit) => Some(edit.file),
+        crate::semantic::action::Action::Glob(_)
+        | crate::semantic::action::Action::Search(_)
+        | crate::semantic::action::Action::RunTests(_)
+        | crate::semantic::action::Action::Bash(_)
+        | crate::semantic::action::Action::Finish(_) => None,
     }
 }

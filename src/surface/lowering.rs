@@ -4,24 +4,24 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::action::{
+use crate::capability::opaque::OpaqueInvocation;
+use crate::semantic::action::{
     Action, Bash, Edit, Glob, Read, Replacement, Search, SearchOutput, Write, WriteTarget,
 };
-use crate::knowledge::KnowledgeState;
-use crate::observation::{Observation, RejectionReason, TestStatus};
-use crate::presentation::{PresentationError, ToolExecution};
-use crate::tool::{ToolErrorCode, ToolInvocation};
+use crate::semantic::knowledge::KnowledgeState;
+use crate::semantic::observation::{Observation, RejectionReason, TestStatus};
+use crate::surface::presentation::{ModelResultErrorCode, ModelVisibleResult, PresentationError};
 
 /// Either one semantic built-in action or an explicitly opaque custom invocation.
 #[derive(Debug)]
 pub(crate) enum LoweredInvocation {
     Semantic(Action),
-    Opaque(ToolInvocation),
+    Opaque(OpaqueInvocation),
 }
 
 /// Lowers canonical presentation arguments using current authoritative knowledge.
 pub(crate) fn lower_invocation(
-    invocation: ToolInvocation,
+    invocation: OpaqueInvocation,
     knowledge: &KnowledgeState,
     workspace_root: &Path,
 ) -> Result<LoweredInvocation, PresentationError> {
@@ -132,39 +132,57 @@ pub(crate) fn lower_invocation(
 pub(crate) fn render_observation(
     observation: &Observation,
     knowledge: &KnowledgeState,
-) -> ToolExecution {
+) -> ModelVisibleResult {
     match observation {
-        Observation::WorkspaceObserved(workspace) => ToolExecution::success(format!(
+        Observation::WorkspaceObserved(workspace) => ModelVisibleResult::success(format!(
             "Observed {} files at workspace revision {}.",
             workspace.files.len(),
             workspace.workspace_revision
         )),
         Observation::FileRead(read) => {
             let mut rendered = String::new();
-            if read.contents.is_empty() {
+            let lines = read.contents.lines().collect::<Vec<_>>();
+            let start = read.offset.saturating_sub(1).min(lines.len());
+            let end = start.saturating_add(read.limit).min(lines.len());
+            if lines.is_empty() {
                 rendered.push_str("(empty file)");
+            } else if start == lines.len() {
+                rendered.push_str(&format!(
+                    "Offset {} is beyond the end of the file ({} lines).",
+                    read.offset,
+                    lines.len()
+                ));
             } else {
-                for (index, line) in read.contents.lines().enumerate() {
-                    rendered.push_str(&format!("{:>6}\t{}\n", index + 1, line));
+                for (index, line) in lines[start..end].iter().enumerate() {
+                    rendered.push_str(&format!("{:>6}\t{}\n", start + index + 1, line));
                     if rendered.len() >= 100_000 {
                         rendered.truncate(100_000);
                         rendered.push_str("\n[Output truncated].");
                         break;
                     }
                 }
+                if end < lines.len() {
+                    rendered.push_str(&format!(
+                        "\n[Showing lines {}-{} of {}. Continue with offset={}].",
+                        start + 1,
+                        end,
+                        lines.len(),
+                        end + 1
+                    ));
+                }
             }
-            ToolExecution::success(rendered)
+            ModelVisibleResult::success(rendered)
         }
-        Observation::FileWritten(write) => ToolExecution::success(format!(
+        Observation::FileWritten(write) => ModelVisibleResult::success(format!(
             "Wrote {} at revision {}.",
             display_file(knowledge, write.file),
             write.revision
         )),
         Observation::FilesFound(found) => {
             if found.files.is_empty() {
-                ToolExecution::success("No files found.")
+                ModelVisibleResult::success("No files found.")
             } else {
-                ToolExecution::success(
+                ModelVisibleResult::success(
                     found
                         .files
                         .iter()
@@ -176,25 +194,31 @@ pub(crate) fn render_observation(
         }
         Observation::SearchCompleted(search) => {
             if search.matches.is_empty() {
-                ToolExecution::success("No matches found.")
+                ModelVisibleResult::success("No matches found.")
             } else {
-                ToolExecution::success(
-                    search
-                        .matches
-                        .iter()
-                        .map(|matched| {
-                            let path = display_file(knowledge, matched.file);
-                            matched.line.map_or_else(
+                let mut rendered = search
+                    .matches
+                    .iter()
+                    .map(|matched| {
+                        let path = display_file(knowledge, matched.file);
+                        match search.output {
+                            SearchOutput::FilesWithMatches => path,
+                            SearchOutput::Count => format!("{path}:{}", matched.excerpt),
+                            SearchOutput::Content => matched.line.map_or_else(
                                 || format!("{path}:{}", matched.excerpt),
                                 |line| format!("{path}:{line}:{}", matched.excerpt),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                )
+                            ),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if search.truncated {
+                    rendered.push_str("\n[Results truncated; narrow the search or use offset].");
+                }
+                ModelVisibleResult::success(rendered)
             }
         }
-        Observation::EditApplied(edit) => ToolExecution::success(format!(
+        Observation::EditApplied(edit) => ModelVisibleResult::success(format!(
             "Updated {} at revision {}.",
             display_file(knowledge, edit.file),
             edit.revision
@@ -205,7 +229,7 @@ pub(crate) fn render_observation(
                 .iter()
                 .filter(|result| result.status == TestStatus::Failed)
                 .count();
-            ToolExecution::success(format!(
+            ModelVisibleResult::success(format!(
                 "Ran {} tests: {} failed.",
                 tests.results.len(),
                 failures
@@ -227,49 +251,49 @@ pub(crate) fn render_observation(
                 .exit_code
                 .map_or_else(|| "signal".to_owned(), |code| code.to_string());
             rendered.push_str(&format!("[exit {exit}]"));
-            ToolExecution::success(rendered)
+            ModelVisibleResult::success(rendered)
         }
-        Observation::StaleAction(stale) => ToolExecution::error(
-            ToolErrorCode::StaleRevision,
+        Observation::StaleAction(stale) => ModelVisibleResult::error(
+            ModelResultErrorCode::StaleRevision,
             format!(
                 "action revision {:?} is stale; current revision is {:?}",
                 stale.expected_revision, stale.actual_revision
             ),
         ),
         Observation::ActionRejected(rejected) => {
-            ToolExecution::error(rejection_tool_code(rejected.reason), &rejected.message)
+            ModelVisibleResult::error(rejection_tool_code(rejected.reason), &rejected.message)
         }
     }
 }
 
-fn display_file(knowledge: &KnowledgeState, file: crate::refs::FileRef) -> String {
+fn display_file(knowledge: &KnowledgeState, file: crate::semantic::refs::FileRef) -> String {
     knowledge.files().get(&file.id()).map_or_else(
         || file.to_string(),
         |known| known.path().display().to_string(),
     )
 }
 
-fn rejection_tool_code(reason: RejectionReason) -> ToolErrorCode {
+fn rejection_tool_code(reason: RejectionReason) -> ModelResultErrorCode {
     match reason {
-        RejectionReason::InvalidArguments => ToolErrorCode::InvalidArguments,
-        RejectionReason::InvalidPath => ToolErrorCode::InvalidPath,
-        RejectionReason::NotFound => ToolErrorCode::NotFound,
-        RejectionReason::NotAFile => ToolErrorCode::NotAFile,
-        RejectionReason::NotADirectory => ToolErrorCode::NotADirectory,
-        RejectionReason::PermissionDenied => ToolErrorCode::PermissionDenied,
-        RejectionReason::InvalidUtf8 => ToolErrorCode::InvalidUtf8,
-        RejectionReason::InvalidGlob => ToolErrorCode::InvalidGlob,
-        RejectionReason::InvalidRegex => ToolErrorCode::InvalidRegex,
-        RejectionReason::MissingSnapshot => ToolErrorCode::MustReadBeforeEdit,
-        RejectionReason::StaleRevision => ToolErrorCode::StaleRevision,
-        RejectionReason::EditTargetNotFound => ToolErrorCode::EditTargetNotFound,
-        RejectionReason::AmbiguousEditTarget => ToolErrorCode::AmbiguousEditTarget,
-        RejectionReason::NoChange => ToolErrorCode::NoChange,
-        RejectionReason::InputTooLarge => ToolErrorCode::InputTooLarge,
-        RejectionReason::SpawnFailed => ToolErrorCode::SpawnFailed,
-        RejectionReason::Timeout => ToolErrorCode::Timeout,
-        RejectionReason::Unsupported => ToolErrorCode::UnknownTool,
-        RejectionReason::Io => ToolErrorCode::Io,
+        RejectionReason::InvalidArguments => ModelResultErrorCode::InvalidArguments,
+        RejectionReason::InvalidPath => ModelResultErrorCode::InvalidPath,
+        RejectionReason::NotFound => ModelResultErrorCode::NotFound,
+        RejectionReason::NotAFile => ModelResultErrorCode::NotAFile,
+        RejectionReason::NotADirectory => ModelResultErrorCode::NotADirectory,
+        RejectionReason::PermissionDenied => ModelResultErrorCode::PermissionDenied,
+        RejectionReason::InvalidUtf8 => ModelResultErrorCode::InvalidUtf8,
+        RejectionReason::InvalidGlob => ModelResultErrorCode::InvalidGlob,
+        RejectionReason::InvalidRegex => ModelResultErrorCode::InvalidRegex,
+        RejectionReason::MissingSnapshot => ModelResultErrorCode::MissingSnapshot,
+        RejectionReason::StaleRevision => ModelResultErrorCode::StaleRevision,
+        RejectionReason::EditTargetNotFound => ModelResultErrorCode::EditTargetNotFound,
+        RejectionReason::AmbiguousEditTarget => ModelResultErrorCode::AmbiguousEditTarget,
+        RejectionReason::NoChange => ModelResultErrorCode::NoChange,
+        RejectionReason::InputTooLarge => ModelResultErrorCode::InputTooLarge,
+        RejectionReason::SpawnFailed => ModelResultErrorCode::SpawnFailed,
+        RejectionReason::Timeout => ModelResultErrorCode::Timeout,
+        RejectionReason::Unsupported => ModelResultErrorCode::UnknownTool,
+        RejectionReason::Io => ModelResultErrorCode::Io,
     }
 }
 
@@ -313,13 +337,16 @@ fn normalize_path(value: &str, workspace_root: &Path) -> Result<PathBuf, Present
 fn resolve_file(
     knowledge: &KnowledgeState,
     path: &Path,
-) -> Result<crate::refs::FileRef, PresentationError> {
+) -> Result<crate::semantic::refs::FileRef, PresentationError> {
     resolve_file_optional(knowledge, path).ok_or_else(|| {
         PresentationError::new(format!("{} is not a known current file", path.display()))
     })
 }
 
-fn resolve_file_optional(knowledge: &KnowledgeState, path: &Path) -> Option<crate::refs::FileRef> {
+fn resolve_file_optional(
+    knowledge: &KnowledgeState,
+    path: &Path,
+) -> Option<crate::semantic::refs::FileRef> {
     knowledge
         .files()
         .values()

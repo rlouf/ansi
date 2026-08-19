@@ -1,17 +1,20 @@
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 
-use harness::action::Action;
-use harness::coding_agent::{
-    CodingAgent, CodingAgentError, CodingStepOutcome, CodingTraceEvent, RecoveryConfig,
-};
-use harness::coding_tools::{CODING_TOOL_NAMES, FilesystemCodingTools};
-use harness::conversation::{
+use harness::provider::conversation::{
     AssistantMessage, Conversation, ConversationCursor, ConversationMessage, ToolCall,
 };
-use harness::model::{ConversationModel, ConversationModelOutput, ModelError, ModelToolDefinition};
-use harness::model_profile::{ModelProfile, pi};
-use harness::observation::Observation;
+use harness::provider::model::{
+    ConversationModel, ConversationModelOutput, ModelError, ModelToolDefinition,
+};
+use harness::runtime::agent::{
+    CodingAgent, CodingAgentError, CodingStepOutcome, CodingTraceEvent, RecoveryConfig,
+};
+use harness::semantic::action::Action;
+use harness::semantic::observation::Observation;
+use harness::surface::builtin::CLAUDE_TOOL_NAMES;
+use harness::surface::profile::{ModelProfile, pi};
+use harness::world::filesystem::FilesystemWorld;
 use harness::{ConstraintMode, StaticSchemaCompiler};
 use serde_json::json;
 use tempfile::TempDir;
@@ -86,7 +89,7 @@ fn agent(
 ) -> CodingAgent<ScriptedConversationModel> {
     CodingAgent::with_profile(
         ScriptedConversationModel::new(outputs),
-        FilesystemCodingTools::new(workspace.path()).unwrap(),
+        FilesystemWorld::new(workspace.path()).unwrap(),
         "Fix the workspace.",
         ModelProfile::claude_code(),
     )
@@ -96,7 +99,7 @@ fn agent(
 fn known_file(
     agent: &CodingAgent<ScriptedConversationModel>,
     path: &str,
-) -> harness::refs::FileRef {
+) -> harness::semantic::refs::FileRef {
     agent
         .knowledge()
         .files()
@@ -237,7 +240,7 @@ fn tool_failures_are_correlated_results_and_the_next_turn_recovers() {
     assert_eq!(agent.profile().identity().as_str(), "claude-code");
     assert_eq!(
         agent.model().requests[0].tool_names,
-        CODING_TOOL_NAMES.map(String::from)
+        CLAUDE_TOOL_NAMES.map(String::from)
     );
     assert_eq!(agent.model().requests[1].last_result_is_error, Some(true));
     assert!(
@@ -257,7 +260,7 @@ fn new_agent_uses_the_pi_profile_by_default() {
     let workspace = TempDir::new().unwrap();
     let mut agent = CodingAgent::new(
         ScriptedConversationModel::new(vec![output(AssistantMessage::text("Done."))]),
-        FilesystemCodingTools::new(workspace.path()).unwrap(),
+        FilesystemWorld::new(workspace.path()).unwrap(),
         "Inspect the workspace.",
     )
     .unwrap();
@@ -282,7 +285,7 @@ fn compiler_receives_and_records_the_exact_turn_surface() {
     let workspace = TempDir::new().unwrap();
     let mut agent = CodingAgent::new(
         ScriptedConversationModel::new(vec![output(AssistantMessage::text("Done."))]),
-        FilesystemCodingTools::new(workspace.path()).unwrap(),
+        FilesystemWorld::new(workspace.path()).unwrap(),
         "Inspect the workspace.",
     )
     .unwrap()
@@ -310,7 +313,7 @@ fn user_defined_profile_enforces_its_tool_allowlist() {
                 json!({"path": "created.txt", "content": "no"}),
             )],
         ))]),
-        FilesystemCodingTools::new(workspace.path()).unwrap(),
+        FilesystemWorld::new(workspace.path()).unwrap(),
         "Inspect the workspace.",
         profile,
     )
@@ -345,7 +348,7 @@ fn shell_command_profile_lowers_command_text_and_continues_the_conversation() {
     ]);
     let mut agent = CodingAgent::with_profile(
         model,
-        FilesystemCodingTools::new(workspace.path()).unwrap(),
+        FilesystemWorld::new(workspace.path()).unwrap(),
         "Inspect input.txt.",
         ModelProfile::shell_command(),
     )
@@ -382,7 +385,7 @@ fn malformed_shell_command_is_a_recoverable_tool_error() {
     let workspace = TempDir::new().unwrap();
     let mut agent = CodingAgent::with_profile(
         ScriptedConversationModel::new(vec![output(AssistantMessage::text("cat"))]),
-        FilesystemCodingTools::new(workspace.path()).unwrap(),
+        FilesystemWorld::new(workspace.path()).unwrap(),
         "Inspect a file.",
         ModelProfile::shell_command(),
     )
@@ -414,7 +417,7 @@ fn shell_command_profile_rejects_unexposed_structured_calls() {
                 json!({"file_path": "input.txt"}),
             )],
         ))]),
-        FilesystemCodingTools::new(workspace.path()).unwrap(),
+        FilesystemWorld::new(workspace.path()).unwrap(),
         "Inspect a file.",
         ModelProfile::shell_command(),
     )

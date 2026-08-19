@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::action::Action;
-use crate::refs::{FileRef, Revision, TestRef, WorkspaceRevision};
+use crate::semantic::action::{Action, SearchOutput};
+use crate::semantic::refs::{FileRef, Revision, TestRef, WorkspaceRevision};
 
 /// Current metadata for one workspace file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +45,10 @@ pub struct FileRead {
     pub file: FileRef,
     /// Revision of the returned contents.
     pub revision: Revision,
+    /// One-based first line requested by the action.
+    pub offset: usize,
+    /// Maximum number of lines requested by the action.
+    pub limit: usize,
     /// Complete contents used to derive edit candidates.
     pub contents: String,
 }
@@ -91,8 +95,12 @@ pub struct SearchMatch {
 pub struct SearchCompleted {
     /// Query supplied by the action.
     pub query: String,
+    /// Semantic output form requested by the action.
+    pub output: SearchOutput,
     /// Matches returned by the world.
     pub matches: Vec<SearchMatch>,
+    /// Whether additional matching entries were omitted by the result bound.
+    pub truncated: bool,
     /// Workspace revision against which the search ran.
     pub workspace_revision: WorkspaceRevision,
 }

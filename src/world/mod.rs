@@ -3,8 +3,8 @@
 use std::error::Error;
 use std::fmt;
 
-use crate::action::Action;
-use crate::observation::{Observation, WorkspaceObserved};
+use crate::semantic::action::Action;
+use crate::semantic::observation::{Observation, WorkspaceObserved};
 
 /// Filesystem-backed implementation used by the packaged coding harness.
 pub mod filesystem;

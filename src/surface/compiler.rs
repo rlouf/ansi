@@ -6,9 +6,9 @@ use std::fmt;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-use crate::contract::ActionContract;
-use crate::model::ModelToolDefinition;
-use crate::presentation::ModelSurface;
+use crate::provider::model::ModelToolDefinition;
+use crate::semantic::contract::ActionContract;
+use crate::surface::presentation::ModelSurface;
 
 /// Identifies the generation-time constraint condition used for one turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]

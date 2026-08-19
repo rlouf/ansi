@@ -6,36 +6,39 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use crate::action::Action;
-use crate::coding_agent::CodingAgent;
-use crate::coding_tools::FilesystemTools;
-use crate::conversation::ConversationError;
-use crate::model::ConversationModel;
-use crate::model_profile::ModelProfile;
-use crate::observation::{ActionRejected, Observation, RejectionReason, WorkspaceObserved};
-use crate::presentation::{ModelSurface, SurfaceError};
-use crate::refs::WorkspaceRevision;
-use crate::runtime::agent::AgentEnvironment;
-use crate::tool::{
-    Function, FunctionExecutor, SessionContext, ToolContract, ToolErrorCode, ToolExecutor, ToolId,
-    ToolInvocation, ToolOutcome, ToolProvider, ToolResult, ToolSetupError,
+use crate::capability::opaque::{
+    CapabilityContract, CapabilityId, CapabilityProvider, CapabilitySetupError, OpaqueErrorCode,
+    OpaqueExecutor, OpaqueFunction, OpaqueFunctionExecutor, OpaqueInvocation, OpaqueOutcome,
+    SessionContext,
 };
+use crate::provider::conversation::ConversationError;
+use crate::provider::model::ConversationModel;
+use crate::runtime::agent::AgentEnvironment;
+use crate::runtime::agent::CodingAgent;
+use crate::semantic::action::Action;
+use crate::semantic::observation::{
+    ActionRejected, Observation, RejectionReason, WorkspaceObserved,
+};
+use crate::semantic::refs::WorkspaceRevision;
+use crate::surface::presentation::{ModelSurface, SurfaceError};
+use crate::surface::profile::ModelProfile;
+use crate::world::filesystem::FilesystemProvider;
 use crate::world::{World, WorldError};
 
 /// Reports an invalid composition, selection, or session setup.
 #[derive(Debug)]
 pub enum HarnessError {
     /// A provider registered an empty internal identity.
-    EmptyToolId,
+    EmptyCapabilityId,
     /// Two providers registered the same internal capability.
-    DuplicateTool {
+    DuplicateCapability {
         /// Stores the duplicated internal identity.
-        tool: ToolId,
+        tool: CapabilityId,
     },
     /// A canonical contract did not contain an object-shaped parameter schema.
     InvalidContract {
         /// Stores the invalid internal identity.
-        tool: ToolId,
+        tool: CapabilityId,
     },
     /// A profile identity was empty.
     EmptyProfileIdentity,
@@ -81,7 +84,7 @@ pub enum HarnessError {
         alias: String,
     },
     /// The workspace or one provider could not initialize for a session.
-    SessionSetup(ToolSetupError),
+    SessionSetup(CapabilitySetupError),
     /// More than one provider attempted to own ambient world state.
     MultipleWorlds,
 }
@@ -89,13 +92,15 @@ pub enum HarnessError {
 impl fmt::Display for HarnessError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EmptyToolId => formatter.write_str("internal tool IDs cannot be empty"),
-            Self::DuplicateTool { tool } => {
-                write!(formatter, "duplicate internal tool {}", tool.as_str())
+            Self::EmptyCapabilityId => {
+                formatter.write_str("internal capability IDs cannot be empty")
+            }
+            Self::DuplicateCapability { tool } => {
+                write!(formatter, "duplicate internal capability {}", tool.as_str())
             }
             Self::InvalidContract { tool } => write!(
                 formatter,
-                "internal tool {} has a non-object parameter schema",
+                "internal capability {} has a non-object parameter schema",
                 tool.as_str()
             ),
             Self::EmptyProfileIdentity => formatter.write_str("profile identity cannot be empty"),
@@ -148,49 +153,52 @@ impl Error for HarnessError {
 
 struct FunctionProvider<F> {
     function: F,
-    contract: ToolContract,
+    contract: CapabilityContract,
 }
 
-impl<F> ToolProvider for FunctionProvider<F>
+impl<F> CapabilityProvider for FunctionProvider<F>
 where
-    F: Function,
+    F: OpaqueFunction,
 {
-    fn contracts(&self) -> Vec<ToolContract> {
+    fn contracts(&self) -> Vec<CapabilityContract> {
         vec![self.contract.clone()]
     }
 
-    fn start(&self, context: &SessionContext) -> Result<Box<dyn ToolExecutor>, ToolSetupError> {
-        Ok(Box::new(SingleFunctionExecutor {
+    fn start(
+        &self,
+        context: &SessionContext,
+    ) -> Result<Option<Box<dyn OpaqueExecutor>>, CapabilitySetupError> {
+        Ok(Some(Box::new(SingleFunctionExecutor {
             tool: self.contract.id().clone(),
             executor: self.function.start(context)?,
-        }))
+        })))
     }
 }
 
 struct SingleFunctionExecutor {
-    tool: ToolId,
-    executor: Box<dyn FunctionExecutor>,
+    tool: CapabilityId,
+    executor: Box<dyn OpaqueFunctionExecutor>,
 }
 
-impl ToolExecutor for SingleFunctionExecutor {
-    fn execute(&mut self, invocation: ToolInvocation) -> ToolResult {
+impl OpaqueExecutor for SingleFunctionExecutor {
+    fn execute(&mut self, invocation: OpaqueInvocation) -> OpaqueOutcome {
         if invocation.tool() != &self.tool {
-            return ToolResult::opaque(ToolOutcome::error(
-                ToolErrorCode::UnknownTool,
+            return OpaqueOutcome::error(
+                OpaqueErrorCode::UnknownCapability,
                 format!(
                     "function executor does not own {}",
                     invocation.tool().as_str()
                 ),
-            ));
+            );
         }
         let (_tool, arguments) = invocation.into_parts();
-        ToolResult::opaque(self.executor.execute(arguments))
+        self.executor.execute(arguments)
     }
 }
 
 /// Builds one reusable, workspace-independent [`Harness`].
 pub struct HarnessBuilder {
-    providers: Vec<Box<dyn ToolProvider>>,
+    providers: Vec<Box<dyn CapabilityProvider>>,
     profiles: Vec<ModelProfile>,
     aliases: Vec<(String, String)>,
     default_profile: Option<String>,
@@ -208,14 +216,14 @@ impl HarnessBuilder {
 
     /// Adds a provider of one or more canonical capabilities.
     #[must_use]
-    pub fn provider(mut self, provider: impl ToolProvider + 'static) -> Self {
+    pub fn provider(mut self, provider: impl CapabilityProvider + 'static) -> Self {
         self.providers.push(Box::new(provider));
         self
     }
 
     /// Adds one canonical function, automatically adapting it to a provider.
     #[must_use]
-    pub fn function(mut self, function: impl Function + 'static) -> Self {
+    pub fn function(mut self, function: impl OpaqueFunction + 'static) -> Self {
         let contract = function.contract();
         self.providers
             .push(Box::new(FunctionProvider { function, contract }));
@@ -252,7 +260,7 @@ impl HarnessBuilder {
             let mut owned = Vec::new();
             for contract in provider.contracts() {
                 if contract.id().as_str().trim().is_empty() {
-                    return Err(HarnessError::EmptyToolId);
+                    return Err(HarnessError::EmptyCapabilityId);
                 }
                 if !contract.canonical_parameters().is_object() {
                     return Err(HarnessError::InvalidContract {
@@ -260,7 +268,7 @@ impl HarnessBuilder {
                     });
                 }
                 if !registered_tools.insert(contract.id().clone()) {
-                    return Err(HarnessError::DuplicateTool {
+                    return Err(HarnessError::DuplicateCapability {
                         tool: contract.id().clone(),
                     });
                 }
@@ -344,8 +352,8 @@ struct CompiledProfile {
 
 /// A validated, reusable runtime composed from static providers and profiles.
 pub struct Harness {
-    providers: Vec<Box<dyn ToolProvider>>,
-    provider_tools: Vec<Vec<ToolId>>,
+    providers: Vec<Box<dyn CapabilityProvider>>,
+    provider_tools: Vec<Vec<CapabilityId>>,
     profiles: BTreeMap<String, CompiledProfile>,
     aliases: BTreeMap<String, String>,
     default_profile: Option<String>,
@@ -361,7 +369,7 @@ impl Harness {
     /// Builds the packaged Pi-default harness used by the repository binary.
     pub fn builtin() -> Result<Self, HarnessError> {
         Self::builder()
-            .provider(FilesystemTools)
+            .provider(FilesystemProvider)
             .default_profile(ModelProfile::pi())
             .profile(ModelProfile::claude_code())
             .profile(ModelProfile::shell_command())
@@ -401,7 +409,7 @@ impl Harness {
     ) -> Result<HarnessSession, HarnessError> {
         let (tools, world, profile, surface) = self.start_session(root, requested)?;
         Ok(HarnessSession {
-            tools: SessionTools {
+            tools: SessionEnvironment {
                 router: tools,
                 world,
             },
@@ -414,7 +422,7 @@ impl Harness {
         &self,
         root: impl AsRef<Path>,
         requested: Option<&str>,
-    ) -> Result<(ToolRouter, Box<dyn World>, ModelProfile, ModelSurface), HarnessError> {
+    ) -> Result<(OpaqueRouter, Box<dyn World>, ModelProfile, ModelSurface), HarnessError> {
         let identity = self.resolve_profile(requested)?;
         let compiled = self.profiles.get(identity).expect("resolved profile");
         let context = SessionContext::new(root).map_err(HarnessError::SessionSetup)?;
@@ -441,7 +449,7 @@ impl Harness {
             }
         }
         Ok((
-            ToolRouter {
+            OpaqueRouter {
                 root: context.workspace_root().to_path_buf(),
                 executors,
                 routes,
@@ -478,7 +486,7 @@ impl Harness {
 
 /// A validated workspace-bound session ready to attach to a conversation model.
 pub struct HarnessSession {
-    tools: SessionTools,
+    tools: SessionEnvironment,
     profile: ModelProfile,
     surface: ModelSurface,
 }
@@ -489,7 +497,7 @@ impl HarnessSession {
         self,
         model: M,
         task: impl Into<String>,
-    ) -> Result<CodingAgent<M, SessionTools>, ConversationError>
+    ) -> Result<CodingAgent<M, SessionEnvironment>, ConversationError>
     where
         M: ConversationModel,
     {
@@ -511,18 +519,18 @@ impl HarnessSession {
 }
 
 /// Opaque workspace-bound executor used by agents created from a harness session.
-pub struct SessionTools {
-    router: ToolRouter,
+pub struct SessionEnvironment {
+    router: OpaqueRouter,
     world: Box<dyn World>,
 }
 
-impl ToolExecutor for SessionTools {
-    fn execute(&mut self, invocation: ToolInvocation) -> ToolResult {
+impl OpaqueExecutor for SessionEnvironment {
+    fn execute(&mut self, invocation: OpaqueInvocation) -> OpaqueOutcome {
         self.router.execute(invocation)
     }
 }
 
-impl AgentEnvironment for SessionTools {
+impl AgentEnvironment for SessionEnvironment {
     fn observe_world(&mut self) -> Result<WorkspaceObserved, WorldError> {
         self.world.observe()
     }
@@ -531,36 +539,42 @@ impl AgentEnvironment for SessionTools {
         self.world.execute(action)
     }
 
-    fn execute_opaque(&mut self, invocation: ToolInvocation) -> ToolResult {
+    fn execute_opaque(&mut self, invocation: OpaqueInvocation) -> OpaqueOutcome {
         self.router.execute(invocation)
     }
 }
 
 /// Routes canonical invocations to workspace-bound provider executors.
-pub(crate) struct ToolRouter {
+pub(crate) struct OpaqueRouter {
     root: PathBuf,
-    executors: Vec<Box<dyn ToolExecutor>>,
-    routes: BTreeMap<ToolId, usize>,
+    executors: Vec<Option<Box<dyn OpaqueExecutor>>>,
+    routes: BTreeMap<CapabilityId, usize>,
 }
 
-impl ToolRouter {
+impl OpaqueRouter {
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
 }
 
-impl ToolExecutor for ToolRouter {
-    fn execute(&mut self, invocation: ToolInvocation) -> ToolResult {
+impl OpaqueExecutor for OpaqueRouter {
+    fn execute(&mut self, invocation: OpaqueInvocation) -> OpaqueOutcome {
         let Some(provider_index) = self.routes.get(invocation.tool()).copied() else {
-            return ToolResult::opaque(ToolOutcome::error(
-                ToolErrorCode::UnknownTool,
+            return OpaqueOutcome::error(
+                OpaqueErrorCode::UnknownCapability,
                 format!(
-                    "no provider owns internal tool {}",
+                    "no provider owns internal capability {}",
                     invocation.tool().as_str()
                 ),
-            ));
+            );
         };
-        self.executors[provider_index].execute(invocation)
+        let Some(executor) = self.executors[provider_index].as_mut() else {
+            return OpaqueOutcome::error(
+                OpaqueErrorCode::UnknownCapability,
+                "capability is implemented by the semantic world, not the opaque router",
+            );
+        };
+        executor.execute(invocation)
     }
 }
 

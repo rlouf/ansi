@@ -2,18 +2,23 @@
 
 ## Status
 
-The repository has the correct semantic foundations, but two execution paths
-currently coexist:
+Implemented. Built-in coding operations now have one semantic execution path:
 
 ```text
-ToolInvocation<serde_json::Value> -> ToolExecutor -> ToolResult
-Action                            -> World        -> Observation
+profile output -> Action -> World -> Observation -> KnowledgeState
 ```
 
-The running agent uses the first path and adapts built-in results into typed
-observations. The second path expresses the intended architecture but is not
-yet the runtime. This plan converges them before dynamic action-contract
-compilation is added.
+Programmatically registered custom functions use a deliberately separate
+opaque path and cannot add observations to semantic knowledge. The runtime
+records exact-turn `Trajectory` values and passes the pinned profile surface
+and `ActionContract` through the public `ActionCompiler` boundary before every
+model call.
+
+`UnconstrainedCompiler` and `StaticSchemaCompiler` are operational.
+`DotTxtCompiler` is an explicit unsupported backend marker until an application
+links a concrete `.txt` API; applications can implement `ActionCompiler`
+without changing the harness runtime. The CLI exposes all three conditions and
+does not silently downgrade dynamic compilation.
 
 This is a reorganization and boundary refactor, not a new agent framework. The
 existing CLI, Pi and Claude Code profiles, shell-command profile, packaged
@@ -65,42 +70,40 @@ must not change what an action means.
 9. Opaque custom functions cannot silently assert semantic knowledge.
 10. Every migration phase leaves the existing test suite green.
 
-## Current organizational problems
+## Organizational problems addressed
 
 ### `coding_tools.rs` owns too much
 
-The module currently contains model schemas, canonical JSON argument structs,
+The former module contained model schemas, canonical JSON argument structs,
 filesystem reference allocation, workspace hashing, read/write/edit logic,
 glob and grep logic, Bash process management, output rendering, and provider
 routing. At more than 1,800 lines it obscures the semantic boundaries.
 
 ### Ambient observation is attached to every tool executor
 
-`ToolExecutor::observe()` lets every provider emit workspace snapshots. If two
+`ToolExecutor::observe()` let every provider emit workspace snapshots. If two
 providers do so, applying the second `WorkspaceObserved` can incorrectly mark
 the first provider's files absent. Ambient state must instead come from one
 session-owned `World`.
 
 ### Built-ins use a hidden observation buffer
 
-`FilesystemCodingTools::pending_observations` is cleared before execution,
-mutated by operation helpers, and drained afterward. It works, but it makes an
-operation's semantic result implicit and risks stale observations if execution
-is rearranged. Each operation should return its observation directly.
+`FilesystemCodingTools::pending_observations` was cleared before execution,
+mutated by operation helpers, and drained afterward. That made an operation's
+semantic result implicit and risked stale observations if execution was
+rearranged. Operations now return their observations directly.
 
 ### Semantic and presentation errors are mixed
 
-`ToolErrorCode`, `ToolOutcome`, and `ToolExecution` currently cross execution
-and rendering boundaries. The world needs its own typed rejection/error values;
-profiles should decide how those values are rendered for a model.
+`ToolErrorCode`, `ToolOutcome`, and `ToolExecution` crossed execution and
+rendering boundaries. The world now uses typed rejection values, while profiles
+decide how those values are rendered for a model.
 
 ### Knowledge retains trajectory-shaped data
 
-Unbounded search, glob, and command histories are currently stored directly in
-`KnowledgeState`. They are useful for replay and context selection, but they do
-not all participate in next-action validity. The complete history belongs in
-`Trajectory`; knowledge should keep explicit derived indexes only when a
-contract or context policy requires them.
+Unbounded search, glob, and command histories were stored directly in
+`KnowledgeState`. Complete history now belongs to `Trajectory`; knowledge keeps
+only the state and explicit derived indexes needed by contracts and context.
 
 ## Target source layout
 

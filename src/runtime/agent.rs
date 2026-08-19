@@ -13,25 +13,25 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::action::Action;
-use crate::coding_tools::{FilesystemCodingTools, FilesystemTools};
-use crate::contract::{ActionContract, build_contract};
-use crate::conversation::{
+use crate::capability::opaque::{OpaqueErrorCode, OpaqueInvocation, OpaqueOutcome};
+use crate::provider::conversation::{
     AssistantMessage, Conversation, ConversationCursor, ConversationError, ConversationMessage,
     ToolCall, ToolResultMessage,
 };
-use crate::knowledge::KnowledgeState;
-use crate::model::{
+use crate::provider::model::{
     ConversationModel, ConversationModelOutput, ModelError, ModelTiming, ModelToolDefinition,
     ModelUsage,
 };
-use crate::model_profile::ModelProfile;
-use crate::presentation::{ModelSurface, ToolExecution};
+use crate::semantic::action::Action;
+use crate::semantic::contract::{ActionContract, build_contract};
+use crate::semantic::knowledge::KnowledgeState;
 use crate::surface::compiler::{
     ActionCompiler, CompileError, CompiledSurface, UnconstrainedCompiler,
 };
 use crate::surface::lowering::{LoweredInvocation, lower_invocation, render_observation};
-use crate::tool::{ToolErrorCode, ToolExecutor, ToolInvocation, ToolResult};
+use crate::surface::presentation::{ModelResultErrorCode, ModelSurface, ModelVisibleResult};
+use crate::surface::profile::ModelProfile;
+use crate::world::filesystem::{FilesystemProvider, FilesystemWorld};
 use crate::world::{World, WorldError};
 
 use super::trajectory::{Trajectory, TurnTrace};
@@ -140,7 +140,7 @@ pub enum CodingTraceEvent {
         /// Marks normal recoverable tool failure.
         is_error: bool,
         /// Stores the typed failure category when one exists.
-        error_code: Option<ToolErrorCode>,
+        error_code: Option<ModelResultErrorCode>,
     },
 }
 
@@ -178,7 +178,7 @@ pub enum CodingAgentError {
     /// Reports failure while refreshing authoritative ambient knowledge.
     Observation {
         /// Stable execution failure category.
-        code: ToolErrorCode,
+        code: ModelResultErrorCode,
         /// Bounded diagnostic returned by the observing executor.
         message: String,
     },
@@ -237,7 +237,7 @@ impl From<CompileError> for CodingAgentError {
 }
 
 /// A stateful conversation agent with stateless model and tool adapters.
-pub struct CodingAgent<M, T = FilesystemCodingTools> {
+pub struct CodingAgent<M, T = FilesystemWorld> {
     model: M,
     tools: T,
     profile: ModelProfile,
@@ -252,18 +252,18 @@ pub struct CodingAgent<M, T = FilesystemCodingTools> {
     trace: Vec<CodingTraceEvent>,
     trajectory: Trajectory,
     turn_actions: Vec<Action>,
-    turn_observations: Vec<crate::observation::Observation>,
+    turn_observations: Vec<crate::semantic::observation::Observation>,
     turns: usize,
 }
 
-impl<M> CodingAgent<M, FilesystemCodingTools>
+impl<M> CodingAgent<M, FilesystemWorld>
 where
     M: ConversationModel,
 {
     /// Starts a filesystem-backed session with the packaged Pi profile.
     pub fn new(
         model: M,
-        tools: FilesystemCodingTools,
+        tools: FilesystemWorld,
         task: impl Into<String>,
     ) -> Result<Self, ConversationError> {
         Self::with_profile(model, tools, task, ModelProfile::pi())
@@ -275,11 +275,11 @@ where
     /// This convenience constructor validates against the built-in provider.
     pub fn with_profile(
         model: M,
-        tools: FilesystemCodingTools,
+        tools: FilesystemWorld,
         task: impl Into<String>,
         profile: ModelProfile,
     ) -> Result<Self, ConversationError> {
-        let registered = FilesystemTools::contracts()
+        let registered = FilesystemProvider::contracts()
             .into_iter()
             .map(|contract| contract.id().clone())
             .collect::<BTreeSet<_>>();
@@ -477,8 +477,8 @@ where
                 }
             };
             let execution = if call_index >= self.recovery.tool_calls_per_turn() {
-                ToolExecution::error(
-                    ToolErrorCode::CallLimit,
+                ModelVisibleResult::error(
+                    ModelResultErrorCode::CallLimit,
                     format!(
                         "only {} tool calls may execute in one assistant turn",
                         self.recovery.tool_calls_per_turn()
@@ -613,7 +613,7 @@ where
         call: &ToolCall,
         assistant_message_index: usize,
         contract: &ActionContract,
-    ) -> ToolExecution {
+    ) -> ModelVisibleResult {
         let decoded = if call.id().starts_with(TEXT_CALL_ID_PREFIX) {
             let text = match &self.conversation.messages()[assistant_message_index] {
                 ConversationMessage::Assistant(message) => message.content(),
@@ -633,8 +633,8 @@ where
                 ) {
                     Ok(LoweredInvocation::Semantic(action)) => {
                         if let Err(error) = contract.validate(&action) {
-                            return ToolExecution::error(
-                                ToolErrorCode::InvalidArguments,
+                            return ModelVisibleResult::error(
+                                ModelResultErrorCode::InvalidArguments,
                                 error.to_string(),
                             );
                         }
@@ -644,42 +644,45 @@ where
                         let observation = match self.tools.execute_action(action) {
                             Ok(observation) => observation,
                             Err(error) => {
-                                return ToolExecution::error(ToolErrorCode::Io, error.to_string());
+                                return ModelVisibleResult::error(
+                                    ModelResultErrorCode::Io,
+                                    error.to_string(),
+                                );
                             }
                         };
                         self.knowledge.apply(&observation);
                         self.turn_observations.push(observation.clone());
                         if refresh_after && let Ok(workspace) = self.tools.observe_world() {
                             let ambient =
-                                crate::observation::Observation::WorkspaceObserved(workspace);
+                                crate::semantic::observation::Observation::WorkspaceObserved(
+                                    workspace,
+                                );
                             self.knowledge.apply(&ambient);
                             self.turn_observations.push(ambient);
                         }
                         render_observation(&observation, &self.knowledge)
                     }
                     Ok(LoweredInvocation::Opaque(invocation)) => {
-                        let result = self.tools.execute_opaque(invocation);
-                        let (outcome, observations) = result.into_parts();
-                        for observation in &observations {
-                            self.knowledge.apply(observation);
-                        }
-                        self.turn_observations.extend(observations);
+                        let outcome = self.tools.execute_opaque(invocation);
                         self.surface.encode_result(binding_index, outcome)
                     }
-                    Err(error) => {
-                        ToolExecution::error(ToolErrorCode::InvalidArguments, error.to_string())
-                    }
+                    Err(error) => ModelVisibleResult::error(
+                        ModelResultErrorCode::InvalidArguments,
+                        error.to_string(),
+                    ),
                 }
             }
-            Ok(None) => ToolExecution::error(
-                ToolErrorCode::UnknownTool,
+            Ok(None) => ModelVisibleResult::error(
+                ModelResultErrorCode::UnknownTool,
                 format!(
                     "unsupported tool {}; profile {} does not expose it",
                     call.name(),
                     self.profile.identity().as_str()
                 ),
             ),
-            Err(error) => ToolExecution::error(ToolErrorCode::InvalidArguments, error.to_string()),
+            Err(error) => {
+                ModelVisibleResult::error(ModelResultErrorCode::InvalidArguments, error.to_string())
+            }
         }
     }
 
@@ -688,10 +691,10 @@ where
             self.tools
                 .observe_world()
                 .map_err(|error| CodingAgentError::Observation {
-                    code: ToolErrorCode::Io,
+                    code: ModelResultErrorCode::Io,
                     message: error.to_string(),
                 })?;
-        let ambient = crate::observation::Observation::WorkspaceObserved(workspace);
+        let ambient = crate::semantic::observation::Observation::WorkspaceObserved(workspace);
         self.knowledge.apply(&ambient);
         self.turn_observations.push(ambient);
         Ok(())
@@ -726,32 +729,37 @@ where
 /// Combined semantic-world and opaque-capability environment used by the agent.
 pub trait AgentEnvironment {
     /// Observes the authoritative ambient workspace.
-    fn observe_world(&mut self) -> Result<crate::observation::WorkspaceObserved, WorldError>;
+    fn observe_world(
+        &mut self,
+    ) -> Result<crate::semantic::observation::WorkspaceObserved, WorldError>;
 
     /// Executes one canonical semantic action.
     fn execute_action(
         &mut self,
         action: Action,
-    ) -> Result<crate::observation::Observation, WorldError>;
+    ) -> Result<crate::semantic::observation::Observation, WorldError>;
 
     /// Executes one explicitly opaque custom capability invocation.
-    fn execute_opaque(&mut self, invocation: ToolInvocation) -> ToolResult;
+    fn execute_opaque(&mut self, invocation: OpaqueInvocation) -> OpaqueOutcome {
+        OpaqueOutcome::error(
+            OpaqueErrorCode::UnknownCapability,
+            format!("no opaque provider owns {}", invocation.tool().as_str()),
+        )
+    }
 }
 
-impl AgentEnvironment for FilesystemCodingTools {
-    fn observe_world(&mut self) -> Result<crate::observation::WorkspaceObserved, WorldError> {
+impl AgentEnvironment for FilesystemWorld {
+    fn observe_world(
+        &mut self,
+    ) -> Result<crate::semantic::observation::WorkspaceObserved, WorldError> {
         World::observe(self)
     }
 
     fn execute_action(
         &mut self,
         action: Action,
-    ) -> Result<crate::observation::Observation, WorldError> {
+    ) -> Result<crate::semantic::observation::Observation, WorldError> {
         World::execute(self, action)
-    }
-
-    fn execute_opaque(&mut self, invocation: ToolInvocation) -> ToolResult {
-        ToolExecutor::execute(self, invocation)
     }
 }
 

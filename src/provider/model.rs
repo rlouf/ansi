@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-use crate::conversation::{AssistantMessage, Conversation, ConversationMessage, ToolCall};
+use crate::provider::conversation::{
+    AssistantMessage, Conversation, ConversationMessage, ToolCall,
+};
 
 const DEFAULT_OPENAI_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_OPENAI_RESPONSE_LIMIT: u64 = 1_048_576;
@@ -747,7 +749,7 @@ fn bounded_text(value: &str, maximum_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conversation::ToolResultMessage;
+    use crate::provider::conversation::ToolResultMessage;
 
     #[test]
     fn request_preserves_native_roles_and_auto_tool_choice() {

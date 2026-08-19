@@ -1,13 +1,13 @@
 use std::path::PathBuf;
 
-use harness::action::{Action, Edit, Finish, FinishStatus, Read, Replacement, RunTests};
-use harness::contract::{ContractViolation, build_contract};
-use harness::knowledge::KnowledgeState;
-use harness::observation::{
+use harness::semantic::action::{Action, Edit, Finish, FinishStatus, Read, Replacement, RunTests};
+use harness::semantic::contract::{ContractViolation, build_contract};
+use harness::semantic::knowledge::KnowledgeState;
+use harness::semantic::observation::{
     FileRead, Observation, ObservedFile, ObservedTest, StaleAction, TestResult, TestStatus,
     TestsFinished, WorkspaceObserved,
 };
-use harness::refs::{FileId, FileRef, Revision, TestId, TestRef, WorkspaceRevision};
+use harness::semantic::refs::{FileId, FileRef, Revision, TestId, TestRef, WorkspaceRevision};
 
 fn file(value: u64) -> FileRef {
     FileRef::new(FileId::new(value))
@@ -67,6 +67,8 @@ fn read_snapshot_unlocks_only_a_revision_bound_exact_edit() {
     state.apply(&Observation::FileRead(FileRead {
         file: source,
         revision: revision("file-1"),
+        offset: 1,
+        limit: 2_000,
         contents: "def retry():\n    return False\n".to_owned(),
     }));
     let after_read = build_contract(&state);
@@ -112,6 +114,8 @@ fn external_revision_preserves_history_but_revokes_editability() {
     state.apply(&Observation::FileRead(FileRead {
         file: source,
         revision: revision("file-1"),
+        offset: 1,
+        limit: 2_000,
         contents: "old contents".to_owned(),
     }));
     assert!(
@@ -147,6 +151,8 @@ fn stale_action_updates_current_revision_without_erasing_the_old_snapshot() {
     state.apply(&Observation::FileRead(FileRead {
         file: source,
         revision: revision("file-1"),
+        offset: 1,
+        limit: 2_000,
         contents: "old contents".to_owned(),
     }));
     let edit = Action::Edit(Edit {

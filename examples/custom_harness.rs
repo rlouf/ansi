@@ -4,21 +4,21 @@ use std::error::Error;
 use std::process::ExitCode;
 
 use harness::Harness;
-use harness::coding_tools::FilesystemTools;
-use harness::model::ModelToolDefinition;
-use harness::model_profile::{ModelProfile, pi};
-use harness::presentation::StructuredTool;
-use harness::tool::{
-    Function, FunctionExecutor, SessionContext, ToolContract, ToolErrorCode, ToolId, ToolOutcome,
-    ToolSetupError,
+use harness::capability::opaque::{
+    CapabilityContract, CapabilityId, CapabilitySetupError, OpaqueErrorCode, OpaqueFunction,
+    OpaqueFunctionExecutor, OpaqueOutcome, SessionContext,
 };
+use harness::provider::model::ModelToolDefinition;
+use harness::surface::presentation::StructuredTool;
+use harness::surface::profile::{ModelProfile, pi};
+use harness::world::filesystem::FilesystemProvider;
 
 struct LookupTicket;
 
-impl Function for LookupTicket {
-    fn contract(&self) -> ToolContract {
-        ToolContract::new(
-            ToolId::new("project.lookup_ticket"),
+impl OpaqueFunction for LookupTicket {
+    fn contract(&self) -> CapabilityContract {
+        CapabilityContract::new(
+            CapabilityId::new("project.lookup_ticket"),
             serde_json::json!({
                 "type": "object",
                 "properties": {"id": {"type": "string", "minLength": 1}},
@@ -31,25 +31,25 @@ impl Function for LookupTicket {
     fn start(
         &self,
         _context: &SessionContext,
-    ) -> Result<Box<dyn FunctionExecutor>, ToolSetupError> {
+    ) -> Result<Box<dyn OpaqueFunctionExecutor>, CapabilitySetupError> {
         Ok(Box::new(LookupTicketExecutor))
     }
 }
 
 struct LookupTicketExecutor;
 
-impl FunctionExecutor for LookupTicketExecutor {
-    fn execute(&mut self, arguments: serde_json::Value) -> ToolOutcome {
+impl OpaqueFunctionExecutor for LookupTicketExecutor {
+    fn execute(&mut self, arguments: serde_json::Value) -> OpaqueOutcome {
         let Some(ticket_id) = arguments.get("id").and_then(serde_json::Value::as_str) else {
-            return ToolOutcome::error(ToolErrorCode::InvalidArguments, "id is required");
+            return OpaqueOutcome::error(OpaqueErrorCode::InvalidArguments, "id is required");
         };
-        ToolOutcome::success(format!("{ticket_id}: example ticket"))
+        OpaqueOutcome::success(format!("{ticket_id}: example ticket"))
     }
 }
 
 fn build_harness() -> Result<Harness, Box<dyn Error>> {
     let lookup = StructuredTool::new(
-        ToolId::new("project.lookup_ticket"),
+        CapabilityId::new("project.lookup_ticket"),
         ModelToolDefinition::new(
             "lookup_ticket",
             "Look up a project ticket by identifier.",
@@ -65,7 +65,7 @@ fn build_harness() -> Result<Harness, Box<dyn Error>> {
     .bind(lookup);
 
     Ok(Harness::builder()
-        .provider(FilesystemTools)
+        .provider(FilesystemProvider)
         .function(LookupTicket)
         .profile(profile)
         .build()?)

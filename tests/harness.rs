@@ -1,12 +1,13 @@
 use harness::Harness;
-use harness::coding_tools::FilesystemTools;
-use harness::harness::HarnessError;
-use harness::model::ModelToolDefinition;
-use harness::model_profile::{ModelProfile, pi};
-use harness::presentation::StructuredTool;
-use harness::tool::{
-    Function, FunctionExecutor, SessionContext, ToolContract, ToolId, ToolOutcome, ToolSetupError,
+use harness::capability::opaque::{
+    CapabilityContract, CapabilityId, CapabilitySetupError, OpaqueFunction, OpaqueFunctionExecutor,
+    OpaqueOutcome, SessionContext,
 };
+use harness::provider::model::ModelToolDefinition;
+use harness::runtime::harness::HarnessError;
+use harness::surface::presentation::StructuredTool;
+use harness::surface::profile::{ModelProfile, pi};
+use harness::world::filesystem::FilesystemProvider;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
@@ -18,7 +19,7 @@ fn profile(name: &str) -> ModelProfile {
 #[test]
 fn sole_profile_is_automatically_the_default() {
     let harness = Harness::builder()
-        .provider(FilesystemTools)
+        .provider(FilesystemProvider)
         .profile(profile("only"))
         .build()
         .unwrap();
@@ -29,7 +30,7 @@ fn sole_profile_is_automatically_the_default() {
 #[test]
 fn multiple_profiles_require_selection_unless_an_object_is_the_default() {
     let selectable = Harness::builder()
-        .provider(FilesystemTools)
+        .provider(FilesystemProvider)
         .profile(profile("one"))
         .profile(profile("two"))
         .build()
@@ -37,7 +38,7 @@ fn multiple_profiles_require_selection_unless_an_object_is_the_default() {
     assert_eq!(selectable.default_profile(), None);
 
     let defaulted = Harness::builder()
-        .provider(FilesystemTools)
+        .provider(FilesystemProvider)
         .default_profile(profile("one"))
         .profile(profile("two"))
         .build()
@@ -49,20 +50,20 @@ fn multiple_profiles_require_selection_unless_an_object_is_the_default() {
 fn duplicate_internal_capabilities_are_rejected_before_a_session() {
     assert!(matches!(
         Harness::builder()
-            .provider(FilesystemTools)
-            .provider(FilesystemTools)
+            .provider(FilesystemProvider)
+            .provider(FilesystemProvider)
             .profile(profile("agent"))
             .build(),
-        Err(HarnessError::DuplicateTool { .. })
+        Err(HarnessError::DuplicateCapability { .. })
     ));
 }
 
 struct CountingFunction(Arc<AtomicUsize>);
 
-impl Function for CountingFunction {
-    fn contract(&self) -> ToolContract {
-        ToolContract::new(
-            ToolId::new("test.count"),
+impl OpaqueFunction for CountingFunction {
+    fn contract(&self) -> CapabilityContract {
+        CapabilityContract::new(
+            CapabilityId::new("test.count"),
             serde_json::json!({"type": "object"}),
         )
     }
@@ -70,7 +71,7 @@ impl Function for CountingFunction {
     fn start(
         &self,
         _context: &SessionContext,
-    ) -> Result<Box<dyn FunctionExecutor>, ToolSetupError> {
+    ) -> Result<Box<dyn OpaqueFunctionExecutor>, CapabilitySetupError> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(CountingExecutor))
     }
@@ -78,9 +79,9 @@ impl Function for CountingFunction {
 
 struct CountingExecutor;
 
-impl FunctionExecutor for CountingExecutor {
-    fn execute(&mut self, _arguments: serde_json::Value) -> ToolOutcome {
-        ToolOutcome::success("counted")
+impl OpaqueFunctionExecutor for CountingExecutor {
+    fn execute(&mut self, _arguments: serde_json::Value) -> OpaqueOutcome {
+        OpaqueOutcome::success("counted")
     }
 }
 
@@ -88,7 +89,7 @@ impl FunctionExecutor for CountingExecutor {
 fn function_executors_are_created_only_when_a_workspace_session_starts() {
     let starts = Arc::new(AtomicUsize::new(0));
     let binding = StructuredTool::new(
-        ToolId::new("test.count"),
+        CapabilityId::new("test.count"),
         ModelToolDefinition::new(
             "count",
             "Count one invocation.",

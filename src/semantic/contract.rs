@@ -3,12 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::action::{Action, FinishStatus, WriteTarget};
-use crate::knowledge::KnowledgeState;
-use crate::refs::{FileRef, Revision, TestRef, WorkspaceRevision};
+use crate::semantic::action::{Action, FinishStatus, WriteTarget};
+use crate::semantic::knowledge::KnowledgeState;
+use crate::semantic::refs::{FileRef, Revision, TestRef, WorkspaceRevision};
 
 /// Dynamic edit domain for one freshly read file snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,8 +44,10 @@ impl EditTargetContract {
 pub struct ActionContract {
     workspace_revision: Option<WorkspaceRevision>,
     readable_files: BTreeSet<FileRef>,
+    file_labels: BTreeMap<FileRef, PathBuf>,
     editable_files: BTreeMap<FileRef, EditTargetContract>,
     runnable_tests: BTreeSet<TestRef>,
+    test_labels: BTreeMap<TestRef, String>,
     search_available: bool,
     glob_available: bool,
     create_available: bool,
@@ -65,6 +68,18 @@ impl ActionContract {
         &self.readable_files
     }
 
+    /// Returns the authoritative model-facing path label for a selectable file.
+    #[must_use]
+    pub fn file_label(&self, file: FileRef) -> Option<&Path> {
+        self.file_labels.get(&file).map(PathBuf::as_path)
+    }
+
+    /// Returns every current file-reference-to-path mapping.
+    #[must_use]
+    pub const fn file_labels(&self) -> &BTreeMap<FileRef, PathBuf> {
+        &self.file_labels
+    }
+
     /// Returns fresh revision-bound edit domains by file reference.
     #[must_use]
     pub const fn editable_files(&self) -> &BTreeMap<FileRef, EditTargetContract> {
@@ -75,6 +90,18 @@ impl ActionContract {
     #[must_use]
     pub const fn runnable_tests(&self) -> &BTreeSet<TestRef> {
         &self.runnable_tests
+    }
+
+    /// Returns the authoritative model-facing label for a selectable test.
+    #[must_use]
+    pub fn test_label(&self, test: TestRef) -> Option<&str> {
+        self.test_labels.get(&test).map(String::as_str)
+    }
+
+    /// Returns every current test-reference-to-label mapping.
+    #[must_use]
+    pub const fn test_labels(&self) -> &BTreeMap<TestRef, String> {
+        &self.test_labels
     }
 
     /// Returns whether semantic search is available.
@@ -238,6 +265,12 @@ pub fn build_contract(state: &KnowledgeState) -> ActionContract {
         .filter(|file| file.is_present())
         .map(|file| file.reference())
         .collect();
+    let file_labels = state
+        .files()
+        .values()
+        .filter(|file| file.is_present())
+        .map(|file| (file.reference(), file.path().to_path_buf()))
+        .collect();
     let editable_files = state
         .files()
         .values()
@@ -260,6 +293,12 @@ pub fn build_contract(state: &KnowledgeState) -> ActionContract {
         .filter(|test| test.is_present())
         .map(|test| test.reference())
         .collect();
+    let test_labels = state
+        .tests()
+        .values()
+        .filter(|test| test.is_present())
+        .map(|test| (test.reference(), test.name().to_owned()))
+        .collect();
     let mut finish_statuses = BTreeSet::from([FinishStatus::Blocked]);
     if state.has_current_passing_evidence() {
         finish_statuses.insert(FinishStatus::Fixed);
@@ -267,8 +306,10 @@ pub fn build_contract(state: &KnowledgeState) -> ActionContract {
     ActionContract {
         workspace_revision: state.workspace_revision().cloned(),
         readable_files,
+        file_labels,
         editable_files,
         runnable_tests,
+        test_labels,
         search_available: true,
         glob_available: true,
         create_available: true,

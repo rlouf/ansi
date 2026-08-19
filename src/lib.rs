@@ -12,37 +12,24 @@ use std::process::ExitCode;
 use clap::builder::PossibleValuesParser;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
-use crate::coding_agent::{CodingAgentError, CodingStepOutcome};
-use crate::harness::HarnessError;
-use crate::model::{
+use crate::provider::model::{
     BearerToken, ModelConfigError, OpenAiChatCompletionsConfig, OpenAiChatCompletionsModel,
     ReasoningEffort,
 };
+use crate::runtime::agent::{CodingAgentError, CodingStepOutcome};
+use crate::runtime::harness::HarnessError;
 
-pub use crate::harness::{Harness, HarnessBuilder, HarnessSession, SessionTools};
+pub use crate::runtime::harness::{Harness, HarnessBuilder, HarnessSession, SessionEnvironment};
 pub use crate::surface::compiler::{
     ActionCompiler, CompileError, CompiledSurface, ConstraintMode, DotTxtCompiler,
     StaticSchemaCompiler, UnconstrainedCompiler,
 };
 
-pub mod action;
-pub mod coding_agent;
-pub mod coding_tools;
-pub mod contract;
-pub mod conversation;
-pub mod harness;
-pub mod knowledge;
-pub mod model;
-pub mod model_profile;
-pub mod observation;
-pub mod presentation;
+pub mod capability;
 pub mod provider;
-pub mod refs;
 pub mod runtime;
 pub mod semantic;
-pub mod shell_command;
 pub mod surface;
-pub mod tool;
 pub mod world;
 
 #[derive(Debug, Parser)]
