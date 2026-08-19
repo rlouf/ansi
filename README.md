@@ -1,8 +1,13 @@
 # ansi
 
-**ansi** is a small Rust reference harness for measuring
-knowledge-derived coding-agent action contracts. Its runtime separates the
-world, authoritative knowledge, model-facing profiles, and canonical actions:
+**ansi** is an interactive interpreter for coding agents. Its kernel separates
+verified world state, canonical actions, and model-specific presentation
+profiles, so the same coding operation can be presented as Pi `read`, Claude
+Code `Read`, or shell-shaped `cat` without duplicating execution policy.
+
+Knowledge-derived action contracts are the technical differentiator. The
+interpreter offers the model actions justified by what the runtime has actually
+observed, then revalidates every action at execution time:
 
 ```text
 World.observe -> Observation -> KnowledgeState
@@ -23,9 +28,62 @@ It also includes a Claude Code compatibility profile (`Read`, `Write`, `Edit`,
 the system prompt and model-visible syntax. They do not change action meaning
 or filesystem authority.
 
-## Run it
+## Run the interpreter
 
-Run the agent from the repository it should modify:
+Start the model-backed REPL from the repository the agent should modify:
+
+```bash
+cd /path/to/repository
+cargo run --manifest-path /path/to/ansi/Cargo.toml --locked -- repl \
+  --base-url http://127.0.0.1:8080/v1 \
+  --model your-model \
+  --reasoning-effort high \
+  --profile pi \
+  --constraints unconstrained \
+  --max-turns 20
+```
+
+Natural-language prompts, manual shell actions, model actions, observations,
+and rendered output belong to one numbered session history. Prefix an explicit
+command with `!` to execute it through the same semantic world used by the
+agent. Its command and result are included in subsequent model context:
+
+```text
+1 │ !cargo test
+2 │ Fix that failure
+```
+
+`%help` lists the available commands. `%history` and `%show` inspect numbered
+events, `%context` prints the complete next provider-request prefix, `%diff`
+inspects the worktree without consuming a turn, and `%fork`, `%sessions`, and
+`%switch` manage context branches. Ctrl-C requests cancellation of streamed
+model output; Ctrl-D or `%quit` exits.
+
+Forks branch agent context but deliberately share the live workspace. The REPL
+states that explicitly when forking or switching. An isolated coding fork will
+require a separate Git-worktree feature.
+
+Named sessions live for the duration of the process by default. To restore the
+event graph in a later invocation, select an explicit CBOR state file:
+
+```bash
+... repl --session-store /path/to/private/ansi-sessions.cbor
+```
+
+The store uses append-only semantic deltas, branch-head pointers, and sparse
+agent checkpoints instead of copying the cumulative agent snapshot into every
+turn. It contains conversation and capability history and should be protected
+like other local development state.
+
+Assistant text streams when the OpenAI-compatible endpoint supports Chat
+Completions SSE responses. Action-start events render before execution, so a
+long-running command does not leave the REPL looking idle. Command stdout and
+stderr are currently displayed when the process completes. Piped input is also
+supported for scripts.
+
+## Run a one-shot task
+
+The same kernel can run one task without the interactive frontend:
 
 ```bash
 cd /path/to/repository
@@ -66,39 +124,6 @@ Progress goes to stderr and the terminal assistant response goes to stdout.
 Exit code `0` means completion, `1` means an execution/configuration failure,
 and `2` means the turn budget expired.
 
-## Try the terminal REPL
-
-Run the model-backed REPL from the repository it should modify:
-
-```bash
-cd /path/to/repository
-cargo run --manifest-path /path/to/ansi/Cargo.toml --locked -- repl \
-  --base-url http://127.0.0.1:8080/v1 \
-  --model your-model \
-  --profile pi \
-  --constraints unconstrained \
-  --max-turns 20
-```
-
-Natural-language prompts share one conversation and workspace. Prefix an
-explicit command with `!` to execute it through the same semantic world used
-by the agent. `%help` lists the available commands; `%history`, `%show`,
-`%fork`, `%sessions`, `%switch`, `%context`, and `%diff` inspect or manage the
-active session. Ctrl-C requests cancellation of streamed model output, and
-Ctrl-D or `%quit` exits.
-
-Named sessions live for the duration of the process by default. To restore
-them in a later invocation, select an explicit state file:
-
-```bash
-... repl --session-store /path/to/private/ansi-sessions.cbor
-```
-
-The state file contains conversation and capability history and should be
-stored accordingly. Assistant text streams when the OpenAI-compatible endpoint
-supports Chat Completions SSE responses. Piped input is also supported for
-scripts.
-
 The `repl_demo` example remains a credential-free visual fixture. It
 demonstrates numbered prompts, tool activity, streamed output, line editing,
 history, and multiline paste without running a model or executing a command:
@@ -130,8 +155,8 @@ Observation
 
 `KnowledgeState` changes only through `Observation`. It retains current file
 identities, revisions, and read snapshots needed to derive the next
-`ActionContract`. Full turn history lives in
-`Trajectory`, which records the exact conversation cursor, workspace revision,
+`ActionContract`. `Trajectory` is the model-turn projection of the canonical
+REPL event log. It records the exact conversation cursor, workspace revision,
 contract, compiled model definitions, constraint mode, canonical actions,
 typed observations, usage, and timing.
 
@@ -236,6 +261,7 @@ repositories.
 ## Source layout
 
 ```text
+src/repl/              terminal frontend and canonical session event backend
 src/semantic/          canonical actions, observations, knowledge, contracts
 src/world/             world interface and filesystem implementation
 src/surface/           profiles, presentations, lowering, compiler boundary

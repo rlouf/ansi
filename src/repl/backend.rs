@@ -1,5 +1,6 @@
 //! Connects structured REPL input to the interactive coding runtime.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::fs;
@@ -8,14 +9,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use serde::{Deserialize, Serialize};
+
 use crate::provider::model::ConversationModel;
 use crate::runtime::agent::{
-    AgentEnvironment, CodingAgent, CodingAgentError, CodingAgentEvent, CodingAgentEventSink,
-    CodingAgentSnapshot, CodingStepOutcome,
+    AgentEnvironment, CodingAgent, CodingAgentCursor, CodingAgentDelta, CodingAgentError,
+    CodingAgentEvent, CodingAgentEventSink, CodingAgentSnapshot, CodingStepOutcome,
+    ModelInvocationPreview,
 };
 use crate::semantic::action::{Action, Bash, WriteTarget};
 use crate::semantic::observation::Observation;
-use serde::{Deserialize, Serialize};
+use crate::semantic::refs::FileRef;
 
 use super::{MagicCommand, ReplInput, ReplOutput};
 
@@ -40,7 +44,7 @@ pub enum ReplBackendError {
         /// Stores the configured maximum number of model turns.
         limit: usize,
     },
-    /// Reports failure while creating or restoring a named session.
+    /// Reports failure while creating, validating, or restoring a session.
     Session {
         /// Stores a bounded session-management diagnostic.
         message: String,
@@ -93,25 +97,176 @@ pub trait ReplBackend {
     fn cancel(&mut self);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct SessionEventId(u64);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct ReplTurnRecord {
-    number: u64,
-    input: String,
+enum SessionInput {
+    Text(String),
+    Shell(String),
+}
+
+impl SessionInput {
+    fn display(&self) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Shell(command) => format!("!{command}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SessionEvent {
+    id: SessionEventId,
+    parent: Option<SessionEventId>,
+    turn: u64,
+    input: SessionInput,
     output: Vec<ReplOutput>,
-    snapshot: CodingAgentSnapshot,
+    agent_delta: CodingAgentDelta,
+    checkpoint: Option<CodingAgentSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SessionLog {
+    events: Vec<SessionEvent>,
+    branches: BTreeMap<String, Option<SessionEventId>>,
+    active_branch: String,
+}
+
+impl SessionLog {
+    fn new() -> Self {
+        Self {
+            events: Vec::new(),
+            branches: BTreeMap::from([("main".to_owned(), None)]),
+            active_branch: "main".to_owned(),
+        }
+    }
+
+    fn active_head(&self) -> Option<SessionEventId> {
+        self.branches.get(&self.active_branch).copied().flatten()
+    }
+
+    fn event(&self, id: SessionEventId) -> Option<&SessionEvent> {
+        let index = usize::try_from(id.0).ok()?.checked_sub(1)?;
+        self.events.get(index)
+    }
+
+    fn lineage(&self, head: Option<SessionEventId>) -> Vec<SessionEventId> {
+        let mut lineage = Vec::new();
+        let mut current = head;
+        while let Some(id) = current {
+            let Some(event) = self.event(id) else {
+                break;
+            };
+            lineage.push(id);
+            current = event.parent;
+        }
+        lineage.reverse();
+        lineage
+    }
+
+    fn active_events(&self) -> Vec<&SessionEvent> {
+        let mut events = Vec::new();
+        for id in self.lineage(self.active_head()) {
+            let Some(event) = self.event(id) else {
+                continue;
+            };
+            events.push(event);
+        }
+        events
+    }
+
+    fn next_turn(&self) -> u64 {
+        let Some(head) = self.active_head() else {
+            return 1;
+        };
+        let Some(event) = self.event(head) else {
+            return 1;
+        };
+        event.turn.saturating_add(1)
+    }
+
+    fn append(
+        &mut self,
+        input: SessionInput,
+        output: Vec<ReplOutput>,
+        agent_delta: CodingAgentDelta,
+        checkpoint: Option<CodingAgentSnapshot>,
+    ) {
+        let parent = self.active_head();
+        let turn = self.next_turn();
+        let id = SessionEventId(self.events.len().saturating_add(1) as u64);
+        self.events.push(SessionEvent {
+            id,
+            parent,
+            turn,
+            input,
+            output,
+            agent_delta,
+            checkpoint,
+        });
+        self.branches.insert(self.active_branch.clone(), Some(id));
+    }
+
+    fn event_at_active_turn(&self, turn: u64) -> Option<SessionEventId> {
+        for event in self.active_events() {
+            if event.turn == turn {
+                return Some(event.id);
+            }
+        }
+        None
+    }
+
+    fn validate(&self) -> Result<(), ReplBackendError> {
+        if self.active_branch.trim().is_empty() || !self.branches.contains_key(&self.active_branch)
+        {
+            return Err(session_error("session log has no valid active branch"));
+        }
+        for (index, event) in self.events.iter().enumerate() {
+            let expected_id = SessionEventId(index.saturating_add(1) as u64);
+            if event.id != expected_id {
+                return Err(session_error(
+                    "session event identifiers are not contiguous",
+                ));
+            }
+            let expected_turn = match event.parent {
+                Some(parent) => {
+                    if parent >= event.id {
+                        return Err(session_error("session event parent is not an ancestor"));
+                    }
+                    let Some(parent) = self.event(parent) else {
+                        return Err(session_error("session event parent does not exist"));
+                    };
+                    parent.turn.saturating_add(1)
+                }
+                None => 1,
+            };
+            if event.turn != expected_turn {
+                return Err(session_error("session event turn number is inconsistent"));
+            }
+        }
+        for (name, head) in &self.branches {
+            if name.trim().is_empty() {
+                return Err(session_error("session branch name cannot be empty"));
+            }
+            if let Some(head) = head
+                && self.event(*head).is_none()
+            {
+                return Err(session_error("session branch head does not exist"));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 struct StoredReplSessions {
     version: u32,
-    active_name: String,
-    active_snapshot: CodingAgentSnapshot,
-    active_history: Vec<ReplTurnRecord>,
-    sessions: BTreeMap<String, CodingAgentSnapshot>,
-    histories: BTreeMap<String, Vec<ReplTurnRecord>>,
+    log: SessionLog,
 }
 
 type SessionFactory<M, T> = dyn FnMut() -> Result<CodingAgent<M, T>, String>;
+type FilePaths = BTreeMap<FileRef, PathBuf>;
 
 /// Runs the terminal workflow against one stateful [`CodingAgent<M, T>`].
 pub struct AnsiAgentBackend<M, T>
@@ -122,10 +277,7 @@ where
     agent: CodingAgent<M, T>,
     max_turns: NonZeroUsize,
     cancellation: Arc<AtomicBool>,
-    history: Vec<ReplTurnRecord>,
-    session_name: String,
-    sessions: BTreeMap<String, CodingAgentSnapshot>,
-    histories: BTreeMap<String, Vec<ReplTurnRecord>>,
+    log: SessionLog,
     session_factory: Option<Box<SessionFactory<M, T>>>,
     session_store: Option<PathBuf>,
 }
@@ -142,10 +294,7 @@ where
             agent,
             max_turns,
             cancellation: Arc::new(AtomicBool::new(false)),
-            history: Vec::new(),
-            session_name: "main".to_owned(),
-            sessions: BTreeMap::new(),
-            histories: BTreeMap::new(),
+            log: SessionLog::new(),
             session_factory: None,
             session_store: None,
         }
@@ -163,14 +312,15 @@ where
         backend
     }
 
-    /// Loads named sessions from an explicit CBOR store and enables persistence.
+    /// Loads an append-only session log from an explicit CBOR store.
     ///
     /// The store contains conversation and capability history and should be
     /// protected like other local development state.
     ///
     /// # Errors
     ///
-    /// Returns a session error when the store cannot be read or decoded.
+    /// Returns a session error when the store cannot be read, decoded,
+    /// validated, or restored for this workspace and profile.
     pub fn with_session_store(
         mut self,
         path: impl Into<PathBuf>,
@@ -184,20 +334,18 @@ where
                 serde_cbor::from_slice(&content).map_err(|error| ReplBackendError::Session {
                     message: format!("could not decode session store {}: {error}", path.display()),
                 })?;
-            if stored.version != 1 {
+            if stored.version != 2 {
                 return Err(ReplBackendError::Session {
                     message: format!(
-                        "unsupported session-store version {} in {}",
+                        "unsupported session-store version {} in {}; expected version 2",
                         stored.version,
                         path.display()
                     ),
                 });
             }
-            self.session_name = stored.active_name;
-            self.agent.restore_snapshot(stored.active_snapshot)?;
-            self.history = stored.active_history;
-            self.sessions = stored.sessions;
-            self.histories = stored.histories;
+            stored.log.validate()?;
+            restore_agent_from_log(&mut self.agent, &stored.log, stored.log.active_head())?;
+            self.log = stored.log;
         }
         self.session_store = Some(path);
         Ok(self)
@@ -215,16 +363,16 @@ where
         Arc::clone(&self.cancellation)
     }
 
-    /// Returns the next numbered turn in the active named session.
+    /// Returns the next numbered turn from the canonical active branch.
     #[must_use]
     pub fn next_turn(&self) -> u64 {
-        self.history.len().saturating_add(1) as u64
+        self.log.next_turn()
     }
 
-    /// Returns the active named session.
+    /// Returns the active named branch.
     #[must_use]
     pub fn session_name(&self) -> &str {
-        &self.session_name
+        &self.log.active_branch
     }
 
     fn text(
@@ -233,24 +381,28 @@ where
         emit: &mut dyn FnMut(ReplOutput),
     ) -> Result<BackendAction, ReplBackendError> {
         self.cancellation.store(false, Ordering::SeqCst);
+        let cursor = self.agent.cursor();
         self.agent.submit_user(&text)?;
         let mut output = Vec::new();
         for _turn in 0..self.max_turns.get() {
+            let paths = known_paths(&self.agent);
             let mut events =
-                BackendAgentEvents::new(emit, &mut output, Arc::clone(&self.cancellation));
+                BackendAgentEvents::new(emit, &mut output, Arc::clone(&self.cancellation), paths);
             let outcome = match self.agent.step_with_events(&mut events) {
                 Ok(outcome) => outcome,
                 Err(error) => {
-                    let events = events.deferred;
-                    self.render_events(events, emit, &mut output);
-                    let _abandoned = self.agent.abandon_turn();
-                    self.record(text, output)?;
+                    let deferred = std::mem::take(&mut events.deferred);
+                    drop(events);
+                    self.render_deferred(deferred, emit, &mut output);
+                    self.agent.abandon_turn()?;
+                    self.record(cursor, SessionInput::Text(text), output)?;
                     return Err(ReplBackendError::Agent(error));
                 }
             };
             let streamed = events.streamed;
-            let events = events.deferred;
-            self.render_events(events, emit, &mut output);
+            let deferred = std::mem::take(&mut events.deferred);
+            drop(events);
+            self.render_deferred(deferred, emit, &mut output);
             match outcome {
                 CodingStepOutcome::Continue {
                     tool_results: _tool_results,
@@ -271,13 +423,13 @@ where
                             &mut output,
                         );
                     }
-                    self.record(text, output)?;
+                    self.record(cursor, SessionInput::Text(text), output)?;
                     return Ok(BackendAction::Continue);
                 }
             }
         }
         self.agent.abandon_turn()?;
-        self.record(text, output)?;
+        self.record(cursor, SessionInput::Text(text), output)?;
         Err(ReplBackendError::TurnLimit {
             limit: self.max_turns.get(),
         })
@@ -289,8 +441,11 @@ where
         emit: &mut dyn FnMut(ReplOutput),
     ) -> Result<BackendAction, ReplBackendError> {
         self.cancellation.store(false, Ordering::SeqCst);
+        let cursor = self.agent.cursor();
         let mut output = Vec::new();
-        let mut events = BackendAgentEvents::new(emit, &mut output, Arc::clone(&self.cancellation));
+        let paths = known_paths(&self.agent);
+        let mut events =
+            BackendAgentEvents::new(emit, &mut output, Arc::clone(&self.cancellation), paths);
         self.agent.execute_user_action(
             Action::Bash(Bash {
                 command: command.clone(),
@@ -298,9 +453,31 @@ where
             }),
             &mut events,
         )?;
-        let events = events.deferred;
-        self.render_events(events, emit, &mut output);
-        self.record(format!("!{command}"), output)?;
+        let deferred = std::mem::take(&mut events.deferred);
+        drop(events);
+        self.render_deferred(deferred, emit, &mut output);
+        self.record(cursor, SessionInput::Shell(command), output)?;
+        Ok(BackendAction::Continue)
+    }
+
+    fn diff(
+        &mut self,
+        emit: &mut dyn FnMut(ReplOutput),
+    ) -> Result<BackendAction, ReplBackendError> {
+        let mut output = Vec::new();
+        let paths = known_paths(&self.agent);
+        let mut events =
+            BackendAgentEvents::new(emit, &mut output, Arc::clone(&self.cancellation), paths);
+        self.agent.execute_transient_action(
+            Action::Bash(Bash {
+                command: "git diff --no-ext-diff --".to_owned(),
+                timeout_millis: None,
+            }),
+            &mut events,
+        )?;
+        let deferred = std::mem::take(&mut events.deferred);
+        drop(events);
+        self.render_deferred(deferred, emit, &mut output);
         Ok(BackendAction::Continue)
     }
 
@@ -314,178 +491,93 @@ where
                 "%help %history %show N %fork N %sessions %switch SESSION %context %diff %quit"
                     .to_owned(),
             )),
-            MagicCommand::History => {
-                let mut history = String::new();
-                for turn in &self.history {
-                    history.push_str(&format!("{}  {}\n", turn.number, turn.input));
-                }
-                let history = history.trim_end();
-                let history = if history.is_empty() {
-                    "no submitted turns".to_owned()
-                } else {
-                    history.to_owned()
-                };
-                emit(ReplOutput::Notice(history));
+            MagicCommand::History => emit(ReplOutput::Notice(self.render_history())),
+            MagicCommand::Show(number) => self.show(number, emit),
+            MagicCommand::Context => {
+                let preview = self.agent.preview_model_invocation()?;
+                emit(ReplOutput::Notice(render_context(&preview)?));
             }
-            MagicCommand::Show(number) => {
-                let mut selected = None;
-                for turn in &self.history {
-                    if turn.number == number {
-                        selected = Some(turn);
-                        break;
-                    }
-                }
-                let Some(turn) = selected else {
-                    emit(ReplOutput::Error(format!("turn {number} does not exist")));
-                    return Ok(BackendAction::Continue);
-                };
-                emit(ReplOutput::Notice(format!(
-                    "{} │ {}",
-                    turn.number, turn.input
-                )));
-                for event in &turn.output {
-                    emit(event.clone());
-                }
-            }
-            MagicCommand::Context => emit(ReplOutput::Notice(format!(
-                "profile: {} · messages: {} · model turns: {}",
-                self.agent.profile().identity().as_str(),
-                self.agent.conversation().messages().len(),
-                self.agent.trajectory().turns().len(),
-            ))),
-            MagicCommand::Diff => return self.shell("git diff --no-ext-diff --".to_owned(), emit),
+            MagicCommand::Diff => return self.diff(emit),
             MagicCommand::Quit => return Ok(BackendAction::Quit),
             MagicCommand::Fork(number) => return self.fork(number, emit),
-            MagicCommand::Sessions => {
-                let mut names = self.sessions.keys().cloned().collect::<Vec<_>>();
-                names.push(self.session_name.clone());
-                names.sort();
-                let mut rendered = String::new();
-                for name in names {
-                    if name == self.session_name {
-                        rendered.push_str(&format!("{name} (current)\n"));
-                    } else {
-                        rendered.push_str(&format!("{name}\n"));
-                    }
-                }
-                emit(ReplOutput::Notice(rendered.trim_end().to_owned()));
-            }
+            MagicCommand::Sessions => emit(ReplOutput::Notice(self.render_sessions())),
             MagicCommand::Switch(session) => return self.switch(session, emit),
         }
         Ok(BackendAction::Continue)
     }
 
-    fn render_events(
+    fn render_history(&self) -> String {
+        let mut history = String::new();
+        for event in self.log.active_events() {
+            history.push_str(&format!("{}  {}\n", event.turn, event.input.display()));
+        }
+        let history = history.trim_end();
+        if history.is_empty() {
+            "no submitted turns".to_owned()
+        } else {
+            history.to_owned()
+        }
+    }
+
+    fn show(&self, number: u64, emit: &mut dyn FnMut(ReplOutput)) {
+        let Some(id) = self.log.event_at_active_turn(number) else {
+            emit(ReplOutput::Error(format!("turn {number} does not exist")));
+            return;
+        };
+        let Some(event) = self.log.event(id) else {
+            emit(ReplOutput::Error(format!("turn {number} does not exist")));
+            return;
+        };
+        emit(ReplOutput::Notice(format!(
+            "{} │ {}",
+            event.turn,
+            event.input.display()
+        )));
+        for output in &event.output {
+            emit(output.clone());
+        }
+    }
+
+    fn render_sessions(&self) -> String {
+        let mut rendered = String::new();
+        for name in self.log.branches.keys() {
+            if name == &self.log.active_branch {
+                rendered.push_str(&format!("{name} (current)\n"));
+            } else {
+                rendered.push_str(&format!("{name}\n"));
+            }
+        }
+        rendered.trim_end().to_owned()
+    }
+
+    fn render_deferred(
         &self,
-        events: Vec<CodingAgentEvent>,
+        observations: Vec<Observation>,
         emit: &mut dyn FnMut(ReplOutput),
         output: &mut Vec<ReplOutput>,
     ) {
-        for event in events {
-            let event = match event {
-                CodingAgentEvent::AssistantDelta(text) => Some(ReplOutput::AssistantDelta(text)),
-                CodingAgentEvent::ActionStarted(action) => self.render_action(&action),
-                CodingAgentEvent::Observation(observation) => self.render_observation(&observation),
-                CodingAgentEvent::CapabilityStarted(invocation) => Some(ReplOutput::Status(
-                    format!("using capability {}", invocation.capability_id().as_str()),
-                )),
-                CodingAgentEvent::ModelRetry { attempt, error } => Some(ReplOutput::Status(
-                    format!("model attempt {attempt} failed; retrying: {error}"),
-                )),
-            };
+        for observation in observations {
+            let event = render_observation(&observation, &known_paths(&self.agent));
             if let Some(event) = event {
                 emit_recorded(event, emit, output);
             }
         }
     }
 
-    fn render_action(&self, action: &Action) -> Option<ReplOutput> {
-        match action {
-            Action::Bash(action) => Some(ReplOutput::ShellCommand(action.command.clone())),
-            Action::Read(action) => Some(ReplOutput::Status(format!(
-                "reading {}",
-                self.display_file(action.file)
-            ))),
-            Action::Write(action) => {
-                let path = match &action.target {
-                    WriteTarget::Create { path } => path.display().to_string(),
-                    WriteTarget::Overwrite {
-                        file,
-                        base_revision: _base_revision,
-                    } => self.display_file(*file),
-                };
-                Some(ReplOutput::Status(format!("writing {path}")))
-            }
-            Action::Edit(action) => Some(ReplOutput::Status(format!(
-                "editing {}",
-                self.display_file(action.file)
-            ))),
-            Action::Glob(action) => Some(ReplOutput::Status(format!(
-                "finding files matching {}",
-                action.pattern
-            ))),
-            Action::Search(action) => Some(ReplOutput::Status(format!(
-                "searching for {}",
-                action.pattern
-            ))),
-        }
-    }
-
-    fn render_observation(&self, observation: &Observation) -> Option<ReplOutput> {
-        match observation {
-            Observation::FileWritten(write) => Some(ReplOutput::FileEdited(PathBuf::from(
-                self.display_file(write.file),
-            ))),
-            Observation::EditApplied(edit) => Some(ReplOutput::FileEdited(PathBuf::from(
-                self.display_file(edit.file),
-            ))),
-            Observation::CommandFinished(command) => {
-                let mut output = command.stdout.clone();
-                if !command.stderr.is_empty() {
-                    if !output.is_empty() && !output.ends_with('\n') {
-                        output.push('\n');
-                    }
-                    output.push_str(&command.stderr);
-                }
-                if output.trim().is_empty() {
-                    let status = match command.exit_code {
-                        Some(code) => format!("exit {code}"),
-                        None => "terminated by signal".to_owned(),
-                    };
-                    Some(ReplOutput::CommandOutput(status))
-                } else {
-                    Some(ReplOutput::CommandOutput(output.trim_end().to_owned()))
-                }
-            }
-            Observation::ActionRejected(rejected) => {
-                Some(ReplOutput::Error(rejected.message.clone()))
-            }
-            Observation::StaleAction(stale) => Some(ReplOutput::Error(format!(
-                "action is stale: expected {:?}, found {:?}",
-                stale.expected_revision, stale.actual_revision
-            ))),
-            Observation::WorkspaceObserved(_workspace) => None,
-            Observation::FileRead(_read) => None,
-            Observation::FilesFound(_found) => None,
-            Observation::SearchCompleted(_search) => None,
-        }
-    }
-
-    fn display_file(&self, file: crate::semantic::refs::FileRef) -> String {
-        let Some(known) = self.agent.knowledge().files().get(&file.id()) else {
-            return file.to_string();
+    fn record(
+        &mut self,
+        cursor: CodingAgentCursor,
+        input: SessionInput,
+        output: Vec<ReplOutput>,
+    ) -> Result<(), ReplBackendError> {
+        let turn = self.log.next_turn();
+        let delta = self.agent.delta_since(&cursor)?;
+        let checkpoint = if turn.is_power_of_two() {
+            Some(self.agent.snapshot())
+        } else {
+            None
         };
-        known.path().display().to_string()
-    }
-
-    fn record(&mut self, input: String, output: Vec<ReplOutput>) -> Result<(), ReplBackendError> {
-        let number = self.history.len().saturating_add(1) as u64;
-        self.history.push(ReplTurnRecord {
-            number,
-            input,
-            output,
-            snapshot: self.agent.snapshot(),
-        });
+        self.log.append(input, output, delta, checkpoint);
         self.persist_sessions()
     }
 
@@ -494,26 +586,18 @@ where
         number: u64,
         emit: &mut dyn FnMut(ReplOutput),
     ) -> Result<BackendAction, ReplBackendError> {
-        let mut selected = None;
-        for turn in &self.history {
-            if turn.number == number {
-                selected = Some(turn.clone());
-                break;
-            }
-        }
-        let Some(turn) = selected else {
+        let Some(head) = self.log.event_at_active_turn(number) else {
             emit(ReplOutput::Error(format!("turn {number} does not exist")));
             return Ok(BackendAction::Continue);
         };
         let name = self.next_fork_name(number);
-        self.save_active_session();
         let mut agent = self.new_session_agent()?;
-        agent = agent.with_snapshot(turn.snapshot)?;
+        restore_agent_from_log(&mut agent, &self.log, Some(head))?;
         self.agent = agent;
-        self.history = self.history_for_fork(number);
-        self.session_name = name.clone();
+        self.log.branches.insert(name.clone(), Some(head));
+        self.log.active_branch = name.clone();
         emit(ReplOutput::Notice(format!(
-            "forked {name} from turn {number}"
+            "forked context from turn {number} as {name} · workspace shared"
         )));
         self.persist_sessions()?;
         Ok(BackendAction::SessionChanged(name))
@@ -524,32 +608,25 @@ where
         session: String,
         emit: &mut dyn FnMut(ReplOutput),
     ) -> Result<BackendAction, ReplBackendError> {
-        if session == self.session_name {
+        if session == self.log.active_branch {
             emit(ReplOutput::Notice(format!("{session} is already current")));
             return Ok(BackendAction::Continue);
         }
-        let Some(snapshot) = self.sessions.remove(&session) else {
+        let Some(head) = self.log.branches.get(&session).copied() else {
             emit(ReplOutput::Error(format!(
                 "session {session} does not exist"
             )));
             return Ok(BackendAction::Continue);
         };
-        self.save_active_session();
         let mut agent = self.new_session_agent()?;
-        agent = agent.with_snapshot(snapshot)?;
+        restore_agent_from_log(&mut agent, &self.log, head)?;
         self.agent = agent;
-        self.history = self.histories.remove(&session).unwrap_or_default();
-        self.session_name = session.clone();
-        emit(ReplOutput::Notice(format!("switched to {session}")));
+        self.log.active_branch = session.clone();
+        emit(ReplOutput::Notice(format!(
+            "switched to {session} · workspace shared"
+        )));
         self.persist_sessions()?;
         Ok(BackendAction::SessionChanged(session))
-    }
-
-    fn save_active_session(&mut self) {
-        self.sessions
-            .insert(self.session_name.clone(), self.agent.snapshot());
-        self.histories
-            .insert(self.session_name.clone(), self.history.clone());
     }
 
     fn new_session_agent(&mut self) -> Result<CodingAgent<M, T>, ReplBackendError> {
@@ -563,28 +640,17 @@ where
 
     fn next_fork_name(&self, number: u64) -> String {
         let base = format!("fork-{number}");
-        if base != self.session_name && !self.sessions.contains_key(&base) {
+        if !self.log.branches.contains_key(&base) {
             return base;
         }
         let mut suffix = 2_u64;
         loop {
             let candidate = format!("{base}-{suffix}");
-            if candidate != self.session_name && !self.sessions.contains_key(&candidate) {
+            if !self.log.branches.contains_key(&candidate) {
                 return candidate;
             }
             suffix = suffix.saturating_add(1);
         }
-    }
-
-    fn history_for_fork(&self, number: u64) -> Vec<ReplTurnRecord> {
-        let mut history = Vec::new();
-        for turn in &self.history {
-            if turn.number > number {
-                break;
-            }
-            history.push(turn.clone());
-        }
-        history
     }
 
     fn persist_sessions(&self) -> Result<(), ReplBackendError> {
@@ -599,12 +665,8 @@ where
             ),
         })?;
         let stored = StoredReplSessions {
-            version: 1,
-            active_name: self.session_name.clone(),
-            active_snapshot: self.agent.snapshot(),
-            active_history: self.history.clone(),
-            sessions: self.sessions.clone(),
-            histories: self.histories.clone(),
+            version: 2,
+            log: self.log.clone(),
         };
         let file =
             tempfile::NamedTempFile::new_in(parent).map_err(|error| ReplBackendError::Session {
@@ -652,7 +714,8 @@ struct BackendAgentEvents<'a> {
     emit: &'a mut dyn FnMut(ReplOutput),
     output: &'a mut Vec<ReplOutput>,
     cancellation: Arc<AtomicBool>,
-    deferred: Vec<CodingAgentEvent>,
+    paths: FilePaths,
+    deferred: Vec<Observation>,
     streamed: bool,
 }
 
@@ -661,14 +724,20 @@ impl<'a> BackendAgentEvents<'a> {
         emit: &'a mut dyn FnMut(ReplOutput),
         output: &'a mut Vec<ReplOutput>,
         cancellation: Arc<AtomicBool>,
+        paths: FilePaths,
     ) -> Self {
         Self {
             emit,
             output,
             cancellation,
+            paths,
             deferred: Vec::new(),
             streamed: false,
         }
+    }
+
+    fn emit_output(&mut self, output: ReplOutput) {
+        emit_recorded(output, self.emit, self.output);
     }
 }
 
@@ -677,12 +746,40 @@ impl CodingAgentEventSink for BackendAgentEvents<'_> {
         match event {
             CodingAgentEvent::AssistantDelta(text) => {
                 self.streamed = true;
-                emit_recorded(ReplOutput::AssistantDelta(text), self.emit, self.output);
+                self.emit_output(ReplOutput::AssistantDelta(text));
             }
-            CodingAgentEvent::ActionStarted(_)
-            | CodingAgentEvent::Observation(_)
-            | CodingAgentEvent::CapabilityStarted(_)
-            | CodingAgentEvent::ModelRetry { .. } => self.deferred.push(event),
+            CodingAgentEvent::ActionStarted(action) => {
+                if let Some(output) = render_action(&action, &self.paths) {
+                    self.emit_output(output);
+                }
+            }
+            CodingAgentEvent::Observation(observation) => match observation {
+                Observation::FileWritten(_) | Observation::EditApplied(_) => {
+                    self.deferred.push(observation);
+                }
+                Observation::WorkspaceObserved(_)
+                | Observation::FileRead(_)
+                | Observation::FilesFound(_)
+                | Observation::SearchCompleted(_)
+                | Observation::CommandFinished(_)
+                | Observation::StaleAction(_)
+                | Observation::ActionRejected(_) => {
+                    if let Some(output) = render_observation(&observation, &self.paths) {
+                        self.emit_output(output);
+                    }
+                }
+            },
+            CodingAgentEvent::CapabilityStarted(invocation) => {
+                self.emit_output(ReplOutput::Status(format!(
+                    "using capability {}",
+                    invocation.capability_id().as_str()
+                )));
+            }
+            CodingAgentEvent::ModelRetry { attempt, error } => {
+                self.emit_output(ReplOutput::Status(format!(
+                    "model attempt {attempt} failed; retrying: {error}"
+                )));
+            }
         }
     }
 
@@ -695,6 +792,142 @@ impl CodingAgentEventSink for BackendAgentEvents<'_> {
     }
 }
 
+fn known_paths<M, T>(agent: &CodingAgent<M, T>) -> FilePaths
+where
+    M: ConversationModel,
+    T: AgentEnvironment,
+{
+    let mut paths = BTreeMap::new();
+    for known in agent.knowledge().files().values() {
+        paths.insert(known.reference(), known.path().to_path_buf());
+    }
+    paths
+}
+
+fn display_file(file: FileRef, paths: &FilePaths) -> String {
+    let Some(path) = paths.get(&file) else {
+        return file.to_string();
+    };
+    path.display().to_string()
+}
+
+fn render_action(action: &Action, paths: &FilePaths) -> Option<ReplOutput> {
+    match action {
+        Action::Bash(action) => Some(ReplOutput::ShellCommand(action.command.clone())),
+        Action::Read(action) => Some(ReplOutput::Status(format!(
+            "reading {}",
+            display_file(action.file, paths)
+        ))),
+        Action::Write(action) => {
+            let path = match &action.target {
+                WriteTarget::Create { path } => path.display().to_string(),
+                WriteTarget::Overwrite {
+                    file,
+                    base_revision: _base_revision,
+                } => display_file(*file, paths),
+            };
+            Some(ReplOutput::Status(format!("writing {path}")))
+        }
+        Action::Edit(action) => Some(ReplOutput::Status(format!(
+            "editing {}",
+            display_file(action.file, paths)
+        ))),
+        Action::Glob(action) => Some(ReplOutput::Status(format!(
+            "finding files matching {}",
+            action.pattern
+        ))),
+        Action::Search(action) => Some(ReplOutput::Status(format!(
+            "searching for {}",
+            action.pattern
+        ))),
+    }
+}
+
+fn render_observation(observation: &Observation, paths: &FilePaths) -> Option<ReplOutput> {
+    match observation {
+        Observation::FileWritten(write) => Some(ReplOutput::FileEdited(PathBuf::from(
+            display_file(write.file, paths),
+        ))),
+        Observation::EditApplied(edit) => Some(ReplOutput::FileEdited(PathBuf::from(
+            display_file(edit.file, paths),
+        ))),
+        Observation::CommandFinished(command) => {
+            let mut output = command.stdout.clone();
+            if !command.stderr.is_empty() {
+                if !output.is_empty() && !output.ends_with('\n') {
+                    output.push('\n');
+                }
+                output.push_str(&command.stderr);
+            }
+            if output.trim().is_empty() {
+                let status = match command.exit_code {
+                    Some(code) => format!("exit {code}"),
+                    None => "terminated by signal".to_owned(),
+                };
+                Some(ReplOutput::CommandOutput(status))
+            } else {
+                Some(ReplOutput::CommandOutput(output.trim_end().to_owned()))
+            }
+        }
+        Observation::ActionRejected(rejected) => Some(ReplOutput::Error(rejected.message.clone())),
+        Observation::StaleAction(stale) => Some(ReplOutput::Error(format!(
+            "action is stale: expected {:?}, found {:?}",
+            stale.expected_revision, stale.actual_revision
+        ))),
+        Observation::WorkspaceObserved(_workspace) => None,
+        Observation::FileRead(_read) => None,
+        Observation::FilesFound(_found) => None,
+        Observation::SearchCompleted(_search) => None,
+    }
+}
+
+fn render_context(preview: &ModelInvocationPreview) -> Result<String, ReplBackendError> {
+    let messages = serde_json::to_string_pretty(preview.messages())
+        .map_err(|error| session_error(format!("could not render context messages: {error}")))?;
+    let tools = serde_json::to_string_pretty(preview.tools())
+        .map_err(|error| session_error(format!("could not render context tools: {error}")))?;
+    Ok(format!(
+        "next model request prefix (before the next user input)\n\nconstraint mode: {:?}\nestimated input tokens: ~{}\n\nsystem prompt:\n{}\n\nmessages:\n{}\n\ntool definitions:\n{}\n\naction contract:\n{:#?}",
+        preview.constraint_mode(),
+        preview.estimated_input_tokens(),
+        preview.system_prompt(),
+        messages,
+        tools,
+        preview.contract(),
+    ))
+}
+
+fn restore_agent_from_log<M, T>(
+    agent: &mut CodingAgent<M, T>,
+    log: &SessionLog,
+    head: Option<SessionEventId>,
+) -> Result<(), ReplBackendError>
+where
+    M: ConversationModel,
+    T: AgentEnvironment,
+{
+    let lineage = log.lineage(head);
+    let mut replay_from = 0;
+    for (index, id) in lineage.iter().enumerate().rev() {
+        let Some(event) = log.event(*id) else {
+            return Err(session_error("session lineage references a missing event"));
+        };
+        let Some(checkpoint) = &event.checkpoint else {
+            continue;
+        };
+        agent.restore_snapshot(checkpoint.clone())?;
+        replay_from = index.saturating_add(1);
+        break;
+    }
+    for id in &lineage[replay_from..] {
+        let Some(event) = log.event(*id) else {
+            return Err(session_error("session lineage references a missing event"));
+        };
+        agent.apply_delta(event.agent_delta.clone())?;
+    }
+    Ok(())
+}
+
 fn emit_recorded(
     output: ReplOutput,
     emit: &mut dyn FnMut(ReplOutput),
@@ -703,4 +936,9 @@ fn emit_recorded(
     recorded.push(output.clone());
     emit(output);
 }
-use std::collections::BTreeMap;
+
+fn session_error(message: impl Into<String>) -> ReplBackendError {
+    ReplBackendError::Session {
+        message: message.into(),
+    }
+}

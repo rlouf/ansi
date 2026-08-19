@@ -1,8 +1,8 @@
-//! Provides the terminal frontend boundary for an agent runtime.
+//! Provides the interactive terminal and backend boundary for an agent runtime.
 //!
 //! The module parses user input, reads edited lines with [`reedline`], and
-//! renders narrow runtime events. It does not execute commands or implement
-//! agent behavior.
+//! renders narrow runtime events. [`AnsiAgentBackend`] connects those events to
+//! a coding agent without coupling terminal mechanics to model execution.
 
 mod backend;
 mod input;

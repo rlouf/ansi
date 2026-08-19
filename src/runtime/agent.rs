@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::capability::{CapabilityErrorCode, CapabilityInvocation, CapabilityOutcome};
 use crate::provider::conversation::{
     AssistantMessage, Conversation, ConversationCursor, ConversationError, ConversationMessage,
-    ToolCall, ToolResultMessage,
+    ToolCall, ToolResultMessage, UserMessage,
 };
 use crate::provider::model::{
     ConversationModel, ConversationModelOutput, ModelError, ModelEvent, ModelEventSink,
@@ -25,8 +25,9 @@ use crate::provider::model::{
 use crate::semantic::action::Action;
 use crate::semantic::contract::{ActionContract, build_contract};
 use crate::semantic::knowledge::KnowledgeState;
+use crate::semantic::observation::Observation;
 use crate::surface::compiler::{
-    ActionCompiler, CompileError, CompiledSurface, UnconstrainedCompiler,
+    ActionCompiler, CompileError, CompiledSurface, ConstraintMode, UnconstrainedCompiler,
 };
 use crate::surface::lowering::{LoweredInvocation, lower_invocation, render_observation};
 use crate::surface::presentation::{ModelResultErrorCode, ModelSurface, ModelVisibleResult};
@@ -179,8 +180,92 @@ pub struct CodingAgentSnapshot {
     knowledge: KnowledgeState,
     trace: Vec<CodingTraceEvent>,
     trajectory: Trajectory,
+    user_actions: Vec<UserActionTrace>,
     turns: usize,
     state: AgentState,
+}
+
+/// Identifies one append-only prefix of resumable agent state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodingAgentCursor {
+    workspace_root: PathBuf,
+    profile_identity: String,
+    conversation: ConversationCursor,
+    trace_events: usize,
+    trajectory_turns: usize,
+    user_actions: usize,
+}
+
+/// Stores the state appended after one [`CodingAgentCursor`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodingAgentDelta {
+    base: CodingAgentCursor,
+    messages: Vec<ConversationMessage>,
+    trace: Vec<CodingTraceEvent>,
+    trajectory: Vec<TurnTrace>,
+    user_actions: Vec<UserActionTrace>,
+    turns: usize,
+    state: AgentState,
+}
+
+/// Records one explicit user action and every authoritative observation it produced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserActionTrace {
+    /// Stores the canonical action executed through the session world.
+    pub action: Action,
+    /// Stores the primary result and any authoritative refresh observation.
+    pub observations: Vec<Observation>,
+    /// Locates the user-role context message appended for the next model turn.
+    pub context_message_index: usize,
+}
+
+/// Describes the exact provider request prefix for the next user turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInvocationPreview {
+    system_prompt: String,
+    messages: Vec<ConversationMessage>,
+    tools: Vec<ModelToolDefinition>,
+    contract: ActionContract,
+    constraint_mode: ConstraintMode,
+    estimated_input_tokens: usize,
+}
+
+impl ModelInvocationPreview {
+    /// Returns the complete system prompt supplied separately to the provider.
+    #[must_use]
+    pub fn system_prompt(&self) -> &str {
+        &self.system_prompt
+    }
+
+    /// Returns the selected conversation prefix in provider-neutral form.
+    #[must_use]
+    pub fn messages(&self) -> &[ConversationMessage] {
+        &self.messages
+    }
+
+    /// Returns the exact compiled capability definitions for the next turn.
+    #[must_use]
+    pub fn tools(&self) -> &[ModelToolDefinition] {
+        &self.tools
+    }
+
+    /// Returns the exact knowledge-derived semantic action contract.
+    #[must_use]
+    pub const fn contract(&self) -> &ActionContract {
+        &self.contract
+    }
+
+    /// Returns the generation constraint mode selected by the compiler.
+    #[must_use]
+    pub const fn constraint_mode(&self) -> ConstraintMode {
+        self.constraint_mode
+    }
+
+    /// Returns a four-characters-per-token estimate for the serialized request.
+    #[must_use]
+    pub const fn estimated_input_tokens(&self) -> usize {
+        self.estimated_input_tokens
+    }
 }
 
 /// Represents transient activity emitted while an agent step runs.
@@ -357,6 +442,7 @@ pub struct CodingAgent<M, T = FilesystemWorld> {
     recovery: RecoveryConfig,
     trace: Vec<CodingTraceEvent>,
     trajectory: Trajectory,
+    user_actions: Vec<UserActionTrace>,
     turn_actions: Vec<Action>,
     turn_observations: Vec<crate::semantic::observation::Observation>,
     turns: usize,
@@ -465,6 +551,7 @@ where
             recovery: RecoveryConfig::default(),
             trace: Vec::new(),
             trajectory: Trajectory::new(),
+            user_actions: Vec::new(),
             turn_actions: Vec::new(),
             turn_observations: Vec::new(),
             turns: 0,
@@ -761,9 +848,92 @@ where
             knowledge: self.knowledge.clone(),
             trace: self.trace.clone(),
             trajectory: self.trajectory.clone(),
+            user_actions: self.user_actions.clone(),
             turns: self.turns,
             state: self.state,
         }
+    }
+
+    /// Returns a compact cursor for computing a later append-only delta.
+    #[must_use]
+    pub fn cursor(&self) -> CodingAgentCursor {
+        CodingAgentCursor {
+            workspace_root: self.workspace_root.clone(),
+            profile_identity: self.profile.identity().as_str().to_owned(),
+            conversation: self.conversation.cursor(),
+            trace_events: self.trace.len(),
+            trajectory_turns: self.trajectory.turns().len(),
+            user_actions: self.user_actions.len(),
+        }
+    }
+
+    /// Captures only the state appended after an earlier cursor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodingAgentError::SnapshotMismatch`] when the cursor belongs
+    /// to another session or is not a prefix of the current state.
+    pub fn delta_since(
+        &self,
+        cursor: &CodingAgentCursor,
+    ) -> Result<CodingAgentDelta, CodingAgentError> {
+        self.validate_cursor(cursor)?;
+        Ok(CodingAgentDelta {
+            base: cursor.clone(),
+            messages: self.conversation.messages()[cursor.conversation.message_count()..].to_vec(),
+            trace: self.trace[cursor.trace_events..].to_vec(),
+            trajectory: self.trajectory.turns()[cursor.trajectory_turns..].to_vec(),
+            user_actions: self.user_actions[cursor.user_actions..].to_vec(),
+            turns: self.turns,
+            state: self.state,
+        })
+    }
+
+    /// Applies one append-only delta to a matching agent prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodingAgentError::SnapshotMismatch`] when the delta does not
+    /// extend the current session prefix, or a conversation error when its
+    /// appended messages violate the provider-neutral protocol.
+    pub fn apply_delta(&mut self, delta: CodingAgentDelta) -> Result<(), CodingAgentError> {
+        if self.cursor() != delta.base {
+            return Err(CodingAgentError::SnapshotMismatch {
+                message: "delta base does not match the current agent prefix".to_owned(),
+            });
+        }
+        if !delta.trajectory.is_empty() && !delta.user_actions.is_empty() {
+            return Err(CodingAgentError::SnapshotMismatch {
+                message: "one delta cannot mix model turns with explicit user actions".to_owned(),
+            });
+        }
+        let mut messages = self.conversation.messages().to_vec();
+        messages.extend(delta.messages);
+        self.conversation = if messages.is_empty() {
+            Conversation::empty()
+        } else {
+            Conversation::from_messages(messages)?
+        };
+        for turn in &delta.trajectory {
+            for observation in &turn.observations {
+                self.knowledge.apply(observation);
+            }
+        }
+        for action in &delta.user_actions {
+            for observation in &action.observations {
+                self.knowledge.apply(observation);
+            }
+        }
+        self.trace.extend(delta.trace);
+        for turn in delta.trajectory {
+            self.trajectory.push(turn);
+        }
+        self.user_actions.extend(delta.user_actions);
+        self.turns = delta.turns;
+        self.state = delta.state;
+        self.turn_actions.clear();
+        self.turn_observations.clear();
+        Ok(())
     }
 
     /// Restores provider-neutral state into a newly composed session.
@@ -815,10 +985,30 @@ where
         self.knowledge = snapshot.knowledge;
         self.trace = snapshot.trace;
         self.trajectory = snapshot.trajectory;
+        self.user_actions = snapshot.user_actions;
         self.turns = snapshot.turns;
         self.state = snapshot.state;
         self.turn_actions.clear();
         self.turn_observations.clear();
+        Ok(())
+    }
+
+    fn validate_cursor(&self, cursor: &CodingAgentCursor) -> Result<(), CodingAgentError> {
+        let conversation_matches = self
+            .conversation
+            .cursor_at(cursor.conversation.message_count())
+            .is_some_and(|prefix| prefix == cursor.conversation);
+        if cursor.workspace_root != self.workspace_root
+            || cursor.profile_identity != self.profile.identity().as_str()
+            || !conversation_matches
+            || cursor.trace_events > self.trace.len()
+            || cursor.trajectory_turns > self.trajectory.turns().len()
+            || cursor.user_actions > self.user_actions.len()
+        {
+            return Err(CodingAgentError::SnapshotMismatch {
+                message: "cursor is not a prefix of this agent session".to_owned(),
+            });
+        }
         Ok(())
     }
 
@@ -843,6 +1033,7 @@ where
             });
         }
         sink.emit(CodingAgentEvent::ActionStarted(action.clone()));
+        let executed_action = action.clone();
         let observation =
             self.tools
                 .execute_action(action)
@@ -852,6 +1043,7 @@ where
                 })?;
         self.knowledge.apply(&observation);
         sink.emit(CodingAgentEvent::Observation(observation.clone()));
+        let mut observations = vec![observation.clone()];
         let refresh = match &observation {
             crate::semantic::observation::Observation::FileWritten(_)
             | crate::semantic::observation::Observation::EditApplied(_)
@@ -873,8 +1065,84 @@ where
                     })?;
             let ambient = crate::semantic::observation::Observation::WorkspaceObserved(workspace);
             self.knowledge.apply(&ambient);
+            sink.emit(CodingAgentEvent::Observation(ambient.clone()));
+            observations.push(ambient);
         }
+        let context = render_user_action_context(&executed_action, &observation, &self.knowledge);
+        let context_message_index = self.conversation.messages().len();
+        self.conversation.push_user(UserMessage::new(context))?;
+        self.user_actions.push(UserActionTrace {
+            action: executed_action,
+            observations,
+            context_message_index,
+        });
         Ok(observation)
+    }
+
+    pub(crate) fn execute_transient_action(
+        &mut self,
+        action: Action,
+        sink: &mut dyn CodingAgentEventSink,
+    ) -> Result<Observation, CodingAgentError> {
+        if self.state != AgentState::AwaitingUser {
+            return Err(CodingAgentError::InvalidState {
+                expected: AgentState::AwaitingUser,
+                actual: self.state,
+            });
+        }
+        sink.emit(CodingAgentEvent::ActionStarted(action.clone()));
+        let observation =
+            self.tools
+                .execute_action(action)
+                .map_err(|error| CodingAgentError::Observation {
+                    code: ModelResultErrorCode::Io,
+                    message: error.to_string(),
+                })?;
+        sink.emit(CodingAgentEvent::Observation(observation.clone()));
+        Ok(observation)
+    }
+
+    /// Builds the exact next provider request prefix without mutating agent state.
+    ///
+    /// The returned messages precede the next user input. The preview performs
+    /// a fresh workspace observation so its action contract and compiled tools
+    /// match what generation would use at that moment.
+    ///
+    /// # Errors
+    ///
+    /// Returns an observation error when the world cannot be inspected, or a
+    /// compilation error when the selected compiler rejects the next surface.
+    pub fn preview_model_invocation(&mut self) -> Result<ModelInvocationPreview, CodingAgentError> {
+        let workspace =
+            self.tools
+                .observe_world()
+                .map_err(|error| CodingAgentError::Observation {
+                    code: ModelResultErrorCode::Io,
+                    message: error.to_string(),
+                })?;
+        let mut knowledge = self.knowledge.clone();
+        knowledge.apply(&Observation::WorkspaceObserved(workspace));
+        let contract = build_contract(&knowledge);
+        let compiled = self.compiler.compile(&self.surface, &contract)?;
+        let messages = self.conversation.messages().to_vec();
+        let message_chars =
+            serde_json::to_string(&messages).map_or(0, |serialized| serialized.chars().count());
+        let tool_chars = serde_json::to_string(compiled.definitions())
+            .map_or(0, |serialized| serialized.chars().count());
+        let characters = self
+            .system_prompt
+            .chars()
+            .count()
+            .saturating_add(message_chars)
+            .saturating_add(tool_chars);
+        Ok(ModelInvocationPreview {
+            system_prompt: self.system_prompt.clone(),
+            messages,
+            tools: compiled.definitions().to_vec(),
+            contract,
+            constraint_mode: compiled.mode(),
+            estimated_input_tokens: characters.div_ceil(4),
+        })
     }
 
     /// Returns the canonical root used by the session environment.
@@ -911,6 +1179,12 @@ where
     #[must_use]
     pub const fn trajectory(&self) -> &Trajectory {
         &self.trajectory
+    }
+
+    /// Returns explicit user actions recorded outside model generation.
+    #[must_use]
+    pub fn user_actions(&self) -> &[UserActionTrace] {
+        &self.user_actions
     }
 
     /// Returns the exact system prompt supplied separately to the model.
@@ -1148,4 +1422,24 @@ fn model_error_is_retryable(error: &ModelError) -> bool {
         ModelError::ResponseTooLarge { limit: _limit } => false,
         ModelError::Cancelled => false,
     }
+}
+
+fn render_user_action_context(
+    action: &Action,
+    observation: &Observation,
+    knowledge: &KnowledgeState,
+) -> String {
+    let action = match action {
+        Action::Bash(action) => format!("$ {}", action.command),
+        Action::Read(action) => format!("manual read of {}", action.file),
+        Action::Write(action) => format!("manual write: {:?}", action.target),
+        Action::Edit(action) => format!("manual edit of {}", action.file),
+        Action::Glob(action) => format!("manual glob for {}", action.pattern),
+        Action::Search(action) => format!("manual search for {}", action.pattern),
+    };
+    let result = render_observation(observation, knowledge);
+    format!(
+        "The user executed this action directly in the shared workspace:\n{action}\n\nResult:\n{}",
+        result.content()
+    )
 }

@@ -1,141 +1,121 @@
-# Model-Backed REPL Implementation Plan
+# Agent Interpreter Implementation Plan
 
-## Goal
+## North star
 
-Connect the terminal REPL to ANSI's existing model and capability runtime while preserving multi-turn conversation and workspace state. The mock REPL remains a visual fixture.
+`ansi` is an interactive interpreter for coding agents. The numbered session
+history is the organizing abstraction; provider conversation, semantic
+trajectory, knowledge, rendered history, and branch state are projections or
+payloads of that history.
 
-## 1. Make `CodingAgent` interactive
+The kernel keeps verified world state, canonical actions, model-specific
+profiles, agent execution, and terminal presentation separate.
 
-Add an explicit multi-turn lifecycle to `CodingAgent`:
+## Implemented foundation
 
-```rust
-pub enum AgentState {
-    Running,
-    AwaitingUser,
-}
+### Interactive agent lifecycle
 
-pub fn submit_user(
-    &mut self,
-    message: impl Into<String>,
-) -> Result<(), CodingAgentError>;
-```
+- `CodingAgent` accepts follow-up user messages after terminal responses.
+- Conversation, knowledge, trace, trajectory, and workspace authority survive
+  across prompts.
+- Model output supports genuine assistant-text streaming and cooperative
+  cancellation.
+- Action and capability start events are emitted before execution.
 
-The implementation must:
+### Terminal frontend
 
-- Accept another user message after a terminal assistant response.
-- Preserve the conversation, knowledge, trajectory, and workspace state.
-- Reject input while capability results are pending.
-- Reset only turn-local state.
-- Test valid multi-turn conversations and invalid state transitions.
+- `ReplBackend` is independent of reedline and rendering.
+- Natural-language prompts and `!` shell commands share the same semantic
+  world.
+- Multiline rails, wrapping, numbered prompts, activity rendering, piped input,
+  and a credential-free demo are implemented.
+- The frontend always refreshes its prompt number from `backend.next_turn()`;
+  it does not predict backend state.
 
-## 2. Introduce a REPL backend
+### Canonical session history
 
-Separate terminal presentation from runtime behavior:
+- Each numbered event points to its parent and stores input, rendered output,
+  and one append-only `CodingAgentDelta`.
+- Named sessions are branch-head pointers into the event graph.
+- `%history` and `%show` walk the active branch lineage.
+- Restoration starts at the nearest sparse snapshot checkpoint and replays
+  later deltas.
+- Manual shell actions append a model-visible user-context message containing
+  the canonical command and authoritative result.
+- `%diff` executes transiently and never records or consumes a numbered turn.
 
-```rust
-trait ReplBackend {
-    fn submit(
-        &mut self,
-        input: ReplInput,
-        emit: &mut dyn FnMut(ReplOutput),
-    ) -> Result<BackendAction, BackendError>;
+### Context and branch transparency
 
-    fn cancel(&mut self) -> Result<(), BackendError>;
-}
-```
+- `%context` prints the next request prefix: system prompt, selected messages,
+  tool definitions, exact action contract, constraint mode, and approximate
+  token count.
+- `%fork` and `%switch` explicitly report `workspace shared`.
+- CBOR persistence is opt-in and replaced atomically.
 
-Implement `AnsiAgentBackend<M>` around `CodingAgent<M>`:
+## Remaining work
 
-- For text input, append the user message and call `step()` until completion.
-- For shell input, execute through the session's Bash capability.
-- Initially implement `%help`, `%context`, `%diff`, and `%quit`.
-- Leave session commands unsupported until session persistence exists.
+### Incremental subprocess output
 
-## 3. Expose runtime activity
+Action-start events already prevent long commands from appearing idle. The
+next step is extending the world/event boundary with bounded stdout and stderr
+chunks while retaining the final authoritative `CommandFinished` observation.
 
-Add an event sink around agent execution for:
+Acceptance criteria:
 
-- Model retries and status changes.
-- Capability invocations.
-- Command output.
-- File edits.
-- Capability failures.
-- Final assistant messages.
+- output chunks render while the child is running;
+- stdout and stderr limits remain enforced;
+- cancellation and timeout still kill the process group;
+- the final observation reconstructs the complete bounded result;
+- replay uses recorded output without rerunning the command.
 
-Map these events to the existing `ReplOutput` variants. Events should remain transient so the conversation and trajectory stay authoritative.
+### Isolated workspace forks
 
-Initially render completed responses with `AssistantText`; do not simulate streaming.
+Context branches intentionally share the current directory. Add isolation only
+as an explicit operation backed by a Git worktree.
 
-## 4. Add `ansi repl`
+Acceptance criteria:
 
-Extract the provider configuration shared with `ansi run` and introduce:
+- ordinary `%fork` remains fast and context-only;
+- isolated forks report their worktree path and branch;
+- switching contexts switches the associated workspace authority safely;
+- deletion is explicit and refuses dirty worktrees unless forced.
 
-```text
-ansi repl \
-  --base-url ... \
-  --model ... \
-  --bearer-token-env ...
-```
+### Content-addressed session payloads
 
-The command must:
+The current event log removes cumulative snapshot-per-turn duplication and
+uses sparse checkpoints. A later store version can move large repeated values
+such as file snapshots, contracts, and rendered output into digest-addressed
+objects.
 
-- Create one `HarnessSession`.
-- Lazily create the agent after the first prompt.
-- Preserve the agent across subsequent prompts.
-- Display the workspace, profile, and model in the header.
-- Enforce a per-submission turn limit.
-- Recover from nonfatal model and capability errors.
-- Exit cleanly on Ctrl-D and `%quit`.
+Acceptance criteria:
 
-Keep `examples/repl_demo.rs` as a credential-free visual fixture.
+- events refer to immutable payload digests;
+- repeated file contents and contracts are stored once;
+- branch creation writes only a head pointer;
+- checkpoints remain optional acceleration data;
+- reachability-based garbage collection is explicit and recoverable;
+- store migrations are versioned and tested.
 
-## 5. Add model streaming
+### Editable context assembly
 
-Extend the model interface with an event sink while still returning a complete, validated message:
+`%context` is read-only. A future context policy should make message selection
+and exclusions inspectable and editable without mutating the canonical event
+history.
 
-```rust
-fn generate_message(
-    &self,
-    // Existing generation arguments.
-    sink: &mut dyn ModelEventSink,
-) -> Result<ConversationModelOutput, ModelError>;
-```
+Acceptance criteria:
 
-Implement streaming in the OpenAI-compatible adapter, including:
+- the exact selected event/message set is visible;
+- exclusions are separate policy events rather than destructive deletion;
+- token estimates distinguish system, conversation, and tool-schema costs;
+- the sent provider request can be exported for debugging.
 
-- Incremental assistant text.
-- Fragmented capability calls and JSON arguments.
-- Usage and completion metadata.
-- Interrupted and malformed response handling.
-- Response limits, timeouts, and cancellation.
+## Delivery order
 
-Only genuine streamed text should produce `ReplOutput::AssistantDelta`.
+1. Dogfood the current interpreter and collect real failure cases.
+2. Add incremental subprocess output.
+3. Add context selection/editing only when concrete context pressure appears.
+4. Add isolated Git-worktree forks when branch sharing becomes limiting.
+5. Introduce a content-addressed store if durable-session measurements justify
+   the added storage complexity.
 
-## 6. Add the remaining REPL features
-
-After the core loop and streaming are stable, implement:
-
-- `%history` and `%show`.
-- Persisted sessions.
-- `%sessions` and `%switch`.
-- `%fork`.
-- Cancellation of an active model request.
-- Context and usage reporting.
-
-## Delivery sequence
-
-1. Interactive `CodingAgent`.
-2. Model-backed REPL and CLI.
-3. Capability activity rendering.
-4. Model streaming and cancellation.
-5. Session persistence and remaining magic commands.
-6. Documentation and end-to-end tests.
-
-## Acceptance criteria
-
-- Consecutive prompts share conversation and workspace state.
-- Capability activity appears before the final assistant response.
-- Model and capability failures do not corrupt the active session.
-- Real streaming renders incrementally and reconstructs a valid final message.
-- Shell input uses the same capability and workspace boundaries as agent actions.
-- The current prompt layout, multiline rails, spacing, and wrapping behavior remain intact.
+Do not add more magic commands or a full-screen TUI before the numbered event
+model proves stable under sustained use.

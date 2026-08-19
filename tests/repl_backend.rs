@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 
 use ansi::Harness;
-use ansi::provider::conversation::{AssistantMessage, Conversation, ToolCall};
+use ansi::provider::conversation::{AssistantMessage, Conversation, ConversationMessage, ToolCall};
 use ansi::provider::model::{
     ConversationModel, ConversationModelOutput, ModelError, ModelEvent, ModelEventSink,
     ModelToolDefinition,
@@ -165,6 +165,69 @@ fn backend_renders_capability_activity_before_the_terminal_message() {
 }
 
 #[test]
+fn manual_shell_activity_enters_the_next_model_context() {
+    let root = TempDir::new().unwrap();
+    let model = ScriptedModel::new(vec![AssistantMessage::text("I see it.")]);
+    let mut backend = backend(&root, model);
+
+    backend
+        .submit(
+            ReplInput::Shell("printf 'failure details'".to_owned()),
+            &mut |_event| {},
+        )
+        .unwrap();
+
+    let [ConversationMessage::User(shell_context)] = backend.agent().conversation().messages()
+    else {
+        panic!("manual shell should append one user-role context message");
+    };
+    assert!(
+        shell_context
+            .content()
+            .contains("$ printf 'failure details'")
+    );
+    assert!(shell_context.content().contains("failure details"));
+
+    backend
+        .submit(
+            ReplInput::Text("Fix that failure".to_owned()),
+            &mut |_event| {},
+        )
+        .unwrap();
+
+    let messages = backend.agent().conversation().messages();
+    assert_eq!(messages.len(), 3);
+    let ConversationMessage::User(follow_up) = &messages[1] else {
+        panic!("the explicit follow-up should remain a user message");
+    };
+    assert_eq!(follow_up.content(), "Fix that failure");
+}
+
+#[test]
+fn action_start_is_emitted_before_the_command_executes() {
+    let root = TempDir::new().unwrap();
+    let marker = root.path().join("started-after-event");
+    let model = ScriptedModel::new(Vec::new());
+    let mut backend = backend(&root, model);
+    let mut saw_start = false;
+
+    backend
+        .submit(
+            ReplInput::Shell("printf ready > started-after-event".to_owned()),
+            &mut |event| {
+                if let ReplOutput::ShellCommand(_) = event {
+                    assert!(!marker.exists());
+                    saw_start = true;
+                }
+            },
+        )
+        .unwrap();
+
+    assert!(saw_start);
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "ready");
+}
+
+#[test]
 fn backend_does_not_duplicate_genuinely_streamed_text() {
     let root = TempDir::new().unwrap();
     let model = ScriptedModel::streaming(AssistantMessage::text("streamed"));
@@ -210,6 +273,57 @@ fn history_and_show_use_recorded_repl_turns() {
 }
 
 #[test]
+fn diff_is_transient_and_does_not_consume_a_numbered_turn() {
+    let root = TempDir::new().unwrap();
+    let model = ScriptedModel::new(Vec::new());
+    let mut backend = backend(&root, model);
+    let conversation = backend.agent().conversation().clone();
+
+    backend
+        .submit(ReplInput::Magic(MagicCommand::Diff), &mut |_event| {})
+        .unwrap();
+
+    assert_eq!(backend.next_turn(), 1);
+    assert_eq!(backend.agent().conversation(), &conversation);
+    let mut output = Vec::new();
+    backend
+        .submit(ReplInput::Magic(MagicCommand::History), &mut |event| {
+            output.push(event)
+        })
+        .unwrap();
+    assert_eq!(
+        output,
+        vec![ReplOutput::Notice("no submitted turns".to_owned())]
+    );
+}
+
+#[test]
+fn context_renders_the_next_provider_request_prefix() {
+    let root = TempDir::new().unwrap();
+    let model = ScriptedModel::new(Vec::new());
+    let mut backend = backend(&root, model);
+    let mut output = Vec::new();
+    let snapshot = backend.agent().snapshot();
+
+    backend
+        .submit(ReplInput::Magic(MagicCommand::Context), &mut |event| {
+            output.push(event)
+        })
+        .unwrap();
+
+    let [ReplOutput::Notice(context)] = output.as_slice() else {
+        panic!("context should render one notice");
+    };
+    assert!(context.contains("system prompt:"));
+    assert!(context.contains("messages:"));
+    assert!(context.contains("tool definitions:"));
+    assert!(context.contains("action contract:"));
+    assert!(context.contains("estimated input tokens:"));
+    assert_eq!(backend.next_turn(), 1);
+    assert_eq!(backend.agent().snapshot(), snapshot);
+}
+
+#[test]
 fn fork_and_switch_restore_named_conversation_snapshots() {
     let root = TempDir::new().unwrap();
     let initial = agent(
@@ -242,6 +356,9 @@ fn fork_and_switch_restore_named_conversation_snapshots() {
         })
         .unwrap();
     assert_eq!(action, BackendAction::SessionChanged("fork-1".to_owned()));
+    assert!(output.contains(&ReplOutput::Notice(
+        "forked context from turn 1 as fork-1 · workspace shared".to_owned()
+    )));
     backend
         .submit(ReplInput::Text("fork prompt".to_owned()), &mut |event| {
             output.push(event)
@@ -298,6 +415,59 @@ fn explicit_session_store_restores_history_and_conversation() {
         })
         .unwrap();
     assert_eq!(output, vec![ReplOutput::AssistantText("second".to_owned())]);
+}
+
+#[test]
+fn session_store_replays_manual_action_deltas_after_a_checkpoint() {
+    let root = TempDir::new().unwrap();
+    let store = root.path().join("state/session-events.cbor");
+    let initial = agent(
+        root.path(),
+        ScriptedModel::new(vec![
+            AssistantMessage::text("first"),
+            AssistantMessage::text("second"),
+        ]),
+    );
+    let mut backend = AnsiAgentBackend::new(initial, NonZeroUsize::new(10).unwrap())
+        .with_session_store(&store)
+        .unwrap();
+    backend
+        .submit(ReplInput::Text("one".to_owned()), &mut |_event| {})
+        .unwrap();
+    backend
+        .submit(ReplInput::Text("two".to_owned()), &mut |_event| {})
+        .unwrap();
+    backend
+        .submit(
+            ReplInput::Shell("printf 'manual result'".to_owned()),
+            &mut |_event| {},
+        )
+        .unwrap();
+    drop(backend);
+
+    let resumed = agent(
+        root.path(),
+        ScriptedModel::new(vec![AssistantMessage::text("continued")]),
+    );
+    let mut backend = AnsiAgentBackend::new(resumed, NonZeroUsize::new(10).unwrap())
+        .with_session_store(&store)
+        .unwrap();
+
+    assert_eq!(backend.next_turn(), 4);
+    assert_eq!(backend.agent().conversation().messages().len(), 5);
+    let ConversationMessage::User(shell_context) = &backend.agent().conversation().messages()[4]
+    else {
+        panic!("the replayed manual action should remain model-visible");
+    };
+    assert!(shell_context.content().contains("manual result"));
+
+    backend
+        .submit(
+            ReplInput::Text("continue from that".to_owned()),
+            &mut |_event| {},
+        )
+        .unwrap();
+    assert_eq!(backend.agent().conversation().messages().len(), 7);
 }
 
 #[test]

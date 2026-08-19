@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-//! A conversation-first coding agent with model-facing tool profiles.
+//! An interactive interpreter for coding agents with knowledge-derived actions.
 
 use std::env;
 use std::error::Error;
@@ -42,7 +42,7 @@ pub mod world;
 #[command(
     name = "ansi",
     version,
-    about = "Runs the conversation-first coding agent"
+    about = "Interprets interactive or one-shot coding-agent sessions"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -402,15 +402,12 @@ fn repl(args: ReplArgs, harness: Harness) -> Result<u8, CliError> {
                         message: error.to_string(),
                     });
                 }
-                if let Some(turn) = turn {
-                    session.set_next_turn(turn.saturating_add(1));
-                }
+                session.set_next_turn(backend.next_turn());
                 match action {
                     Ok(BackendAction::Continue) => {}
                     Ok(BackendAction::Quit) => break,
                     Ok(BackendAction::SessionChanged(name)) => {
                         session.set_session_name(name);
-                        session.set_next_turn(backend.next_turn());
                     }
                     Err(error) => output
                         .render(&ReplOutput::Error(error.to_string()))
