@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 
+use harness::action::Action;
 use harness::coding_agent::{
     CodingAgent, CodingAgentError, CodingStepOutcome, CodingTraceEvent, RecoveryConfig,
 };
@@ -10,6 +11,7 @@ use harness::conversation::{
 };
 use harness::model::{ConversationModel, ConversationModelOutput, ModelError, ModelToolDefinition};
 use harness::model_profile::{ModelProfile, pi};
+use harness::observation::Observation;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -176,6 +178,17 @@ fn bash_observation_rescans_files_created_during_the_call() {
         std::fs::read_to_string(workspace.path().join("made.txt")).unwrap(),
         "created"
     );
+    let turn = &agent.trajectory().turns()[0];
+    assert!(matches!(turn.actions.as_slice(), [Action::Bash(_)]));
+    assert!(
+        turn.observations
+            .iter()
+            .any(|observation| matches!(observation, Observation::CommandFinished(_)))
+    );
+    assert!(matches!(
+        turn.observations.last(),
+        Some(Observation::WorkspaceObserved(_))
+    ));
 }
 
 #[test]

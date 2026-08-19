@@ -30,6 +30,8 @@ use crate::surface::lowering::{LoweredInvocation, lower_invocation, render_obser
 use crate::tool::{ToolErrorCode, ToolExecutor, ToolInvocation, ToolResult};
 use crate::world::{World, WorldError};
 
+use super::trajectory::{Trajectory, TurnTrace};
+
 const TEXT_CALL_ID_PREFIX: &str = "presentation_text_";
 
 const DEFAULT_MODEL_ATTEMPTS: usize = 3;
@@ -233,6 +235,9 @@ pub struct CodingAgent<M, T = FilesystemCodingTools> {
     knowledge: KnowledgeState,
     recovery: RecoveryConfig,
     trace: Vec<CodingTraceEvent>,
+    trajectory: Trajectory,
+    turn_actions: Vec<Action>,
+    turn_observations: Vec<crate::observation::Observation>,
     turns: usize,
 }
 
@@ -297,6 +302,9 @@ where
             knowledge: KnowledgeState::new(),
             recovery: RecoveryConfig::default(),
             trace: Vec::new(),
+            trajectory: Trajectory::new(),
+            turn_actions: Vec::new(),
+            turn_observations: Vec::new(),
             turns: 0,
         })
     }
@@ -326,10 +334,13 @@ where
     /// Returns a fatal model error, bounded retry exhaustion, or an internal
     /// conversation invariant failure.
     pub fn step(&mut self) -> Result<CodingStepOutcome, CodingAgentError> {
+        self.turn_actions.clear();
+        self.turn_observations.clear();
         self.refresh_knowledge()?;
         self.turns = self.turns.saturating_add(1);
         let turn = self.turns;
         let before = self.conversation.cursor();
+        let contract = self.action_contract();
         let attempts = self.recovery.model_attempts_per_turn();
 
         let (attempt, usage, timing, tool_call_count) = loop {
@@ -409,15 +420,23 @@ where
         self.trace.push(CodingTraceEvent::AssistantAppended {
             turn,
             attempt,
-            before,
+            before: before.clone(),
             after: self.conversation.cursor(),
             message_index: assistant_message_index,
             tool_call_count,
             terminal,
-            usage,
-            timing,
+            usage: usage.clone(),
+            timing: timing.clone(),
         });
         if terminal {
+            self.record_turn(
+                turn,
+                before,
+                contract,
+                assistant_message_index,
+                usage,
+                timing,
+            );
             return Ok(CodingStepOutcome::Finished {
                 message_index: assistant_message_index,
             });
@@ -460,6 +479,14 @@ where
                 error_code,
             });
         }
+        self.record_turn(
+            turn,
+            before,
+            contract,
+            assistant_message_index,
+            usage,
+            timing,
+        );
         Ok(CodingStepOutcome::Continue {
             tool_results: tool_call_count,
             tool_errors,
@@ -488,6 +515,12 @@ where
     #[must_use]
     pub fn trace(&self) -> &[CodingTraceEvent] {
         &self.trace
+    }
+
+    /// Returns exact semantic contracts, actions, and observations by turn.
+    #[must_use]
+    pub const fn trajectory(&self) -> &Trajectory {
+        &self.trajectory
     }
 
     /// Returns the exact system prompt supplied separately to the model.
@@ -582,6 +615,7 @@ where
                         }
                         let refresh_after =
                             matches!(action, Action::Write(_) | Action::Edit(_) | Action::Bash(_));
+                        self.turn_actions.push(action.clone());
                         let observation = match self.tools.execute_action(action) {
                             Ok(observation) => observation,
                             Err(error) => {
@@ -589,10 +623,12 @@ where
                             }
                         };
                         self.knowledge.apply(&observation);
+                        self.turn_observations.push(observation.clone());
                         if refresh_after && let Ok(workspace) = self.tools.observe_world() {
-                            self.knowledge.apply(
-                                &crate::observation::Observation::WorkspaceObserved(workspace),
-                            );
+                            let ambient =
+                                crate::observation::Observation::WorkspaceObserved(workspace);
+                            self.knowledge.apply(&ambient);
+                            self.turn_observations.push(ambient);
                         }
                         render_observation(&observation, &self.knowledge)
                     }
@@ -602,6 +638,7 @@ where
                         for observation in &observations {
                             self.knowledge.apply(observation);
                         }
+                        self.turn_observations.extend(observations);
                         self.surface.encode_result(binding_index, outcome)
                     }
                     Err(error) => {
@@ -629,11 +666,33 @@ where
                     code: ToolErrorCode::Io,
                     message: error.to_string(),
                 })?;
-        self.knowledge
-            .apply(&crate::observation::Observation::WorkspaceObserved(
-                workspace,
-            ));
+        let ambient = crate::observation::Observation::WorkspaceObserved(workspace);
+        self.knowledge.apply(&ambient);
+        self.turn_observations.push(ambient);
         Ok(())
+    }
+
+    fn record_turn(
+        &mut self,
+        turn: usize,
+        conversation: ConversationCursor,
+        contract: ActionContract,
+        assistant_message_index: usize,
+        usage: Option<ModelUsage>,
+        timing: Option<ModelTiming>,
+    ) {
+        self.trajectory.push(TurnTrace {
+            turn,
+            conversation,
+            workspace_revision: contract.workspace_revision().cloned(),
+            contract,
+            surface: self.tool_definitions.clone(),
+            assistant_message_index,
+            actions: std::mem::take(&mut self.turn_actions),
+            observations: std::mem::take(&mut self.turn_observations),
+            usage,
+            timing,
+        });
     }
 }
 

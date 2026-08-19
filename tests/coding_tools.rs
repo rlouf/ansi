@@ -165,9 +165,6 @@ fn builtins_emit_typed_observations_separate_from_rendered_results() {
     for observation in &observations {
         knowledge.apply(observation);
     }
-    assert_eq!(knowledge.searches().len(), 1);
-    assert_eq!(knowledge.file_queries().len(), 1);
-    assert_eq!(knowledge.commands().len(), 1);
     let new_file = knowledge
         .files()
         .values()

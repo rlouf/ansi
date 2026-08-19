@@ -1,0 +1,59 @@
+//! Exact semantic turn records used for inspection and evaluation.
+
+use serde::{Deserialize, Serialize};
+
+use crate::action::Action;
+use crate::contract::ActionContract;
+use crate::conversation::ConversationCursor;
+use crate::model::{ModelTiming, ModelToolDefinition, ModelUsage};
+use crate::observation::Observation;
+use crate::refs::WorkspaceRevision;
+
+/// One model turn with the exact semantic domain and resulting world events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnTrace {
+    /// One-based runtime turn number.
+    pub turn: usize,
+    /// Exact conversation prefix supplied to the model.
+    pub conversation: ConversationCursor,
+    /// Workspace revision used to derive the contract.
+    pub workspace_revision: Option<WorkspaceRevision>,
+    /// Exact knowledge-derived semantic action domain.
+    pub contract: ActionContract,
+    /// Exact provider-visible structured definitions.
+    pub surface: Vec<ModelToolDefinition>,
+    /// Conversation index of the generated assistant message.
+    pub assistant_message_index: usize,
+    /// Canonical actions successfully lowered from this model turn.
+    pub actions: Vec<Action>,
+    /// Typed world observations produced by those actions and refreshes.
+    pub observations: Vec<Observation>,
+    /// Provider usage metadata when available.
+    pub usage: Option<ModelUsage>,
+    /// Provider timing metadata when available.
+    pub timing: Option<ModelTiming>,
+}
+
+/// Complete append-only semantic trajectory for one task.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trajectory {
+    turns: Vec<TurnTrace>,
+}
+
+impl Trajectory {
+    /// Creates an empty trajectory.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns exact semantic turn records.
+    #[must_use]
+    pub fn turns(&self) -> &[TurnTrace] {
+        &self.turns
+    }
+
+    pub(crate) fn push(&mut self, turn: TurnTrace) {
+        self.turns.push(turn);
+    }
+}
