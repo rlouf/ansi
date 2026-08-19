@@ -27,6 +27,7 @@ pub use crate::surface::compiler::{
 
 pub mod capability;
 pub mod provider;
+pub mod repl;
 pub mod runtime;
 pub mod semantic;
 pub mod surface;

@@ -66,6 +66,21 @@ Progress goes to stderr and the terminal assistant response goes to stdout.
 Exit code `0` means completion, `1` means an execution/configuration failure,
 and `2` means the turn budget expired.
 
+## Try the terminal REPL
+
+The `repl_demo` example connects the reedline frontend to a credential-free
+mock host. It demonstrates numbered natural-language turns, `!` shell input,
+typed `%` commands, streamed output, line editing, history, and multiline
+paste without running a model or executing a command:
+
+```bash
+cargo run --example repl_demo
+```
+
+The public `ansi::repl` module exposes only parsed input, control intents, and
+structured output rendering. The enclosing runtime remains responsible for
+execution, cancellation, session behavior, and advancing the next turn.
+
 ## Semantic runtime
 
 `FilesystemWorld` is the sole workspace authority for a built-in session. It
