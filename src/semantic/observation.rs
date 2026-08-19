@@ -151,6 +151,8 @@ pub struct CommandFinished {
     pub command: String,
     /// Process exit code when available.
     pub exit_code: Option<i32>,
+    /// Whether the process exceeded its configured deadline.
+    pub timed_out: bool,
     /// Bounded standard output.
     pub stdout: String,
     /// Bounded standard error.

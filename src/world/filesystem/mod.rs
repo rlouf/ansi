@@ -78,6 +78,36 @@ struct ToolFailure {
     message: String,
 }
 
+#[derive(Debug)]
+struct OperationResult {
+    outcome: ToolOutcome,
+    observation: Observation,
+    ambient_after: Option<WorkspaceObserved>,
+}
+
+impl OperationResult {
+    fn new(outcome: ToolOutcome, observation: Observation) -> Self {
+        Self {
+            outcome,
+            observation,
+            ambient_after: None,
+        }
+    }
+
+    fn with_ambient(mut self, ambient: WorkspaceObserved) -> Self {
+        self.ambient_after = Some(ambient);
+        self
+    }
+
+    fn into_tool_result(self) -> ToolResult {
+        let mut observations = vec![self.observation];
+        if let Some(ambient) = self.ambient_after {
+            observations.push(Observation::WorkspaceObserved(ambient));
+        }
+        ToolResult::observed(self.outcome, observations)
+    }
+}
+
 impl ToolFailure {
     fn new(code: ToolErrorCode, message: impl Into<String>) -> Self {
         Self {
@@ -129,7 +159,6 @@ pub struct FilesystemWorld {
     read_stamps: BTreeMap<PathBuf, blake3::Hash>,
     file_references: BTreeMap<PathBuf, FileRef>,
     next_file_id: u64,
-    pending_observations: Vec<Observation>,
 }
 
 /// Compatibility name for the packaged filesystem world.
@@ -296,7 +325,6 @@ impl FilesystemWorld {
             read_stamps: BTreeMap::new(),
             file_references: BTreeMap::new(),
             next_file_id: 1,
-            pending_observations: Vec::new(),
         })
     }
 
@@ -521,7 +549,7 @@ impl FilesystemWorld {
         ]
     }
 
-    fn read(&mut self, arguments: ReadArgs) -> Result<ToolOutcome, ToolFailure> {
+    fn read(&mut self, arguments: ReadArgs) -> Result<OperationResult, ToolFailure> {
         let relative = self.file_path(&arguments.file_path, false)?;
         let absolute = self.root.join(&relative);
         let metadata = self.file_metadata(&relative)?;
@@ -588,16 +616,18 @@ impl FilesystemWorld {
         let revision = blake3::hash(&bytes);
         self.read_stamps.insert(relative.clone(), revision);
         let file = self.file_reference(&relative);
-        self.pending_observations
-            .push(Observation::FileRead(FileRead {
-                file,
-                revision: Revision::new(revision.to_hex().to_string()),
-                contents: content.to_owned(),
-            }));
-        Ok(ToolOutcome::success(rendered))
+        let observation = Observation::FileRead(FileRead {
+            file,
+            revision: Revision::new(revision.to_hex().to_string()),
+            contents: content.to_owned(),
+        });
+        Ok(OperationResult::new(
+            ToolOutcome::success(rendered),
+            observation,
+        ))
     }
 
-    fn write(&mut self, arguments: WriteArgs) -> Result<ToolOutcome, ToolFailure> {
+    fn write(&mut self, arguments: WriteArgs) -> Result<OperationResult, ToolFailure> {
         if arguments.content.len() > MAX_WRITE_BYTES {
             return Err(ToolFailure::new(
                 ToolErrorCode::InputTooLarge,
@@ -646,26 +676,27 @@ impl FilesystemWorld {
         self.read_stamps.insert(relative.clone(), revision);
         let file = self.file_reference(&relative);
         let workspace = self.observe_workspace()?;
-        self.pending_observations
-            .push(Observation::WorkspaceObserved(workspace.clone()));
-        self.pending_observations
-            .push(Observation::FileWritten(FileWritten {
-                file,
-                previous_revision: expected_revision
-                    .map(|revision| Revision::new(revision.to_hex().to_string())),
-                revision: Revision::new(revision.to_hex().to_string()),
-                contents: arguments.content,
-                workspace_revision: workspace.workspace_revision,
-            }));
+        let observation = Observation::FileWritten(FileWritten {
+            file,
+            previous_revision: expected_revision
+                .map(|revision| Revision::new(revision.to_hex().to_string())),
+            revision: Revision::new(revision.to_hex().to_string()),
+            contents: arguments.content,
+            workspace_revision: workspace.workspace_revision.clone(),
+        });
         let verb = if existing.is_some() {
             "overwritten"
         } else {
             "created"
         };
-        Ok(ToolOutcome::success(format!(
-            "File {verb} successfully at: {}",
-            absolute.display()
-        )))
+        Ok(OperationResult::new(
+            ToolOutcome::success(format!(
+                "File {verb} successfully at: {}",
+                absolute.display()
+            )),
+            observation,
+        )
+        .with_ambient(workspace))
     }
 
     fn edit_exact(
@@ -673,7 +704,7 @@ impl FilesystemWorld {
         file_path: String,
         edits: Vec<ExactEdit>,
         replace_all: bool,
-    ) -> Result<ToolOutcome, ToolFailure> {
+    ) -> Result<OperationResult, ToolFailure> {
         if edits.is_empty() {
             return Err(ToolFailure::new(
                 ToolErrorCode::InvalidArguments,
@@ -790,25 +821,26 @@ impl FilesystemWorld {
         self.read_stamps.insert(relative.clone(), revision);
         let file = self.file_reference(&relative);
         let workspace = self.observe_workspace()?;
-        self.pending_observations
-            .push(Observation::WorkspaceObserved(workspace.clone()));
-        self.pending_observations
-            .push(Observation::EditApplied(EditApplied {
-                file,
-                previous_revision: Revision::new(expected.to_hex().to_string()),
-                revision: Revision::new(revision.to_hex().to_string()),
-                contents: replacement,
-                workspace_revision: workspace.workspace_revision,
-            }));
+        let observation = Observation::EditApplied(EditApplied {
+            file,
+            previous_revision: Revision::new(expected.to_hex().to_string()),
+            revision: Revision::new(revision.to_hex().to_string()),
+            contents: replacement,
+            workspace_revision: workspace.workspace_revision.clone(),
+        });
         let replacements = spans.len();
-        Ok(ToolOutcome::success(format!(
-            "Updated {} ({replacements} replacement{}).",
-            absolute.display(),
-            if replacements == 1 { "" } else { "s" }
-        )))
+        Ok(OperationResult::new(
+            ToolOutcome::success(format!(
+                "Updated {} ({replacements} replacement{}).",
+                absolute.display(),
+                if replacements == 1 { "" } else { "s" }
+            )),
+            observation,
+        )
+        .with_ambient(workspace))
     }
 
-    fn glob(&mut self, arguments: GlobArgs) -> Result<ToolOutcome, ToolFailure> {
+    fn glob(&mut self, arguments: GlobArgs) -> Result<OperationResult, ToolFailure> {
         if arguments.pattern.is_empty() {
             return Err(ToolFailure::new(
                 ToolErrorCode::InvalidArguments,
@@ -847,27 +879,28 @@ impl FilesystemWorld {
             .map(|path| self.file_reference(path))
             .collect();
         let workspace_revision = self.workspace_revision()?;
-        self.pending_observations
-            .push(Observation::FilesFound(FilesFound {
-                pattern: arguments.pattern.clone(),
-                files: file_references,
-                workspace_revision,
-            }));
-        if matches.is_empty() {
-            return Ok(ToolOutcome::success("No files found."));
-        }
-        let mut output = matches
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if truncated {
-            output.push_str("\n[Results truncated at 100 paths. Narrow pattern or path].");
-        }
-        Ok(ToolOutcome::success(output))
+        let observation = Observation::FilesFound(FilesFound {
+            pattern: arguments.pattern.clone(),
+            files: file_references,
+            workspace_revision,
+        });
+        let outcome = if matches.is_empty() {
+            ToolOutcome::success("No files found.")
+        } else {
+            let mut output = matches
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if truncated {
+                output.push_str("\n[Results truncated at 100 paths. Narrow pattern or path].");
+            }
+            ToolOutcome::success(output)
+        };
+        Ok(OperationResult::new(outcome, observation))
     }
 
-    fn grep(&mut self, arguments: GrepArgs) -> Result<ToolOutcome, ToolFailure> {
+    fn grep(&mut self, arguments: GrepArgs) -> Result<OperationResult, ToolFailure> {
         if arguments.pattern.is_empty() {
             return Err(ToolFailure::new(
                 ToolErrorCode::InvalidArguments,
@@ -962,35 +995,36 @@ impl FilesystemWorld {
         }
 
         let workspace_revision = self.workspace_revision()?;
-        self.pending_observations
-            .push(Observation::SearchCompleted(SearchCompleted {
-                query: arguments.pattern.clone(),
-                matches: semantic_matches,
-                workspace_revision,
-            }));
-        if entries.is_empty() {
-            return Ok(ToolOutcome::success("No matches found."));
-        }
-        let offset = arguments.offset.unwrap_or(0).min(entries.len());
-        let requested = arguments.head_limit.unwrap_or(DEFAULT_GREP_RESULTS);
-        let end = if requested == 0 {
-            entries.len()
+        let observation = Observation::SearchCompleted(SearchCompleted {
+            query: arguments.pattern.clone(),
+            matches: semantic_matches,
+            workspace_revision,
+        });
+        let outcome = if entries.is_empty() {
+            ToolOutcome::success("No matches found.")
         } else {
-            offset.saturating_add(requested).min(entries.len())
+            let offset = arguments.offset.unwrap_or(0).min(entries.len());
+            let requested = arguments.head_limit.unwrap_or(DEFAULT_GREP_RESULTS);
+            let end = if requested == 0 {
+                entries.len()
+            } else {
+                offset.saturating_add(requested).min(entries.len())
+            };
+            let has_more_entries = end < entries.len();
+            let joined = entries[offset..end].join("\n");
+            let (mut output, char_truncated) = bound_chars(&joined, MAX_GREP_OUTPUT_CHARS);
+            if has_more_entries || char_truncated {
+                output.push_str(&format!(
+                    "\n[Results truncated. Continue with offset={} or narrow the search].",
+                    end
+                ));
+            }
+            ToolOutcome::success(output)
         };
-        let has_more_entries = end < entries.len();
-        let joined = entries[offset..end].join("\n");
-        let (mut output, char_truncated) = bound_chars(&joined, MAX_GREP_OUTPUT_CHARS);
-        if has_more_entries || char_truncated {
-            output.push_str(&format!(
-                "\n[Results truncated. Continue with offset={} or narrow the search].",
-                end
-            ));
-        }
-        Ok(ToolOutcome::success(output))
+        Ok(OperationResult::new(outcome, observation))
     }
 
-    fn bash(&mut self, arguments: BashArgs) -> Result<ToolOutcome, ToolFailure> {
+    fn bash(&mut self, arguments: BashArgs) -> Result<OperationResult, ToolFailure> {
         if arguments.command.trim().is_empty() {
             return Err(ToolFailure::new(
                 ToolErrorCode::InvalidArguments,
@@ -1054,20 +1088,20 @@ impl FilesystemWorld {
         let duration = started.elapsed();
         let rendered = render_bash_result(&stdout, &stderr, status, duration, timed_out);
         let workspace = self.observe_workspace()?;
-        self.pending_observations
-            .push(Observation::CommandFinished(CommandFinished {
-                command: arguments.command,
-                exit_code: status.code(),
-                stdout: String::from_utf8_lossy(&stdout.bytes).into_owned(),
-                stderr: String::from_utf8_lossy(&stderr.bytes).into_owned(),
-                workspace_revision: workspace.workspace_revision.clone(),
-            }));
-        self.pending_observations
-            .push(Observation::WorkspaceObserved(workspace));
-        if timed_out {
-            return Err(ToolFailure::new(ToolErrorCode::Timeout, rendered));
-        }
-        Ok(ToolOutcome::success(rendered))
+        let observation = Observation::CommandFinished(CommandFinished {
+            command: arguments.command,
+            exit_code: status.code(),
+            timed_out,
+            stdout: String::from_utf8_lossy(&stdout.bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr.bytes).into_owned(),
+            workspace_revision: workspace.workspace_revision.clone(),
+        });
+        let outcome = if timed_out {
+            ToolOutcome::error(ToolErrorCode::Timeout, rendered)
+        } else {
+            ToolOutcome::success(rendered)
+        };
+        Ok(OperationResult::new(outcome, observation).with_ambient(workspace))
     }
 
     fn verify_root(&self) -> Result<(), ToolFailure> {
@@ -1382,14 +1416,7 @@ impl FilesystemWorld {
 }
 
 impl CanonicalToolExecutor for FilesystemWorld {
-    fn observe(&mut self) -> Result<Vec<Observation>, ToolOutcome> {
-        self.observe_workspace()
-            .map(|workspace| vec![Observation::WorkspaceObserved(workspace)])
-            .map_err(ToolFailure::into_outcome)
-    }
-
     fn execute(&mut self, invocation: ToolInvocation) -> ToolResult {
-        self.pending_observations.clear();
         let (tool, arguments) = invocation.into_parts();
         let result = match tool.as_str() {
             FS_READ_TOOL_ID => parse_canonical::<CanonicalReadArgs>(arguments, tool.as_str())
@@ -1461,8 +1488,10 @@ impl CanonicalToolExecutor for FilesystemWorld {
                 format!("unsupported internal tool {name}"),
             )),
         };
-        let outcome = result.unwrap_or_else(ToolFailure::into_outcome);
-        ToolResult::observed(outcome, std::mem::take(&mut self.pending_observations))
+        match result {
+            Ok(operation) => operation.into_tool_result(),
+            Err(failure) => ToolResult::opaque(failure.into_outcome()),
+        }
     }
 }
 
@@ -1473,7 +1502,6 @@ impl World for FilesystemWorld {
     }
 
     fn execute(&mut self, action: Action) -> Result<Observation, WorldError> {
-        self.pending_observations.clear();
         let attempted = action.clone();
         let result = match action {
             Action::Read(read) => self.path_for_reference(read.file).and_then(|path| {
@@ -1549,10 +1577,7 @@ impl World for FilesystemWorld {
         };
 
         match result {
-            Ok(_rendering) => std::mem::take(&mut self.pending_observations)
-                .into_iter()
-                .find(|observation| !matches!(observation, Observation::WorkspaceObserved(_)))
-                .ok_or_else(|| WorldError::new("world action produced no semantic observation")),
+            Ok(operation) => Ok(operation.observation),
             Err(failure) => {
                 let current_revision = self.current_revision_for_action(&attempted);
                 let workspace_revision = self

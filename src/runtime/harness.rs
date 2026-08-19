@@ -517,13 +517,6 @@ pub struct SessionTools {
 }
 
 impl ToolExecutor for SessionTools {
-    fn observe(&mut self) -> Result<Vec<crate::observation::Observation>, ToolOutcome> {
-        self.world
-            .observe()
-            .map(|workspace| vec![Observation::WorkspaceObserved(workspace)])
-            .map_err(|error| ToolOutcome::error(ToolErrorCode::Io, error.to_string()))
-    }
-
     fn execute(&mut self, invocation: ToolInvocation) -> ToolResult {
         self.router.execute(invocation)
     }

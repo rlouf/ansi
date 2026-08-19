@@ -330,13 +330,6 @@ impl From<std::io::Error> for ToolSetupError {
 
 /// Executes canonical invocations for one provider during one session.
 pub trait ToolExecutor {
-    /// Observes ambient state contributed by this executor before a model turn.
-    ///
-    /// Custom executors are non-observing unless they override this method.
-    fn observe(&mut self) -> Result<Vec<Observation>, ToolOutcome> {
-        Ok(Vec::new())
-    }
-
     /// Executes one invocation whose identity belongs to this executor.
     fn execute(&mut self, invocation: ToolInvocation) -> ToolResult;
 }

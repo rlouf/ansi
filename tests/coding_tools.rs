@@ -10,6 +10,7 @@ use harness::model_profile::{claude, pi};
 use harness::observation::Observation;
 use harness::presentation::{StructuredTool, ToolPresentation};
 use harness::tool::ToolExecutor;
+use harness::world::World;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -64,7 +65,9 @@ fn builtins_emit_typed_observations_separate_from_rendered_results() {
     let mut tools = FilesystemCodingTools::new(workspace.path()).unwrap();
     let mut knowledge = KnowledgeState::new();
 
-    let ambient = ToolExecutor::observe(&mut tools).unwrap();
+    let ambient = vec![Observation::WorkspaceObserved(
+        World::observe(&mut tools).unwrap(),
+    )];
     assert!(matches!(
         ambient.as_slice(),
         [Observation::WorkspaceObserved(_)]
@@ -97,8 +100,8 @@ fn builtins_emit_typed_observations_separate_from_rendered_results() {
     assert!(matches!(
         observations.as_slice(),
         [
-            Observation::WorkspaceObserved(_),
-            Observation::EditApplied(_)
+            Observation::EditApplied(_),
+            Observation::WorkspaceObserved(_)
         ]
     ));
     for observation in &observations {
@@ -138,8 +141,8 @@ fn builtins_emit_typed_observations_separate_from_rendered_results() {
     assert!(matches!(
         observations.as_slice(),
         [
-            Observation::WorkspaceObserved(_),
-            Observation::FileWritten(_)
+            Observation::FileWritten(_),
+            Observation::WorkspaceObserved(_)
         ]
     ));
     for observation in &observations {
