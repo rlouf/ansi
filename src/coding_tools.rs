@@ -25,9 +25,14 @@ use tempfile::NamedTempFile;
 use wait_timeout::ChildExt;
 
 use crate::model::ModelToolDefinition;
+use crate::observation::{
+    CommandFinished, EditApplied, FileRead, FileWritten, FilesFound, Observation, ObservedFile,
+    SearchCompleted, SearchMatch, WorkspaceObserved,
+};
+use crate::refs::{FileId, FileRef, Revision, WorkspaceRevision};
 use crate::tool::{
     SessionContext, ToolContract, ToolExecutor as CanonicalToolExecutor, ToolId, ToolInvocation,
-    ToolOutcome, ToolProvider as CanonicalToolProvider, ToolSetupError,
+    ToolOutcome, ToolProvider as CanonicalToolProvider, ToolResult, ToolSetupError,
 };
 
 pub use crate::presentation::ToolExecution;
@@ -79,8 +84,8 @@ impl ToolFailure {
         }
     }
 
-    fn into_execution(self) -> ToolExecution {
-        ToolExecution::error(self.code, self.message)
+    fn into_outcome(self) -> ToolOutcome {
+        ToolOutcome::error(self.code, self.message)
     }
 }
 
@@ -120,6 +125,9 @@ pub struct FilesystemCodingTools {
     root: PathBuf,
     root_identity: RootIdentity,
     read_stamps: BTreeMap<PathBuf, blake3::Hash>,
+    file_references: BTreeMap<PathBuf, FileRef>,
+    next_file_id: u64,
+    pending_observations: Vec<Observation>,
 }
 
 /// Workspace-independent provider of the canonical filesystem/process tools.
@@ -274,6 +282,9 @@ impl FilesystemCodingTools {
             root,
             root_identity: RootIdentity::capture(&metadata),
             read_stamps: BTreeMap::new(),
+            file_references: BTreeMap::new(),
+            next_file_id: 1,
+            pending_observations: Vec::new(),
         })
     }
 
@@ -281,6 +292,48 @@ impl FilesystemCodingTools {
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    fn file_reference(&mut self, relative: &Path) -> FileRef {
+        if let Some(reference) = self.file_references.get(relative) {
+            return *reference;
+        }
+        let reference = FileRef::new(FileId::new(self.next_file_id));
+        self.next_file_id = self.next_file_id.saturating_add(1);
+        self.file_references
+            .insert(relative.to_path_buf(), reference);
+        reference
+    }
+
+    fn observe_workspace(&mut self) -> Result<WorkspaceObserved, ToolFailure> {
+        self.verify_root()?;
+        let mut paths = self.walk_files(Path::new(""))?;
+        paths.sort();
+        let mut hasher = blake3::Hasher::new();
+        let mut files = Vec::with_capacity(paths.len());
+        for relative in paths {
+            let absolute = self.root.join(&relative);
+            let bytes = fs::read(&absolute).map_err(|error| self.io_failure(&absolute, error))?;
+            let revision = blake3::hash(&bytes);
+            let path_bytes = relative.as_os_str().as_encoded_bytes();
+            hasher.update(&(path_bytes.len() as u64).to_le_bytes());
+            hasher.update(path_bytes);
+            hasher.update(revision.as_bytes());
+            files.push(ObservedFile {
+                file: self.file_reference(&relative),
+                path: relative,
+                revision: Revision::new(revision.to_hex().to_string()),
+            });
+        }
+        Ok(WorkspaceObserved {
+            files,
+            tests: Vec::new(),
+            workspace_revision: WorkspaceRevision::new(hasher.finalize().to_hex().to_string()),
+        })
+    }
+
+    fn workspace_revision(&mut self) -> Result<WorkspaceRevision, ToolFailure> {
+        Ok(self.observe_workspace()?.workspace_revision)
     }
 
     /// Returns the six provider definitions used by the Claude Code profile.
@@ -456,7 +509,7 @@ impl FilesystemCodingTools {
         ]
     }
 
-    fn read(&mut self, arguments: ReadArgs) -> Result<ToolExecution, ToolFailure> {
+    fn read(&mut self, arguments: ReadArgs) -> Result<ToolOutcome, ToolFailure> {
         let relative = self.file_path(&arguments.file_path, false)?;
         let absolute = self.root.join(&relative);
         let metadata = self.file_metadata(&relative)?;
@@ -520,11 +573,19 @@ impl FilesystemCodingTools {
         } else {
             rendered
         };
-        self.read_stamps.insert(relative, blake3::hash(&bytes));
-        Ok(ToolExecution::success(rendered))
+        let revision = blake3::hash(&bytes);
+        self.read_stamps.insert(relative.clone(), revision);
+        let file = self.file_reference(&relative);
+        self.pending_observations
+            .push(Observation::FileRead(FileRead {
+                file,
+                revision: Revision::new(revision.to_hex().to_string()),
+                contents: content.to_owned(),
+            }));
+        Ok(ToolOutcome::success(rendered))
     }
 
-    fn write(&mut self, arguments: WriteArgs) -> Result<ToolExecution, ToolFailure> {
+    fn write(&mut self, arguments: WriteArgs) -> Result<ToolOutcome, ToolFailure> {
         if arguments.content.len() > MAX_WRITE_BYTES {
             return Err(ToolFailure::new(
                 ToolErrorCode::InputTooLarge,
@@ -569,14 +630,27 @@ impl FilesystemCodingTools {
             existing.is_none(),
             expected_revision,
         )?;
-        self.read_stamps
-            .insert(relative, blake3::hash(arguments.content.as_bytes()));
+        let revision = blake3::hash(arguments.content.as_bytes());
+        self.read_stamps.insert(relative.clone(), revision);
+        let file = self.file_reference(&relative);
+        let workspace = self.observe_workspace()?;
+        self.pending_observations
+            .push(Observation::WorkspaceObserved(workspace.clone()));
+        self.pending_observations
+            .push(Observation::FileWritten(FileWritten {
+                file,
+                previous_revision: expected_revision
+                    .map(|revision| Revision::new(revision.to_hex().to_string())),
+                revision: Revision::new(revision.to_hex().to_string()),
+                contents: arguments.content,
+                workspace_revision: workspace.workspace_revision,
+            }));
         let verb = if existing.is_some() {
             "overwritten"
         } else {
             "created"
         };
-        Ok(ToolExecution::success(format!(
+        Ok(ToolOutcome::success(format!(
             "File {verb} successfully at: {}",
             absolute.display()
         )))
@@ -587,7 +661,7 @@ impl FilesystemCodingTools {
         file_path: String,
         edits: Vec<ExactEdit>,
         replace_all: bool,
-    ) -> Result<ToolExecution, ToolFailure> {
+    ) -> Result<ToolOutcome, ToolFailure> {
         if edits.is_empty() {
             return Err(ToolFailure::new(
                 ToolErrorCode::InvalidArguments,
@@ -700,17 +774,29 @@ impl FilesystemCodingTools {
             false,
             Some(expected),
         )?;
-        self.read_stamps
-            .insert(relative, blake3::hash(replacement.as_bytes()));
+        let revision = blake3::hash(replacement.as_bytes());
+        self.read_stamps.insert(relative.clone(), revision);
+        let file = self.file_reference(&relative);
+        let workspace = self.observe_workspace()?;
+        self.pending_observations
+            .push(Observation::WorkspaceObserved(workspace.clone()));
+        self.pending_observations
+            .push(Observation::EditApplied(EditApplied {
+                file,
+                previous_revision: Revision::new(expected.to_hex().to_string()),
+                revision: Revision::new(revision.to_hex().to_string()),
+                contents: replacement,
+                workspace_revision: workspace.workspace_revision,
+            }));
         let replacements = spans.len();
-        Ok(ToolExecution::success(format!(
+        Ok(ToolOutcome::success(format!(
             "Updated {} ({replacements} replacement{}).",
             absolute.display(),
             if replacements == 1 { "" } else { "s" }
         )))
     }
 
-    fn glob(&self, arguments: GlobArgs) -> Result<ToolExecution, ToolFailure> {
+    fn glob(&mut self, arguments: GlobArgs) -> Result<ToolOutcome, ToolFailure> {
         if arguments.pattern.is_empty() {
             return Err(ToolFailure::new(
                 ToolErrorCode::InvalidArguments,
@@ -739,8 +825,24 @@ impl FilesystemCodingTools {
         }
         let truncated = matches.len() > MAX_GLOB_RESULTS;
         matches.truncate(MAX_GLOB_RESULTS);
+        let matched_files = matches
+            .iter()
+            .filter_map(|path| path.strip_prefix(&self.root).ok())
+            .map(Path::to_path_buf)
+            .collect::<Vec<_>>();
+        let file_references = matched_files
+            .iter()
+            .map(|path| self.file_reference(path))
+            .collect();
+        let workspace_revision = self.workspace_revision()?;
+        self.pending_observations
+            .push(Observation::FilesFound(FilesFound {
+                pattern: arguments.pattern.clone(),
+                files: file_references,
+                workspace_revision,
+            }));
         if matches.is_empty() {
-            return Ok(ToolExecution::success("No files found."));
+            return Ok(ToolOutcome::success("No files found."));
         }
         let mut output = matches
             .iter()
@@ -750,10 +852,10 @@ impl FilesystemCodingTools {
         if truncated {
             output.push_str("\n[Results truncated at 100 paths. Narrow pattern or path].");
         }
-        Ok(ToolExecution::success(output))
+        Ok(ToolOutcome::success(output))
     }
 
-    fn grep(&self, arguments: GrepArgs) -> Result<ToolExecution, ToolFailure> {
+    fn grep(&mut self, arguments: GrepArgs) -> Result<ToolOutcome, ToolFailure> {
         if arguments.pattern.is_empty() {
             return Err(ToolFailure::new(
                 ToolErrorCode::InvalidArguments,
@@ -766,6 +868,7 @@ impl FilesystemCodingTools {
         let files = self.search_files(&scope)?;
         let mode = arguments.output_mode.unwrap_or_default();
         let mut entries = Vec::new();
+        let mut semantic_matches = Vec::new();
         for relative in files {
             if !matches_file_filter(&relative, filter.as_ref(), arguments.file_type.as_deref()) {
                 continue;
@@ -788,6 +891,17 @@ impl FilesystemCodingTools {
                 matching_line_indices(&regex, content, &lines, arguments.multiline);
             if matching_lines.is_empty() {
                 continue;
+            }
+            let file = self.file_reference(&relative);
+            for index in &matching_lines {
+                if semantic_matches.len() >= DEFAULT_GREP_RESULTS {
+                    break;
+                }
+                semantic_matches.push(SearchMatch {
+                    file,
+                    line: u64::try_from(index + 1).ok(),
+                    excerpt: lines[*index].to_owned(),
+                });
             }
             match mode {
                 GrepOutputMode::FilesWithMatches => {
@@ -835,8 +949,15 @@ impl FilesystemCodingTools {
             }
         }
 
+        let workspace_revision = self.workspace_revision()?;
+        self.pending_observations
+            .push(Observation::SearchCompleted(SearchCompleted {
+                query: arguments.pattern.clone(),
+                matches: semantic_matches,
+                workspace_revision,
+            }));
         if entries.is_empty() {
-            return Ok(ToolExecution::success("No matches found."));
+            return Ok(ToolOutcome::success("No matches found."));
         }
         let offset = arguments.offset.unwrap_or(0).min(entries.len());
         let requested = arguments.head_limit.unwrap_or(DEFAULT_GREP_RESULTS);
@@ -854,10 +975,10 @@ impl FilesystemCodingTools {
                 end
             ));
         }
-        Ok(ToolExecution::success(output))
+        Ok(ToolOutcome::success(output))
     }
 
-    fn bash(&mut self, arguments: BashArgs) -> Result<ToolExecution, ToolFailure> {
+    fn bash(&mut self, arguments: BashArgs) -> Result<ToolOutcome, ToolFailure> {
         if arguments.command.trim().is_empty() {
             return Err(ToolFailure::new(
                 ToolErrorCode::InvalidArguments,
@@ -920,10 +1041,21 @@ impl FilesystemCodingTools {
         let stderr = join_capture(stderr)?;
         let duration = started.elapsed();
         let rendered = render_bash_result(&stdout, &stderr, status, duration, timed_out);
+        let workspace = self.observe_workspace()?;
+        self.pending_observations
+            .push(Observation::CommandFinished(CommandFinished {
+                command: arguments.command,
+                exit_code: status.code(),
+                stdout: String::from_utf8_lossy(&stdout.bytes).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr.bytes).into_owned(),
+                workspace_revision: workspace.workspace_revision.clone(),
+            }));
+        self.pending_observations
+            .push(Observation::WorkspaceObserved(workspace));
         if timed_out {
             return Err(ToolFailure::new(ToolErrorCode::Timeout, rendered));
         }
-        Ok(ToolExecution::success(rendered))
+        Ok(ToolOutcome::success(rendered))
     }
 
     fn verify_root(&self) -> Result<(), ToolFailure> {
@@ -1238,7 +1370,14 @@ impl FilesystemCodingTools {
 }
 
 impl CanonicalToolExecutor for FilesystemCodingTools {
-    fn execute(&mut self, invocation: ToolInvocation) -> ToolOutcome {
+    fn observe(&mut self) -> Result<Vec<Observation>, ToolOutcome> {
+        self.observe_workspace()
+            .map(|workspace| vec![Observation::WorkspaceObserved(workspace)])
+            .map_err(ToolFailure::into_outcome)
+    }
+
+    fn execute(&mut self, invocation: ToolInvocation) -> ToolResult {
+        self.pending_observations.clear();
         let (tool, arguments) = invocation.into_parts();
         let result = match tool.as_str() {
             FS_READ_TOOL_ID => parse_canonical::<CanonicalReadArgs>(arguments, tool.as_str())
@@ -1310,18 +1449,8 @@ impl CanonicalToolExecutor for FilesystemCodingTools {
                 format!("unsupported internal tool {name}"),
             )),
         };
-        execution_into_outcome(result.unwrap_or_else(ToolFailure::into_execution))
-    }
-}
-
-fn execution_into_outcome(execution: ToolExecution) -> ToolOutcome {
-    let is_error = execution.is_error();
-    let error_code = execution.error_code();
-    let content = execution.into_content();
-    if is_error {
-        ToolOutcome::error(error_code.unwrap_or(ToolErrorCode::Io), content)
-    } else {
-        ToolOutcome::success(content)
+        let outcome = result.unwrap_or_else(ToolFailure::into_outcome);
+        ToolResult::observed(outcome, std::mem::take(&mut self.pending_observations))
     }
 }
 

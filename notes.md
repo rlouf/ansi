@@ -54,9 +54,18 @@ with typed observation fixtures. A fake environment should be added with the
 first deterministic end-to-end loop, when its exact mutation and test behavior
 is known, rather than making a provisional simulator part of the public API.
 
-These types are not yet adapted onto the current JSON capability executor.
-That migration should happen only after profile exposure/lowering and compiler
-interfaces can preserve the typed semantic boundary end to end.
+The running agent now refreshes ambient filesystem observations before every
+model turn and applies typed built-in observations immediately after execution.
+`Read`, `Write`, `Edit`, `Glob`, `Search`, and `Bash` therefore update
+`KnowledgeState` without treating their rendered model text as state. Bash and
+file mutations also produce a fresh workspace observation.
+
+The execution result deliberately contains two channels: typed observations
+for the reducer and a `ToolOutcome` used only for model-facing rendering.
+Programmatically supplied custom functions remain opaque and knowledge-neutral
+until a typed extension interface is designed. The remaining integration is to
+lower model invocations into the canonical `Action` DSL and compile each
+knowledge-derived `ActionContract` into a dynamic profile surface.
 
 ## Goals
 
@@ -129,6 +138,11 @@ pub struct ToolOutcome {
     pub is_error: bool,
     pub error_code: Option<ToolErrorCode>,
 }
+
+pub struct ToolResult {
+    pub outcome: ToolOutcome,
+    pub observations: Vec<Observation>,
+}
 ```
 
 `ToolId` is never accepted directly from model output. It is produced only by a
@@ -148,7 +162,8 @@ pub trait ToolProvider: Send + Sync {
 }
 
 pub trait ToolExecutor {
-    fn execute(&mut self, invocation: ToolInvocation) -> ToolOutcome;
+    fn observe(&mut self) -> Result<Vec<Observation>, ToolOutcome>;
+    fn execute(&mut self, invocation: ToolInvocation) -> ToolResult;
 }
 ```
 
@@ -223,7 +238,9 @@ assistant output
     -> profile-selected binding
     -> canonical ToolInvocation
     -> internal ToolExecutor
-    -> ToolOutcome
+    -> ToolResult
+       |-> typed Observation values -> KnowledgeState
+       \-> ToolOutcome
     -> same binding's result encoder
     -> correlated model-visible ToolResult
 ```
@@ -337,7 +354,7 @@ depending on the proposed implementation.
 
 ### Phase 1: Introduce internal capability primitives
 
-- Add `ToolId`, `ToolContract`, `ToolInvocation`, and `ToolOutcome`.
+- Add `ToolId`, `ToolContract`, `ToolInvocation`, `ToolOutcome`, and `ToolResult`.
 - Add provider/session lifecycle traits.
 - Implement canonical filesystem/process contracts.
 - Route existing executors through canonical invocations while temporarily

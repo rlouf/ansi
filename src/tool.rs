@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::observation::Observation;
+
 /// Classifies a recoverable tool failure with a stable model-facing code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -173,6 +175,54 @@ pub struct ToolOutcome {
     error_code: Option<ToolErrorCode>,
 }
 
+/// Semantic observations plus the separate text/error payload rendered to a model.
+///
+/// Built-in capabilities populate `observations`. Opaque custom functions may
+/// return only an outcome until they explicitly participate in knowledge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolResult {
+    outcome: ToolOutcome,
+    observations: Vec<Observation>,
+}
+
+impl ToolResult {
+    /// Creates a result that affects only the model transcript.
+    #[must_use]
+    pub fn opaque(outcome: ToolOutcome) -> Self {
+        Self {
+            outcome,
+            observations: Vec::new(),
+        }
+    }
+
+    /// Creates a result carrying authoritative typed observations.
+    #[must_use]
+    pub fn observed(outcome: ToolOutcome, observations: Vec<Observation>) -> Self {
+        Self {
+            outcome,
+            observations,
+        }
+    }
+
+    /// Returns typed observations without consuming the model-facing outcome.
+    #[must_use]
+    pub fn observations(&self) -> &[Observation] {
+        &self.observations
+    }
+
+    /// Splits semantic observations from the presentation payload.
+    #[must_use]
+    pub fn into_parts(self) -> (ToolOutcome, Vec<Observation>) {
+        (self.outcome, self.observations)
+    }
+
+    /// Consumes the result and returns its presentation payload.
+    #[must_use]
+    pub fn into_outcome(self) -> ToolOutcome {
+        self.outcome
+    }
+}
+
 impl ToolOutcome {
     /// Creates a successful internal result.
     #[must_use]
@@ -279,8 +329,15 @@ impl From<std::io::Error> for ToolSetupError {
 
 /// Executes canonical invocations for one provider during one session.
 pub trait ToolExecutor {
+    /// Observes ambient state contributed by this executor before a model turn.
+    ///
+    /// Custom executors are non-observing unless they override this method.
+    fn observe(&mut self) -> Result<Vec<Observation>, ToolOutcome> {
+        Ok(Vec::new())
+    }
+
     /// Executes one invocation whose identity belongs to this executor.
-    fn execute(&mut self, invocation: ToolInvocation) -> ToolOutcome;
+    fn execute(&mut self, invocation: ToolInvocation) -> ToolResult;
 }
 
 /// Describes internal capabilities and creates their session executor.

@@ -5,7 +5,9 @@ use harness::coding_tools::{
     CODING_TOOL_NAMES, FilesystemCodingTools, PI_CODING_TOOL_NAMES, ToolErrorCode, ToolExecution,
 };
 use harness::conversation::ToolCall;
+use harness::knowledge::KnowledgeState;
 use harness::model_profile::{claude, pi};
+use harness::observation::Observation;
 use harness::presentation::{StructuredTool, ToolPresentation};
 use harness::tool::ToolExecutor;
 use serde_json::{Value, json};
@@ -20,6 +22,14 @@ fn call(name: &str, arguments: Value) -> ToolCall {
 }
 
 fn execute(tools: &mut FilesystemCodingTools, name: &str, arguments: Value) -> ToolExecution {
+    execute_observed(tools, name, arguments).0
+}
+
+fn execute_observed(
+    tools: &mut FilesystemCodingTools,
+    name: &str,
+    arguments: Value,
+) -> (ToolExecution, Vec<Observation>) {
     let presentation: StructuredTool = match name {
         "read" => pi::read(),
         "bash" => pi::bash(),
@@ -31,13 +41,140 @@ fn execute(tools: &mut FilesystemCodingTools, name: &str, arguments: Value) -> T
         "Glob" => claude::glob(),
         "Grep" => claude::grep(),
         "Bash" => claude::bash(),
-        _ => return ToolExecution::error(ToolErrorCode::UnknownTool, "unexposed test tool"),
+        _ => {
+            return (
+                ToolExecution::error(ToolErrorCode::UnknownTool, "unexposed test tool"),
+                Vec::new(),
+            );
+        }
     };
     let invocation = presentation
         .decode_call(&call(name, arguments))
         .unwrap()
         .unwrap();
-    presentation.encode_result(ToolExecutor::execute(tools, invocation))
+    let result = ToolExecutor::execute(tools, invocation);
+    let (outcome, observations) = result.into_parts();
+    (presentation.encode_result(outcome), observations)
+}
+
+#[test]
+fn builtins_emit_typed_observations_separate_from_rendered_results() {
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(workspace.path().join("input.txt"), "alpha\n").unwrap();
+    let mut tools = FilesystemCodingTools::new(workspace.path()).unwrap();
+    let mut knowledge = KnowledgeState::new();
+
+    let ambient = ToolExecutor::observe(&mut tools).unwrap();
+    assert!(matches!(
+        ambient.as_slice(),
+        [Observation::WorkspaceObserved(_)]
+    ));
+    for observation in &ambient {
+        knowledge.apply(observation);
+    }
+
+    let (read, observations) =
+        execute_observed(&mut tools, "Read", json!({"file_path": "input.txt"}));
+    assert!(!read.is_error());
+    assert!(matches!(
+        observations.as_slice(),
+        [Observation::FileRead(_)]
+    ));
+    for observation in &observations {
+        knowledge.apply(observation);
+    }
+
+    let (edit, observations) = execute_observed(
+        &mut tools,
+        "Edit",
+        json!({
+            "file_path": "input.txt",
+            "old_string": "alpha",
+            "new_string": "beta"
+        }),
+    );
+    assert!(!edit.is_error());
+    assert!(matches!(
+        observations.as_slice(),
+        [
+            Observation::WorkspaceObserved(_),
+            Observation::EditApplied(_)
+        ]
+    ));
+    for observation in &observations {
+        knowledge.apply(observation);
+    }
+
+    let (search, observations) = execute_observed(
+        &mut tools,
+        "Grep",
+        json!({"pattern": "beta", "output_mode": "content"}),
+    );
+    assert!(!search.is_error());
+    assert!(matches!(
+        observations.as_slice(),
+        [Observation::SearchCompleted(_)]
+    ));
+    for observation in &observations {
+        knowledge.apply(observation);
+    }
+
+    let (glob, observations) = execute_observed(&mut tools, "Glob", json!({"pattern": "*.txt"}));
+    assert!(!glob.is_error());
+    assert!(matches!(
+        observations.as_slice(),
+        [Observation::FilesFound(_)]
+    ));
+    for observation in &observations {
+        knowledge.apply(observation);
+    }
+
+    let (write, observations) = execute_observed(
+        &mut tools,
+        "Write",
+        json!({"file_path": "new.txt", "content": "new\n"}),
+    );
+    assert!(!write.is_error());
+    assert!(matches!(
+        observations.as_slice(),
+        [
+            Observation::WorkspaceObserved(_),
+            Observation::FileWritten(_)
+        ]
+    ));
+    for observation in &observations {
+        knowledge.apply(observation);
+    }
+
+    let (bash, observations) = execute_observed(
+        &mut tools,
+        "Bash",
+        json!({"command": "printf shell > shell.txt"}),
+    );
+    assert!(!bash.is_error());
+    assert!(matches!(
+        observations.as_slice(),
+        [
+            Observation::CommandFinished(_),
+            Observation::WorkspaceObserved(_)
+        ]
+    ));
+    for observation in &observations {
+        knowledge.apply(observation);
+    }
+    assert_eq!(knowledge.searches().len(), 1);
+    assert_eq!(knowledge.file_queries().len(), 1);
+    assert_eq!(knowledge.commands().len(), 1);
+    let new_file = knowledge
+        .files()
+        .values()
+        .find(|file| file.path() == std::path::Path::new("new.txt"))
+        .unwrap()
+        .reference();
+    assert_eq!(
+        knowledge.fresh_snapshot(new_file).unwrap().contents(),
+        "new\n"
+    );
 }
 
 #[test]

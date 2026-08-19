@@ -79,6 +79,33 @@ correlated result for every call before the next provider request. An
 assistant turn may contain prose plus multiple calls. Calls execute in order
 and all receive results. A text-only assistant turn completes the run.
 
+## Typed environment knowledge
+
+Before each model turn, the filesystem executor scans the workspace into a
+typed `WorkspaceObserved` value with stable file references and content
+revisions. Built-in tool results likewise carry typed observations separately
+from the text rendered into the conversation:
+
+```text
+tool execution
+  ├─ Observation values -> KnowledgeState
+  └─ ToolOutcome         -> profile rendering -> ToolResultMessage
+```
+
+Reads retain complete revision-bound snapshots, writes and edits record their
+resulting revisions, searches and globs record structured matches, and Bash is
+followed by a fresh workspace observation. External changes detected before a
+later turn preserve old snapshots as history but immediately make them stale.
+The current knowledge is available programmatically through
+`CodingAgent::knowledge()`, and its current semantic domain through
+`CodingAgent::action_contract()`.
+
+Custom functions registered through `.function(...)` remain deliberately
+knowledge-neutral: their `ToolOutcome` affects the model transcript but is not
+treated as authoritative state. The packaged model surfaces are still static;
+compiling `ActionContract` domains into per-turn model surfaces is the next
+integration seam.
+
 ## Model profiles
 
 The CLI packages three profiles:

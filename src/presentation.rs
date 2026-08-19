@@ -66,6 +66,9 @@ impl ToolExecution {
 
     pub(crate) fn from_outcome(outcome: ToolOutcome) -> Self {
         let (content, is_error, error_code) = outcome.into_parts();
+        if let Some(code) = error_code.filter(|_code| is_error) {
+            return Self::error(code, content);
+        }
         Self {
             content,
             is_error,

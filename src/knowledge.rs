@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::observation::{
-    EditApplied, FileRead, Observation, ObservedFile, ObservedTest, TestStatus, TestsFinished,
-    WorkspaceObserved,
+    CommandFinished, EditApplied, FileRead, FileWritten, FilesFound, Observation, ObservedFile,
+    ObservedTest, SearchCompleted, TestStatus, TestsFinished, WorkspaceObserved,
 };
 use crate::refs::{FileId, FileRef, Revision, TestId, TestRef, WorkspaceRevision};
 
@@ -107,6 +107,9 @@ pub struct KnowledgeState {
     snapshots: HashMap<FileId, BTreeMap<Revision, FileSnapshot>>,
     tests: HashMap<TestId, KnownTest>,
     test_runs: Vec<TestsFinished>,
+    searches: Vec<SearchCompleted>,
+    file_queries: Vec<FilesFound>,
+    commands: Vec<CommandFinished>,
     workspace_revision: Option<WorkspaceRevision>,
 }
 
@@ -122,7 +125,15 @@ impl KnowledgeState {
         match observation {
             Observation::WorkspaceObserved(observed) => self.apply_workspace(observed),
             Observation::FileRead(read) => self.apply_file_read(read),
-            Observation::SearchCompleted(_search) => {}
+            Observation::FileWritten(write) => self.apply_write(write),
+            Observation::FilesFound(files) => {
+                self.workspace_revision = Some(files.workspace_revision.clone());
+                self.file_queries.push(files.clone());
+            }
+            Observation::SearchCompleted(search) => {
+                self.workspace_revision = Some(search.workspace_revision.clone());
+                self.searches.push(search.clone());
+            }
             Observation::EditApplied(edit) => self.apply_edit(edit),
             Observation::TestsFinished(run) => {
                 self.workspace_revision = Some(run.workspace_revision.clone());
@@ -130,6 +141,7 @@ impl KnowledgeState {
             }
             Observation::CommandFinished(command) => {
                 self.workspace_revision = Some(command.workspace_revision.clone());
+                self.commands.push(command.clone());
             }
             Observation::StaleAction(stale) => {
                 self.workspace_revision = Some(stale.workspace_revision.clone());
@@ -187,6 +199,24 @@ impl KnowledgeState {
     #[must_use]
     pub fn test_runs(&self) -> &[TestsFinished] {
         &self.test_runs
+    }
+
+    /// Returns historical structured search results.
+    #[must_use]
+    pub fn searches(&self) -> &[SearchCompleted] {
+        &self.searches
+    }
+
+    /// Returns historical structured glob results.
+    #[must_use]
+    pub fn file_queries(&self) -> &[FilesFound] {
+        &self.file_queries
+    }
+
+    /// Returns historical general-command results.
+    #[must_use]
+    pub fn commands(&self) -> &[CommandFinished] {
+        &self.commands
     }
 
     /// Returns whether passing evidence covers the current workspace revision.
@@ -278,6 +308,20 @@ impl KnowledgeState {
             },
         );
         self.workspace_revision = Some(edit.workspace_revision.clone());
+    }
+
+    fn apply_write(&mut self, write: &FileWritten) {
+        self.current_revisions
+            .insert(write.file.id(), write.revision.clone());
+        self.snapshots.entry(write.file.id()).or_default().insert(
+            write.revision.clone(),
+            FileSnapshot {
+                file: write.file,
+                revision: write.revision.clone(),
+                contents: write.contents.clone(),
+            },
+        );
+        self.workspace_revision = Some(write.workspace_revision.clone());
     }
 }
 

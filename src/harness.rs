@@ -14,7 +14,7 @@ use crate::model_profile::ModelProfile;
 use crate::presentation::{ModelSurface, SurfaceError};
 use crate::tool::{
     Function, FunctionExecutor, SessionContext, ToolContract, ToolErrorCode, ToolExecutor, ToolId,
-    ToolInvocation, ToolOutcome, ToolProvider, ToolSetupError,
+    ToolInvocation, ToolOutcome, ToolProvider, ToolResult, ToolSetupError,
 };
 
 /// Reports an invalid composition, selection, or session setup.
@@ -163,18 +163,18 @@ struct SingleFunctionExecutor {
 }
 
 impl ToolExecutor for SingleFunctionExecutor {
-    fn execute(&mut self, invocation: ToolInvocation) -> ToolOutcome {
+    fn execute(&mut self, invocation: ToolInvocation) -> ToolResult {
         if invocation.tool() != &self.tool {
-            return ToolOutcome::error(
+            return ToolResult::opaque(ToolOutcome::error(
                 ToolErrorCode::UnknownTool,
                 format!(
                     "function executor does not own {}",
                     invocation.tool().as_str()
                 ),
-            );
+            ));
         }
         let (_tool, arguments) = invocation.into_parts();
-        self.executor.execute(arguments)
+        ToolResult::opaque(self.executor.execute(arguments))
     }
 }
 
@@ -492,7 +492,11 @@ impl HarnessSession {
 pub struct SessionTools(ToolRouter);
 
 impl ToolExecutor for SessionTools {
-    fn execute(&mut self, invocation: ToolInvocation) -> ToolOutcome {
+    fn observe(&mut self) -> Result<Vec<crate::observation::Observation>, ToolOutcome> {
+        self.0.observe()
+    }
+
+    fn execute(&mut self, invocation: ToolInvocation) -> ToolResult {
         self.0.execute(invocation)
     }
 }
@@ -511,15 +515,23 @@ impl ToolRouter {
 }
 
 impl ToolExecutor for ToolRouter {
-    fn execute(&mut self, invocation: ToolInvocation) -> ToolOutcome {
+    fn observe(&mut self) -> Result<Vec<crate::observation::Observation>, ToolOutcome> {
+        let mut observations = Vec::new();
+        for executor in &mut self.executors {
+            observations.extend(executor.observe()?);
+        }
+        Ok(observations)
+    }
+
+    fn execute(&mut self, invocation: ToolInvocation) -> ToolResult {
         let Some(provider_index) = self.routes.get(invocation.tool()).copied() else {
-            return ToolOutcome::error(
+            return ToolResult::opaque(ToolOutcome::error(
                 ToolErrorCode::UnknownTool,
                 format!(
                     "no provider owns internal tool {}",
                     invocation.tool().as_str()
                 ),
-            );
+            ));
         };
         self.executors[provider_index].execute(invocation)
     }

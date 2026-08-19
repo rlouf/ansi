@@ -13,10 +13,12 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::coding_tools::{FilesystemCodingTools, FilesystemTools};
+use crate::contract::{ActionContract, build_contract};
 use crate::conversation::{
     AssistantMessage, Conversation, ConversationCursor, ConversationError, ConversationMessage,
     ToolCall, ToolResultMessage,
 };
+use crate::knowledge::KnowledgeState;
 use crate::model::{
     ConversationModel, ConversationModelOutput, ModelError, ModelTiming, ModelToolDefinition,
     ModelUsage,
@@ -164,6 +166,13 @@ pub enum CodingAgentError {
         /// Stores the last failure returned by the adapter or validator.
         last_error: ModelError,
     },
+    /// Reports failure while refreshing authoritative ambient knowledge.
+    Observation {
+        /// Stable execution failure category.
+        code: ToolErrorCode,
+        /// Bounded diagnostic returned by the observing executor.
+        message: String,
+    },
 }
 
 impl fmt::Display for CodingAgentError {
@@ -178,6 +187,12 @@ impl fmt::Display for CodingAgentError {
                 formatter,
                 "model generation failed after {attempts} attempts: {last_error}"
             ),
+            Self::Observation { code, message } => {
+                write!(
+                    formatter,
+                    "workspace observation failed ({code:?}): {message}"
+                )
+            }
         }
     }
 }
@@ -191,6 +206,7 @@ impl Error for CodingAgentError {
                 attempts: _attempts,
                 last_error,
             } => Some(last_error),
+            Self::Observation { .. } => None,
         }
     }
 }
@@ -210,6 +226,7 @@ pub struct CodingAgent<M, T = FilesystemCodingTools> {
     tool_definitions: Vec<ModelToolDefinition>,
     system_prompt: String,
     conversation: Conversation,
+    knowledge: KnowledgeState,
     recovery: RecoveryConfig,
     trace: Vec<CodingTraceEvent>,
     turns: usize,
@@ -272,6 +289,7 @@ where
             tool_definitions,
             system_prompt,
             conversation: Conversation::new(task)?,
+            knowledge: KnowledgeState::new(),
             recovery: RecoveryConfig::default(),
             trace: Vec::new(),
             turns: 0,
@@ -303,6 +321,7 @@ where
     /// Returns a fatal model error, bounded retry exhaustion, or an internal
     /// conversation invariant failure.
     pub fn step(&mut self) -> Result<CodingStepOutcome, CodingAgentError> {
+        self.refresh_knowledge()?;
         self.turns = self.turns.saturating_add(1);
         let turn = self.turns;
         let before = self.conversation.cursor();
@@ -448,6 +467,18 @@ where
         &self.conversation
     }
 
+    /// Returns authoritative knowledge accumulated from ambient and tool observations.
+    #[must_use]
+    pub const fn knowledge(&self) -> &KnowledgeState {
+        &self.knowledge
+    }
+
+    /// Derives the legal semantic next-action domain from current knowledge.
+    #[must_use]
+    pub fn action_contract(&self) -> ActionContract {
+        build_contract(&self.knowledge)
+    }
+
     /// Returns the payload-free execution journal.
     #[must_use]
     pub fn trace(&self) -> &[CodingTraceEvent] {
@@ -532,7 +563,11 @@ where
         match decoded {
             Ok(Some(decoded)) => {
                 let binding_index = decoded.binding_index();
-                let outcome = self.tools.execute(decoded.into_invocation());
+                let result = self.tools.execute(decoded.into_invocation());
+                let (outcome, observations) = result.into_parts();
+                for observation in &observations {
+                    self.knowledge.apply(observation);
+                }
                 self.surface.encode_result(binding_index, outcome)
             }
             Ok(None) => ToolExecution::error(
@@ -545,6 +580,20 @@ where
             ),
             Err(error) => ToolExecution::error(ToolErrorCode::InvalidArguments, error.to_string()),
         }
+    }
+
+    fn refresh_knowledge(&mut self) -> Result<(), CodingAgentError> {
+        let observations =
+            self.tools
+                .observe()
+                .map_err(|outcome| CodingAgentError::Observation {
+                    code: outcome.error_code().unwrap_or(ToolErrorCode::Io),
+                    message: outcome.content().to_owned(),
+                })?;
+        for observation in &observations {
+            self.knowledge.apply(observation);
+        }
+        Ok(())
     }
 }
 

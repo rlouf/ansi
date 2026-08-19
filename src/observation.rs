@@ -49,6 +49,32 @@ pub struct FileRead {
     pub contents: String,
 }
 
+/// Result of creating or overwriting one complete file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileWritten {
+    /// File that now exists.
+    pub file: FileRef,
+    /// Previous revision when an existing file was overwritten.
+    pub previous_revision: Option<Revision>,
+    /// Revision of the resulting contents.
+    pub revision: Revision,
+    /// Complete resulting contents, retained as a fresh snapshot.
+    pub contents: String,
+    /// Workspace revision after the write.
+    pub workspace_revision: WorkspaceRevision,
+}
+
+/// Result of resolving a glob against the current workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilesFound {
+    /// Glob pattern supplied by the action.
+    pub pattern: String,
+    /// Known files matched by the glob.
+    pub files: Vec<FileRef>,
+    /// Workspace revision against which the glob ran.
+    pub workspace_revision: WorkspaceRevision,
+}
+
 /// One search match in a known file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchMatch {
@@ -154,6 +180,10 @@ pub enum Observation {
     WorkspaceObserved(WorkspaceObserved),
     /// Reports a newly known file snapshot.
     FileRead(FileRead),
+    /// Reports a complete file creation or overwrite.
+    FileWritten(FileWritten),
+    /// Reports known files selected by a glob.
+    FilesFound(FilesFound),
     /// Reports semantic search results.
     SearchCompleted(SearchCompleted),
     /// Reports a successfully applied edit.

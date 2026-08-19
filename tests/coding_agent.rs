@@ -90,6 +90,94 @@ fn agent(
     .unwrap()
 }
 
+fn known_file(
+    agent: &CodingAgent<ScriptedConversationModel>,
+    path: &str,
+) -> harness::refs::FileRef {
+    agent
+        .knowledge()
+        .files()
+        .values()
+        .find(|file| file.path() == std::path::Path::new(path))
+        .map(|file| file.reference())
+        .unwrap()
+}
+
+#[test]
+fn typed_read_observation_unlocks_edit_and_ambient_change_revokes_it() {
+    let workspace = TempDir::new().unwrap();
+    let path = workspace.path().join("input.txt");
+    std::fs::write(&path, "first\n").unwrap();
+    let mut agent = agent(
+        &workspace,
+        vec![
+            output(AssistantMessage::new(
+                "",
+                vec![call("read_1", "Read", json!({"file_path": "input.txt"}))],
+            )),
+            output(AssistantMessage::text("Done.")),
+        ],
+    );
+
+    assert!(matches!(
+        agent.step().unwrap(),
+        CodingStepOutcome::Continue { .. }
+    ));
+    let file = known_file(&agent, "input.txt");
+    let old_revision = agent.knowledge().current_revision(file).unwrap().clone();
+    assert_eq!(
+        agent
+            .knowledge()
+            .snapshot(file, &old_revision)
+            .unwrap()
+            .contents(),
+        "first\n"
+    );
+    assert!(agent.action_contract().editable_files().contains_key(&file));
+
+    std::fs::write(&path, "external\n").unwrap();
+    assert!(matches!(
+        agent.step().unwrap(),
+        CodingStepOutcome::Finished { .. }
+    ));
+    assert_ne!(
+        agent.knowledge().current_revision(file),
+        Some(&old_revision)
+    );
+    assert!(agent.knowledge().snapshot(file, &old_revision).is_some());
+    assert!(agent.knowledge().fresh_snapshot(file).is_none());
+}
+
+#[test]
+fn bash_observation_rescans_files_created_during_the_call() {
+    let workspace = TempDir::new().unwrap();
+    let mut agent = agent(
+        &workspace,
+        vec![output(AssistantMessage::new(
+            "",
+            vec![call(
+                "bash_1",
+                "Bash",
+                json!({"command": "printf created > made.txt"}),
+            )],
+        ))],
+    );
+
+    assert!(matches!(
+        agent.step().unwrap(),
+        CodingStepOutcome::Continue {
+            tool_results: 1,
+            tool_errors: 0
+        }
+    ));
+    let file = known_file(&agent, "made.txt");
+    assert!(agent.knowledge().current_revision(file).is_some());
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("made.txt")).unwrap(),
+        "created"
+    );
+}
+
 #[test]
 fn tool_failures_are_correlated_results_and_the_next_turn_recovers() {
     let workspace = TempDir::new().unwrap();
