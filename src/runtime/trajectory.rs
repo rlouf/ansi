@@ -8,6 +8,7 @@ use crate::conversation::ConversationCursor;
 use crate::model::{ModelTiming, ModelToolDefinition, ModelUsage};
 use crate::observation::Observation;
 use crate::refs::WorkspaceRevision;
+use crate::surface::compiler::ConstraintMode;
 
 /// One model turn with the exact semantic domain and resulting world events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +23,8 @@ pub struct TurnTrace {
     pub contract: ActionContract,
     /// Exact provider-visible structured definitions.
     pub surface: Vec<ModelToolDefinition>,
+    /// Generation constraint condition selected for this turn.
+    pub constraint_mode: ConstraintMode,
     /// Conversation index of the generated assistant message.
     pub assistant_message_index: usize,
     /// Canonical actions successfully lowered from this model turn.

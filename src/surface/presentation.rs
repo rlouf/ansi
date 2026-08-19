@@ -412,8 +412,12 @@ impl DecodedInvocation {
 }
 
 /// Validated bidirectional model surface compiled from one profile.
+///
+/// Compilers may inspect this value to produce a provider-specific generation
+/// artifact. Decoding remains owned by the runtime so model output is always
+/// lowered against the same profile that was compiled.
 #[derive(Clone, Debug)]
-pub(crate) struct ModelSurface {
+pub struct ModelSurface {
     bindings: Vec<ToolBinding>,
     structured_definitions: Vec<ModelToolDefinition>,
     structured_bindings: BTreeMap<String, usize>,
@@ -483,8 +487,18 @@ impl ModelSurface {
         })
     }
 
-    pub(crate) fn definitions(&self) -> &[ModelToolDefinition] {
+    /// Returns the profile-authored structured definitions before constraint
+    /// compilation.
+    #[must_use]
+    pub fn definitions(&self) -> &[ModelToolDefinition] {
         &self.structured_definitions
+    }
+
+    /// Returns the canonical capability targeted by one model-visible tool.
+    #[must_use]
+    pub fn target_for(&self, model_name: &str) -> Option<&ToolId> {
+        let binding = *self.structured_bindings.get(model_name)?;
+        Some(self.bindings[binding].presentation().target())
     }
 
     pub(crate) fn text_binding(&self, text: &str) -> Result<Option<usize>, PresentationError> {

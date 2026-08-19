@@ -12,6 +12,7 @@ use harness::conversation::{
 use harness::model::{ConversationModel, ConversationModelOutput, ModelError, ModelToolDefinition};
 use harness::model_profile::{ModelProfile, pi};
 use harness::observation::Observation;
+use harness::{ConstraintMode, StaticSchemaCompiler};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -270,6 +271,29 @@ fn new_agent_uses_the_pi_profile_by_default() {
         agent.model().requests[0].tool_names,
         ["read", "bash", "edit", "write"].map(String::from)
     );
+    assert_eq!(
+        agent.trajectory().turns()[0].constraint_mode,
+        ConstraintMode::Unconstrained
+    );
+}
+
+#[test]
+fn compiler_receives_and_records_the_exact_turn_surface() {
+    let workspace = TempDir::new().unwrap();
+    let mut agent = CodingAgent::new(
+        ScriptedConversationModel::new(vec![output(AssistantMessage::text("Done."))]),
+        FilesystemCodingTools::new(workspace.path()).unwrap(),
+        "Inspect the workspace.",
+    )
+    .unwrap()
+    .with_compiler(StaticSchemaCompiler::new());
+
+    agent.step().unwrap();
+
+    let turn = &agent.trajectory().turns()[0];
+    assert_eq!(turn.constraint_mode, ConstraintMode::Static);
+    assert_eq!(turn.contract, agent.action_contract());
+    assert_eq!(turn.surface, agent.tool_definitions());
 }
 
 #[test]

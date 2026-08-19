@@ -9,6 +9,7 @@ use std::error::Error;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +27,9 @@ use crate::model::{
 };
 use crate::model_profile::ModelProfile;
 use crate::presentation::{ModelSurface, ToolExecution};
+use crate::surface::compiler::{
+    ActionCompiler, CompileError, CompiledSurface, UnconstrainedCompiler,
+};
 use crate::surface::lowering::{LoweredInvocation, lower_invocation, render_observation};
 use crate::tool::{ToolErrorCode, ToolExecutor, ToolInvocation, ToolResult};
 use crate::world::{World, WorldError};
@@ -178,6 +182,8 @@ pub enum CodingAgentError {
         /// Bounded diagnostic returned by the observing executor.
         message: String,
     },
+    /// Reports failure to compile the exact turn's model surface.
+    Compilation(CompileError),
 }
 
 impl fmt::Display for CodingAgentError {
@@ -198,6 +204,7 @@ impl fmt::Display for CodingAgentError {
                     "workspace observation failed ({code:?}): {message}"
                 )
             }
+            Self::Compilation(error) => write!(formatter, "surface compilation failed: {error}"),
         }
     }
 }
@@ -212,6 +219,7 @@ impl Error for CodingAgentError {
                 last_error,
             } => Some(last_error),
             Self::Observation { .. } => None,
+            Self::Compilation(error) => Some(error),
         }
     }
 }
@@ -222,6 +230,12 @@ impl From<ConversationError> for CodingAgentError {
     }
 }
 
+impl From<CompileError> for CodingAgentError {
+    fn from(error: CompileError) -> Self {
+        Self::Compilation(error)
+    }
+}
+
 /// A stateful conversation agent with stateless model and tool adapters.
 pub struct CodingAgent<M, T = FilesystemCodingTools> {
     model: M,
@@ -229,6 +243,7 @@ pub struct CodingAgent<M, T = FilesystemCodingTools> {
     profile: ModelProfile,
     surface: ModelSurface,
     tool_definitions: Vec<ModelToolDefinition>,
+    compiler: Arc<dyn ActionCompiler>,
     system_prompt: String,
     workspace_root: PathBuf,
     conversation: Conversation,
@@ -296,6 +311,7 @@ where
             profile,
             surface,
             tool_definitions,
+            compiler: Arc::new(UnconstrainedCompiler::new()),
             system_prompt,
             workspace_root: workspace_root.to_path_buf(),
             conversation: Conversation::new(task)?,
@@ -323,6 +339,13 @@ where
         self
     }
 
+    /// Selects the generation compiler used for every exact-turn contract.
+    #[must_use]
+    pub fn with_compiler(mut self, compiler: impl ActionCompiler + 'static) -> Self {
+        self.compiler = Arc::new(compiler);
+        self
+    }
+
     /// Generates one assistant turn and executes all of its correlated calls.
     ///
     /// Tool parsing and execution failures are appended as error results. Model
@@ -341,6 +364,7 @@ where
         let turn = self.turns;
         let before = self.conversation.cursor();
         let contract = self.action_contract();
+        let compiled = self.compiler.compile(&self.surface, &contract)?;
         let attempts = self.recovery.model_attempts_per_turn();
 
         let (attempt, usage, timing, tool_call_count) = loop {
@@ -357,7 +381,7 @@ where
             let generated = self.model.generate_message(
                 &self.system_prompt,
                 &self.conversation,
-                &self.tool_definitions,
+                compiled.definitions(),
             );
             match generated {
                 Ok(output) => {
@@ -432,7 +456,7 @@ where
             self.record_turn(
                 turn,
                 before,
-                contract,
+                compiled,
                 assistant_message_index,
                 usage,
                 timing,
@@ -461,7 +485,7 @@ where
                     ),
                 )
             } else {
-                self.execute_presented_call(&call, assistant_message_index)
+                self.execute_presented_call(&call, assistant_message_index, &contract)
             };
             let is_error = execution.is_error();
             let error_code = execution.error_code();
@@ -482,7 +506,7 @@ where
         self.record_turn(
             turn,
             before,
-            contract,
+            compiled,
             assistant_message_index,
             usage,
             timing,
@@ -588,6 +612,7 @@ where
         &mut self,
         call: &ToolCall,
         assistant_message_index: usize,
+        contract: &ActionContract,
     ) -> ToolExecution {
         let decoded = if call.id().starts_with(TEXT_CALL_ID_PREFIX) {
             let text = match &self.conversation.messages()[assistant_message_index] {
@@ -607,7 +632,7 @@ where
                     &self.workspace_root,
                 ) {
                     Ok(LoweredInvocation::Semantic(action)) => {
-                        if let Err(error) = self.action_contract().validate(&action) {
+                        if let Err(error) = contract.validate(&action) {
                             return ToolExecution::error(
                                 ToolErrorCode::InvalidArguments,
                                 error.to_string(),
@@ -676,17 +701,19 @@ where
         &mut self,
         turn: usize,
         conversation: ConversationCursor,
-        contract: ActionContract,
+        compiled: CompiledSurface,
         assistant_message_index: usize,
         usage: Option<ModelUsage>,
         timing: Option<ModelTiming>,
     ) {
+        let workspace_revision = compiled.contract().workspace_revision().cloned();
         self.trajectory.push(TurnTrace {
             turn,
             conversation,
-            workspace_revision: contract.workspace_revision().cloned(),
-            contract,
-            surface: self.tool_definitions.clone(),
+            workspace_revision,
+            contract: compiled.contract().clone(),
+            surface: compiled.definitions().to_vec(),
+            constraint_mode: compiled.mode(),
             assistant_message_index,
             actions: std::mem::take(&mut self.turn_actions),
             observations: std::mem::take(&mut self.turn_observations),

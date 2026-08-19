@@ -20,6 +20,10 @@ use crate::model::{
 };
 
 pub use crate::harness::{Harness, HarnessBuilder, HarnessSession, SessionTools};
+pub use crate::surface::compiler::{
+    ActionCompiler, CompileError, CompiledSurface, ConstraintMode, DotTxtCompiler,
+    StaticSchemaCompiler, UnconstrainedCompiler,
+};
 
 pub mod action;
 pub mod coding_agent;
@@ -67,6 +71,8 @@ struct RunArgs {
     model: String,
     #[arg(long, value_enum)]
     reasoning_effort: Option<ReasoningEffort>,
+    #[arg(long, value_enum, default_value = "unconstrained")]
+    constraints: ConstraintMode,
     #[arg(
         long,
         help = "Compiled profile identity; defaults to the harness default"
@@ -207,6 +213,7 @@ fn run(args: RunArgs, harness: Harness) -> Result<u8, CliError> {
         base_url,
         model,
         reasoning_effort,
+        constraints,
         profile,
         max_turns,
         bearer_token_env,
@@ -224,9 +231,14 @@ fn run(args: RunArgs, harness: Harness) -> Result<u8, CliError> {
         config = config.with_bearer_token(BearerToken::new(value)?);
     }
     let model = OpenAiChatCompletionsModel::new(config);
-    let mut agent = session
+    let agent = session
         .into_agent(model, task)
         .map_err(CodingAgentError::from)?;
+    let mut agent = match constraints {
+        ConstraintMode::Unconstrained => agent.with_compiler(UnconstrainedCompiler::new()),
+        ConstraintMode::Static => agent.with_compiler(StaticSchemaCompiler::new()),
+        ConstraintMode::Dynamic => agent.with_compiler(DotTxtCompiler::new()),
+    };
 
     for turn in 1..=max_turns.get() {
         match agent.step()? {

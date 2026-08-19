@@ -152,6 +152,10 @@ fn run_help_exposes_the_packaged_profiles() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("--profile <PROFILE>"));
     assert!(stdout.contains("--reasoning-effort <REASONING_EFFORT>"));
+    assert!(stdout.contains("--constraints <CONSTRAINTS>"));
+    for mode in ["unconstrained", "static", "dynamic"] {
+        assert!(stdout.contains(mode));
+    }
     for effort in ["none", "minimal", "low", "medium", "high", "xhigh"] {
         assert!(stdout.contains(effort));
     }
