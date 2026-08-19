@@ -21,15 +21,21 @@ use crate::model::{
 
 pub use crate::harness::{Harness, HarnessBuilder, HarnessSession, SessionTools};
 
+pub mod action;
 pub mod coding_agent;
 pub mod coding_tools;
+pub mod contract;
 pub mod conversation;
 pub mod harness;
+pub mod knowledge;
 pub mod model;
 pub mod model_profile;
+pub mod observation;
 pub mod presentation;
+pub mod refs;
 pub mod shell_command;
 pub mod tool;
+pub mod world;
 
 #[derive(Debug, Parser)]
 #[command(

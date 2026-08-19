@@ -8,6 +8,56 @@ agent executes only through the compiled surface pipeline described below.
 The remaining text records the design and implementation phases used for the
 refactor.
 
+## Dynamic semantic machine foundation
+
+The profile refactor answers how one stable capability can be presented to
+different models. It does not, by itself, answer which invocations are legal
+at a particular point in a trajectory. The next foundation now lives beside
+the existing executable tool path:
+
+```text
+World -> Observation -> KnowledgeState -> ActionContract
+                                      \-> later context projection
+
+model output -> profile lowering -> Action -> contract validation -> World
+```
+
+The boundary has these invariants:
+
+1. `KnowledgeState` is authoritative and is changed only by typed
+   `Observation` values.
+2. `Action` and `Observation` are model-independent typed Rust values.
+3. `ActionContract` is rebuilt from current knowledge for every model step.
+4. Historical snapshots and test evidence remain knowledge, but only fresh
+   revisions and current-workspace evidence affect the next action space.
+5. A profile will expose and lower the contract; it cannot redefine the
+   meaning of an action.
+6. A world must revalidate state-changing actions at execution time.
+
+The initial dynamic domains are intentionally small:
+
+- `Read.file` is any file in the latest workspace observation.
+- `Edit.file` is a file with a complete read snapshot that is still current.
+- `Edit.base_revision` is fixed to that snapshot's revision.
+- `Edit.search` must be a nonempty exact substring of that snapshot.
+- `RunTests.tests` contains only currently discovered test references.
+- `Finish(Fixed)` requires nonempty passing evidence for currently discovered
+  tests at the current workspace revision.
+
+The contract retains domains such as all file references and fresh file
+contents even when context projection does not put them in the prompt. That is
+the experimental seam a future static or `.txt` compiler consumes.
+
+`World` is defined now, but there is deliberately no public `FakeWorld` yet.
+The reducer and contract semantics are deterministic and are tested directly
+with typed observation fixtures. A fake environment should be added with the
+first deterministic end-to-end loop, when its exact mutation and test behavior
+is known, rather than making a provisional simulator part of the public API.
+
+These types are not yet adapted onto the current JSON capability executor.
+That migration should happen only after profile exposure/lowering and compiler
+interfaces can preserve the typed semantic boundary end to end.
+
 ## Goals
 
 1. Represent an executable capability independently of how any model invokes it.
