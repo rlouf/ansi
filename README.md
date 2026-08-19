@@ -75,17 +75,17 @@ observations:
 
 ```text
 Action
-  Read | Write | Edit | Glob | Search | RunTests | Bash | Finish
+  Read | Write | Edit | Glob | Search | Bash
 
 Observation
   WorkspaceObserved | FileRead | FileWritten | EditApplied
-  FilesFound | SearchCompleted | TestsFinished | CommandFinished
+  FilesFound | SearchCompleted | CommandFinished
   ActionRejected
 ```
 
 `KnowledgeState` changes only through `Observation`. It retains current file
-and test identities, revisions, read snapshots, and revision-scoped test
-evidence needed to derive the next `ActionContract`. Full turn history lives in
+identities, revisions, and read snapshots needed to derive the next
+`ActionContract`. Full turn history lives in
 `Trajectory`, which records the exact conversation cursor, workspace revision,
 contract, compiled model definitions, constraint mode, canonical actions,
 typed observations, usage, and timing.

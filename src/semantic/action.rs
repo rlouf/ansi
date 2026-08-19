@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::semantic::refs::{FileRef, Revision, TestRef};
+use crate::semantic::refs::{FileRef, Revision};
 
 /// Exactly one semantic action selected during one model call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,12 +20,8 @@ pub enum Action {
     Glob(Glob),
     /// Searches workspace contents.
     Search(Search),
-    /// Runs discovered tests.
-    RunTests(RunTests),
     /// Runs a general command when no narrower semantic action applies.
     Bash(Bash),
-    /// Terminates the trajectory with an explicit status.
-    Finish(Finish),
 }
 
 /// Reads a bounded range from one file selected by opaque reference.
@@ -137,13 +133,6 @@ pub struct Search {
     pub multiline: bool,
 }
 
-/// Runs one or more tests selected by opaque references.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunTests {
-    /// Discovered tests selected from the current action contract.
-    pub tests: Vec<TestRef>,
-}
-
 /// Runs one general shell command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bash {
@@ -151,23 +140,4 @@ pub struct Bash {
     pub command: String,
     /// Optional bounded execution deadline in milliseconds.
     pub timeout_millis: Option<u64>,
-}
-
-/// Terminates one trajectory.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Finish {
-    /// Claimed terminal state.
-    pub status: FinishStatus,
-    /// Human-readable terminal summary.
-    pub summary: String,
-}
-
-/// Status claimed by a terminal action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FinishStatus {
-    /// Claims the task is fixed and supported by current evidence.
-    Fixed,
-    /// Stops because the task cannot safely progress.
-    Blocked,
 }

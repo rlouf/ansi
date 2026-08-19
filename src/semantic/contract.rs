@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::semantic::action::{Action, FinishStatus, WriteTarget};
+use crate::semantic::action::{Action, WriteTarget};
 use crate::semantic::knowledge::KnowledgeState;
-use crate::semantic::refs::{FileRef, Revision, TestRef, WorkspaceRevision};
+use crate::semantic::refs::{FileRef, Revision, WorkspaceRevision};
 
 /// Dynamic edit domain for one freshly read file snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,13 +46,10 @@ pub struct ActionContract {
     readable_files: BTreeSet<FileRef>,
     file_labels: BTreeMap<FileRef, PathBuf>,
     editable_files: BTreeMap<FileRef, EditTargetContract>,
-    runnable_tests: BTreeSet<TestRef>,
-    test_labels: BTreeMap<TestRef, String>,
     search_available: bool,
     glob_available: bool,
     create_available: bool,
     bash_available: bool,
-    finish_statuses: BTreeSet<FinishStatus>,
 }
 
 impl ActionContract {
@@ -86,24 +83,6 @@ impl ActionContract {
         &self.editable_files
     }
 
-    /// Returns every currently selectable discovered test.
-    #[must_use]
-    pub const fn runnable_tests(&self) -> &BTreeSet<TestRef> {
-        &self.runnable_tests
-    }
-
-    /// Returns the authoritative model-facing label for a selectable test.
-    #[must_use]
-    pub fn test_label(&self, test: TestRef) -> Option<&str> {
-        self.test_labels.get(&test).map(String::as_str)
-    }
-
-    /// Returns every current test-reference-to-label mapping.
-    #[must_use]
-    pub const fn test_labels(&self) -> &BTreeMap<TestRef, String> {
-        &self.test_labels
-    }
-
     /// Returns whether semantic search is available.
     #[must_use]
     pub const fn search_available(&self) -> bool {
@@ -126,12 +105,6 @@ impl ActionContract {
     #[must_use]
     pub const fn bash_available(&self) -> bool {
         self.bash_available
-    }
-
-    /// Returns terminal statuses available under current evidence.
-    #[must_use]
-    pub const fn finish_statuses(&self) -> &BTreeSet<FinishStatus> {
-        &self.finish_statuses
     }
 
     /// Checks one lowered action against this exact contract.
@@ -216,21 +189,6 @@ impl ActionContract {
                 }
                 Ok(())
             }
-            Action::RunTests(run) => {
-                if run.tests.is_empty() {
-                    return Err(ContractViolation::EmptyTestSelection);
-                }
-                let mut seen = BTreeSet::new();
-                for test in &run.tests {
-                    if !seen.insert(*test) {
-                        return Err(ContractViolation::DuplicateTest { test: *test });
-                    }
-                    if !self.runnable_tests.contains(test) {
-                        return Err(ContractViolation::UnknownTest { test: *test });
-                    }
-                }
-                Ok(())
-            }
             Action::Bash(bash) => {
                 if !self.bash_available {
                     Err(ContractViolation::UnavailableAction { action: "bash" })
@@ -238,18 +196,6 @@ impl ActionContract {
                     Err(ContractViolation::EmptyCommand)
                 } else {
                     Ok(())
-                }
-            }
-            Action::Finish(finish) => {
-                if finish.summary.trim().is_empty() {
-                    return Err(ContractViolation::EmptyFinishSummary);
-                }
-                if self.finish_statuses.contains(&finish.status) {
-                    Ok(())
-                } else {
-                    Err(ContractViolation::UnavailableFinishStatus {
-                        status: finish.status,
-                    })
                 }
             }
         }
@@ -287,34 +233,15 @@ pub fn build_contract(state: &KnowledgeState) -> ActionContract {
             ))
         })
         .collect();
-    let runnable_tests = state
-        .tests()
-        .values()
-        .filter(|test| test.is_present())
-        .map(|test| test.reference())
-        .collect();
-    let test_labels = state
-        .tests()
-        .values()
-        .filter(|test| test.is_present())
-        .map(|test| (test.reference(), test.name().to_owned()))
-        .collect();
-    let mut finish_statuses = BTreeSet::from([FinishStatus::Blocked]);
-    if state.has_current_passing_evidence() {
-        finish_statuses.insert(FinishStatus::Fixed);
-    }
     ActionContract {
         workspace_revision: state.workspace_revision().cloned(),
         readable_files,
         file_labels,
         editable_files,
-        runnable_tests,
-        test_labels,
         search_available: true,
         glob_available: true,
         create_available: true,
         bash_available: true,
-        finish_statuses,
     }
 }
 
@@ -359,27 +286,8 @@ pub enum ContractViolation {
     EditSearchNotInSnapshot,
     /// An edit replacement would not change contents.
     NoChange,
-    /// No tests were selected.
-    EmptyTestSelection,
-    /// One test was selected more than once.
-    DuplicateTest {
-        /// Duplicated test reference.
-        test: TestRef,
-    },
-    /// A test was not discovered in the current workspace.
-    UnknownTest {
-        /// Rejected test reference.
-        test: TestRef,
-    },
     /// A general command was empty.
     EmptyCommand,
-    /// A finish summary was empty.
-    EmptyFinishSummary,
-    /// A terminal status was not unlocked by current evidence.
-    UnavailableFinishStatus {
-        /// Rejected terminal status.
-        status: FinishStatus,
-    },
 }
 
 impl fmt::Display for ContractViolation {
@@ -406,14 +314,7 @@ impl fmt::Display for ContractViolation {
                 formatter.write_str("edit search is not present in the fresh snapshot")
             }
             Self::NoChange => formatter.write_str("edit replacement would not change contents"),
-            Self::EmptyTestSelection => formatter.write_str("at least one test must be selected"),
-            Self::DuplicateTest { test } => write!(formatter, "{test} was selected more than once"),
-            Self::UnknownTest { test } => write!(formatter, "{test} is not currently discovered"),
             Self::EmptyCommand => formatter.write_str("command cannot be empty"),
-            Self::EmptyFinishSummary => formatter.write_str("finish summary cannot be empty"),
-            Self::UnavailableFinishStatus { status } => {
-                write!(formatter, "finish status {status:?} is unavailable")
-            }
         }
     }
 }

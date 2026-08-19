@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::semantic::action::{Action, SearchOutput};
-use crate::semantic::refs::{FileRef, Revision, TestRef, WorkspaceRevision};
+use crate::semantic::refs::{FileRef, Revision, WorkspaceRevision};
 
 /// Current metadata for one workspace file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,22 +18,11 @@ pub struct ObservedFile {
     pub revision: Revision,
 }
 
-/// Current metadata for one discovered test.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ObservedTest {
-    /// Stable opaque reference assigned by the world.
-    pub test: TestRef,
-    /// Human-readable test identifier.
-    pub name: String,
-}
-
 /// Ambient snapshot of the current workspace inventory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceObserved {
     /// Files currently present in the workspace.
     pub files: Vec<ObservedFile>,
-    /// Tests currently discovered in the workspace.
-    pub tests: Vec<ObservedTest>,
     /// Revision of the complete observed workspace.
     pub workspace_revision: WorkspaceRevision,
 }
@@ -117,38 +106,6 @@ pub struct EditApplied {
     /// Complete resulting contents, retained as a fresh snapshot.
     pub contents: String,
     /// Workspace revision after the edit.
-    pub workspace_revision: WorkspaceRevision,
-}
-
-/// Outcome of one discovered test.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TestResult {
-    /// Test that ran.
-    pub test: TestRef,
-    /// Semantic test status.
-    pub status: TestStatus,
-    /// Bounded diagnostic output.
-    pub output: String,
-}
-
-/// Semantic status of a discovered test.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TestStatus {
-    /// Test passed.
-    Passed,
-    /// Test failed.
-    Failed,
-    /// Test was discovered but skipped.
-    Skipped,
-}
-
-/// Results of one revision-scoped test run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TestsFinished {
-    /// Individual test results.
-    pub results: Vec<TestResult>,
-    /// Workspace revision tested.
     pub workspace_revision: WorkspaceRevision,
 }
 
@@ -257,8 +214,6 @@ pub enum Observation {
     SearchCompleted(SearchCompleted),
     /// Reports a successfully applied edit.
     EditApplied(EditApplied),
-    /// Reports revision-scoped test evidence.
-    TestsFinished(TestsFinished),
     /// Reports a general process result.
     CommandFinished(CommandFinished),
     /// Reports executor revalidation against newer state.

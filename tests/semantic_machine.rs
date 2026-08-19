@@ -1,20 +1,15 @@
 use std::path::PathBuf;
 
-use harness::semantic::action::{Action, Edit, Finish, FinishStatus, Read, Replacement, RunTests};
+use harness::semantic::action::{Action, Edit, Read, Replacement};
 use harness::semantic::contract::{ContractViolation, build_contract};
 use harness::semantic::knowledge::KnowledgeState;
 use harness::semantic::observation::{
-    FileRead, Observation, ObservedFile, ObservedTest, StaleAction, TestResult, TestStatus,
-    TestsFinished, WorkspaceObserved,
+    FileRead, Observation, ObservedFile, StaleAction, WorkspaceObserved,
 };
-use harness::semantic::refs::{FileId, FileRef, Revision, TestId, TestRef, WorkspaceRevision};
+use harness::semantic::refs::{FileId, FileRef, Revision, WorkspaceRevision};
 
 fn file(value: u64) -> FileRef {
     FileRef::new(FileId::new(value))
-}
-
-fn test(value: u64) -> TestRef {
-    TestRef::new(TestId::new(value))
 }
 
 fn revision(value: &str) -> Revision {
@@ -25,11 +20,7 @@ fn workspace(value: &str) -> WorkspaceRevision {
     WorkspaceRevision::new(value)
 }
 
-fn observed(
-    workspace_revision: &str,
-    files: &[(FileRef, &str, &str)],
-    tests: &[(TestRef, &str)],
-) -> Observation {
+fn observed(workspace_revision: &str, files: &[(FileRef, &str, &str)]) -> Observation {
     Observation::WorkspaceObserved(WorkspaceObserved {
         files: files
             .iter()
@@ -37,13 +28,6 @@ fn observed(
                 file: *file,
                 path: PathBuf::from(path),
                 revision: Revision::new(*revision),
-            })
-            .collect(),
-        tests: tests
-            .iter()
-            .map(|(test, name)| ObservedTest {
-                test: *test,
-                name: (*name).to_owned(),
             })
             .collect(),
         workspace_revision: workspace(workspace_revision),
@@ -57,7 +41,6 @@ fn read_snapshot_unlocks_only_a_revision_bound_exact_edit() {
     state.apply(&observed(
         "workspace-1",
         &[(source, "src/retry.py", "file-1")],
-        &[],
     ));
 
     let before_read = build_contract(&state);
@@ -109,7 +92,6 @@ fn external_revision_preserves_history_but_revokes_editability() {
     state.apply(&observed(
         "workspace-1",
         &[(source, "src/retry.py", "file-1")],
-        &[],
     ));
     state.apply(&Observation::FileRead(FileRead {
         file: source,
@@ -127,7 +109,6 @@ fn external_revision_preserves_history_but_revokes_editability() {
     state.apply(&observed(
         "workspace-2",
         &[(source, "src/retry.py", "file-2")],
-        &[],
     ));
     assert_eq!(state.current_revision(source), Some(&revision("file-2")));
     assert!(state.snapshot(source, &revision("file-1")).is_some());
@@ -146,7 +127,6 @@ fn stale_action_updates_current_revision_without_erasing_the_old_snapshot() {
     state.apply(&observed(
         "workspace-1",
         &[(source, "src/retry.py", "file-1")],
-        &[],
     ));
     state.apply(&Observation::FileRead(FileRead {
         file: source,
@@ -177,93 +157,6 @@ fn stale_action_updates_current_revision_without_erasing_the_old_snapshot() {
 }
 
 #[test]
-fn test_and_finish_domains_follow_current_workspace_evidence() {
-    let known_test = test(1);
-    let unknown_test = test(2);
-    let mut state = KnowledgeState::new();
-    state.apply(&observed(
-        "workspace-1",
-        &[],
-        &[(known_test, "tests/test_retry.py::test_retry")],
-    ));
-
-    let before_run = build_contract(&state);
-    assert!(before_run.runnable_tests().contains(&known_test));
-    assert!(!before_run.finish_statuses().contains(&FinishStatus::Fixed));
-    assert!(matches!(
-        before_run.validate(&Action::RunTests(RunTests {
-            tests: vec![unknown_test],
-        })),
-        Err(ContractViolation::UnknownTest { .. })
-    ));
-
-    state.apply(&Observation::TestsFinished(TestsFinished {
-        results: vec![TestResult {
-            test: known_test,
-            status: TestStatus::Passed,
-            output: "passed".to_owned(),
-        }],
-        workspace_revision: workspace("workspace-1"),
-    }));
-    let with_evidence = build_contract(&state);
-    assert!(
-        with_evidence
-            .finish_statuses()
-            .contains(&FinishStatus::Fixed)
-    );
-    assert_eq!(
-        with_evidence.validate(&Action::Finish(Finish {
-            status: FinishStatus::Fixed,
-            summary: "Retry behavior is fixed and tested.".to_owned(),
-        })),
-        Ok(())
-    );
-
-    state.apply(&observed(
-        "workspace-2",
-        &[],
-        &[(known_test, "tests/test_retry.py::test_retry")],
-    ));
-    let after_mutation = build_contract(&state);
-    assert!(
-        !after_mutation
-            .finish_statuses()
-            .contains(&FinishStatus::Fixed)
-    );
-    assert!(matches!(
-        after_mutation.validate(&Action::Finish(Finish {
-            status: FinishStatus::Fixed,
-            summary: "Done.".to_owned(),
-        })),
-        Err(ContractViolation::UnavailableFinishStatus {
-            status: FinishStatus::Fixed
-        })
-    ));
-}
-
-#[test]
-fn passing_results_for_an_undiscovered_test_are_not_finish_evidence() {
-    let known_test = test(1);
-    let mut state = KnowledgeState::new();
-    state.apply(&observed("workspace-1", &[], &[]));
-    state.apply(&Observation::TestsFinished(TestsFinished {
-        results: vec![TestResult {
-            test: known_test,
-            status: TestStatus::Passed,
-            output: "passed".to_owned(),
-        }],
-        workspace_revision: workspace("workspace-1"),
-    }));
-
-    assert!(!state.has_current_passing_evidence());
-    assert!(
-        !build_contract(&state)
-            .finish_statuses()
-            .contains(&FinishStatus::Fixed)
-    );
-}
-
-#[test]
 fn contract_can_hold_large_hidden_reference_domains() {
     let mut state = KnowledgeState::new();
     let files = (0..1_000)
@@ -284,7 +177,6 @@ fn contract_can_hold_large_hidden_reference_domains() {
                 revision: Revision::new(revision),
             })
             .collect(),
-        tests: Vec::new(),
         workspace_revision: workspace("large-workspace"),
     }));
 

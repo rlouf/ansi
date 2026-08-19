@@ -585,7 +585,6 @@ impl World for OpaqueWorld {
     fn observe(&mut self) -> Result<WorkspaceObserved, WorldError> {
         Ok(WorkspaceObserved {
             files: Vec::new(),
-            tests: Vec::new(),
             workspace_revision: WorkspaceRevision::new("opaque"),
         })
     }

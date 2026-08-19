@@ -9,7 +9,7 @@ use crate::semantic::action::{
     Action, Bash, Edit, Glob, Read, Replacement, Search, SearchOutput, Write, WriteTarget,
 };
 use crate::semantic::knowledge::KnowledgeState;
-use crate::semantic::observation::{Observation, RejectionReason, TestStatus};
+use crate::semantic::observation::{Observation, RejectionReason};
 use crate::surface::presentation::{ModelResultErrorCode, ModelVisibleResult, PresentationError};
 
 /// Either one semantic built-in action or an explicitly opaque custom invocation.
@@ -223,18 +223,6 @@ pub(crate) fn render_observation(
             display_file(knowledge, edit.file),
             edit.revision
         )),
-        Observation::TestsFinished(tests) => {
-            let failures = tests
-                .results
-                .iter()
-                .filter(|result| result.status == TestStatus::Failed)
-                .count();
-            ModelVisibleResult::success(format!(
-                "Ran {} tests: {} failed.",
-                tests.results.len(),
-                failures
-            ))
-        }
         Observation::CommandFinished(command) => {
             let mut rendered = command.stdout.clone();
             if !command.stderr.is_empty() {

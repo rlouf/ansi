@@ -29,31 +29,6 @@ impl fmt::Display for FileId {
     }
 }
 
-/// Stable identity of one test known to the harness.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct TestId(u64);
-
-impl TestId {
-    /// Creates a test identity assigned by a world implementation.
-    #[must_use]
-    pub const fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    /// Returns the opaque numeric identity.
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-impl fmt::Display for TestId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
 /// Model-selectable reference to a file known by the harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FileRef {
@@ -77,32 +52,6 @@ impl FileRef {
 impl fmt::Display for FileRef {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "file:{}", self.id)
-    }
-}
-
-/// Model-selectable reference to a discovered test.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct TestRef {
-    id: TestId,
-}
-
-impl TestRef {
-    /// Creates a reference from a world-assigned identity.
-    #[must_use]
-    pub const fn new(id: TestId) -> Self {
-        Self { id }
-    }
-
-    /// Returns the referenced test identity.
-    #[must_use]
-    pub const fn id(self) -> TestId {
-        self.id
-    }
-}
-
-impl fmt::Display for TestRef {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "test:{}", self.id)
     }
 }
 

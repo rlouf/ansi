@@ -208,7 +208,6 @@ impl FilesystemWorld {
         }
         Ok(WorkspaceObserved {
             files,
-            tests: Vec::new(),
             workspace_revision: WorkspaceRevision::new(hasher.finalize().to_hex().to_string()),
         })
     }
@@ -1068,10 +1067,6 @@ impl World for FilesystemWorld {
                 timeout: bash.timeout_millis,
                 _description: None,
             }),
-            Action::RunTests(_) | Action::Finish(_) => Err(ActionFailure::new(
-                RejectionReason::Unsupported,
-                "the filesystem world does not implement this action",
-            )),
         };
 
         match result {
@@ -1139,11 +1134,7 @@ impl FilesystemWorld {
                 WriteTarget::Overwrite { file, .. } => Some(*file),
             },
             Action::Edit(edit) => Some(edit.file),
-            Action::Glob(_)
-            | Action::Search(_)
-            | Action::RunTests(_)
-            | Action::Bash(_)
-            | Action::Finish(_) => None,
+            Action::Glob(_) | Action::Search(_) | Action::Bash(_) => None,
         }?;
         let path = self
             .file_references

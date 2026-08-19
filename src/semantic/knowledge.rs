@@ -6,10 +6,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::semantic::observation::{
-    EditApplied, FileRead, FileWritten, Observation, ObservedFile, ObservedTest, TestStatus,
-    TestsFinished, WorkspaceObserved,
+    EditApplied, FileRead, FileWritten, Observation, ObservedFile, WorkspaceObserved,
 };
-use crate::semantic::refs::{FileId, FileRef, Revision, TestId, TestRef, WorkspaceRevision};
+use crate::semantic::refs::{FileId, FileRef, Revision, WorkspaceRevision};
 
 /// Current and historical metadata known about one file identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,46 +66,15 @@ impl FileSnapshot {
     }
 }
 
-/// Current and historical metadata known about one test identity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KnownTest {
-    reference: TestRef,
-    name: String,
-    present: bool,
-}
-
-impl KnownTest {
-    /// Returns the opaque test reference.
-    #[must_use]
-    pub const fn reference(&self) -> TestRef {
-        self.reference
-    }
-
-    /// Returns the last discovered test name.
-    #[must_use]
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// Returns whether the test was present in the latest workspace observation.
-    #[must_use]
-    pub const fn is_present(&self) -> bool {
-        self.present
-    }
-}
-
 /// Authoritative runtime state accumulated from world observations.
 ///
-/// Historical snapshots and test runs remain available after the workspace
-/// advances, but freshness and evidence are always evaluated against current
-/// revisions.
+/// Historical snapshots remain available after the workspace advances, but
+/// freshness is always evaluated against current revisions.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnowledgeState {
     files: HashMap<FileId, KnownFile>,
     current_revisions: HashMap<FileId, Revision>,
     snapshots: HashMap<FileId, BTreeMap<Revision, FileSnapshot>>,
-    tests: HashMap<TestId, KnownTest>,
-    test_runs: Vec<TestsFinished>,
     workspace_revision: Option<WorkspaceRevision>,
 }
 
@@ -130,10 +98,6 @@ impl KnowledgeState {
                 self.workspace_revision = Some(search.workspace_revision.clone());
             }
             Observation::EditApplied(edit) => self.apply_edit(edit),
-            Observation::TestsFinished(run) => {
-                self.workspace_revision = Some(run.workspace_revision.clone());
-                self.test_runs.push(run.clone());
-            }
             Observation::CommandFinished(command) => {
                 self.workspace_revision = Some(command.workspace_revision.clone());
             }
@@ -169,12 +133,6 @@ impl KnowledgeState {
         &self.files
     }
 
-    /// Returns all current and historical known tests.
-    #[must_use]
-    pub const fn tests(&self) -> &HashMap<TestId, KnownTest> {
-        &self.tests
-    }
-
     /// Returns the current observed revision of one file.
     #[must_use]
     pub fn current_revision(&self, file: FileRef) -> Option<&Revision> {
@@ -198,31 +156,6 @@ impl KnowledgeState {
         self.snapshot(file, revision)
     }
 
-    /// Returns historical revision-scoped test runs.
-    #[must_use]
-    pub fn test_runs(&self) -> &[TestsFinished] {
-        &self.test_runs
-    }
-
-    /// Returns whether passing evidence covers the current workspace revision.
-    #[must_use]
-    pub fn has_current_passing_evidence(&self) -> bool {
-        let Some(current) = &self.workspace_revision else {
-            return false;
-        };
-        self.test_runs.iter().rev().any(|run| {
-            &run.workspace_revision == current
-                && !run.results.is_empty()
-                && run.results.iter().all(|result| {
-                    result.status == TestStatus::Passed
-                        && self
-                            .tests
-                            .get(&result.test.id())
-                            .is_some_and(KnownTest::is_present)
-                })
-        })
-    }
-
     fn apply_workspace(&mut self, observed: &WorkspaceObserved) {
         for known in self.files.values_mut() {
             known.present = false;
@@ -235,12 +168,6 @@ impl KnowledgeState {
         self.current_revisions
             .retain(|file, _revision| present_files.contains(file));
 
-        for known in self.tests.values_mut() {
-            known.present = false;
-        }
-        for test in &observed.tests {
-            self.upsert_test(test);
-        }
         self.workspace_revision = Some(observed.workspace_revision.clone());
     }
 
@@ -255,17 +182,6 @@ impl KnowledgeState {
         );
         self.current_revisions
             .insert(observed.file.id(), observed.revision.clone());
-    }
-
-    fn upsert_test(&mut self, observed: &ObservedTest) {
-        self.tests.insert(
-            observed.test.id(),
-            KnownTest {
-                reference: observed.test,
-                name: observed.name.clone(),
-                present: true,
-            },
-        );
     }
 
     fn apply_file_read(&mut self, read: &FileRead) {
@@ -320,8 +236,6 @@ fn stale_action_file(action: &crate::semantic::action::Action) -> Option<FileRef
         crate::semantic::action::Action::Edit(edit) => Some(edit.file),
         crate::semantic::action::Action::Glob(_)
         | crate::semantic::action::Action::Search(_)
-        | crate::semantic::action::Action::RunTests(_)
-        | crate::semantic::action::Action::Bash(_)
-        | crate::semantic::action::Action::Finish(_) => None,
+        | crate::semantic::action::Action::Bash(_) => None,
     }
 }

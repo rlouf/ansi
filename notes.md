@@ -1,583 +1,380 @@
-# Semantic runtime reorganization
+# `harness`: codebase map
 
-## Status
+## Short version
 
-Implemented. Built-in coding operations now have one semantic execution path:
+`harness` is a small Rust coding-agent runtime and, more specifically, a
+reference harness for testing **knowledge-derived action constraints**.
 
-```text
-profile output -> Action -> World -> Observation -> KnowledgeState
-```
+It runs a model against a local workspace, but its central experiment is not
+the chat loop itself. It is this question:
 
-Programmatically registered custom functions use a deliberately separate
-opaque path and cannot add observations to semantic knowledge. The runtime
-records exact-turn `Trajectory` values and passes the pinned profile surface
-and `ActionContract` through the public `ActionCompiler` boundary before every
-model call.
-
-`UnconstrainedCompiler` and `StaticSchemaCompiler` are operational.
-`DotTxtCompiler` is an explicit unsupported backend marker until an application
-links a concrete `.txt` API; applications can implement `ActionCompiler`
-without changing the harness runtime. The CLI exposes all three conditions and
-does not silently downgrade dynamic compilation.
-
-This is a reorganization and boundary refactor, not a new agent framework. The
-existing CLI, Pi and Claude Code profiles, shell-command profile, packaged
-custom functions, filesystem safety checks, and conversation protocol must
-remain working throughout.
-
-## Objective
-
-The production loop should have one model-independent semantic path:
+> Can the set of actions offered to a model be derived from facts the runtime
+> has actually observed, rather than from prompt instructions alone?
 
 ```text
-World.observe
-    -> Observation
-    -> KnowledgeState.apply
+ordinary coding agent
+  prompt + tool schemas -> model -> tool calls
 
-KnowledgeState
-    -> project_context
-    -> build_contract
-
-ModelContext + compiled model surface
-    -> ModelOutput
-    -> Profile.lower
-    -> Action
-    -> ActionContract.validate
-    -> World.execute
-    -> Observation
-    -> KnowledgeState.apply
-    -> Profile.render_observation
-    -> model-visible result
+this harness
+  observed world -> typed knowledge -> legal-action contract
+                                  -> compiled model surface -> model
+  model output -> canonical action -> revalidation -> observed result
 ```
 
-The model may see JSON functions, constrained shell-shaped text, or another
-presentation. Those representations must lower to the same `Action` values and
-must not change what an action means.
+Today it is a working synchronous CLI with safe-ish filesystem primitives,
+three model-facing profiles, an OpenAI-compatible Chat Completions adapter,
+custom opaque functions, and detailed per-turn traces. It is an experimental
+runtime, not a security sandbox or a full agent product.
 
-## Hard invariants
+## What it does
 
-1. `KnowledgeState` changes only through typed `Observation` values.
-2. One model step selects one canonical `Action` per emitted call.
-3. `ActionContract` is derived from current knowledge, never prompt text.
-4. Profiles own model-facing syntax and rendering, not execution semantics.
-5. Exactly one authoritative `World` owns workspace observation and revision
-   identities for a session.
-6. The world revalidates state-changing actions immediately before mutation.
-7. Historical observations live in `Trajectory`; knowledge retains only the
-   state and indexes needed for context and contract derivation.
-8. Provider transport types and `serde_json::Value` stop at the presentation
-   boundary.
-9. Opaque custom functions cannot silently assert semantic knowledge.
-10. Every migration phase leaves the existing test suite green.
+The packaged binary runs one coding task in the current directory:
 
-## Organizational problems addressed
+```bash
+cargo run -- run \
+  --task "Fix the failing parser tests" \
+  --base-url http://127.0.0.1:8080/v1 \
+  --model your-model \
+  --profile pi \
+  --constraints unconstrained \
+  --max-turns 20
+```
 
-### `coding_tools.rs` owns too much
+For each turn it:
 
-The former module contained model schemas, canonical JSON argument structs,
-filesystem reference allocation, workspace hashing, read/write/edit logic,
-glob and grep logic, Bash process management, output rendering, and provider
-routing. At more than 1,800 lines it obscures the semantic boundaries.
+1. scans the workspace and hashes every visible file;
+2. reduces that observation into authoritative `KnowledgeState`;
+3. derives an `ActionContract` describing the legal next actions;
+4. compiles the selected profile and contract into model-visible tools;
+5. calls an OpenAI-compatible endpoint;
+6. lowers the model's Pi, Claude, or shell syntax into canonical `Action`s;
+7. validates and executes each action;
+8. feeds typed `Observation`s back into knowledge and the conversation;
+9. records the exact turn in a serializable `Trajectory`.
 
-### Ambient observation is attached to every tool executor
+The CLI exits successfully when the model returns terminal prose without tool
+calls. Progress is written to stderr; the final assistant message goes to
+stdout.
 
-`ToolExecutor::observe()` let every provider emit workspace snapshots. If two
-providers do so, applying the second `WorkspaceObserved` can incorrectly mark
-the first provider's files absent. Ambient state must instead come from one
-session-owned `World`.
+## The core runtime loop
 
-### Built-ins use a hidden observation buffer
+```mermaid
+sequenceDiagram
+    participant CLI
+    participant Agent as CodingAgent
+    participant World as FilesystemWorld
+    participant K as KnowledgeState
+    participant C as ActionCompiler
+    participant Model
 
-`FilesystemCodingTools::pending_observations` was cleared before execution,
-mutated by operation helpers, and drained afterward. That made an operation's
-semantic result implicit and risked stale observations if execution was
-rearranged. Operations now return their observations directly.
+    CLI->>Agent: step()
+    Agent->>World: observe()
+    World-->>Agent: WorkspaceObserved
+    Agent->>K: apply(observation)
+    Agent->>K: build_contract()
+    K-->>Agent: exact ActionContract
+    Agent->>C: compile(profile surface, contract)
+    C-->>Agent: CompiledSurface
+    Agent->>Model: prompt + conversation + tools
+    Model-->>Agent: assistant text and/or tool calls
+    Agent->>Agent: decode -> lower -> validate
+    Agent->>World: execute(canonical Action)
+    World-->>Agent: typed Observation
+    Agent->>K: apply(observation)
+    Agent->>Agent: render result + record TurnTrace
+```
 
-### Semantic and presentation errors are mixed
+The exact contract is pinned for the whole assistant response. If the model
+emits several calls, every call is checked against the same generation-time
+contract. The filesystem world still checks live revisions immediately before
+a mutation, so constrained generation never replaces executor-side safety.
 
-`ToolErrorCode`, `ToolOutcome`, and `ToolExecution` crossed execution and
-rendering boundaries. The world now uses typed rejection values, while profiles
-decide how those values are rendered for a model.
+The implementation lives mainly in [`CodingAgent::step`](src/runtime/agent.rs),
+with contract derivation in [`semantic/contract.rs`](src/semantic/contract.rs)
+and execution in [`world/filesystem/mod.rs`](src/world/filesystem/mod.rs).
 
-### Knowledge retains trajectory-shaped data
+## The key idea: knowledge changes what is legal
 
-Unbounded search, glob, and command histories were stored directly in
-`KnowledgeState`. Complete history now belongs to `Trajectory`; knowledge keeps
-only the state and explicit derived indexes needed by contracts and context.
+Edits and overwrites are not authorized merely because the model supplied a
+path. A fresh read unlocks a revision-bound mutation domain:
 
-## Target source layout
+```text
+workspace observation
+  file F exists at revision R1
+  legal: Read(F)
+  illegal: Edit(F)
 
-Keep one crate until the semantic interfaces stabilize:
+Read(F)
+  stores the complete R1 snapshot
+  legal: Edit(F, base_revision=R1, search=<substring of snapshot>)
+
+external change or Bash mutation
+  file F is now revision R2
+  old snapshot remains historical knowledge
+  Edit(F, R1, ...) is no longer legal
+
+Read(F) again
+  stores the R2 snapshot
+  legal: Edit(F, base_revision=R2, ...)
+```
+
+`ActionContract` currently carries:
+
+- selectable file references;
+- model-facing labels for those opaque references;
+- fresh edit targets, their one valid revision, and their complete source text;
+- availability flags for search, glob, create, and Bash;
+
+This is richer than an ordinary static JSON Schema. A future dynamic compiler
+can constrain a model to the exact files, revisions, and edit strings that are
+valid for that turn.
+
+## Architecture
 
 ```text
 src/
-  semantic/
-    mod.rs
-    refs.rs
-    action.rs
-    observation.rs
-    knowledge.rs
-    contract.rs
-
-  world/
-    mod.rs
-    filesystem/
-      mod.rs
-      index.rs
-      observe.rs
-      read.rs
-      mutate.rs
-      search.rs
-      process.rs
-
-  surface/
-    mod.rs
-    profile.rs
-    presentation.rs
-    shell.rs
-    builtin/
-      pi.rs
-      claude.rs
-
-  runtime/
-    mod.rs
-    agent.rs
-    harness.rs
-    trajectory.rs
-
-  provider/
-    mod.rs
-    conversation.rs
-    openai.rs
-
-  capability/
-    mod.rs
-    opaque.rs
-
-  lib.rs
-  main.rs
+├── semantic/       # model-independent Actions, Observations, Knowledge, Contracts
+├── world/          # authoritative environment boundary; filesystem implementation
+├── surface/        # profiles, tool presentations, lowering, compiler seam
+├── runtime/        # harness composition, agent loop, per-turn trajectories
+├── provider/       # conversation protocol and OpenAI-compatible transport
+├── capability/     # built-in capability IDs and opaque custom functions
+├── lib.rs          # public API and CLI implementation
+└── main.rs         # seven-line binary entry point
 ```
 
-Dependency direction:
+The dependency boundaries are intentional:
 
 ```text
-semantic <- world
-semantic <- surface
-semantic <- runtime -> world
-                    -> surface
-                    -> provider
-
-capability/opaque -> runtime
-provider          -/-> world
-surface           -/-> filesystem implementation
-semantic          -/-> serde_json::Value
+model/provider JSON
+        |
+        v
+presentation surface ---- custom opaque invocation ----> custom executor
+        |
+        v
+canonical Action -> ActionContract -> World -> Observation -> KnowledgeState
+                                                        |
+                                                        v
+                                                    Trajectory
 ```
 
-The `semantic` module may derive `Serialize`/`Deserialize` for tracing, but no
-semantic executor interface accepts raw JSON as its meaning.
+### `semantic/`: the model-independent state machine
 
-## Target semantic interfaces
+[`semantic/action.rs`](src/semantic/action.rs) defines the canonical DSL:
 
-### Actions
-
-The canonical DSL must cover the behavior the shipped profiles already expose.
-Do not force current tools through an underspecified action merely to preserve
-the first sketch.
-
-```rust
-pub enum Action {
-    Read(Read),
-    Write(Write),
-    Edit(Edit),
-    Glob(Glob),
-    Search(Search),
-    RunTests(RunTests),
-    Bash(Bash),
-    Finish(Finish),
-}
+```text
+Action
+├── Read / Write / Edit
+├── Glob / Search
+└── Bash
 ```
 
-Important details:
+[`semantic/observation.rs`](src/semantic/observation.rs) defines authoritative
+results such as `FileRead`, `EditApplied`, `CommandFinished`, and
+`ActionRejected`. [`semantic/knowledge.rs`](src/semantic/knowledge.rs) is a
+reducer: it changes state only by applying those observations.
 
-- `Read` selects a `FileRef` and may include a model-independent range.
-- overwriting an existing file carries its `FileRef` and `base_revision`;
-- creating a file carries a validated workspace-relative path;
-- `Edit` carries a `FileRef`, `base_revision`, and one or more exact
-  replacements because Pi already emits atomic edit batches;
-- `Glob` and `Search` preserve their semantic options without copying either
-  Pi's or Claude's argument names;
-- `Bash` carries a command and bounded deadline, not presentation-only
-  description text;
-- `RunTests` remains distinct even if the initial shell profile lowers
-  `pytest`-shaped syntax to it;
-- `Finish(Fixed)` remains evidence-gated even if existing compatibility
-  profiles initially continue to finish with ordinary prose.
+This separation prevents rendered tool text from silently becoming a trusted
+fact. Knowledge keeps current identities, revisions, and fresh read snapshots;
+full historical turn payloads belong to the trajectory.
 
-One action may contain a batch, such as multiple exact replacements, but it is
-still one atomic semantic action with one observation.
+### `world/`: the authority boundary
 
-### Observations and failures
-
-Successful execution returns one typed observation. Ambient observation uses
-the same top-level type.
+The tiny [`World`](src/world/mod.rs) trait has only two operations:
 
 ```rust
-pub enum Observation {
-    WorkspaceObserved(WorkspaceObserved),
-    FileRead(FileRead),
-    FileWritten(FileWritten),
-    EditApplied(EditApplied),
-    FilesFound(FilesFound),
-    SearchCompleted(SearchCompleted),
-    TestsFinished(TestsFinished),
-    CommandFinished(CommandFinished),
-    ActionRejected(ActionRejected),
-}
-```
-
-`ActionRejected` should cover stale revisions and recoverable semantic
-failures. It retains the attempted action, a stable semantic reason, and the
-current relevant revision when available. Provider/presentation errors such as
-malformed JSON are not world observations because no action existed yet.
-
-### World
-
-Use one object-safe execution boundary:
-
-```rust
-pub trait World: Send {
+trait World {
     fn observe(&mut self) -> Result<WorkspaceObserved, WorldError>;
-
-    fn execute(
-        &mut self,
-        action: Action,
-    ) -> Result<Observation, WorldError>;
+    fn execute(&mut self, action: Action) -> Result<Observation, WorldError>;
 }
 ```
 
-`WorldError` is reserved for inability to observe or execute at all, such as a
-lost workspace root. Normal action rejection is an `Observation` so it can be
-recorded, reduced, rendered, and learned from.
+`FilesystemWorld` owns the canonical workspace root, stable `FileRef`s,
+content hashes, read stamps, traversal, file mutation, search, and subprocess
+execution. Normal failures become typed `ActionRejected` observations; a
+`WorldError` is reserved for a fatal inability to interact with the world.
 
-### Filesystem world
+Important protections include:
 
-`FilesystemWorld` owns:
+- rejecting absolute paths, parent traversal, and symlink components;
+- checking that the workspace root itself has not been replaced;
+- requiring a fresh read before overwriting or editing an existing file;
+- rechecking the content revision before atomic replacement;
+- bounding file sizes, search results, process output, and process duration;
+- killing the process group after a Bash timeout;
+- clearing read authority after Bash, because it may mutate anything.
 
-- canonical workspace authority;
-- root identity checks;
-- the stable path-to-`FileRef` index;
-- file and workspace content revisions;
-- read snapshots required for safe mutation;
-- filesystem traversal and ignore policy;
-- exact atomic edits and writes;
-- search/glob implementations;
-- subprocess execution and post-command observation.
+This is still **not a sandbox**: Bash has the operating-system permissions of
+the `harness` process.
 
-Operations return typed values directly:
+### `surface/`: model dialects without semantic duplication
 
-```rust
-fn read(&mut self, action: Read) -> Result<FileRead, ActionRejected>;
-fn edit(&mut self, action: Edit) -> Result<EditApplied, ActionRejected>;
-fn bash(&mut self, action: Bash) -> Result<CommandFinished, ActionRejected>;
+Profiles own the names, schemas, prompt, parsing, and rendering the model sees.
+They do not own filesystem semantics.
+
+| Profile | Model-visible form | Canonical meaning |
+| --- | --- | --- |
+| Pi | `read({"path":"a.rs"})` | `fs.read` -> `Action::Read` |
+| Claude Code | `Read({"file_path":"a.rs"})` | `fs.read` -> `Action::Read` |
+| shell-command | `cat a.rs` | `fs.read` -> `Action::Read` |
+
+The packaged profiles are:
+
+- `pi` (default): `read`, `bash`, `edit`, `write`;
+- `claude-code`: `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Bash`;
+- `shell-command`: strict `cat PATH` and `rg QUERY` text, plus selected
+  structured mutation/process tools.
+
+[`surface/presentation.rs`](src/surface/presentation.rs) compiles profile
+bindings and rejects unknown capability targets, duplicate visible names, and
+ambiguous text triggers. [`surface/lowering.rs`](src/surface/lowering.rs)
+converts canonical presentation arguments into typed actions using current
+knowledge—for example, resolving a path to a `FileRef` and inserting the fresh
+revision the model should not author itself.
+
+### `runtime/`: composition, execution, and evidence
+
+[`runtime/harness.rs`](src/runtime/harness.rs) builds an immutable `Harness`
+from capability providers, custom functions, profiles, defaults, and aliases.
+Workspace-bound state is created only when a session starts.
+
+[`runtime/agent.rs`](src/runtime/agent.rs) owns the conversation, knowledge,
+selected profile, compiler, retries, call limits, trace, and trajectory. Model
+transport failures can retry the exact unchanged conversation prefix; malformed
+tool calls become correlated error results so the next turn can recover.
+
+[`runtime/trajectory.rs`](src/runtime/trajectory.rs) records, for every turn:
+
+```text
+conversation cursor + workspace revision + exact ActionContract
++ compiled tool definitions + constraint mode + assistant message index
++ canonical actions + typed observations + token usage + timing
 ```
 
-There is no `pending_observations` field. When an action can change arbitrary
-workspace state, the runtime performs a fresh `world.observe()` immediately
-after applying the action observation.
+That record is the measurement layer suggested by the crate's description: it
+makes unconstrained, static, and eventually dynamic generation comparable on
+the same model, task, profile, and world.
 
-### Knowledge
+### `provider/`: deliberately narrow transport
 
-Keep authoritative current and historical semantic state:
+[`provider/conversation.rs`](src/provider/conversation.rs) enforces an
+append-only user/assistant/tool-result protocol, including correlation of
+parallel tool calls. It also maintains a BLAKE3 chain digest so a lightweight
+cursor identifies an exact conversation prefix.
 
-```rust
-pub struct KnowledgeState {
-    files: HashMap<FileId, KnownFile>,
-    current_revisions: HashMap<FileId, Revision>,
-    snapshots: HashMap<FileId, BTreeMap<Revision, FileSnapshot>>,
-    tests: HashMap<TestId, KnownTest>,
-    test_runs: Vec<TestsFinished>,
-    workspace_revision: Option<WorkspaceRevision>,
-}
+[`provider/model.rs`](src/provider/model.rs) contains one synchronous adapter
+for OpenAI-compatible Chat Completions. It supports bearer tokens, optional
+reasoning effort, bounded responses, request IDs, usage, timing, multiple tool
+calls, and retry classification.
+
+### `capability/`: built-ins and custom extensions
+
+The six built-in capability identities are `fs.read`, `fs.write`, `fs.edit`,
+`fs.glob`, `fs.search`, and `process.bash`.
+
+Applications can add programmatic `OpaqueFunction`s and bind them into custom
+profiles. They can affect the transcript, but their arbitrary output cannot
+modify semantic knowledge. That is a deliberate trust boundary, not a missing
+JSON hook.
+
+## What is complete
+
+- The CLI, conversation loop, OpenAI-compatible adapter, retries, call limits,
+  and result correlation work.
+- Pi, Claude Code, and strict shell-shaped presentations lower to the same
+  canonical built-ins.
+- Workspace observations, reads, writes, edits, globbing, search, and Bash
+  produce typed observations.
+- Knowledge-derived contracts are rebuilt and pinned on every model turn.
+- File mutations are read- and revision-gated, then revalidated by the world.
+- Custom profiles and opaque custom functions can be compiled into a harness.
+- Exact semantic trajectories are retained in memory and serializable.
+- The test suite covers the semantic state machine, runtime, profiles,
+  filesystem safety, conversation protocol, CLI, and composition API.
+
+## What is not complete
+
+These gaps matter when interpreting the architecture:
+
+1. **Dynamic compilation is only a seam.** `DotTxtCompiler` intentionally
+   returns `CompileError::Unsupported`; `--constraints dynamic` does not run.
+2. **Static and unconstrained compilation currently emit the same profile
+   definitions.** The mode is useful for tracing and for swapping compiler
+   implementations, but the built-in static compiler is not a separate decoder.
+3. **Completion is outside the semantic DSL.** It intentionally remains an
+   ordinary assistant response without tool calls.
+4. **Trajectories are in-memory API data.** They serialize, but the packaged CLI
+   does not yet persist or export them as benchmark artifacts.
+5. **There is one provider adapter.** No streaming, Responses API adapter,
+   persistent sessions, scheduler, TUI, or multi-agent runtime is present.
+6. **Bash is powerful.** The path protections around file tools do not confine
+   arbitrary commands; untrusted execution still needs a container or OS sandbox.
+7. **The filesystem implementation is monolithic.** Its boundary is clean, but
+   read, mutation, search, scanning, and process code still share one large file.
+
+## Where it is going
+
+The repository history shows a completed architectural pivot:
+
+```text
+typed-policy prototype
+  -> conversation-first coding agent
+  -> configurable Pi / Claude / shell presentations
+  -> static Harness composition
+  -> capability vs presentation separation
+  -> typed World / Observation / Knowledge / ActionContract pipeline
+  -> compiler seam and semantic Trajectory
 ```
 
-Do not keep complete command output, every search result, or every glob result
-here merely because they are observations. Those belong in the trajectory.
-Add a knowledge index only when `build_contract` or `project_context` has a
-specific query that needs it.
+The clearest next milestone is a real dynamic `ActionCompiler`, especially the
+documented `.txt` integration. It would convert each exact `ActionContract`
+into generation-time domains such as:
 
-### Trajectory
-
-Trajectory is the complete append-only execution record:
-
-```rust
-pub struct TurnTrace {
-    pub workspace_revision: WorkspaceRevision,
-    pub context: ModelContext,
-    pub contract: ActionContract,
-    pub surface: ModelSurfaceDescription,
-    pub model_output: ModelOutput,
-    pub action: Option<Action>,
-    pub observation: Option<Observation>,
-    pub timing: TurnTiming,
-    pub usage: Option<ModelUsage>,
-}
+```text
+Read.path      ∈ currently observed files
+Edit.path      ∈ files with a fresh read snapshot
+Edit.revision  = the one current snapshot revision
+Edit.old_text  ∈ exact substrings of that snapshot
 ```
 
-The existing payload-free conversation trace may remain for operational
-diagnostics, but semantic evaluation needs exact per-turn context, contract,
-surface, output, action, and observation. Large payload policy should be
-explicit rather than accidentally duplicating the conversation.
+That would make the project's three experimental conditions genuinely
+different:
 
-## Target profile and surface interfaces
-
-Profiles remain authored programmatically:
-
-```rust
-let profile = ModelProfile::new("pi", PI_SYSTEM_PROMPT)
-    .bind(pi::read())
-    .bind(pi::bash())
-    .bind(pi::edit())
-    .bind(pi::write());
+```text
+unconstrained  authored tool schemas only
+static         schema-constrained generation
+dynamic        schema + knowledge-derived per-turn domains
 ```
 
-The runtime interface becomes contract-aware:
+After that, the existing seams suggest—but do not yet promise—three natural
+extensions:
 
-```rust
-pub trait Profile: Send + Sync {
-    fn build_context(&self, input: ContextInput<'_>) -> ModelContext;
+- export trajectories and run comparative agent evaluations;
+- add a typed test capability later if evaluations require one;
+- add explicitly typed semantic extension points for domains beyond the
+  filesystem, without letting opaque tool output become trusted knowledge.
 
-    fn expose(
-        &self,
-        contract: &ActionContract,
-    ) -> Result<ModelSurface, ProfileError>;
+The code is intentionally **not** pointing toward a general plugin platform,
+generic fact graph, multi-agent scheduler, or full interactive IDE. Its shape
+is much narrower: a reliable experimental kernel for comparing how models act
+when their action space is progressively constrained by verified state.
 
-    fn lower(
-        &self,
-        output: ModelOutput,
-        contract: &ActionContract,
-    ) -> Result<Action, ProfileError>;
+## Best reading order
 
-    fn render_observation(
-        &self,
-        observation: &Observation,
-    ) -> ModelMessage;
-}
+```text
+README.md
+  -> src/lib.rs                    # CLI and public exports
+  -> src/runtime/agent.rs          # full turn loop
+  -> src/semantic/contract.rs      # the central experiment
+  -> src/semantic/knowledge.rs     # authoritative reducer
+  -> src/surface/profile.rs        # model dialects
+  -> src/surface/lowering.rs       # dialect -> canonical action
+  -> src/world/filesystem/mod.rs   # execution and safety
+  -> src/runtime/trajectory.rs     # measurement record
+  -> tests/semantic_machine.rs     # contract rules in executable form
+  -> tests/coding_agent.rs         # end-to-end runtime behavior
 ```
 
-The concrete authored `ModelProfile` can implement this behavior through its
-bindings; users should not need to implement the trait for ordinary profiles.
-
-Static compatibility comes first: compile the same current schemas while
-lowering them to typed actions. Dynamic domains are added only after the typed
-path is complete.
-
-## Custom capabilities
-
-The existing `.function(...)` API is useful and should remain simple. Arbitrary
-functions cannot automatically become semantic observations because the core
-does not know what their output means.
-
-Keep two explicit classes:
-
-### Opaque function
-
-```rust
-pub trait Function: Send + Sync {
-    fn contract(&self) -> ToolContract;
-    fn start(&self, context: &SessionContext)
-        -> Result<Box<dyn FunctionExecutor>, ToolSetupError>;
-}
-```
-
-Opaque functions affect the model transcript but not `KnowledgeState`. Their
-current API remains compatible during the refactor.
-
-### Semantic extension
-
-Do not add a generic fact graph. When a real use case appears, add an explicit
-extension interface that owns all four operations:
-
-- derive its action domain from knowledge;
-- lower its model representation to a typed extension action;
-- execute that action;
-- reduce its typed observation.
-
-Until that interface is justified, custom functions must not inject arbitrary
-JSON into semantic knowledge.
-
-## Implementation phases
-
-### Phase 0 — Characterize the transitional runtime
-
-- Preserve exact Pi, Claude Code, and shell-command model definitions.
-- Add fixtures for every current presentation-to-canonical argument mapping.
-- Preserve filesystem safety, timeout, output-bound, and conversation tests.
-- Add an integration fixture containing ambient observation, read, edit,
-  external mutation, Bash mutation, and the resulting knowledge transitions.
-
-Exit criterion: reorganizing files or interfaces cannot silently change the
-current CLI behavior.
-
-### Phase 1 — Move modules without changing behavior
-
-- Create `semantic`, `surface`, `runtime`, and `provider` modules.
-- Move existing files and maintain temporary public re-exports from old paths.
-- Split `model.rs` into provider-neutral model types and the OpenAI-compatible
-  HTTP adapter.
-- Split harness composition from runtime routing.
-
-Exit criterion: no semantic changes and all tests pass through both canonical
-and compatibility import paths.
-
-### Phase 2 — Extract `FilesystemWorld`
-
-- Move workspace root identity, file-reference registry, hashing, scanning,
-  traversal, and read stamps out of `FilesystemCodingTools`.
-- Split read, mutation, search, and process implementation into focused files.
-- Give `HarnessSession` exactly one `Box<dyn World>`.
-- Remove `ToolExecutor::observe()` and provider aggregation of workspace
-  observations.
-
-Exit criterion: only the world can emit `WorkspaceObserved`, and two custom
-providers cannot invalidate each other's state.
-
-### Phase 3 — Complete the canonical action DSL
-
-- Add `Write` and `Glob` action variants.
-- Add read ranges, edit batches, search options, and Bash deadlines.
-- Separate create-file and overwrite-file preconditions.
-- Update `ActionContract` validation for every new action field.
-- Add serialization round-trip tests for all action and observation variants.
-
-Exit criterion: every shipped built-in model call has a lossless canonical
-`Action` representation.
-
-### Phase 4 — Lower current profiles to typed actions
-
-- Change presentation decoders from canonical JSON output to typed action
-  builders.
-- Supply a lowering context that resolves paths to current `FileRef`s and
-  inserts current revisions that the model should not author.
-- Keep provider-visible schemas and command syntax unchanged initially.
-- Reject unknown paths, stale files, and malformed syntax before execution with
-  recoverable correlated results.
-
-Exit criterion: built-in execution no longer accepts
-`ToolInvocation<serde_json::Value>`.
-
-### Phase 5 — Execute actions through the world
-
-- Replace built-in `ToolExecutor` routing with `World::execute(Action)`.
-- Return typed observations directly from each operation.
-- Remove `FilesystemCodingTools::pending_observations`.
-- Convert stale revision and normal action failures into `ActionRejected`.
-- Move model-facing formatting into profile observation renderers.
-
-Exit criterion: no filesystem operation constructs `ToolOutcome` or
-`ToolExecution`.
-
-### Phase 6 — Make the agent loop semantic
-
-- Observe once before each model turn.
-- Apply ambient observation to knowledge.
-- Build context and action contract independently.
-- Compile/expose the selected profile surface.
-- Lower each model emission to an action and validate against the exact
-  contract used for generation.
-- Execute, apply, record, and render its observation.
-- Re-observe after actions that can cause arbitrary mutations.
-
-Exit criterion: the production loop visibly matches the objective loop near
-the top of this document.
-
-### Phase 7 — Separate trajectory from knowledge
-
-- Introduce semantic `Trajectory` and `TurnTrace`.
-- Move complete search, glob, and command histories out of `KnowledgeState`.
-- Retain only explicit reducer indexes required by contracts/context.
-- Dump stable JSON for deterministic inspection and evaluation.
-
-Exit criterion: knowledge size reflects current semantic state rather than the
-length of the entire session.
-
-### Phase 8 — Add the compiler seam
-
-```rust
-pub trait ActionCompiler {
-    fn compile(
-        &self,
-        surface: &ModelSurface,
-        contract: &ActionContract,
-    ) -> Result<CompiledSurface, CompileError>;
-}
-```
-
-- Implement `UnconstrainedCompiler` first as the compatibility baseline.
-- Add `StaticSchemaCompiler` without knowledge-derived domains.
-- Add `.txt` dynamic domains for file/test references, edit revisions, and
-  exact edit search strings.
-- Keep executor revalidation even under constrained generation.
-
-Exit criterion: the same model/profile/world can run under unconstrained,
-static, and dynamic compilation.
-
-### Phase 9 — Remove compatibility scaffolding
-
-- Remove old module re-exports after downstream examples migrate.
-- Delete canonical JSON argument structs for built-ins.
-- Remove built-in `ToolExecutor`, `ToolResult`, and rendering adapters once only
-  opaque custom functions use that path.
-- Rename remaining opaque-tool types so they cannot be confused with semantic
-  actions and observations.
-- Re-run the public API and dependency-direction audit.
-
-Exit criterion: there is one semantic built-in path and one clearly separate
-opaque extension path.
-
-## Commit sequence
-
-Keep changes reviewable and bisectable:
-
-1. `Reorganize semantic and runtime modules`
-2. `Extract the filesystem world`
-3. `Complete canonical coding actions`
-4. `Lower built-in profiles to typed actions`
-5. `Execute canonical actions through the world`
-6. `Run the agent from knowledge-derived contracts`
-7. `Separate semantic trajectory from knowledge`
-8. `Add static and dynamic compiler boundaries`
-9. `Remove transitional tool execution scaffolding`
-
-Each commit must pass formatting, strict Clippy, all targets, rustdoc warnings,
-and the complete test suite before the next phase begins.
-
-## V0 non-goals
-
-- public `FakeWorld` API;
-- generic knowledge/fact graph;
-- profile inheritance or runtime profile language;
-- dynamic plugins or shared libraries;
-- multi-agent execution;
-- persistent sessions, queues, or scheduling;
-- general shell parsing;
-- TUI work;
-- provider generalization beyond what the compiler experiment needs.
-
-A deterministic test-only world should be introduced when Phase 6 needs full
-loop fixtures. It should remain private until its semantics prove useful as a
-public testing API.
-
-## Completion criteria
-
-The reorganization is complete when:
-
-- one authoritative world observes and executes the workspace;
-- every built-in model emission lowers to a typed action;
-- every built-in result is a typed observation;
-- knowledge and trajectory have distinct responsibilities;
-- profiles change syntax and rendering without changing semantics;
-- the exact current action contract is available to a compiler;
-- custom opaque functions remain usable without pretending to be semantic;
-- Pi, Claude Code, and shell-command compatibility tests remain green;
-- `coding_tools.rs`, `pending_observations`, and the built-in canonical JSON
-  executor no longer exist.
+If you only read three files, read `runtime/agent.rs`,
+`semantic/contract.rs`, and `tests/semantic_machine.rs`. Together they explain
+what makes this repository distinct from a conventional tool-calling loop.
