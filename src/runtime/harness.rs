@@ -5,10 +5,11 @@ use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use crate::capability::opaque::{
-    CapabilityContract, CapabilityId, CapabilityProvider, CapabilitySetupError, OpaqueErrorCode,
-    OpaqueExecutor, OpaqueFunction, OpaqueFunctionExecutor, OpaqueInvocation, OpaqueOutcome,
+use crate::capability::{
+    Capability, CapabilityContract, CapabilityErrorCode, CapabilityExecutor, CapabilityId,
+    CapabilityInvocation, CapabilityOutcome, CapabilityProvider, CapabilitySetupError,
     SessionContext,
 };
 use crate::provider::conversation::ConversationError;
@@ -151,15 +152,12 @@ impl Error for HarnessError {
     }
 }
 
-struct FunctionProvider<F> {
-    function: F,
+struct SingleCapabilityProvider {
+    capability: Arc<dyn Capability>,
     contract: CapabilityContract,
 }
 
-impl<F> CapabilityProvider for FunctionProvider<F>
-where
-    F: OpaqueFunction,
-{
+impl CapabilityProvider for SingleCapabilityProvider {
     fn contracts(&self) -> Vec<CapabilityContract> {
         vec![self.contract.clone()]
     }
@@ -167,32 +165,34 @@ where
     fn start(
         &self,
         context: &SessionContext,
-    ) -> Result<Option<Box<dyn OpaqueExecutor>>, CapabilitySetupError> {
-        Ok(Some(Box::new(SingleFunctionExecutor {
-            tool: self.contract.id().clone(),
-            executor: self.function.start(context)?,
+    ) -> Result<Option<Box<dyn CapabilityExecutor>>, CapabilitySetupError> {
+        Ok(Some(Box::new(SingleCapabilityExecutor {
+            capability_id: self.contract.id().clone(),
+            capability: Arc::clone(&self.capability),
+            context: context.clone(),
         })))
     }
 }
 
-struct SingleFunctionExecutor {
-    tool: CapabilityId,
-    executor: Box<dyn OpaqueFunctionExecutor>,
+struct SingleCapabilityExecutor {
+    capability_id: CapabilityId,
+    capability: Arc<dyn Capability>,
+    context: SessionContext,
 }
 
-impl OpaqueExecutor for SingleFunctionExecutor {
-    fn execute(&mut self, invocation: OpaqueInvocation) -> OpaqueOutcome {
-        if invocation.tool() != &self.tool {
-            return OpaqueOutcome::error(
-                OpaqueErrorCode::UnknownCapability,
+impl CapabilityExecutor for SingleCapabilityExecutor {
+    fn execute(&mut self, invocation: CapabilityInvocation) -> CapabilityOutcome {
+        if invocation.capability_id() != &self.capability_id {
+            return CapabilityOutcome::error(
+                CapabilityErrorCode::UnknownCapability,
                 format!(
-                    "function executor does not own {}",
-                    invocation.tool().as_str()
+                    "capability executor does not own {}",
+                    invocation.capability_id().as_str()
                 ),
             );
         }
-        let (_tool, arguments) = invocation.into_parts();
-        self.executor.execute(arguments)
+        let (_capability_id, arguments) = invocation.into_parts();
+        self.capability.execute(&self.context, arguments)
     }
 }
 
@@ -221,12 +221,14 @@ impl HarnessBuilder {
         self
     }
 
-    /// Adds one canonical function, automatically adapting it to a provider.
+    /// Adds one independently executable capability.
     #[must_use]
-    pub fn function(mut self, function: impl OpaqueFunction + 'static) -> Self {
-        let contract = function.contract();
-        self.providers
-            .push(Box::new(FunctionProvider { function, contract }));
+    pub fn capability(mut self, capability: impl Capability + 'static) -> Self {
+        let contract = capability.contract();
+        self.providers.push(Box::new(SingleCapabilityProvider {
+            capability: Arc::new(capability),
+            contract,
+        }));
         self
     }
 
@@ -366,7 +368,7 @@ impl Harness {
         HarnessBuilder::new()
     }
 
-    /// Builds the packaged Pi-default harness used by the repository binary.
+    /// Builds the packaged Pi-default runtime used by the repository binary.
     pub fn builtin() -> Result<Self, HarnessError> {
         Self::builder()
             .provider(FilesystemProvider)
@@ -422,7 +424,7 @@ impl Harness {
         &self,
         root: impl AsRef<Path>,
         requested: Option<&str>,
-    ) -> Result<(OpaqueRouter, Box<dyn World>, ModelProfile, ModelSurface), HarnessError> {
+    ) -> Result<(CapabilityRouter, Box<dyn World>, ModelProfile, ModelSurface), HarnessError> {
         let identity = self.resolve_profile(requested)?;
         let compiled = self.profiles.get(identity).expect("resolved profile");
         let context = SessionContext::new(root).map_err(HarnessError::SessionSetup)?;
@@ -449,12 +451,12 @@ impl Harness {
             }
         }
         Ok((
-            OpaqueRouter {
+            CapabilityRouter {
                 root: context.workspace_root().to_path_buf(),
                 executors,
                 routes,
             },
-            world.unwrap_or_else(|| Box::new(OpaqueWorld)),
+            world.unwrap_or_else(|| Box::new(EmptyWorld)),
             compiled.profile.clone(),
             compiled.surface.clone(),
         ))
@@ -518,14 +520,14 @@ impl HarnessSession {
     }
 }
 
-/// Opaque workspace-bound executor used by agents created from a harness session.
+/// Workspace-bound capability executor used by agents created from a harness session.
 pub struct SessionEnvironment {
-    router: OpaqueRouter,
+    router: CapabilityRouter,
     world: Box<dyn World>,
 }
 
-impl OpaqueExecutor for SessionEnvironment {
-    fn execute(&mut self, invocation: OpaqueInvocation) -> OpaqueOutcome {
+impl CapabilityExecutor for SessionEnvironment {
+    fn execute(&mut self, invocation: CapabilityInvocation) -> CapabilityOutcome {
         self.router.execute(invocation)
     }
 }
@@ -539,39 +541,39 @@ impl AgentEnvironment for SessionEnvironment {
         self.world.execute(action)
     }
 
-    fn execute_opaque(&mut self, invocation: OpaqueInvocation) -> OpaqueOutcome {
+    fn execute_capability(&mut self, invocation: CapabilityInvocation) -> CapabilityOutcome {
         self.router.execute(invocation)
     }
 }
 
 /// Routes canonical invocations to workspace-bound provider executors.
-pub(crate) struct OpaqueRouter {
+pub(crate) struct CapabilityRouter {
     root: PathBuf,
-    executors: Vec<Option<Box<dyn OpaqueExecutor>>>,
+    executors: Vec<Option<Box<dyn CapabilityExecutor>>>,
     routes: BTreeMap<CapabilityId, usize>,
 }
 
-impl OpaqueRouter {
+impl CapabilityRouter {
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
 }
 
-impl OpaqueExecutor for OpaqueRouter {
-    fn execute(&mut self, invocation: OpaqueInvocation) -> OpaqueOutcome {
-        let Some(provider_index) = self.routes.get(invocation.tool()).copied() else {
-            return OpaqueOutcome::error(
-                OpaqueErrorCode::UnknownCapability,
+impl CapabilityExecutor for CapabilityRouter {
+    fn execute(&mut self, invocation: CapabilityInvocation) -> CapabilityOutcome {
+        let Some(provider_index) = self.routes.get(invocation.capability_id()).copied() else {
+            return CapabilityOutcome::error(
+                CapabilityErrorCode::UnknownCapability,
                 format!(
                     "no provider owns internal capability {}",
-                    invocation.tool().as_str()
+                    invocation.capability_id().as_str()
                 ),
             );
         };
         let Some(executor) = self.executors[provider_index].as_mut() else {
-            return OpaqueOutcome::error(
-                OpaqueErrorCode::UnknownCapability,
-                "capability is implemented by the semantic world, not the opaque router",
+            return CapabilityOutcome::error(
+                CapabilityErrorCode::UnknownCapability,
+                "capability is implemented by the semantic world, not the capability router",
             );
         };
         executor.execute(invocation)
@@ -579,13 +581,13 @@ impl OpaqueExecutor for OpaqueRouter {
 }
 
 #[derive(Default)]
-struct OpaqueWorld;
+struct EmptyWorld;
 
-impl World for OpaqueWorld {
+impl World for EmptyWorld {
     fn observe(&mut self) -> Result<WorkspaceObserved, WorldError> {
         Ok(WorkspaceObserved {
             files: Vec::new(),
-            workspace_revision: WorkspaceRevision::new("opaque"),
+            workspace_revision: WorkspaceRevision::new("empty"),
         })
     }
 
@@ -595,7 +597,7 @@ impl World for OpaqueWorld {
             reason: RejectionReason::Unsupported,
             message: "this ansi runtime has no semantic world".to_owned(),
             current_revision: None,
-            workspace_revision: WorkspaceRevision::new("opaque"),
+            workspace_revision: WorkspaceRevision::new("empty"),
         }))
     }
 }

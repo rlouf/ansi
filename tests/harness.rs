@@ -1,9 +1,12 @@
 use ansi::Harness;
-use ansi::capability::opaque::{
-    CapabilityContract, CapabilityId, CapabilitySetupError, OpaqueFunction, OpaqueFunctionExecutor,
-    OpaqueOutcome, SessionContext,
+use ansi::capability::{
+    Capability, CapabilityContract, CapabilityId, CapabilityOutcome, SessionContext,
 };
-use ansi::provider::model::ModelToolDefinition;
+use ansi::provider::conversation::{AssistantMessage, Conversation, ToolCall};
+use ansi::provider::model::{
+    ConversationModel, ConversationModelOutput, ModelError, ModelToolDefinition,
+};
+use ansi::runtime::agent::CodingStepOutcome;
 use ansi::runtime::harness::HarnessError;
 use ansi::surface::presentation::StructuredTool;
 use ansi::surface::profile::{ModelProfile, pi};
@@ -58,9 +61,9 @@ fn duplicate_internal_capabilities_are_rejected_before_a_session() {
     ));
 }
 
-struct CountingFunction(Arc<AtomicUsize>);
+struct CountingCapability(Arc<AtomicUsize>);
 
-impl OpaqueFunction for CountingFunction {
+impl Capability for CountingCapability {
     fn contract(&self) -> CapabilityContract {
         CapabilityContract::new(
             CapabilityId::new("test.count"),
@@ -68,26 +71,36 @@ impl OpaqueFunction for CountingFunction {
         )
     }
 
-    fn start(
+    fn execute(
         &self,
         _context: &SessionContext,
-    ) -> Result<Box<dyn OpaqueFunctionExecutor>, CapabilitySetupError> {
+        _arguments: serde_json::Value,
+    ) -> CapabilityOutcome {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(CountingExecutor))
+        CapabilityOutcome::success("counted")
     }
 }
 
-struct CountingExecutor;
+struct SingleCallModel;
 
-impl OpaqueFunctionExecutor for CountingExecutor {
-    fn execute(&mut self, _arguments: serde_json::Value) -> OpaqueOutcome {
-        OpaqueOutcome::success("counted")
+impl ConversationModel for SingleCallModel {
+    fn generate_message(
+        &mut self,
+        _system_prompt: &str,
+        _conversation: &Conversation,
+        _tools: &[ModelToolDefinition],
+    ) -> Result<ConversationModelOutput, ModelError> {
+        Ok(ConversationModelOutput {
+            message: AssistantMessage::new("", vec![ToolCall::new("call_1", "count", "{}")]),
+            usage: None,
+            timing: None,
+        })
     }
 }
 
 #[test]
-fn function_executors_are_created_only_when_a_workspace_session_starts() {
-    let starts = Arc::new(AtomicUsize::new(0));
+fn capability_owns_its_contract_and_execution() {
+    let executions = Arc::new(AtomicUsize::new(0));
     let binding = StructuredTool::new(
         CapabilityId::new("test.count"),
         ModelToolDefinition::new(
@@ -97,18 +110,28 @@ fn function_executors_are_created_only_when_a_workspace_session_starts() {
         ),
     );
     let harness = Harness::builder()
-        .function(CountingFunction(Arc::clone(&starts)))
+        .capability(CountingCapability(Arc::clone(&executions)))
         .profile(ModelProfile::new("counter", "Use count.").bind(binding))
         .build()
         .unwrap();
-    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert_eq!(executions.load(Ordering::SeqCst), 0);
 
     let workspace = TempDir::new().unwrap();
     let session = harness.session(workspace.path(), None).unwrap();
-    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert_eq!(executions.load(Ordering::SeqCst), 0);
     assert_eq!(session.profile().identity().as_str(), "counter");
     assert_eq!(
         session.workspace_root(),
         workspace.path().canonicalize().unwrap()
     );
+
+    let mut agent = session.into_agent(SingleCallModel, "Count once.").unwrap();
+    assert_eq!(
+        agent.step().unwrap(),
+        CodingStepOutcome::Continue {
+            tool_results: 1,
+            tool_errors: 0,
+        }
+    );
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
 }

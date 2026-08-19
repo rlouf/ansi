@@ -1,6 +1,6 @@
 //! Stable identities and model-independent contracts for built-in capabilities.
 
-use crate::capability::opaque::{CapabilityContract, CapabilityId};
+use crate::capability::{CapabilityContract, CapabilityId};
 
 /// Canonical file-read capability.
 pub const FS_READ: &str = "fs.read";

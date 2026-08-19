@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::capability::opaque::OpaqueInvocation;
+use crate::capability::CapabilityInvocation;
 use crate::semantic::action::{
     Action, Bash, Edit, Glob, Read, Replacement, Search, SearchOutput, Write, WriteTarget,
 };
@@ -12,25 +12,25 @@ use crate::semantic::knowledge::KnowledgeState;
 use crate::semantic::observation::{Observation, RejectionReason};
 use crate::surface::presentation::{ModelResultErrorCode, ModelVisibleResult, PresentationError};
 
-/// Either one semantic built-in action or an explicitly opaque custom invocation.
+/// Either one semantic built-in action or a remaining custom capability invocation.
 #[derive(Debug)]
 pub(crate) enum LoweredInvocation {
     Semantic(Action),
-    Opaque(OpaqueInvocation),
+    Capability(CapabilityInvocation),
 }
 
 /// Lowers canonical presentation arguments using current authoritative knowledge.
 pub(crate) fn lower_invocation(
-    invocation: OpaqueInvocation,
+    invocation: CapabilityInvocation,
     knowledge: &KnowledgeState,
     workspace_root: &Path,
 ) -> Result<LoweredInvocation, PresentationError> {
-    let tool = invocation.tool().as_str().to_owned();
+    let tool = invocation.capability_id().as_str().to_owned();
     if !matches!(
         tool.as_str(),
         "fs.read" | "fs.write" | "fs.edit" | "fs.glob" | "fs.search" | "process.bash"
     ) {
-        return Ok(LoweredInvocation::Opaque(invocation));
+        return Ok(LoweredInvocation::Capability(invocation));
     }
     let (_tool, arguments) = invocation.into_parts();
     let action = match tool.as_str() {

@@ -1,8 +1,8 @@
 # ansi
 
-**ansi** is a small Rust reference harness for measuring knowledge-derived
-coding-agent action contracts. Its runtime separates the world, authoritative
-knowledge, model-facing profiles, and canonical actions:
+**ansi** is a small Rust reference harness for measuring
+knowledge-derived coding-agent action contracts. Its runtime separates the
+world, authoritative knowledge, model-facing profiles, and canonical actions:
 
 ```text
 World.observe -> Observation -> KnowledgeState
@@ -114,19 +114,18 @@ A structured or constrained-text presentation maps a model-visible name and
 argument shape to a stable `CapabilityId` such as `fs.read`. Pi `read`, Claude
 Code `Read`, and `cat PATH` therefore lower to the same canonical `Action::Read`.
 Unknown profile targets, duplicate model-visible names, and ambiguous text
-triggers are rejected when the harness is built.
+triggers are rejected when the runtime is built.
 
 ## Compile a custom ansi runtime
 
-Opaque project functions remain deliberately separate from semantic actions.
-Their output can affect the model transcript, but they cannot inject facts into
+Custom capabilities remain deliberately separate from semantic actions. Their
+output can affect the model transcript, but they cannot inject facts into
 `KnowledgeState`.
 
 ```rust,no_run
 use ansi::Harness;
-use ansi::capability::opaque::{
-    CapabilityContract, CapabilityId, CapabilitySetupError, OpaqueFunction,
-    OpaqueFunctionExecutor, OpaqueOutcome, SessionContext,
+use ansi::capability::{
+    Capability, CapabilityContract, CapabilityId, CapabilityOutcome, SessionContext,
 };
 use ansi::provider::model::ModelToolDefinition;
 use ansi::surface::presentation::StructuredTool;
@@ -134,23 +133,19 @@ use ansi::surface::profile::{ModelProfile, pi};
 use ansi::world::filesystem::FilesystemProvider;
 
 # struct LookupTicket;
-# struct LookupExecutor;
-# impl OpaqueFunctionExecutor for LookupExecutor {
-#     fn execute(&mut self, _arguments: serde_json::Value) -> OpaqueOutcome {
-#         OpaqueOutcome::success("example")
-#     }
-# }
-# impl OpaqueFunction for LookupTicket {
+# impl Capability for LookupTicket {
 #     fn contract(&self) -> CapabilityContract {
 #         CapabilityContract::new(
 #             CapabilityId::new("project.lookup_ticket"),
 #             serde_json::json!({"type": "object"}),
 #         )
 #     }
-#     fn start(&self, _context: &SessionContext)
-#         -> Result<Box<dyn OpaqueFunctionExecutor>, CapabilitySetupError>
-#     {
-#         Ok(Box::new(LookupExecutor))
+#     fn execute(
+#         &self,
+#         _context: &SessionContext,
+#         _arguments: serde_json::Value,
+#     ) -> CapabilityOutcome {
+#         CapabilityOutcome::success("example")
 #     }
 # }
 let lookup = StructuredTool::new(
@@ -171,7 +166,7 @@ let profile = ModelProfile::new(
 
 let custom = Harness::builder()
     .provider(FilesystemProvider)
-    .function(LookupTicket)
+    .capability(LookupTicket)
     .profile(profile)
     .build()?;
 # Ok::<(), Box<dyn std::error::Error>>(())
@@ -201,7 +196,7 @@ src/world/             world interface and filesystem implementation
 src/surface/           profiles, presentations, lowering, compiler boundary
 src/runtime/           harness composition, agent loop, trajectory
 src/provider/          conversation protocol and OpenAI-compatible adapter
-src/capability/opaque/ programmatic knowledge-neutral extension functions
+src/capability/        capability contracts and extension execution
 ```
 
 ## Development

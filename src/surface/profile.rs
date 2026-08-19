@@ -5,8 +5,8 @@ use std::path::Path;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::capability::CapabilityId;
 use crate::capability::builtin::{FS_EDIT, FS_GLOB, FS_READ, FS_SEARCH, FS_WRITE, PROCESS_BASH};
-use crate::capability::opaque::CapabilityId;
 use crate::provider::model::ModelToolDefinition;
 use crate::surface::builtin::{claude_definitions, pi_definitions};
 use crate::surface::presentation::{
@@ -55,7 +55,7 @@ pub struct ModelProfile {
 }
 
 impl ModelProfile {
-    /// Creates an authored profile. The harness validates it during `build()`.
+    /// Creates an authored profile. The runtime validates it during `build()`.
     #[must_use]
     pub fn new(identity: impl Into<ProfileIdentity>, system_prompt: impl Into<String>) -> Self {
         Self {

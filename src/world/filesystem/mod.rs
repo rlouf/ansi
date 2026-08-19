@@ -24,7 +24,7 @@ use serde::Deserialize;
 use tempfile::NamedTempFile;
 use wait_timeout::ChildExt;
 
-use crate::capability::opaque::{
+use crate::capability::{
     CapabilityContract, CapabilityProvider, CapabilitySetupError, SessionContext,
 };
 use crate::semantic::action::{Action, SearchOutput, WriteTarget};
