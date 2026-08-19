@@ -30,6 +30,20 @@ profiles, agent execution, and terminal presentation separate.
   and a credential-free demo are implemented.
 - The frontend always refreshes its prompt number from `backend.next_turn()`;
   it does not predict backend state.
+- Redirected stdin is one payload, while non-TTY stdout is a raw final-answer
+  channel and `--json` is a structured event channel.
+- The direct `ansi "prompt"` form shares the explicit REPL runtime.
+
+### Unix process integration
+
+- `!command` and `!` run through `$SHELL` with inherited terminal streams.
+- `!!command` retains captured semantic Bash execution and model-visible output.
+- Inherited human processes refresh verified workspace state and append a
+  typed session delta without becoming model-authored actions.
+- Ctrl-O uses `$VISUAL` or `$EDITOR`; large history and context output can use
+  `$PAGER`; interactive `%diff` delegates to Git.
+- Reedline history persists under the standard user state directory.
+- `ansi completions SHELL` generates command-line completion scripts.
 
 ### Canonical session history
 
@@ -41,7 +55,8 @@ profiles, agent execution, and terminal presentation separate.
   later deltas.
 - Manual shell actions append a model-visible user-context message containing
   the canonical command and authoritative result.
-- `%diff` executes transiently and never records or consumes a numbered turn.
+- `%diff` appends an unnumbered inspection event and never consumes a prompt
+  number or mutates agent state.
 
 ### Context and branch transparency
 
@@ -55,8 +70,9 @@ profiles, agent execution, and terminal presentation separate.
 
 ### Incremental subprocess output
 
-Action-start events already prevent long commands from appearing idle. The
-next step is extending the world/event boundary with bounded stdout and stderr
+Human shell output is live through inherited streams. Action-start events
+already prevent captured model commands from appearing idle. The next step is
+extending the semantic world/event boundary with bounded stdout and stderr
 chunks while retaining the final authoritative `CommandFinished` observation.
 
 Acceptance criteria:

@@ -148,7 +148,8 @@ impl<W: Write> ReplRenderer<W> {
                 self.finish_stream()?;
                 self.render_block(&format!("error: {error}"), LineKind::Error)
             }
-        }
+        }?;
+        self.writer.flush()
     }
 
     /// Finishes any streamed line and flushes the writer.

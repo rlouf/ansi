@@ -7,6 +7,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::PermissionsExt as _;
+
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -147,6 +150,26 @@ fn assistant_stream(content: &str) -> String {
     format!("data: {chunk}\n\ndata: [DONE]\n\n")
 }
 
+fn tool_call_stream(content: &str, name: &str, arguments: &str) -> String {
+    let chunk = json!({
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "role": "assistant",
+                "content": content,
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments}
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    });
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
 #[test]
 fn help_exposes_run_and_repl_commands() {
     let output = command().arg("--help").output().unwrap();
@@ -163,9 +186,48 @@ fn help_exposes_run_and_repl_commands() {
 }
 
 #[test]
-fn repl_streams_a_model_response_and_accepts_quit() {
+fn piped_repl_streams_and_emits_only_the_raw_answer() {
     let root = TempDir::new().unwrap();
     let server = FakeServer::new(vec![assistant_stream("Hello.")]);
+    let mut child = command()
+        .current_dir(root.path())
+        .args([
+            "repl",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"hello").unwrap();
+
+    let output = child.wait_with_output().unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout, "Hello.\n");
+    let requests = server.finish(1);
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["messages"][1]["content"], "hello");
+}
+
+#[test]
+fn raw_mode_discards_intermediate_assistant_tool_text() {
+    let root = TempDir::new().unwrap();
+    fs::write(root.path().join("input.txt"), "context").unwrap();
+    let server = FakeServer::new(vec![
+        tool_call_stream("I will inspect it.", "read", r#"{"path":"input.txt"}"#),
+        assistant_stream("Final only."),
+    ]);
     let mut child = command()
         .current_dir(root.path())
         .args([
@@ -184,23 +246,284 @@ fn repl_streams_a_model_response_and_accepts_quit() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"hello\n%quit\n")
+        .write_all(b"read input.txt")
+        .unwrap();
+
+    let output = child.wait_with_output().unwrap();
+
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "Final only.\n");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("reading"), "stderr: {stderr}");
+    assert!(!stderr.contains("I will inspect it."));
+    server.finish(2);
+}
+
+#[test]
+fn piped_repl_treats_all_stdin_as_one_prompt() {
+    let root = TempDir::new().unwrap();
+    let server = FakeServer::new(vec![assistant_stream("Reviewed.")]);
+    let mut child = command()
+        .current_dir(root.path())
+        .args([
+            "repl",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"diff --git a/a b/a\n-old\n+new\n")
         .unwrap();
 
     let output = child.wait_with_output().unwrap();
 
     assert!(
         output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "Reviewed.\n",
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("test-model · main"));
-    assert!(stdout.contains("Hello."));
     let requests = server.finish(1);
     let body: Value = serde_json::from_str(&requests[0].body).unwrap();
-    assert_eq!(body["stream"], true);
-    assert_eq!(body["messages"][1]["content"], "hello");
+    assert_eq!(
+        body["messages"][1]["content"],
+        "diff --git a/a b/a\n-old\n+new\n"
+    );
+}
+
+#[test]
+fn piped_payload_does_not_parse_repl_prefixes() {
+    let root = TempDir::new().unwrap();
+    let server = FakeServer::new(vec![assistant_stream("Treated as text.")]);
+    let mut child = command()
+        .current_dir(root.path())
+        .args([
+            "repl",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"!!this is payload, not a shell command\n")
+        .unwrap();
+
+    let output = child.wait_with_output().unwrap();
+
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "Treated as text.\n"
+    );
+    let requests = server.finish(1);
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(
+        body["messages"][1]["content"],
+        "!!this is payload, not a shell command\n"
+    );
+}
+
+#[test]
+fn positional_prompt_combines_stdin_as_context() {
+    let root = TempDir::new().unwrap();
+    let server = FakeServer::new(vec![assistant_stream("Summary.")]);
+    let mut child = command()
+        .current_dir(root.path())
+        .args([
+            "repl",
+            "summarize this log",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"build failed\nline 2\n")
+        .unwrap();
+
+    let output = child.wait_with_output().unwrap();
+
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "Summary.\n");
+    let requests = server.finish(1);
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(
+        body["messages"][1]["content"],
+        "summarize this log\n\nInput from stdin:\nbuild failed\nline 2\n"
+    );
+}
+
+#[test]
+fn direct_invocation_runs_a_one_shot_prompt() {
+    let root = TempDir::new().unwrap();
+    let server = FakeServer::new(vec![assistant_stream("Direct answer.")]);
+    let output = command()
+        .current_dir(root.path())
+        .args([
+            "direct prompt",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "Direct answer.\n"
+    );
+    let requests = server.finish(1);
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(body["messages"][1]["content"], "direct prompt");
+}
+
+#[test]
+fn json_mode_emits_structured_events() {
+    let root = TempDir::new().unwrap();
+    let server = FakeServer::new(vec![assistant_stream("Hello.")]);
+    let output = command()
+        .current_dir(root.path())
+        .args([
+            "repl",
+            "hello",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let event: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(event["AssistantDelta"], "Hello.");
+    server.finish(1);
+}
+
+#[test]
+fn completion_subcommand_generates_a_script() {
+    let output = command().args(["completions", "bash"]).output().unwrap();
+
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout).unwrap().contains("_ansi"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn terminal_shell_uses_shell_pager_and_persistent_history() {
+    let root = TempDir::new().unwrap();
+    let shell = root.path().join("user-shell");
+    let pager = root.path().join("user-pager");
+    let pager_capture = root.path().join("pager-input");
+    let state = root.path().join("state");
+    fs::write(
+        &shell,
+        "#!/bin/sh\nprintf selected > configured-shell-used\nexec /bin/bash \"$@\"\n",
+    )
+    .unwrap();
+    fs::write(&pager, "#!/bin/sh\ncat > \"$PAGER_CAPTURE\"\n").unwrap();
+    let mut permissions = fs::metadata(&shell).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&shell, permissions.clone()).unwrap();
+    fs::set_permissions(&pager, permissions).unwrap();
+    let binary = shell_words::quote(env!("CARGO_BIN_EXE_ansi"));
+    let invocation = format!("{binary} repl --base-url http://127.0.0.1:1/v1 --model test-model");
+    let mut child = Command::new("script")
+        .current_dir(root.path())
+        .args(["-qec", &invocation, "/dev/null"])
+        .env("SHELL", &shell)
+        .env("PAGER", &pager)
+        .env("PAGER_CAPTURE", &pager_capture)
+        .env("XDG_STATE_HOME", &state)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input
+        .write_all(b"\x1b[1;1R!printf 'live-only-output\\n'\n")
+        .unwrap();
+    input.flush().unwrap();
+    thread::sleep(Duration::from_millis(200));
+    input.write_all(b"\x1b[1;1R%history\n").unwrap();
+    input.flush().unwrap();
+    thread::sleep(Duration::from_millis(200));
+    input.write_all(b"\x1b[1;1R%quit\n").unwrap();
+    drop(input);
+
+    let output = child.wait_with_output().unwrap();
+
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.matches("live-only-output").count() >= 2);
+    assert_eq!(
+        fs::read_to_string(root.path().join("configured-shell-used")).unwrap(),
+        "selected"
+    );
+    assert!(pager_capture.exists(), "stdout: {stdout}");
+    assert!(
+        fs::read_to_string(pager_capture)
+            .unwrap()
+            .contains("1  !printf 'live-only-output\\n'")
+    );
+    assert!(
+        fs::read_to_string(state.join("ansi/history"))
+            .unwrap()
+            .contains("%history")
+    );
 }
 
 #[test]

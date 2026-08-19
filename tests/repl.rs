@@ -2,8 +2,9 @@ use std::path::PathBuf;
 
 use ansi::repl::{
     InterruptContext, MagicCommand, OutputStyle, ReplEvent, ReplInput, ReplOutput, ReplRenderer,
-    interrupt_event, parse_event, parse_input,
+    UserShellCommand, interrupt_event, parse_event, parse_input,
 };
+use ansi::runtime::agent::UserShellInvocation;
 
 #[test]
 fn parses_text_shell_and_magic_commands() {
@@ -13,7 +14,21 @@ fn parses_text_shell_and_magic_commands() {
     );
     assert_eq!(
         parse_input("!cargo test parser").unwrap(),
-        Some(ReplInput::Shell("cargo test parser".into()))
+        Some(ReplInput::Shell(UserShellCommand::Inherited(
+            UserShellInvocation::Command("cargo test parser".into())
+        )))
+    );
+    assert_eq!(
+        parse_input("!!cargo test parser").unwrap(),
+        Some(ReplInput::Shell(UserShellCommand::Captured(
+            "cargo test parser".into()
+        )))
+    );
+    assert_eq!(
+        parse_input("!").unwrap(),
+        Some(ReplInput::Shell(UserShellCommand::Inherited(
+            UserShellInvocation::Interactive
+        )))
     );
 
     let cases = [
@@ -47,7 +62,7 @@ fn ignores_blank_input() {
 #[test]
 fn rejects_malformed_commands_and_arguments() {
     let cases = [
-        ("!", "shell command after `!` cannot be empty"),
+        ("!!", "captured shell command after `!!` cannot be empty"),
         ("%", "magic command cannot be empty"),
         ("%wat", "unknown magic command `%wat`"),
         ("%help now", "`%help` does not accept arguments"),
@@ -60,6 +75,14 @@ fn rejects_malformed_commands_and_arguments() {
     for (input, expected) in cases {
         assert_eq!(parse_input(input).unwrap_err().to_string(), expected);
     }
+}
+
+#[test]
+fn captured_shell_input_accepts_the_version_two_string_encoding() {
+    let encoded = serde_cbor::to_vec(&"cargo test").unwrap();
+    let command: UserShellCommand = serde_cbor::from_slice(&encoded).unwrap();
+
+    assert_eq!(command, UserShellCommand::Captured("cargo test".to_owned()));
 }
 
 #[test]

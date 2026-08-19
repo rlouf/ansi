@@ -3,13 +3,17 @@
 use std::error::Error;
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
+use crate::runtime::agent::UserShellInvocation;
+
 /// Represents input submitted from the agent prompt.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ReplInput {
     /// Contains an ordinary natural-language instruction.
     Text(String),
-    /// Contains a shell command for the host to execute.
-    Shell(String),
+    /// Contains a human or captured shell request.
+    Shell(UserShellCommand),
     /// Contains a typed REPL command for the host to handle.
     Magic(MagicCommand),
 }
@@ -30,6 +34,37 @@ impl ReplInput {
         match self {
             Self::Text(_) | Self::Shell(_) => true,
             Self::Magic(_) => false,
+        }
+    }
+}
+
+/// Selects the I/O and context policy for a user-authored shell request.
+///
+/// # Examples
+///
+/// ```
+/// use ansi::repl::UserShellCommand;
+///
+/// let command = UserShellCommand::Captured("cargo test".to_owned());
+/// assert_eq!(command.to_string(), "!!cargo test");
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum UserShellCommand {
+    /// Runs through `$SHELL` with inherited terminal streams.
+    Inherited(UserShellInvocation),
+    /// Runs through the semantic Bash action and captures a model-visible result.
+    Captured(String),
+}
+
+impl fmt::Display for UserShellCommand {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Inherited(UserShellInvocation::Interactive) => formatter.write_str("!"),
+            Self::Inherited(UserShellInvocation::Command(command)) => {
+                write!(formatter, "!{command}")
+            }
+            Self::Captured(command) => write!(formatter, "!!{command}"),
         }
     }
 }
@@ -86,17 +121,21 @@ impl Error for ParseReplInputError {}
 ///
 /// # Errors
 ///
-/// Returns [`ParseReplInputError`] for empty shell commands, unknown magic
-/// commands, missing arguments, extra arguments, and invalid turn numbers.
+/// Returns [`ParseReplInputError`] for an empty captured shell command, unknown
+/// magic commands, missing arguments, extra arguments, and invalid turn
+/// numbers.
 ///
 /// # Examples
 ///
 /// ```
-/// use ansi::repl::{MagicCommand, ReplInput, parse_input};
+/// use ansi::repl::{MagicCommand, ReplInput, UserShellCommand, parse_input};
+/// use ansi::runtime::agent::UserShellInvocation;
 ///
 /// assert_eq!(
 ///     parse_input("!cargo test")?,
-///     Some(ReplInput::Shell("cargo test".into()))
+///     Some(ReplInput::Shell(UserShellCommand::Inherited(
+///         UserShellInvocation::Command("cargo test".into()),
+///     )))
 /// );
 /// assert_eq!(
 ///     parse_input("%fork 12")?,
@@ -110,14 +149,27 @@ pub fn parse_input(input: &str) -> Result<Option<ReplInput>, ParseReplInputError
     }
 
     let command = input.trim_start();
-    if let Some(command) = command.strip_prefix('!') {
+    if let Some(command) = command.strip_prefix("!!") {
         let command = command.trim();
         if command.is_empty() {
             return Err(ParseReplInputError::new(
-                "shell command after `!` cannot be empty",
+                "captured shell command after `!!` cannot be empty",
             ));
         }
-        return Ok(Some(ReplInput::Shell(command.to_owned())));
+        return Ok(Some(ReplInput::Shell(UserShellCommand::Captured(
+            command.to_owned(),
+        ))));
+    }
+    if let Some(command) = command.strip_prefix('!') {
+        let command = command.trim();
+        let invocation = if command.is_empty() {
+            UserShellInvocation::Interactive
+        } else {
+            UserShellInvocation::Command(command.to_owned())
+        };
+        return Ok(Some(ReplInput::Shell(UserShellCommand::Inherited(
+            invocation,
+        ))));
     }
     if let Some(command) = command.strip_prefix('%') {
         let command = parse_magic(command)?;

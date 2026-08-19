@@ -208,15 +208,81 @@ pub struct CodingAgentDelta {
     state: AgentState,
 }
 
-/// Records one explicit user action and every authoritative observation it produced.
+/// Identifies a human shell process that runs outside the model action DSL.
+///
+/// # Examples
+///
+/// ```
+/// use ansi::runtime::agent::UserShellInvocation;
+///
+/// let invocation = UserShellInvocation::Command("cargo test".to_owned());
+/// assert_eq!(invocation, UserShellInvocation::Command("cargo test".to_owned()));
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UserActionTrace {
-    /// Stores the canonical action executed through the session world.
-    pub action: Action,
-    /// Stores the primary result and any authoritative refresh observation.
-    pub observations: Vec<Observation>,
-    /// Locates the user-role context message appended for the next model turn.
-    pub context_message_index: usize,
+pub enum UserShellInvocation {
+    /// Opens the configured shell as an interactive subprocess.
+    Interactive,
+    /// Runs one command through the configured shell.
+    Command(String),
+}
+
+/// Records one explicit user action and every authoritative observation it produced.
+///
+/// # Examples
+///
+/// ```
+/// use std::path::PathBuf;
+/// use ansi::runtime::agent::{UserActionTrace, UserShellInvocation};
+///
+/// let trace = UserActionTrace::UserShell {
+///     invocation: UserShellInvocation::Interactive,
+///     shell: PathBuf::from("/bin/sh"),
+///     exit_code: Some(0),
+///     observations: Vec::new(),
+/// };
+/// let _ = trace;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum UserActionTrace {
+    /// Records a captured canonical action whose result enters model context.
+    Semantic {
+        /// Stores the canonical action executed through the session world.
+        action: Action,
+        /// Stores the primary result and any authoritative refresh observation.
+        observations: Vec<Observation>,
+        /// Locates the user-role context message appended for the next model turn.
+        context_message_index: usize,
+    },
+    /// Records an inherited human shell process and its workspace refresh.
+    UserShell {
+        /// Stores whether the user opened a subshell or supplied one command.
+        invocation: UserShellInvocation,
+        /// Stores the shell executable selected from the user's environment.
+        shell: PathBuf,
+        /// Stores the process exit code, or [`None`] when terminated by signal.
+        exit_code: Option<i32>,
+        /// Stores the authoritative workspace refresh after the process exits.
+        observations: Vec<Observation>,
+    },
+}
+
+impl UserActionTrace {
+    fn observations(&self) -> &[Observation] {
+        match self {
+            Self::Semantic {
+                action: _action,
+                observations,
+                context_message_index: _context_message_index,
+            } => observations,
+            Self::UserShell {
+                invocation: _invocation,
+                shell: _shell,
+                exit_code: _exit_code,
+                observations,
+            } => observations,
+        }
+    }
 }
 
 /// Describes the exact provider request prefix for the next user turn.
@@ -920,7 +986,7 @@ where
             }
         }
         for action in &delta.user_actions {
-            for observation in &action.observations {
+            for observation in action.observations() {
                 self.knowledge.apply(observation);
             }
         }
@@ -1071,12 +1137,42 @@ where
         let context = render_user_action_context(&executed_action, &observation, &self.knowledge);
         let context_message_index = self.conversation.messages().len();
         self.conversation.push_user(UserMessage::new(context))?;
-        self.user_actions.push(UserActionTrace {
+        self.user_actions.push(UserActionTrace::Semantic {
             action: executed_action,
             observations,
             context_message_index,
         });
         Ok(observation)
+    }
+
+    pub(crate) fn record_user_shell(
+        &mut self,
+        invocation: UserShellInvocation,
+        shell: PathBuf,
+        exit_code: Option<i32>,
+    ) -> Result<(), CodingAgentError> {
+        if self.state != AgentState::AwaitingUser {
+            return Err(CodingAgentError::InvalidState {
+                expected: AgentState::AwaitingUser,
+                actual: self.state,
+            });
+        }
+        let workspace =
+            self.tools
+                .observe_world()
+                .map_err(|error| CodingAgentError::Observation {
+                    code: ModelResultErrorCode::Io,
+                    message: error.to_string(),
+                })?;
+        let observation = Observation::WorkspaceObserved(workspace);
+        self.knowledge.apply(&observation);
+        self.user_actions.push(UserActionTrace::UserShell {
+            invocation,
+            shell,
+            exit_code,
+            observations: vec![observation],
+        });
+        Ok(())
     }
 
     pub(crate) fn execute_transient_action(

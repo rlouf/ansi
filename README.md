@@ -30,34 +30,70 @@ or filesystem authority.
 
 ## Run the interpreter
 
-Start the model-backed REPL from the repository the agent should modify:
+Set the endpoint and model once, then start the interpreter from the repository
+the agent should modify:
 
 ```bash
+export ANSI_BASE_URL=http://127.0.0.1:8080/v1
+export ANSI_MODEL=your-model
 cd /path/to/repository
-cargo run --manifest-path /path/to/ansi/Cargo.toml --locked -- repl \
-  --base-url http://127.0.0.1:8080/v1 \
-  --model your-model \
-  --reasoning-effort high \
-  --profile pi \
-  --constraints unconstrained \
-  --max-turns 20
+ansi
 ```
 
-Natural-language prompts, manual shell actions, model actions, observations,
-and rendered output belong to one numbered session history. Prefix an explicit
-command with `!` to execute it through the same semantic world used by the
-agent. Its command and result are included in subsequent model context:
+The same command is Unix-friendly outside a terminal:
+
+```bash
+ansi "fix the parser tests"
+git diff | ansi "review this"
+ansi "summarize" < build.log
+ansi "explain the architecture" > answer.md
+ansi --json "fix the tests" > events.jsonl
+```
+
+When stdout is a terminal, ansi renders the human transcript. When stdout is
+piped, only the final assistant answer is written there; tool activity and
+diagnostics go to stderr. `--json` emits newline-delimited structured runtime
+events instead. Without a positional instruction, redirected stdin is read in
+full as one prompt rather than split into one turn per line.
+
+Natural-language prompts, user shell processes, model actions, observations,
+and rendered output belong to one numbered session history. Human and model
+shell policies are intentionally distinct:
 
 ```text
-1 │ !cargo test
+!command    run through $SHELL with inherited terminal I/O
+!!command   run as captured Action::Bash and include the result in model context
+!           open an interactive $SHELL subprocess
+```
+
+`!` requires a real input and output terminal, supports interactive programs,
+and displays output live. It refreshes verified workspace state when the shell
+exits but does not capture terminal output for the model. `!!` retains bounded
+captured execution, so this works semantically:
+
+```text
+1 │ !!cargo test
 2 │ Fix that failure
 ```
+
+Like ordinary shell escapes, a one-line `!cd` or `!export` changes only its
+child shell. Open `!` when a sequence needs persistent shell-local state.
 
 `%help` lists the available commands. `%history` and `%show` inspect numbered
 events, `%context` prints the complete next provider-request prefix, `%diff`
 inspects the worktree without consuming a turn, and `%fork`, `%sessions`, and
 `%switch` manage context branches. Ctrl-C requests cancellation of streamed
 model output; Ctrl-D or `%quit` exits.
+
+`%diff` is still appended to the canonical event graph; it is simply an
+unnumbered inspection event.
+
+Interactive input history persists under `$XDG_STATE_HOME/ansi/history` (or
+`~/.local/state/ansi/history`). Ctrl-O opens the current input buffer in
+`$VISUAL` or `$EDITOR`. `%history` and `%context` use `$PAGER` when configured,
+and interactive `%diff` delegates to Git so its pager and external-diff
+configuration remain active. Generate completion scripts with, for example,
+`ansi completions bash` or `ansi completions zsh`.
 
 Forks branch agent context but deliberately share the live workspace. The REPL
 states that explicitly when forking or switching. An isolated coding fork will
@@ -77,9 +113,9 @@ like other local development state.
 
 Assistant text streams when the OpenAI-compatible endpoint supports Chat
 Completions SSE responses. Action-start events render before execution, so a
-long-running command does not leave the REPL looking idle. Command stdout and
-stderr are currently displayed when the process completes. Piped input is also
-supported for scripts.
+long-running model or `!!` command does not leave the REPL looking idle. Their
+bounded stdout and stderr are displayed when the process completes; human `!`
+commands inherit the terminal and display their own output live.
 
 ## Run a one-shot task
 

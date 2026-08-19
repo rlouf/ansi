@@ -9,7 +9,8 @@ mod input;
 mod output;
 mod terminal;
 
-pub use input::{MagicCommand, ParseReplInputError, ReplInput, parse_input};
+pub use crate::runtime::agent::UserShellInvocation;
+pub use input::{MagicCommand, ParseReplInputError, ReplInput, UserShellCommand, parse_input};
 pub use output::{OutputStyle, ReplOutput, ReplRenderer};
 pub use terminal::TerminalRepl;
 

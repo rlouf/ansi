@@ -9,7 +9,13 @@ use ansi::provider::model::{
 };
 use ansi::repl::{
     AnsiAgentBackend, BackendAction, MagicCommand, ReplBackend, ReplInput, ReplOutput,
+    UserShellCommand,
 };
+use ansi::runtime::agent::UserActionTrace;
+use ansi::runtime::agent::UserShellInvocation;
+use ansi::semantic::action::{Action, Bash};
+use ansi::semantic::observation::Observation;
+use serde::Serialize;
 use tempfile::TempDir;
 
 struct ScriptedModel {
@@ -165,14 +171,16 @@ fn backend_renders_capability_activity_before_the_terminal_message() {
 }
 
 #[test]
-fn manual_shell_activity_enters_the_next_model_context() {
+fn captured_shell_activity_enters_the_next_model_context() {
     let root = TempDir::new().unwrap();
     let model = ScriptedModel::new(vec![AssistantMessage::text("I see it.")]);
     let mut backend = backend(&root, model);
 
     backend
         .submit(
-            ReplInput::Shell("printf 'failure details'".to_owned()),
+            ReplInput::Shell(UserShellCommand::Captured(
+                "printf 'failure details'".to_owned(),
+            )),
             &mut |_event| {},
         )
         .unwrap();
@@ -204,6 +212,58 @@ fn manual_shell_activity_enters_the_next_model_context() {
 }
 
 #[test]
+fn inherited_shell_requires_a_real_terminal() {
+    let root = TempDir::new().unwrap();
+    let model = ScriptedModel::new(Vec::new());
+    let mut backend = backend(&root, model);
+
+    let error = backend
+        .submit(
+            ReplInput::Shell(UserShellCommand::Inherited(UserShellInvocation::Command(
+                "printf live".to_owned(),
+            ))),
+            &mut |_event| {},
+        )
+        .unwrap_err();
+
+    assert!(error.to_string().contains("use `!!command`"));
+    assert_eq!(backend.next_turn(), 1);
+}
+
+#[test]
+fn user_action_trace_accepts_the_version_two_struct_encoding() {
+    #[derive(Serialize)]
+    struct LegacyUserActionTrace {
+        action: Action,
+        observations: Vec<Observation>,
+        context_message_index: usize,
+    }
+
+    let legacy = LegacyUserActionTrace {
+        action: Action::Bash(Bash {
+            command: "cargo test".to_owned(),
+            timeout_millis: None,
+        }),
+        observations: Vec::new(),
+        context_message_index: 3,
+    };
+    let encoded = serde_cbor::to_vec(&legacy).unwrap();
+    let trace: UserActionTrace = serde_cbor::from_slice(&encoded).unwrap();
+
+    let UserActionTrace::Semantic {
+        action,
+        observations,
+        context_message_index,
+    } = trace
+    else {
+        panic!("legacy user actions should decode as semantic actions");
+    };
+    assert_eq!(action, legacy.action);
+    assert_eq!(observations, legacy.observations);
+    assert_eq!(context_message_index, legacy.context_message_index);
+}
+
+#[test]
 fn action_start_is_emitted_before_the_command_executes() {
     let root = TempDir::new().unwrap();
     let marker = root.path().join("started-after-event");
@@ -213,7 +273,9 @@ fn action_start_is_emitted_before_the_command_executes() {
 
     backend
         .submit(
-            ReplInput::Shell("printf ready > started-after-event".to_owned()),
+            ReplInput::Shell(UserShellCommand::Captured(
+                "printf ready > started-after-event".to_owned(),
+            )),
             &mut |event| {
                 if let ReplOutput::ShellCommand(_) = event {
                     assert!(!marker.exists());
@@ -295,6 +357,24 @@ fn diff_is_transient_and_does_not_consume_a_numbered_turn() {
         output,
         vec![ReplOutput::Notice("no submitted turns".to_owned())]
     );
+}
+
+#[test]
+fn diff_is_persisted_as_an_unnumbered_session_event() {
+    let root = TempDir::new().unwrap();
+    let store = root.path().join("state/diff-events.cbor");
+    let initial = agent(root.path(), ScriptedModel::new(Vec::new()));
+    let mut backend = AnsiAgentBackend::new(initial, NonZeroUsize::new(10).unwrap())
+        .with_session_store(&store)
+        .unwrap();
+
+    backend
+        .submit(ReplInput::Magic(MagicCommand::Diff), &mut |_event| {})
+        .unwrap();
+
+    assert_eq!(backend.next_turn(), 1);
+    let encoded = std::fs::read(store).unwrap();
+    assert!(encoded.windows(4).any(|window| window == b"Diff"));
 }
 
 #[test]
@@ -439,7 +519,9 @@ fn session_store_replays_manual_action_deltas_after_a_checkpoint() {
         .unwrap();
     backend
         .submit(
-            ReplInput::Shell("printf 'manual result'".to_owned()),
+            ReplInput::Shell(UserShellCommand::Captured(
+                "printf 'manual result'".to_owned(),
+            )),
             &mut |_event| {},
         )
         .unwrap();

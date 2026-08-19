@@ -41,22 +41,36 @@ cargo run -- repl \
 The terminal accepts:
 
 - natural-language prompts;
-- `!command` manual shell actions;
+- `!command` inherited human shell processes and `!` interactive subshells;
+- `!!command` captured, model-visible semantic Bash actions;
 - `%history` and `%show N` history inspection;
 - `%context` next-request inspection;
 - `%diff` transient worktree inspection;
 - `%fork N`, `%sessions`, and `%switch NAME` context branching;
 - `%quit`, Ctrl-D, and cooperative Ctrl-C cancellation.
 
-Manual shell actions use the same canonical `Action::Bash` path as model
-actions. Their command and result are appended to the provider-neutral
-conversation, so a later prompt such as “fix that failure” has the necessary
-context.
+Human `!` processes use `$SHELL` with inherited terminal streams and refresh
+the semantic world afterward. They are session events, not model actions, and
+their terminal output is not captured. `!!` uses the canonical `Action::Bash`
+path; its bounded command result enters the provider-neutral conversation, so
+a later prompt such as “fix that failure” has the necessary context.
 
 The OpenAI-compatible Chat Completions adapter supports SSE assistant-text
 streaming. Action-start events render before execution. Subprocess stdout and
-stderr are bounded and collected concurrently, but are displayed after the
-process completes rather than chunk by chunk.
+stderr for model and `!!` actions are bounded and collected concurrently, but
+are displayed after completion. Human `!` subprocess output is live because it
+inherits the terminal.
+
+Redirected stdin is consumed in full as one payload. A positional prompt and
+stdin are combined as instruction plus context. Non-TTY stdout contains only
+the final answer, diagnostics go to stderr, and `--json` emits structured
+events. The direct `ansi "prompt"` form and the explicit `ansi repl "prompt"`
+form use the same runtime.
+
+Interactive history is persistent. Ctrl-O delegates multiline composition to
+`$VISUAL` or `$EDITOR`; `%history` and `%context` delegate to `$PAGER`; `%diff`
+delegates to Git in a terminal; `ansi completions SHELL` generates completion
+scripts.
 
 The one-shot `ansi run` command uses the same kernel without the terminal
 frontend.
@@ -67,7 +81,7 @@ The numbered session event graph is the REPL's organizing abstraction. Each
 event stores:
 
 ```text
-event id + parent id + branch-local turn number
+event id + parent id + optional branch-local turn number
 + submitted prompt or manual shell command
 + rendered output
 + append-only CodingAgentDelta
@@ -75,8 +89,10 @@ event id + parent id + branch-local turn number
 ```
 
 Named branches are pointers to event heads. History and `%show` are derived by
-walking the active head's lineage. Restoring or switching finds the nearest
-checkpoint and replays later deltas. Checkpoints occur at power-of-two turn
+walking the active head's lineage and selecting numbered events. Inspections
+such as `%diff` remain canonical events without consuming a prompt number.
+Restoring or switching finds the nearest checkpoint and replays later deltas.
+Checkpoints occur at power-of-two turn
 numbers, avoiding the old design in which every turn copied the entire
 cumulative conversation, knowledge, trace, and trajectory.
 
@@ -181,10 +197,12 @@ include a Responses API or a second provider adapter.
 
 ## What is complete
 
-- Model-backed numbered REPL and one-shot CLI.
+- Model-backed numbered REPL, direct one-shot CLI, and Unix pipeline modes.
 - Multi-turn provider conversation and manual-shell context integration.
 - Genuine assistant-text streaming and cooperative cancellation.
 - Immediate model-action and capability-start rendering.
+- Inherited `$SHELL` escapes with live terminal I/O and captured `!!` actions.
+- `$EDITOR`, `$PAGER`, Git pager/diff, persistent history, and completion hooks.
 - Canonical branched session event log with delta persistence and checkpoints.
 - `%context` request-prefix inspection and non-numbered `%diff`.
 - Pi, Claude Code, and shell-command model profiles.
@@ -202,12 +220,15 @@ include a Responses API or a second provider adapter.
    schemas.
 3. Forked contexts share one workspace; isolated Git-worktree forks do not yet
    exist.
-4. Assistant text streams, but subprocess output does not stream incrementally.
+4. Assistant text and human shell output stream, but model-authored and `!!`
+   subprocess output does not stream incrementally.
 5. Session payloads are delta encoded, but there is no content-addressed object
    store or garbage collection.
 6. There is one provider adapter and no Responses API adapter, scheduler, TUI,
    or multi-agent runtime.
 7. Bash is not sandboxed and has the operating-system authority of `ansi`.
+8. One-line `!cd` and `!export` affect only their child process. Use the `!`
+   subshell for a sequence that needs persistent shell-local state.
 
 ## Best reading order
 

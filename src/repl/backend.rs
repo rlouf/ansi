@@ -1,11 +1,14 @@
 //! Connects structured REPL input to the interactive coding runtime.
 
 use std::collections::BTreeMap;
+use std::env;
 use std::error::Error;
 use std::fmt;
 use std::fs;
+use std::io::{self, IsTerminal, Write as _};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -15,13 +18,13 @@ use crate::provider::model::ConversationModel;
 use crate::runtime::agent::{
     AgentEnvironment, CodingAgent, CodingAgentCursor, CodingAgentDelta, CodingAgentError,
     CodingAgentEvent, CodingAgentEventSink, CodingAgentSnapshot, CodingStepOutcome,
-    ModelInvocationPreview,
+    ModelInvocationPreview, UserShellInvocation,
 };
 use crate::semantic::action::{Action, Bash, WriteTarget};
 use crate::semantic::observation::Observation;
 use crate::semantic::refs::FileRef;
 
-use super::{MagicCommand, ReplInput, ReplOutput};
+use super::{MagicCommand, ReplInput, ReplOutput, UserShellCommand};
 
 /// Reports whether the host should continue reading prompts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +52,11 @@ pub enum ReplBackendError {
         /// Stores a bounded session-management diagnostic.
         message: String,
     },
+    /// Reports failure while starting or waiting for a human shell process.
+    UserShell {
+        /// Stores the process-boundary diagnostic.
+        message: String,
+    },
 }
 
 impl fmt::Display for ReplBackendError {
@@ -59,6 +67,7 @@ impl fmt::Display for ReplBackendError {
                 write!(formatter, "model turn limit reached after {limit} turns")
             }
             Self::Session { message } => formatter.write_str(message),
+            Self::UserShell { message } => formatter.write_str(message),
         }
     }
 }
@@ -69,6 +78,7 @@ impl Error for ReplBackendError {
             Self::Agent(error) => Some(error),
             Self::TurnLimit { limit: _limit } => None,
             Self::Session { message: _message } => None,
+            Self::UserShell { message: _message } => None,
         }
     }
 }
@@ -103,14 +113,22 @@ struct SessionEventId(u64);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum SessionInput {
     Text(String),
-    Shell(String),
+    Shell(UserShellCommand),
+    Diff,
 }
 
 impl SessionInput {
     fn display(&self) -> String {
         match self {
             Self::Text(text) => text.clone(),
-            Self::Shell(command) => format!("!{command}"),
+            Self::Shell(UserShellCommand::Inherited(UserShellInvocation::Interactive)) => {
+                "!".to_owned()
+            }
+            Self::Shell(UserShellCommand::Inherited(UserShellInvocation::Command(command))) => {
+                format!("!{command}")
+            }
+            Self::Shell(UserShellCommand::Captured(command)) => format!("!!{command}"),
+            Self::Diff => "%diff".to_owned(),
         }
     }
 }
@@ -119,7 +137,7 @@ impl SessionInput {
 struct SessionEvent {
     id: SessionEventId,
     parent: Option<SessionEventId>,
-    turn: u64,
+    turn: Option<u64>,
     input: SessionInput,
     output: Vec<ReplOutput>,
     agent_delta: CodingAgentDelta,
@@ -177,13 +195,21 @@ impl SessionLog {
     }
 
     fn next_turn(&self) -> u64 {
-        let Some(head) = self.active_head() else {
-            return 1;
-        };
-        let Some(event) = self.event(head) else {
-            return 1;
-        };
-        event.turn.saturating_add(1)
+        self.next_turn_at(self.active_head())
+    }
+
+    fn next_turn_at(&self, head: Option<SessionEventId>) -> u64 {
+        let mut current = head;
+        while let Some(id) = current {
+            let Some(event) = self.event(id) else {
+                return 1;
+            };
+            if let Some(turn) = event.turn {
+                return turn.saturating_add(1);
+            }
+            current = event.parent;
+        }
+        1
     }
 
     fn append(
@@ -192,9 +218,9 @@ impl SessionLog {
         output: Vec<ReplOutput>,
         agent_delta: CodingAgentDelta,
         checkpoint: Option<CodingAgentSnapshot>,
+        turn: Option<u64>,
     ) {
         let parent = self.active_head();
-        let turn = self.next_turn();
         let id = SessionEventId(self.events.len().saturating_add(1) as u64);
         self.events.push(SessionEvent {
             id,
@@ -210,7 +236,7 @@ impl SessionLog {
 
     fn event_at_active_turn(&self, turn: u64) -> Option<SessionEventId> {
         for event in self.active_events() {
-            if event.turn == turn {
+            if event.turn == Some(turn) {
                 return Some(event.id);
             }
         }
@@ -229,19 +255,17 @@ impl SessionLog {
                     "session event identifiers are not contiguous",
                 ));
             }
-            let expected_turn = match event.parent {
-                Some(parent) => {
-                    if parent >= event.id {
-                        return Err(session_error("session event parent is not an ancestor"));
-                    }
-                    let Some(parent) = self.event(parent) else {
-                        return Err(session_error("session event parent does not exist"));
-                    };
-                    parent.turn.saturating_add(1)
+            if let Some(parent) = event.parent {
+                if parent >= event.id {
+                    return Err(session_error("session event parent is not an ancestor"));
                 }
-                None => 1,
-            };
-            if event.turn != expected_turn {
+                if self.event(parent).is_none() {
+                    return Err(session_error("session event parent does not exist"));
+                }
+            }
+            if let Some(turn) = event.turn
+                && turn != self.next_turn_at(event.parent)
+            {
                 return Err(session_error("session event turn number is inconsistent"));
             }
         }
@@ -437,6 +461,17 @@ where
 
     fn shell(
         &mut self,
+        command: UserShellCommand,
+        emit: &mut dyn FnMut(ReplOutput),
+    ) -> Result<BackendAction, ReplBackendError> {
+        match command {
+            UserShellCommand::Inherited(invocation) => self.inherited_shell(invocation, emit),
+            UserShellCommand::Captured(command) => self.captured_shell(command, emit),
+        }
+    }
+
+    fn captured_shell(
+        &mut self,
         command: String,
         emit: &mut dyn FnMut(ReplOutput),
     ) -> Result<BackendAction, ReplBackendError> {
@@ -456,7 +491,68 @@ where
         let deferred = std::mem::take(&mut events.deferred);
         drop(events);
         self.render_deferred(deferred, emit, &mut output);
-        self.record(cursor, SessionInput::Shell(command), output)?;
+        self.record(
+            cursor,
+            SessionInput::Shell(UserShellCommand::Captured(command)),
+            output,
+        )?;
+        Ok(BackendAction::Continue)
+    }
+
+    fn inherited_shell(
+        &mut self,
+        invocation: UserShellInvocation,
+        emit: &mut dyn FnMut(ReplOutput),
+    ) -> Result<BackendAction, ReplBackendError> {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Err(ReplBackendError::UserShell {
+                message: "`!` requires an interactive terminal; use `!!command` to capture output"
+                    .to_owned(),
+            });
+        }
+        let cursor = self.agent.cursor();
+        let shell = configured_shell();
+        let display = match &invocation {
+            UserShellInvocation::Interactive => shell.display().to_string(),
+            UserShellInvocation::Command(command) => command.clone(),
+        };
+        let mut output = Vec::new();
+        emit_recorded(ReplOutput::ShellCommand(display), emit, &mut output);
+        io::stdout()
+            .flush()
+            .map_err(|error| user_shell_error("flush stdout", error))?;
+        io::stderr()
+            .flush()
+            .map_err(|error| user_shell_error("flush stderr", error))?;
+        let mut process = Command::new(&shell);
+        process
+            .current_dir(self.agent.workspace_root())
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        match &invocation {
+            UserShellInvocation::Interactive => {}
+            UserShellInvocation::Command(command) => {
+                process.arg("-ic").arg(command);
+            }
+        }
+        let status = process
+            .status()
+            .map_err(|error| user_shell_error("start configured shell", error))?;
+        self.agent
+            .record_user_shell(invocation.clone(), shell, status.code())?;
+        if !status.success() {
+            let status = match status.code() {
+                Some(code) => format!("shell exited with status {code}"),
+                None => "shell terminated by signal".to_owned(),
+            };
+            emit_recorded(ReplOutput::Status(status), emit, &mut output);
+        }
+        self.record(
+            cursor,
+            SessionInput::Shell(UserShellCommand::Inherited(invocation)),
+            output,
+        )?;
         Ok(BackendAction::Continue)
     }
 
@@ -464,7 +560,35 @@ where
         &mut self,
         emit: &mut dyn FnMut(ReplOutput),
     ) -> Result<BackendAction, ReplBackendError> {
+        let cursor = self.agent.cursor();
         let mut output = Vec::new();
+        if io::stdin().is_terminal() && io::stdout().is_terminal() {
+            emit_recorded(
+                ReplOutput::ShellCommand("git diff --".to_owned()),
+                emit,
+                &mut output,
+            );
+            io::stdout()
+                .flush()
+                .map_err(|error| user_shell_error("flush stdout", error))?;
+            let status = Command::new("git")
+                .args(["diff", "--"])
+                .current_dir(self.agent.workspace_root())
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status()
+                .map_err(|error| user_shell_error("start git diff", error))?;
+            if !status.success() {
+                let status = match status.code() {
+                    Some(code) => format!("git diff exited with status {code}"),
+                    None => "git diff terminated by signal".to_owned(),
+                };
+                emit_recorded(ReplOutput::Status(status), emit, &mut output);
+            }
+            self.record_transient(cursor, SessionInput::Diff, output)?;
+            return Ok(BackendAction::Continue);
+        }
         let paths = known_paths(&self.agent);
         let mut events =
             BackendAgentEvents::new(emit, &mut output, Arc::clone(&self.cancellation), paths);
@@ -478,6 +602,7 @@ where
         let deferred = std::mem::take(&mut events.deferred);
         drop(events);
         self.render_deferred(deferred, emit, &mut output);
+        self.record_transient(cursor, SessionInput::Diff, output)?;
         Ok(BackendAction::Continue)
     }
 
@@ -488,14 +613,21 @@ where
     ) -> Result<BackendAction, ReplBackendError> {
         match command {
             MagicCommand::Help => emit(ReplOutput::Notice(
-                "%help %history %show N %fork N %sessions %switch SESSION %context %diff %quit"
-                    .to_owned(),
+                "!command (interactive) · !!command (captured) · ! (subshell)\n%help %history %show N %fork N %sessions %switch SESSION %context %diff %quit".to_owned(),
             )),
-            MagicCommand::History => emit(ReplOutput::Notice(self.render_history())),
+            MagicCommand::History => {
+                let history = self.render_history();
+                if !page_text(&history)? {
+                    emit(ReplOutput::Notice(history));
+                }
+            }
             MagicCommand::Show(number) => self.show(number, emit),
             MagicCommand::Context => {
                 let preview = self.agent.preview_model_invocation()?;
-                emit(ReplOutput::Notice(render_context(&preview)?));
+                let context = render_context(&preview)?;
+                if !page_text(&context)? {
+                    emit(ReplOutput::Notice(context));
+                }
             }
             MagicCommand::Diff => return self.diff(emit),
             MagicCommand::Quit => return Ok(BackendAction::Quit),
@@ -509,7 +641,10 @@ where
     fn render_history(&self) -> String {
         let mut history = String::new();
         for event in self.log.active_events() {
-            history.push_str(&format!("{}  {}\n", event.turn, event.input.display()));
+            let Some(turn) = event.turn else {
+                continue;
+            };
+            history.push_str(&format!("{turn}  {}\n", event.input.display()));
         }
         let history = history.trim_end();
         if history.is_empty() {
@@ -528,9 +663,12 @@ where
             emit(ReplOutput::Error(format!("turn {number} does not exist")));
             return;
         };
+        let Some(turn) = event.turn else {
+            emit(ReplOutput::Error(format!("turn {number} does not exist")));
+            return;
+        };
         emit(ReplOutput::Notice(format!(
-            "{} │ {}",
-            event.turn,
+            "{turn} │ {}",
             event.input.display()
         )));
         for output in &event.output {
@@ -577,7 +715,19 @@ where
         } else {
             None
         };
-        self.log.append(input, output, delta, checkpoint);
+        self.log
+            .append(input, output, delta, checkpoint, Some(turn));
+        self.persist_sessions()
+    }
+
+    fn record_transient(
+        &mut self,
+        cursor: CodingAgentCursor,
+        input: SessionInput,
+        output: Vec<ReplOutput>,
+    ) -> Result<(), ReplBackendError> {
+        let delta = self.agent.delta_since(&cursor)?;
+        self.log.append(input, output, delta, None, None);
         self.persist_sessions()
     }
 
@@ -941,4 +1091,55 @@ fn session_error(message: impl Into<String>) -> ReplBackendError {
     ReplBackendError::Session {
         message: message.into(),
     }
+}
+
+fn configured_shell() -> PathBuf {
+    let Some(shell) = env::var_os("SHELL") else {
+        return PathBuf::from("/bin/sh");
+    };
+    if shell.is_empty() {
+        return PathBuf::from("/bin/sh");
+    }
+    PathBuf::from(shell)
+}
+
+fn user_shell_error(operation: &str, error: io::Error) -> ReplBackendError {
+    ReplBackendError::UserShell {
+        message: format!("could not {operation}: {error}"),
+    }
+}
+
+fn page_text(content: &str) -> Result<bool, ReplBackendError> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Ok(false);
+    }
+    let Ok(pager) = env::var("PAGER") else {
+        return Ok(false);
+    };
+    let pager = shell_words::split(&pager).map_err(|error| ReplBackendError::UserShell {
+        message: format!("could not parse PAGER: {error}"),
+    })?;
+    let Some((program, arguments)) = pager.split_first() else {
+        return Ok(false);
+    };
+    let mut child = Command::new(program)
+        .args(arguments)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|error| user_shell_error("start configured pager", error))?;
+    let Some(mut input) = child.stdin.take() else {
+        return Err(ReplBackendError::UserShell {
+            message: "configured pager did not expose stdin".to_owned(),
+        });
+    };
+    input
+        .write_all(content.as_bytes())
+        .map_err(|error| user_shell_error("write to configured pager", error))?;
+    drop(input);
+    child
+        .wait()
+        .map_err(|error| user_shell_error("wait for configured pager", error))?;
+    Ok(true)
 }
