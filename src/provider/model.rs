@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
+use std::io::{self, BufRead, BufReader};
 use std::time::{Duration, Instant};
 
 use clap::ValueEnum;
@@ -250,6 +251,8 @@ pub enum ModelError {
         /// Describes the violated response invariant.
         message: String,
     },
+    /// Reports cooperative cancellation requested by the caller.
+    Cancelled,
 }
 
 impl fmt::Display for ModelError {
@@ -276,6 +279,7 @@ impl fmt::Display for ModelError {
             Self::InvalidResponse { message } => {
                 write!(formatter, "invalid model response: {message}")
             }
+            Self::Cancelled => formatter.write_str("model generation was cancelled"),
         }
     }
 }
@@ -335,6 +339,24 @@ pub struct ConversationModelOutput {
     pub timing: Option<ModelTiming>,
 }
 
+/// Represents incremental output produced while generating one assistant turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelEvent {
+    /// Contains one assistant-text fragment in provider order.
+    AssistantTextDelta(String),
+}
+
+/// Receives incremental model output and exposes cooperative cancellation.
+pub trait ModelEventSink {
+    /// Handles one incremental model event before generation completes.
+    fn emit(&mut self, event: ModelEvent);
+
+    /// Returns whether the active generation should stop.
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+}
+
 /// Generates a complete assistant turn from an append-only conversation.
 pub trait ConversationModel {
     /// Produces one assistant message using the supplied prompt and tools.
@@ -349,6 +371,25 @@ pub trait ConversationModel {
         conversation: &Conversation,
         tools: &[ModelToolDefinition],
     ) -> Result<ConversationModelOutput, ModelError>;
+
+    /// Produces one assistant message while optionally emitting genuine deltas.
+    ///
+    /// The default implementation preserves compatibility for models that only
+    /// support complete responses and emits no synthetic deltas.
+    ///
+    /// # Errors
+    ///
+    /// Returns a model error for transport failures or invalid output. A failed
+    /// call must not mutate the borrowed conversation.
+    fn generate_message_streaming(
+        &mut self,
+        system_prompt: &str,
+        conversation: &Conversation,
+        tools: &[ModelToolDefinition],
+        _sink: &mut dyn ModelEventSink,
+    ) -> Result<ConversationModelOutput, ModelError> {
+        self.generate_message(system_prompt, conversation, tools)
+    }
 }
 
 /// Calls an OpenAI-compatible Chat Completions endpoint synchronously.
@@ -437,6 +478,20 @@ impl OpenAiChatCompletionsModel {
         Ok(request)
     }
 
+    fn streaming_request(
+        &self,
+        system_prompt: &str,
+        conversation: &Conversation,
+        tools: &[ModelToolDefinition],
+    ) -> Result<serde_json::Value, ModelError> {
+        let mut request = self.request(system_prompt, conversation, tools)?;
+        request
+            .as_object_mut()
+            .expect("the request root must remain an object")
+            .insert("stream".to_owned(), serde_json::Value::Bool(true));
+        Ok(request)
+    }
+
     fn send(
         &self,
         system_prompt: &str,
@@ -499,6 +554,66 @@ impl OpenAiChatCompletionsModel {
             }),
         })
     }
+
+    fn send_streaming(
+        &self,
+        system_prompt: &str,
+        conversation: &Conversation,
+        tools: &[ModelToolDefinition],
+        sink: &mut dyn ModelEventSink,
+    ) -> Result<ConversationModelOutput, ModelError> {
+        let body = self.streaming_request(system_prompt, conversation, tools)?;
+        let started = Instant::now();
+        let mut request = self
+            .agent
+            .post(&self.config.endpoint)
+            .header("accept", "text/event-stream");
+        if let Some(token) = &self.config.bearer_token {
+            request = request.header("authorization", format!("Bearer {}", token.as_str()));
+        }
+        let mut response = request
+            .send_json(&body)
+            .map_err(|error| ModelError::Transport {
+                message: error.to_string(),
+            })?;
+        let status = response.status().as_u16();
+        let request_id = response
+            .headers()
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        if !(200..300).contains(&status) {
+            let response_body = response
+                .body_mut()
+                .with_config()
+                .limit(self.config.response_body_limit)
+                .read_to_string()
+                .map_err(|error| match error {
+                    ureq::Error::BodyExceedsLimit(_limit) => ModelError::ResponseTooLarge {
+                        limit: self.config.response_body_limit,
+                    },
+                    other => ModelError::Transport {
+                        message: other.to_string(),
+                    },
+                })?;
+            return Err(ModelError::HttpStatus {
+                status,
+                request_id,
+                message: openai_error_message(&response_body),
+            });
+        }
+        let reader = response
+            .body_mut()
+            .with_config()
+            .limit(self.config.response_body_limit)
+            .reader();
+        let mut output = read_openai_stream(BufReader::new(reader), sink)?;
+        let millis = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        output.timing = Some(ModelTiming {
+            wall_time_millis: millis,
+        });
+        Ok(output)
+    }
 }
 
 impl fmt::Debug for OpenAiChatCompletionsModel {
@@ -518,6 +633,16 @@ impl ConversationModel for OpenAiChatCompletionsModel {
         tools: &[ModelToolDefinition],
     ) -> Result<ConversationModelOutput, ModelError> {
         self.send(system_prompt, conversation, tools)
+    }
+
+    fn generate_message_streaming(
+        &mut self,
+        system_prompt: &str,
+        conversation: &Conversation,
+        tools: &[ModelToolDefinition],
+        sink: &mut dyn ModelEventSink,
+    ) -> Result<ConversationModelOutput, ModelError> {
+        self.send_streaming(system_prompt, conversation, tools, sink)
     }
 }
 
@@ -563,6 +688,60 @@ struct OpenAiUsage {
 }
 
 #[derive(Debug, Deserialize)]
+struct OpenAiChatChunk {
+    choices: Vec<OpenAiChunkChoice>,
+    usage: Option<OpenAiUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiChunkChoice {
+    index: u64,
+    delta: OpenAiMessageDelta,
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiMessageDelta {
+    role: Option<String>,
+    content: Option<serde_json::Value>,
+    refusal: Option<String>,
+    tool_calls: Option<Vec<OpenAiToolCallDelta>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiToolCallDelta {
+    index: usize,
+    id: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    function: Option<OpenAiFunctionCallDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiFunctionCallDelta {
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+#[derive(Default)]
+struct OpenAiStreamAccumulator {
+    role: Option<String>,
+    content: String,
+    refusal: String,
+    calls: Vec<OpenAiToolCallAccumulator>,
+    finish_reason: Option<String>,
+    usage: Option<OpenAiUsage>,
+}
+
+#[derive(Default)]
+struct OpenAiToolCallAccumulator {
+    id: String,
+    kind: String,
+    name: String,
+    arguments: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct OpenAiErrorEnvelope {
     error: OpenAiRemoteError,
 }
@@ -570,6 +749,190 @@ struct OpenAiErrorEnvelope {
 #[derive(Debug, Deserialize)]
 struct OpenAiRemoteError {
     message: String,
+}
+
+fn read_openai_stream(
+    mut reader: impl BufRead,
+    sink: &mut dyn ModelEventSink,
+) -> Result<ConversationModelOutput, ModelError> {
+    let mut accumulator = OpenAiStreamAccumulator::default();
+    let mut data = String::new();
+    let mut line = String::new();
+    loop {
+        if sink.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
+        line.clear();
+        let count = reader.read_line(&mut line).map_err(stream_read_error)?;
+        if count == 0 {
+            if !data.is_empty() {
+                apply_openai_stream_event(&data, &mut accumulator, sink)?;
+            }
+            break;
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            if !data.is_empty() {
+                apply_openai_stream_event(&data, &mut accumulator, sink)?;
+                data.clear();
+            }
+            continue;
+        }
+        let Some(value) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        if !data.is_empty() {
+            data.push('\n');
+        }
+        data.push_str(value);
+    }
+    finish_openai_stream(accumulator)
+}
+
+fn stream_read_error(error: io::Error) -> ModelError {
+    if let Some(source) = error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<ureq::Error>())
+        && let ureq::Error::BodyExceedsLimit(limit) = source
+    {
+        return ModelError::ResponseTooLarge { limit: *limit };
+    }
+    ModelError::Transport {
+        message: error.to_string(),
+    }
+}
+
+fn apply_openai_stream_event(
+    data: &str,
+    accumulator: &mut OpenAiStreamAccumulator,
+    sink: &mut dyn ModelEventSink,
+) -> Result<(), ModelError> {
+    if data == "[DONE]" {
+        return Ok(());
+    }
+    let chunk: OpenAiChatChunk =
+        serde_json::from_str(data).map_err(|error| ModelError::MalformedResponse {
+            message: error.to_string(),
+        })?;
+    if let Some(usage) = chunk.usage {
+        accumulator.usage = Some(usage);
+    }
+    if chunk.choices.is_empty() {
+        return Ok(());
+    }
+    let [choice] = chunk.choices.as_slice() else {
+        return Err(ModelError::InvalidResponse {
+            message: format!(
+                "expected at most one streamed choice, received {}",
+                chunk.choices.len()
+            ),
+        });
+    };
+    if choice.index != 0 {
+        return Err(ModelError::InvalidResponse {
+            message: format!("expected choice index 0, received {}", choice.index),
+        });
+    }
+    if let Some(role) = &choice.delta.role {
+        match &accumulator.role {
+            Some(existing) if existing != role => {
+                return Err(ModelError::InvalidResponse {
+                    message: format!("assistant stream changed role from {existing} to {role}"),
+                });
+            }
+            Some(_existing) => {}
+            None => accumulator.role = Some(role.clone()),
+        }
+    }
+    let content = openai_assistant_text(choice.delta.content.as_ref())?;
+    if !content.is_empty() {
+        accumulator.content.push_str(&content);
+        sink.emit(ModelEvent::AssistantTextDelta(content));
+    }
+    if let Some(refusal) = &choice.delta.refusal {
+        accumulator.refusal.push_str(refusal);
+    }
+    let calls = choice.delta.tool_calls.as_deref().unwrap_or_default();
+    for call in calls {
+        while accumulator.calls.len() <= call.index {
+            accumulator.calls.push(OpenAiToolCallAccumulator::default());
+        }
+        let target = &mut accumulator.calls[call.index];
+        if let Some(id) = &call.id {
+            target.id.push_str(id);
+        }
+        if let Some(kind) = &call.kind {
+            target.kind.push_str(kind);
+        }
+        if let Some(function) = &call.function {
+            if let Some(name) = &function.name {
+                target.name.push_str(name);
+            }
+            if let Some(arguments) = &function.arguments {
+                target.arguments.push_str(arguments);
+            }
+        }
+    }
+    if let Some(reason) = &choice.finish_reason {
+        match &accumulator.finish_reason {
+            Some(existing) if existing != reason => {
+                return Err(ModelError::InvalidResponse {
+                    message: format!(
+                        "assistant stream changed finish reason from {existing} to {reason}"
+                    ),
+                });
+            }
+            Some(_existing) => {}
+            None => accumulator.finish_reason = Some(reason.clone()),
+        }
+    }
+    Ok(())
+}
+
+fn finish_openai_stream(
+    accumulator: OpenAiStreamAccumulator,
+) -> Result<ConversationModelOutput, ModelError> {
+    let mut calls = Vec::with_capacity(accumulator.calls.len());
+    for call in accumulator.calls {
+        calls.push(OpenAiToolCall {
+            id: Some(call.id),
+            kind: call.kind,
+            function: OpenAiFunctionCall {
+                name: call.name,
+                arguments: call.arguments,
+            },
+        });
+    }
+    let refusal = if accumulator.refusal.is_empty() {
+        None
+    } else {
+        Some(accumulator.refusal)
+    };
+    let content = if accumulator.content.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::String(accumulator.content))
+    };
+    let response = OpenAiChatResponse {
+        choices: vec![OpenAiChoice {
+            index: 0,
+            message: OpenAiMessage {
+                role: accumulator.role.or_else(|| Some("assistant".to_owned())),
+                content,
+                refusal,
+                tool_calls: if calls.is_empty() { None } else { Some(calls) },
+            },
+            finish_reason: accumulator.finish_reason,
+        }],
+        usage: accumulator.usage,
+    };
+    let (message, usage) = one_openai_message(response)?;
+    Ok(ConversationModelOutput {
+        message,
+        usage,
+        timing: None,
+    })
 }
 
 fn one_openai_message(
@@ -751,6 +1114,22 @@ mod tests {
     use super::*;
     use crate::provider::conversation::ToolResultMessage;
 
+    #[derive(Default)]
+    struct RecordingModelEvents {
+        events: Vec<ModelEvent>,
+        cancelled: bool,
+    }
+
+    impl ModelEventSink for RecordingModelEvents {
+        fn emit(&mut self, event: ModelEvent) {
+            self.events.push(event);
+        }
+
+        fn is_cancelled(&self) -> bool {
+            self.cancelled
+        }
+    }
+
     #[test]
     fn request_preserves_native_roles_and_auto_tool_choice() {
         let config =
@@ -836,6 +1215,61 @@ mod tests {
         assert_eq!(
             one_openai_message(terminal).unwrap().0,
             AssistantMessage::text("Done.")
+        );
+    }
+
+    #[test]
+    fn stream_emits_text_deltas_and_reconstructs_the_message() {
+        let stream = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut events = RecordingModelEvents::default();
+
+        let output = read_openai_stream(stream.as_bytes(), &mut events).unwrap();
+
+        assert_eq!(output.message, AssistantMessage::text("Hello"));
+        assert_eq!(
+            events.events,
+            vec![
+                ModelEvent::AssistantTextDelta("Hel".to_owned()),
+                ModelEvent::AssistantTextDelta("lo".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_reassembles_fragmented_tool_calls() {
+        let stream = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_\",\"type\":\"function\",\"function\":{\"name\":\"Ba\",\"arguments\":\"{\\\"com\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"1\",\"function\":{\"name\":\"sh\",\"arguments\":\"mand\\\":\\\"pwd\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut events = RecordingModelEvents::default();
+
+        let output = read_openai_stream(stream.as_bytes(), &mut events).unwrap();
+
+        assert_eq!(output.message.tool_calls().len(), 1);
+        assert_eq!(output.message.tool_calls()[0].id(), "call_1");
+        assert_eq!(output.message.tool_calls()[0].name(), "Bash");
+        assert_eq!(
+            output.message.tool_calls()[0].arguments_json(),
+            r#"{"command":"pwd"}"#
+        );
+        assert!(events.events.is_empty());
+    }
+
+    #[test]
+    fn stream_observes_cancellation_before_reading() {
+        let mut events = RecordingModelEvents {
+            events: Vec::new(),
+            cancelled: true,
+        };
+
+        assert_eq!(
+            read_openai_stream("data: [DONE]\n\n".as_bytes(), &mut events),
+            Err(ModelError::Cancelled)
         );
     }
 

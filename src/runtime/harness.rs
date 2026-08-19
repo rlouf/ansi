@@ -507,6 +507,29 @@ impl HarnessSession {
         CodingAgent::from_session(model, self.tools, task, self.profile, self.surface, &root)
     }
 
+    /// Creates an agent that is waiting for its first interactive user turn.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use ansi::Harness;
+    /// # use ansi::provider::model::OpenAiChatCompletionsModel;
+    /// # fn example(model: OpenAiChatCompletionsModel) -> Result<(), Box<dyn std::error::Error>> {
+    /// let harness = Harness::builtin()?;
+    /// let session = harness.session(".", None)?;
+    /// let agent = session.into_interactive_agent(model);
+    /// assert!(agent.conversation().messages().is_empty());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn into_interactive_agent<M>(self, model: M) -> CodingAgent<M, SessionEnvironment>
+    where
+        M: ConversationModel,
+    {
+        let root = self.tools.router.root().to_path_buf();
+        CodingAgent::from_interactive_session(model, self.tools, self.profile, self.surface, &root)
+    }
+
     /// Returns the selected authored profile.
     #[must_use]
     pub const fn profile(&self) -> &ModelProfile {

@@ -105,7 +105,7 @@ fn indents_multiline_output_beneath_the_turn() {
     let output = String::from_utf8(renderer.into_inner().unwrap()).unwrap();
     assert_eq!(
         output,
-        "     first\n     second\n     \n     last\n       line one\n       line two\n"
+        "\n   first\n   second\n   \n   last\n     line one\n     line two\n"
     );
 }
 
@@ -121,7 +121,7 @@ fn streamed_text_keeps_one_continuous_indentation_state() {
     let output = String::from_utf8(renderer.into_inner().unwrap()).unwrap();
     assert_eq!(
         output,
-        "     Fixed empty alternatives\n     and added a test.\n"
+        "\n   Fixed empty alternatives\n   and added a test.\n"
     );
 }
 
@@ -141,11 +141,11 @@ fn plain_mode_has_no_ansi_and_tty_mode_styles_tool_activity() {
 
     let plain = String::from_utf8(plain.into_inner().unwrap()).unwrap();
     let ansi = String::from_utf8(ansi.into_inner().unwrap()).unwrap();
-    assert_eq!(plain, "    $ cargo test\n    error: failed\n");
+    assert_eq!(plain, "\n  $ cargo test\n  error: failed\n");
     assert!(!plain.contains('\u{1b}'));
     assert_eq!(
         ansi,
-        "\u{1b}[2m    $ cargo test\u{1b}[0m\n\u{1b}[31m    error: failed\u{1b}[0m\n"
+        "\n\u{1b}[2m  $ cargo test\u{1b}[0m\n\u{1b}[31m  error: failed\u{1b}[0m\n"
     );
 }
 
@@ -167,21 +167,22 @@ fn example_transcript_snapshot() {
     }
     let output = String::from_utf8(renderer.into_inner().unwrap()).unwrap();
     let transcript =
-        format!("~/src/harness · mock · main\n12 › Fix the parser tests.\n{output}13 › ");
+        format!("~/src/harness · mock · main\n\n12 │ Fix the parser tests.\n{output}\n13 │ ");
 
     assert_eq!(
         transcript,
         concat!(
-            "~/src/harness · mock · main\n",
-            "12 › Fix the parser tests.\n",
-            "     $ cargo test parser\n",
-            "       2 failed\n",
-            "     edited src/parser.rs\n",
-            "     edited tests/parser.rs\n",
-            "     $ cargo test parser\n",
-            "       ✓ 18 passed\n",
-            "     Fixed empty alternatives and added the regression test.\n",
-            "13 › ",
+            "~/src/harness · mock · main\n\n",
+            "12 │ Fix the parser tests.\n",
+            "\n   $ cargo test parser\n",
+            "     2 failed\n",
+            "   > edited src/parser.rs\n",
+            "   > edited tests/parser.rs\n",
+            "   $ cargo test parser\n",
+            "     ✓ 18 passed\n",
+            "\n   Fixed empty alternatives and added the regression test.\n",
+            "\n",
+            "13 │ ",
         )
     );
 }

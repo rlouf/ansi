@@ -8,7 +8,7 @@ use ansi::provider::model::{
     ConversationModel, ConversationModelOutput, ModelError, ModelToolDefinition,
 };
 use ansi::runtime::agent::{
-    CodingAgent, CodingAgentError, CodingStepOutcome, CodingTraceEvent, RecoveryConfig,
+    AgentState, CodingAgent, CodingAgentError, CodingStepOutcome, CodingTraceEvent, RecoveryConfig,
 };
 use ansi::semantic::action::Action;
 use ansi::semantic::observation::Observation;
@@ -94,6 +94,41 @@ fn agent(
         ModelProfile::claude_code(),
     )
     .unwrap()
+}
+
+#[test]
+fn terminal_response_accepts_a_follow_up_in_the_same_conversation() {
+    let workspace = TempDir::new().unwrap();
+    let mut agent = agent(
+        &workspace,
+        vec![
+            output(AssistantMessage::text("First answer.")),
+            output(AssistantMessage::text("Second answer.")),
+        ],
+    );
+
+    assert_eq!(agent.state(), AgentState::Running);
+    assert_eq!(
+        agent.submit_user("too early"),
+        Err(CodingAgentError::InvalidState {
+            expected: AgentState::AwaitingUser,
+            actual: AgentState::Running,
+        })
+    );
+    assert_eq!(
+        agent.step().unwrap(),
+        CodingStepOutcome::Finished { message_index: 1 }
+    );
+    assert_eq!(agent.state(), AgentState::AwaitingUser);
+
+    agent.submit_user("Follow up.").unwrap();
+    assert_eq!(agent.state(), AgentState::Running);
+    assert_eq!(
+        agent.step().unwrap(),
+        CodingStepOutcome::Finished { message_index: 3 }
+    );
+    assert_eq!(agent.state(), AgentState::AwaitingUser);
+    assert_eq!(agent.conversation().messages().len(), 4);
 }
 
 fn known_file(

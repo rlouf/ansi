@@ -3,14 +3,17 @@
 use std::borrow::Cow;
 use std::io::{self, IsTerminal, Write};
 
-use reedline::{Prompt, PromptEditMode, PromptHistorySearch, Reedline, Signal};
+use nu_ansi_term::Color as AnsiColor;
+use reedline::{Color, Prompt, PromptEditMode, PromptHistorySearch, Reedline, Signal};
 
 use super::{InterruptContext, ReplEvent, ReplSession, interrupt_event, parse_event};
 
 /// Reads edited terminal input without owning any runtime behavior.
 pub struct TerminalRepl {
-    editor: Reedline,
+    editor: Option<Reedline>,
+    ansi: bool,
     displayed_header: Option<String>,
+    prompt_displayed: bool,
 }
 
 impl TerminalRepl {
@@ -30,12 +33,20 @@ impl TerminalRepl {
     #[must_use]
     pub fn new() -> Self {
         let ansi = io::stdout().is_terminal();
-        let editor = Reedline::create()
-            .use_bracketed_paste(true)
-            .with_ansi_colors(ansi);
+        let editor = if io::stdin().is_terminal() {
+            Some(
+                Reedline::create()
+                    .use_bracketed_paste(true)
+                    .with_ansi_colors(ansi),
+            )
+        } else {
+            None
+        };
         Self {
             editor,
+            ansi,
             displayed_header: None,
+            prompt_displayed: false,
         }
     }
 
@@ -51,10 +62,29 @@ impl TerminalRepl {
     /// Returns an I/O error if reedline cannot read the terminal or write the
     /// session header.
     pub fn read_event(&mut self, session: &ReplSession) -> io::Result<ReplEvent> {
-        self.display_header(session)?;
+        let header_displayed = self.display_header(session)?;
+        if self.prompt_displayed && !header_displayed {
+            let mut output = io::stdout().lock();
+            writeln!(output)?;
+            output.flush()?;
+        }
+        self.prompt_displayed = true;
+        let Some(editor) = self.editor.as_mut() else {
+            let mut input = String::new();
+            let count = io::stdin().read_line(&mut input)?;
+            if count == 0 {
+                return Ok(ReplEvent::QuitRequested);
+            }
+            let input = input.trim_end_matches(['\r', '\n']);
+            return match parse_event(input, session.next_turn()) {
+                Ok(Some(event)) => Ok(event),
+                Ok(None) => Ok(ReplEvent::InputCancelled),
+                Err(error) => Ok(ReplEvent::ParseError(error)),
+            };
+        };
         let prompt = TurnPrompt::new(session.next_turn());
         loop {
-            let signal = self.editor.read_line(&prompt)?;
+            let signal = editor.read_line(&prompt)?;
             if let Signal::Success(input) = &signal {
                 return match parse_event(input, session.next_turn()) {
                     Ok(Some(event)) => Ok(event),
@@ -66,16 +96,21 @@ impl TerminalRepl {
         }
     }
 
-    fn display_header(&mut self, session: &ReplSession) -> io::Result<()> {
+    fn display_header(&mut self, session: &ReplSession) -> io::Result<bool> {
         let header = session.display_header();
         if self.displayed_header.as_deref() == Some(&header) {
-            return Ok(());
+            return Ok(false);
         }
         let mut output = io::stdout().lock();
-        writeln!(output, "{header}")?;
+        if self.ansi {
+            writeln!(output, "\x1b[2m{header}\x1b[0m")?;
+        } else {
+            writeln!(output, "{header}")?;
+        }
+        writeln!(output)?;
         output.flush()?;
         self.displayed_header = Some(header);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -120,7 +155,7 @@ struct TurnPrompt {
 impl TurnPrompt {
     fn new(turn: u64) -> Self {
         let turn = turn.to_string();
-        let indentation = " ".repeat(turn.len() + 3);
+        let indentation = format!("{}│ ", " ".repeat(turn.len() + 1));
         Self { turn, indentation }
     }
 }
@@ -135,7 +170,7 @@ impl Prompt for TurnPrompt {
     }
 
     fn render_prompt_indicator(&self, _prompt_mode: PromptEditMode) -> Cow<'_, str> {
-        Cow::Borrowed(" › ")
+        Cow::Borrowed(" │ ")
     }
 
     fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
@@ -148,14 +183,37 @@ impl Prompt for TurnPrompt {
     ) -> Cow<'_, str> {
         Cow::Owned(format!("(reverse-search: {}) ", history_search.term))
     }
+
+    fn get_indicator_color(&self) -> Color {
+        Color::Cyan
+    }
+
+    fn get_prompt_multiline_color(&self) -> AnsiColor {
+        AnsiColor::LightCyan
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use reedline::Signal;
+    use reedline::{Prompt, PromptEditMode, Signal};
 
-    use super::decode_signal;
+    use super::{AnsiColor, TurnPrompt, decode_signal};
     use crate::repl::ReplEvent;
+
+    #[test]
+    fn turn_prompt_uses_a_continuous_multiline_rail() {
+        let prompt = TurnPrompt::new(12);
+        assert_eq!(prompt.render_prompt_left().as_ref(), "12");
+        assert_eq!(
+            prompt
+                .render_prompt_indicator(PromptEditMode::Default)
+                .as_ref(),
+            " │ "
+        );
+        assert_eq!(prompt.render_prompt_multiline_indicator().as_ref(), "   │ ");
+        assert_eq!(prompt.get_indicator_color(), reedline::Color::Cyan);
+        assert_eq!(prompt.get_prompt_multiline_color(), AnsiColor::LightCyan);
+    }
 
     #[test]
     fn ctrl_c_cancels_editing_without_quitting() {

@@ -302,18 +302,34 @@ pub struct Conversation {
 }
 
 impl Conversation {
+    /// Creates an empty conversation that is waiting for its first user turn.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ansi::provider::conversation::Conversation;
+    ///
+    /// let conversation = Conversation::empty();
+    /// assert!(conversation.messages().is_empty());
+    /// assert!(!conversation.is_ready_for_model());
+    /// ```
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            messages: Vec::new(),
+            pending_calls: BTreeMap::new(),
+            used_call_ids: BTreeSet::new(),
+            chain_digest: empty_conversation_digest(),
+        }
+    }
+
     /// Starts a conversation with the exact user task.
     ///
     /// # Errors
     ///
     /// Returns [`ConversationError::EmptyUserMessage`] for blank task text.
     pub fn new(task: impl Into<String>) -> Result<Self, ConversationError> {
-        let mut conversation = Self {
-            messages: Vec::new(),
-            pending_calls: BTreeMap::new(),
-            used_call_ids: BTreeSet::new(),
-            chain_digest: empty_conversation_digest(),
-        };
+        let mut conversation = Self::empty();
         conversation.push_user(UserMessage::new(task))?;
         Ok(conversation)
     }
@@ -326,12 +342,7 @@ impl Conversation {
     pub fn from_messages(
         messages: impl IntoIterator<Item = ConversationMessage>,
     ) -> Result<Self, ConversationError> {
-        let mut conversation = Self {
-            messages: Vec::new(),
-            pending_calls: BTreeMap::new(),
-            used_call_ids: BTreeSet::new(),
-            chain_digest: empty_conversation_digest(),
-        };
+        let mut conversation = Self::empty();
         for message in messages {
             match message {
                 ConversationMessage::User(message) => conversation.push_user(message)?,

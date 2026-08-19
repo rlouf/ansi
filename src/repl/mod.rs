@@ -4,6 +4,7 @@
 //! renders narrow runtime events. It does not execute commands or implement
 //! agent behavior.
 
+mod backend;
 mod input;
 mod output;
 mod terminal;
@@ -173,3 +174,4 @@ pub fn parse_event(input: &str, next_turn: u64) -> Result<Option<ReplEvent>, Par
         input, next_turn,
     ))))
 }
+pub use backend::{AnsiAgentBackend, BackendAction, ReplBackend, ReplBackendError};

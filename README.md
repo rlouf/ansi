@@ -68,18 +68,48 @@ and `2` means the turn budget expired.
 
 ## Try the terminal REPL
 
-The `repl_demo` example connects the reedline frontend to a credential-free
-mock host. It demonstrates numbered natural-language turns, `!` shell input,
-typed `%` commands, streamed output, line editing, history, and multiline
-paste without running a model or executing a command:
+Run the model-backed REPL from the repository it should modify:
+
+```bash
+cd /path/to/repository
+cargo run --manifest-path /path/to/ansi/Cargo.toml --locked -- repl \
+  --base-url http://127.0.0.1:8080/v1 \
+  --model your-model \
+  --profile pi \
+  --constraints unconstrained \
+  --max-turns 20
+```
+
+Natural-language prompts share one conversation and workspace. Prefix an
+explicit command with `!` to execute it through the same semantic world used
+by the agent. `%help` lists the available commands; `%history`, `%show`,
+`%fork`, `%sessions`, `%switch`, `%context`, and `%diff` inspect or manage the
+active session. Ctrl-C requests cancellation of streamed model output, and
+Ctrl-D or `%quit` exits.
+
+Named sessions live for the duration of the process by default. To restore
+them in a later invocation, select an explicit state file:
+
+```bash
+... repl --session-store /path/to/private/ansi-sessions.cbor
+```
+
+The state file contains conversation and capability history and should be
+stored accordingly. Assistant text streams when the OpenAI-compatible endpoint
+supports Chat Completions SSE responses. Piped input is also supported for
+scripts.
+
+The `repl_demo` example remains a credential-free visual fixture. It
+demonstrates numbered prompts, tool activity, streamed output, line editing,
+history, and multiline paste without running a model or executing a command:
 
 ```bash
 cargo run --example repl_demo
 ```
 
-The public `ansi::repl` module exposes only parsed input, control intents, and
-structured output rendering. The enclosing runtime remains responsible for
-execution, cancellation, session behavior, and advancing the next turn.
+The public `ansi::repl` module also exposes `AnsiAgentBackend`, which connects
+the terminal events to an interactive `CodingAgent` without coupling the
+renderer to a provider implementation.
 
 ## Semantic runtime
 

@@ -2,6 +2,7 @@ use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
+use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -135,20 +136,81 @@ fn tool_call(name: &str, arguments: &str) -> String {
     .to_string()
 }
 
+fn assistant_stream(content: &str) -> String {
+    let chunk = json!({
+        "choices": [{
+            "index": 0,
+            "delta": {"role": "assistant", "content": content},
+            "finish_reason": "stop"
+        }]
+    });
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
 #[test]
-fn help_exposes_only_the_run_command() {
+fn help_exposes_run_and_repl_commands() {
     let output = command().arg("--help").output().unwrap();
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("run"));
+    assert!(stdout.contains("repl"));
     assert!(!stdout.contains("--repo"));
     assert!(!stdout.contains("--policy"));
 }
 
 #[test]
+fn repl_streams_a_model_response_and_accepts_quit() {
+    let root = TempDir::new().unwrap();
+    let server = FakeServer::new(vec![assistant_stream("Hello.")]);
+    let mut child = command()
+        .current_dir(root.path())
+        .args([
+            "repl",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"hello\n%quit\n")
+        .unwrap();
+
+    let output = child.wait_with_output().unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("test-model · main"));
+    assert!(stdout.contains("Hello."));
+    let requests = server.finish(1);
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["messages"][1]["content"], "hello");
+}
+
+#[test]
 fn run_help_exposes_the_packaged_profiles() {
     let output = command().args(["run", "--help"]).output().unwrap();
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("--profile <PROFILE>"));
     assert!(stdout.contains("--reasoning-effort <REASONING_EFFORT>"));
@@ -184,7 +246,11 @@ fn terminal_turn_defaults_to_the_exact_pi_tool_surface() {
         .output()
         .unwrap();
 
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "Done.\n");
     assert_eq!(
         String::from_utf8(output.stderr).unwrap(),
@@ -231,7 +297,11 @@ fn explicit_reasoning_effort_is_forwarded_to_the_api() {
         .output()
         .unwrap();
 
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let requests = server.finish(1);
     let body: Value = serde_json::from_str(&requests[0].body).unwrap();
     assert_eq!(body["reasoning_effort"], "high");

@@ -19,8 +19,8 @@ use crate::provider::conversation::{
     ToolCall, ToolResultMessage,
 };
 use crate::provider::model::{
-    ConversationModel, ConversationModelOutput, ModelError, ModelTiming, ModelToolDefinition,
-    ModelUsage,
+    ConversationModel, ConversationModelOutput, ModelError, ModelEvent, ModelEventSink,
+    ModelTiming, ModelToolDefinition, ModelUsage,
 };
 use crate::semantic::action::Action;
 use crate::semantic::contract::{ActionContract, build_contract};
@@ -161,6 +161,88 @@ pub enum CodingStepOutcome {
     },
 }
 
+/// Identifies whether an interactive agent can accept another user message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentState {
+    /// Indicates that the current user request still needs model work.
+    Running,
+    /// Indicates that the previous request ended with a terminal response.
+    AwaitingUser,
+}
+
+/// Stores the provider-neutral state required to resume an agent session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodingAgentSnapshot {
+    workspace_root: PathBuf,
+    profile_identity: String,
+    conversation: Conversation,
+    knowledge: KnowledgeState,
+    trace: Vec<CodingTraceEvent>,
+    trajectory: Trajectory,
+    turns: usize,
+    state: AgentState,
+}
+
+/// Represents transient activity emitted while an agent step runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodingAgentEvent {
+    /// Contains one genuine assistant-text fragment from the model stream.
+    AssistantDelta(String),
+    /// Reports an action immediately before it is executed.
+    ActionStarted(Action),
+    /// Reports an authoritative observation immediately after execution.
+    Observation(crate::semantic::observation::Observation),
+    /// Reports a custom capability immediately before it is executed.
+    CapabilityStarted(CapabilityInvocation),
+    /// Reports a recoverable failed model attempt.
+    ModelRetry {
+        /// Stores the failed attempt number.
+        attempt: usize,
+        /// Stores the bounded provider diagnostic.
+        error: String,
+    },
+}
+
+/// Receives transient coding-agent activity during one step.
+pub trait CodingAgentEventSink {
+    /// Handles one event before execution continues.
+    fn emit(&mut self, event: CodingAgentEvent);
+
+    /// Returns whether the active model generation should stop.
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+
+    /// Returns whether the caller can display genuine model deltas.
+    fn wants_model_streaming(&self) -> bool {
+        false
+    }
+}
+
+struct IgnoreCodingAgentEvents;
+
+impl CodingAgentEventSink for IgnoreCodingAgentEvents {
+    fn emit(&mut self, _event: CodingAgentEvent) {}
+}
+
+struct AgentModelEventSink<'a> {
+    sink: &'a mut dyn CodingAgentEventSink,
+}
+
+impl ModelEventSink for AgentModelEventSink<'_> {
+    fn emit(&mut self, event: ModelEvent) {
+        match event {
+            ModelEvent::AssistantTextDelta(text) => {
+                self.sink.emit(CodingAgentEvent::AssistantDelta(text));
+            }
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.sink.is_cancelled()
+    }
+}
+
 /// Reports a fatal coding-loop failure after safe recovery is exhausted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodingAgentError {
@@ -184,6 +266,18 @@ pub enum CodingAgentError {
     },
     /// Reports failure to compile the exact turn's model surface.
     Compilation(CompileError),
+    /// Reports a method call that is invalid in the current interactive state.
+    InvalidState {
+        /// Stores the state required by the attempted operation.
+        expected: AgentState,
+        /// Stores the actual state when the operation was attempted.
+        actual: AgentState,
+    },
+    /// Reports a snapshot created for a different workspace or profile.
+    SnapshotMismatch {
+        /// Stores a bounded mismatch diagnostic.
+        message: String,
+    },
 }
 
 impl fmt::Display for CodingAgentError {
@@ -205,6 +299,13 @@ impl fmt::Display for CodingAgentError {
                 )
             }
             Self::Compilation(error) => write!(formatter, "surface compilation failed: {error}"),
+            Self::InvalidState { expected, actual } => write!(
+                formatter,
+                "agent state is {actual:?}; operation requires {expected:?}"
+            ),
+            Self::SnapshotMismatch { message } => {
+                write!(formatter, "cannot restore agent snapshot: {message}")
+            }
         }
     }
 }
@@ -220,6 +321,11 @@ impl Error for CodingAgentError {
             } => Some(last_error),
             Self::Observation { .. } => None,
             Self::Compilation(error) => Some(error),
+            Self::InvalidState {
+                expected: _expected,
+                actual: _actual,
+            } => None,
+            Self::SnapshotMismatch { message: _message } => None,
         }
     }
 }
@@ -254,6 +360,7 @@ pub struct CodingAgent<M, T = FilesystemWorld> {
     turn_actions: Vec<Action>,
     turn_observations: Vec<crate::semantic::observation::Observation>,
     turns: usize,
+    state: AgentState,
 }
 
 impl<M> CodingAgent<M, FilesystemWorld>
@@ -303,9 +410,48 @@ where
         surface: ModelSurface,
         workspace_root: &Path,
     ) -> Result<Self, ConversationError> {
+        let conversation = Conversation::new(task)?;
+        Ok(Self::from_conversation(
+            model,
+            tools,
+            profile,
+            surface,
+            workspace_root,
+            conversation,
+            AgentState::Running,
+        ))
+    }
+
+    pub(crate) fn from_interactive_session(
+        model: M,
+        tools: T,
+        profile: ModelProfile,
+        surface: ModelSurface,
+        workspace_root: &Path,
+    ) -> Self {
+        Self::from_conversation(
+            model,
+            tools,
+            profile,
+            surface,
+            workspace_root,
+            Conversation::empty(),
+            AgentState::AwaitingUser,
+        )
+    }
+
+    fn from_conversation(
+        model: M,
+        tools: T,
+        profile: ModelProfile,
+        surface: ModelSurface,
+        workspace_root: &Path,
+        conversation: Conversation,
+        state: AgentState,
+    ) -> Self {
         let system_prompt = profile.system_prompt(workspace_root);
         let tool_definitions = surface.definitions().to_vec();
-        Ok(Self {
+        Self {
             model,
             tools,
             profile,
@@ -314,7 +460,7 @@ where
             compiler: Arc::new(UnconstrainedCompiler::new()),
             system_prompt,
             workspace_root: workspace_root.to_path_buf(),
-            conversation: Conversation::new(task)?,
+            conversation,
             knowledge: KnowledgeState::new(),
             recovery: RecoveryConfig::default(),
             trace: Vec::new(),
@@ -322,7 +468,8 @@ where
             turn_actions: Vec::new(),
             turn_observations: Vec::new(),
             turns: 0,
-        })
+            state,
+        }
     }
 
     /// Replaces the system prompt without inserting a synthetic conversation turn.
@@ -357,6 +504,26 @@ where
     /// Returns a fatal model error, bounded retry exhaustion, or an internal
     /// conversation invariant failure.
     pub fn step(&mut self) -> Result<CodingStepOutcome, CodingAgentError> {
+        let mut sink = IgnoreCodingAgentEvents;
+        self.step_with_events(&mut sink)
+    }
+
+    /// Generates one assistant turn while emitting transient runtime activity.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fatal model, compilation, observation, conversation, or state
+    /// error. The agent remains safe to inspect after failure.
+    pub fn step_with_events(
+        &mut self,
+        sink: &mut dyn CodingAgentEventSink,
+    ) -> Result<CodingStepOutcome, CodingAgentError> {
+        if self.state != AgentState::Running {
+            return Err(CodingAgentError::InvalidState {
+                expected: AgentState::Running,
+                actual: self.state,
+            });
+        }
         self.turn_actions.clear();
         self.turn_observations.clear();
         self.refresh_knowledge()?;
@@ -378,11 +545,21 @@ where
                 })
                 .count()
                 + 1;
-            let generated = self.model.generate_message(
-                &self.system_prompt,
-                &self.conversation,
-                compiled.definitions(),
-            );
+            let generated = if sink.wants_model_streaming() {
+                let mut model_sink = AgentModelEventSink { sink };
+                self.model.generate_message_streaming(
+                    &self.system_prompt,
+                    &self.conversation,
+                    compiled.definitions(),
+                    &mut model_sink,
+                )
+            } else {
+                self.model.generate_message(
+                    &self.system_prompt,
+                    &self.conversation,
+                    compiled.definitions(),
+                )
+            };
             match generated {
                 Ok(output) => {
                     let ConversationModelOutput {
@@ -422,19 +599,31 @@ where
                                 attempt,
                                 attempts,
                                 before.clone(),
-                                model_error,
+                                model_error.clone(),
                             ) {
                                 return Err(failure);
                             }
+                            sink.emit(CodingAgentEvent::ModelRetry {
+                                attempt,
+                                error: model_error.to_string(),
+                            });
                         }
                     }
                 }
                 Err(error) => {
-                    if let Some(failure) =
-                        self.record_model_failure(turn, attempt, attempts, before.clone(), error)
-                    {
+                    if let Some(failure) = self.record_model_failure(
+                        turn,
+                        attempt,
+                        attempts,
+                        before.clone(),
+                        error.clone(),
+                    ) {
                         return Err(failure);
                     }
+                    sink.emit(CodingAgentEvent::ModelRetry {
+                        attempt,
+                        error: error.to_string(),
+                    });
                 }
             }
         };
@@ -461,6 +650,7 @@ where
                 usage,
                 timing,
             );
+            self.state = AgentState::AwaitingUser;
             return Ok(CodingStepOutcome::Finished {
                 message_index: assistant_message_index,
             });
@@ -485,7 +675,7 @@ where
                     ),
                 )
             } else {
-                self.execute_presented_call(&call, assistant_message_index, &contract)
+                self.execute_presented_call(&call, assistant_message_index, &contract, sink)
             };
             let is_error = execution.is_error();
             let error_code = execution.error_code();
@@ -515,6 +705,182 @@ where
             tool_results: tool_call_count,
             tool_errors,
         })
+    }
+
+    /// Appends a user follow-up after a terminal assistant response.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodingAgentError::InvalidState`] unless the agent is awaiting
+    /// input, or a conversation error when the message is blank.
+    pub fn submit_user(&mut self, message: impl Into<String>) -> Result<(), CodingAgentError> {
+        if self.state != AgentState::AwaitingUser {
+            return Err(CodingAgentError::InvalidState {
+                expected: AgentState::AwaitingUser,
+                actual: self.state,
+            });
+        }
+        self.conversation
+            .push_user(crate::provider::conversation::UserMessage::new(message))?;
+        self.state = AgentState::Running;
+        Ok(())
+    }
+
+    /// Returns the current interactive lifecycle state.
+    #[must_use]
+    pub const fn state(&self) -> AgentState {
+        self.state
+    }
+
+    /// Abandons an active generation before another user message is accepted.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conversation error when an interrupted capability-call result
+    /// is still required.
+    pub fn abandon_turn(&mut self) -> Result<(), CodingAgentError> {
+        if self.state == AgentState::AwaitingUser {
+            return Ok(());
+        }
+        if self.conversation.pending_tool_results() != 0 {
+            return Err(CodingAgentError::Conversation(
+                ConversationError::PendingToolResults,
+            ));
+        }
+        self.state = AgentState::AwaitingUser;
+        Ok(())
+    }
+
+    /// Captures the provider-neutral state needed to resume this session.
+    #[must_use]
+    pub fn snapshot(&self) -> CodingAgentSnapshot {
+        CodingAgentSnapshot {
+            workspace_root: self.workspace_root.clone(),
+            profile_identity: self.profile.identity().as_str().to_owned(),
+            conversation: self.conversation.clone(),
+            knowledge: self.knowledge.clone(),
+            trace: self.trace.clone(),
+            trajectory: self.trajectory.clone(),
+            turns: self.turns,
+            state: self.state,
+        }
+    }
+
+    /// Restores provider-neutral state into a newly composed session.
+    ///
+    /// The receiving agent retains its model, environment, profile, compiler,
+    /// and workspace authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodingAgentError::SnapshotMismatch`] when the snapshot belongs
+    /// to another canonical workspace or model-facing profile.
+    pub fn with_snapshot(
+        mut self,
+        snapshot: CodingAgentSnapshot,
+    ) -> Result<Self, CodingAgentError> {
+        self.restore_snapshot(snapshot)?;
+        Ok(self)
+    }
+
+    /// Restores provider-neutral state without replacing session dependencies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodingAgentError::SnapshotMismatch`] when the snapshot belongs
+    /// to another canonical workspace or model-facing profile.
+    pub fn restore_snapshot(
+        &mut self,
+        snapshot: CodingAgentSnapshot,
+    ) -> Result<(), CodingAgentError> {
+        if snapshot.workspace_root != self.workspace_root {
+            return Err(CodingAgentError::SnapshotMismatch {
+                message: format!(
+                    "workspace {} differs from {}",
+                    snapshot.workspace_root.display(),
+                    self.workspace_root.display()
+                ),
+            });
+        }
+        if snapshot.profile_identity != self.profile.identity().as_str() {
+            return Err(CodingAgentError::SnapshotMismatch {
+                message: format!(
+                    "profile {} differs from {}",
+                    snapshot.profile_identity,
+                    self.profile.identity().as_str()
+                ),
+            });
+        }
+        self.conversation = snapshot.conversation;
+        self.knowledge = snapshot.knowledge;
+        self.trace = snapshot.trace;
+        self.trajectory = snapshot.trajectory;
+        self.turns = snapshot.turns;
+        self.state = snapshot.state;
+        self.turn_actions.clear();
+        self.turn_observations.clear();
+        Ok(())
+    }
+
+    /// Executes one explicit user-authored action in the session environment.
+    ///
+    /// The semantic world performs the same path, revision, timeout, and output
+    /// validation used for model-authored actions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodingAgentError::InvalidState`] while a model turn is active,
+    /// or an observation error when the environment cannot execute the action.
+    pub fn execute_user_action(
+        &mut self,
+        action: Action,
+        sink: &mut dyn CodingAgentEventSink,
+    ) -> Result<crate::semantic::observation::Observation, CodingAgentError> {
+        if self.state != AgentState::AwaitingUser {
+            return Err(CodingAgentError::InvalidState {
+                expected: AgentState::AwaitingUser,
+                actual: self.state,
+            });
+        }
+        sink.emit(CodingAgentEvent::ActionStarted(action.clone()));
+        let observation =
+            self.tools
+                .execute_action(action)
+                .map_err(|error| CodingAgentError::Observation {
+                    code: ModelResultErrorCode::Io,
+                    message: error.to_string(),
+                })?;
+        self.knowledge.apply(&observation);
+        sink.emit(CodingAgentEvent::Observation(observation.clone()));
+        let refresh = match &observation {
+            crate::semantic::observation::Observation::FileWritten(_)
+            | crate::semantic::observation::Observation::EditApplied(_)
+            | crate::semantic::observation::Observation::CommandFinished(_) => true,
+            crate::semantic::observation::Observation::WorkspaceObserved(_)
+            | crate::semantic::observation::Observation::FileRead(_)
+            | crate::semantic::observation::Observation::FilesFound(_)
+            | crate::semantic::observation::Observation::SearchCompleted(_)
+            | crate::semantic::observation::Observation::StaleAction(_)
+            | crate::semantic::observation::Observation::ActionRejected(_) => false,
+        };
+        if refresh {
+            let workspace =
+                self.tools
+                    .observe_world()
+                    .map_err(|error| CodingAgentError::Observation {
+                        code: ModelResultErrorCode::Io,
+                        message: error.to_string(),
+                    })?;
+            let ambient = crate::semantic::observation::Observation::WorkspaceObserved(workspace);
+            self.knowledge.apply(&ambient);
+        }
+        Ok(observation)
+    }
+
+    /// Returns the canonical root used by the session environment.
+    #[must_use]
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
     }
 
     /// Returns the append-only provider-neutral transcript.
@@ -613,6 +979,7 @@ where
         call: &ToolCall,
         assistant_message_index: usize,
         contract: &ActionContract,
+        sink: &mut dyn CodingAgentEventSink,
     ) -> ModelVisibleResult {
         let decoded = if call.id().starts_with(TEXT_CALL_ID_PREFIX) {
             let text = match &self.conversation.messages()[assistant_message_index] {
@@ -638,8 +1005,11 @@ where
                                 error.to_string(),
                             );
                         }
-                        let refresh_after =
-                            matches!(action, Action::Write(_) | Action::Edit(_) | Action::Bash(_));
+                        let refresh_after = match &action {
+                            Action::Write(_) | Action::Edit(_) | Action::Bash(_) => true,
+                            Action::Read(_) | Action::Glob(_) | Action::Search(_) => false,
+                        };
+                        sink.emit(CodingAgentEvent::ActionStarted(action.clone()));
                         self.turn_actions.push(action.clone());
                         let observation = match self.tools.execute_action(action) {
                             Ok(observation) => observation,
@@ -651,6 +1021,7 @@ where
                             }
                         };
                         self.knowledge.apply(&observation);
+                        sink.emit(CodingAgentEvent::Observation(observation.clone()));
                         self.turn_observations.push(observation.clone());
                         if refresh_after && let Ok(workspace) = self.tools.observe_world() {
                             let ambient =
@@ -663,6 +1034,7 @@ where
                         render_observation(&observation, &self.knowledge)
                     }
                     Ok(LoweredInvocation::Capability(invocation)) => {
+                        sink.emit(CodingAgentEvent::CapabilityStarted(invocation.clone()));
                         let outcome = self.tools.execute_capability(invocation);
                         self.surface.encode_result(binding_index, outcome)
                     }
@@ -773,6 +1145,7 @@ fn model_error_is_retryable(error: &ModelError) -> bool {
             request_id: _request_id,
             message: _message,
         } => matches!(*status, 408 | 409 | 425 | 429 | 500..=599),
-        ModelError::ResponseTooLarge { .. } => false,
+        ModelError::ResponseTooLarge { limit: _limit } => false,
+        ModelError::Cancelled => false,
     }
 }

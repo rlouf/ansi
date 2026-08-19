@@ -3,8 +3,10 @@
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 /// Represents structured output emitted by the enclosing runtime.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ReplOutput {
     /// Renders a complete assistant message.
     AssistantText(String),
@@ -61,6 +63,7 @@ pub struct ReplRenderer<W> {
     turn: u64,
     stream_open: bool,
     stream_at_line_start: bool,
+    output_kind: Option<OutputKind>,
 }
 
 impl<W: Write> ReplRenderer<W> {
@@ -73,7 +76,7 @@ impl<W: Write> ReplRenderer<W> {
     ///
     /// let mut renderer = ReplRenderer::new(Vec::new(), 12, OutputStyle::Plain);
     /// renderer.render(&ReplOutput::AssistantText("Done.".into()))?;
-    /// assert_eq!(renderer.into_inner()?, b"     Done.\n");
+    /// assert_eq!(renderer.into_inner()?, b"\n   Done.\n");
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn new(writer: W, turn: u64, style: OutputStyle) -> Self {
@@ -83,6 +86,7 @@ impl<W: Write> ReplRenderer<W> {
             turn,
             stream_open: false,
             stream_at_line_start: true,
+            output_kind: None,
         }
     }
 
@@ -94,6 +98,7 @@ impl<W: Write> ReplRenderer<W> {
     pub fn set_turn(&mut self, turn: u64) -> io::Result<()> {
         self.finish_stream()?;
         self.turn = turn;
+        self.output_kind = None;
         Ok(())
     }
 
@@ -103,6 +108,16 @@ impl<W: Write> ReplRenderer<W> {
     ///
     /// Returns an I/O error if the underlying writer fails.
     pub fn render(&mut self, output: &ReplOutput) -> io::Result<()> {
+        let output_kind = match output {
+            ReplOutput::AssistantText(_) | ReplOutput::AssistantDelta(_) => OutputKind::Assistant,
+            ReplOutput::ShellCommand(_)
+            | ReplOutput::CommandOutput(_)
+            | ReplOutput::FileEdited(_)
+            | ReplOutput::Status(_)
+            | ReplOutput::Notice(_)
+            | ReplOutput::Error(_) => OutputKind::Action,
+        };
+        self.begin_output(output_kind)?;
         match output {
             ReplOutput::AssistantDelta(text) => self.render_delta(text),
             ReplOutput::AssistantText(text) => {
@@ -119,7 +134,7 @@ impl<W: Write> ReplRenderer<W> {
             }
             ReplOutput::FileEdited(path) => {
                 self.finish_stream()?;
-                self.render_block(&format!("edited {}", path.display()), LineKind::Tool)
+                self.render_block(&format!("> edited {}", path.display()), LineKind::Tool)
             }
             ReplOutput::Status(status) => {
                 self.finish_stream()?;
@@ -157,7 +172,19 @@ impl<W: Write> ReplRenderer<W> {
     }
 
     fn indentation(&self) -> String {
-        " ".repeat(self.turn.to_string().len() + 3)
+        " ".repeat(self.turn.to_string().len() + 1)
+    }
+
+    fn begin_output(&mut self, output_kind: OutputKind) -> io::Result<()> {
+        match self.output_kind {
+            None => self.writer.write_all(b"\n")?,
+            Some(OutputKind::Action) if output_kind == OutputKind::Assistant => {
+                self.writer.write_all(b"\n")?;
+            }
+            Some(OutputKind::Action) | Some(OutputKind::Assistant) => {}
+        }
+        self.output_kind = Some(output_kind);
+        Ok(())
     }
 
     fn render_delta(&mut self, text: &str) -> io::Result<()> {
@@ -232,4 +259,10 @@ enum LineKind {
     CommandOutput,
     Notice,
     Error,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OutputKind {
+    Action,
+    Assistant,
 }
