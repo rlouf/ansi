@@ -499,7 +499,6 @@ pub struct CodingAgent<M, T = FilesystemWorld> {
     tools: T,
     profile: ModelProfile,
     surface: ModelSurface,
-    tool_definitions: Vec<ModelToolDefinition>,
     compiler: Arc<dyn ActionCompiler>,
     system_prompt: String,
     workspace_root: PathBuf,
@@ -602,13 +601,11 @@ where
         state: AgentState,
     ) -> Self {
         let system_prompt = profile.system_prompt(workspace_root);
-        let tool_definitions = surface.definitions().to_vec();
         Self {
             model,
             tools,
             profile,
             surface,
-            tool_definitions,
             compiler: Arc::new(UnconstrainedCompiler::new()),
             system_prompt,
             workspace_root: workspace_root.to_path_buf(),
@@ -1298,7 +1295,7 @@ where
     /// Returns the profile-selected provider definitions used for every turn.
     #[must_use]
     pub fn tool_definitions(&self) -> &[ModelToolDefinition] {
-        &self.tool_definitions
+        self.surface.definitions()
     }
 
     /// Returns the model adapter for inspection or deterministic tests.

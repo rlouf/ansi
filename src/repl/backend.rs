@@ -8,7 +8,7 @@ use std::fs;
 use std::io::{self, IsTerminal, Write as _};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -504,12 +504,9 @@ where
         invocation: UserShellInvocation,
         emit: &mut dyn FnMut(ReplOutput),
     ) -> Result<BackendAction, ReplBackendError> {
-        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-            return Err(ReplBackendError::UserShell {
-                message: "`!` requires an interactive terminal; use `!!command` to capture output"
-                    .to_owned(),
-            });
-        }
+        require_interactive_terminal(
+            "`!` requires an interactive terminal; use `!!command` to capture output",
+        )?;
         let cursor = self.agent.cursor();
         let shell = configured_shell();
         let display = match &invocation {
@@ -518,34 +515,21 @@ where
         };
         let mut output = Vec::new();
         emit_recorded(ReplOutput::ShellCommand(display), emit, &mut output);
-        io::stdout()
-            .flush()
-            .map_err(|error| user_shell_error("flush stdout", error))?;
-        io::stderr()
-            .flush()
-            .map_err(|error| user_shell_error("flush stderr", error))?;
         let mut process = Command::new(&shell);
-        process
-            .current_dir(self.agent.workspace_root())
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
         match &invocation {
             UserShellInvocation::Interactive => {}
             UserShellInvocation::Command(command) => {
                 process.arg("-ic").arg(command);
             }
         }
-        let status = process
-            .status()
-            .map_err(|error| user_shell_error("start configured shell", error))?;
+        let status = run_inherited_process(
+            process,
+            self.agent.workspace_root(),
+            "start configured shell",
+        )?;
         self.agent
             .record_user_shell(invocation.clone(), shell, status.code())?;
-        if !status.success() {
-            let status = match status.code() {
-                Some(code) => format!("shell exited with status {code}"),
-                None => "shell terminated by signal".to_owned(),
-            };
+        if let Some(status) = failed_process_status("shell", status) {
             emit_recorded(ReplOutput::Status(status), emit, &mut output);
         }
         self.record(
@@ -568,22 +552,11 @@ where
                 emit,
                 &mut output,
             );
-            io::stdout()
-                .flush()
-                .map_err(|error| user_shell_error("flush stdout", error))?;
-            let status = Command::new("git")
-                .args(["diff", "--"])
-                .current_dir(self.agent.workspace_root())
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .status()
-                .map_err(|error| user_shell_error("start git diff", error))?;
-            if !status.success() {
-                let status = match status.code() {
-                    Some(code) => format!("git diff exited with status {code}"),
-                    None => "git diff terminated by signal".to_owned(),
-                };
+            let mut process = Command::new("git");
+            process.args(["diff", "--"]);
+            let status =
+                run_inherited_process(process, self.agent.workspace_root(), "start git diff")?;
+            if let Some(status) = failed_process_status("git diff", status) {
                 emit_recorded(ReplOutput::Status(status), emit, &mut output);
             }
             self.record_transient(cursor, SessionInput::Diff, output)?;
@@ -1101,6 +1074,45 @@ fn configured_shell() -> PathBuf {
         return PathBuf::from("/bin/sh");
     }
     PathBuf::from(shell)
+}
+
+fn require_interactive_terminal(message: &str) -> Result<(), ReplBackendError> {
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        return Ok(());
+    }
+    Err(ReplBackendError::UserShell {
+        message: message.to_owned(),
+    })
+}
+
+fn run_inherited_process(
+    mut command: Command,
+    workspace_root: &Path,
+    operation: &str,
+) -> Result<ExitStatus, ReplBackendError> {
+    io::stdout()
+        .flush()
+        .map_err(|error| user_shell_error("flush stdout", error))?;
+    io::stderr()
+        .flush()
+        .map_err(|error| user_shell_error("flush stderr", error))?;
+    command
+        .current_dir(workspace_root)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|error| user_shell_error(operation, error))
+}
+
+fn failed_process_status(process: &str, status: ExitStatus) -> Option<String> {
+    if status.success() {
+        return None;
+    }
+    match status.code() {
+        Some(code) => Some(format!("{process} exited with status {code}")),
+        None => Some(format!("{process} terminated by signal")),
+    }
 }
 
 fn user_shell_error(operation: &str, error: io::Error) -> ReplBackendError {

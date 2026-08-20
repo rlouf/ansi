@@ -22,7 +22,7 @@ use crate::repl::{
     AnsiAgentBackend, BackendAction, OutputStyle, ReplBackend, ReplBackendError, ReplEvent,
     ReplInput, ReplOutput, ReplRenderer, ReplSession, TerminalRepl,
 };
-use crate::runtime::agent::{CodingAgentError, CodingStepOutcome};
+use crate::runtime::agent::{CodingAgent, CodingAgentError, CodingStepOutcome};
 use crate::runtime::harness::HarnessError;
 
 pub use crate::runtime::harness::{Harness, HarnessBuilder, HarnessSession, SessionEnvironment};
@@ -158,6 +158,82 @@ struct ModelArgs {
     profile: Option<String>,
     #[arg(long)]
     bearer_token_env: Option<String>,
+}
+
+#[derive(Clone)]
+struct AgentLaunch {
+    config: OpenAiChatCompletionsConfig,
+    constraints: ConstraintMode,
+    profile: Option<String>,
+}
+
+type CliAgent = CodingAgent<OpenAiChatCompletionsModel, SessionEnvironment>;
+
+impl ModelArgs {
+    fn resolve(self) -> Result<AgentLaunch, CliError> {
+        let Self {
+            base_url,
+            model,
+            reasoning_effort,
+            constraints,
+            profile,
+            bearer_token_env,
+        } = self;
+        let mut config = OpenAiChatCompletionsConfig::new(base_url, model)?;
+        if let Some(effort) = reasoning_effort {
+            config = config.with_reasoning_effort(effort);
+        }
+        if let Some(name) = bearer_token_env {
+            let value = env::var(&name).map_err(|error| CliError::MissingBearerToken {
+                name,
+                message: error.to_string(),
+            })?;
+            config = config.with_bearer_token(BearerToken::new(value)?);
+        }
+        Ok(AgentLaunch {
+            config,
+            constraints,
+            profile,
+        })
+    }
+}
+
+impl AgentLaunch {
+    fn model_name(&self) -> &str {
+        self.config.model()
+    }
+
+    fn profile(&self) -> Option<&str> {
+        self.profile.as_deref()
+    }
+
+    fn model(&self) -> OpenAiChatCompletionsModel {
+        OpenAiChatCompletionsModel::new(self.config.clone())
+    }
+
+    fn configure_agent(&self, agent: CliAgent) -> CliAgent {
+        match self.constraints {
+            ConstraintMode::Unconstrained => agent.with_compiler(UnconstrainedCompiler::new()),
+            ConstraintMode::Static => agent.with_compiler(StaticSchemaCompiler::new()),
+            ConstraintMode::Dynamic => agent.with_compiler(DotTxtCompiler::new()),
+        }
+    }
+
+    fn agent(
+        &self,
+        session: HarnessSession,
+        task: impl Into<String>,
+    ) -> Result<CliAgent, CodingAgentError> {
+        let agent = session
+            .into_agent(self.model(), task)
+            .map_err(CodingAgentError::from)?;
+        Ok(self.configure_agent(agent))
+    }
+
+    fn interactive_agent(&self, session: HarnessSession) -> CliAgent {
+        let agent = session.into_interactive_agent(self.model());
+        self.configure_agent(agent)
+    }
 }
 
 #[derive(Debug)]
@@ -364,44 +440,16 @@ pub fn run_coding_cli_with(harness: Harness) -> ExitCode {
     let default_profile = harness.default_profile().map(str::to_owned);
     let command = Cli::command()
         .mut_arg("profile", |argument| {
-            let argument = argument
-                .value_parser(PossibleValuesParser::new(profile_names.clone()))
-                .required(default_profile.is_none());
-            match &default_profile {
-                Some(default) => {
-                    argument.help(format!("Compiled profile identity [default: {default}]"))
-                }
-                None => argument.help("Compiled profile identity (required by this ansi build)"),
-            }
+            configure_profile_argument(argument, &profile_names, default_profile.as_deref())
         })
         .mut_subcommand("run", |command| {
             command.mut_arg("profile", |argument| {
-                let argument = argument
-                    .value_parser(PossibleValuesParser::new(profile_names.clone()))
-                    .required(default_profile.is_none());
-                match &default_profile {
-                    Some(default) => {
-                        argument.help(format!("Compiled profile identity [default: {default}]"))
-                    }
-                    None => {
-                        argument.help("Compiled profile identity (required by this ansi build)")
-                    }
-                }
+                configure_profile_argument(argument, &profile_names, default_profile.as_deref())
             })
         })
         .mut_subcommand("repl", |command| {
             command.mut_arg("profile", |argument| {
-                let argument = argument
-                    .value_parser(PossibleValuesParser::new(profile_names.clone()))
-                    .required(default_profile.is_none());
-                match &default_profile {
-                    Some(default) => {
-                        argument.help(format!("Compiled profile identity [default: {default}]"))
-                    }
-                    None => {
-                        argument.help("Compiled profile identity (required by this ansi build)")
-                    }
-                }
+                configure_profile_argument(argument, &profile_names, default_profile.as_deref())
             })
         });
     let matches = command.get_matches();
@@ -414,6 +462,20 @@ pub fn run_coding_cli_with(harness: Harness) -> ExitCode {
         }
     };
     ExitCode::from(exit_code)
+}
+
+fn configure_profile_argument(
+    argument: clap::Arg,
+    profile_names: &[String],
+    default_profile: Option<&str>,
+) -> clap::Arg {
+    let argument = argument
+        .value_parser(PossibleValuesParser::new(profile_names.to_vec()))
+        .required(default_profile.is_none());
+    match default_profile {
+        Some(default) => argument.help(format!("Compiled profile identity [default: {default}]")),
+        None => argument.help("Compiled profile identity (required by this ansi build)"),
+    }
 }
 
 fn execute(cli: Cli, harness: Harness) -> Result<u8, CliError> {
@@ -443,35 +505,9 @@ fn run(args: RunArgs, harness: Harness) -> Result<u8, CliError> {
         model,
         max_turns,
     } = args;
-    let ModelArgs {
-        base_url,
-        model,
-        reasoning_effort,
-        constraints,
-        profile,
-        bearer_token_env,
-    } = model;
-    let session = harness.session(".", profile.as_deref())?;
-    let mut config = OpenAiChatCompletionsConfig::new(base_url, model)?;
-    if let Some(effort) = reasoning_effort {
-        config = config.with_reasoning_effort(effort);
-    }
-    if let Some(name) = bearer_token_env {
-        let value = env::var(&name).map_err(|error| CliError::MissingBearerToken {
-            name,
-            message: error.to_string(),
-        })?;
-        config = config.with_bearer_token(BearerToken::new(value)?);
-    }
-    let model = OpenAiChatCompletionsModel::new(config);
-    let agent = session
-        .into_agent(model, task)
-        .map_err(CodingAgentError::from)?;
-    let mut agent = match constraints {
-        ConstraintMode::Unconstrained => agent.with_compiler(UnconstrainedCompiler::new()),
-        ConstraintMode::Static => agent.with_compiler(StaticSchemaCompiler::new()),
-        ConstraintMode::Dynamic => agent.with_compiler(DotTxtCompiler::new()),
-    };
+    let model = model.resolve()?;
+    let session = harness.session(".", model.profile())?;
+    let mut agent = model.agent(session, task)?;
 
     for turn in 1..=max_turns.get() {
         match agent.step()? {
@@ -512,49 +548,21 @@ fn repl(args: ReplArgs, harness: Harness) -> Result<u8, CliError> {
         session_store,
         json,
     } = args;
-    let ModelArgs {
-        base_url,
-        model,
-        reasoning_effort,
-        constraints,
-        profile,
-        bearer_token_env,
-    } = model;
-    let session = harness.session(".", profile.as_deref())?;
+    let model = model.resolve()?;
+    let session = harness.session(".", model.profile())?;
     let workspace_root = session.workspace_root().to_path_buf();
-    let header = format!("{} · {model}", session.workspace_root().display());
-    let mut config = OpenAiChatCompletionsConfig::new(base_url, model)?;
-    if let Some(effort) = reasoning_effort {
-        config = config.with_reasoning_effort(effort);
-    }
-    if let Some(name) = bearer_token_env {
-        let value = env::var(&name).map_err(|error| CliError::MissingBearerToken {
-            name,
-            message: error.to_string(),
-        })?;
-        config = config.with_bearer_token(BearerToken::new(value)?);
-    }
-    let session_config = config.clone();
-    let model = OpenAiChatCompletionsModel::new(config);
-    let agent = session.into_interactive_agent(model);
-    let agent = match constraints {
-        ConstraintMode::Unconstrained => agent.with_compiler(UnconstrainedCompiler::new()),
-        ConstraintMode::Static => agent.with_compiler(StaticSchemaCompiler::new()),
-        ConstraintMode::Dynamic => agent.with_compiler(DotTxtCompiler::new()),
-    };
-    let factory_profile = profile.clone();
+    let header = format!(
+        "{} · {}",
+        session.workspace_root().display(),
+        model.model_name()
+    );
+    let agent = model.interactive_agent(session);
+    let factory_model = model.clone();
     let backend = AnsiAgentBackend::with_session_factory(agent, max_turns, move || {
         let session = harness
-            .session(&workspace_root, factory_profile.as_deref())
+            .session(&workspace_root, factory_model.profile())
             .map_err(|error| error.to_string())?;
-        let model = OpenAiChatCompletionsModel::new(session_config.clone());
-        let agent = session.into_interactive_agent(model);
-        let agent = match constraints {
-            ConstraintMode::Unconstrained => agent.with_compiler(UnconstrainedCompiler::new()),
-            ConstraintMode::Static => agent.with_compiler(StaticSchemaCompiler::new()),
-            ConstraintMode::Dynamic => agent.with_compiler(DotTxtCompiler::new()),
-        };
-        Ok(agent)
+        Ok(factory_model.interactive_agent(session))
     });
     let mut backend = match session_store {
         Some(path) => backend
