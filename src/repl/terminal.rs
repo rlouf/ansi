@@ -123,6 +123,9 @@ impl TerminalRepl {
         let prompt = TurnPrompt::new(session.next_turn());
         loop {
             let signal = editor.read_line(&prompt)?;
+            let mut output = io::stdout().lock();
+            writeln!(output)?;
+            output.flush()?;
             if let Signal::Success(input) = &signal {
                 return match parse_event(input, session.next_turn()) {
                     Ok(Some(event)) => Ok(event),

@@ -190,6 +190,7 @@ pub struct ReplRenderer<W> {
     turn: u64,
     stream_open: bool,
     stream_at_line_start: bool,
+    output_started: bool,
     output_kind: Option<OutputKind>,
     activity_open: bool,
 }
@@ -214,6 +215,7 @@ impl<W: Write> ReplRenderer<W> {
             turn,
             stream_open: false,
             stream_at_line_start: true,
+            output_started: false,
             output_kind: None,
             activity_open: false,
         }
@@ -228,6 +230,7 @@ impl<W: Write> ReplRenderer<W> {
         self.clear_activity()?;
         self.finish_stream()?;
         self.turn = turn;
+        self.output_started = false;
         self.output_kind = None;
         Ok(())
     }
@@ -240,10 +243,7 @@ impl<W: Write> ReplRenderer<W> {
     pub fn render(&mut self, output: &ReplOutput) -> io::Result<()> {
         match output {
             ReplOutput::Activity(activity) => return self.render_activity(*activity),
-            ReplOutput::ActivityFinished(_activity) => {
-                self.clear_activity()?;
-                return self.writer.flush();
-            }
+            ReplOutput::ActivityFinished(activity) => return self.finish_activity(*activity),
             ReplOutput::AssistantText(_)
             | ReplOutput::AssistantDelta(_)
             | ReplOutput::ShellCommand(_)
@@ -252,8 +252,10 @@ impl<W: Write> ReplRenderer<W> {
             | ReplOutput::FileEdited(_)
             | ReplOutput::Status(_)
             | ReplOutput::Notice(_)
-            | ReplOutput::Error(_) => self.clear_activity()?,
+            | ReplOutput::Error(_) => {}
         }
+        let replaces_activity = self.activity_open;
+        self.clear_activity()?;
         let output_kind = match output {
             ReplOutput::AssistantText(_) | ReplOutput::AssistantDelta(_) => OutputKind::Assistant,
             ReplOutput::ShellCommand(_)
@@ -267,7 +269,7 @@ impl<W: Write> ReplRenderer<W> {
                 unreachable!("activity events return before output classification")
             }
         };
-        self.begin_output(output_kind)?;
+        self.begin_output(output_kind, replaces_activity)?;
         match output {
             ReplOutput::AssistantDelta(text) => self.render_delta(text),
             ReplOutput::AssistantText(text) => {
@@ -335,15 +337,42 @@ impl<W: Write> ReplRenderer<W> {
         " ".repeat(self.turn.to_string().len() + 1)
     }
 
-    fn begin_output(&mut self, output_kind: OutputKind) -> io::Result<()> {
-        match self.output_kind {
-            None => self.writer.write_all(b"\n")?,
-            Some(OutputKind::Action) if output_kind == OutputKind::Assistant => {
-                self.writer.write_all(b"\n")?;
+    fn begin_output(&mut self, output_kind: OutputKind, replaces_activity: bool) -> io::Result<()> {
+        if !self.output_started {
+            self.writer.write_all(b"\n")?;
+            self.output_started = true;
+        } else if !replaces_activity {
+            match (self.output_kind, output_kind) {
+                (Some(OutputKind::Action), OutputKind::Assistant)
+                | (Some(OutputKind::Assistant), OutputKind::Action) => {
+                    self.writer.write_all(b"\n")?;
+                }
+                (None, OutputKind::Action)
+                | (None, OutputKind::Assistant)
+                | (Some(OutputKind::Action), OutputKind::Action)
+                | (Some(OutputKind::Assistant), OutputKind::Assistant) => {}
             }
-            Some(OutputKind::Action) | Some(OutputKind::Assistant) => {}
         }
         self.output_kind = Some(output_kind);
+        Ok(())
+    }
+
+    fn begin_activity(&mut self, kind: ActivityKind) -> io::Result<()> {
+        if !self.output_started {
+            self.writer.write_all(b"\n")?;
+            self.output_started = true;
+            return Ok(());
+        }
+        match (kind, self.output_kind) {
+            (ActivityKind::Thinking { attempt: _ }, Some(OutputKind::Action))
+            | (ActivityKind::Thinking { attempt: _ }, Some(OutputKind::Assistant)) => {
+                self.writer.write_all(b"\n")?;
+            }
+            (ActivityKind::Thinking { attempt: _ }, None)
+            | (ActivityKind::Running, None)
+            | (ActivityKind::Running, Some(OutputKind::Action))
+            | (ActivityKind::Running, Some(OutputKind::Assistant)) => {}
+        }
         Ok(())
     }
 
@@ -352,6 +381,20 @@ impl<W: Write> ReplRenderer<W> {
             return Ok(());
         }
         self.finish_stream()?;
+        if !self.activity_open {
+            self.begin_activity(activity.kind)?;
+        }
+        self.draw_activity(activity)
+    }
+
+    fn finish_activity(&mut self, activity: ReplActivity) -> io::Result<()> {
+        if self.style == OutputStyle::Plain || !self.activity_open {
+            return Ok(());
+        }
+        self.draw_activity(activity)
+    }
+
+    fn draw_activity(&mut self, activity: ReplActivity) -> io::Result<()> {
         let indentation = self.indentation();
         write!(
             self.writer,

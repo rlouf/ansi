@@ -131,7 +131,7 @@ fn indents_multiline_output_beneath_the_turn() {
     let output = String::from_utf8(renderer.into_inner().unwrap()).unwrap();
     assert_eq!(
         output,
-        "\n   first\n   second\n   \n   last\n     line one\n     line two\n"
+        "\n   first\n   second\n   \n   last\n\n     line one\n     line two\n"
     );
 }
 
@@ -176,7 +176,7 @@ fn plain_mode_has_no_ansi_and_tty_mode_styles_tool_activity() {
 }
 
 #[test]
-fn ansi_activity_updates_in_place_and_clears_before_durable_output() {
+fn ansi_activity_updates_in_place_and_is_replaced_by_durable_output() {
     let mut renderer = ReplRenderer::new(Vec::new(), 12, OutputStyle::Ansi);
     renderer
         .render(&ReplOutput::Activity(ReplActivity {
@@ -198,10 +198,47 @@ fn ansi_activity_updates_in_place_and_clears_before_durable_output() {
     assert_eq!(
         output,
         concat!(
+            "\n",
             "\r\x1b[2K\x1b[2m   ◌ thinking…\x1b[0m",
             "\r\x1b[2K\x1b[2m   ◌ thinking · 1s\x1b[0m",
             "\r\x1b[2K",
+            "\x1b[2m   $ cargo test\x1b[0m\n",
+        )
+    );
+}
+
+#[test]
+fn completed_activity_is_replaced_by_the_next_output() {
+    let mut renderer = ReplRenderer::new(Vec::new(), 12, OutputStyle::Ansi);
+    renderer
+        .render(&ReplOutput::ShellCommand("cargo test".into()))
+        .unwrap();
+    renderer
+        .render(&ReplOutput::Activity(ReplActivity {
+            kind: ActivityKind::Thinking { attempt: 1 },
+            elapsed_millis: 1_000,
+        }))
+        .unwrap();
+    renderer
+        .render(&ReplOutput::ActivityFinished(ReplActivity {
+            kind: ActivityKind::Thinking { attempt: 1 },
+            elapsed_millis: 2_100,
+        }))
+        .unwrap();
+    renderer
+        .render(&ReplOutput::AssistantDelta("Done.".into()))
+        .unwrap();
+
+    let output = String::from_utf8(renderer.into_inner().unwrap()).unwrap();
+    assert_eq!(
+        output,
+        concat!(
             "\n\x1b[2m   $ cargo test\x1b[0m\n",
+            "\n",
+            "\r\x1b[2K\x1b[2m   ◌ thinking · 1s\x1b[0m",
+            "\r\x1b[2K\x1b[2m   ◌ thinking · 2s\x1b[0m",
+            "\r\x1b[2K",
+            "   Done.\n",
         )
     );
 }
