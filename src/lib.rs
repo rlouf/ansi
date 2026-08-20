@@ -11,11 +11,14 @@ use std::num::NonZeroUsize;
 use std::process::ExitCode;
 
 use clap::builder::PossibleValuesParser;
-use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
+use crate::provider::codex::{ChatGptCodexConfig, ChatGptCodexModel, CodexAuthError};
+use crate::provider::conversation::Conversation;
 use crate::provider::model::{
-    BearerToken, ModelConfigError, OpenAiChatCompletionsConfig, OpenAiChatCompletionsModel,
+    BearerToken, ConversationModel, ConversationModelOutput, ModelConfigError, ModelError,
+    ModelEventSink, ModelToolDefinition, OpenAiChatCompletionsConfig, OpenAiChatCompletionsModel,
     ReasoningEffort,
 };
 use crate::repl::{
@@ -89,9 +92,20 @@ struct ReplArgs {
 struct DirectReplArgs {
     #[arg(value_name = "PROMPT")]
     prompt: Option<String>,
-    #[arg(long, env = "ANSI_BASE_URL")]
+    #[arg(
+        long,
+        value_enum,
+        env = "ANSI_PROVIDER",
+        help = "Model transport; defaults to codex unless OpenAI endpoint flags are supplied"
+    )]
+    provider: Option<ModelProvider>,
+    #[arg(long, env = "ANSI_BASE_URL", help = "Provider API base URL")]
     base_url: Option<String>,
-    #[arg(long, env = "ANSI_MODEL")]
+    #[arg(
+        long,
+        env = "ANSI_MODEL",
+        help = "Model identifier; Codex defaults to gpt-5.6-sol"
+    )]
     model: Option<String>,
     #[arg(long, value_enum)]
     reasoning_effort: Option<ReasoningEffort>,
@@ -99,7 +113,10 @@ struct DirectReplArgs {
     constraints: ConstraintMode,
     #[arg(long, help = "Compiled profile identity; defaults to the ansi default")]
     profile: Option<String>,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Environment variable containing an OpenAI-compatible token"
+    )]
     bearer_token_env: Option<String>,
     #[arg(long, default_value = "20")]
     max_turns: NonZeroUsize,
@@ -116,22 +133,13 @@ struct CompletionArgs {
 }
 
 impl DirectReplArgs {
-    fn into_repl(self) -> Result<ReplArgs, CliError> {
-        let Some(base_url) = self.base_url else {
-            return Err(CliError::Usage {
-                message: "--base-url or ANSI_BASE_URL is required".to_owned(),
-            });
-        };
-        let Some(model) = self.model else {
-            return Err(CliError::Usage {
-                message: "--model or ANSI_MODEL is required".to_owned(),
-            });
-        };
-        Ok(ReplArgs {
+    fn into_repl(self) -> ReplArgs {
+        ReplArgs {
             prompt: self.prompt,
             model: ModelArgs {
-                base_url,
-                model,
+                provider: self.provider,
+                base_url: self.base_url,
+                model: self.model,
                 reasoning_effort: self.reasoning_effort,
                 constraints: self.constraints,
                 profile: self.profile,
@@ -140,38 +148,102 @@ impl DirectReplArgs {
             max_turns: self.max_turns,
             session_store: self.session_store,
             json: self.json,
-        })
+        }
     }
 }
 
 #[derive(Debug, Args)]
 struct ModelArgs {
-    #[arg(long, env = "ANSI_BASE_URL")]
-    base_url: String,
-    #[arg(long, env = "ANSI_MODEL")]
-    model: String,
+    #[arg(
+        long,
+        value_enum,
+        env = "ANSI_PROVIDER",
+        help = "Model transport; defaults to codex unless OpenAI endpoint flags are supplied"
+    )]
+    provider: Option<ModelProvider>,
+    #[arg(long, env = "ANSI_BASE_URL", help = "Provider API base URL")]
+    base_url: Option<String>,
+    #[arg(
+        long,
+        env = "ANSI_MODEL",
+        help = "Model identifier; Codex defaults to gpt-5.6-sol"
+    )]
+    model: Option<String>,
     #[arg(long, value_enum)]
     reasoning_effort: Option<ReasoningEffort>,
     #[arg(long, value_enum, default_value = "unconstrained")]
     constraints: ConstraintMode,
     #[arg(long, help = "Compiled profile identity; defaults to the ansi default")]
     profile: Option<String>,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Environment variable containing an OpenAI-compatible token"
+    )]
     bearer_token_env: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ModelProvider {
+    Codex,
+    #[value(name = "openai")]
+    OpenAi,
+}
+
+#[derive(Clone)]
+enum CliModelConfig {
+    Codex(ChatGptCodexConfig),
+    OpenAi(OpenAiChatCompletionsConfig),
+}
+
+enum CliModel {
+    Codex(ChatGptCodexModel),
+    OpenAi(OpenAiChatCompletionsModel),
+}
+
+impl ConversationModel for CliModel {
+    fn generate_message(
+        &mut self,
+        system_prompt: &str,
+        conversation: &Conversation,
+        tools: &[ModelToolDefinition],
+    ) -> Result<ConversationModelOutput, ModelError> {
+        match self {
+            Self::Codex(model) => model.generate_message(system_prompt, conversation, tools),
+            Self::OpenAi(model) => model.generate_message(system_prompt, conversation, tools),
+        }
+    }
+
+    fn generate_message_streaming(
+        &mut self,
+        system_prompt: &str,
+        conversation: &Conversation,
+        tools: &[ModelToolDefinition],
+        sink: &mut dyn ModelEventSink,
+    ) -> Result<ConversationModelOutput, ModelError> {
+        match self {
+            Self::Codex(model) => {
+                model.generate_message_streaming(system_prompt, conversation, tools, sink)
+            }
+            Self::OpenAi(model) => {
+                model.generate_message_streaming(system_prompt, conversation, tools, sink)
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
 struct AgentLaunch {
-    config: OpenAiChatCompletionsConfig,
+    config: CliModelConfig,
     constraints: ConstraintMode,
     profile: Option<String>,
 }
 
-type CliAgent = CodingAgent<OpenAiChatCompletionsModel, SessionEnvironment>;
+type CliAgent = CodingAgent<CliModel, SessionEnvironment>;
 
 impl ModelArgs {
     fn resolve(self) -> Result<AgentLaunch, CliError> {
         let Self {
+            provider,
             base_url,
             model,
             reasoning_effort,
@@ -179,17 +251,56 @@ impl ModelArgs {
             profile,
             bearer_token_env,
         } = self;
-        let mut config = OpenAiChatCompletionsConfig::new(base_url, model)?;
-        if let Some(effort) = reasoning_effort {
-            config = config.with_reasoning_effort(effort);
-        }
-        if let Some(name) = bearer_token_env {
-            let value = env::var(&name).map_err(|error| CliError::MissingBearerToken {
-                name,
-                message: error.to_string(),
-            })?;
-            config = config.with_bearer_token(BearerToken::new(value)?);
-        }
+        let provider = provider.unwrap_or_else(|| {
+            if base_url.is_some() || bearer_token_env.is_some() {
+                ModelProvider::OpenAi
+            } else {
+                ModelProvider::Codex
+            }
+        });
+        let config = match provider {
+            ModelProvider::Codex => {
+                if bearer_token_env.is_some() {
+                    return Err(CliError::Usage {
+                        message: String::from(
+                            "--bearer-token-env is only valid with --provider openai",
+                        ),
+                    });
+                }
+                let mut config =
+                    ChatGptCodexConfig::subscription(base_url.as_deref(), model.as_deref())?;
+                if let Some(effort) = reasoning_effort {
+                    config = config.with_reasoning_effort(effort);
+                }
+                CliModelConfig::Codex(config)
+            }
+            ModelProvider::OpenAi => {
+                let Some(base_url) = base_url else {
+                    return Err(CliError::Usage {
+                        message: "--base-url or ANSI_BASE_URL is required for --provider openai"
+                            .to_owned(),
+                    });
+                };
+                let Some(model) = model else {
+                    return Err(CliError::Usage {
+                        message: "--model or ANSI_MODEL is required for --provider openai"
+                            .to_owned(),
+                    });
+                };
+                let mut config = OpenAiChatCompletionsConfig::new(base_url, model)?;
+                if let Some(effort) = reasoning_effort {
+                    config = config.with_reasoning_effort(effort);
+                }
+                if let Some(name) = bearer_token_env {
+                    let value = env::var(&name).map_err(|error| CliError::MissingBearerToken {
+                        name,
+                        message: error.to_string(),
+                    })?;
+                    config = config.with_bearer_token(BearerToken::new(value)?);
+                }
+                CliModelConfig::OpenAi(config)
+            }
+        };
         Ok(AgentLaunch {
             config,
             constraints,
@@ -200,15 +311,25 @@ impl ModelArgs {
 
 impl AgentLaunch {
     fn model_name(&self) -> &str {
-        self.config.model()
+        match &self.config {
+            CliModelConfig::Codex(config) => config.model(),
+            CliModelConfig::OpenAi(config) => config.model(),
+        }
     }
 
     fn profile(&self) -> Option<&str> {
         self.profile.as_deref()
     }
 
-    fn model(&self) -> OpenAiChatCompletionsModel {
-        OpenAiChatCompletionsModel::new(self.config.clone())
+    fn model(&self) -> CliModel {
+        match &self.config {
+            CliModelConfig::Codex(config) => {
+                CliModel::Codex(ChatGptCodexModel::new(config.clone()))
+            }
+            CliModelConfig::OpenAi(config) => {
+                CliModel::OpenAi(OpenAiChatCompletionsModel::new(config.clone()))
+            }
+        }
     }
 
     fn configure_agent(&self, agent: CliAgent) -> CliAgent {
@@ -238,6 +359,7 @@ impl AgentLaunch {
 
 #[derive(Debug)]
 enum CliError {
+    CodexAuth(CodexAuthError),
     Configuration(ModelConfigError),
     CodingAgent(CodingAgentError),
     Harness(HarnessError),
@@ -342,9 +464,16 @@ impl ReplCliOutput {
     }
 }
 
+impl From<CodexAuthError> for CliError {
+    fn from(error: CodexAuthError) -> Self {
+        Self::CodexAuth(error)
+    }
+}
+
 impl fmt::Display for CliError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::CodexAuth(error) => write!(formatter, "Codex authentication failed: {error}"),
             Self::Configuration(error) => write!(formatter, "model configuration failed: {error}"),
             Self::CodingAgent(error) => error.fmt(formatter),
             Self::Harness(error) => error.fmt(formatter),
@@ -366,6 +495,7 @@ impl fmt::Display for CliError {
 impl Error for CliError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::CodexAuth(error) => Some(error),
             Self::Configuration(error) => Some(error),
             Self::CodingAgent(error) => Some(error),
             Self::Harness(error) => Some(error),
@@ -495,7 +625,7 @@ fn execute(cli: Cli, harness: Harness) -> Result<u8, CliError> {
             }
             Ok(0)
         }
-        None => repl(cli.direct.into_repl()?, harness),
+        None => repl(cli.direct.into_repl(), harness),
     }
 }
 

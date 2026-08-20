@@ -170,6 +170,24 @@ fn tool_call_stream(content: &str, name: &str, arguments: &str) -> String {
     format!("data: {chunk}\n\ndata: [DONE]\n\n")
 }
 
+fn codex_stream(content: &str) -> String {
+    let item = json!({
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": content}],
+    });
+    let delta = json!({
+        "type": "response.output_text.delta",
+        "delta": content,
+    });
+    let completed = json!({
+        "type": "response.completed",
+        "response": {"output": [item]}
+    });
+    format!("data: {delta}\n\ndata: {completed}\n\ndata: [DONE]\n\n")
+}
+
 #[test]
 fn help_exposes_run_and_repl_commands() {
     let output = command().arg("--help").output().unwrap();
@@ -419,6 +437,59 @@ fn direct_invocation_runs_a_one_shot_prompt() {
     let requests = server.finish(1);
     let body: Value = serde_json::from_str(&requests[0].body).unwrap();
     assert_eq!(body["messages"][1]["content"], "direct prompt");
+}
+
+#[test]
+fn codex_provider_reuses_cli_login_and_responses_protocol() {
+    let root = TempDir::new().unwrap();
+    let codex_home = TempDir::new().unwrap();
+    fs::write(
+        codex_home.path().join("auth.json"),
+        json!({
+            "tokens": {
+                "access_token": "fake-access-token",
+                "refresh_token": "fake-refresh-token",
+                "account_id": "account-123"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let server = FakeServer::new(vec![codex_stream("Subscription answer.")]);
+    let output = command()
+        .current_dir(root.path())
+        .env("CODEX_HOME", codex_home.path())
+        .args([
+            "subscription prompt",
+            "--provider",
+            "codex",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-codex-model",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "Subscription answer.\n"
+    );
+    let requests = server.finish(1);
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(body["model"], "test-codex-model");
+    assert_eq!(body["store"], false);
+    assert_eq!(
+        body["input"][0]["content"][0]["text"],
+        "subscription prompt"
+    );
+    assert_eq!(body["include"][0], "reasoning.encrypted_content");
 }
 
 #[test]

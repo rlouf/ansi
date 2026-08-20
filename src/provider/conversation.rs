@@ -40,6 +40,40 @@ pub struct ToolCall {
     arguments_json: String,
 }
 
+/// Stores provider-owned response items required to continue a conversation.
+///
+/// The semantic assistant text and tool calls remain authoritative inside
+/// [`AssistantMessage`]. Adapters may additionally retain opaque wire items
+/// here when their protocol requires exact replay on the next request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderState {
+    provider: String,
+    items: Vec<serde_json::Value>,
+}
+
+impl ProviderState {
+    /// Creates opaque continuation state for one provider adapter.
+    #[must_use]
+    pub fn new(provider: impl Into<String>, items: Vec<serde_json::Value>) -> Self {
+        Self {
+            provider: provider.into(),
+            items,
+        }
+    }
+
+    /// Returns the adapter identity that owns these items.
+    #[must_use]
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    /// Returns the exact response items supplied by the provider.
+    #[must_use]
+    pub fn items(&self) -> &[serde_json::Value] {
+        &self.items
+    }
+}
+
 impl ToolCall {
     /// Creates a tool call while preserving the provider's argument document.
     #[must_use]
@@ -79,6 +113,8 @@ impl ToolCall {
 pub struct AssistantMessage {
     content: String,
     tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_state: Option<ProviderState>,
 }
 
 impl AssistantMessage {
@@ -88,6 +124,7 @@ impl AssistantMessage {
         Self {
             content: content.into(),
             tool_calls,
+            provider_state: None,
         }
     }
 
@@ -113,6 +150,19 @@ impl AssistantMessage {
     #[must_use]
     pub fn has_tool_calls(&self) -> bool {
         !self.tool_calls.is_empty()
+    }
+
+    /// Attaches provider-owned response items needed for exact continuation.
+    #[must_use]
+    pub fn with_provider_state(mut self, state: ProviderState) -> Self {
+        self.provider_state = Some(state);
+        self
+    }
+
+    /// Returns provider-owned continuation state when the adapter supplied it.
+    #[must_use]
+    pub const fn provider_state(&self) -> Option<&ProviderState> {
+        self.provider_state.as_ref()
     }
 }
 
@@ -525,6 +575,14 @@ fn next_conversation_digest(previous: blake3::Hash, message: &ConversationMessag
                     b"call_arguments",
                     call.arguments_json.as_bytes(),
                 );
+            }
+            if let Some(state) = &message.provider_state {
+                hash_field(&mut hasher, b"provider", state.provider.as_bytes());
+                for item in &state.items {
+                    let encoded = serde_json::to_vec(item)
+                        .expect("provider state must remain JSON-serializable");
+                    hash_field(&mut hasher, b"provider_item", &encoded);
+                }
             }
         }
         ConversationMessage::ToolResult(message) => {

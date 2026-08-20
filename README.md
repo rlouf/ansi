@@ -30,14 +30,28 @@ or filesystem authority.
 
 ## Run the interpreter
 
-Set the endpoint and model once, then start the interpreter from the repository
+Sign in with the Codex CLI once, then start the interpreter from the repository
 the agent should modify:
 
 ```bash
-export ANSI_BASE_URL=http://127.0.0.1:8080/v1
-export ANSI_MODEL=your-model
+codex login
 cd /path/to/repository
 ansi
+```
+
+With no provider flags, ansi reuses the ChatGPT subscription stored by Codex,
+refreshes its OAuth tokens when needed, and calls the ChatGPT Codex Responses
+endpoint with `gpt-5.6-sol`. Override the subscription model explicitly with
+`--model`, or select the provider with `--provider codex`.
+
+The existing OpenAI-compatible Chat Completions adapter remains available for
+local servers and API-key-backed endpoints. Supplying `--base-url` infers this
+adapter, or it can be selected explicitly:
+
+```bash
+ansi --provider openai \
+  --base-url http://127.0.0.1:8080/v1 \
+  --model your-model
 ```
 
 The same command is Unix-friendly outside a terminal:
@@ -111,8 +125,10 @@ agent checkpoints instead of copying the cumulative agent snapshot into every
 turn. It contains conversation and capability history and should be protected
 like other local development state.
 
-Assistant text streams when the OpenAI-compatible endpoint supports Chat
-Completions SSE responses. Action-start events render before execution, so a
+Assistant text streams from both the Codex Responses endpoint and compatible
+Chat Completions SSE endpoints. Codex response items, including encrypted
+reasoning state, are retained in durable conversation history and replayed
+verbatim on later turns. Action-start events render before execution, so a
 long-running model or `!!` command does not leave the REPL looking idle. Their
 bounded stdout and stderr are displayed when the process completes; human `!`
 commands inherit the terminal and display their own output live.
@@ -125,8 +141,6 @@ The same kernel can run one task without the interactive frontend:
 cd /path/to/repository
 cargo run --manifest-path /path/to/ansi/Cargo.toml --locked -- run \
   --task "Fix the failing parser tests." \
-  --base-url http://127.0.0.1:8080/v1 \
-  --model your-model \
   --reasoning-effort high \
   --profile pi \
   --constraints unconstrained \
@@ -150,10 +164,11 @@ error because this crate does not guess an external `.txt` API. Applications
 can implement `ActionCompiler` and attach it with `CodingAgent::with_compiler`.
 Executor-side contract and revision checks always remain active.
 
-For authenticated endpoints, pass the name of the token environment variable:
+For authenticated OpenAI-compatible endpoints, pass the name of the token
+environment variable:
 
 ```bash
-... --bearer-token-env OPENAI_API_KEY
+... --provider openai --bearer-token-env OPENAI_API_KEY
 ```
 
 Progress goes to stderr and the terminal assistant response goes to stdout.

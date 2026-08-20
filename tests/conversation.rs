@@ -1,6 +1,6 @@
 use ansi::provider::conversation::{
-    AssistantMessage, Conversation, ConversationError, ConversationMessage, ToolCall,
-    ToolResultMessage, UserMessage,
+    AssistantMessage, Conversation, ConversationError, ConversationMessage, ProviderState,
+    ToolCall, ToolResultMessage, UserMessage,
 };
 
 #[test]
@@ -37,6 +37,30 @@ fn conversation_preserves_native_turns_and_round_trips() {
         &decoded.messages()[0],
         ConversationMessage::User(message) if message.content() == "fix the parser"
     ));
+}
+
+#[test]
+fn provider_continuation_state_survives_persistence() {
+    let state = ProviderState::new(
+        "responses",
+        vec![serde_json::json!({
+            "type": "reasoning",
+            "encrypted_content": "opaque"
+        })],
+    );
+    let mut conversation = Conversation::new("think").unwrap();
+    conversation
+        .push_assistant(AssistantMessage::text("done").with_provider_state(state))
+        .unwrap();
+
+    let encoded = serde_cbor::to_vec(&conversation).unwrap();
+    let decoded: Conversation = serde_cbor::from_slice(&encoded).unwrap();
+
+    assert_eq!(decoded, conversation);
+    let ConversationMessage::Assistant(message) = &decoded.messages()[1] else {
+        panic!("second message should be an assistant turn");
+    };
+    assert_eq!(message.provider_state().unwrap().provider(), "responses");
 }
 
 #[test]

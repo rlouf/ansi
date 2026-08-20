@@ -30,9 +30,8 @@ relying on prompt instructions alone.
 Run the interpreter from the workspace it should operate on:
 
 ```bash
+codex login
 cargo run -- repl \
-  --base-url http://127.0.0.1:8080/v1 \
-  --model your-model \
   --profile pi \
   --constraints unconstrained \
   --max-turns 20
@@ -55,11 +54,15 @@ their terminal output is not captured. `!!` uses the canonical `Action::Bash`
 path; its bounded command result enters the provider-neutral conversation, so
 a later prompt such as “fix that failure” has the necessary context.
 
-The OpenAI-compatible Chat Completions adapter supports SSE assistant-text
-streaming. Action-start events render before execution. Subprocess stdout and
-stderr for model and `!!` actions are bounded and collected concurrently, but
-are displayed after completion. Human `!` subprocess output is live because it
-inherits the terminal.
+The default provider reuses Codex CLI OAuth credentials for ChatGPT-subscription
+access and streams the Codex Responses protocol. Its opaque response items are
+stored with the semantic assistant turn so encrypted reasoning and function
+calls can be replayed after persistence or branching. The OpenAI-compatible
+Chat Completions adapter remains available with `--provider openai` or by
+supplying `--base-url`. Action-start events render before execution. Subprocess
+stdout and stderr for model and `!!` actions are bounded and collected
+concurrently, but are displayed after completion. Human `!` subprocess output
+is live because it inherits the terminal.
 
 Redirected stdin is consumed in full as one payload. A positional prompt and
 stdin are combined as instruction plus context. Non-TTY stdout contains only
