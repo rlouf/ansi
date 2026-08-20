@@ -29,6 +29,7 @@ dependencies = [
  "chrono",
  "clap",
  "clap_complete",
+ "crossterm",
  "fs2",
  "globset",
  "ignore",
@@ -42,6 +43,7 @@ dependencies = [
  "shell-words",
  "signal-hook",
  "tempfile",
+ "unicode-width",
  "ureq",
  "wait-timeout",
 ]

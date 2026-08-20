@@ -9,6 +9,7 @@ blake3 = "1.8.6"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive", "env", "string"] }
 clap_complete = "4"
+crossterm = "0.29"
 fs2 = "0.4"
 globset = "0.4"
 ignore = "0.4"
@@ -23,6 +24,7 @@ shell-words = "1"
 signal-hook = "0.3"
 tempfile = "3"
 ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
+unicode-width = "0.2"
 wait-timeout = "0.2"
 
 [profile.release]

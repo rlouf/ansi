@@ -6,6 +6,7 @@ use ansi::repl::{
     interrupt_event, parse_event, parse_input,
 };
 use ansi::runtime::agent::UserShellInvocation;
+use unicode_width::UnicodeWidthStr as _;
 
 #[test]
 fn parses_text_shell_and_magic_commands() {
@@ -173,6 +174,29 @@ fn plain_mode_has_no_ansi_and_tty_mode_styles_tool_activity() {
         ansi,
         "\n\u{1b}[2m  $ cargo test\u{1b}[0m\n\u{1b}[31m  error: failed\u{1b}[0m\n"
     );
+}
+
+#[test]
+fn long_shell_commands_fit_the_rendering_width() {
+    let command = format!(
+        "cargo test {}--test repl_backend -- --nocapture",
+        "--all-features ".repeat(12)
+    );
+    let mut renderer = ReplRenderer::new(Vec::new(), 12, OutputStyle::Plain);
+    renderer
+        .render(&ReplOutput::ShellCommand(command.clone()))
+        .unwrap();
+
+    let output = String::from_utf8(renderer.into_inner().unwrap()).unwrap();
+    let Some((_blank, rendered)) = output.split_once('\n') else {
+        panic!("the command preview should render on the second line");
+    };
+    let rendered = rendered.trim_end();
+    assert!(rendered.width() <= 120);
+    assert!(rendered.contains("cargo test"));
+    assert!(rendered.contains("--nocapture"));
+    assert!(rendered.ends_with(&format!("{} characters", command.len())));
+    assert!(!rendered.contains(&command));
 }
 
 #[test]

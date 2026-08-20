@@ -4,6 +4,9 @@ use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+
+pub(crate) const DEFAULT_COMMAND_COLUMNS: usize = 120;
 
 /// Classifies the process outcome shown in a compact command result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -278,6 +281,10 @@ impl<W: Write> ReplRenderer<W> {
             }
             ReplOutput::ShellCommand(command) => {
                 self.finish_stream()?;
+                let width = self
+                    .command_columns()
+                    .saturating_sub(self.indentation().len() + 2);
+                let command = command_preview(command, width);
                 self.render_block(&format!("$ {command}"), LineKind::Tool)
             }
             ReplOutput::CommandOutput(output) => {
@@ -335,6 +342,16 @@ impl<W: Write> ReplRenderer<W> {
 
     fn indentation(&self) -> String {
         " ".repeat(self.turn.to_string().len() + 1)
+    }
+
+    fn command_columns(&self) -> usize {
+        match self.style {
+            OutputStyle::Plain => DEFAULT_COMMAND_COLUMNS,
+            OutputStyle::Ansi => match crossterm::terminal::size() {
+                Ok((columns, _rows)) => usize::from(columns),
+                Err(_error) => DEFAULT_COMMAND_COLUMNS,
+            },
+        }
     }
 
     fn begin_output(&mut self, output_kind: OutputKind, replaces_activity: bool) -> io::Result<()> {
@@ -500,4 +517,153 @@ fn format_duration(duration_millis: u64) -> String {
     }
     let seconds = duration_millis.saturating_add(500) / 1_000;
     format!("{seconds}s")
+}
+
+pub(crate) fn command_preview(command: &str, width: usize) -> String {
+    let mut line_count = 0;
+    for _line in command.lines() {
+        line_count += 1;
+    }
+    if line_count == 0 {
+        line_count = 1;
+    }
+    if line_count != 1 {
+        let first_line = match command.split_once('\n') {
+            Some((first_line, _remaining)) => first_line,
+            None => command,
+        };
+        let first_line = display_command_line(first_line);
+        let suffix = format!(" … · {line_count} lines");
+        return prefix_with_suffix(&first_line, &suffix, width);
+    }
+
+    let character_count = character_count(command);
+    let command = display_command_line(command);
+    if command.width() <= width {
+        return command;
+    }
+    let metadata = format!(" · {character_count} characters");
+    let marker = " … ";
+    let reserved = metadata.width().saturating_add(marker.width());
+    if reserved >= width {
+        return take_prefix(&format!("…{metadata}"), width);
+    }
+    let content_width = width - reserved;
+    let tail_width = content_width / 3;
+    let head_width = content_width - tail_width;
+    let head = take_prefix(&command, head_width);
+    let head = head.trim_end();
+    let tail = take_suffix(&command, tail_width);
+    let tail = tail.trim_start();
+    format!("{head}{marker}{tail}{metadata}")
+}
+
+fn display_command_line(command: &str) -> String {
+    let mut displayed = String::new();
+    for character in command.chars() {
+        match character {
+            '\r' | '\n' => {}
+            '\t' => displayed.push_str("    "),
+            _character => displayed.push(character),
+        }
+    }
+    displayed
+}
+
+fn character_count(text: &str) -> usize {
+    let mut count = 0;
+    for _character in text.chars() {
+        count += 1;
+    }
+    count
+}
+
+fn prefix_with_suffix(text: &str, suffix: &str, width: usize) -> String {
+    if text.width().saturating_add(suffix.width()) <= width {
+        return format!("{text}{suffix}");
+    }
+    if suffix.width() >= width {
+        return take_prefix(suffix.trim_start(), width);
+    }
+    let text = take_prefix(text, width - suffix.width());
+    let text = text.trim_end();
+    format!("{text}{suffix}")
+}
+
+fn take_prefix(text: &str, width: usize) -> String {
+    let mut prefix = String::new();
+    let mut used = 0_usize;
+    for character in text.chars() {
+        let character_width = character.width().unwrap_or(0);
+        if used.saturating_add(character_width) > width {
+            break;
+        }
+        prefix.push(character);
+        used += character_width;
+    }
+    prefix
+}
+
+fn take_suffix(text: &str, width: usize) -> String {
+    let mut suffix = Vec::new();
+    let mut used = 0_usize;
+    for character in text.chars().rev() {
+        let character_width = character.width().unwrap_or(0);
+        if used.saturating_add(character_width) > width {
+            break;
+        }
+        suffix.push(character);
+        used += character_width;
+    }
+    suffix.reverse();
+    let mut rendered = String::new();
+    for character in suffix {
+        rendered.push(character);
+    }
+    rendered
+}
+
+#[cfg(test)]
+mod tests {
+    use unicode_width::UnicodeWidthStr as _;
+
+    use super::command_preview;
+
+    #[test]
+    fn short_command_preview_is_exact() {
+        assert_eq!(command_preview("cargo test", 80), "cargo test");
+    }
+
+    #[test]
+    fn long_command_preview_preserves_its_head_and_tail() {
+        let command = "cargo test --workspace --all-features --package ansi --test repl_backend -- --nocapture";
+        let preview = command_preview(command, 60);
+
+        assert!(preview.width() <= 60);
+        assert!(preview.starts_with("cargo test"));
+        assert!(preview.contains("nocapture"));
+        assert!(preview.ends_with("87 characters"));
+        assert!(!preview.contains("--package ansi"));
+    }
+
+    #[test]
+    fn multiline_command_preview_shows_its_shape() {
+        let command = "python - <<'PY'\nprint('long script')\nPY";
+
+        assert_eq!(command_preview(command, 80), "python - <<'PY' … · 3 lines");
+    }
+
+    #[test]
+    fn trailing_newline_does_not_make_a_command_multiline() {
+        assert_eq!(command_preview("cargo test\n", 80), "cargo test");
+    }
+
+    #[test]
+    fn command_preview_obeys_unicode_display_width() {
+        let command = "printf '界界界界界界界界界界界界界界界界界界界界'";
+        let preview = command_preview(command, 32);
+
+        assert!(preview.width() <= 32);
+        assert!(preview.ends_with("29 characters"));
+    }
 }

@@ -22,8 +22,9 @@ use crate::provider::model::{
     ReasoningEffort,
 };
 use crate::repl::{
-    AnsiAgentBackend, BackendAction, OutputStyle, ReplBackend, ReplBackendError, ReplEvent,
-    ReplInput, ReplOutput, ReplRenderer, ReplSession, TerminalRepl,
+    AnsiAgentBackend, BackendAction, DEFAULT_COMMAND_COLUMNS, OutputStyle, ReplBackend,
+    ReplBackendError, ReplEvent, ReplInput, ReplOutput, ReplRenderer, ReplSession, TerminalRepl,
+    command_preview,
 };
 use crate::runtime::agent::{CodingAgent, CodingAgentError, CodingStepOutcome};
 use crate::runtime::harness::HarnessError;
@@ -422,7 +423,8 @@ impl ReplCliOutput {
                     ReplOutput::AssistantDelta(text) => assistant.push_str(text),
                     ReplOutput::ShellCommand(command) => {
                         assistant.clear();
-                        eprintln!("$ {command}");
+                        let width = DEFAULT_COMMAND_COLUMNS.saturating_sub(2);
+                        eprintln!("$ {}", command_preview(command, width));
                     }
                     ReplOutput::CommandOutput(output) => eprintln!("{output}"),
                     ReplOutput::CommandResult(result) => eprintln!("{}", result.rendered()),

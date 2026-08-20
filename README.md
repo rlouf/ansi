@@ -133,8 +133,10 @@ verbatim on later turns. Transient elapsed `thinking` and `running` indicators
 remain visible while a model or command is otherwise silent. Completed Bash
 actions render an outcome, duration, captured-line count, and bounded evidence
 instead of dumping every line. Complete bounded stdout and stderr remain
-available to the agent and through `%output N`. Human `!` commands inherit the
-terminal and display their own output live.
+available to the agent and through `%output N`. Long model commands are shown
+as terminal-width previews while their exact text remains available through
+`%output N` and `--json`. Human `!` commands inherit the terminal and display
+their own output live.
 
 ## Run a one-shot task
 

@@ -478,6 +478,7 @@ fn failed_output_is_compact_but_remains_available_for_inspection() {
     };
     assert!(output.contains("out1"));
     assert!(output.contains("err1"));
+    assert!(output.contains(command));
     assert!(output.contains("failed · exit 2"));
 }
 

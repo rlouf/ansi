@@ -96,6 +96,10 @@ Completed command results are durable but compact: small output is shown in
 full, successful large output keeps its final meaningful line, and failed
 large output keeps a bounded stderr tail with stdout as a fallback. The
 summarizer is deterministic and never invokes a model.
+Long command headers use terminal-width previews that preserve the command's
+beginning and tail, or its first line and line count for multiline commands.
+This is presentation-only: execution, semantic history, `%output N`, and
+`--json` retain the exact command.
 
 Complete bounded stdout and stderr remain in `CommandFinished`, the semantic
 trajectory, model context, and persisted session deltas. `%output N` retrieves

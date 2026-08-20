@@ -15,6 +15,7 @@ pub use output::{
     ActivityKind, CommandOutcome, CommandResult, OutputStyle, ReplActivity, ReplOutput,
     ReplRenderer,
 };
+pub(crate) use output::{DEFAULT_COMMAND_COLUMNS, command_preview};
 pub use terminal::TerminalRepl;
 
 /// Holds the host-controlled session label and next turn number.
