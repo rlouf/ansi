@@ -425,6 +425,8 @@ impl ReplCliOutput {
                         eprintln!("$ {command}");
                     }
                     ReplOutput::CommandOutput(output) => eprintln!("{output}"),
+                    ReplOutput::CommandResult(result) => eprintln!("{}", result.rendered()),
+                    ReplOutput::Activity(_activity) | ReplOutput::ActivityFinished(_activity) => {}
                     ReplOutput::FileEdited(path) => {
                         assistant.clear();
                         eprintln!("> edited {}", path.display());

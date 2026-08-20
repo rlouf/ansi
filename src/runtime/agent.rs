@@ -10,6 +10,7 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -208,6 +209,29 @@ pub struct CodingAgentDelta {
     state: AgentState,
 }
 
+impl CodingAgentDelta {
+    pub(crate) fn command_observations(
+        &self,
+    ) -> Vec<&crate::semantic::observation::CommandFinished> {
+        let mut commands = Vec::new();
+        for turn in &self.trajectory {
+            for observation in &turn.observations {
+                if let Observation::CommandFinished(command) = observation {
+                    commands.push(command);
+                }
+            }
+        }
+        for action in &self.user_actions {
+            for observation in action.observations() {
+                if let Observation::CommandFinished(command) = observation {
+                    commands.push(command);
+                }
+            }
+        }
+        commands
+    }
+}
+
 /// Identifies a human shell process that runs outside the model action DSL.
 ///
 /// # Examples
@@ -337,6 +361,18 @@ impl ModelInvocationPreview {
 /// Represents transient activity emitted while an agent step runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodingAgentEvent {
+    /// Reports that one provider attempt has started.
+    ModelStarted {
+        /// Identifies the attempt within the current model turn.
+        attempt: usize,
+    },
+    /// Reports that one provider attempt has returned.
+    ModelFinished {
+        /// Identifies the attempt within the current model turn.
+        attempt: usize,
+        /// Stores measured request time independently of provider metadata.
+        elapsed_millis: u64,
+    },
     /// Contains one genuine assistant-text fragment from the model stream.
     AssistantDelta(String),
     /// Reports an action immediately before it is executed.
@@ -695,6 +731,8 @@ where
                 })
                 .count()
                 + 1;
+            sink.emit(CodingAgentEvent::ModelStarted { attempt });
+            let started = Instant::now();
             let generated = if sink.wants_model_streaming() {
                 let mut model_sink = AgentModelEventSink { sink };
                 self.model.generate_message_streaming(
@@ -710,6 +748,11 @@ where
                     compiled.definitions(),
                 )
             };
+            let elapsed_millis = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            sink.emit(CodingAgentEvent::ModelFinished {
+                attempt,
+                elapsed_millis,
+            });
             match generated {
                 Ok(output) => {
                     let ConversationModelOutput {
@@ -1466,7 +1509,7 @@ where
 }
 
 /// Combined semantic-world and capability environment used by the agent.
-pub trait AgentEnvironment {
+pub trait AgentEnvironment: Send {
     /// Observes the authoritative ambient workspace.
     fn observe_world(
         &mut self,

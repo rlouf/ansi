@@ -9,8 +9,10 @@ use std::io::{self, IsTerminal, Write as _};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -21,10 +23,13 @@ use crate::runtime::agent::{
     ModelInvocationPreview, UserShellInvocation,
 };
 use crate::semantic::action::{Action, Bash, WriteTarget};
-use crate::semantic::observation::Observation;
+use crate::semantic::observation::{CommandFinished, Observation};
 use crate::semantic::refs::FileRef;
 
-use super::{MagicCommand, ReplInput, ReplOutput, UserShellCommand};
+use super::{
+    ActivityKind, CommandOutcome, CommandResult, MagicCommand, ReplActivity, ReplInput, ReplOutput,
+    UserShellCommand,
+};
 
 /// Reports whether the host should continue reading prompts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,22 +415,27 @@ where
         let mut output = Vec::new();
         for _turn in 0..self.max_turns.get() {
             let paths = known_paths(&self.agent);
-            let mut events =
-                BackendAgentEvents::new(emit, &mut output, Arc::clone(&self.cancellation), paths);
-            let outcome = match self.agent.step_with_events(&mut events) {
+            let AgentRun {
+                result,
+                streamed,
+                deferred,
+            } = run_with_agent_events(
+                &mut self.agent,
+                Arc::clone(&self.cancellation),
+                paths,
+                emit,
+                &mut output,
+                |agent, sink| agent.step_with_events(sink),
+            );
+            let outcome = match result {
                 Ok(outcome) => outcome,
                 Err(error) => {
-                    let deferred = std::mem::take(&mut events.deferred);
-                    drop(events);
                     self.render_deferred(deferred, emit, &mut output);
                     self.agent.abandon_turn()?;
                     self.record(cursor, SessionInput::Text(text), output)?;
-                    return Err(ReplBackendError::Agent(error));
+                    return Err(error);
                 }
             };
-            let streamed = events.streamed;
-            let deferred = std::mem::take(&mut events.deferred);
-            drop(events);
             self.render_deferred(deferred, emit, &mut output);
             match outcome {
                 CodingStepOutcome::Continue {
@@ -479,17 +489,23 @@ where
         let cursor = self.agent.cursor();
         let mut output = Vec::new();
         let paths = known_paths(&self.agent);
-        let mut events =
-            BackendAgentEvents::new(emit, &mut output, Arc::clone(&self.cancellation), paths);
-        self.agent.execute_user_action(
-            Action::Bash(Bash {
-                command: command.clone(),
-                timeout_millis: None,
-            }),
-            &mut events,
-        )?;
-        let deferred = std::mem::take(&mut events.deferred);
-        drop(events);
+        let action = Action::Bash(Bash {
+            command: command.clone(),
+            timeout_millis: None,
+        });
+        let AgentRun {
+            result,
+            streamed: _streamed,
+            deferred,
+        } = run_with_agent_events(
+            &mut self.agent,
+            Arc::clone(&self.cancellation),
+            paths,
+            emit,
+            &mut output,
+            move |agent, sink| agent.execute_user_action(action, sink),
+        );
+        result?;
         self.render_deferred(deferred, emit, &mut output);
         self.record(
             cursor,
@@ -563,17 +579,23 @@ where
             return Ok(BackendAction::Continue);
         }
         let paths = known_paths(&self.agent);
-        let mut events =
-            BackendAgentEvents::new(emit, &mut output, Arc::clone(&self.cancellation), paths);
-        self.agent.execute_transient_action(
-            Action::Bash(Bash {
-                command: "git diff --no-ext-diff --".to_owned(),
-                timeout_millis: None,
-            }),
-            &mut events,
-        )?;
-        let deferred = std::mem::take(&mut events.deferred);
-        drop(events);
+        let action = Action::Bash(Bash {
+            command: "git diff --no-ext-diff --".to_owned(),
+            timeout_millis: None,
+        });
+        let AgentRun {
+            result,
+            streamed: _streamed,
+            deferred,
+        } = run_with_agent_events(
+            &mut self.agent,
+            Arc::clone(&self.cancellation),
+            paths,
+            emit,
+            &mut output,
+            move |agent, sink| agent.execute_transient_action(action, sink),
+        );
+        result?;
         self.render_deferred(deferred, emit, &mut output);
         self.record_transient(cursor, SessionInput::Diff, output)?;
         Ok(BackendAction::Continue)
@@ -586,7 +608,7 @@ where
     ) -> Result<BackendAction, ReplBackendError> {
         match command {
             MagicCommand::Help => emit(ReplOutput::Notice(
-                "!command (interactive) · !!command (captured) · ! (subshell)\n%help %history %show N %fork N %sessions %switch SESSION %context %diff %quit".to_owned(),
+                "!command (interactive) · !!command (captured) · ! (subshell)\n%help %history %show N %output N %fork N %sessions %switch SESSION %context %diff %quit".to_owned(),
             )),
             MagicCommand::History => {
                 let history = self.render_history();
@@ -595,6 +617,7 @@ where
                 }
             }
             MagicCommand::Show(number) => self.show(number, emit),
+            MagicCommand::Output(number) => self.output(number, emit)?,
             MagicCommand::Context => {
                 let preview = self.agent.preview_model_invocation()?;
                 let context = render_context(&preview)?;
@@ -647,6 +670,58 @@ where
         for output in &event.output {
             emit(output.clone());
         }
+    }
+
+    fn output(
+        &self,
+        number: u64,
+        emit: &mut dyn FnMut(ReplOutput),
+    ) -> Result<(), ReplBackendError> {
+        let Some(id) = self.log.event_at_active_turn(number) else {
+            emit(ReplOutput::Error(format!("turn {number} does not exist")));
+            return Ok(());
+        };
+        let Some(event) = self.log.event(id) else {
+            emit(ReplOutput::Error(format!("turn {number} does not exist")));
+            return Ok(());
+        };
+        let commands = event.agent_delta.command_observations();
+        if commands.is_empty() {
+            emit(ReplOutput::Notice(format!(
+                "turn {number} has no captured command output"
+            )));
+            return Ok(());
+        }
+        let mut rendered = String::new();
+        for (index, command) in commands.iter().enumerate() {
+            if index != 0 {
+                rendered.push_str("\n\n");
+            }
+            rendered.push_str(&format!("$ {}\n", command.command));
+            rendered.push_str(&format_command_status(command));
+            rendered.push_str("\n\nstdout:\n");
+            if command.stdout.is_empty() {
+                rendered.push_str("<empty>");
+            } else {
+                rendered.push_str(command.stdout.trim_end());
+            }
+            if command.stdout_truncated {
+                rendered.push_str("\n[stdout capture truncated]");
+            }
+            rendered.push_str("\n\nstderr:\n");
+            if command.stderr.is_empty() {
+                rendered.push_str("<empty>");
+            } else {
+                rendered.push_str(command.stderr.trim_end());
+            }
+            if command.stderr_truncated {
+                rendered.push_str("\n[stderr capture truncated]");
+            }
+        }
+        if !page_text(&rendered)? {
+            emit(ReplOutput::Notice(rendered));
+        }
+        Ok(())
     }
 
     fn render_sessions(&self) -> String {
@@ -836,74 +911,183 @@ where
 struct BackendAgentEvents<'a> {
     emit: &'a mut dyn FnMut(ReplOutput),
     output: &'a mut Vec<ReplOutput>,
-    cancellation: Arc<AtomicBool>,
     paths: FilePaths,
     deferred: Vec<Observation>,
     streamed: bool,
+    activity: Option<ActiveActivity>,
+}
+
+struct ActiveActivity {
+    kind: ActivityKind,
+    started: Instant,
+    reported_second: u64,
 }
 
 impl<'a> BackendAgentEvents<'a> {
     fn new(
         emit: &'a mut dyn FnMut(ReplOutput),
         output: &'a mut Vec<ReplOutput>,
-        cancellation: Arc<AtomicBool>,
         paths: FilePaths,
     ) -> Self {
         Self {
             emit,
             output,
-            cancellation,
             paths,
             deferred: Vec::new(),
             streamed: false,
+            activity: None,
         }
     }
 
     fn emit_output(&mut self, output: ReplOutput) {
         emit_recorded(output, self.emit, self.output);
     }
-}
 
-impl CodingAgentEventSink for BackendAgentEvents<'_> {
-    fn emit(&mut self, event: CodingAgentEvent) {
+    fn emit_transient(&mut self, output: ReplOutput) {
+        (self.emit)(output);
+    }
+
+    fn start_activity(&mut self, kind: ActivityKind) {
+        self.finish_activity();
+        self.activity = Some(ActiveActivity {
+            kind,
+            started: Instant::now(),
+            reported_second: 0,
+        });
+        self.emit_transient(ReplOutput::Activity(ReplActivity {
+            kind,
+            elapsed_millis: 0,
+        }));
+    }
+
+    fn finish_activity(&mut self) {
+        let Some(activity) = self.activity.take() else {
+            return;
+        };
+        let elapsed_millis = activity
+            .started
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        self.emit_transient(ReplOutput::ActivityFinished(ReplActivity {
+            kind: activity.kind,
+            elapsed_millis,
+        }));
+    }
+
+    fn finish_model_activity(&mut self, attempt: usize, elapsed_millis: u64) {
+        let Some(activity) = self.activity.take() else {
+            return;
+        };
+        let expected = ActivityKind::Thinking { attempt };
+        let elapsed_millis = if activity.kind == expected {
+            elapsed_millis
+        } else {
+            activity
+                .started
+                .elapsed()
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64
+        };
+        self.emit_transient(ReplOutput::ActivityFinished(ReplActivity {
+            kind: activity.kind,
+            elapsed_millis,
+        }));
+    }
+
+    fn tick(&mut self) {
+        let Some(activity) = &mut self.activity else {
+            return;
+        };
+        let elapsed = activity.started.elapsed();
+        let second = elapsed.as_secs();
+        if second == 0 || second == activity.reported_second {
+            return;
+        }
+        activity.reported_second = second;
+        let status = ReplActivity {
+            kind: activity.kind,
+            elapsed_millis: elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
+        };
+        self.emit_transient(ReplOutput::Activity(status));
+    }
+
+    fn handle(&mut self, event: CodingAgentEvent) {
         match event {
+            CodingAgentEvent::ModelStarted { attempt } => {
+                self.start_activity(ActivityKind::Thinking { attempt });
+            }
+            CodingAgentEvent::ModelFinished {
+                attempt,
+                elapsed_millis,
+            } => self.finish_model_activity(attempt, elapsed_millis),
             CodingAgentEvent::AssistantDelta(text) => {
+                self.finish_activity();
                 self.streamed = true;
                 self.emit_output(ReplOutput::AssistantDelta(text));
             }
             CodingAgentEvent::ActionStarted(action) => {
+                self.finish_activity();
+                let running = match &action {
+                    Action::Bash(_bash) => true,
+                    Action::Read(_read) => false,
+                    Action::Write(_write) => false,
+                    Action::Edit(_edit) => false,
+                    Action::Glob(_glob) => false,
+                    Action::Search(_search) => false,
+                };
                 if let Some(output) = render_action(&action, &self.paths) {
                     self.emit_output(output);
                 }
-            }
-            CodingAgentEvent::Observation(observation) => match observation {
-                Observation::FileWritten(_) | Observation::EditApplied(_) => {
-                    self.deferred.push(observation);
+                if running {
+                    self.start_activity(ActivityKind::Running);
                 }
-                Observation::WorkspaceObserved(_)
-                | Observation::FileRead(_)
-                | Observation::FilesFound(_)
-                | Observation::SearchCompleted(_)
-                | Observation::CommandFinished(_)
-                | Observation::StaleAction(_)
-                | Observation::ActionRejected(_) => {
-                    if let Some(output) = render_observation(&observation, &self.paths) {
-                        self.emit_output(output);
+            }
+            CodingAgentEvent::Observation(observation) => {
+                self.finish_activity();
+                match observation {
+                    Observation::FileWritten(_) | Observation::EditApplied(_) => {
+                        self.deferred.push(observation);
+                    }
+                    Observation::WorkspaceObserved(_)
+                    | Observation::FileRead(_)
+                    | Observation::FilesFound(_)
+                    | Observation::SearchCompleted(_)
+                    | Observation::CommandFinished(_)
+                    | Observation::StaleAction(_)
+                    | Observation::ActionRejected(_) => {
+                        if let Some(output) = render_observation(&observation, &self.paths) {
+                            self.emit_output(output);
+                        }
                     }
                 }
-            },
+            }
             CodingAgentEvent::CapabilityStarted(invocation) => {
+                self.finish_activity();
                 self.emit_output(ReplOutput::Status(format!(
                     "using capability {}",
                     invocation.capability_id().as_str()
                 )));
+                self.start_activity(ActivityKind::Running);
             }
             CodingAgentEvent::ModelRetry { attempt, error } => {
+                self.finish_activity();
                 self.emit_output(ReplOutput::Status(format!(
                     "model attempt {attempt} failed; retrying: {error}"
                 )));
             }
         }
+    }
+}
+
+struct ChannelAgentEvents {
+    sender: mpsc::Sender<CodingAgentEvent>,
+    cancellation: Arc<AtomicBool>,
+}
+
+impl CodingAgentEventSink for ChannelAgentEvents {
+    fn emit(&mut self, event: CodingAgentEvent) {
+        let _result = self.sender.send(event);
     }
 
     fn is_cancelled(&self) -> bool {
@@ -912,6 +1096,61 @@ impl CodingAgentEventSink for BackendAgentEvents<'_> {
 
     fn wants_model_streaming(&self) -> bool {
         true
+    }
+}
+
+struct AgentRun<R> {
+    result: Result<R, ReplBackendError>,
+    streamed: bool,
+    deferred: Vec<Observation>,
+}
+
+fn run_with_agent_events<M, T, R>(
+    agent: &mut CodingAgent<M, T>,
+    cancellation: Arc<AtomicBool>,
+    paths: FilePaths,
+    emit: &mut dyn FnMut(ReplOutput),
+    output: &mut Vec<ReplOutput>,
+    operation: impl FnOnce(
+        &mut CodingAgent<M, T>,
+        &mut dyn CodingAgentEventSink,
+    ) -> Result<R, CodingAgentError>
+    + Send,
+) -> AgentRun<R>
+where
+    M: ConversationModel,
+    T: AgentEnvironment,
+    R: Send,
+{
+    let mut events = BackendAgentEvents::new(emit, output, paths);
+    let result = thread::scope(|scope| {
+        let (sender, receiver) = mpsc::channel();
+        let worker = scope.spawn(move || {
+            let mut sink = ChannelAgentEvents {
+                sender,
+                cancellation,
+            };
+            operation(agent, &mut sink)
+        });
+        loop {
+            match receiver.recv_timeout(Duration::from_millis(100)) {
+                Ok(event) => events.handle(event),
+                Err(mpsc::RecvTimeoutError::Timeout) => events.tick(),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        worker
+            .join()
+            .map_err(|_panic| ReplBackendError::Session {
+                message: String::from("agent execution worker panicked"),
+            })?
+            .map_err(ReplBackendError::Agent)
+    });
+    events.finish_activity();
+    AgentRun {
+        result,
+        streamed: events.streamed,
+        deferred: events.deferred,
     }
 }
 
@@ -975,22 +1214,7 @@ fn render_observation(observation: &Observation, paths: &FilePaths) -> Option<Re
             display_file(edit.file, paths),
         ))),
         Observation::CommandFinished(command) => {
-            let mut output = command.stdout.clone();
-            if !command.stderr.is_empty() {
-                if !output.is_empty() && !output.ends_with('\n') {
-                    output.push('\n');
-                }
-                output.push_str(&command.stderr);
-            }
-            if output.trim().is_empty() {
-                let status = match command.exit_code {
-                    Some(code) => format!("exit {code}"),
-                    None => "terminated by signal".to_owned(),
-                };
-                Some(ReplOutput::CommandOutput(status))
-            } else {
-                Some(ReplOutput::CommandOutput(output.trim_end().to_owned()))
-            }
+            Some(ReplOutput::CommandResult(compact_command_result(command)))
         }
         Observation::ActionRejected(rejected) => Some(ReplOutput::Error(rejected.message.clone())),
         Observation::StaleAction(stale) => Some(ReplOutput::Error(format!(
@@ -1002,6 +1226,100 @@ fn render_observation(observation: &Observation, paths: &FilePaths) -> Option<Re
         Observation::FilesFound(_found) => None,
         Observation::SearchCompleted(_search) => None,
     }
+}
+
+fn compact_command_result(command: &CommandFinished) -> CommandResult {
+    let outcome = if command.timed_out {
+        CommandOutcome::TimedOut
+    } else {
+        match command.exit_code {
+            Some(0) => CommandOutcome::Succeeded,
+            Some(_code) => CommandOutcome::Failed,
+            None => CommandOutcome::Signalled,
+        }
+    };
+    let stdout = command_output_lines(&command.stdout);
+    let stderr = command_output_lines(&command.stderr);
+    let captured_lines = stdout.len().saturating_add(stderr.len());
+    let excerpt = if captured_lines <= 3 {
+        let mut excerpt = stdout;
+        excerpt.extend(stderr);
+        excerpt
+    } else {
+        match outcome {
+            CommandOutcome::Succeeded => {
+                let line = match last_meaningful_line(&stdout) {
+                    Some(line) => Some(line),
+                    None => last_meaningful_line(&stderr),
+                };
+                match line {
+                    Some(line) => vec![line],
+                    None => Vec::new(),
+                }
+            }
+            CommandOutcome::Failed | CommandOutcome::TimedOut | CommandOutcome::Signalled => {
+                let source = if has_meaningful_line(&stderr) {
+                    &stderr
+                } else {
+                    &stdout
+                };
+                trailing_meaningful_lines(source, 5)
+            }
+        }
+    };
+    CommandResult {
+        outcome,
+        exit_code: command.exit_code,
+        duration_millis: command.duration_millis,
+        captured_lines,
+        capture_truncated: command.stdout_truncated || command.stderr_truncated,
+        excerpt,
+    }
+}
+
+fn command_output_lines(output: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    for line in output.lines() {
+        lines.push(line.to_owned());
+    }
+    lines
+}
+
+fn has_meaningful_line(lines: &[String]) -> bool {
+    for line in lines {
+        if !line.trim().is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+fn last_meaningful_line(lines: &[String]) -> Option<String> {
+    for line in lines.iter().rev() {
+        if !line.trim().is_empty() {
+            return Some(line.clone());
+        }
+    }
+    None
+}
+
+fn trailing_meaningful_lines(lines: &[String], limit: usize) -> Vec<String> {
+    let mut excerpt = Vec::new();
+    for line in lines.iter().rev() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        excerpt.push(line.clone());
+        if excerpt.len() == limit {
+            break;
+        }
+    }
+    excerpt.reverse();
+    excerpt
+}
+
+fn format_command_status(command: &CommandFinished) -> String {
+    compact_command_result(command).summary()
 }
 
 fn render_context(preview: &ModelInvocationPreview) -> Result<String, ReplBackendError> {

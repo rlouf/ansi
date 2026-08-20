@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
 use ansi::repl::{
-    InterruptContext, MagicCommand, OutputStyle, ReplEvent, ReplInput, ReplOutput, ReplRenderer,
-    UserShellCommand, interrupt_event, parse_event, parse_input,
+    ActivityKind, CommandOutcome, CommandResult, InterruptContext, MagicCommand, OutputStyle,
+    ReplActivity, ReplEvent, ReplInput, ReplOutput, ReplRenderer, UserShellCommand,
+    interrupt_event, parse_event, parse_input,
 };
 use ansi::runtime::agent::UserShellInvocation;
 
@@ -35,6 +36,7 @@ fn parses_text_shell_and_magic_commands() {
         ("%help", MagicCommand::Help),
         ("%history", MagicCommand::History),
         ("%show 12", MagicCommand::Show(12)),
+        ("%output 12", MagicCommand::Output(12)),
         ("%fork 12", MagicCommand::Fork(12)),
         ("%sessions", MagicCommand::Sessions),
         (
@@ -68,6 +70,7 @@ fn rejects_malformed_commands_and_arguments() {
         ("%help now", "`%help` does not accept arguments"),
         ("%show", "`%show` requires one turn number"),
         ("%show 1 2", "`%show` requires one turn number"),
+        ("%output", "`%output` requires one turn number"),
         ("%fork nope", "invalid turn number `nope` for `%fork`"),
         ("%switch", "`%switch` requires one session name"),
         ("%switch one two", "`%switch` requires one session name"),
@@ -173,15 +176,60 @@ fn plain_mode_has_no_ansi_and_tty_mode_styles_tool_activity() {
 }
 
 #[test]
+fn ansi_activity_updates_in_place_and_clears_before_durable_output() {
+    let mut renderer = ReplRenderer::new(Vec::new(), 12, OutputStyle::Ansi);
+    renderer
+        .render(&ReplOutput::Activity(ReplActivity {
+            kind: ActivityKind::Thinking { attempt: 1 },
+            elapsed_millis: 0,
+        }))
+        .unwrap();
+    renderer
+        .render(&ReplOutput::Activity(ReplActivity {
+            kind: ActivityKind::Thinking { attempt: 1 },
+            elapsed_millis: 1_200,
+        }))
+        .unwrap();
+    renderer
+        .render(&ReplOutput::ShellCommand("cargo test".into()))
+        .unwrap();
+
+    let output = String::from_utf8(renderer.into_inner().unwrap()).unwrap();
+    assert_eq!(
+        output,
+        concat!(
+            "\r\x1b[2K\x1b[2m   ◌ thinking…\x1b[0m",
+            "\r\x1b[2K\x1b[2m   ◌ thinking · 1s\x1b[0m",
+            "\r\x1b[2K",
+            "\n\x1b[2m   $ cargo test\x1b[0m\n",
+        )
+    );
+}
+
+#[test]
 fn example_transcript_snapshot() {
     let mut renderer = ReplRenderer::new(Vec::new(), 12, OutputStyle::Plain);
     let events = [
         ReplOutput::ShellCommand("cargo test parser".into()),
-        ReplOutput::CommandOutput("2 failed".into()),
+        ReplOutput::CommandResult(CommandResult {
+            outcome: CommandOutcome::Failed,
+            exit_code: Some(101),
+            duration_millis: 2_000,
+            captured_lines: 186,
+            capture_truncated: false,
+            excerpt: vec![String::from("error: 2 tests failed")],
+        }),
         ReplOutput::FileEdited(PathBuf::from("src/parser.rs")),
         ReplOutput::FileEdited(PathBuf::from("tests/parser.rs")),
         ReplOutput::ShellCommand("cargo test parser".into()),
-        ReplOutput::CommandOutput("✓ 18 passed".into()),
+        ReplOutput::CommandResult(CommandResult {
+            outcome: CommandOutcome::Succeeded,
+            exit_code: Some(0),
+            duration_millis: 900,
+            captured_lines: 18,
+            capture_truncated: false,
+            excerpt: vec![String::from("✓ 18 passed")],
+        }),
         ReplOutput::AssistantDelta("Fixed empty ".into()),
         ReplOutput::AssistantDelta("alternatives and added the regression test.".into()),
     ];
@@ -198,10 +246,12 @@ fn example_transcript_snapshot() {
             "~/src/harness · mock · main\n\n",
             "12 │ Fix the parser tests.\n",
             "\n   $ cargo test parser\n",
-            "     2 failed\n",
+            "     failed · exit 101 · 2s · 186 lines captured\n",
+            "     error: 2 tests failed\n",
             "   > edited src/parser.rs\n",
             "   > edited tests/parser.rs\n",
             "   $ cargo test parser\n",
+            "     succeeded · 900ms · 18 lines captured\n",
             "     ✓ 18 passed\n",
             "\n   Fixed empty alternatives and added the regression test.\n",
             "\n",

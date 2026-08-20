@@ -6,7 +6,7 @@ use ansi::semantic::action::{
     Action, Bash, Edit, Glob, Read, Replacement, Search, SearchOutput, Write, WriteTarget,
 };
 use ansi::semantic::knowledge::KnowledgeState;
-use ansi::semantic::observation::{Observation, RejectionReason};
+use ansi::semantic::observation::{CommandFinished, Observation, RejectionReason};
 use ansi::semantic::refs::{FileRef, Revision};
 use ansi::surface::builtin::{
     CLAUDE_TOOL_NAMES, PI_TOOL_NAMES, claude_definitions, pi_definitions,
@@ -64,6 +64,24 @@ fn rejection(observation: Observation) -> RejectionReason {
         panic!("expected action rejection, got {observation:?}")
     };
     rejected.reason
+}
+
+#[test]
+fn legacy_command_observations_default_monitoring_metadata() {
+    let encoded = serde_json::json!({
+        "command": "printf ok",
+        "exit_code": 0,
+        "timed_out": false,
+        "stdout": "ok",
+        "stderr": "",
+        "workspace_revision": "workspace-1"
+    });
+
+    let command: CommandFinished = serde_json::from_value(encoded).unwrap();
+
+    assert_eq!(command.duration_millis, 0);
+    assert!(!command.stdout_truncated);
+    assert!(!command.stderr_truncated);
 }
 
 #[test]

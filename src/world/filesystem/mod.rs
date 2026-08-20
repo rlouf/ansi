@@ -11,7 +11,7 @@ use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use globset::{Glob as CompiledGlob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
@@ -620,6 +620,7 @@ impl FilesystemWorld {
             ));
         }
         self.verify_root()?;
+        let started = Instant::now();
         let mut command = Command::new("bash");
         command
             .arg("-lc")
@@ -665,13 +666,17 @@ impl FilesystemWorld {
         };
         let stdout = join_capture(stdout)?;
         let stderr = join_capture(stderr)?;
+        let duration_millis = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         let workspace = self.observe_workspace()?;
         let observation = Observation::CommandFinished(CommandFinished {
             command: arguments.command,
             exit_code: status.code(),
             timed_out,
+            duration_millis,
             stdout: String::from_utf8_lossy(&stdout.bytes).into_owned(),
+            stdout_truncated: stdout.truncated,
             stderr: String::from_utf8_lossy(&stderr.bytes).into_owned(),
+            stderr_truncated: stderr.truncated,
             workspace_revision: workspace.workspace_revision.clone(),
         });
         Ok(OperationResult::new(observation))
@@ -1317,6 +1322,7 @@ fn matching_line_indices(
 #[derive(Debug)]
 struct CapturedPipe {
     bytes: Vec<u8>,
+    truncated: bool,
 }
 
 fn capture_pipe<R>(mut pipe: R) -> thread::JoinHandle<io::Result<CapturedPipe>>
@@ -1324,7 +1330,10 @@ where
     R: io::Read + Send + 'static,
 {
     thread::spawn(move || {
-        let mut capture = CapturedPipe { bytes: Vec::new() };
+        let mut capture = CapturedPipe {
+            bytes: Vec::new(),
+            truncated: false,
+        };
         let mut buffer = [0_u8; 8_192];
         loop {
             let count = pipe.read(&mut buffer)?;
@@ -1332,6 +1341,9 @@ where
                 break;
             }
             let remaining = MAX_BASH_CAPTURE_BYTES.saturating_sub(capture.bytes.len());
+            if count > remaining {
+                capture.truncated = true;
+            }
             capture
                 .bytes
                 .extend_from_slice(&buffer[..count.min(remaining)]);
@@ -1344,7 +1356,10 @@ fn join_capture(
     handle: Option<thread::JoinHandle<io::Result<CapturedPipe>>>,
 ) -> Result<CapturedPipe, ActionFailure> {
     let Some(handle) = handle else {
-        return Ok(CapturedPipe { bytes: Vec::new() });
+        return Ok(CapturedPipe {
+            bytes: Vec::new(),
+            truncated: false,
+        });
     };
     handle
         .join()

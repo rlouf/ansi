@@ -51,6 +51,7 @@ impl TerminalRepl {
             let commands = vec![
                 "%help".to_owned(),
                 "%history".to_owned(),
+                "%output".to_owned(),
                 "%context".to_owned(),
                 "%diff".to_owned(),
                 "%sessions".to_owned(),

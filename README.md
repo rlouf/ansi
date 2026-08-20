@@ -94,10 +94,11 @@ Like ordinary shell escapes, a one-line `!cd` or `!export` changes only its
 child shell. Open `!` when a sequence needs persistent shell-local state.
 
 `%help` lists the available commands. `%history` and `%show` inspect numbered
-events, `%context` prints the complete next provider-request prefix, `%diff`
-inspects the worktree without consuming a turn, and `%fork`, `%sessions`, and
-`%switch` manage context branches. Ctrl-C requests cancellation of streamed
-model output; Ctrl-D or `%quit` exits.
+events, `%output N` displays complete captured command output for turn `N`,
+`%context` prints the complete next provider-request prefix, `%diff` inspects
+the worktree without consuming a turn, and `%fork`, `%sessions`, and `%switch`
+manage context branches. Ctrl-C requests cancellation of streamed model output;
+Ctrl-D or `%quit` exits.
 
 `%diff` is still appended to the canonical event graph; it is simply an
 unnumbered inspection event.
@@ -128,10 +129,12 @@ like other local development state.
 Assistant text streams from both the Codex Responses endpoint and compatible
 Chat Completions SSE endpoints. Codex response items, including encrypted
 reasoning state, are retained in durable conversation history and replayed
-verbatim on later turns. Action-start events render before execution, so a
-long-running model or `!!` command does not leave the REPL looking idle. Their
-bounded stdout and stderr are displayed when the process completes; human `!`
-commands inherit the terminal and display their own output live.
+verbatim on later turns. Transient elapsed `thinking` and `running` indicators
+remain visible while a model or command is otherwise silent. Completed Bash
+actions render an outcome, duration, captured-line count, and bounded evidence
+instead of dumping every line. Complete bounded stdout and stderr remain
+available to the agent and through `%output N`. Human `!` commands inherit the
+terminal and display their own output live.
 
 ## Run a one-shot task
 

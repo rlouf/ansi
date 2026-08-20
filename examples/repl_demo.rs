@@ -4,8 +4,8 @@ use std::env;
 use std::io;
 
 use ansi::repl::{
-    MagicCommand, OutputStyle, ReplEvent, ReplInput, ReplOutput, ReplRenderer, ReplSession,
-    TerminalRepl,
+    CommandOutcome, CommandResult, MagicCommand, OutputStyle, ReplEvent, ReplInput, ReplOutput,
+    ReplRenderer, ReplSession, TerminalRepl,
 };
 
 struct MockHost;
@@ -19,11 +19,25 @@ impl MockHost {
         match input {
             ReplInput::Text(_instruction) => {
                 output.render(&ReplOutput::ShellCommand("cargo test parser".into()))?;
-                output.render(&ReplOutput::CommandOutput("2 failed".into()))?;
+                output.render(&ReplOutput::CommandResult(CommandResult {
+                    outcome: CommandOutcome::Failed,
+                    exit_code: Some(101),
+                    duration_millis: 2_000,
+                    captured_lines: 186,
+                    capture_truncated: false,
+                    excerpt: vec![String::from("error: 2 tests failed")],
+                }))?;
                 output.render(&ReplOutput::FileEdited("src/parser.rs".into()))?;
                 output.render(&ReplOutput::FileEdited("tests/parser.rs".into()))?;
                 output.render(&ReplOutput::ShellCommand("cargo test parser".into()))?;
-                output.render(&ReplOutput::CommandOutput("✓ 18 passed".into()))?;
+                output.render(&ReplOutput::CommandResult(CommandResult {
+                    outcome: CommandOutcome::Succeeded,
+                    exit_code: Some(0),
+                    duration_millis: 900,
+                    captured_lines: 18,
+                    capture_truncated: false,
+                    excerpt: vec![String::from("✓ 18 passed")],
+                }))?;
                 output.render(&ReplOutput::AssistantDelta("Fixed empty ".into()))?;
                 output.render(&ReplOutput::AssistantDelta(
                     "alternatives and added the regression test.".into(),
@@ -49,7 +63,7 @@ impl MockHost {
         match command {
             MagicCommand::Help => {
                 output.render(&ReplOutput::Notice(
-                    "%help %history %show N %fork N %sessions %switch SESSION %context %diff %quit"
+                    "%help %history %show N %output N %fork N %sessions %switch SESSION %context %diff %quit"
                         .into(),
                 ))?;
                 Ok(HostAction::Continue)
@@ -63,6 +77,12 @@ impl MockHost {
             MagicCommand::Show(turn) => {
                 output.render(&ReplOutput::Notice(format!(
                     "mock host would show turn {turn}"
+                )))?;
+                Ok(HostAction::Continue)
+            }
+            MagicCommand::Output(turn) => {
+                output.render(&ReplOutput::Notice(format!(
+                    "mock host would show complete command output for turn {turn}"
                 )))?;
                 Ok(HostAction::Continue)
             }

@@ -11,7 +11,10 @@ mod terminal;
 
 pub use crate::runtime::agent::UserShellInvocation;
 pub use input::{MagicCommand, ParseReplInputError, ReplInput, UserShellCommand, parse_input};
-pub use output::{OutputStyle, ReplOutput, ReplRenderer};
+pub use output::{
+    ActivityKind, CommandOutcome, CommandResult, OutputStyle, ReplActivity, ReplOutput,
+    ReplRenderer,
+};
 pub use terminal::TerminalRepl;
 
 /// Holds the host-controlled session label and next turn number.

@@ -513,8 +513,19 @@ fn json_mode_emits_structured_events() {
 
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
-    let event: Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert_eq!(event["AssistantDelta"], "Hello.");
+    let mut saw_thinking = false;
+    let mut saw_answer = false;
+    for line in stdout.lines() {
+        let event: Value = serde_json::from_str(line).unwrap();
+        if event.get("Activity").is_some() {
+            saw_thinking = true;
+        }
+        if event["AssistantDelta"] == "Hello." {
+            saw_answer = true;
+        }
+    }
+    assert!(saw_thinking);
+    assert!(saw_answer);
     server.finish(1);
 }
 

@@ -358,7 +358,7 @@ pub trait ModelEventSink {
 }
 
 /// Generates a complete assistant turn from an append-only conversation.
-pub trait ConversationModel {
+pub trait ConversationModel: Send {
     /// Produces one assistant message using the supplied prompt and tools.
     ///
     /// # Errors

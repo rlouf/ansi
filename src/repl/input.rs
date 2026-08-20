@@ -78,6 +78,8 @@ pub enum MagicCommand {
     History,
     /// Displays a numbered turn.
     Show(u64),
+    /// Displays complete captured command output for a numbered turn.
+    Output(u64),
     /// Requests a session fork from a numbered turn.
     Fork(u64),
     /// Lists known sessions.
@@ -193,6 +195,7 @@ fn parse_magic(command: &str) -> Result<MagicCommand, ParseReplInputError> {
         "help" => no_arguments(name, &arguments, MagicCommand::Help),
         "history" => no_arguments(name, &arguments, MagicCommand::History),
         "show" => turn_argument(name, &arguments, MagicCommand::Show),
+        "output" => turn_argument(name, &arguments, MagicCommand::Output),
         "fork" => turn_argument(name, &arguments, MagicCommand::Fork),
         "sessions" => no_arguments(name, &arguments, MagicCommand::Sessions),
         "switch" => session_argument(name, &arguments),

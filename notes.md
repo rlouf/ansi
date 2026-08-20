@@ -64,6 +64,45 @@ stdout and stderr for model and `!!` actions are bounded and collected
 concurrently, but are displayed after completion. Human `!` subprocess output
 is live because it inherits the terminal.
 
+## Session monitoring
+
+The default transcript is a compact projection of authoritative session state,
+not a dump of every captured byte. It should answer whether the agent is still
+working, what it is doing, whether an action succeeded, and whether the user
+needs to intervene:
+
+```text
+12 | Fix the parser tests
+
+   ◌ thinking · 7s
+
+   $ cargo test
+     failed · exit 101 · 14s · 186 lines captured
+     error: 2 tests failed
+
+   > edited src/parser.rs
+
+   I fixed the boundary condition.
+```
+
+Model and action lifecycle updates are transient terminal state. They are
+replaced as execution advances instead of accumulating as transcript lines.
+The runtime emits an activity event when work starts, updates its elapsed time
+once per second while the provider or subprocess is blocked, and emits a final
+activity event before the next durable event. `--json` exposes the same
+`Activity`, `ActivityFinished`, and `CommandResult` channel without terminal
+cursor control.
+Completed command results are durable but compact: small output is shown in
+full, successful large output keeps its final meaningful line, and failed
+large output keeps a bounded stderr tail with stdout as a fallback. The
+summarizer is deterministic and never invokes a model.
+
+Complete bounded stdout and stderr remain in `CommandFinished`, the semantic
+trajectory, model context, and persisted session deltas. `%output N` retrieves
+that evidence for turn `N`; `%show N` retains the compact monitoring view.
+Redirected stdout remains final-answer-only, while `--json` exposes structured
+model activity and command outcomes for external monitors.
+
 Redirected stdin is consumed in full as one payload. A positional prompt and
 stdin are combined as instruction plus context. Non-TTY stdout contains only
 the final answer, diagnostics go to stderr, and `--json` emits structured
@@ -195,8 +234,9 @@ conversation prefixes without copying message payloads into trace cursors.
 `provider/model.rs` implements synchronous OpenAI-compatible Chat Completions
 requests and streaming SSE responses. It supports bearer tokens, optional
 reasoning effort, bounded responses, usage and timing metadata, fragmented tool
-calls, cancellation, and retry classification. The repository does not yet
-include a Responses API or a second provider adapter.
+calls, cancellation, and retry classification. `provider/codex.rs` reuses
+Codex CLI OAuth credentials and implements the ChatGPT Codex Responses stream,
+including durable replay of opaque response items.
 
 ## What is complete
 
@@ -227,8 +267,7 @@ include a Responses API or a second provider adapter.
    subprocess output does not stream incrementally.
 5. Session payloads are delta encoded, but there is no content-addressed object
    store or garbage collection.
-6. There is one provider adapter and no Responses API adapter, scheduler, TUI,
-   or multi-agent runtime.
+6. There is no scheduler, TUI, or multi-agent runtime.
 7. Bash is not sandboxed and has the operating-system authority of `ansi`.
 8. One-line `!cd` and `!export` affect only their child process. Use the `!`
    subshell for a sequence that needs persistent shell-local state.

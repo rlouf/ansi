@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
+use std::thread;
+use std::time::Duration;
 
 use ansi::Harness;
 use ansi::provider::conversation::{AssistantMessage, Conversation, ConversationMessage, ToolCall};
@@ -8,8 +10,8 @@ use ansi::provider::model::{
     ModelToolDefinition,
 };
 use ansi::repl::{
-    AnsiAgentBackend, BackendAction, MagicCommand, ReplBackend, ReplInput, ReplOutput,
-    UserShellCommand,
+    ActivityKind, AnsiAgentBackend, BackendAction, CommandOutcome, MagicCommand, ReplActivity,
+    ReplBackend, ReplInput, ReplOutput, UserShellCommand,
 };
 use ansi::runtime::agent::UserActionTrace;
 use ansi::runtime::agent::UserShellInvocation;
@@ -21,6 +23,7 @@ use tempfile::TempDir;
 struct ScriptedModel {
     output: VecDeque<ConversationModelOutput>,
     stream: bool,
+    delay: Duration,
 }
 
 impl ScriptedModel {
@@ -36,6 +39,7 @@ impl ScriptedModel {
         Self {
             output,
             stream: false,
+            delay: Duration::ZERO,
         }
     }
 
@@ -45,7 +49,16 @@ impl ScriptedModel {
         model
     }
 
+    fn delayed(message: AssistantMessage, delay: Duration) -> Self {
+        let mut model = Self::new(vec![message]);
+        model.delay = delay;
+        model
+    }
+
     fn next(&mut self) -> Result<ConversationModelOutput, ModelError> {
+        if !self.delay.is_zero() {
+            thread::sleep(self.delay);
+        }
         let Some(output) = self.output.pop_front() else {
             return Err(ModelError::InvalidResponse {
                 message: "script exhausted".to_owned(),
@@ -101,6 +114,25 @@ fn agent(
     session.into_interactive_agent(model)
 }
 
+fn durable_output(output: &[ReplOutput]) -> Vec<ReplOutput> {
+    let mut durable = Vec::new();
+    for event in output {
+        match event {
+            ReplOutput::Activity(_activity) | ReplOutput::ActivityFinished(_activity) => {}
+            ReplOutput::AssistantText(_)
+            | ReplOutput::AssistantDelta(_)
+            | ReplOutput::ShellCommand(_)
+            | ReplOutput::CommandOutput(_)
+            | ReplOutput::CommandResult(_)
+            | ReplOutput::FileEdited(_)
+            | ReplOutput::Status(_)
+            | ReplOutput::Notice(_)
+            | ReplOutput::Error(_) => durable.push(event.clone()),
+        }
+    }
+    durable
+}
+
 #[test]
 fn backend_preserves_the_agent_across_user_prompts() {
     let root = TempDir::new().unwrap();
@@ -128,7 +160,7 @@ fn backend_preserves_the_agent_across_user_prompts() {
         BackendAction::Continue
     );
     assert_eq!(
-        output,
+        durable_output(&output),
         vec![
             ReplOutput::AssistantText("First.".to_owned()),
             ReplOutput::AssistantText("Second.".to_owned()),
@@ -160,14 +192,18 @@ fn backend_renders_capability_activity_before_the_terminal_message() {
         })
         .unwrap();
 
+    let output = durable_output(&output);
     assert_eq!(
-        output,
-        vec![
-            ReplOutput::ShellCommand("printf hello".to_owned()),
-            ReplOutput::CommandOutput("hello".to_owned()),
-            ReplOutput::AssistantText("Done.".to_owned()),
-        ]
+        output[0],
+        ReplOutput::ShellCommand("printf hello".to_owned())
     );
+    let ReplOutput::CommandResult(result) = &output[1] else {
+        panic!("the command should produce one compact result");
+    };
+    assert_eq!(result.outcome, CommandOutcome::Succeeded);
+    assert_eq!(result.captured_lines, 1);
+    assert_eq!(result.excerpt, vec![String::from("hello")]);
+    assert_eq!(output[2], ReplOutput::AssistantText("Done.".to_owned()));
 }
 
 #[test]
@@ -303,9 +339,146 @@ fn backend_does_not_duplicate_genuinely_streamed_text() {
         .unwrap();
 
     assert_eq!(
-        output,
+        durable_output(&output),
         vec![ReplOutput::AssistantDelta("streamed".to_owned())]
     );
+}
+
+#[test]
+fn elapsed_thinking_updates_arrive_while_the_model_is_blocked() {
+    let root = TempDir::new().unwrap();
+    let model =
+        ScriptedModel::delayed(AssistantMessage::text("done"), Duration::from_millis(1_100));
+    let mut backend = backend(&root, model);
+    let mut output = Vec::new();
+
+    backend
+        .submit(ReplInput::Text("wait".to_owned()), &mut |event| {
+            output.push(event)
+        })
+        .unwrap();
+
+    let mut saw_start = false;
+    let mut saw_elapsed = false;
+    let mut saw_finished = false;
+    for event in &output {
+        if let ReplOutput::Activity(ReplActivity {
+            kind: ActivityKind::Thinking { attempt: 1 },
+            elapsed_millis: 0,
+        }) = event
+        {
+            saw_start = true;
+        }
+        if let ReplOutput::Activity(ReplActivity {
+            kind: ActivityKind::Thinking { attempt: 1 },
+            elapsed_millis,
+        }) = event
+            && *elapsed_millis >= 1_000
+        {
+            saw_elapsed = true;
+        }
+        if let ReplOutput::ActivityFinished(ReplActivity {
+            kind: ActivityKind::Thinking { attempt: 1 },
+            elapsed_millis,
+        }) = event
+            && *elapsed_millis >= 1_000
+        {
+            saw_finished = true;
+        }
+    }
+    assert!(saw_start);
+    assert!(saw_elapsed);
+    assert!(saw_finished);
+}
+
+#[test]
+fn elapsed_running_updates_arrive_while_bash_is_blocked() {
+    let root = TempDir::new().unwrap();
+    let model = ScriptedModel::new(Vec::new());
+    let mut backend = backend(&root, model);
+    let mut output = Vec::new();
+
+    backend
+        .submit(
+            ReplInput::Shell(UserShellCommand::Captured(
+                "sleep 1.1; printf done".to_owned(),
+            )),
+            &mut |event| output.push(event),
+        )
+        .unwrap();
+
+    let mut saw_elapsed = false;
+    for event in &output {
+        if let ReplOutput::Activity(ReplActivity {
+            kind: ActivityKind::Running,
+            elapsed_millis,
+        }) = event
+            && *elapsed_millis >= 1_000
+        {
+            saw_elapsed = true;
+        }
+    }
+    assert!(saw_elapsed);
+    let output = durable_output(&output);
+    let ReplOutput::CommandResult(result) = &output[1] else {
+        panic!("the command should produce one compact result");
+    };
+    assert!(result.duration_millis >= 1_000);
+}
+
+#[test]
+fn failed_output_is_compact_but_remains_available_for_inspection() {
+    let root = TempDir::new().unwrap();
+    let model = ScriptedModel::new(Vec::new());
+    let mut backend = backend(&root, model);
+    let command = concat!(
+        "printf 'out1\\nout2\\nout3\\nout4\\nout5\\nout6\\n'; ",
+        "printf 'err1\\nerr2\\nerr3\\nerr4\\nerr5\\nerr6\\n' >&2; exit 2"
+    );
+    let mut output = Vec::new();
+
+    backend
+        .submit(
+            ReplInput::Shell(UserShellCommand::Captured(command.to_owned())),
+            &mut |event| output.push(event),
+        )
+        .unwrap();
+
+    let compact = durable_output(&output);
+    let ReplOutput::CommandResult(result) = &compact[1] else {
+        panic!("the command should produce one compact result");
+    };
+    assert_eq!(result.outcome, CommandOutcome::Failed);
+    assert_eq!(result.exit_code, Some(2));
+    assert_eq!(result.captured_lines, 12);
+    assert_eq!(
+        result.excerpt,
+        vec![
+            String::from("err2"),
+            String::from("err3"),
+            String::from("err4"),
+            String::from("err5"),
+            String::from("err6"),
+        ]
+    );
+    let [ConversationMessage::User(context)] = backend.agent().conversation().messages() else {
+        panic!("captured output should enter one user context message");
+    };
+    assert!(context.content().contains("out1"));
+    assert!(context.content().contains("err1"));
+
+    let mut output = Vec::new();
+    backend
+        .submit(ReplInput::Magic(MagicCommand::Output(1)), &mut |event| {
+            output.push(event)
+        })
+        .unwrap();
+    let [ReplOutput::Notice(output)] = output.as_slice() else {
+        panic!("full output should render as one inspection notice");
+    };
+    assert!(output.contains("out1"));
+    assert!(output.contains("err1"));
+    assert!(output.contains("failed · exit 2"));
 }
 
 #[test]
@@ -494,7 +667,10 @@ fn explicit_session_store_restores_history_and_conversation() {
             output.push(event)
         })
         .unwrap();
-    assert_eq!(output, vec![ReplOutput::AssistantText("second".to_owned())]);
+    assert_eq!(
+        durable_output(&output),
+        vec![ReplOutput::AssistantText("second".to_owned())]
+    );
 }
 
 #[test]
@@ -584,7 +760,7 @@ fn turn_limit_returns_to_a_state_that_accepts_another_prompt() {
         .unwrap();
 
     assert_eq!(
-        output,
+        durable_output(&output),
         vec![ReplOutput::AssistantText("Recovered.".to_owned())]
     );
 }

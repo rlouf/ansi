@@ -221,7 +221,7 @@ impl From<std::io::Error> for CapabilitySetupError {
 }
 
 /// Executes canonical invocations for one provider during one session.
-pub trait CapabilityExecutor {
+pub trait CapabilityExecutor: Send {
     /// Executes one invocation whose identity belongs to this executor.
     fn execute(&mut self, invocation: CapabilityInvocation) -> CapabilityOutcome;
 }
