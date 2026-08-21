@@ -189,6 +189,11 @@ impl StoredObject {
         &self.schema
     }
 
+    #[cfg(test)]
+    pub(crate) fn links(&self) -> &[ObjectId] {
+        &self.links
+    }
+
     pub(crate) fn new_cbor<T: Serialize>(
         kind: impl Into<String>,
         schema: impl Into<String>,

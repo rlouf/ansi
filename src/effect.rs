@@ -123,14 +123,14 @@ impl EffectEvent {
                 id,
                 target: _target,
                 retry_policy: _retry_policy,
-            }
-            | Self::Started { id }
-            | Self::Completed {
+            } => id,
+            Self::Started { id } => id,
+            Self::Completed {
                 id,
                 outcome: _outcome,
-            }
-            | Self::Failed { id, error: _error }
-            | Self::Ambiguous { id } => id,
+            } => id,
+            Self::Failed { id, error: _error } => id,
+            Self::Ambiguous { id } => id,
         }
     }
 }

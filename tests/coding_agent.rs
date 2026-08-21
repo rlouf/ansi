@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 
 use ansi::effect::{EffectEvent, EffectOutcome, EffectTarget, RetryPolicy};
 use ansi::provider::conversation::{
-    AssistantMessage, Conversation, ConversationCursor, ConversationMessage, ToolCall,
+    AssistantMessage, ConversationCursor, ConversationMessage, ToolCall,
 };
 use ansi::provider::model::{
     CancellationToken, ConversationModel, ConversationModelOutput, ModelError, ModelEventSink,
@@ -44,34 +44,11 @@ impl CodingAgentEventSink for RejectStartedEffect {
     fn emit(&mut self, _event: CodingAgentEvent) {}
 
     fn checkpoint(&mut self, event: &SessionEvent) -> Result<(), String> {
-        match event {
-            SessionEvent::EffectRecorded(EffectEvent::Started { id: _id }) => {
-                Err("checkpoint unavailable".to_owned())
-            }
-            SessionEvent::ModelInvocationPrepared(_invocation)
-            | SessionEvent::EffectRecorded(EffectEvent::Planned {
-                id: _id,
-                target: _target,
-                retry_policy: _retry_policy,
-            })
-            | SessionEvent::EffectRecorded(EffectEvent::Completed {
-                id: _id,
-                outcome: _outcome,
-            })
-            | SessionEvent::EffectRecorded(EffectEvent::Failed {
-                id: _id,
-                error: _error,
-            })
-            | SessionEvent::EffectRecorded(EffectEvent::Ambiguous { id: _id })
-            | SessionEvent::ModelInvocationFailed(_failure)
-            | SessionEvent::MessageAppended(_message)
-            | SessionEvent::KnowledgeObserved(_observation)
-            | SessionEvent::TraceAppended(_trace)
-            | SessionEvent::TurnRecorded(_turn)
-            | SessionEvent::UserActionRecorded(_action)
-            | SessionEvent::TurnStarted(_turn)
-            | SessionEvent::StateChanged(_state) => Ok(()),
+        if let SessionEvent::EffectRecorded(EffectEvent::Started { id }) = event {
+            let _ = id;
+            return Err("checkpoint unavailable".to_owned());
         }
+        Ok(())
     }
 }
 
@@ -174,6 +151,51 @@ fn terminal_response_accepts_a_follow_up_in_the_same_conversation() {
     );
     assert_eq!(agent.state(), AgentState::AwaitingUser);
     assert_eq!(agent.conversation().messages().len(), 4);
+}
+
+#[test]
+fn context_compaction_preserves_history_and_changes_only_model_input() {
+    let workspace = TempDir::new().unwrap();
+    let mut agent = agent(
+        &workspace,
+        vec![
+            output(AssistantMessage::text("First answer.")),
+            output(AssistantMessage::text("Second answer.")),
+        ],
+    );
+
+    agent.step().unwrap();
+    let canonical = agent.conversation().clone();
+    agent
+        .compact_context(
+            "Earlier: the first answer was accepted.",
+            "test-summary",
+            "v1",
+        )
+        .unwrap();
+
+    assert_eq!(agent.conversation(), &canonical);
+    assert_eq!(agent.model_conversation().messages().len(), 1);
+    assert_eq!(agent.context_transforms().len(), 1);
+    assert_eq!(agent.context_transforms()[0].source(), &canonical);
+
+    agent.submit_user("Continue.").unwrap();
+    agent.step().unwrap();
+    let request = &agent.model_invocations()[1].request;
+    assert_eq!(request.conversation().messages().len(), 2);
+    let ConversationMessage::User(summary) = &request.conversation().messages()[0] else {
+        panic!("compacted request should start with the summary");
+    };
+    assert_eq!(summary.content(), "Earlier: the first answer was accepted.");
+    assert_eq!(agent.conversation().messages().len(), 4);
+
+    let mut replayed = crate::agent(&workspace, Vec::new());
+    replayed
+        .apply_session_events(agent.session_events())
+        .unwrap();
+    assert_eq!(replayed.conversation(), agent.conversation());
+    assert_eq!(replayed.model_conversation(), agent.model_conversation());
+    assert_eq!(replayed.context_transforms(), agent.context_transforms());
 }
 
 fn known_file(
@@ -302,56 +324,59 @@ fn bash_observation_rescans_files_created_during_the_call() {
     for event in agent.session_events() {
         match event {
             ansi::runtime::session::SessionEvent::EffectRecorded(EffectEvent::Planned {
-                id: _id,
-                target: _target,
-                retry_policy: _retry_policy,
-            })
-            | ansi::runtime::session::SessionEvent::EffectRecorded(EffectEvent::Started {
-                id: _id,
-            }) => interrupted.push(event.clone()),
-            ansi::runtime::session::SessionEvent::EffectRecorded(EffectEvent::Completed {
-                id: _id,
-                outcome: _outcome,
-            })
-            | ansi::runtime::session::SessionEvent::EffectRecorded(EffectEvent::Failed {
-                id: _id,
-                error: _error,
-            })
-            | ansi::runtime::session::SessionEvent::EffectRecorded(EffectEvent::Ambiguous {
-                id: _id,
-            })
-            | ansi::runtime::session::SessionEvent::ModelInvocationPrepared(_)
-            | ansi::runtime::session::SessionEvent::ModelInvocationFailed(_)
-            | ansi::runtime::session::SessionEvent::MessageAppended(_)
-            | ansi::runtime::session::SessionEvent::KnowledgeObserved(_)
-            | ansi::runtime::session::SessionEvent::TraceAppended(_)
-            | ansi::runtime::session::SessionEvent::TurnRecorded(_)
-            | ansi::runtime::session::SessionEvent::UserActionRecorded(_)
-            | ansi::runtime::session::SessionEvent::TurnStarted(_)
-            | ansi::runtime::session::SessionEvent::StateChanged(_) => {}
+                id,
+                target,
+                retry_policy,
+            }) => {
+                let _ = (id, target, retry_policy);
+                interrupted.push(event.clone());
+            }
+            ansi::runtime::session::SessionEvent::EffectRecorded(EffectEvent::Started { id }) => {
+                let _ = id;
+                interrupted.push(event.clone());
+            }
+            ansi::runtime::session::SessionEvent::EffectRecorded(terminal) => {
+                let _ = terminal;
+            }
+            ansi::runtime::session::SessionEvent::ModelInvocationPrepared(invocation) => {
+                let _ = invocation;
+            }
+            ansi::runtime::session::SessionEvent::ModelInvocationFailed(failure) => {
+                let _ = failure;
+            }
+            ansi::runtime::session::SessionEvent::ContextTransformed(transform) => {
+                let _ = transform;
+            }
+            ansi::runtime::session::SessionEvent::MessageAppended(message) => {
+                let _ = message;
+            }
+            ansi::runtime::session::SessionEvent::KnowledgeObserved(observation) => {
+                let _ = observation;
+            }
+            ansi::runtime::session::SessionEvent::TraceAppended(trace) => {
+                let _ = trace;
+            }
+            ansi::runtime::session::SessionEvent::TurnRecorded(turn) => {
+                let _ = turn;
+            }
+            ansi::runtime::session::SessionEvent::UserActionRecorded(action) => {
+                let _ = action;
+            }
+            ansi::runtime::session::SessionEvent::TurnStarted(turn) => {
+                let _ = turn;
+            }
+            ansi::runtime::session::SessionEvent::StateChanged(state) => {
+                let _ = state;
+            }
         }
     }
     let mut recovered = crate::agent(&workspace, Vec::new());
     recovered.apply_session_events(&interrupted).unwrap();
     recovered.recover_interrupted_effects();
-    assert!(match recovered.effect_events().last() {
-        Some(EffectEvent::Ambiguous { id: ambiguous }) => ambiguous == id,
-        Some(EffectEvent::Planned {
-            id: _id,
-            target: _target,
-            retry_policy: _retry_policy,
-        })
-        | Some(EffectEvent::Started { id: _id })
-        | Some(EffectEvent::Completed {
-            id: _id,
-            outcome: _outcome,
-        })
-        | Some(EffectEvent::Failed {
-            id: _id,
-            error: _error,
-        })
-        | None => false,
-    });
+    let Some(EffectEvent::Ambiguous { id: ambiguous }) = recovered.effect_events().last() else {
+        panic!("interrupted effect should become ambiguous");
+    };
+    assert_eq!(ambiguous, id);
 }
 
 #[test]

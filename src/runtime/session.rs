@@ -8,6 +8,7 @@ use crate::semantic::knowledge::KnowledgeState;
 use crate::semantic::observation::Observation;
 
 use super::agent::{AgentState, CodingTraceEvent, UserActionTrace};
+use super::context::ContextTransform;
 use super::trajectory::{ModelInvocation, ModelInvocationFailure, Trajectory, TurnTrace};
 
 /// One durable fact in agent-session order.
@@ -23,6 +24,8 @@ pub enum SessionEvent {
     ModelInvocationFailed(ModelInvocationFailure),
     /// Records one fact in an external effect lifecycle.
     EffectRecorded(EffectEvent),
+    /// Replaces only the model-visible context and retains its exact source.
+    ContextTransformed(ContextTransform),
     /// Appends one protocol-checked conversation message.
     MessageAppended(ConversationMessage),
     /// Applies one authoritative observation to semantic knowledge.
@@ -43,6 +46,7 @@ pub enum SessionEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionProjection {
     conversation: Conversation,
+    model_conversation: Conversation,
     knowledge: KnowledgeState,
     trace: Vec<CodingTraceEvent>,
     trajectory: Trajectory,
@@ -52,6 +56,7 @@ pub struct SessionProjection {
     invocations: Vec<ModelInvocation>,
     invocation_failures: Vec<ModelInvocationFailure>,
     effect_events: Vec<EffectEvent>,
+    context_transforms: Vec<ContextTransform>,
 }
 
 impl SessionProjection {
@@ -67,6 +72,7 @@ impl SessionProjection {
         state: AgentState,
     ) -> Self {
         Self {
+            model_conversation: conversation.clone(),
             conversation,
             knowledge,
             trace,
@@ -77,6 +83,7 @@ impl SessionProjection {
             invocations: Vec::new(),
             invocation_failures: Vec::new(),
             effect_events: Vec::new(),
+            context_transforms: Vec::new(),
         }
     }
 
@@ -114,15 +121,28 @@ impl SessionProjection {
                 self.effect_events.push(event.clone());
                 Ok(())
             }
-            SessionEvent::MessageAppended(message) => match message {
-                ConversationMessage::User(message) => self.conversation.push_user(message.clone()),
-                ConversationMessage::Assistant(message) => {
-                    self.conversation.push_assistant(message.clone())
+            SessionEvent::ContextTransformed(transform) => {
+                let expected = self.model_conversation.cursor();
+                let actual = transform.source().cursor();
+                if expected != actual {
+                    return Err(ConversationError::ContextTransformSourceMismatch {
+                        expected: expected.chain_digest().to_owned(),
+                        actual: actual.chain_digest().to_owned(),
+                    });
                 }
-                ConversationMessage::ToolResult(message) => {
-                    self.conversation.push_tool_result(message.clone())
-                }
-            },
+                self.model_conversation = transform.replacement().clone();
+                self.context_transforms.push(transform.clone());
+                Ok(())
+            }
+            SessionEvent::MessageAppended(message) => {
+                let mut conversation = self.conversation.clone();
+                let mut model_conversation = self.model_conversation.clone();
+                append_message(&mut conversation, message)?;
+                append_message(&mut model_conversation, message)?;
+                self.conversation = conversation;
+                self.model_conversation = model_conversation;
+                Ok(())
+            }
             SessionEvent::KnowledgeObserved(observation) => {
                 self.knowledge.apply(observation);
                 Ok(())
@@ -154,6 +174,12 @@ impl SessionProjection {
     #[must_use]
     pub const fn conversation(&self) -> &Conversation {
         &self.conversation
+    }
+
+    /// Returns the transformed conversation supplied to the next model attempt.
+    #[must_use]
+    pub const fn model_conversation(&self) -> &Conversation {
+        &self.model_conversation
     }
 
     /// Returns the projected semantic knowledge.
@@ -210,6 +236,12 @@ impl SessionProjection {
         &self.effect_events
     }
 
+    /// Returns model-context replacements in application order.
+    #[must_use]
+    pub fn context_transforms(&self) -> &[ContextTransform] {
+        &self.context_transforms
+    }
+
     /// Returns effects that started without a terminal fact.
     #[must_use]
     pub fn interrupted_effects(&self) -> Vec<EffectId> {
@@ -229,9 +261,13 @@ impl SessionProjection {
                 EffectEvent::Completed {
                     id,
                     outcome: _outcome,
+                } => {
+                    started.insert(id.clone(), false);
                 }
-                | EffectEvent::Failed { id, error: _error }
-                | EffectEvent::Ambiguous { id } => {
+                EffectEvent::Failed { id, error: _error } => {
+                    started.insert(id.clone(), false);
+                }
+                EffectEvent::Ambiguous { id } => {
                     started.insert(id.clone(), false);
                 }
             }
@@ -243,6 +279,17 @@ impl SessionProjection {
             }
         }
         interrupted
+    }
+}
+
+fn append_message(
+    conversation: &mut Conversation,
+    message: &ConversationMessage,
+) -> Result<(), ConversationError> {
+    match message {
+        ConversationMessage::User(message) => conversation.push_user(message.clone()),
+        ConversationMessage::Assistant(message) => conversation.push_assistant(message.clone()),
+        ConversationMessage::ToolResult(message) => conversation.push_tool_result(message.clone()),
     }
 }
 

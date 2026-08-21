@@ -27,6 +27,21 @@ impl InvocationId {
     }
 }
 
+/// Holds the provider-neutral basis used to prepare one model attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInvocationBasis {
+    /// Commits to the exact model-visible conversation prefix.
+    pub conversation: ConversationCursor,
+    /// Stores the workspace revision used to derive authorization.
+    pub workspace_revision: Option<WorkspaceRevision>,
+    /// Stores the exact semantic authorization domain.
+    pub action_domain: ActionDomain,
+    /// Stores the exact provider-visible tool definitions.
+    pub surface: Vec<ModelToolDefinition>,
+    /// Stores the selected generation-constraint mode.
+    pub schema_mode: SchemaConstraintMode,
+}
+
 /// Records everything that determined one provider request before dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelInvocation {
@@ -55,18 +70,14 @@ impl ModelInvocation {
     pub fn new(
         turn: usize,
         attempt: usize,
-        conversation: ConversationCursor,
-        workspace_revision: Option<WorkspaceRevision>,
-        action_domain: ActionDomain,
-        surface: Vec<ModelToolDefinition>,
-        schema_mode: SchemaConstraintMode,
+        basis: ModelInvocationBasis,
         request: ProviderRequest,
     ) -> Self {
         let mut hasher = blake3::Hasher::new_derive_key(INVOCATION_ID_DOMAIN);
         hasher.update(&turn.to_le_bytes());
         hasher.update(&attempt.to_le_bytes());
-        hasher.update(conversation.chain_digest().as_bytes());
-        if let Some(revision) = &workspace_revision {
+        hasher.update(basis.conversation.chain_digest().as_bytes());
+        if let Some(revision) = &basis.workspace_revision {
             hasher.update(revision.as_str().as_bytes());
         }
         hasher.update(request.payload_hash().as_bytes());
@@ -75,11 +86,11 @@ impl ModelInvocation {
             id,
             turn,
             attempt,
-            conversation,
-            workspace_revision,
-            action_domain,
-            surface,
-            schema_mode,
+            conversation: basis.conversation,
+            workspace_revision: basis.workspace_revision,
+            action_domain: basis.action_domain,
+            surface: basis.surface,
+            schema_mode: basis.schema_mode,
             request,
         }
     }

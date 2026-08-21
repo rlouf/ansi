@@ -13,6 +13,7 @@ use crate::effect::EffectEvent;
 use crate::provider::conversation::ConversationMessage;
 use crate::provider::model::{ModelRequestMetadata, ModelTiming, ModelToolDefinition, ModelUsage};
 use crate::runtime::agent::{AgentState, UserActionTrace, UserShellInvocation};
+use crate::runtime::context::ContextTransform;
 use crate::runtime::session::SessionEvent;
 use crate::runtime::trajectory::{InvocationId, ModelInvocation, TurnTrace};
 use crate::semantic::domain::ActionDomain;
@@ -146,6 +147,7 @@ enum JournalEventManifest {
     ModelInvocationPrepared(ObjectId),
     ModelInvocationFailed(ObjectId),
     EffectRecorded(ObjectId),
+    ContextTransformed(ObjectId),
     MessageAppended(ObjectId),
     KnowledgeObserved(ObjectId),
     TraceAppended(ObjectId),
@@ -199,7 +201,6 @@ struct TurnArtifacts {
     trace: TurnTrace,
     id: ObjectId,
     action_domain: ObjectId,
-    surface: Vec<ObjectId>,
     executions: Vec<ExecutionArtifacts>,
 }
 
@@ -458,11 +459,7 @@ impl ContentSessionStore {
         Ok(log)
     }
 
-    pub(crate) fn persist(
-        &mut self,
-        log: &SessionLog,
-        system_prompt: &str,
-    ) -> Result<(), ReplBackendError> {
+    pub(crate) fn persist(&mut self, log: &SessionLog) -> Result<(), ReplBackendError> {
         if log.event_offset > self.event_ids.len() {
             return Err(session_error("session log cannot discard persisted events"));
         }
@@ -524,13 +521,7 @@ impl ContentSessionStore {
                             "completed turn has no prepared model invocation",
                         ));
                     };
-                    put_prompt_provenance(
-                        &transaction,
-                        system_prompt,
-                        &conversation,
-                        turn,
-                        invocation,
-                    )?;
+                    put_prompt_provenance(&transaction, &conversation, turn, invocation)?;
                 }
                 links.push(artifacts.id.clone());
                 journal.push(artifacts.id);
@@ -663,26 +654,43 @@ impl ContentSessionStore {
                     EffectEvent::Completed {
                         id: _id,
                         outcome: _outcome,
-                    }
-                    | EffectEvent::Failed {
+                    } => "2-terminal",
+                    EffectEvent::Failed {
                         id: _id,
                         error: _error,
-                    }
-                    | EffectEvent::Ambiguous { id: _id } => "2-terminal",
+                    } => "2-terminal",
+                    EffectEvent::Ambiguous { id: _id } => "2-terminal",
                 };
                 (
                     format!("1-effect/{}/{stage}", event.id().as_str()),
                     put_effect_checkpoint(&mut self.store, event)?,
                 )
             }
-            SessionEvent::ModelInvocationFailed(_failure)
-            | SessionEvent::MessageAppended(_message)
-            | SessionEvent::KnowledgeObserved(_observation)
-            | SessionEvent::TraceAppended(_trace)
-            | SessionEvent::TurnRecorded(_turn)
-            | SessionEvent::UserActionRecorded(_action)
-            | SessionEvent::TurnStarted(_turn)
-            | SessionEvent::StateChanged(_state) => {
+            SessionEvent::ModelInvocationFailed(_failure) => {
+                return Err(session_error("event is not a runtime checkpoint"));
+            }
+            SessionEvent::ContextTransformed(_transform) => {
+                return Err(session_error("event is not a runtime checkpoint"));
+            }
+            SessionEvent::MessageAppended(_message) => {
+                return Err(session_error("event is not a runtime checkpoint"));
+            }
+            SessionEvent::KnowledgeObserved(_observation) => {
+                return Err(session_error("event is not a runtime checkpoint"));
+            }
+            SessionEvent::TraceAppended(_trace) => {
+                return Err(session_error("event is not a runtime checkpoint"));
+            }
+            SessionEvent::TurnRecorded(_turn) => {
+                return Err(session_error("event is not a runtime checkpoint"));
+            }
+            SessionEvent::UserActionRecorded(_action) => {
+                return Err(session_error("event is not a runtime checkpoint"));
+            }
+            SessionEvent::TurnStarted(_turn) => {
+                return Err(session_error("event is not a runtime checkpoint"));
+            }
+            SessionEvent::StateChanged(_state) => {
                 return Err(session_error("event is not a runtime checkpoint"));
             }
         };
@@ -1481,6 +1489,16 @@ fn put_journal_event(
                 None,
             )
         }
+        SessionEvent::ContextTransformed(transform) => {
+            let id = put_context_transform(transaction, transform)?;
+            (
+                JournalEventManifest::ContextTransformed(id.clone()),
+                vec![id],
+                None,
+                None,
+                None,
+            )
+        }
         SessionEvent::MessageAppended(message) => {
             let id = put_typed(
                 transaction,
@@ -1609,6 +1627,14 @@ fn get_journal_events(
                 "ansi.effect_event",
                 "ansi.effect_event.v1",
             )?),
+            JournalEventManifest::ContextTransformed(transform) => {
+                SessionEvent::ContextTransformed(get_typed(
+                    store,
+                    &transform,
+                    "ansi.context_transform",
+                    "ansi.context_transform.v1",
+                )?)
+            }
             JournalEventManifest::MessageAppended(message) => {
                 let value = get_typed(
                     store,
@@ -1675,12 +1701,35 @@ fn put_model_invocation(
         invocation.request.payload(),
         Vec::new(),
     )?;
+    let system = put_typed(
+        transaction,
+        "ansi.system_prompt",
+        "ansi.system_prompt.v1",
+        &invocation.request.system_prompt(),
+        Vec::new(),
+    )?;
+    let conversation = put_conversation_prefix(transaction, invocation.request.conversation())?;
+    let options = put_typed(
+        transaction,
+        "ansi.model_request_options",
+        "ansi.model_request_options.v1",
+        invocation.request.metadata().options(),
+        Vec::new(),
+    )?;
+    let request_surface = put_values(
+        transaction,
+        invocation.request.tools(),
+        "ansi.model_tool_definition",
+        "ansi.model_tool_definition.v1",
+    )?;
+    let mut request_links = vec![system, conversation, options, payload];
+    request_links.extend(request_surface);
     let request = put_typed(
         transaction,
         "ansi.provider_request",
         "ansi.provider_request.v1",
         &invocation.request,
-        vec![payload],
+        request_links,
     )?;
     let mut links = vec![action_domain, request];
     links.extend(surface);
@@ -1690,6 +1739,40 @@ fn put_model_invocation(
         "ansi.model_invocation.v1",
         invocation,
         links,
+    )
+}
+
+fn put_context_transform(
+    transaction: &StoreTransaction<'_>,
+    transform: &ContextTransform,
+) -> Result<ObjectId, ReplBackendError> {
+    let source = put_conversation_prefix(transaction, transform.source())?;
+    let replacement = put_conversation_prefix(transaction, transform.replacement())?;
+    put_typed(
+        transaction,
+        "ansi.context_transform",
+        "ansi.context_transform.v1",
+        transform,
+        vec![source, replacement],
+    )
+}
+
+fn put_conversation_prefix(
+    transaction: &StoreTransaction<'_>,
+    conversation: &crate::provider::conversation::Conversation,
+) -> Result<ObjectId, ReplBackendError> {
+    let messages = put_values(
+        transaction,
+        conversation.messages(),
+        "ansi.conversation_message",
+        "ansi.conversation_message.v1",
+    )?;
+    put_typed(
+        transaction,
+        "ansi.conversation_prefix",
+        "ansi.conversation_prefix.v1",
+        &conversation.cursor(),
+        messages,
     )
 }
 
@@ -1797,7 +1880,6 @@ fn put_turn(
         trace: trace.clone(),
         id,
         action_domain,
-        surface,
         executions,
     })
 }
@@ -1976,44 +2058,48 @@ fn get_user_actions(
 
 fn put_prompt_provenance(
     transaction: &StoreTransaction<'_>,
-    system_prompt: &str,
     conversation: &[ObjectId],
     turn: &TurnArtifacts,
     invocation: &ObjectId,
 ) -> Result<(), ReplBackendError> {
+    let invocation_value = get_typed_from_transaction::<ModelInvocation>(
+        transaction,
+        invocation,
+        "ansi.model_invocation",
+        "ansi.model_invocation.v1",
+    )?;
+    if invocation_value.conversation != turn.trace.conversation {
+        return Err(session_error(
+            "completed turn conversation does not match its invocation",
+        ));
+    }
     let system = put_typed(
         transaction,
         "ansi.system_prompt",
         "ansi.system_prompt.v1",
-        &system_prompt,
+        &invocation_value.request.system_prompt(),
         Vec::new(),
     )?;
-    let message_count = turn.trace.conversation.message_count();
-    if message_count > conversation.len() {
-        return Err(session_error(
-            "turn conversation prefix exceeds session history",
-        ));
-    }
-    let prefix_messages = conversation[..message_count].to_vec();
-    let prefix = put_typed(
+    let prefix = put_conversation_prefix(transaction, invocation_value.request.conversation())?;
+    let request_tools = invocation_value.request.tools().to_vec();
+    let surface_values = put_values(
         transaction,
-        "ansi.conversation_prefix",
-        "ansi.conversation_prefix.v1",
-        &turn.trace.conversation,
-        prefix_messages,
+        &request_tools,
+        "ansi.model_tool_definition",
+        "ansi.model_tool_definition.v1",
     )?;
     let surface = put_typed(
         transaction,
         "ansi.model_surface",
         "ansi.model_surface.v1",
-        &turn.surface,
-        turn.surface.clone(),
+        &request_tools,
+        surface_values,
     )?;
     let options = put_typed(
         transaction,
         "ansi.model_request_options",
         "ansi.model_request_options.v1",
-        turn.trace.request_metadata.options(),
+        invocation_value.request.metadata().options(),
         Vec::new(),
     )?;
     let inputs = vec![system, prefix, surface, options];
@@ -2022,8 +2108,8 @@ fn put_prompt_provenance(
         "ansi.model_request",
         "ansi.model_request.v1",
         &json!({
-            "model": turn.trace.request_metadata.model(),
-            "provider": turn.trace.request_metadata.provider(),
+            "model": invocation_value.request.metadata().model(),
+            "provider": invocation_value.request.metadata().provider(),
         }),
         inputs.clone(),
     )?;
@@ -2256,5 +2342,40 @@ fn session_store_error(error: StoreError) -> ReplBackendError {
 fn session_error(message: impl Into<String>) -> ReplBackendError {
     ReplBackendError::Session {
         message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::provider::conversation::{AssistantMessage, Conversation, UserMessage};
+    use crate::runtime::context::ContextTransform;
+
+    use super::{ContentStore, put_context_transform};
+
+    #[test]
+    fn context_transform_links_every_source_and_replacement_message() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("context.sqlite");
+        let mut source = Conversation::new("original task").unwrap();
+        source
+            .push_assistant(AssistantMessage::text("original answer"))
+            .unwrap();
+        source.push_user(UserMessage::new("follow up")).unwrap();
+        let replacement = Conversation::new("compacted summary").unwrap();
+        let transform = ContextTransform::new("test", "v1", source, replacement);
+        let mut store = ContentStore::open(&path).unwrap();
+        let transaction = store.transaction().unwrap();
+        let id = put_context_transform(&transaction, &transform).unwrap();
+        transaction.commit().unwrap();
+
+        let object = store.get_object(&id).unwrap().unwrap();
+        assert_eq!(object.kind(), "ansi.context_transform");
+        assert_eq!(object.links().len(), 2);
+        let source = store.get_object(&object.links()[0]).unwrap().unwrap();
+        let replacement = store.get_object(&object.links()[1]).unwrap().unwrap();
+        assert_eq!(source.kind(), "ansi.conversation_prefix");
+        assert_eq!(source.links().len(), 3);
+        assert_eq!(replacement.kind(), "ansi.conversation_prefix");
+        assert_eq!(replacement.links().len(), 1);
     }
 }

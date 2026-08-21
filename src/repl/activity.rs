@@ -197,7 +197,7 @@ struct ChannelAgentEvents {
 enum AgentMessage {
     Event(CodingAgentEvent),
     Checkpoint {
-        event: SessionEvent,
+        event: Box<SessionEvent>,
         acknowledgement: mpsc::SyncSender<Result<(), String>>,
     },
 }
@@ -219,7 +219,7 @@ impl CodingAgentEventSink for ChannelAgentEvents {
         let (sender, receiver) = mpsc::sync_channel(0);
         self.sender
             .send(AgentMessage::Checkpoint {
-                event: event.clone(),
+                event: Box::new(event.clone()),
                 acknowledgement: sender,
             })
             .map_err(|error| error.to_string())?;

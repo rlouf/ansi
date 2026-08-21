@@ -63,7 +63,7 @@ impl MockHost {
         match command {
             MagicCommand::Help => {
                 output.render(&ReplOutput::Notice(
-                    "%help %history %show N %output N %fork N %sessions %switch SESSION %context %diff %quit"
+                    "%help %history %show N %output N %fork N %sessions %switch SESSION %context %request [N] %request diff A B %diff %quit"
                         .into(),
                 ))?;
                 Ok(HostAction::Continue)
@@ -106,6 +106,18 @@ impl MockHost {
                 output.render(&ReplOutput::Notice(
                     "mock context: no model is connected".into(),
                 ))?;
+                Ok(HostAction::Continue)
+            }
+            MagicCommand::Request(turn) => {
+                output.render(&ReplOutput::Notice(format!(
+                    "mock request inspection for {turn:?}: no model is connected"
+                )))?;
+                Ok(HostAction::Continue)
+            }
+            MagicCommand::RequestDiff { before, after } => {
+                output.render(&ReplOutput::Notice(format!(
+                    "mock request diff for turns {before} and {after}: no model is connected"
+                )))?;
                 Ok(HostAction::Continue)
             }
             MagicCommand::Diff => {

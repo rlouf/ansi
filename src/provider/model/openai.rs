@@ -783,11 +783,12 @@ mod tests {
             .unwrap()
             .with_reasoning_effort(ReasoningEffort::High);
         let model = OpenAiChatCompletionsModel::new(config);
+        let conversation = Conversation::new("hello").unwrap();
         let complete = model
-            .prepare_request("", &Conversation::empty(), &[], ModelRequestMode::Complete)
+            .prepare_request("", &conversation, &[], ModelRequestMode::Complete)
             .unwrap();
         let streaming = model
-            .prepare_request("", &Conversation::empty(), &[], ModelRequestMode::Streaming)
+            .prepare_request("", &conversation, &[], ModelRequestMode::Streaming)
             .unwrap();
         let complete = complete.metadata();
         let streaming = streaming.metadata();

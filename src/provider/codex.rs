@@ -1276,18 +1276,14 @@ mod tests {
             ModelToolDefinition::new("read", "Read a file", serde_json::json!({"type": "object"}));
 
         let mut events = RecordingEvents::default();
-        let output = model
-            .generate_blocking(
-                "system",
-                &conversation,
-                &[tool],
-                ModelRequestMode::Complete,
-                &mut events,
-                CancellationToken::new(),
-            )
+        let request = model
+            .prepare_request("system", &conversation, &[tool], ModelRequestMode::Complete)
             .unwrap();
-        let request = server.join().unwrap();
-        let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+        let output = model
+            .generate_blocking(&request, &mut events, CancellationToken::new())
+            .unwrap();
+        let sent_request = server.join().unwrap();
+        let (headers, body) = sent_request.split_once("\r\n\r\n").unwrap();
         let body: serde_json::Value = serde_json::from_str(body).unwrap();
 
         assert_eq!(output.message.content(), "Ready.");

@@ -287,9 +287,12 @@ fn effect_for_action(
 
 pub(super) fn action_retry_policy(action: &Action) -> Option<RetryPolicy> {
     match action {
-        Action::Write(_write) | Action::Edit(_edit) => Some(RetryPolicy::ContentIdempotent),
+        Action::Write(_write) => Some(RetryPolicy::ContentIdempotent),
+        Action::Edit(_edit) => Some(RetryPolicy::ContentIdempotent),
         Action::Bash(_bash) => Some(RetryPolicy::Unsafe),
-        Action::Read(_read) | Action::Glob(_glob) | Action::Search(_search) => None,
+        Action::Read(_read) => None,
+        Action::Glob(_glob) => None,
+        Action::Search(_search) => None,
     }
 }
 

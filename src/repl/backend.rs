@@ -275,7 +275,7 @@ where
         let recovered = self.agent.session_events_since(cursor)?;
         if !recovered.is_empty() {
             log.append(SessionInput::Recovery, Vec::new(), recovered, None);
-            store.persist(&log, self.agent.system_prompt())?;
+            store.persist(&log)?;
         }
         self.log = log;
         self.session_store = Some(store);
@@ -943,7 +943,7 @@ where
         let Some(store) = &mut self.session_store else {
             return Ok(());
         };
-        store.persist(&self.log, self.agent.system_prompt())
+        store.persist(&self.log)
     }
 }
 

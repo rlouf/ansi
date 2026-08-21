@@ -304,6 +304,13 @@ pub enum ConversationError {
         /// Stores the name attached to the result.
         actual: String,
     },
+    /// Reports a transform whose declared source is not the projected context.
+    ContextTransformSourceMismatch {
+        /// Stores the projected context digest.
+        expected: String,
+        /// Stores the transform source digest.
+        actual: String,
+    },
 }
 
 impl fmt::Display for ConversationError {
@@ -332,6 +339,10 @@ impl fmt::Display for ConversationError {
             Self::ToolNameMismatch { expected, actual } => write!(
                 formatter,
                 "tool result name {actual} does not match requested tool {expected}"
+            ),
+            Self::ContextTransformSourceMismatch { expected, actual } => write!(
+                formatter,
+                "context transform source {actual} does not match projected context {expected}"
             ),
         }
     }

@@ -4,7 +4,7 @@ use std::thread;
 use std::time::Duration;
 
 use ansi::Harness;
-use ansi::provider::conversation::{AssistantMessage, Conversation, ConversationMessage, ToolCall};
+use ansi::provider::conversation::{AssistantMessage, ConversationMessage, ToolCall};
 use ansi::provider::model::{
     CancellationToken, ConversationModel, ConversationModelOutput, ModelError, ModelEvent,
     ModelEventSink, ModelGeneration, ProviderRequest,

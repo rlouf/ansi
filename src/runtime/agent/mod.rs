@@ -50,9 +50,11 @@ use crate::surface::profile::ModelProfile;
 use crate::world::filesystem::{FilesystemProvider, FilesystemWorld};
 use crate::world::{World, WorldError};
 
+use super::context::ContextTransform;
 use super::session::{SessionEvent, SessionJournal, SessionProjection};
 use super::trajectory::{
-    ActionExecutionTrace, ModelInvocation, ModelInvocationFailure, Trajectory, TurnTrace,
+    ActionExecutionTrace, ModelInvocation, ModelInvocationBasis, ModelInvocationFailure,
+    Trajectory, TurnTrace,
 };
 use super::turn::{TurnInvocation, execute_local_turn};
 
@@ -247,7 +249,7 @@ where
         let turn = self.session.projection().turns().saturating_add(1);
         self.session
             .record_infallible(SessionEvent::TurnStarted(turn));
-        let before = self.conversation().cursor();
+        let before = self.model_conversation().cursor();
         let action_domain = self.action_domain();
         let compiled = self.compiler.compile(&self.surface, &action_domain)?;
         let attempts = self.recovery.model_attempts_per_turn();
@@ -272,7 +274,7 @@ where
             let started = Instant::now();
             let request = self.model.prepare_request(
                 &self.system_prompt,
-                self.session.projection().conversation(),
+                self.session.projection().model_conversation(),
                 compiled.definitions(),
                 request_mode,
             );
@@ -282,11 +284,16 @@ where
                     let invocation = ModelInvocation::new(
                         turn,
                         attempt,
-                        before.clone(),
-                        compiled.action_domain().workspace_revision().cloned(),
-                        compiled.action_domain().clone(),
-                        compiled.definitions().to_vec(),
-                        compiled.mode(),
+                        ModelInvocationBasis {
+                            conversation: before.clone(),
+                            workspace_revision: compiled
+                                .action_domain()
+                                .workspace_revision()
+                                .cloned(),
+                            action_domain: compiled.action_domain().clone(),
+                            surface: compiled.definitions().to_vec(),
+                            schema_mode: compiled.mode(),
+                        },
                         request.clone(),
                     );
                     let invocation_id = invocation.id().clone();
@@ -761,7 +768,7 @@ where
         knowledge.apply(&Observation::WorkspaceObserved(workspace));
         let action_domain = derive_action_domain(&knowledge);
         let compiled = self.compiler.compile(&self.surface, &action_domain)?;
-        let messages = self.conversation().messages().to_vec();
+        let messages = self.model_conversation().messages().to_vec();
         let message_chars =
             serde_json::to_string(&messages).map_or(0, |serialized| serialized.chars().count());
         let tool_chars = serde_json::to_string(compiled.definitions())
@@ -792,6 +799,43 @@ where
     #[must_use]
     pub const fn conversation(&self) -> &Conversation {
         self.session.projection().conversation()
+    }
+
+    /// Returns the possibly transformed conversation used for model requests.
+    #[must_use]
+    pub const fn model_conversation(&self) -> &Conversation {
+        self.session.projection().model_conversation()
+    }
+
+    /// Replaces the model-visible transcript with a compact user summary.
+    ///
+    /// The canonical conversation remains append-only. The resulting event
+    /// retains both the exact replaced context and the replacement, so replay
+    /// and persistence preserve their provenance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conversation error for an empty summary or while tool results
+    /// remain pending.
+    pub fn compact_context(
+        &mut self,
+        summary: impl Into<String>,
+        producer: impl Into<String>,
+        version: impl Into<String>,
+    ) -> Result<(), CodingAgentError> {
+        if self.model_conversation().pending_tool_results() != 0 {
+            return Err(ConversationError::PendingToolResults.into());
+        }
+        let replacement = Conversation::new(summary)?;
+        let transform = ContextTransform::new(
+            producer,
+            version,
+            self.model_conversation().clone(),
+            replacement,
+        );
+        self.session
+            .record(SessionEvent::ContextTransformed(transform))?;
+        Ok(())
     }
 
     /// Returns authoritative knowledge accumulated from ambient and tool observations.
@@ -834,6 +878,12 @@ where
     #[must_use]
     pub fn effect_events(&self) -> &[EffectEvent] {
         self.session.projection().effect_events()
+    }
+
+    /// Returns context transformations in application order.
+    #[must_use]
+    pub fn context_transforms(&self) -> &[ContextTransform] {
+        self.session.projection().context_transforms()
     }
 
     /// Marks recovered started effects as ambiguous without retrying them.
