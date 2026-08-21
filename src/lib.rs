@@ -40,6 +40,7 @@ pub mod provider;
 pub mod repl;
 pub mod runtime;
 pub mod semantic;
+mod storage;
 pub mod surface;
 pub mod world;
 
@@ -83,7 +84,10 @@ struct ReplArgs {
     model: ModelArgs,
     #[arg(long, default_value = "20")]
     max_turns: NonZeroUsize,
-    #[arg(long, help = "Explicit CBOR file used to persist named REPL sessions")]
+    #[arg(
+        long,
+        help = "Explicit SQLite file used to persist named REPL sessions"
+    )]
     session_store: Option<std::path::PathBuf>,
     #[arg(long, help = "Emit newline-delimited structured events")]
     json: bool,
@@ -121,7 +125,10 @@ struct DirectReplArgs {
     bearer_token_env: Option<String>,
     #[arg(long, default_value = "20")]
     max_turns: NonZeroUsize,
-    #[arg(long, help = "Explicit CBOR file used to persist named REPL sessions")]
+    #[arg(
+        long,
+        help = "Explicit SQLite file used to persist named REPL sessions"
+    )]
     session_store: Option<std::path::PathBuf>,
     #[arg(long, help = "Emit newline-delimited structured events")]
     json: bool,

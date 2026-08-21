@@ -10,6 +10,13 @@ use crate::semantic::observation::Observation;
 use crate::semantic::refs::WorkspaceRevision;
 use crate::surface::compiler::ConstraintMode;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ActionExecutionTrace {
+    pub(crate) tool_call_id: String,
+    pub(crate) action: Action,
+    pub(crate) observations: Vec<Observation>,
+}
+
 /// One model turn with the exact semantic domain and resulting world events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnTrace {
@@ -31,6 +38,8 @@ pub struct TurnTrace {
     pub actions: Vec<Action>,
     /// Typed world observations produced by those actions and refreshes.
     pub observations: Vec<Observation>,
+    #[serde(default)]
+    pub(crate) executions: Vec<ActionExecutionTrace>,
     /// Provider usage metadata when available.
     pub usage: Option<ModelUsage>,
     /// Provider timing metadata when available.
@@ -40,7 +49,7 @@ pub struct TurnTrace {
 /// Complete append-only semantic trajectory for one task.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trajectory {
-    turns: Vec<TurnTrace>,
+    pub(crate) turns: Vec<TurnTrace>,
 }
 
 impl Trajectory {

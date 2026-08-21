@@ -7,6 +7,7 @@
 mod backend;
 mod input;
 mod output;
+mod session_store;
 mod terminal;
 
 pub use crate::runtime::agent::UserShellInvocation;

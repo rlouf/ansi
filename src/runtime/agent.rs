@@ -36,7 +36,7 @@ use crate::surface::profile::ModelProfile;
 use crate::world::filesystem::{FilesystemProvider, FilesystemWorld};
 use crate::world::{World, WorldError};
 
-use super::trajectory::{Trajectory, TurnTrace};
+use super::trajectory::{ActionExecutionTrace, Trajectory, TurnTrace};
 
 const TEXT_CALL_ID_PREFIX: &str = "presentation_text_";
 
@@ -175,15 +175,15 @@ pub enum AgentState {
 /// Stores the provider-neutral state required to resume an agent session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodingAgentSnapshot {
-    workspace_root: PathBuf,
-    profile_identity: String,
-    conversation: Conversation,
-    knowledge: KnowledgeState,
-    trace: Vec<CodingTraceEvent>,
-    trajectory: Trajectory,
-    user_actions: Vec<UserActionTrace>,
-    turns: usize,
-    state: AgentState,
+    pub(crate) workspace_root: PathBuf,
+    pub(crate) profile_identity: String,
+    pub(crate) conversation: Conversation,
+    pub(crate) knowledge: KnowledgeState,
+    pub(crate) trace: Vec<CodingTraceEvent>,
+    pub(crate) trajectory: Trajectory,
+    pub(crate) user_actions: Vec<UserActionTrace>,
+    pub(crate) turns: usize,
+    pub(crate) state: AgentState,
 }
 
 /// Identifies one append-only prefix of resumable agent state.
@@ -200,13 +200,13 @@ pub struct CodingAgentCursor {
 /// Stores the state appended after one [`CodingAgentCursor`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodingAgentDelta {
-    base: CodingAgentCursor,
-    messages: Vec<ConversationMessage>,
-    trace: Vec<CodingTraceEvent>,
-    trajectory: Vec<TurnTrace>,
-    user_actions: Vec<UserActionTrace>,
-    turns: usize,
-    state: AgentState,
+    pub(crate) base: CodingAgentCursor,
+    pub(crate) messages: Vec<ConversationMessage>,
+    pub(crate) trace: Vec<CodingTraceEvent>,
+    pub(crate) trajectory: Vec<TurnTrace>,
+    pub(crate) user_actions: Vec<UserActionTrace>,
+    pub(crate) turns: usize,
+    pub(crate) state: AgentState,
 }
 
 impl CodingAgentDelta {
@@ -546,6 +546,7 @@ pub struct CodingAgent<M, T = FilesystemWorld> {
     user_actions: Vec<UserActionTrace>,
     turn_actions: Vec<Action>,
     turn_observations: Vec<crate::semantic::observation::Observation>,
+    turn_executions: Vec<ActionExecutionTrace>,
     turns: usize,
     state: AgentState,
 }
@@ -653,6 +654,7 @@ where
             user_actions: Vec::new(),
             turn_actions: Vec::new(),
             turn_observations: Vec::new(),
+            turn_executions: Vec::new(),
             turns: 0,
             state,
         }
@@ -712,6 +714,7 @@ where
         }
         self.turn_actions.clear();
         self.turn_observations.clear();
+        self.turn_executions.clear();
         self.refresh_knowledge()?;
         self.turns = self.turns.saturating_add(1);
         let turn = self.turns;
@@ -1039,6 +1042,7 @@ where
         self.state = delta.state;
         self.turn_actions.clear();
         self.turn_observations.clear();
+        self.turn_executions.clear();
         Ok(())
     }
 
@@ -1096,6 +1100,7 @@ where
         self.state = snapshot.state;
         self.turn_actions.clear();
         self.turn_observations.clear();
+        self.turn_executions.clear();
         Ok(())
     }
 
@@ -1421,9 +1426,14 @@ where
                         };
                         sink.emit(CodingAgentEvent::ActionStarted(action.clone()));
                         self.turn_actions.push(action.clone());
-                        let observation = match self.tools.execute_action(action) {
+                        let observation = match self.tools.execute_action(action.clone()) {
                             Ok(observation) => observation,
                             Err(error) => {
+                                self.turn_executions.push(ActionExecutionTrace {
+                                    tool_call_id: call.id().to_owned(),
+                                    action,
+                                    observations: Vec::new(),
+                                });
                                 return ModelVisibleResult::error(
                                     ModelResultErrorCode::Io,
                                     error.to_string(),
@@ -1433,14 +1443,21 @@ where
                         self.knowledge.apply(&observation);
                         sink.emit(CodingAgentEvent::Observation(observation.clone()));
                         self.turn_observations.push(observation.clone());
+                        let mut execution_observations = vec![observation.clone()];
                         if refresh_after && let Ok(workspace) = self.tools.observe_world() {
                             let ambient =
                                 crate::semantic::observation::Observation::WorkspaceObserved(
                                     workspace,
                                 );
                             self.knowledge.apply(&ambient);
-                            self.turn_observations.push(ambient);
+                            self.turn_observations.push(ambient.clone());
+                            execution_observations.push(ambient);
                         }
+                        self.turn_executions.push(ActionExecutionTrace {
+                            tool_call_id: call.id().to_owned(),
+                            action,
+                            observations: execution_observations,
+                        });
                         render_observation(&observation, &self.knowledge)
                     }
                     Ok(LoweredInvocation::Capability(invocation)) => {
@@ -1502,6 +1519,7 @@ where
             assistant_message_index,
             actions: std::mem::take(&mut self.turn_actions),
             observations: std::mem::take(&mut self.turn_observations),
+            executions: std::mem::take(&mut self.turn_executions),
             usage,
             timing,
         });

@@ -115,16 +115,20 @@ states that explicitly when forking or switching. An isolated coding fork will
 require a separate Git-worktree feature.
 
 Named sessions live for the duration of the process by default. To restore the
-event graph in a later invocation, select an explicit CBOR state file:
+event graph in a later invocation, select an explicit SQLite state file:
 
 ```bash
-... repl --session-store /path/to/private/ansi-sessions.cbor
+... repl --session-store /path/to/private/ansi-sessions.sqlite
 ```
 
 The store uses append-only semantic deltas, branch-head pointers, and sparse
 agent checkpoints instead of copying the cumulative agent snapshot into every
-turn. It contains conversation and capability history and should be protected
-like other local development state.
+turn. Repeated messages, contracts, tool definitions, actions, observations,
+and outputs are content-addressed and stored once. Branch heads move atomically,
+and exact model-turn provenance is recorded as linked derivations. Version-2
+CBOR stores are imported once with the original retained beside the database as
+`*.v2.cbor`. The store contains conversation and capability history and should
+be protected like other local development state.
 
 Assistant text streams from both the Codex Responses endpoint and compatible
 Chat Completions SSE endpoints. Codex response items, including encrypted

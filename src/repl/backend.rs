@@ -26,6 +26,7 @@ use crate::semantic::action::{Action, Bash, WriteTarget};
 use crate::semantic::observation::{CommandFinished, Observation};
 use crate::semantic::refs::FileRef;
 
+use super::session_store::{ContentSessionStore, is_sqlite, legacy_backup_path, read_legacy};
 use super::{
     ActivityKind, CommandOutcome, CommandResult, MagicCommand, ReplActivity, ReplInput, ReplOutput,
     UserShellCommand,
@@ -113,10 +114,10 @@ pub trait ReplBackend {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-struct SessionEventId(u64);
+pub(super) struct SessionEventId(pub(super) u64);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-enum SessionInput {
+pub(super) enum SessionInput {
     Text(String),
     Shell(UserShellCommand),
     Diff,
@@ -139,21 +140,21 @@ impl SessionInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct SessionEvent {
-    id: SessionEventId,
-    parent: Option<SessionEventId>,
-    turn: Option<u64>,
-    input: SessionInput,
-    output: Vec<ReplOutput>,
-    agent_delta: CodingAgentDelta,
-    checkpoint: Option<CodingAgentSnapshot>,
+pub(super) struct SessionEvent {
+    pub(super) id: SessionEventId,
+    pub(super) parent: Option<SessionEventId>,
+    pub(super) turn: Option<u64>,
+    pub(super) input: SessionInput,
+    pub(super) output: Vec<ReplOutput>,
+    pub(super) agent_delta: CodingAgentDelta,
+    pub(super) checkpoint: Option<CodingAgentSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct SessionLog {
-    events: Vec<SessionEvent>,
-    branches: BTreeMap<String, Option<SessionEventId>>,
-    active_branch: String,
+pub(super) struct SessionLog {
+    pub(super) events: Vec<SessionEvent>,
+    pub(super) branches: BTreeMap<String, Option<SessionEventId>>,
+    pub(super) active_branch: String,
 }
 
 impl SessionLog {
@@ -248,7 +249,7 @@ impl SessionLog {
         None
     }
 
-    fn validate(&self) -> Result<(), ReplBackendError> {
+    pub(super) fn validate(&self) -> Result<(), ReplBackendError> {
         if self.active_branch.trim().is_empty() || !self.branches.contains_key(&self.active_branch)
         {
             return Err(session_error("session log has no valid active branch"));
@@ -289,9 +290,9 @@ impl SessionLog {
 }
 
 #[derive(Serialize, Deserialize)]
-struct StoredReplSessions {
-    version: u32,
-    log: SessionLog,
+pub(super) struct StoredReplSessions {
+    pub(super) version: u32,
+    pub(super) log: SessionLog,
 }
 
 type SessionFactory<M, T> = dyn FnMut() -> Result<CodingAgent<M, T>, String>;
@@ -308,7 +309,7 @@ where
     cancellation: Arc<AtomicBool>,
     log: SessionLog,
     session_factory: Option<Box<SessionFactory<M, T>>>,
-    session_store: Option<PathBuf>,
+    session_store: Option<ContentSessionStore>,
 }
 
 impl<M, T> AnsiAgentBackend<M, T>
@@ -341,10 +342,12 @@ where
         backend
     }
 
-    /// Loads an append-only session log from an explicit CBOR store.
+    /// Loads an append-only session log from an explicit SQLite store.
     ///
     /// The store contains conversation and capability history and should be
-    /// protected like other local development state.
+    /// protected like other local development state. A version-2 CBOR file is
+    /// imported once and retained beside the SQLite database with a
+    /// `.v2.cbor` suffix.
     ///
     /// # Errors
     ///
@@ -355,28 +358,71 @@ where
         path: impl Into<PathBuf>,
     ) -> Result<Self, ReplBackendError> {
         let path = path.into();
-        if path.exists() {
-            let content = fs::read(&path).map_err(|error| ReplBackendError::Session {
-                message: format!("could not read session store {}: {error}", path.display()),
-            })?;
-            let stored: StoredReplSessions =
-                serde_cbor::from_slice(&content).map_err(|error| ReplBackendError::Session {
-                    message: format!("could not decode session store {}: {error}", path.display()),
-                })?;
-            if stored.version != 2 {
-                return Err(ReplBackendError::Session {
-                    message: format!(
-                        "unsupported session-store version {} in {}; expected version 2",
-                        stored.version,
-                        path.display()
-                    ),
-                });
-            }
-            stored.log.validate()?;
-            restore_agent_from_log(&mut self.agent, &stored.log, stored.log.active_head())?;
-            self.log = stored.log;
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|error| ReplBackendError::Session {
+            message: format!(
+                "could not create session-store directory {}: {error}",
+                parent.display()
+            ),
+        })?;
+        let legacy = if path.exists() && !is_sqlite(&path)? {
+            Some(read_legacy(&path)?)
+        } else {
+            None
+        };
+        if let Some(log) = &legacy
+            && !log.events.is_empty()
+        {
+            restore_agent_from_log(&mut self.agent, log, log.active_head())?;
         }
-        self.session_store = Some(path);
+        let legacy_restored = legacy.is_some();
+        let backup = match &legacy {
+            Some(_log) => {
+                let backup = legacy_backup_path(&path)?;
+                if backup.exists() {
+                    return Err(ReplBackendError::Session {
+                        message: format!(
+                            "cannot import {}; backup {} already exists",
+                            path.display(),
+                            backup.display()
+                        ),
+                    });
+                }
+                fs::rename(&path, &backup).map_err(|error| ReplBackendError::Session {
+                    message: format!(
+                        "could not preserve legacy session store {} as {}: {error}",
+                        path.display(),
+                        backup.display()
+                    ),
+                })?;
+                Some(backup)
+            }
+            None => None,
+        };
+        let opened = ContentSessionStore::open(&path);
+        let (mut store, stored_log) = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                restore_legacy_after_failed_import(&path, backup.as_deref())?;
+                return Err(error);
+            }
+        };
+        let log = match legacy {
+            Some(log) => {
+                if let Err(error) = store.persist(&log, self.agent.system_prompt()) {
+                    drop(store);
+                    restore_legacy_after_failed_import(&path, backup.as_deref())?;
+                    return Err(error);
+                }
+                log
+            }
+            None => stored_log,
+        };
+        if !legacy_restored && !log.events.is_empty() {
+            restore_agent_from_log(&mut self.agent, &log, log.active_head())?;
+        }
+        self.log = log;
+        self.session_store = Some(store);
         Ok(self)
     }
 
@@ -851,38 +897,11 @@ where
         }
     }
 
-    fn persist_sessions(&self) -> Result<(), ReplBackendError> {
-        let Some(path) = &self.session_store else {
+    fn persist_sessions(&mut self) -> Result<(), ReplBackendError> {
+        let Some(store) = &mut self.session_store else {
             return Ok(());
         };
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|error| ReplBackendError::Session {
-            message: format!(
-                "could not create session-store directory {}: {error}",
-                parent.display()
-            ),
-        })?;
-        let stored = StoredReplSessions {
-            version: 2,
-            log: self.log.clone(),
-        };
-        let file =
-            tempfile::NamedTempFile::new_in(parent).map_err(|error| ReplBackendError::Session {
-                message: format!("could not create temporary session store: {error}"),
-            })?;
-        serde_cbor::to_writer(file.as_file(), &stored).map_err(|error| {
-            ReplBackendError::Session {
-                message: format!("could not encode session store: {error}"),
-            }
-        })?;
-        file.persist(path)
-            .map_err(|error| ReplBackendError::Session {
-                message: format!(
-                    "could not replace session store {}: {error}",
-                    path.display()
-                ),
-            })?;
-        Ok(())
+        store.persist(&self.log, self.agent.system_prompt())
     }
 }
 
@@ -1382,6 +1401,36 @@ fn session_error(message: impl Into<String>) -> ReplBackendError {
     ReplBackendError::Session {
         message: message.into(),
     }
+}
+
+fn restore_legacy_after_failed_import(
+    path: &Path,
+    backup: Option<&Path>,
+) -> Result<(), ReplBackendError> {
+    let Some(backup) = backup else {
+        return Ok(());
+    };
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        let candidate = PathBuf::from(name);
+        if candidate.exists() {
+            fs::remove_file(&candidate).map_err(|error| ReplBackendError::Session {
+                message: format!(
+                    "could not remove failed SQLite import {}: {error}",
+                    candidate.display()
+                ),
+            })?;
+        }
+    }
+    fs::rename(backup, path).map_err(|error| ReplBackendError::Session {
+        message: format!(
+            "could not restore legacy session store {} from {}: {error}",
+            path.display(),
+            backup.display()
+        ),
+    })?;
+    Ok(())
 }
 
 fn configured_shell() -> PathBuf {

@@ -13,10 +13,12 @@ use ansi::repl::{
     ActivityKind, AnsiAgentBackend, BackendAction, CommandOutcome, MagicCommand, ReplActivity,
     ReplBackend, ReplInput, ReplOutput, UserShellCommand,
 };
-use ansi::runtime::agent::UserActionTrace;
-use ansi::runtime::agent::UserShellInvocation;
+use ansi::runtime::agent::{
+    CodingAgentDelta, CodingAgentSnapshot, UserActionTrace, UserShellInvocation,
+};
 use ansi::semantic::action::{Action, Bash};
 use ansi::semantic::observation::Observation;
+use rusqlite::Connection;
 use serde::Serialize;
 use tempfile::TempDir;
 
@@ -536,7 +538,7 @@ fn diff_is_transient_and_does_not_consume_a_numbered_turn() {
 #[test]
 fn diff_is_persisted_as_an_unnumbered_session_event() {
     let root = TempDir::new().unwrap();
-    let store = root.path().join("state/diff-events.cbor");
+    let store = root.path().join("state/diff-events.sqlite");
     let initial = agent(root.path(), ScriptedModel::new(Vec::new()));
     let mut backend = AnsiAgentBackend::new(initial, NonZeroUsize::new(10).unwrap())
         .with_session_store(&store)
@@ -547,8 +549,16 @@ fn diff_is_persisted_as_an_unnumbered_session_event() {
         .unwrap();
 
     assert_eq!(backend.next_turn(), 1);
-    let encoded = std::fs::read(store).unwrap();
-    assert!(encoded.windows(4).any(|window| window == b"Diff"));
+    drop(backend);
+    let connection = Connection::open(store).unwrap();
+    let events = connection
+        .query_row(
+            "SELECT COUNT(*) FROM object_indexes WHERE namespace = 'ansi.session.events'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(events, 1);
 }
 
 #[test]
@@ -639,7 +649,7 @@ fn fork_and_switch_restore_named_conversation_snapshots() {
 #[test]
 fn explicit_session_store_restores_history_and_conversation() {
     let root = TempDir::new().unwrap();
-    let store = root.path().join("state/sessions.cbor");
+    let store = root.path().join("state/sessions.sqlite");
     let initial = agent(
         root.path(),
         ScriptedModel::new(vec![AssistantMessage::text("first")]),
@@ -675,9 +685,241 @@ fn explicit_session_store_restores_history_and_conversation() {
 }
 
 #[test]
+fn sqlite_session_store_deduplicates_components_and_records_prompt_provenance() {
+    let root = TempDir::new().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let store = root.path().join("state/sessions.sqlite");
+    let initial = agent(
+        &workspace,
+        ScriptedModel::new(vec![
+            AssistantMessage::text("first"),
+            AssistantMessage::text("second"),
+        ]),
+    );
+    let mut backend = AnsiAgentBackend::new(initial, NonZeroUsize::new(10).unwrap())
+        .with_session_store(&store)
+        .unwrap();
+    backend
+        .submit(ReplInput::Text("one".to_owned()), &mut |_event| {})
+        .unwrap();
+    backend
+        .submit(ReplInput::Text("two".to_owned()), &mut |_event| {})
+        .unwrap();
+    let expected_tools = i64::try_from(backend.agent().tool_definitions().len()).unwrap();
+    drop(backend);
+
+    let connection = Connection::open(store).unwrap();
+    let contracts = object_kind_count(&connection, "ansi.action_contract");
+    let tools = object_kind_count(&connection, "ansi.model_tool_definition");
+    let requests = object_kind_count(&connection, "ansi.model_request");
+    let responses = connection
+        .query_row(
+            "SELECT COUNT(*) FROM derivations WHERE producer = 'ModelResponse:v1'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(contracts, 1);
+    assert_eq!(tools, expected_tools);
+    assert_eq!(requests, 2);
+    assert_eq!(responses, 2);
+}
+
+#[test]
+fn sqlite_session_store_records_exact_action_provenance() {
+    let root = TempDir::new().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let store = root.path().join("state/sessions.sqlite");
+    let initial = agent(
+        &workspace,
+        ScriptedModel::new(vec![
+            AssistantMessage::new(
+                "",
+                vec![ToolCall::new(
+                    "call_1",
+                    "bash",
+                    r#"{"command":"printf hello"}"#,
+                )],
+            ),
+            AssistantMessage::text("done"),
+        ]),
+    );
+    let mut backend = AnsiAgentBackend::new(initial, NonZeroUsize::new(10).unwrap())
+        .with_session_store(&store)
+        .unwrap();
+    backend
+        .submit(ReplInput::Text("run it".to_owned()), &mut |_event| {})
+        .unwrap();
+    drop(backend);
+
+    let connection = Connection::open(store).unwrap();
+    let lowering = derivation_producer_count(&connection, "ToolLowering:v1");
+    let observations = derivation_producer_count(&connection, "WorldObservation:v1");
+    assert_eq!(lowering, 1);
+    assert_eq!(observations, 2);
+}
+
+#[test]
+fn stale_session_writer_cannot_advance_a_branch() {
+    let root = TempDir::new().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let store = root.path().join("state/sessions.sqlite");
+    let first = agent(
+        &workspace,
+        ScriptedModel::new(vec![AssistantMessage::text("first")]),
+    );
+    let second = agent(
+        &workspace,
+        ScriptedModel::new(vec![AssistantMessage::text("second")]),
+    );
+    let mut first = AnsiAgentBackend::new(first, NonZeroUsize::new(10).unwrap())
+        .with_session_store(&store)
+        .unwrap();
+    let mut second = AnsiAgentBackend::new(second, NonZeroUsize::new(10).unwrap())
+        .with_session_store(&store)
+        .unwrap();
+    first
+        .submit(ReplInput::Text("one".to_owned()), &mut |_event| {})
+        .unwrap();
+    let error = second
+        .submit(ReplInput::Text("two".to_owned()), &mut |_event| {})
+        .unwrap_err();
+    assert!(error.to_string().contains("moved concurrently"));
+    drop(first);
+    drop(second);
+
+    let connection = Connection::open(store).unwrap();
+    let events = connection
+        .query_row(
+            "SELECT COUNT(*) FROM object_indexes WHERE namespace = 'ansi.session.events'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(events, 1);
+}
+
+#[test]
+fn session_store_rejects_corrupt_reachable_objects() {
+    let root = TempDir::new().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let store = root.path().join("state/sessions.sqlite");
+    let initial = agent(
+        &workspace,
+        ScriptedModel::new(vec![AssistantMessage::text("first")]),
+    );
+    let mut backend = AnsiAgentBackend::new(initial, NonZeroUsize::new(10).unwrap())
+        .with_session_store(&store)
+        .unwrap();
+    backend
+        .submit(ReplInput::Text("one".to_owned()), &mut |_event| {})
+        .unwrap();
+    drop(backend);
+
+    let connection = Connection::open(&store).unwrap();
+    let event_id = connection
+        .query_row(
+            "SELECT object_id FROM object_indexes WHERE namespace = 'ansi.session.events'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE objects SET object_json = x'7b7d' WHERE id = ?1",
+            [&event_id],
+        )
+        .unwrap();
+    drop(connection);
+
+    let resumed = agent(&workspace, ScriptedModel::new(Vec::new()));
+    let error = AnsiAgentBackend::new(resumed, NonZeroUsize::new(10).unwrap())
+        .with_session_store(&store)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("corrupt"));
+}
+
+#[test]
+fn version_two_cbor_store_is_imported_with_a_backup() {
+    #[derive(Serialize)]
+    struct LegacyStore {
+        version: u32,
+        log: LegacyLog,
+    }
+
+    #[derive(Serialize)]
+    struct LegacyLog {
+        events: Vec<LegacyEvent>,
+        branches: std::collections::BTreeMap<String, Option<u64>>,
+        active_branch: String,
+    }
+
+    #[derive(Serialize)]
+    struct LegacyEvent {
+        id: u64,
+        parent: Option<u64>,
+        turn: Option<u64>,
+        input: LegacyInput,
+        output: Vec<ReplOutput>,
+        agent_delta: CodingAgentDelta,
+        checkpoint: Option<CodingAgentSnapshot>,
+    }
+
+    #[derive(Serialize)]
+    enum LegacyInput {
+        Text(String),
+    }
+
+    let root = TempDir::new().unwrap();
+    let store = root.path().join("state/legacy.cbor");
+    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+    let mut source = agent(
+        root.path(),
+        ScriptedModel::new(vec![AssistantMessage::text("remembered")]),
+    );
+    let cursor = source.cursor();
+    source.submit_user("remember this").unwrap();
+    source.step().unwrap();
+    let delta = source.delta_since(&cursor).unwrap();
+    let checkpoint = source.snapshot();
+    let legacy = LegacyStore {
+        version: 2,
+        log: LegacyLog {
+            events: vec![LegacyEvent {
+                id: 1,
+                parent: None,
+                turn: Some(1),
+                input: LegacyInput::Text("remember this".to_owned()),
+                output: vec![ReplOutput::AssistantText("remembered".to_owned())],
+                agent_delta: delta,
+                checkpoint: Some(checkpoint),
+            }],
+            branches: std::collections::BTreeMap::from([("main".to_owned(), Some(1))]),
+            active_branch: "main".to_owned(),
+        },
+    };
+    std::fs::write(&store, serde_cbor::to_vec(&legacy).unwrap()).unwrap();
+
+    let initial = agent(root.path(), ScriptedModel::new(Vec::new()));
+    let backend = AnsiAgentBackend::new(initial, NonZeroUsize::new(10).unwrap())
+        .with_session_store(&store)
+        .unwrap();
+    assert_eq!(backend.next_turn(), 2);
+    assert_eq!(backend.agent().conversation().messages().len(), 2);
+    assert!(root.path().join("state/legacy.cbor.v2.cbor").exists());
+    let bytes = std::fs::read(store).unwrap();
+    assert!(bytes.starts_with(b"SQLite format 3\0"));
+}
+
+#[test]
 fn session_store_replays_manual_action_deltas_after_a_checkpoint() {
     let root = TempDir::new().unwrap();
-    let store = root.path().join("state/session-events.cbor");
+    let store = root.path().join("state/session-events.sqlite");
     let initial = agent(
         root.path(),
         ScriptedModel::new(vec![
@@ -727,6 +969,26 @@ fn session_store_replays_manual_action_deltas_after_a_checkpoint() {
         )
         .unwrap();
     assert_eq!(backend.agent().conversation().messages().len(), 7);
+}
+
+fn object_kind_count(connection: &Connection, kind: &str) -> i64 {
+    connection
+        .query_row(
+            "SELECT COUNT(*) FROM objects WHERE kind = ?1",
+            [kind],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn derivation_producer_count(connection: &Connection, producer: &str) -> i64 {
+    connection
+        .query_row(
+            "SELECT COUNT(*) FROM derivations WHERE producer = ?1",
+            [producer],
+            |row| row.get(0),
+        )
+        .unwrap()
 }
 
 #[test]
