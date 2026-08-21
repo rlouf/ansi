@@ -193,7 +193,7 @@ Most importantly, I would not weaken the semantic boundary to simplify the code.
 ## Implementation checklist
 
 - [x] Record the target architecture and the model-context addressing invariant.
-- [ ] Add characterization tests for replay, context identity, branching, and executor safety.
+- [x] Add characterization tests for replay, provider-state identity, branching, provenance, corruption, and executor safety.
 - [ ] Introduce one durable session-event vocabulary and pure state projections.
 - [ ] Make conversation, knowledge, trajectory, and history projections of session events.
 - [ ] Address exact system prompts, messages, rendered results, tool definitions, provider state, and request options.
