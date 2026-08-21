@@ -431,6 +431,16 @@ impl ReplCliOutput {
             Self::Json => io::stdout().flush(),
         }
     }
+
+    fn finish_turn(&mut self) -> io::Result<()> {
+        match self {
+            Self::Human(renderer) => renderer.flush(),
+            Self::Raw {
+                assistant: _assistant,
+            } => Ok(()),
+            Self::Json => io::stdout().flush(),
+        }
+    }
 }
 
 impl From<CodexAuthError> for CliError {
@@ -739,5 +749,8 @@ where
             message: error.to_string(),
         });
     }
+    output.finish_turn().map_err(|error| CliError::Io {
+        message: error.to_string(),
+    })?;
     Ok(action)
 }
