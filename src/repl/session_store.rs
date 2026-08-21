@@ -15,6 +15,7 @@ use crate::runtime::agent::{
     AgentState, CodingAgentCursor, CodingAgentDelta, CodingAgentSnapshot, UserActionTrace,
     UserShellInvocation,
 };
+use crate::runtime::session::DurableSessionEvent;
 use crate::runtime::trajectory::{Trajectory, TurnTrace};
 use crate::semantic::contract::ActionContract;
 use crate::semantic::knowledge::KnowledgeState;
@@ -39,7 +40,10 @@ const BRANCH_PREFIX: &str = "session/";
 const ROOT_KIND: &str = "ansi.session_root";
 const ROOT_SCHEMA: &str = "ansi.session_root.v1";
 const EVENT_KIND: &str = "ansi.session_event";
-const EVENT_SCHEMA: &str = "ansi.session_event.v1";
+const EVENT_SCHEMA_V1: &str = "ansi.session_event.v1";
+const EVENT_SCHEMA_V2: &str = "ansi.session_event.v2";
+const JOURNAL_EVENT_KIND: &str = "ansi.agent_session_event";
+const JOURNAL_EVENT_SCHEMA: &str = "ansi.agent_session_event.v1";
 
 pub(super) struct ContentSessionStore {
     store: ContentStore,
@@ -50,13 +54,34 @@ pub(super) struct ContentSessionStore {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct EventManifest {
+struct LegacyEventManifest {
     parent: Option<ObjectId>,
     turn: Option<u64>,
     input: ObjectId,
     output: Vec<ObjectId>,
     delta: ObjectId,
     checkpoint: Option<ObjectId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EventManifest {
+    parent: Option<ObjectId>,
+    turn: Option<u64>,
+    input: ObjectId,
+    output: Vec<ObjectId>,
+    journal: Vec<ObjectId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
+enum JournalEventManifest {
+    MessageAppended(ObjectId),
+    KnowledgeObserved(ObjectId),
+    TraceAppended(ObjectId),
+    TurnRecorded(ObjectId),
+    UserActionRecorded(ObjectId),
+    TurnStarted(usize),
+    StateChanged(AgentState),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +166,12 @@ struct ExecutionArtifacts {
     tool_call_id: String,
     action: ObjectId,
     observations: Vec<ObjectId>,
+}
+
+struct JournalEventArtifacts {
+    id: ObjectId,
+    message: Option<ObjectId>,
+    turn: Option<TurnArtifacts>,
 }
 
 impl ContentSessionStore {
@@ -228,43 +259,72 @@ impl ContentSessionStore {
                     Vec::new(),
                 )?);
             }
-            let delta = put_delta(&transaction, &event.agent_delta)?;
-            let checkpoint = match &event.checkpoint {
-                Some(snapshot) => Some(put_snapshot(&transaction, snapshot)?),
-                None => None,
-            };
             let mut conversation = parent_conversation(event.parent, &conversations)?;
-            conversation.extend(delta.messages.iter().cloned());
-            for turn in &delta.turns {
-                put_prompt_provenance(&transaction, system_prompt, &conversation, turn)?;
-            }
-            let manifest = EventManifest {
-                parent: event.parent.map(|_id| parent.clone()),
-                turn: event.turn,
-                input: input.clone(),
-                output: outputs.clone(),
-                delta: delta.id.clone(),
-                checkpoint: checkpoint.clone(),
-            };
             let mut links = Vec::new();
             if event.parent.is_some() {
-                links.push(parent);
+                links.push(parent.clone());
             }
-            links.push(input);
-            links.extend(outputs);
-            links.push(delta.id);
-            if let Some(checkpoint) = checkpoint {
-                links.push(checkpoint);
-            }
-            let event_id = put_typed(
-                &transaction,
-                EVENT_KIND,
-                EVENT_SCHEMA,
-                &manifest,
-                links.clone(),
-            )?;
+            links.push(input.clone());
+            links.extend(outputs.iter().cloned());
+            let event_id = if let Some(delta) = &event.agent_delta {
+                let delta = put_delta(&transaction, delta)?;
+                let checkpoint = match &event.checkpoint {
+                    Some(snapshot) => Some(put_snapshot(&transaction, snapshot)?),
+                    None => None,
+                };
+                conversation.extend(delta.messages.iter().cloned());
+                for turn in &delta.turns {
+                    put_prompt_provenance(&transaction, system_prompt, &conversation, turn)?;
+                }
+                let manifest = LegacyEventManifest {
+                    parent: event.parent.map(|_id| parent.clone()),
+                    turn: event.turn,
+                    input: input.clone(),
+                    output: outputs.clone(),
+                    delta: delta.id.clone(),
+                    checkpoint: checkpoint.clone(),
+                };
+                links.push(delta.id);
+                if let Some(checkpoint) = checkpoint {
+                    links.push(checkpoint);
+                }
+                put_typed(
+                    &transaction,
+                    EVENT_KIND,
+                    EVENT_SCHEMA_V1,
+                    &manifest,
+                    links.clone(),
+                )?
+            } else {
+                let mut journal = Vec::new();
+                for event in &event.agent_events {
+                    let artifacts = put_journal_event(&transaction, event)?;
+                    if let Some(message) = &artifacts.message {
+                        conversation.push(message.clone());
+                    }
+                    if let Some(turn) = &artifacts.turn {
+                        put_prompt_provenance(&transaction, system_prompt, &conversation, turn)?;
+                    }
+                    links.push(artifacts.id.clone());
+                    journal.push(artifacts.id);
+                }
+                let manifest = EventManifest {
+                    parent: event.parent.map(|_id| parent.clone()),
+                    turn: event.turn,
+                    input: input.clone(),
+                    output: outputs.clone(),
+                    journal,
+                };
+                put_typed(
+                    &transaction,
+                    EVENT_KIND,
+                    EVENT_SCHEMA_V2,
+                    &manifest,
+                    links.clone(),
+                )?
+            };
             let derivation = Derivation::new(
-                "SessionAppend:v1",
+                "SessionAppend:v2",
                 event_id.clone(),
                 links,
                 &json!({"turn": event.turn}),
@@ -403,19 +463,79 @@ fn load_events(
     let mut events = Vec::new();
     let mut conversations = Vec::new();
     for (index, id) in ids.iter().enumerate() {
-        let manifest = get_typed::<EventManifest>(store, id, EVENT_KIND, EVENT_SCHEMA)?;
-        let parent = match &manifest.parent {
+        let Some(object) = store.get_object(id).map_err(session_store_error)? else {
+            return Err(session_error(format!("object {id} is missing")));
+        };
+        if object.kind() != EVENT_KIND {
+            return Err(session_error(format!(
+                "object {id} has kind {}, expected {EVENT_KIND}",
+                object.kind()
+            )));
+        }
+        let (
+            parent_object,
+            turn,
+            input_id,
+            output_ids,
+            agent_events,
+            agent_delta,
+            checkpoint,
+            messages,
+        ) = match object.schema() {
+            EVENT_SCHEMA_V1 => {
+                let manifest = object
+                    .decode_cbor::<LegacyEventManifest>()
+                    .map_err(session_store_error)?;
+                let (delta, messages) = get_delta(store, &manifest.delta)?;
+                let checkpoint = match &manifest.checkpoint {
+                    Some(checkpoint) => Some(get_snapshot(store, checkpoint)?),
+                    None => None,
+                };
+                (
+                    manifest.parent,
+                    manifest.turn,
+                    manifest.input,
+                    manifest.output,
+                    Vec::new(),
+                    Some(delta),
+                    checkpoint,
+                    messages,
+                )
+            }
+            EVENT_SCHEMA_V2 => {
+                let manifest = object
+                    .decode_cbor::<EventManifest>()
+                    .map_err(session_store_error)?;
+                let (agent_events, messages) = get_journal_events(store, &manifest.journal)?;
+                (
+                    manifest.parent,
+                    manifest.turn,
+                    manifest.input,
+                    manifest.output,
+                    agent_events,
+                    None,
+                    None,
+                    messages,
+                )
+            }
+            schema => {
+                return Err(session_error(format!(
+                    "object {id} has schema {schema}, expected {EVENT_SCHEMA_V1} or {EVENT_SCHEMA_V2}"
+                )));
+            }
+        };
+        let parent = match &parent_object {
             Some(parent) => Some(event_id_for_object(&ids[..index], parent)?),
             None => None,
         };
         let input = get_typed::<SessionInput>(
             store,
-            &manifest.input,
+            &input_id,
             "ansi.session_input",
             "ansi.session_input.v1",
         )?;
         let mut output = Vec::new();
-        for output_id in &manifest.output {
+        for output_id in &output_ids {
             output.push(get_typed::<ReplOutput>(
                 store,
                 output_id,
@@ -423,11 +543,6 @@ fn load_events(
                 "ansi.repl_output.v1",
             )?);
         }
-        let (delta, messages) = get_delta(store, &manifest.delta)?;
-        let checkpoint = match &manifest.checkpoint {
-            Some(checkpoint) => Some(get_snapshot(store, checkpoint)?),
-            None => None,
-        };
         let mut conversation = parent_conversation(parent, &conversations)?;
         conversation.extend(messages);
         let event_number = u64::try_from(index.saturating_add(1))
@@ -435,10 +550,11 @@ fn load_events(
         events.push(SessionEvent {
             id: SessionEventId(event_number),
             parent,
-            turn: manifest.turn,
+            turn,
             input,
             output,
-            agent_delta: delta,
+            agent_events,
+            agent_delta,
             checkpoint,
         });
         conversations.push(conversation);
@@ -499,6 +615,154 @@ fn event_id_for_object(
     Err(session_error(format!(
         "session ref points at unknown event {target}"
     )))
+}
+
+fn put_journal_event(
+    transaction: &StoreTransaction<'_>,
+    event: &DurableSessionEvent,
+) -> Result<JournalEventArtifacts, ReplBackendError> {
+    let (manifest, links, message, turn) = match event {
+        DurableSessionEvent::MessageAppended(message) => {
+            let id = put_typed(
+                transaction,
+                "ansi.conversation_message",
+                "ansi.conversation_message.v1",
+                message,
+                Vec::new(),
+            )?;
+            (
+                JournalEventManifest::MessageAppended(id.clone()),
+                vec![id.clone()],
+                Some(id),
+                None,
+            )
+        }
+        DurableSessionEvent::KnowledgeObserved(observation) => {
+            let id = put_typed(
+                transaction,
+                "ansi.observation",
+                "ansi.observation.v1",
+                observation,
+                Vec::new(),
+            )?;
+            (
+                JournalEventManifest::KnowledgeObserved(id.clone()),
+                vec![id],
+                None,
+                None,
+            )
+        }
+        DurableSessionEvent::TraceAppended(trace) => {
+            let id = put_typed(
+                transaction,
+                "ansi.coding_trace_event",
+                "ansi.coding_trace_event.v1",
+                trace,
+                Vec::new(),
+            )?;
+            (
+                JournalEventManifest::TraceAppended(id.clone()),
+                vec![id],
+                None,
+                None,
+            )
+        }
+        DurableSessionEvent::TurnRecorded(trace) => {
+            let artifacts = put_turn(transaction, trace)?;
+            (
+                JournalEventManifest::TurnRecorded(artifacts.id.clone()),
+                vec![artifacts.id.clone()],
+                None,
+                Some(artifacts),
+            )
+        }
+        DurableSessionEvent::UserActionRecorded(action) => {
+            let ids = put_user_actions(transaction, std::slice::from_ref(action))?;
+            let Some(id) = ids.into_iter().next() else {
+                return Err(session_error("user-action event produced no object"));
+            };
+            (
+                JournalEventManifest::UserActionRecorded(id.clone()),
+                vec![id],
+                None,
+                None,
+            )
+        }
+        DurableSessionEvent::TurnStarted(turn) => (
+            JournalEventManifest::TurnStarted(*turn),
+            Vec::new(),
+            None,
+            None,
+        ),
+        DurableSessionEvent::StateChanged(state) => (
+            JournalEventManifest::StateChanged(*state),
+            Vec::new(),
+            None,
+            None,
+        ),
+    };
+    let id = put_typed(
+        transaction,
+        JOURNAL_EVENT_KIND,
+        JOURNAL_EVENT_SCHEMA,
+        &manifest,
+        links,
+    )?;
+    Ok(JournalEventArtifacts { id, message, turn })
+}
+
+fn get_journal_events(
+    store: &ContentStore,
+    ids: &[ObjectId],
+) -> Result<(Vec<DurableSessionEvent>, Vec<ObjectId>), ReplBackendError> {
+    let mut events = Vec::new();
+    let mut messages = Vec::new();
+    for id in ids {
+        let manifest =
+            get_typed::<JournalEventManifest>(store, id, JOURNAL_EVENT_KIND, JOURNAL_EVENT_SCHEMA)?;
+        let event = match manifest {
+            JournalEventManifest::MessageAppended(message) => {
+                let value = get_typed(
+                    store,
+                    &message,
+                    "ansi.conversation_message",
+                    "ansi.conversation_message.v1",
+                )?;
+                messages.push(message);
+                DurableSessionEvent::MessageAppended(value)
+            }
+            JournalEventManifest::KnowledgeObserved(observation) => {
+                DurableSessionEvent::KnowledgeObserved(get_typed(
+                    store,
+                    &observation,
+                    "ansi.observation",
+                    "ansi.observation.v1",
+                )?)
+            }
+            JournalEventManifest::TraceAppended(trace) => {
+                DurableSessionEvent::TraceAppended(get_typed(
+                    store,
+                    &trace,
+                    "ansi.coding_trace_event",
+                    "ansi.coding_trace_event.v1",
+                )?)
+            }
+            JournalEventManifest::TurnRecorded(turn) => {
+                DurableSessionEvent::TurnRecorded(get_turn(store, &turn)?)
+            }
+            JournalEventManifest::UserActionRecorded(action) => {
+                let mut actions = get_user_actions(store, std::slice::from_ref(&action))?;
+                let Some(action) = actions.pop() else {
+                    return Err(session_error("user-action event has no value"));
+                };
+                DurableSessionEvent::UserActionRecorded(action)
+            }
+            JournalEventManifest::TurnStarted(turn) => DurableSessionEvent::TurnStarted(turn),
+            JournalEventManifest::StateChanged(state) => DurableSessionEvent::StateChanged(state),
+        };
+        events.push(event);
+    }
+    Ok((events, messages))
 }
 
 fn put_delta(

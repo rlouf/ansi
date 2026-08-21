@@ -18,10 +18,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::provider::model::ConversationModel;
 use crate::runtime::agent::{
-    AgentEnvironment, CodingAgent, CodingAgentCursor, CodingAgentDelta, CodingAgentError,
-    CodingAgentEvent, CodingAgentEventSink, CodingAgentSnapshot, CodingStepOutcome,
-    ModelInvocationPreview, UserShellInvocation,
+    AgentEnvironment, CodingAgent, CodingAgentDelta, CodingAgentError, CodingAgentEvent,
+    CodingAgentEventSink, CodingAgentSnapshot, CodingStepOutcome, ModelInvocationPreview,
+    UserShellInvocation,
 };
+use crate::runtime::session::DurableSessionEvent;
 use crate::semantic::action::{Action, Bash, WriteTarget};
 use crate::semantic::observation::{CommandFinished, Observation};
 use crate::semantic::refs::FileRef;
@@ -146,7 +147,11 @@ pub(super) struct SessionEvent {
     pub(super) turn: Option<u64>,
     pub(super) input: SessionInput,
     pub(super) output: Vec<ReplOutput>,
-    pub(super) agent_delta: CodingAgentDelta,
+    #[serde(default)]
+    pub(super) agent_events: Vec<DurableSessionEvent>,
+    #[serde(default)]
+    pub(super) agent_delta: Option<CodingAgentDelta>,
+    #[serde(default)]
     pub(super) checkpoint: Option<CodingAgentSnapshot>,
 }
 
@@ -222,8 +227,7 @@ impl SessionLog {
         &mut self,
         input: SessionInput,
         output: Vec<ReplOutput>,
-        agent_delta: CodingAgentDelta,
-        checkpoint: Option<CodingAgentSnapshot>,
+        agent_events: Vec<DurableSessionEvent>,
         turn: Option<u64>,
     ) {
         let parent = self.active_head();
@@ -234,8 +238,9 @@ impl SessionLog {
             turn,
             input,
             output,
-            agent_delta,
-            checkpoint,
+            agent_events,
+            agent_delta: None,
+            checkpoint: None,
         });
         self.branches.insert(self.active_branch.clone(), Some(id));
     }
@@ -456,7 +461,7 @@ where
         emit: &mut dyn FnMut(ReplOutput),
     ) -> Result<BackendAction, ReplBackendError> {
         self.cancellation.store(false, Ordering::SeqCst);
-        let cursor = self.agent.cursor();
+        let cursor = self.agent.session_event_cursor();
         self.agent.submit_user(&text)?;
         let mut output = Vec::new();
         for _turn in 0..self.max_turns.get() {
@@ -532,7 +537,7 @@ where
         emit: &mut dyn FnMut(ReplOutput),
     ) -> Result<BackendAction, ReplBackendError> {
         self.cancellation.store(false, Ordering::SeqCst);
-        let cursor = self.agent.cursor();
+        let cursor = self.agent.session_event_cursor();
         let mut output = Vec::new();
         let paths = known_paths(&self.agent);
         let action = Action::Bash(Bash {
@@ -569,7 +574,7 @@ where
         require_interactive_terminal(
             "`!` requires an interactive terminal; use `!!command` to capture output",
         )?;
-        let cursor = self.agent.cursor();
+        let cursor = self.agent.session_event_cursor();
         let shell = configured_shell();
         let display = match &invocation {
             UserShellInvocation::Interactive => shell.display().to_string(),
@@ -606,7 +611,7 @@ where
         &mut self,
         emit: &mut dyn FnMut(ReplOutput),
     ) -> Result<BackendAction, ReplBackendError> {
-        let cursor = self.agent.cursor();
+        let cursor = self.agent.session_event_cursor();
         let mut output = Vec::new();
         if io::stdin().is_terminal() && io::stdout().is_terminal() {
             emit_recorded(
@@ -731,7 +736,7 @@ where
             emit(ReplOutput::Error(format!("turn {number} does not exist")));
             return Ok(());
         };
-        let commands = event.agent_delta.command_observations();
+        let commands = session_command_observations(event);
         if commands.is_empty() {
             emit(ReplOutput::Notice(format!(
                 "turn {number} has no captured command output"
@@ -798,30 +803,24 @@ where
 
     fn record(
         &mut self,
-        cursor: CodingAgentCursor,
+        cursor: usize,
         input: SessionInput,
         output: Vec<ReplOutput>,
     ) -> Result<(), ReplBackendError> {
         let turn = self.log.next_turn();
-        let delta = self.agent.delta_since(&cursor)?;
-        let checkpoint = if turn.is_power_of_two() {
-            Some(self.agent.snapshot())
-        } else {
-            None
-        };
-        self.log
-            .append(input, output, delta, checkpoint, Some(turn));
+        let events = self.agent.session_events_since(cursor)?;
+        self.log.append(input, output, events, Some(turn));
         self.persist_sessions()
     }
 
     fn record_transient(
         &mut self,
-        cursor: CodingAgentCursor,
+        cursor: usize,
         input: SessionInput,
         output: Vec<ReplOutput>,
     ) -> Result<(), ReplBackendError> {
-        let delta = self.agent.delta_since(&cursor)?;
-        self.log.append(input, output, delta, None, None);
+        let events = self.agent.session_events_since(cursor)?;
+        self.log.append(input, output, events, None);
         self.persist_sessions()
     }
 
@@ -1341,6 +1340,23 @@ fn format_command_status(command: &CommandFinished) -> String {
     compact_command_result(command).summary()
 }
 
+fn session_command_observations(event: &SessionEvent) -> Vec<&CommandFinished> {
+    if let Some(delta) = &event.agent_delta {
+        return delta.command_observations();
+    }
+    let mut commands = Vec::new();
+    for event in &event.agent_events {
+        let DurableSessionEvent::KnowledgeObserved(observation) = event else {
+            continue;
+        };
+        let Observation::CommandFinished(command) = observation else {
+            continue;
+        };
+        commands.push(command);
+    }
+    commands
+}
+
 fn render_context(preview: &ModelInvocationPreview) -> Result<String, ReplBackendError> {
     let messages = serde_json::to_string_pretty(preview.messages())
         .map_err(|error| session_error(format!("could not render context messages: {error}")))?;
@@ -1383,7 +1399,11 @@ where
         let Some(event) = log.event(*id) else {
             return Err(session_error("session lineage references a missing event"));
         };
-        agent.apply_delta(event.agent_delta.clone())?;
+        if !event.agent_events.is_empty() {
+            agent.apply_session_events(&event.agent_events)?;
+        } else if let Some(delta) = &event.agent_delta {
+            agent.apply_delta(delta.clone())?;
+        }
     }
     Ok(())
 }

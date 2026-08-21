@@ -714,6 +714,16 @@ fn sqlite_session_store_deduplicates_components_and_records_prompt_provenance() 
     let tools = object_kind_count(&connection, "ansi.model_tool_definition");
     let requests = object_kind_count(&connection, "ansi.model_request");
     let request_options = object_kind_count(&connection, "ansi.model_request_options");
+    let journal_events = object_kind_count(&connection, "ansi.agent_session_event");
+    let legacy_deltas = object_kind_count(&connection, "ansi.agent_delta");
+    let legacy_checkpoints = object_kind_count(&connection, "ansi.agent_checkpoint");
+    let v2_events = connection
+        .query_row(
+            "SELECT COUNT(*) FROM objects WHERE kind = 'ansi.session_event' AND schema = 'ansi.session_event.v2'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
     let responses = connection
         .query_row(
             "SELECT COUNT(*) FROM derivations WHERE producer = 'ModelResponse:v1'",
@@ -726,6 +736,10 @@ fn sqlite_session_store_deduplicates_components_and_records_prompt_provenance() 
     assert_eq!(requests, 2);
     assert_eq!(request_options, 1);
     assert_eq!(responses, 2);
+    assert!(journal_events > 0);
+    assert_eq!(v2_events, 2);
+    assert_eq!(legacy_deltas, 0);
+    assert_eq!(legacy_checkpoints, 0);
 }
 
 #[test]
@@ -916,10 +930,18 @@ fn version_two_cbor_store_is_imported_with_a_backup() {
     assert!(root.path().join("state/legacy.cbor.v2.cbor").exists());
     let bytes = std::fs::read(store).unwrap();
     assert!(bytes.starts_with(b"SQLite format 3\0"));
+
+    drop(backend);
+    let resumed = agent(root.path(), ScriptedModel::new(Vec::new()));
+    let reopened = AnsiAgentBackend::new(resumed, NonZeroUsize::new(10).unwrap())
+        .with_session_store(root.path().join("state/legacy.cbor"))
+        .unwrap();
+    assert_eq!(reopened.next_turn(), 2);
+    assert_eq!(reopened.agent().conversation().messages().len(), 2);
 }
 
 #[test]
-fn session_store_replays_manual_action_deltas_after_a_checkpoint() {
+fn session_store_replays_manual_action_journal_events() {
     let root = TempDir::new().unwrap();
     let store = root.path().join("state/session-events.sqlite");
     let initial = agent(

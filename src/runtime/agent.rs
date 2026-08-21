@@ -1381,6 +1381,49 @@ where
         self.session.events()
     }
 
+    /// Returns a compact position in the post-checkpoint orchestration journal.
+    #[must_use]
+    pub fn session_event_cursor(&self) -> usize {
+        self.session.events().len()
+    }
+
+    /// Returns events appended after a journal position.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodingAgentError::SnapshotMismatch`] when the position is not
+    /// a prefix of the current post-checkpoint journal.
+    pub fn session_events_since(
+        &self,
+        cursor: usize,
+    ) -> Result<Vec<DurableSessionEvent>, CodingAgentError> {
+        let Some(events) = self.session.events().get(cursor..) else {
+            return Err(CodingAgentError::SnapshotMismatch {
+                message: "session-event cursor is not a journal prefix".to_owned(),
+            });
+        };
+        Ok(events.to_vec())
+    }
+
+    /// Replays durable orchestration events after the current checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conversation error if the journal violates provider-neutral
+    /// message ordering.
+    pub fn apply_session_events(
+        &mut self,
+        events: &[DurableSessionEvent],
+    ) -> Result<(), CodingAgentError> {
+        for event in events {
+            self.session.record(event.clone())?;
+        }
+        self.turn_actions.clear();
+        self.turn_observations.clear();
+        self.turn_executions.clear();
+        Ok(())
+    }
+
     /// Returns the exact system prompt supplied separately to the model.
     #[must_use]
     pub fn system_prompt(&self) -> &str {
