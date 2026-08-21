@@ -691,7 +691,7 @@ fn put_turn(
     let contract = put_typed(
         transaction,
         "ansi.action_contract",
-        "ansi.action_contract.v1",
+        "ansi.action_contract.v2",
         &trace.contract,
         Vec::new(),
     )?;
@@ -782,12 +782,7 @@ fn put_turn(
 
 fn get_turn(store: &ContentStore, id: &ObjectId) -> Result<TurnTrace, ReplBackendError> {
     let manifest = get_typed::<TurnManifest>(store, id, "ansi.turn_trace", "ansi.turn_trace.v1")?;
-    let contract = get_typed::<ActionContract>(
-        store,
-        &manifest.contract,
-        "ansi.action_contract",
-        "ansi.action_contract.v1",
-    )?;
+    let contract = get_action_contract(store, &manifest.contract)?;
     let surface = get_values::<ModelToolDefinition>(
         store,
         &manifest.surface,
@@ -1175,6 +1170,29 @@ fn get_typed<T: DeserializeOwned>(
         return Err(session_error(format!("object {id} is missing")));
     };
     decode_expected(object, id, kind, schema)
+}
+
+fn get_action_contract(
+    store: &ContentStore,
+    id: &ObjectId,
+) -> Result<ActionContract, ReplBackendError> {
+    let Some(object) = store.get_object(id).map_err(session_store_error)? else {
+        return Err(session_error(format!("object {id} is missing")));
+    };
+    if object.kind() != "ansi.action_contract" {
+        return Err(session_error(format!(
+            "object {id} has kind {}, expected ansi.action_contract",
+            object.kind()
+        )));
+    }
+    match object.schema() {
+        "ansi.action_contract.v1" | "ansi.action_contract.v2" => {
+            object.decode_cbor().map_err(session_store_error)
+        }
+        schema => Err(session_error(format!(
+            "object {id} has schema {schema}, expected ansi.action_contract.v1 or ansi.action_contract.v2"
+        ))),
+    }
 }
 
 fn get_typed_from_transaction<T: DeserializeOwned>(

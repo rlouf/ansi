@@ -1422,7 +1422,7 @@ where
                     &self.workspace_root,
                 ) {
                     Ok(LoweredInvocation::Semantic(action)) => {
-                        if let Err(error) = contract.validate(&action) {
+                        if let Err(error) = contract.authorize(&action, &self.knowledge) {
                             return ModelVisibleResult::error(
                                 ModelResultErrorCode::InvalidArguments,
                                 error.to_string(),

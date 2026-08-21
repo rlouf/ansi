@@ -16,7 +16,6 @@ use crate::semantic::refs::{FileRef, Revision, WorkspaceRevision};
 pub struct EditTargetContract {
     file: FileRef,
     base_revision: Revision,
-    contents: String,
 }
 
 impl EditTargetContract {
@@ -30,12 +29,6 @@ impl EditTargetContract {
     #[must_use]
     pub const fn base_revision(&self) -> &Revision {
         &self.base_revision
-    }
-
-    /// Returns the source domain from which nonempty search strings may be selected.
-    #[must_use]
-    pub fn contents(&self) -> &str {
-        &self.contents
     }
 }
 
@@ -183,9 +176,6 @@ impl ActionContract {
                     if replacement.search == replacement.replacement {
                         return Err(ContractViolation::NoChange);
                     }
-                    if !target.contents.contains(&replacement.search) {
-                        return Err(ContractViolation::EditSearchNotInSnapshot);
-                    }
                 }
                 Ok(())
             }
@@ -199,6 +189,32 @@ impl ActionContract {
                 }
             }
         }
+    }
+
+    /// Authorizes one action against this contract and current knowledge.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContractViolation`] when the action is structurally invalid,
+    /// revision-stale, or refers to edit text absent from the pinned snapshot.
+    pub fn authorize(
+        &self,
+        action: &Action,
+        knowledge: &KnowledgeState,
+    ) -> Result<(), ContractViolation> {
+        self.validate(action)?;
+        let Action::Edit(edit) = action else {
+            return Ok(());
+        };
+        let Some(snapshot) = knowledge.snapshot(edit.file, &edit.base_revision) else {
+            return Err(ContractViolation::UneditableFile { file: edit.file });
+        };
+        for replacement in &edit.replacements {
+            if !snapshot.contents().contains(&replacement.search) {
+                return Err(ContractViolation::EditSearchNotInSnapshot);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -228,7 +244,6 @@ pub fn build_contract(state: &KnowledgeState) -> ActionContract {
                 EditTargetContract {
                     file: file.reference(),
                     base_revision: snapshot.revision().clone(),
-                    contents: snapshot.contents().to_owned(),
                 },
             ))
         })

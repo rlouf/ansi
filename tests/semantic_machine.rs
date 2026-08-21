@@ -57,7 +57,8 @@ fn read_snapshot_unlocks_only_a_revision_bound_exact_edit() {
     let after_read = build_contract(&state);
     let edit_domain = after_read.editable_files().get(&source).unwrap();
     assert_eq!(edit_domain.base_revision(), &revision("file-1"));
-    assert!(edit_domain.contents().contains("return False"));
+    let encoded = serde_cbor::to_vec(&after_read).unwrap();
+    assert!(!String::from_utf8_lossy(&encoded).contains("return False"));
 
     let valid = Action::Edit(Edit {
         file: source,
@@ -68,7 +69,7 @@ fn read_snapshot_unlocks_only_a_revision_bound_exact_edit() {
         }],
         replace_all: false,
     });
-    assert_eq!(after_read.validate(&valid), Ok(()));
+    assert_eq!(after_read.authorize(&valid, &state), Ok(()));
 
     let invented_search = Action::Edit(Edit {
         file: source,
@@ -80,7 +81,7 @@ fn read_snapshot_unlocks_only_a_revision_bound_exact_edit() {
         replace_all: false,
     });
     assert_eq!(
-        after_read.validate(&invented_search),
+        after_read.authorize(&invented_search, &state),
         Err(ContractViolation::EditSearchNotInSnapshot)
     );
 }
