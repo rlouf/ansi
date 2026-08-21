@@ -107,22 +107,25 @@ captured execution, so this works semantically:
 Like ordinary shell escapes, a one-line `!cd` or `!export` changes only its
 child shell. Open `!` when a sequence needs persistent shell-local state.
 
-`%help` lists the available commands. `%history` and `%show` inspect numbered
-events, `%output N` displays complete captured command output for turn `N`,
-`%context` prints the complete next provider-request prefix. `%request` shows
-the latest exact dispatched request, `%request N` selects a turn, and
-`%request diff A B` compares request components. `%diff` inspects the worktree
-without consuming a turn, and `%fork`, `%sessions`, and `%switch` manage
+`/help` lists the available commands, and `/help COMMAND` explains one command.
+`/history` and `/show` inspect numbered events, `/output N` displays complete
+captured command output for turn `N`, and `/context` prints the complete next
+provider-request prefix. `/request` shows the latest exact dispatched request,
+`/request N` selects a turn, and `/request diff A B` compares request
+components. `/diff` inspects the worktree without consuming a turn, and
+`/fork`, `/sessions`, and `/switch` manage
 context branches. Ctrl-C requests cancellation of streamed model output;
-Ctrl-D or `%quit` exits.
+Ctrl-D or `/quit` exits. Only names in the command catalog are interpreted by
+the harness; other slash-prefixed input, including absolute paths, remains
+ordinary prompt text.
 
-`%diff` is still appended to the canonical event graph; it is simply an
+`/diff` is still appended to the canonical event graph; it is simply an
 unnumbered inspection event.
 
 Interactive input history persists under `$XDG_STATE_HOME/ansi/history` (or
 `~/.local/state/ansi/history`). Ctrl-O opens the current input buffer in
-`$VISUAL` or `$EDITOR`. `%history` and `%context` use `$PAGER` when configured,
-and interactive `%diff` delegates to Git so its pager and external-diff
+`$VISUAL` or `$EDITOR`. `/history` and `/context` use `$PAGER` when configured,
+and interactive `/diff` delegates to Git so its pager and external-diff
 configuration remain active. Generate completion scripts with, for example,
 `ansi completions bash` or `ansi completions zsh`.
 
@@ -145,7 +148,7 @@ ansi sessions rename auth-fix login-regression
 
 `ansi sessions` shows recency, names, and the first prompt as a preview without
 entering the REPL. Names are unique within a workspace and do not replace the
-stable session ID. Use `%sessions` and `%switch NAME_OR_ID` for the same
+stable session ID. Use `/sessions` and `/switch NAME_OR_ID` for the same
 discovery and selection workflow interactively.
 
 The shared database namespaces journals by canonical workspace identity, so a
@@ -185,14 +188,14 @@ when assistant text starts streaming, leaving the answer and a turn summary:
 ```text
 Fixed escaped delimiters and added regression coverage.
 
-✓ 9 steps · 2 files edited · 3 commands passed · 23s · %show 12 for details
+✓ 9 steps · 2 files edited · 3 commands passed · 23s · /show 12 for details
 ```
 
 Failed commands, rejected actions, cancellations, and runtime errors remain
-visible. The summary points to `%show N`, which replays the complete recorded
-trace; `%output N` displays exact captured stdout and stderr. Raw non-terminal
-output and `--json` retain their detailed event behavior. Human `!` commands
-inherit the terminal and display their own output live.
+visible. `/show N` replays the complete recorded trace, while `/output N`
+displays exact captured stdout and stderr. Raw non-terminal output and `--json`
+retain their detailed event behavior. Human `!` commands inherit the terminal
+and display their own output live.
 
 ## Run an isolated one-shot task
 

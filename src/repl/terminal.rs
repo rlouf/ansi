@@ -15,7 +15,7 @@ use reedline::{
 
 use super::{
     InterruptContext, ReplEvent, ReplInput, ReplSession, ReplSubmission, interrupt_event,
-    parse_event,
+    magic_command_completions, parse_event,
 };
 
 /// Reads edited terminal input without owning any runtime behavior.
@@ -54,16 +54,7 @@ impl TerminalRepl {
         let ansi = io::stdout().is_terminal();
         let interactive = io::stdin().is_terminal() && ansi;
         let (editor, editor_file) = if interactive {
-            let mut commands = vec![
-                "%help".to_owned(),
-                "%history".to_owned(),
-                "%output".to_owned(),
-                "%context".to_owned(),
-                "%skills".to_owned(),
-                "%diff".to_owned(),
-                "%sessions".to_owned(),
-                "%quit".to_owned(),
-            ];
+            let mut commands = magic_command_completions();
             for name in skill_names {
                 commands.push("$".to_owned() + name);
             }

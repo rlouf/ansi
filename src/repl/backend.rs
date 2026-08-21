@@ -22,7 +22,7 @@ use crate::semantic::observation::Observation;
 use super::activity::{AgentRun, run_with_agent_events};
 use super::log::{SessionEventId, SessionInput, SessionLog};
 use super::render::*;
-use super::{MagicCommand, ReplInput, ReplOutput, UserShellCommand};
+use super::{MagicCommand, ReplInput, ReplOutput, UserShellCommand, magic_command_help};
 use crate::store::session::{
     ContentSessionStore, SessionSummary, resolve_session, short_session_id,
 };
@@ -567,9 +567,7 @@ where
         emit: &mut dyn FnMut(ReplOutput),
     ) -> Result<BackendAction, ReplBackendError> {
         match command {
-            MagicCommand::Help => emit(ReplOutput::Notice(
-                "!command (interactive) · !!command (captured) · ! (subshell)\n%help %history %show N %output N %fork N %sessions %switch NAME_OR_ID %context %skills %request [N] %request diff A B %diff %quit".to_owned(),
-            )),
+            MagicCommand::Help(topic) => emit(ReplOutput::Notice(magic_command_help(topic))),
             MagicCommand::History => {
                 let history = self.render_history();
                 if !page_text(&history)? {

@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
 use ansi::repl::{
-    ActivityKind, CommandOutcome, CommandResult, InterruptContext, MagicCommand, OutputStyle,
-    ReplActivity, ReplEvent, ReplInput, ReplOutput, ReplRenderer, UserShellCommand,
-    interrupt_event, parse_event, parse_input,
+    ActivityKind, CommandOutcome, CommandResult, InterruptContext, MagicCommand, MagicCommandName,
+    OutputStyle, ReplActivity, ReplEvent, ReplInput, ReplOutput, ReplRenderer, UserShellCommand,
+    interrupt_event, magic_command_completions, magic_command_help, parse_event, parse_input,
 };
 use ansi::runtime::agent::UserShellInvocation;
 use unicode_width::UnicodeWidthStr as _;
@@ -34,29 +34,33 @@ fn parses_text_shell_and_magic_commands() {
     );
 
     let cases = [
-        ("%help", MagicCommand::Help),
-        ("%history", MagicCommand::History),
-        ("%show 12", MagicCommand::Show(12)),
-        ("%output 12", MagicCommand::Output(12)),
-        ("%fork 12", MagicCommand::Fork(12)),
-        ("%sessions", MagicCommand::Sessions),
+        ("/help", MagicCommand::Help(None)),
         (
-            "%switch experiment",
+            "/help request",
+            MagicCommand::Help(Some(MagicCommandName::Request)),
+        ),
+        ("/history", MagicCommand::History),
+        ("/show 12", MagicCommand::Show(12)),
+        ("/output 12", MagicCommand::Output(12)),
+        ("/fork 12", MagicCommand::Fork(12)),
+        ("/sessions", MagicCommand::Sessions),
+        (
+            "/switch experiment",
             MagicCommand::Switch("experiment".into()),
         ),
-        ("%context", MagicCommand::Context),
-        ("%skills", MagicCommand::Skills),
-        ("%request", MagicCommand::Request(None)),
-        ("%request 4", MagicCommand::Request(Some(4))),
+        ("/context", MagicCommand::Context),
+        ("/skills", MagicCommand::Skills),
+        ("/request", MagicCommand::Request(None)),
+        ("/request 4", MagicCommand::Request(Some(4))),
         (
-            "%request diff 2 4",
+            "/request diff 2 4",
             MagicCommand::RequestDiff {
                 before: 2,
                 after: 4,
             },
         ),
-        ("%diff", MagicCommand::Diff),
-        ("%quit", MagicCommand::Quit),
+        ("/diff", MagicCommand::Diff),
+        ("/quit", MagicCommand::Quit),
     ];
     for (input, expected) in cases {
         assert_eq!(
@@ -64,6 +68,51 @@ fn parses_text_shell_and_magic_commands() {
             Some(ReplInput::Magic(expected))
         );
     }
+}
+
+#[test]
+fn unknown_slash_and_percent_prefixed_input_remains_model_text() {
+    let cases = [
+        "/",
+        "/tmp/output is malformed",
+        "/unknown do something",
+        "  /var/log contains the evidence",
+        "%history",
+    ];
+    for input in cases {
+        assert_eq!(
+            parse_input(input).unwrap(),
+            Some(ReplInput::Text(input.to_owned()))
+        );
+    }
+}
+
+#[test]
+fn command_catalog_drives_help_and_completion() {
+    assert_eq!(
+        magic_command_completions(),
+        vec![
+            "/history",
+            "/show",
+            "/output",
+            "/context",
+            "/skills",
+            "/request",
+            "/diff",
+            "/fork",
+            "/sessions",
+            "/switch",
+            "/help",
+            "/quit",
+        ]
+    );
+    let help = magic_command_help(None);
+    for command in magic_command_completions() {
+        assert!(help.contains(&command), "help omitted {command}");
+    }
+    let request = magic_command_help(Some(MagicCommandName::Request));
+    assert!(request.contains("/request [TURN]"));
+    assert!(request.contains("/request diff BEFORE AFTER"));
 }
 
 #[test]
@@ -76,22 +125,27 @@ fn ignores_blank_input() {
 fn rejects_malformed_commands_and_arguments() {
     let cases = [
         ("!!", "captured shell command after `!!` cannot be empty"),
-        ("%", "magic command cannot be empty"),
-        ("%wat", "unknown magic command `%wat`"),
-        ("%help now", "`%help` does not accept arguments"),
-        ("%show", "`%show` requires one turn number"),
-        ("%show 1 2", "`%show` requires one turn number"),
-        ("%output", "`%output` requires one turn number"),
-        ("%fork nope", "invalid turn number `nope` for `%fork`"),
         (
-            "%request diff 1",
-            "`%request` accepts no arguments, one turn, or `diff BEFORE AFTER`",
+            "/help now later",
+            "`/help` accepts at most one command name",
         ),
-        ("%request nope", "invalid turn number `nope` for `%request`"),
-        ("%switch", "`%switch` requires one session name or ID"),
         (
-            "%switch one two",
-            "`%switch` requires one session name or ID",
+            "/help wat",
+            "unknown help topic `wat`; use `/help` to list commands",
+        ),
+        ("/show", "`/show` requires one turn number"),
+        ("/show 1 2", "`/show` requires one turn number"),
+        ("/output", "`/output` requires one turn number"),
+        ("/fork nope", "invalid turn number `nope` for `/fork`"),
+        (
+            "/request diff 1",
+            "`/request` accepts no arguments, one turn, or `diff BEFORE AFTER`",
+        ),
+        ("/request nope", "invalid turn number `nope` for `/request`"),
+        ("/switch", "`/switch` requires one session name or ID"),
+        (
+            "/switch one two",
+            "`/switch` requires one session name or ID",
         ),
     ];
     for (input, expected) in cases {
@@ -111,7 +165,7 @@ fn assigns_turns_only_to_text_and_shell_submissions() {
     };
     assert_eq!(shell.turn(), Some(12));
 
-    let Some(ReplEvent::Submitted(magic)) = parse_event("%history", 12).unwrap() else {
+    let Some(ReplEvent::Submitted(magic)) = parse_event("/history", 12).unwrap() else {
         panic!("expected magic submission");
     };
     assert_eq!(magic.turn(), None);

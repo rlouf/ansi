@@ -6,6 +6,7 @@
 
 mod activity;
 mod backend;
+mod command;
 mod input;
 pub(crate) mod log;
 mod output;
@@ -14,6 +15,7 @@ pub(crate) mod render;
 mod terminal;
 
 pub use crate::runtime::agent::UserShellInvocation;
+pub use command::{MagicCommandName, magic_command_completions, magic_command_help};
 pub use input::{MagicCommand, ParseReplInputError, ReplInput, UserShellCommand, parse_input};
 pub use output::{
     ActivityKind, CommandOutcome, CommandResult, OutputStyle, ReplActivity, ReplOutput,

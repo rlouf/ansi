@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::runtime::agent::UserShellInvocation;
 
+use super::command::{MagicCommandName, magic_command_name};
+
 /// Represents input submitted from the agent prompt.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ReplInput {
@@ -27,7 +29,7 @@ impl ReplInput {
     /// use ansi::repl::{MagicCommand, ReplInput};
     ///
     /// assert!(ReplInput::Text("help".into()).consumes_turn());
-    /// assert!(!ReplInput::Magic(MagicCommand::Help).consumes_turn());
+    /// assert!(!ReplInput::Magic(MagicCommand::Help(None)).consumes_turn());
     /// ```
     #[must_use]
     pub const fn consumes_turn(&self) -> bool {
@@ -69,11 +71,11 @@ impl fmt::Display for UserShellCommand {
     }
 }
 
-/// Represents a typed percent-prefixed REPL command.
+/// Represents a typed slash-prefixed REPL command.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MagicCommand {
     /// Displays command help.
-    Help,
+    Help(Option<MagicCommandName>),
     /// Displays input history.
     History,
     /// Displays a numbered turn.
@@ -130,13 +132,14 @@ impl Error for ParseReplInputError {}
 /// Parses one edited line into input for the enclosing runtime.
 ///
 /// Blank input returns [`None`]. Leading whitespace is preserved for ordinary
-/// text, while shell and magic command arguments are trimmed.
+/// text, while shell and slash-command arguments are trimmed. A slash prefix
+/// is host-controlled only when the first token names a registered command;
+/// all other slash-prefixed input remains model text.
 ///
 /// # Errors
 ///
-/// Returns [`ParseReplInputError`] for an empty captured shell command, unknown
-/// magic commands, missing arguments, extra arguments, and invalid turn
-/// numbers.
+/// Returns [`ParseReplInputError`] for an empty captured shell command or a
+/// recognized slash command with missing, extra, or invalid arguments.
 ///
 /// # Examples
 ///
@@ -151,7 +154,7 @@ impl Error for ParseReplInputError {}
 ///     )))
 /// );
 /// assert_eq!(
-///     parse_input("%fork 12")?,
+///     parse_input("/fork 12")?,
 ///     Some(ReplInput::Magic(MagicCommand::Fork(12)))
 /// );
 /// # Ok::<(), ansi::repl::ParseReplInputError>(())
@@ -184,41 +187,61 @@ pub fn parse_input(input: &str) -> Result<Option<ReplInput>, ParseReplInputError
             invocation,
         ))));
     }
-    if let Some(command) = command.strip_prefix('%') {
-        let command = parse_magic(command)?;
+    if let Some(command) = command.strip_prefix('/')
+        && let Some(command) = parse_magic(command)?
+    {
         return Ok(Some(ReplInput::Magic(command)));
     }
 
     Ok(Some(ReplInput::Text(input.to_owned())))
 }
 
-fn parse_magic(command: &str) -> Result<MagicCommand, ParseReplInputError> {
+fn parse_magic(command: &str) -> Result<Option<MagicCommand>, ParseReplInputError> {
     let mut parts = command.split_whitespace();
     let Some(name) = parts.next() else {
-        return Err(ParseReplInputError::new("magic command cannot be empty"));
+        return Ok(None);
+    };
+    let Some(command) = magic_command_name(name) else {
+        return Ok(None);
     };
     let mut arguments = Vec::new();
     for part in parts {
         arguments.push(part);
     }
 
-    match name {
-        "help" => no_arguments(name, &arguments, MagicCommand::Help),
-        "history" => no_arguments(name, &arguments, MagicCommand::History),
-        "show" => turn_argument(name, &arguments, MagicCommand::Show),
-        "output" => turn_argument(name, &arguments, MagicCommand::Output),
-        "fork" => turn_argument(name, &arguments, MagicCommand::Fork),
-        "sessions" => no_arguments(name, &arguments, MagicCommand::Sessions),
-        "switch" => session_argument(name, &arguments),
-        "context" => no_arguments(name, &arguments, MagicCommand::Context),
-        "skills" => no_arguments(name, &arguments, MagicCommand::Skills),
-        "request" => request_arguments(&arguments),
-        "diff" => no_arguments(name, &arguments, MagicCommand::Diff),
-        "quit" => no_arguments(name, &arguments, MagicCommand::Quit),
-        unknown => Err(ParseReplInputError::new(format!(
-            "unknown magic command `%{unknown}`"
-        ))),
+    let command = match command {
+        MagicCommandName::Help => help_argument(&arguments),
+        MagicCommandName::History => no_arguments(name, &arguments, MagicCommand::History),
+        MagicCommandName::Show => turn_argument(name, &arguments, MagicCommand::Show),
+        MagicCommandName::Output => turn_argument(name, &arguments, MagicCommand::Output),
+        MagicCommandName::Context => no_arguments(name, &arguments, MagicCommand::Context),
+        MagicCommandName::Skills => no_arguments(name, &arguments, MagicCommand::Skills),
+        MagicCommandName::Request => request_arguments(&arguments),
+        MagicCommandName::Diff => no_arguments(name, &arguments, MagicCommand::Diff),
+        MagicCommandName::Fork => turn_argument(name, &arguments, MagicCommand::Fork),
+        MagicCommandName::Sessions => no_arguments(name, &arguments, MagicCommand::Sessions),
+        MagicCommandName::Switch => session_argument(name, &arguments),
+        MagicCommandName::Quit => no_arguments(name, &arguments, MagicCommand::Quit),
+    }?;
+    Ok(Some(command))
+}
+
+fn help_argument(arguments: &[&str]) -> Result<MagicCommand, ParseReplInputError> {
+    if arguments.is_empty() {
+        return Ok(MagicCommand::Help(None));
     }
+    let [topic] = arguments else {
+        return Err(ParseReplInputError::new(
+            "`/help` accepts at most one command name",
+        ));
+    };
+    let topic = topic.trim_start_matches('/');
+    let Some(topic) = magic_command_name(topic) else {
+        return Err(ParseReplInputError::new(format!(
+            "unknown help topic `{topic}`; use `/help` to list commands"
+        )));
+    };
+    Ok(MagicCommand::Help(Some(topic)))
 }
 
 fn request_arguments(arguments: &[&str]) -> Result<MagicCommand, ParseReplInputError> {
@@ -228,7 +251,7 @@ fn request_arguments(arguments: &[&str]) -> Result<MagicCommand, ParseReplInputE
     if let [turn] = arguments {
         let Ok(turn) = turn.parse::<u64>() else {
             return Err(ParseReplInputError::new(format!(
-                "invalid turn number `{turn}` for `%request`"
+                "invalid turn number `{turn}` for `/request`"
             )));
         };
         return Ok(MagicCommand::Request(Some(turn)));
@@ -236,18 +259,18 @@ fn request_arguments(arguments: &[&str]) -> Result<MagicCommand, ParseReplInputE
     if let ["diff", before, after] = arguments {
         let Ok(before) = before.parse::<u64>() else {
             return Err(ParseReplInputError::new(format!(
-                "invalid turn number `{before}` for `%request diff`"
+                "invalid turn number `{before}` for `/request diff`"
             )));
         };
         let Ok(after) = after.parse::<u64>() else {
             return Err(ParseReplInputError::new(format!(
-                "invalid turn number `{after}` for `%request diff`"
+                "invalid turn number `{after}` for `/request diff`"
             )));
         };
         return Ok(MagicCommand::RequestDiff { before, after });
     }
     Err(ParseReplInputError::new(
-        "`%request` accepts no arguments, one turn, or `diff BEFORE AFTER`",
+        "`/request` accepts no arguments, one turn, or `diff BEFORE AFTER`",
     ))
 }
 
@@ -260,7 +283,7 @@ fn no_arguments(
         return Ok(command);
     }
     Err(ParseReplInputError::new(format!(
-        "`%{name}` does not accept arguments"
+        "`/{name}` does not accept arguments"
     )))
 }
 
@@ -271,12 +294,12 @@ fn turn_argument(
 ) -> Result<MagicCommand, ParseReplInputError> {
     let [turn] = arguments else {
         return Err(ParseReplInputError::new(format!(
-            "`%{name}` requires one turn number"
+            "`/{name}` requires one turn number"
         )));
     };
     let Ok(turn) = turn.parse::<u64>() else {
         return Err(ParseReplInputError::new(format!(
-            "invalid turn number `{turn}` for `%{name}`"
+            "invalid turn number `{turn}` for `/{name}`"
         )));
     };
     Ok(command(turn))
@@ -285,7 +308,7 @@ fn turn_argument(
 fn session_argument(name: &str, arguments: &[&str]) -> Result<MagicCommand, ParseReplInputError> {
     let [session] = arguments else {
         return Err(ParseReplInputError::new(format!(
-            "`%{name}` requires one session name or ID"
+            "`/{name}` requires one session name or ID"
         )));
     };
     Ok(MagicCommand::Switch((*session).to_owned()))

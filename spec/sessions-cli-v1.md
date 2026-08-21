@@ -6,8 +6,8 @@ This document specifies listing, read-only inspection, renaming, and namespace
 deletion of durable ANSI sessions without entering the REPL, dispatching a
 model request, or executing a workspace action.
 
-The command family mirrors the existing `%history`, `%show`, `%output`, and
-`%request` REPL operations. It additionally exposes committed journal events
+The command family mirrors the existing `/history`, `/show`, `/output`, and
+`/request` REPL operations. It additionally exposes committed journal events
 and runtime checkpoints for automation.
 
 ## Goals
@@ -70,7 +70,7 @@ ansi sessions show auth-fix --last --json
 The canonical documentation form places `--json` before the subcommand.
 
 `SESSION` is resolved by full ID, unambiguous short ID, or case-insensitive
-workspace-local name using the same resolver as `--resume`, `%switch`, and
+workspace-local name using the same resolver as `--resume`, `/switch`, and
 `sessions rename`.
 
 `TURN` is the user-visible numbered turn in the selected session lineage.
@@ -157,7 +157,7 @@ shell.
 
 With no nested view, `show` prints session metadata followed by the compact
 numbered input history. This is the non-interactive equivalent of selecting a
-session and running `%history`, with the snapshot state and checkpoint count
+session and running `/history`, with the snapshot state and checkpoint count
 added to the header.
 
 ```text
@@ -178,7 +178,7 @@ accidental dump of a long session into an agent context.
 ### Turn projection
 
 `show SESSION --turn TURN` renders the complete recorded input and human-facing
-outputs for that numbered turn using the same plain-text semantics as `%show
+outputs for that numbered turn using the same plain-text semantics as `/show
 TURN`. It does not use a pager and emits no ANSI styling when stdout is not a
 terminal.
 
@@ -191,7 +191,7 @@ session has no numbered turns. `--turn` and `--last` conflict.
 result associated with the selected turn, including command, outcome, exit
 status when present, stdout, stderr, duration, timeout state, and truncation
 flags. `--last --output` selects the latest numbered turn. Human output matches
-`%output TURN`.
+`/output TURN`.
 
 Inherited `!command` and interactive `!` subprocess output was never captured
 for the model and cannot be reconstructed. If a turn contains no captured
@@ -203,7 +203,7 @@ mode and a concise notice in human mode.
 `show SESSION --request` selects the most recently prepared provider request in
 the committed lineage. `show SESSION --turn TURN --request` selects the latest
 attempt for that turn; `--last --request` scopes it to the latest numbered turn.
-Human output matches `%request` and `%request TURN`.
+Human output matches `/request` and `/request TURN`.
 
 The view includes the exact stored provider payload and its provenance; it
 does not prepare a new request. A prepared invocation still present only as a
@@ -417,7 +417,7 @@ the runtime remains visible and is never presented as complete output.
 
 Session loading and public projection belong below both the CLI and REPL
 renderers. The CLI should not simulate terminal input or instantiate a model to
-reuse `%show`. The REPL commands and non-interactive commands should instead
+reuse `/show`. The REPL commands and non-interactive commands should instead
 share pure selection and projection helpers, then choose human or JSON
 rendering at the frontend boundary.
 
@@ -432,9 +432,9 @@ without deleting content-addressed objects.
 ## Acceptance criteria
 
 - `ansi sessions show NAME` lists only the selected session lineage.
-- `show NAME --turn TURN` and `%show TURN` contain the same recorded input and
+- `show NAME --turn TURN` and `/show TURN` contain the same recorded input and
   output.
-- `show NAME --turn TURN --output` and `%output TURN` expose the same captured
+- `show NAME --turn TURN --output` and `/output TURN` expose the same captured
   commands.
 - `show NAME --turn TURN --request` returns the exact stored request without
   provider access.

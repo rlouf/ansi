@@ -1139,7 +1139,7 @@ fn choose_session_opens_a_terminal_picker() {
     input.write_all(b"1\n").unwrap();
     input.flush().unwrap();
     thread::sleep(Duration::from_millis(200));
-    input.write_all(b"\x1b[1;1R%quit\n").unwrap();
+    input.write_all(b"\x1b[1;1R/quit\n").unwrap();
     drop(input);
 
     let output = child.wait_with_output().unwrap();
@@ -1580,10 +1580,10 @@ fn terminal_shell_uses_shell_pager_and_persistent_history() {
         .unwrap();
     input.flush().unwrap();
     thread::sleep(Duration::from_millis(200));
-    input.write_all(b"\x1b[1;1R%history\n").unwrap();
+    input.write_all(b"\x1b[1;1R/history\n").unwrap();
     input.flush().unwrap();
     thread::sleep(Duration::from_millis(200));
-    input.write_all(b"\x1b[1;1R%quit\n").unwrap();
+    input.write_all(b"\x1b[1;1R/quit\n").unwrap();
     drop(input);
 
     let output = child.wait_with_output().unwrap();
@@ -1609,7 +1609,7 @@ fn terminal_shell_uses_shell_pager_and_persistent_history() {
     assert!(
         fs::read_to_string(state.join("ansi/history"))
             .unwrap()
-            .contains("%history")
+            .contains("/history")
     );
 }
 

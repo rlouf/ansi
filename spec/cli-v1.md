@@ -217,7 +217,7 @@ Interpreter skill options are defined by
 new model requests in the current process and never widens executor authority.
 
 V1 does not add a top-level `skills` namespace. Discovery and activation
-diagnostics remain available through `%skills`; a future non-interactive skill
+diagnostics remain available through `/skills`; a future non-interactive skill
 catalog should use `ansi skills list|show` rather than ad hoc root flags.
 
 ### Output modes
@@ -313,29 +313,29 @@ The REPL stays flat because an active workspace and session already provide
 context:
 
 ```text
-%history
-%show N
-%output N
-%request [N]
-%request diff A B
-%context
-%diff
-%sessions
-%switch SESSION
-%fork N
-%skills
-%quit
+/history
+/show N
+/output N
+/request [N]
+/request diff A B
+/context
+/diff
+/sessions
+/switch SESSION
+/fork N
+/skills
+/quit
 ```
 
 Equivalent external inspection is explicit about the selected session:
 
 ```text
-%history       -> ansi sessions show SESSION
-%show N        -> ansi sessions show SESSION --turn N
-%output N      -> ansi sessions show SESSION --turn N --output
-%request       -> ansi sessions show SESSION --request
-%request N     -> ansi sessions show SESSION --turn N --request
-%sessions      -> ansi sessions list
+/history       -> ansi sessions show SESSION
+/show N        -> ansi sessions show SESSION --turn N
+/output N      -> ansi sessions show SESSION --turn N --output
+/request       -> ansi sessions show SESSION --request
+/request N     -> ansi sessions show SESSION --turn N --request
+/sessions      -> ansi sessions list
 ```
 
 The external CLI does not simulate REPL input to reuse these operations. Both
@@ -366,7 +366,7 @@ All commands use:
   required non-interactive confirmation that was not supplied.
 
 Cancellation of an active interpreter submission returns `1`. A clean Ctrl-D,
-`%quit`, successful completion-script broken pipe, or completed read-only
+`/quit`, successful completion-script broken pipe, or completed read-only
 inspection returns `0`.
 
 ## Safety invariants

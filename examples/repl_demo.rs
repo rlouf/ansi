@@ -5,7 +5,7 @@ use std::io;
 
 use ansi::repl::{
     CommandOutcome, CommandResult, MagicCommand, OutputStyle, ReplEvent, ReplInput, ReplOutput,
-    ReplRenderer, ReplSession, TerminalRepl,
+    ReplRenderer, ReplSession, TerminalRepl, magic_command_help,
 };
 
 struct MockHost;
@@ -61,11 +61,8 @@ impl MockHost {
         output: &mut ReplRenderer<io::Stdout>,
     ) -> io::Result<HostAction> {
         match command {
-            MagicCommand::Help => {
-                output.render(&ReplOutput::Notice(
-                    "%help %history %show N %output N %fork N %sessions %switch SESSION %context %request [N] %request diff A B %diff %quit"
-                        .into(),
-                ))?;
+            MagicCommand::Help(topic) => {
+                output.render(&ReplOutput::Notice(magic_command_help(topic)))?;
                 Ok(HostAction::Continue)
             }
             MagicCommand::History => {

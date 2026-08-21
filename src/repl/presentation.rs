@@ -244,7 +244,7 @@ impl TurnDigest {
             TurnCompletion::Failed => "✗ ",
             TurnCompletion::Cancelled => "○ cancelled after ",
         };
-        segments.push(format!("%show {} for details", self.turn));
+        segments.push(format!("/show {} for details", self.turn));
         format!("{marker}{}", segments.join(" · "))
     }
 }
@@ -632,7 +632,7 @@ mod tests {
             output.contains("✓ 1 step · 1 file edited · 1 command passed"),
             "{output:?}"
         );
-        assert!(output.contains("· %show 12 for details"), "{output:?}");
+        assert!(output.contains("· /show 12 for details"), "{output:?}");
         let answer = output.find("Fixed it.").unwrap();
         let summary = output.find("✓ 1 step").unwrap();
         assert!(answer < summary);
@@ -788,7 +788,7 @@ mod tests {
         assert!(output.contains("$ cargo test"));
         assert!(output.contains("failed · exit 1"));
         assert!(output.contains("✗ 1 command failed"), "{output:?}");
-        assert!(output.contains("· %show 1 for details"), "{output:?}");
+        assert!(output.contains("· /show 1 for details"), "{output:?}");
         assert!(!output.contains("✓ ran · $ cargo test"));
     }
 
@@ -895,7 +895,7 @@ mod tests {
 
         assert_eq!(
             digest.summary(TurnCompletion::Cancelled, 11_000),
-            "○ cancelled after 4 steps · 11s · %show 12 for details"
+            "○ cancelled after 4 steps · 11s · /show 12 for details"
         );
     }
 }

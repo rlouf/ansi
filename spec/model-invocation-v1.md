@@ -16,5 +16,5 @@ facts. A completed turn names the invocation that produced its assistant
 message, and the response derivation links both the compiled prompt and exact
 invocation artifact.
 
-`%context` previews a future invocation. `%request` inspects a request that was
+`/context` previews a future invocation. `/request` inspects a request that was
 actually prepared for dispatch. These are intentionally different operations.

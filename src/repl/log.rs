@@ -31,7 +31,7 @@ impl SessionInput {
                 format!("!{command}")
             }
             Self::Shell(UserShellCommand::Captured(command)) => format!("!!{command}"),
-            Self::Diff => "%diff".to_owned(),
+            Self::Diff => "/diff".to_owned(),
             Self::Recovery => "effect recovery".to_owned(),
         }
     }
