@@ -6,6 +6,7 @@ use std::fmt;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
+use crate::capability::builtin::{FS_EDIT, FS_GLOB, FS_READ, FS_SEARCH, FS_WRITE, PROCESS_BASH};
 use crate::provider::model::ModelToolDefinition;
 use crate::semantic::contract::ActionContract;
 use crate::surface::presentation::ModelSurface;
@@ -160,11 +161,11 @@ impl ActionCompiler for StaticSchemaCompiler {
     }
 }
 
-/// Explicit `.txt` dynamic-domain boundary.
+/// Knowledge-derived dynamic-domain compiler.
 ///
-/// The repository does not guess an external `.txt` API. Applications can
-/// implement [`ActionCompiler`] directly today; this packaged marker fails
-/// clearly until a concrete backend is linked.
+/// It removes unavailable built-ins and specializes path-bearing schemas to
+/// the files legal for the exact turn. Executor-side authorization remains the
+/// final authority if a provider does not enforce the narrowed schema.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DotTxtCompiler;
 
@@ -179,11 +180,162 @@ impl DotTxtCompiler {
 impl ActionCompiler for DotTxtCompiler {
     fn compile(
         &self,
-        _surface: &ModelSurface,
-        _contract: &ActionContract,
+        surface: &ModelSurface,
+        contract: &ActionContract,
     ) -> Result<CompiledSurface, CompileError> {
-        Err(CompileError::Unsupported {
-            integration: ".txt dynamic action domains",
-        })
+        let readable = contract
+            .readable_files()
+            .iter()
+            .filter_map(|file| contract.file_label(*file))
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>();
+        let editable = contract
+            .editable_files()
+            .keys()
+            .filter_map(|file| contract.file_label(*file))
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>();
+        let mut definitions = Vec::new();
+        for definition in surface.definitions() {
+            let target = surface
+                .target_for(definition.name())
+                .map(|target| target.as_str());
+            let compiled = match target {
+                Some(FS_READ) => specialize_required_path(definition, &readable)?,
+                Some(FS_EDIT) => specialize_required_path(definition, &editable)?,
+                Some(FS_WRITE) if !contract.create_available() => {
+                    specialize_required_path(definition, &editable)?
+                }
+                Some(FS_WRITE) => Some(definition.clone()),
+                Some(FS_GLOB) if !contract.glob_available() => None,
+                Some(FS_SEARCH) if !contract.search_available() => None,
+                Some(PROCESS_BASH) if !contract.bash_available() => None,
+                Some(FS_GLOB | FS_SEARCH | PROCESS_BASH) | None => Some(definition.clone()),
+                Some(_custom) => Some(definition.clone()),
+            };
+            if let Some(compiled) = compiled {
+                definitions.push(compiled);
+            }
+        }
+        Ok(CompiledSurface::new(
+            ConstraintMode::Dynamic,
+            definitions,
+            contract.clone(),
+        ))
+    }
+}
+
+fn specialize_required_path(
+    definition: &ModelToolDefinition,
+    legal_paths: &[String],
+) -> Result<Option<ModelToolDefinition>, CompileError> {
+    if legal_paths.is_empty() {
+        return Ok(None);
+    }
+    let mut parameters = definition.parameters().clone();
+    let Some(properties) = parameters
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return Err(CompileError::InvalidSurface {
+            message: format!(
+                "dynamic tool {} has no object properties",
+                definition.name()
+            ),
+        });
+    };
+    let path_schema = if properties.contains_key("path") {
+        properties.get_mut("path")
+    } else {
+        properties.get_mut("file_path")
+    };
+    let Some(path_schema) = path_schema.and_then(serde_json::Value::as_object_mut) else {
+        return Err(CompileError::InvalidSurface {
+            message: format!("dynamic tool {} has no path argument", definition.name()),
+        });
+    };
+    path_schema.insert("enum".to_owned(), serde_json::json!(legal_paths));
+    Ok(Some(ModelToolDefinition::new(
+        definition.name(),
+        definition.description(),
+        parameters,
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::capability::builtin;
+    use crate::semantic::contract::build_contract;
+    use crate::semantic::knowledge::KnowledgeState;
+    use crate::semantic::observation::{FileRead, Observation, ObservedFile, WorkspaceObserved};
+    use crate::semantic::refs::{FileId, FileRef, Revision, WorkspaceRevision};
+    use crate::surface::profile::ModelProfile;
+
+    #[test]
+    fn dynamic_compiler_projects_readable_and_editable_path_domains() {
+        let registered = builtin::contracts()
+            .into_iter()
+            .map(|contract| contract.id().clone())
+            .collect::<BTreeSet<_>>();
+        let profile = ModelProfile::pi();
+        let surface = ModelSurface::compile(profile.bindings(), &registered).expect("pi surface");
+        let file = FileRef::new(FileId::new(1));
+        let revision = Revision::new("revision-1");
+        let mut knowledge = KnowledgeState::new();
+        knowledge.apply(&Observation::WorkspaceObserved(WorkspaceObserved {
+            files: vec![ObservedFile {
+                file,
+                path: PathBuf::from("src/lib.rs"),
+                revision: revision.clone(),
+            }],
+            workspace_revision: WorkspaceRevision::new("workspace-1"),
+        }));
+
+        let before_read = DotTxtCompiler::new()
+            .compile(&surface, &build_contract(&knowledge))
+            .expect("dynamic surface before read");
+        assert_eq!(before_read.mode(), ConstraintMode::Dynamic);
+        assert_eq!(path_enum(&before_read, "read"), &["src/lib.rs"]);
+        assert!(definition(&before_read, "edit").is_none());
+
+        knowledge.apply(&Observation::FileRead(FileRead {
+            file,
+            revision,
+            offset: 1,
+            limit: 2_000,
+            contents: "fn main() {}\n".to_owned(),
+        }));
+        let after_read = DotTxtCompiler::new()
+            .compile(&surface, &build_contract(&knowledge))
+            .expect("dynamic surface after read");
+        assert_eq!(path_enum(&after_read, "edit"), &["src/lib.rs"]);
+    }
+
+    fn definition<'a>(surface: &'a CompiledSurface, name: &str) -> Option<&'a ModelToolDefinition> {
+        surface
+            .definitions()
+            .iter()
+            .find(|definition| definition.name() == name)
+    }
+
+    fn path_enum<'a>(surface: &'a CompiledSurface, name: &str) -> Vec<&'a str> {
+        let properties = &definition(surface, name)
+            .expect("compiled definition")
+            .parameters()["properties"];
+        let path = if properties.get("path").is_some() {
+            &properties["path"]
+        } else {
+            &properties["file_path"]
+        };
+        path["enum"]
+            .as_array()
+            .expect("path enum")
+            .iter()
+            .map(|path| path.as_str().expect("string path"))
+            .collect()
     }
 }

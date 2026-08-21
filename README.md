@@ -166,12 +166,14 @@ cargo run --manifest-path /path/to/ansi/Cargo.toml --locked -- run \
 
 - `unconstrained`: the compatibility baseline;
 - `static`: the profile-authored JSON Schemas;
-- `dynamic`: the explicit `.txt` integration boundary.
+- `dynamic`: knowledge-derived schemas narrowed to actions and paths legal for
+  the exact turn.
 
-The packaged `.txt` compiler currently reports a typed unsupported-integration
-error because this crate does not guess an external `.txt` API. Applications
-can implement `ActionCompiler` and attach it with `CodingAgent::with_compiler`.
-Executor-side contract and revision checks always remain active.
+The packaged dynamic compiler removes unavailable built-ins and specializes
+read and edit path arguments from the current action contract. Applications can
+still implement `ActionCompiler` and attach it with
+`CodingAgent::with_compiler`. Executor-side contract and revision checks always
+remain active.
 
 For authenticated OpenAI-compatible endpoints, pass the name of the token
 environment variable:

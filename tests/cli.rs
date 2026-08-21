@@ -683,6 +683,57 @@ fn terminal_turn_defaults_to_the_exact_pi_tool_surface() {
 }
 
 #[test]
+fn dynamic_constraints_narrow_the_provider_tool_surface() {
+    let root = TempDir::new().unwrap();
+    fs::create_dir(root.path().join("src")).unwrap();
+    fs::write(
+        root.path().join("src/lib.rs"),
+        "pub fn answer() -> u8 { 42 }\n",
+    )
+    .unwrap();
+    let server = FakeServer::new(vec![assistant_text("Done.")]);
+    let output = command()
+        .current_dir(root.path())
+        .args([
+            "run",
+            "--task",
+            "Inspect this repository.",
+            "--constraints",
+            "dynamic",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = server.finish(1);
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    let tools = body["tools"].as_array().unwrap();
+    let names = tools
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["read", "bash", "write"]);
+    let read = tools
+        .iter()
+        .find(|tool| tool["function"]["name"] == "read")
+        .unwrap();
+    let parameters = &read["function"]["parameters"];
+    assert_eq!(
+        parameters["properties"]["path"]["enum"],
+        json!(["src/lib.rs"]),
+        "read parameters: {parameters:#}"
+    );
+}
+
+#[test]
 fn explicit_reasoning_effort_is_forwarded_to_the_api() {
     let root = TempDir::new().unwrap();
     let server = FakeServer::new(vec![assistant_text("Done.")]);

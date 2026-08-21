@@ -201,6 +201,7 @@ Most importantly, I would not weaken the semantic boundary to simplify the code.
 - [x] Replace overlapping snapshot, delta, trace, and trajectory persistence manifests with journal events and disposable checkpoints.
 - [x] Unify built-in and custom execution behind decode → canonical command → authorize → permit → execute → observation → render.
 - [x] Generate canonical schemas and executor argument types from one tool definition.
+- [x] Specialize dynamic tool schemas from the exact-turn legal action and path domains.
 - [x] Replace content-bearing action contracts with lightweight revision references and authorize snapshot text through `KnowledgeState`.
 - [x] Replace full-workspace content hashing with stable paths, lazy file revisions, workspace epochs, and execution-time compare-and-swap checks.
 - [x] Replace the dual synchronous model interface with one asynchronous event stream and cancellation token.
