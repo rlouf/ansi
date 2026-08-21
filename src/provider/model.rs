@@ -3,7 +3,11 @@
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
+use std::future::Future;
 use std::io::{self, BufRead, BufReader};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use clap::ValueEnum;
@@ -404,54 +408,100 @@ pub enum ModelEvent {
     AssistantTextDelta(String),
 }
 
-/// Receives incremental model output and exposes cooperative cancellation.
+/// Receives incremental model output.
 pub trait ModelEventSink {
     /// Handles one incremental model event before generation completes.
     fn emit(&mut self, event: ModelEvent);
+}
 
-    /// Returns whether the active generation should stop.
-    fn is_cancelled(&self) -> bool {
-        false
+/// A shareable cooperative cancellation signal for one generation.
+#[derive(Debug, Clone, Default)]
+pub struct CancellationToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancellationToken {
+    /// Creates an unset cancellation token.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Wraps an existing atomic cancellation flag.
+    #[must_use]
+    pub fn from_flag(cancelled: Arc<AtomicBool>) -> Self {
+        Self { cancelled }
+    }
+
+    /// Requests cancellation for every clone of this token.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns whether cancellation has been requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
     }
 }
 
-/// Generates a complete assistant turn from an append-only conversation.
+/// Future returned by one asynchronous model generation.
+pub type ModelGeneration<'a> =
+    Pin<Box<dyn Future<Output = Result<ConversationModelOutput, ModelError>> + 'a>>;
+
+/// Ignores incremental model events for blocking callers that only need the result.
+pub struct DiscardModelEvents;
+
+impl ModelEventSink for DiscardModelEvents {
+    fn emit(&mut self, _event: ModelEvent) {}
+}
+
+/// Generates assistant events and one completed turn from a conversation.
 pub trait ConversationModel: Send {
     /// Returns provider-owned metadata for one exact request mode.
     fn request_metadata(&self, mode: ModelRequestMode) -> ModelRequestMetadata {
         ModelRequestMetadata::new("custom", "unknown", serde_json::json!({"mode": mode}))
     }
 
-    /// Produces one assistant message using the supplied prompt and tools.
+    /// Asynchronously produces one assistant message and optional text deltas.
     ///
     /// # Errors
     ///
     /// Returns a model error for transport failures or invalid output. A failed
     /// call must not mutate the borrowed conversation.
-    fn generate_message(
-        &mut self,
-        system_prompt: &str,
-        conversation: &Conversation,
-        tools: &[ModelToolDefinition],
-    ) -> Result<ConversationModelOutput, ModelError>;
+    fn generate<'a>(
+        &'a mut self,
+        system_prompt: &'a str,
+        conversation: &'a Conversation,
+        tools: &'a [ModelToolDefinition],
+        mode: ModelRequestMode,
+        events: &'a mut dyn ModelEventSink,
+        cancellation: CancellationToken,
+    ) -> ModelGeneration<'a>;
 
-    /// Produces one assistant message while optionally emitting genuine deltas.
-    ///
-    /// The default implementation preserves compatibility for models that only
-    /// support complete responses and emits no synthetic deltas.
+    /// Runs the single asynchronous generation interface to completion.
     ///
     /// # Errors
     ///
-    /// Returns a model error for transport failures or invalid output. A failed
-    /// call must not mutate the borrowed conversation.
-    fn generate_message_streaming(
+    /// Returns the same provider, protocol, or cancellation error as
+    /// [`ConversationModel::generate`].
+    fn generate_blocking(
         &mut self,
         system_prompt: &str,
         conversation: &Conversation,
         tools: &[ModelToolDefinition],
-        _sink: &mut dyn ModelEventSink,
+        mode: ModelRequestMode,
+        events: &mut dyn ModelEventSink,
+        cancellation: CancellationToken,
     ) -> Result<ConversationModelOutput, ModelError> {
-        self.generate_message(system_prompt, conversation, tools)
+        futures_lite::future::block_on(self.generate(
+            system_prompt,
+            conversation,
+            tools,
+            mode,
+            events,
+            cancellation,
+        ))
     }
 }
 
@@ -624,6 +674,7 @@ impl OpenAiChatCompletionsModel {
         conversation: &Conversation,
         tools: &[ModelToolDefinition],
         sink: &mut dyn ModelEventSink,
+        cancellation: &CancellationToken,
     ) -> Result<ConversationModelOutput, ModelError> {
         let body = self.streaming_request(system_prompt, conversation, tools)?;
         let started = Instant::now();
@@ -670,7 +721,7 @@ impl OpenAiChatCompletionsModel {
             .with_config()
             .limit(self.config.response_body_limit)
             .reader();
-        let mut output = read_openai_stream(BufReader::new(reader), sink)?;
+        let mut output = read_openai_stream(BufReader::new(reader), sink, cancellation)?;
         let millis = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         output.timing = Some(ModelTiming {
             wall_time_millis: millis,
@@ -705,23 +756,30 @@ impl ConversationModel for OpenAiChatCompletionsModel {
         )
     }
 
-    fn generate_message(
-        &mut self,
-        system_prompt: &str,
-        conversation: &Conversation,
-        tools: &[ModelToolDefinition],
-    ) -> Result<ConversationModelOutput, ModelError> {
-        self.send(system_prompt, conversation, tools)
-    }
-
-    fn generate_message_streaming(
-        &mut self,
-        system_prompt: &str,
-        conversation: &Conversation,
-        tools: &[ModelToolDefinition],
-        sink: &mut dyn ModelEventSink,
-    ) -> Result<ConversationModelOutput, ModelError> {
-        self.send_streaming(system_prompt, conversation, tools, sink)
+    fn generate<'a>(
+        &'a mut self,
+        system_prompt: &'a str,
+        conversation: &'a Conversation,
+        tools: &'a [ModelToolDefinition],
+        mode: ModelRequestMode,
+        events: &'a mut dyn ModelEventSink,
+        cancellation: CancellationToken,
+    ) -> ModelGeneration<'a> {
+        Box::pin(async move {
+            if cancellation.is_cancelled() {
+                return Err(ModelError::Cancelled);
+            }
+            let output = match mode {
+                ModelRequestMode::Complete => self.send(system_prompt, conversation, tools),
+                ModelRequestMode::Streaming => {
+                    self.send_streaming(system_prompt, conversation, tools, events, &cancellation)
+                }
+            }?;
+            if cancellation.is_cancelled() {
+                return Err(ModelError::Cancelled);
+            }
+            Ok(output)
+        })
     }
 }
 
@@ -833,12 +891,13 @@ struct OpenAiRemoteError {
 fn read_openai_stream(
     mut reader: impl BufRead,
     sink: &mut dyn ModelEventSink,
+    cancellation: &CancellationToken,
 ) -> Result<ConversationModelOutput, ModelError> {
     let mut accumulator = OpenAiStreamAccumulator::default();
     let mut data = String::new();
     let mut line = String::new();
     loop {
-        if sink.is_cancelled() {
+        if cancellation.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
         line.clear();
@@ -1196,16 +1255,11 @@ mod tests {
     #[derive(Default)]
     struct RecordingModelEvents {
         events: Vec<ModelEvent>,
-        cancelled: bool,
     }
 
     impl ModelEventSink for RecordingModelEvents {
         fn emit(&mut self, event: ModelEvent) {
             self.events.push(event);
-        }
-
-        fn is_cancelled(&self) -> bool {
-            self.cancelled
         }
     }
 
@@ -1323,7 +1377,8 @@ mod tests {
         );
         let mut events = RecordingModelEvents::default();
 
-        let output = read_openai_stream(stream.as_bytes(), &mut events).unwrap();
+        let output =
+            read_openai_stream(stream.as_bytes(), &mut events, &CancellationToken::new()).unwrap();
 
         assert_eq!(output.message, AssistantMessage::text("Hello"));
         assert_eq!(
@@ -1344,7 +1399,8 @@ mod tests {
         );
         let mut events = RecordingModelEvents::default();
 
-        let output = read_openai_stream(stream.as_bytes(), &mut events).unwrap();
+        let output =
+            read_openai_stream(stream.as_bytes(), &mut events, &CancellationToken::new()).unwrap();
 
         assert_eq!(output.message.tool_calls().len(), 1);
         assert_eq!(output.message.tool_calls()[0].id(), "call_1");
@@ -1358,13 +1414,12 @@ mod tests {
 
     #[test]
     fn stream_observes_cancellation_before_reading() {
-        let mut events = RecordingModelEvents {
-            events: Vec::new(),
-            cancelled: true,
-        };
+        let mut events = RecordingModelEvents::default();
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
 
         assert_eq!(
-            read_openai_stream("data: [DONE]\n\n".as_bytes(), &mut events),
+            read_openai_stream("data: [DONE]\n\n".as_bytes(), &mut events, &cancellation),
             Err(ModelError::Cancelled)
         );
     }

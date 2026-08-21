@@ -4,7 +4,8 @@ use ansi::capability::{
 };
 use ansi::provider::conversation::{AssistantMessage, Conversation, ToolCall};
 use ansi::provider::model::{
-    ConversationModel, ConversationModelOutput, ModelError, ModelToolDefinition,
+    CancellationToken, ConversationModel, ConversationModelOutput, ModelEventSink, ModelGeneration,
+    ModelRequestMode, ModelToolDefinition,
 };
 use ansi::runtime::agent::CodingStepOutcome;
 use ansi::runtime::harness::HarnessError;
@@ -84,16 +85,21 @@ impl Capability for CountingCapability {
 struct SingleCallModel;
 
 impl ConversationModel for SingleCallModel {
-    fn generate_message(
-        &mut self,
-        _system_prompt: &str,
-        _conversation: &Conversation,
-        _tools: &[ModelToolDefinition],
-    ) -> Result<ConversationModelOutput, ModelError> {
-        Ok(ConversationModelOutput {
-            message: AssistantMessage::new("", vec![ToolCall::new("call_1", "count", "{}")]),
-            usage: None,
-            timing: None,
+    fn generate<'a>(
+        &'a mut self,
+        _system_prompt: &'a str,
+        _conversation: &'a Conversation,
+        _tools: &'a [ModelToolDefinition],
+        _mode: ModelRequestMode,
+        _events: &'a mut dyn ModelEventSink,
+        _cancellation: CancellationToken,
+    ) -> ModelGeneration<'a> {
+        Box::pin(async {
+            Ok(ConversationModelOutput {
+                message: AssistantMessage::new("", vec![ToolCall::new("call_1", "count", "{}")]),
+                usage: None,
+                timing: None,
+            })
         })
     }
 }

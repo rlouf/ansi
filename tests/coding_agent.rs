@@ -5,7 +5,8 @@ use ansi::provider::conversation::{
     AssistantMessage, Conversation, ConversationCursor, ConversationMessage, ToolCall,
 };
 use ansi::provider::model::{
-    ConversationModel, ConversationModelOutput, ModelError, ModelToolDefinition,
+    CancellationToken, ConversationModel, ConversationModelOutput, ModelError, ModelEventSink,
+    ModelGeneration, ModelRequestMode, ModelToolDefinition,
 };
 use ansi::runtime::agent::{
     AgentState, CodingAgent, CodingAgentError, CodingStepOutcome, CodingTraceEvent, RecoveryConfig,
@@ -43,29 +44,34 @@ impl ScriptedConversationModel {
 }
 
 impl ConversationModel for ScriptedConversationModel {
-    fn generate_message(
-        &mut self,
-        system_prompt: &str,
-        conversation: &Conversation,
-        tools: &[ModelToolDefinition],
-    ) -> Result<ConversationModelOutput, ModelError> {
-        self.requests.push(RequestRecord {
-            cursor: conversation.cursor(),
-            tool_names: tools
-                .iter()
-                .map(|definition| definition.name().to_owned())
-                .collect(),
-            system_prompt: system_prompt.to_owned(),
-            last_result_is_error: conversation.messages().last().and_then(
-                |message| match message {
-                    ConversationMessage::ToolResult(result) => Some(result.is_error()),
-                    ConversationMessage::User(_) | ConversationMessage::Assistant(_) => None,
-                },
-            ),
-        });
-        self.outputs.pop_front().unwrap_or_else(|| {
-            Err(ModelError::InvalidResponse {
-                message: "script exhausted".to_owned(),
+    fn generate<'a>(
+        &'a mut self,
+        system_prompt: &'a str,
+        conversation: &'a Conversation,
+        tools: &'a [ModelToolDefinition],
+        _mode: ModelRequestMode,
+        _events: &'a mut dyn ModelEventSink,
+        _cancellation: CancellationToken,
+    ) -> ModelGeneration<'a> {
+        Box::pin(async move {
+            self.requests.push(RequestRecord {
+                cursor: conversation.cursor(),
+                tool_names: tools
+                    .iter()
+                    .map(|definition| definition.name().to_owned())
+                    .collect(),
+                system_prompt: system_prompt.to_owned(),
+                last_result_is_error: conversation.messages().last().and_then(|message| {
+                    match message {
+                        ConversationMessage::ToolResult(result) => Some(result.is_error()),
+                        ConversationMessage::User(_) | ConversationMessage::Assistant(_) => None,
+                    }
+                }),
+            });
+            self.outputs.pop_front().unwrap_or_else(|| {
+                Err(ModelError::InvalidResponse {
+                    message: "script exhausted".to_owned(),
+                })
             })
         })
     }

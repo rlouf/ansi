@@ -17,9 +17,9 @@ use crate::provider::conversation::{
     AssistantMessage, Conversation, ConversationMessage, ProviderState, ToolCall,
 };
 use crate::provider::model::{
-    ConversationModel, ConversationModelOutput, ModelConfigError, ModelError, ModelEvent,
-    ModelEventSink, ModelRequestMetadata, ModelRequestMode, ModelTiming, ModelToolDefinition,
-    ModelUsage, ReasoningEffort,
+    CancellationToken, ConversationModel, ConversationModelOutput, ModelConfigError, ModelError,
+    ModelEvent, ModelEventSink, ModelGeneration, ModelRequestMetadata, ModelRequestMode,
+    ModelTiming, ModelToolDefinition, ModelUsage, ReasoningEffort,
 };
 
 const DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api";
@@ -460,6 +460,7 @@ impl ChatGptCodexModel {
         conversation: &Conversation,
         tools: &[ModelToolDefinition],
         sink: &mut dyn ModelEventSink,
+        cancellation: &CancellationToken,
     ) -> Result<ConversationModelOutput, ModelError> {
         let body = self.request(system_prompt, conversation, tools)?;
         let credentials = self
@@ -509,7 +510,7 @@ impl ChatGptCodexModel {
             .with_config()
             .limit(self.config.response_body_limit)
             .reader();
-        let mut output = read_responses_stream(BufReader::new(reader), sink)?;
+        let mut output = read_responses_stream(BufReader::new(reader), sink, cancellation)?;
         output.timing = Some(ModelTiming {
             wall_time_millis: elapsed_millis(started),
         });
@@ -547,31 +548,22 @@ impl ConversationModel for ChatGptCodexModel {
         )
     }
 
-    fn generate_message(
-        &mut self,
-        system_prompt: &str,
-        conversation: &Conversation,
-        tools: &[ModelToolDefinition],
-    ) -> Result<ConversationModelOutput, ModelError> {
-        let mut sink = DiscardEvents;
-        self.send_streaming(system_prompt, conversation, tools, &mut sink)
+    fn generate<'a>(
+        &'a mut self,
+        system_prompt: &'a str,
+        conversation: &'a Conversation,
+        tools: &'a [ModelToolDefinition],
+        _mode: ModelRequestMode,
+        events: &'a mut dyn ModelEventSink,
+        cancellation: CancellationToken,
+    ) -> ModelGeneration<'a> {
+        Box::pin(async move {
+            if cancellation.is_cancelled() {
+                return Err(ModelError::Cancelled);
+            }
+            self.send_streaming(system_prompt, conversation, tools, events, &cancellation)
+        })
     }
-
-    fn generate_message_streaming(
-        &mut self,
-        system_prompt: &str,
-        conversation: &Conversation,
-        tools: &[ModelToolDefinition],
-        sink: &mut dyn ModelEventSink,
-    ) -> Result<ConversationModelOutput, ModelError> {
-        self.send_streaming(system_prompt, conversation, tools, sink)
-    }
-}
-
-struct DiscardEvents;
-
-impl ModelEventSink for DiscardEvents {
-    fn emit(&mut self, _event: ModelEvent) {}
 }
 
 #[derive(Default)]
@@ -585,12 +577,13 @@ struct ResponsesAccumulator {
 fn read_responses_stream(
     mut reader: impl BufRead,
     sink: &mut dyn ModelEventSink,
+    cancellation: &CancellationToken,
 ) -> Result<ConversationModelOutput, ModelError> {
     let mut accumulator = ResponsesAccumulator::default();
     let mut data = String::new();
     let mut line = String::new();
     loop {
-        if sink.is_cancelled() {
+        if cancellation.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
         line.clear();
@@ -1181,7 +1174,9 @@ mod tests {
         );
         let mut events = RecordingEvents::default();
 
-        let output = read_responses_stream(stream.as_bytes(), &mut events).unwrap();
+        let output =
+            read_responses_stream(stream.as_bytes(), &mut events, &CancellationToken::new())
+                .unwrap();
 
         assert_eq!(output.message.content(), "Hello.");
         assert_eq!(output.usage.unwrap().input_tokens, 12);
@@ -1271,8 +1266,16 @@ mod tests {
         let tool =
             ModelToolDefinition::new("read", "Read a file", serde_json::json!({"type": "object"}));
 
+        let mut events = RecordingEvents::default();
         let output = model
-            .generate_message("system", &conversation, &[tool])
+            .generate_blocking(
+                "system",
+                &conversation,
+                &[tool],
+                ModelRequestMode::Complete,
+                &mut events,
+                CancellationToken::new(),
+            )
             .unwrap();
         let request = server.join().unwrap();
         let (headers, body) = request.split_once("\r\n\r\n").unwrap();

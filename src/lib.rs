@@ -17,8 +17,8 @@ use clap_complete::Shell;
 use crate::provider::codex::{ChatGptCodexConfig, ChatGptCodexModel, CodexAuthError};
 use crate::provider::conversation::Conversation;
 use crate::provider::model::{
-    BearerToken, ConversationModel, ConversationModelOutput, ModelConfigError, ModelError,
-    ModelEventSink, ModelRequestMetadata, ModelRequestMode, ModelToolDefinition,
+    BearerToken, CancellationToken, ConversationModel, ModelConfigError, ModelEventSink,
+    ModelGeneration, ModelRequestMetadata, ModelRequestMode, ModelToolDefinition,
     OpenAiChatCompletionsConfig, OpenAiChatCompletionsModel, ReasoningEffort,
 };
 use crate::repl::{
@@ -216,32 +216,32 @@ impl ConversationModel for CliModel {
         }
     }
 
-    fn generate_message(
-        &mut self,
-        system_prompt: &str,
-        conversation: &Conversation,
-        tools: &[ModelToolDefinition],
-    ) -> Result<ConversationModelOutput, ModelError> {
+    fn generate<'a>(
+        &'a mut self,
+        system_prompt: &'a str,
+        conversation: &'a Conversation,
+        tools: &'a [ModelToolDefinition],
+        mode: ModelRequestMode,
+        events: &'a mut dyn ModelEventSink,
+        cancellation: CancellationToken,
+    ) -> ModelGeneration<'a> {
         match self {
-            Self::Codex(model) => model.generate_message(system_prompt, conversation, tools),
-            Self::OpenAi(model) => model.generate_message(system_prompt, conversation, tools),
-        }
-    }
-
-    fn generate_message_streaming(
-        &mut self,
-        system_prompt: &str,
-        conversation: &Conversation,
-        tools: &[ModelToolDefinition],
-        sink: &mut dyn ModelEventSink,
-    ) -> Result<ConversationModelOutput, ModelError> {
-        match self {
-            Self::Codex(model) => {
-                model.generate_message_streaming(system_prompt, conversation, tools, sink)
-            }
-            Self::OpenAi(model) => {
-                model.generate_message_streaming(system_prompt, conversation, tools, sink)
-            }
+            Self::Codex(model) => model.generate(
+                system_prompt,
+                conversation,
+                tools,
+                mode,
+                events,
+                cancellation,
+            ),
+            Self::OpenAi(model) => model.generate(
+                system_prompt,
+                conversation,
+                tools,
+                mode,
+                events,
+                cancellation,
+            ),
         }
     }
 }

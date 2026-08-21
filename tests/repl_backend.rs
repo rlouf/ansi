@@ -6,8 +6,8 @@ use std::time::Duration;
 use ansi::Harness;
 use ansi::provider::conversation::{AssistantMessage, Conversation, ConversationMessage, ToolCall};
 use ansi::provider::model::{
-    ConversationModel, ConversationModelOutput, ModelError, ModelEvent, ModelEventSink,
-    ModelToolDefinition,
+    CancellationToken, ConversationModel, ConversationModelOutput, ModelError, ModelEvent,
+    ModelEventSink, ModelGeneration, ModelRequestMode, ModelToolDefinition,
 };
 use ansi::repl::{
     ActivityKind, AnsiAgentBackend, BackendAction, CommandOutcome, MagicCommand, ReplActivity,
@@ -71,29 +71,27 @@ impl ScriptedModel {
 }
 
 impl ConversationModel for ScriptedModel {
-    fn generate_message(
-        &mut self,
-        _system_prompt: &str,
-        _conversation: &Conversation,
-        _tools: &[ModelToolDefinition],
-    ) -> Result<ConversationModelOutput, ModelError> {
-        self.next()
-    }
-
-    fn generate_message_streaming(
-        &mut self,
-        _system_prompt: &str,
-        _conversation: &Conversation,
-        _tools: &[ModelToolDefinition],
-        sink: &mut dyn ModelEventSink,
-    ) -> Result<ConversationModelOutput, ModelError> {
-        let output = self.next()?;
-        if self.stream {
-            sink.emit(ModelEvent::AssistantTextDelta(
-                output.message.content().to_owned(),
-            ));
-        }
-        Ok(output)
+    fn generate<'a>(
+        &'a mut self,
+        _system_prompt: &'a str,
+        _conversation: &'a Conversation,
+        _tools: &'a [ModelToolDefinition],
+        _mode: ModelRequestMode,
+        events: &'a mut dyn ModelEventSink,
+        cancellation: CancellationToken,
+    ) -> ModelGeneration<'a> {
+        Box::pin(async move {
+            if cancellation.is_cancelled() {
+                return Err(ModelError::Cancelled);
+            }
+            let output = self.next()?;
+            if self.stream {
+                events.emit(ModelEvent::AssistantTextDelta(
+                    output.message.content().to_owned(),
+                ));
+            }
+            Ok(output)
+        })
     }
 }
 

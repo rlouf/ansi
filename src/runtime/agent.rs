@@ -20,8 +20,9 @@ use crate::provider::conversation::{
     ToolCall, ToolResultMessage, UserMessage,
 };
 use crate::provider::model::{
-    ConversationModel, ConversationModelOutput, ModelError, ModelEvent, ModelEventSink,
-    ModelRequestMetadata, ModelRequestMode, ModelTiming, ModelToolDefinition, ModelUsage,
+    CancellationToken, ConversationModel, ConversationModelOutput, ModelError, ModelEvent,
+    ModelEventSink, ModelRequestMetadata, ModelRequestMode, ModelTiming, ModelToolDefinition,
+    ModelUsage,
 };
 use crate::semantic::action::Action;
 use crate::semantic::contract::{ActionContract, build_contract};
@@ -398,9 +399,9 @@ pub trait CodingAgentEventSink {
     /// Handles one event before execution continues.
     fn emit(&mut self, event: CodingAgentEvent);
 
-    /// Returns whether the active model generation should stop.
-    fn is_cancelled(&self) -> bool {
-        false
+    /// Returns the cooperative token for the active model generation.
+    fn cancellation_token(&self) -> CancellationToken {
+        CancellationToken::new()
     }
 
     /// Returns whether the caller can display genuine model deltas.
@@ -426,10 +427,6 @@ impl ModelEventSink for AgentModelEventSink<'_> {
                 self.sink.emit(CodingAgentEvent::AssistantDelta(text));
             }
         }
-    }
-
-    fn is_cancelled(&self) -> bool {
-        self.sink.is_cancelled()
     }
 }
 
@@ -744,21 +741,16 @@ where
                 + 1;
             sink.emit(CodingAgentEvent::ModelStarted { attempt });
             let started = Instant::now();
-            let generated = if request_mode == ModelRequestMode::Streaming {
-                let mut model_sink = AgentModelEventSink { sink };
-                self.model.generate_message_streaming(
-                    &self.system_prompt,
-                    self.session.projection().conversation(),
-                    compiled.definitions(),
-                    &mut model_sink,
-                )
-            } else {
-                self.model.generate_message(
-                    &self.system_prompt,
-                    self.session.projection().conversation(),
-                    compiled.definitions(),
-                )
-            };
+            let cancellation = sink.cancellation_token();
+            let mut model_sink = AgentModelEventSink { sink };
+            let generated = self.model.generate_blocking(
+                &self.system_prompt,
+                self.session.projection().conversation(),
+                compiled.definitions(),
+                request_mode,
+                &mut model_sink,
+                cancellation,
+            );
             let elapsed_millis = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
             sink.emit(CodingAgentEvent::ModelFinished {
                 attempt,

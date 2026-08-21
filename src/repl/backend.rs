@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::provider::model::ConversationModel;
+use crate::provider::model::{CancellationToken, ConversationModel};
 use crate::runtime::agent::{
     AgentEnvironment, CodingAgent, CodingAgentDelta, CodingAgentError, CodingAgentEvent,
     CodingAgentEventSink, CodingAgentSnapshot, CodingStepOutcome, ModelInvocationPreview,
@@ -1108,8 +1108,8 @@ impl CodingAgentEventSink for ChannelAgentEvents {
         let _result = self.sender.send(event);
     }
 
-    fn is_cancelled(&self) -> bool {
-        self.cancellation.load(Ordering::SeqCst)
+    fn cancellation_token(&self) -> CancellationToken {
+        CancellationToken::from_flag(Arc::clone(&self.cancellation))
     }
 
     fn wants_model_streaming(&self) -> bool {
