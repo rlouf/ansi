@@ -299,8 +299,7 @@ impl ContentStore {
         read_object(&self.connection, id)
     }
 
-    #[cfg(test)]
-    fn ref_target(&self, name: &str) -> Result<Option<ObjectId>, StoreError> {
+    pub(crate) fn ref_target(&self, name: &str) -> Result<Option<ObjectId>, StoreError> {
         read_ref(&self.connection, name)
     }
 
@@ -656,6 +655,15 @@ impl StoreTransaction<'_> {
         for (position, id) in ids.iter().enumerate() {
             self.append_index(namespace, position, id)?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn delete_refs(&self, prefix: &str) -> Result<(), StoreError> {
+        let pattern = format!("{}%", escape_like(prefix));
+        self.transaction.execute(
+            "DELETE FROM refs WHERE name LIKE ?1 ESCAPE '\\'",
+            params![pattern],
+        )?;
         Ok(())
     }
 

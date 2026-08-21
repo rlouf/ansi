@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 
+use ansi::effect::{EffectEvent, EffectOutcome, EffectTarget, RetryPolicy};
 use ansi::provider::conversation::{
     AssistantMessage, Conversation, ConversationCursor, ConversationMessage, ToolCall,
 };
@@ -9,8 +10,11 @@ use ansi::provider::model::{
     ModelGeneration, ProviderRequest,
 };
 use ansi::runtime::agent::{
-    AgentState, CodingAgent, CodingAgentError, CodingStepOutcome, CodingTraceEvent, RecoveryConfig,
+    AgentState, CodingAgent, CodingAgentError, CodingAgentEvent, CodingAgentEventSink,
+    CodingStepOutcome, CodingTraceEvent, RecoveryConfig,
 };
+use ansi::runtime::session::SessionEvent;
+use ansi::runtime::turn::TurnInvocation;
 use ansi::semantic::action::Action;
 use ansi::semantic::observation::Observation;
 use ansi::surface::builtin::CLAUDE_TOOL_NAMES;
@@ -32,6 +36,43 @@ struct RequestRecord {
 struct ScriptedConversationModel {
     outputs: VecDeque<Result<ConversationModelOutput, ModelError>>,
     requests: Vec<RequestRecord>,
+}
+
+struct RejectStartedEffect;
+
+impl CodingAgentEventSink for RejectStartedEffect {
+    fn emit(&mut self, _event: CodingAgentEvent) {}
+
+    fn checkpoint(&mut self, event: &SessionEvent) -> Result<(), String> {
+        match event {
+            SessionEvent::EffectRecorded(EffectEvent::Started { id: _id }) => {
+                Err("checkpoint unavailable".to_owned())
+            }
+            SessionEvent::ModelInvocationPrepared(_invocation)
+            | SessionEvent::EffectRecorded(EffectEvent::Planned {
+                id: _id,
+                target: _target,
+                retry_policy: _retry_policy,
+            })
+            | SessionEvent::EffectRecorded(EffectEvent::Completed {
+                id: _id,
+                outcome: _outcome,
+            })
+            | SessionEvent::EffectRecorded(EffectEvent::Failed {
+                id: _id,
+                error: _error,
+            })
+            | SessionEvent::EffectRecorded(EffectEvent::Ambiguous { id: _id })
+            | SessionEvent::ModelInvocationFailed(_failure)
+            | SessionEvent::MessageAppended(_message)
+            | SessionEvent::KnowledgeObserved(_observation)
+            | SessionEvent::TraceAppended(_trace)
+            | SessionEvent::TurnRecorded(_turn)
+            | SessionEvent::UserActionRecorded(_action)
+            | SessionEvent::TurnStarted(_turn)
+            | SessionEvent::StateChanged(_state) => Ok(()),
+        }
+    }
 }
 
 impl ScriptedConversationModel {
@@ -232,6 +273,125 @@ fn bash_observation_rescans_files_created_during_the_call() {
         turn.observations.last(),
         Some(Observation::WorkspaceObserved(_))
     ));
+    let [planned, started, completed] = agent.effect_events() else {
+        panic!("bash should record one complete effect lifecycle");
+    };
+    let EffectEvent::Planned {
+        id,
+        target: EffectTarget::Action(Action::Bash(_)),
+        retry_policy: RetryPolicy::Unsafe,
+    } = planned
+    else {
+        panic!("bash should be planned as unsafe to retry");
+    };
+    let EffectEvent::Started { id: started_id } = started else {
+        panic!("bash should record its start");
+    };
+    let EffectEvent::Completed {
+        id: completed_id,
+        outcome: EffectOutcome::Observations(observations),
+    } = completed
+    else {
+        panic!("bash should record its observations");
+    };
+    assert_eq!(id, started_id);
+    assert_eq!(id, completed_id);
+    assert_eq!(observations.len(), 2);
+
+    let mut interrupted = Vec::new();
+    for event in agent.session_events() {
+        match event {
+            ansi::runtime::session::SessionEvent::EffectRecorded(EffectEvent::Planned {
+                id: _id,
+                target: _target,
+                retry_policy: _retry_policy,
+            })
+            | ansi::runtime::session::SessionEvent::EffectRecorded(EffectEvent::Started {
+                id: _id,
+            }) => interrupted.push(event.clone()),
+            ansi::runtime::session::SessionEvent::EffectRecorded(EffectEvent::Completed {
+                id: _id,
+                outcome: _outcome,
+            })
+            | ansi::runtime::session::SessionEvent::EffectRecorded(EffectEvent::Failed {
+                id: _id,
+                error: _error,
+            })
+            | ansi::runtime::session::SessionEvent::EffectRecorded(EffectEvent::Ambiguous {
+                id: _id,
+            })
+            | ansi::runtime::session::SessionEvent::ModelInvocationPrepared(_)
+            | ansi::runtime::session::SessionEvent::ModelInvocationFailed(_)
+            | ansi::runtime::session::SessionEvent::MessageAppended(_)
+            | ansi::runtime::session::SessionEvent::KnowledgeObserved(_)
+            | ansi::runtime::session::SessionEvent::TraceAppended(_)
+            | ansi::runtime::session::SessionEvent::TurnRecorded(_)
+            | ansi::runtime::session::SessionEvent::UserActionRecorded(_)
+            | ansi::runtime::session::SessionEvent::TurnStarted(_)
+            | ansi::runtime::session::SessionEvent::StateChanged(_) => {}
+        }
+    }
+    let mut recovered = crate::agent(&workspace, Vec::new());
+    recovered.apply_session_events(&interrupted).unwrap();
+    recovered.recover_interrupted_effects();
+    assert!(match recovered.effect_events().last() {
+        Some(EffectEvent::Ambiguous { id: ambiguous }) => ambiguous == id,
+        Some(EffectEvent::Planned {
+            id: _id,
+            target: _target,
+            retry_policy: _retry_policy,
+        })
+        | Some(EffectEvent::Started { id: _id })
+        | Some(EffectEvent::Completed {
+            id: _id,
+            outcome: _outcome,
+        })
+        | Some(EffectEvent::Failed {
+            id: _id,
+            error: _error,
+        })
+        | None => false,
+    });
+}
+
+#[test]
+fn mutating_action_does_not_start_without_a_durable_started_checkpoint() {
+    let workspace = TempDir::new().unwrap();
+    let mut agent = agent(
+        &workspace,
+        vec![output(AssistantMessage::new(
+            "",
+            vec![call(
+                "bash_1",
+                "Bash",
+                json!({"command": "printf forbidden > should-not-exist.txt"}),
+            )],
+        ))],
+    );
+    let outcome = agent
+        .step_with_events(&mut RejectStartedEffect)
+        .expect("checkpoint failure should become a model-visible tool error");
+
+    assert_eq!(
+        outcome,
+        CodingStepOutcome::Continue {
+            tool_results: 1,
+            tool_errors: 1,
+        }
+    );
+    assert!(!workspace.path().join("should-not-exist.txt").exists());
+    let [
+        EffectEvent::Planned {
+            id: planned,
+            target: _target,
+            retry_policy: _retry_policy,
+        },
+        EffectEvent::Started { id: started },
+    ] = agent.effect_events()
+    else {
+        panic!("only planned and started facts should exist");
+    };
+    assert_eq!(planned, started);
 }
 
 #[test]
@@ -336,6 +496,10 @@ fn compiler_receives_and_records_the_exact_turn_surface() {
     assert_eq!(turn.schema_mode, SchemaConstraintMode::Static);
     assert_eq!(turn.action_domain, agent.action_domain());
     assert_eq!(turn.surface, agent.tool_definitions());
+    let invocation = TurnInvocation::new(agent.model_invocations()[0].clone());
+    let encoded = serde_json::to_vec(&invocation).unwrap();
+    let decoded: TurnInvocation = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded, invocation);
 }
 
 #[test]

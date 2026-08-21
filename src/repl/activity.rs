@@ -9,6 +9,7 @@ use crate::provider::model::{CancellationToken, ConversationModel};
 use crate::runtime::agent::{
     AgentEnvironment, CodingAgent, CodingAgentError, CodingAgentEvent, CodingAgentEventSink,
 };
+use crate::runtime::session::SessionEvent;
 use crate::semantic::action::Action;
 use crate::semantic::observation::Observation;
 
@@ -189,13 +190,21 @@ impl<'a> BackendAgentEvents<'a> {
 }
 
 struct ChannelAgentEvents {
-    sender: mpsc::Sender<CodingAgentEvent>,
+    sender: mpsc::Sender<AgentMessage>,
     cancellation: Arc<AtomicBool>,
+}
+
+enum AgentMessage {
+    Event(CodingAgentEvent),
+    Checkpoint {
+        event: SessionEvent,
+        acknowledgement: mpsc::SyncSender<Result<(), String>>,
+    },
 }
 
 impl CodingAgentEventSink for ChannelAgentEvents {
     fn emit(&mut self, event: CodingAgentEvent) {
-        let _result = self.sender.send(event);
+        let _result = self.sender.send(AgentMessage::Event(event));
     }
 
     fn cancellation_token(&self) -> CancellationToken {
@@ -204,6 +213,17 @@ impl CodingAgentEventSink for ChannelAgentEvents {
 
     fn wants_model_streaming(&self) -> bool {
         true
+    }
+
+    fn checkpoint(&mut self, event: &SessionEvent) -> Result<(), String> {
+        let (sender, receiver) = mpsc::sync_channel(0);
+        self.sender
+            .send(AgentMessage::Checkpoint {
+                event: event.clone(),
+                acknowledgement: sender,
+            })
+            .map_err(|error| error.to_string())?;
+        receiver.recv().map_err(|error| error.to_string())?
     }
 }
 
@@ -219,6 +239,7 @@ pub(super) fn run_with_agent_events<M, T, R>(
     paths: FilePaths,
     emit: &mut dyn FnMut(ReplOutput),
     output: &mut Vec<ReplOutput>,
+    mut checkpoint: impl FnMut(&SessionEvent) -> Result<(), ReplBackendError>,
     operation: impl FnOnce(
         &mut CodingAgent<M, T>,
         &mut dyn CodingAgentEventSink,
@@ -242,7 +263,14 @@ where
         });
         loop {
             match receiver.recv_timeout(Duration::from_millis(100)) {
-                Ok(event) => events.handle(event),
+                Ok(AgentMessage::Event(event)) => events.handle(event),
+                Ok(AgentMessage::Checkpoint {
+                    event,
+                    acknowledgement,
+                }) => {
+                    let result = checkpoint(&event).map_err(|error| error.to_string());
+                    let _result = acknowledgement.send(result);
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => events.tick(),
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }

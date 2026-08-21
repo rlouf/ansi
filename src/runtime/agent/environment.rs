@@ -25,6 +25,14 @@ pub trait AgentEnvironment: Send {
             format!("no provider owns {}", invocation.capability_id().as_str()),
         )
     }
+
+    /// Returns the retry contract for one extension capability.
+    fn capability_retry_policy(
+        &self,
+        _invocation: &CapabilityInvocation,
+    ) -> crate::effect::RetryPolicy {
+        crate::effect::RetryPolicy::Unsafe
+    }
 }
 
 impl AgentEnvironment for FilesystemWorld {

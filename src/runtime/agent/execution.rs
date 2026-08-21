@@ -40,6 +40,8 @@ where
     pub(super) fn execute_presented_call(
         &mut self,
         call: &ToolCall,
+        call_index: usize,
+        invocation_id: &crate::runtime::trajectory::InvocationId,
         assistant_message_index: usize,
         action_domain: &ActionDomain,
         sink: &mut dyn CodingAgentEventSink,
@@ -79,9 +81,36 @@ where
                         };
                         sink.emit(CodingAgentEvent::ActionStarted(action.clone()));
                         self.turn_actions.push(action.clone());
+                        let effect = effect_for_action(invocation_id, call, call_index, &action);
+                        if let Some((id, retry_policy)) = &effect {
+                            let planned = SessionEvent::EffectRecorded(EffectEvent::Planned {
+                                id: id.clone(),
+                                target: EffectTarget::Action(action.clone()),
+                                retry_policy: retry_policy.clone(),
+                            });
+                            if let Err(error) = self.checkpoint_effect(planned, sink) {
+                                return error;
+                            }
+                            let started = SessionEvent::EffectRecorded(EffectEvent::Started {
+                                id: id.clone(),
+                            });
+                            if let Err(error) = self.checkpoint_effect(started, sink) {
+                                return error;
+                            }
+                        }
                         let observation = match self.tools.execute_action(action.clone()) {
                             Ok(observation) => observation,
                             Err(error) => {
+                                if let Some((id, _retry_policy)) = &effect {
+                                    let failed =
+                                        SessionEvent::EffectRecorded(EffectEvent::Failed {
+                                            id: id.clone(),
+                                            error: error.to_string(),
+                                        });
+                                    if let Err(checkpoint) = self.checkpoint_effect(failed, sink) {
+                                        return checkpoint;
+                                    }
+                                }
                                 self.turn_executions.push(ActionExecutionTrace {
                                     tool_call_id: call.id().to_owned(),
                                     action,
@@ -115,13 +144,55 @@ where
                         self.turn_executions.push(ActionExecutionTrace {
                             tool_call_id: call.id().to_owned(),
                             action,
-                            observations: execution_observations,
+                            observations: execution_observations.clone(),
                         });
+                        if let Some((id, _retry_policy)) = effect {
+                            let completed = SessionEvent::EffectRecorded(EffectEvent::Completed {
+                                id,
+                                outcome: EffectOutcome::Observations(
+                                    execution_observations.clone(),
+                                ),
+                            });
+                            if let Err(error) = self.checkpoint_effect(completed, sink) {
+                                return error;
+                            }
+                        }
                         render_observation(&observation, self.knowledge())
                     }
                     Ok(AuthorizedInvocation::Capability(invocation)) => {
                         sink.emit(CodingAgentEvent::CapabilityStarted(invocation.clone()));
+                        let id = EffectId::model_call(invocation_id, call.id(), call_index);
+                        let retry_policy = self.tools.capability_retry_policy(&invocation);
+                        let planned = SessionEvent::EffectRecorded(EffectEvent::Planned {
+                            id: id.clone(),
+                            target: EffectTarget::Capability(invocation.clone()),
+                            retry_policy,
+                        });
+                        if let Err(error) = self.checkpoint_effect(planned, sink) {
+                            return error;
+                        }
+                        let started =
+                            SessionEvent::EffectRecorded(EffectEvent::Started { id: id.clone() });
+                        if let Err(error) = self.checkpoint_effect(started, sink) {
+                            return error;
+                        }
                         let outcome = self.tools.execute_capability(invocation);
+                        let terminal = if outcome.is_error() {
+                            EffectEvent::Failed {
+                                id,
+                                error: outcome.content().to_owned(),
+                            }
+                        } else {
+                            EffectEvent::Completed {
+                                id,
+                                outcome: EffectOutcome::Capability(outcome.clone()),
+                            }
+                        };
+                        if let Err(error) =
+                            self.checkpoint_effect(SessionEvent::EffectRecorded(terminal), sink)
+                        {
+                            return error;
+                        }
                         self.surface.encode_result(binding_index, outcome)
                     }
                     Err(error) => ModelVisibleResult::error(
@@ -142,6 +213,20 @@ where
                 ModelVisibleResult::error(ModelResultErrorCode::InvalidArguments, error.to_string())
             }
         }
+    }
+
+    fn checkpoint_effect(
+        &mut self,
+        event: SessionEvent,
+        sink: &mut dyn CodingAgentEventSink,
+    ) -> Result<(), ModelVisibleResult> {
+        self.session.record_infallible(event.clone());
+        sink.checkpoint(&event).map_err(|message| {
+            ModelVisibleResult::error(
+                ModelResultErrorCode::Io,
+                format!("could not durably record external effect: {message}"),
+            )
+        })
     }
 
     pub(super) fn refresh_knowledge(&mut self) -> Result<(), CodingAgentError> {
@@ -184,6 +269,27 @@ where
                 usage: completion.usage,
                 timing: completion.timing,
             }));
+    }
+}
+
+fn effect_for_action(
+    invocation_id: &crate::runtime::trajectory::InvocationId,
+    call: &ToolCall,
+    call_index: usize,
+    action: &Action,
+) -> Option<(EffectId, RetryPolicy)> {
+    let retry_policy = action_retry_policy(action)?;
+    Some((
+        EffectId::model_call(invocation_id, call.id(), call_index),
+        retry_policy,
+    ))
+}
+
+pub(super) fn action_retry_policy(action: &Action) -> Option<RetryPolicy> {
+    match action {
+        Action::Write(_write) | Action::Edit(_edit) => Some(RetryPolicy::ContentIdempotent),
+        Action::Bash(_bash) => Some(RetryPolicy::Unsafe),
+        Action::Read(_read) | Action::Glob(_glob) | Action::Search(_search) => None,
     }
 }
 

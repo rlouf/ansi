@@ -978,6 +978,15 @@ fn sqlite_session_store_records_exact_action_provenance() {
     let observations = derivation_producer_count(&connection, "WorldObservation:v1");
     assert_eq!(lowering, 1);
     assert_eq!(observations, 2);
+    assert_eq!(object_kind_count(&connection, "ansi.effect_event"), 3);
+    let checkpoints = connection
+        .query_row(
+            "SELECT COUNT(*) FROM refs WHERE name LIKE 'checkpoint/%'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(checkpoints, 0);
 }
 
 #[test]

@@ -293,6 +293,11 @@ pub trait CodingAgentEventSink {
     fn wants_model_streaming(&self) -> bool {
         false
     }
+
+    /// Commits one crash-recovery fact before execution continues.
+    fn checkpoint(&mut self, _event: &crate::runtime::session::SessionEvent) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub(super) struct IgnoreCodingAgentEvents;
@@ -338,6 +343,11 @@ pub enum CodingAgentError {
     },
     /// Reports failure to compile the exact turn's model surface.
     Compilation(SurfaceCompileError),
+    /// Reports failure to durably checkpoint an invocation or external effect.
+    Checkpoint {
+        /// Stores bounded persistence diagnostics.
+        message: String,
+    },
     /// Reports a method call that is invalid in the current interactive state.
     InvalidState {
         /// Stores the state required by the attempted operation.
@@ -371,6 +381,9 @@ impl fmt::Display for CodingAgentError {
                 )
             }
             Self::Compilation(error) => write!(formatter, "surface compilation failed: {error}"),
+            Self::Checkpoint { message } => {
+                write!(formatter, "durable execution checkpoint failed: {message}")
+            }
             Self::InvalidState { expected, actual } => write!(
                 formatter,
                 "agent state is {actual:?}; operation requires {expected:?}"
@@ -393,6 +406,7 @@ impl Error for CodingAgentError {
             } => Some(last_error),
             Self::Observation { .. } => None,
             Self::Compilation(error) => Some(error),
+            Self::Checkpoint { message: _message } => None,
             Self::InvalidState {
                 expected: _expected,
                 actual: _actual,

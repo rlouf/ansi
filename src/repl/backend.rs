@@ -249,7 +249,7 @@ where
                 parent.display()
             ),
         })?;
-        let (store, log) = match selection {
+        let (mut store, mut log) = match selection {
             SessionStoreSelection::Active => {
                 ContentSessionStore::open(&path, self.agent.workspace_root())?
             }
@@ -267,6 +267,15 @@ where
         };
         if log.active_head().is_some() {
             restore_agent_from_log(&mut self.agent, &log, log.active_head())?;
+        }
+        let cursor = self.agent.session_event_cursor();
+        let checkpoints = store.checkpoints(&log.active_branch)?;
+        self.agent.apply_session_events(&checkpoints)?;
+        self.agent.recover_interrupted_effects();
+        let recovered = self.agent.session_events_since(cursor)?;
+        if !recovered.is_empty() {
+            log.append(SessionInput::Recovery, Vec::new(), recovered, None);
+            store.persist(&log, self.agent.system_prompt())?;
         }
         self.log = log;
         self.session_store = Some(store);
@@ -319,6 +328,7 @@ where
         self.cancellation.store(false, Ordering::SeqCst);
         let cursor = self.agent.session_event_cursor();
         self.agent.submit_user(&text)?;
+        self.attach_pending_session_store()?;
         let mut output = Vec::new();
         let maximum_steps = self.step_budget.maximum();
         let mut steps = 0_usize;
@@ -330,6 +340,8 @@ where
             }
             steps = steps.saturating_add(1);
             let paths = known_paths(&self.agent);
+            let session = self.log.active_branch.clone();
+            let store = &mut self.session_store;
             let AgentRun {
                 result,
                 streamed,
@@ -340,6 +352,10 @@ where
                 paths,
                 emit,
                 &mut output,
+                |event| match store {
+                    Some(store) => store.checkpoint(&session, event),
+                    None => Ok(()),
+                },
                 |agent, sink| agent.step_with_events(sink),
             );
             let outcome = match result {
@@ -397,12 +413,15 @@ where
     ) -> Result<BackendAction, ReplBackendError> {
         self.cancellation.store(false, Ordering::SeqCst);
         let cursor = self.agent.session_event_cursor();
+        self.attach_pending_session_store()?;
         let mut output = Vec::new();
         let paths = known_paths(&self.agent);
         let action = Action::Bash(Bash {
             command: command.clone(),
             timeout_millis: None,
         });
+        let session = self.log.active_branch.clone();
+        let store = &mut self.session_store;
         let AgentRun {
             result,
             streamed: _streamed,
@@ -413,6 +432,10 @@ where
             paths,
             emit,
             &mut output,
+            |event| match store {
+                Some(store) => store.checkpoint(&session, event),
+                None => Ok(()),
+            },
             move |agent, sink| agent.execute_user_action(action, sink),
         );
         result?;
@@ -503,6 +526,7 @@ where
             paths,
             emit,
             &mut output,
+            |_event| Ok(()),
             move |agent, sink| agent.execute_transient_action(action, sink),
         );
         result?;

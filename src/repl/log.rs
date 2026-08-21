@@ -17,6 +17,7 @@ pub(crate) enum SessionInput {
     Text(String),
     Shell(UserShellCommand),
     Diff,
+    Recovery,
 }
 
 impl SessionInput {
@@ -31,6 +32,7 @@ impl SessionInput {
             }
             Self::Shell(UserShellCommand::Captured(command)) => format!("!!{command}"),
             Self::Diff => "%diff".to_owned(),
+            Self::Recovery => "effect recovery".to_owned(),
         }
     }
 }

@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::effect::EffectEvent;
 use crate::provider::conversation::ConversationMessage;
 use crate::provider::model::{ModelRequestMetadata, ModelTiming, ModelToolDefinition, ModelUsage};
 use crate::runtime::agent::{AgentState, UserActionTrace, UserShellInvocation};
@@ -108,6 +109,7 @@ struct SessionNamespace {
     event_index: String,
     branch_prefix: String,
     metadata_prefix: String,
+    checkpoint_prefix: String,
 }
 
 impl SessionNamespace {
@@ -124,6 +126,7 @@ impl SessionNamespace {
             event_index: format!("{prefix}.events"),
             branch_prefix: format!("session/{identity}/"),
             metadata_prefix: format!("session-metadata/{identity}/"),
+            checkpoint_prefix: format!("checkpoint/{identity}/"),
         }
     }
 }
@@ -142,6 +145,7 @@ struct EventManifest {
 enum JournalEventManifest {
     ModelInvocationPrepared(ObjectId),
     ModelInvocationFailed(ObjectId),
+    EffectRecorded(ObjectId),
     MessageAppended(ObjectId),
     KnowledgeObserved(ObjectId),
     TraceAppended(ObjectId),
@@ -608,6 +612,12 @@ impl ContentSessionStore {
         transaction
             .set_setting(&self.namespace.active_branch_setting, &log.active_branch)
             .map_err(session_store_error)?;
+        transaction
+            .delete_refs(&format!(
+                "{}{}/",
+                self.namespace.checkpoint_prefix, log.active_branch
+            ))
+            .map_err(session_store_error)?;
         transaction.commit().map_err(session_store_error)?;
         self.event_ids = event_ids;
         self.conversations = conversations;
@@ -616,6 +626,129 @@ impl ContentSessionStore {
         self.metadata_heads = metadata_heads;
         Ok(())
     }
+
+    pub(crate) fn checkpoint(
+        &mut self,
+        session: &str,
+        event: &SessionEvent,
+    ) -> Result<(), ReplBackendError> {
+        if !self.heads.contains_key(session) {
+            let transaction = self.store.transaction().map_err(session_store_error)?;
+            transaction
+                .move_ref(
+                    &format!("{}{session}", self.namespace.branch_prefix),
+                    None,
+                    &self.root,
+                )
+                .map_err(session_store_error)?;
+            transaction
+                .set_setting(&self.namespace.active_branch_setting, session)
+                .map_err(session_store_error)?;
+            transaction.commit().map_err(session_store_error)?;
+            self.heads.insert(session.to_owned(), self.root.clone());
+        }
+        let (suffix, object) = match event {
+            SessionEvent::ModelInvocationPrepared(invocation) => (
+                format!("0-invocation/{}", invocation.id().as_str()),
+                put_model_invocation_checkpoint(&mut self.store, invocation)?,
+            ),
+            SessionEvent::EffectRecorded(event) => {
+                let stage = match event {
+                    EffectEvent::Planned {
+                        id: _id,
+                        target: _target,
+                        retry_policy: _retry_policy,
+                    } => "0-planned",
+                    EffectEvent::Started { id: _id } => "1-started",
+                    EffectEvent::Completed {
+                        id: _id,
+                        outcome: _outcome,
+                    }
+                    | EffectEvent::Failed {
+                        id: _id,
+                        error: _error,
+                    }
+                    | EffectEvent::Ambiguous { id: _id } => "2-terminal",
+                };
+                (
+                    format!("1-effect/{}/{stage}", event.id().as_str()),
+                    put_effect_checkpoint(&mut self.store, event)?,
+                )
+            }
+            SessionEvent::ModelInvocationFailed(_failure)
+            | SessionEvent::MessageAppended(_message)
+            | SessionEvent::KnowledgeObserved(_observation)
+            | SessionEvent::TraceAppended(_trace)
+            | SessionEvent::TurnRecorded(_turn)
+            | SessionEvent::UserActionRecorded(_action)
+            | SessionEvent::TurnStarted(_turn)
+            | SessionEvent::StateChanged(_state) => {
+                return Err(session_error("event is not a runtime checkpoint"));
+            }
+        };
+        let name = format!("{}{session}/{suffix}", self.namespace.checkpoint_prefix);
+        let expected = self.store.ref_target(&name).map_err(session_store_error)?;
+        if expected.as_ref() == Some(&object) {
+            return Ok(());
+        }
+        let transaction = self.store.transaction().map_err(session_store_error)?;
+        transaction
+            .move_ref(&name, expected.as_ref(), &object)
+            .map_err(session_store_error)?;
+        transaction.commit().map_err(session_store_error)
+    }
+
+    pub(crate) fn checkpoints(&self, session: &str) -> Result<Vec<SessionEvent>, ReplBackendError> {
+        let prefix = format!("{}{session}/", self.namespace.checkpoint_prefix);
+        let refs = self.store.refs(&prefix).map_err(session_store_error)?;
+        let mut events = Vec::new();
+        for (name, id) in refs {
+            if name.contains("/0-invocation/") {
+                events.push(SessionEvent::ModelInvocationPrepared(get_model_invocation(
+                    &self.store,
+                    &id,
+                )?));
+            } else if name.contains("/1-effect/") {
+                events.push(SessionEvent::EffectRecorded(get_typed(
+                    &self.store,
+                    &id,
+                    "ansi.effect_event",
+                    "ansi.effect_event.v1",
+                )?));
+            } else {
+                return Err(session_error(format!(
+                    "unknown runtime checkpoint ref {name}"
+                )));
+            }
+        }
+        Ok(events)
+    }
+}
+
+fn put_model_invocation_checkpoint(
+    store: &mut ContentStore,
+    invocation: &ModelInvocation,
+) -> Result<ObjectId, ReplBackendError> {
+    let transaction = store.transaction().map_err(session_store_error)?;
+    let id = put_model_invocation(&transaction, invocation)?;
+    transaction.commit().map_err(session_store_error)?;
+    Ok(id)
+}
+
+fn put_effect_checkpoint(
+    store: &mut ContentStore,
+    event: &EffectEvent,
+) -> Result<ObjectId, ReplBackendError> {
+    let transaction = store.transaction().map_err(session_store_error)?;
+    let id = put_typed(
+        &transaction,
+        "ansi.effect_event",
+        "ansi.effect_event.v1",
+        event,
+        Vec::new(),
+    )?;
+    transaction.commit().map_err(session_store_error)?;
+    Ok(id)
 }
 
 pub(crate) fn list_sessions(
@@ -1098,7 +1231,7 @@ fn load_event_preview(
 fn session_preview(input: &SessionInput) -> Option<String> {
     let text = match input {
         SessionInput::Text(text) => text,
-        SessionInput::Shell(_) | SessionInput::Diff => return None,
+        SessionInput::Shell(_) | SessionInput::Diff | SessionInput::Recovery => return None,
     };
     let mut normalized = String::new();
     let mut separated = false;
@@ -1332,6 +1465,22 @@ fn put_journal_event(
                 None,
             )
         }
+        SessionEvent::EffectRecorded(event) => {
+            let id = put_typed(
+                transaction,
+                "ansi.effect_event",
+                "ansi.effect_event.v1",
+                event,
+                Vec::new(),
+            )?;
+            (
+                JournalEventManifest::EffectRecorded(id.clone()),
+                vec![id],
+                None,
+                None,
+                None,
+            )
+        }
         SessionEvent::MessageAppended(message) => {
             let id = put_typed(
                 transaction,
@@ -1454,6 +1603,12 @@ fn get_journal_events(
                     "ansi.model_invocation_failure.v1",
                 )?)
             }
+            JournalEventManifest::EffectRecorded(event) => SessionEvent::EffectRecorded(get_typed(
+                store,
+                &event,
+                "ansi.effect_event",
+                "ansi.effect_event.v1",
+            )?),
             JournalEventManifest::MessageAppended(message) => {
                 let value = get_typed(
                     store,

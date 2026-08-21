@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::effect::{EffectEvent, EffectId};
 use crate::provider::conversation::{Conversation, ConversationError, ConversationMessage};
 use crate::semantic::knowledge::KnowledgeState;
 use crate::semantic::observation::Observation;
@@ -20,6 +21,8 @@ pub enum SessionEvent {
     ModelInvocationPrepared(ModelInvocation),
     /// Records a prepared invocation that did not yield an accepted response.
     ModelInvocationFailed(ModelInvocationFailure),
+    /// Records one fact in an external effect lifecycle.
+    EffectRecorded(EffectEvent),
     /// Appends one protocol-checked conversation message.
     MessageAppended(ConversationMessage),
     /// Applies one authoritative observation to semantic knowledge.
@@ -48,6 +51,7 @@ pub struct SessionProjection {
     state: AgentState,
     invocations: Vec<ModelInvocation>,
     invocation_failures: Vec<ModelInvocationFailure>,
+    effect_events: Vec<EffectEvent>,
 }
 
 impl SessionProjection {
@@ -72,6 +76,7 @@ impl SessionProjection {
             state,
             invocations: Vec::new(),
             invocation_failures: Vec::new(),
+            effect_events: Vec::new(),
         }
     }
 
@@ -103,6 +108,10 @@ impl SessionProjection {
             }
             SessionEvent::ModelInvocationFailed(failure) => {
                 self.invocation_failures.push(failure.clone());
+                Ok(())
+            }
+            SessionEvent::EffectRecorded(event) => {
+                self.effect_events.push(event.clone());
                 Ok(())
             }
             SessionEvent::MessageAppended(message) => match message {
@@ -193,6 +202,47 @@ impl SessionProjection {
     #[must_use]
     pub fn invocation_failures(&self) -> &[ModelInvocationFailure] {
         &self.invocation_failures
+    }
+
+    /// Returns durable external-effect facts in lifecycle order.
+    #[must_use]
+    pub fn effect_events(&self) -> &[EffectEvent] {
+        &self.effect_events
+    }
+
+    /// Returns effects that started without a terminal fact.
+    #[must_use]
+    pub fn interrupted_effects(&self) -> Vec<EffectId> {
+        let mut started = std::collections::BTreeMap::new();
+        for event in &self.effect_events {
+            match event {
+                EffectEvent::Planned {
+                    id,
+                    target: _target,
+                    retry_policy: _retry_policy,
+                } => {
+                    started.insert(id.clone(), false);
+                }
+                EffectEvent::Started { id } => {
+                    started.insert(id.clone(), true);
+                }
+                EffectEvent::Completed {
+                    id,
+                    outcome: _outcome,
+                }
+                | EffectEvent::Failed { id, error: _error }
+                | EffectEvent::Ambiguous { id } => {
+                    started.insert(id.clone(), false);
+                }
+            }
+        }
+        let mut interrupted = Vec::new();
+        for (id, is_started) in started {
+            if is_started {
+                interrupted.push(id);
+            }
+        }
+        interrupted
     }
 }
 

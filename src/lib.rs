@@ -4,6 +4,7 @@
 //! An interactive interpreter for coding agents with knowledge-derived actions.
 
 pub mod capability;
+pub mod effect;
 pub mod frontends;
 pub mod provider;
 pub mod repl;

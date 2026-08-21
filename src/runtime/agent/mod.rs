@@ -11,7 +11,7 @@ mod types;
 pub use environment::AgentEnvironment;
 pub use types::*;
 
-use execution::render_user_action_context;
+use execution::{action_retry_policy, render_user_action_context};
 
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -24,6 +24,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::capability::{CapabilityErrorCode, CapabilityInvocation, CapabilityOutcome};
+use crate::effect::{EffectEvent, EffectId, EffectOutcome, EffectTarget, RetryPolicy};
 use crate::provider::conversation::{
     AssistantMessage, Conversation, ConversationCursor, ConversationError, ConversationMessage,
     ToolCall, ToolResultMessage, UserMessage,
@@ -53,6 +54,7 @@ use super::session::{SessionEvent, SessionJournal, SessionProjection};
 use super::trajectory::{
     ActionExecutionTrace, ModelInvocation, ModelInvocationFailure, Trajectory, TurnTrace,
 };
+use super::turn::{TurnInvocation, execute_local_turn};
 
 const TEXT_CALL_ID_PREFIX: &str = "presentation_text_";
 
@@ -288,13 +290,18 @@ where
                         request.clone(),
                     );
                     let invocation_id = invocation.id().clone();
-                    self.session
-                        .record_infallible(SessionEvent::ModelInvocationPrepared(invocation));
+                    let invocation = TurnInvocation::new(invocation);
+                    let event =
+                        SessionEvent::ModelInvocationPrepared(invocation.invocation().clone());
+                    self.session.record_infallible(event.clone());
+                    if let Err(message) = sink.checkpoint(&event) {
+                        return Err(CodingAgentError::Checkpoint { message });
+                    }
                     sink.emit(CodingAgentEvent::ModelStarted { attempt });
                     let cancellation = sink.cancellation_token();
                     let mut model_sink = AgentModelEventSink { sink };
-                    self.model
-                        .generate_blocking(&request, &mut model_sink, cancellation)
+                    execute_local_turn(&mut self.model, &invocation, &mut model_sink, cancellation)
+                        .into_model_result()
                         .map(|output| (output, metadata, invocation_id.clone()))
                         .map_err(|error| (error, Some(invocation_id)))
                 }
@@ -454,7 +461,14 @@ where
                     ),
                 )
             } else {
-                self.execute_presented_call(&call, assistant_message_index, &action_domain, sink)
+                self.execute_presented_call(
+                    &call,
+                    call_index,
+                    &invocation_id,
+                    assistant_message_index,
+                    &action_domain,
+                    sink,
+                )
             };
             let is_error = execution.is_error();
             let error_code = execution.error_code();
@@ -564,13 +578,44 @@ where
         }
         sink.emit(CodingAgentEvent::ActionStarted(action.clone()));
         let executed_action = action.clone();
-        let observation =
-            self.tools
-                .execute_action(action)
-                .map_err(|error| CodingAgentError::Observation {
+        let effect = action_retry_policy(&action).map(|retry_policy| {
+            (
+                EffectId::user_action(self.session.events().len()),
+                retry_policy,
+            )
+        });
+        if let Some((id, retry_policy)) = &effect {
+            self.checkpoint_session_event(
+                SessionEvent::EffectRecorded(EffectEvent::Planned {
+                    id: id.clone(),
+                    target: EffectTarget::Action(action.clone()),
+                    retry_policy: retry_policy.clone(),
+                }),
+                sink,
+            )?;
+            self.checkpoint_session_event(
+                SessionEvent::EffectRecorded(EffectEvent::Started { id: id.clone() }),
+                sink,
+            )?;
+        }
+        let observation = match self.tools.execute_action(action) {
+            Ok(observation) => observation,
+            Err(error) => {
+                if let Some((id, _retry_policy)) = effect {
+                    self.checkpoint_session_event(
+                        SessionEvent::EffectRecorded(EffectEvent::Failed {
+                            id,
+                            error: error.to_string(),
+                        }),
+                        sink,
+                    )?;
+                }
+                return Err(CodingAgentError::Observation {
                     code: ModelResultErrorCode::Io,
                     message: error.to_string(),
-                })?;
+                });
+            }
+        };
         self.session
             .record_infallible(SessionEvent::KnowledgeObserved(observation.clone()));
         sink.emit(CodingAgentEvent::Observation(observation.clone()));
@@ -600,6 +645,15 @@ where
             sink.emit(CodingAgentEvent::Observation(ambient.clone()));
             observations.push(ambient);
         }
+        if let Some((id, _retry_policy)) = effect {
+            self.checkpoint_session_event(
+                SessionEvent::EffectRecorded(EffectEvent::Completed {
+                    id,
+                    outcome: EffectOutcome::Observations(observations.clone()),
+                }),
+                sink,
+            )?;
+        }
         let context = render_user_action_context(&executed_action, &observation, self.knowledge());
         let context_message_index = self.conversation().messages().len();
         self.session
@@ -615,6 +669,16 @@ where
                 },
             ));
         Ok(observation)
+    }
+
+    fn checkpoint_session_event(
+        &mut self,
+        event: SessionEvent,
+        sink: &mut dyn CodingAgentEventSink,
+    ) -> Result<(), CodingAgentError> {
+        self.session.record_infallible(event.clone());
+        sink.checkpoint(&event)
+            .map_err(|message| CodingAgentError::Checkpoint { message })
     }
 
     pub(crate) fn record_user_shell(
@@ -764,6 +828,21 @@ where
     #[must_use]
     pub fn model_invocation_failures(&self) -> &[ModelInvocationFailure] {
         self.session.projection().invocation_failures()
+    }
+
+    /// Returns durable external-effect lifecycle facts.
+    #[must_use]
+    pub fn effect_events(&self) -> &[EffectEvent] {
+        self.session.projection().effect_events()
+    }
+
+    /// Marks recovered started effects as ambiguous without retrying them.
+    pub fn recover_interrupted_effects(&mut self) {
+        let interrupted = self.session.projection().interrupted_effects();
+        for id in interrupted {
+            self.session
+                .record_infallible(SessionEvent::EffectRecorded(EffectEvent::Ambiguous { id }));
+        }
     }
 
     /// Returns explicit user actions recorded outside model generation.
