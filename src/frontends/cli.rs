@@ -82,7 +82,14 @@ struct PersistenceArgs {
     session_store: Option<PathBuf>,
     #[arg(
         long,
-        conflicts_with = "session_store",
+        value_name = "SESSION_ID",
+        conflicts_with = "ephemeral",
+        help = "Resume an existing session instead of starting a new one"
+    )]
+    session: Option<String>,
+    #[arg(
+        long,
+        conflicts_with_all = ["session_store", "session"],
         help = "Disable session persistence for this invocation"
     )]
     ephemeral: bool,
@@ -95,12 +102,13 @@ struct CompletionArgs {
 }
 
 impl PersistenceArgs {
-    fn resolve(self) -> Result<Option<PathBuf>, CliError> {
+    fn resolve(self) -> Result<(Option<PathBuf>, Option<String>), CliError> {
         if self.ephemeral {
-            return Ok(None);
+            return Ok((None, None));
         }
+        let session = self.session;
         if let Some(path) = self.session_store {
-            return Ok(Some(path));
+            return Ok((Some(path), session));
         }
         let Some(home) = env::var_os("HOME") else {
             return Err(CliError::Usage {
@@ -123,7 +131,7 @@ impl PersistenceArgs {
                 ),
             }
         })?;
-        Ok(Some(directory.join("sessions.sqlite")))
+        Ok((Some(directory.join("sessions.sqlite")), session))
     }
 }
 
@@ -601,7 +609,7 @@ fn run_session(args: CliSessionArgs, harness: Harness) -> Result<u8, CliError> {
         persistence,
         json,
     } = args;
-    let session_store = persistence.resolve()?;
+    let (session_store, selected_session) = persistence.resolve()?;
     let model = model.resolve()?;
     let session = harness.session(".", model.profile())?;
     let workspace_root = session.workspace_root().to_path_buf();
@@ -623,11 +631,13 @@ fn run_session(args: CliSessionArgs, harness: Harness) -> Result<u8, CliError> {
         Ok(factory_model.interactive_agent(session))
     });
     let mut backend = match session_store {
-        Some(path) => backend
-            .with_session_store(path)
-            .map_err(|error| CliError::Io {
-                message: error.to_string(),
-            })?,
+        Some(path) => match selected_session {
+            Some(session) => backend.with_named_session_store(path, session),
+            None => Ok(backend.with_fresh_session_store(path)),
+        }
+        .map_err(|error| CliError::Io {
+            message: error.to_string(),
+        })?,
         None => backend,
     };
     let _signal =

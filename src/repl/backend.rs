@@ -9,7 +9,8 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::provider::model::ConversationModel;
 use crate::runtime::agent::{
@@ -126,6 +127,12 @@ pub trait ReplBackend {
 }
 
 type SessionFactory<M, T> = dyn FnMut() -> Result<CodingAgent<M, T>, String>;
+static SESSION_NONCE: AtomicU64 = AtomicU64::new(0);
+
+enum SessionStoreSelection {
+    Active,
+    Named(String),
+}
 
 /// Runs the terminal workflow against one stateful [`CodingAgent<M, T>`].
 pub struct AnsiAgentBackend<M, T>
@@ -139,6 +146,7 @@ where
     log: SessionLog,
     session_factory: Option<Box<SessionFactory<M, T>>>,
     session_store: Option<ContentSessionStore>,
+    pending_session_store: Option<PathBuf>,
 }
 
 impl<M, T> AnsiAgentBackend<M, T>
@@ -159,6 +167,7 @@ where
             log: SessionLog::new(),
             session_factory: None,
             session_store: None,
+            pending_session_store: None,
         }
     }
 
@@ -174,20 +183,47 @@ where
         backend
     }
 
-    /// Loads an append-only session log from an explicit SQLite store.
-    ///
-    /// The store contains conversation and capability history and should be
-    /// protected like other local development state.
+    /// Loads the active append-only session from an explicit SQLite store.
     ///
     /// # Errors
     ///
-    /// Returns a session error when the store cannot be read, decoded,
-    /// validated, or restored for this workspace and profile.
-    pub fn with_session_store(
-        mut self,
+    /// Returns a session error when the store cannot be read or restored.
+    pub fn with_session_store(self, path: impl Into<PathBuf>) -> Result<Self, ReplBackendError> {
+        self.open_session_store(path.into(), SessionStoreSelection::Active)
+    }
+
+    /// Configures lazy persistence for a fresh named session.
+    #[must_use]
+    pub fn with_fresh_session_store(mut self, path: impl Into<PathBuf>) -> Self {
+        let session = fresh_session_name();
+        self.log = SessionLog::new();
+        self.log.branches.clear();
+        self.log.branches.insert(session.clone(), None);
+        self.log.active_branch = session;
+        self.session_store = None;
+        self.pending_session_store = Some(path.into());
+        self
+    }
+
+    /// Opens a named session from an explicit SQLite store.
+    ///
+    /// # Errors
+    ///
+    /// Returns a session error when the store is invalid or the requested
+    /// session does not exist in the current workspace.
+    pub fn with_named_session_store(
+        self,
         path: impl Into<PathBuf>,
+        session: String,
     ) -> Result<Self, ReplBackendError> {
-        let path = path.into();
+        self.open_session_store(path.into(), SessionStoreSelection::Named(session))
+    }
+
+    fn open_session_store(
+        mut self,
+        path: PathBuf,
+        selection: SessionStoreSelection,
+    ) -> Result<Self, ReplBackendError> {
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent).map_err(|error| ReplBackendError::Session {
             message: format!(
@@ -195,12 +231,28 @@ where
                 parent.display()
             ),
         })?;
-        let (store, log) = ContentSessionStore::open(&path, self.agent.workspace_root())?;
-        if !log.events.is_empty() {
+        let (store, log) = match selection {
+            SessionStoreSelection::Active => {
+                ContentSessionStore::open(&path, self.agent.workspace_root())?
+            }
+            SessionStoreSelection::Named(session) => {
+                if session.trim().is_empty() {
+                    return Err(session_error("session id cannot be empty"));
+                }
+                if !path.exists() {
+                    return Err(session_error(format!(
+                        "session {session} does not exist in this workspace"
+                    )));
+                }
+                ContentSessionStore::open_named(&path, self.agent.workspace_root(), &session)?
+            }
+        };
+        if log.active_head().is_some() {
             restore_agent_from_log(&mut self.agent, &log, log.active_head())?;
         }
         self.log = log;
         self.session_store = Some(store);
+        self.pending_session_store = None;
         Ok(self)
     }
 
@@ -455,7 +507,10 @@ where
             MagicCommand::Diff => return self.diff(emit),
             MagicCommand::Quit => return Ok(BackendAction::Quit),
             MagicCommand::Fork(number) => return self.fork(number, emit),
-            MagicCommand::Sessions => emit(ReplOutput::Notice(self.render_sessions())),
+            MagicCommand::Sessions => {
+                self.attach_pending_session_store()?;
+                emit(ReplOutput::Notice(self.render_sessions()));
+            }
             MagicCommand::Switch(session) => return self.switch(session, emit),
         }
         Ok(BackendAction::Continue)
@@ -583,6 +638,7 @@ where
         input: SessionInput,
         output: Vec<ReplOutput>,
     ) -> Result<(), ReplBackendError> {
+        self.attach_pending_session_store()?;
         let turn = self.log.next_turn();
         let events = self.agent.session_events_since(cursor)?;
         self.log.append(input, output, events, Some(turn));
@@ -595,6 +651,7 @@ where
         input: SessionInput,
         output: Vec<ReplOutput>,
     ) -> Result<(), ReplBackendError> {
+        self.attach_pending_session_store()?;
         let events = self.agent.session_events_since(cursor)?;
         self.log.append(input, output, events, None);
         self.persist_sessions()
@@ -631,6 +688,14 @@ where
             emit(ReplOutput::Notice(format!("{session} is already current")));
             return Ok(BackendAction::Continue);
         }
+        self.attach_pending_session_store()?;
+        if !self.log.branches.contains_key(&session) {
+            emit(ReplOutput::Error(format!(
+                "session {session} does not exist"
+            )));
+            return Ok(BackendAction::Continue);
+        }
+        self.load_full_session_log(session.clone())?;
         let Some(head) = self.log.branches.get(&session).copied() else {
             emit(ReplOutput::Error(format!(
                 "session {session} does not exist"
@@ -646,6 +711,37 @@ where
         )));
         self.persist_sessions()?;
         Ok(BackendAction::SessionChanged(session))
+    }
+
+    fn load_full_session_log(&mut self, active_branch: String) -> Result<(), ReplBackendError> {
+        let Some(store) = self.session_store.as_mut() else {
+            return Ok(());
+        };
+        if store.fully_loaded() {
+            return Ok(());
+        }
+        self.log = store.load_full_log(active_branch)?;
+        Ok(())
+    }
+
+    fn attach_pending_session_store(&mut self) -> Result<(), ReplBackendError> {
+        let Some(path) = self.pending_session_store.as_ref() else {
+            return Ok(());
+        };
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|error| ReplBackendError::Session {
+            message: format!(
+                "could not create session-store directory {}: {error}",
+                parent.display()
+            ),
+        })?;
+        let session = self.log.active_branch.clone();
+        let (store, log) =
+            ContentSessionStore::open_fresh(path, self.agent.workspace_root(), &session)?;
+        self.log = log;
+        self.session_store = Some(store);
+        self.pending_session_store = None;
+        Ok(())
     }
 
     fn new_session_agent(&mut self) -> Result<CodingAgent<M, T>, ReplBackendError> {
@@ -728,6 +824,17 @@ pub(super) fn emit_recorded(
 ) {
     recorded.push(output.clone());
     emit(output);
+}
+
+fn fresh_session_name() -> String {
+    let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos(),
+        Err(_error) => 0,
+    };
+    let nonce = SESSION_NONCE.fetch_add(1, Ordering::Relaxed);
+    let identity = format!("{nanos}:{}:{nonce}", std::process::id());
+    let address = blake3::hash(identity.as_bytes()).to_hex();
+    format!("session-{}", &address[..16])
 }
 
 fn session_error(message: impl Into<String>) -> ReplBackendError {

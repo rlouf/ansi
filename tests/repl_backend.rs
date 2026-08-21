@@ -665,6 +665,156 @@ fn explicit_session_store_restores_history_and_conversation() {
 }
 
 #[test]
+fn fresh_session_store_defers_history_until_an_explicit_switch() {
+    let root = TempDir::new().unwrap();
+    let store = root.path().join("state/sessions.sqlite");
+    let initial = agent(
+        root.path(),
+        ScriptedModel::new(vec![AssistantMessage::text("first")]),
+    );
+    let mut initial = AnsiAgentBackend::new(initial, ModelStepBudget::Unlimited)
+        .with_session_store(&store)
+        .unwrap();
+    initial
+        .submit(ReplInput::Text("first prompt".to_owned()), &mut |_event| {})
+        .unwrap();
+    drop(initial);
+
+    let fresh = agent(
+        root.path(),
+        ScriptedModel::new(vec![AssistantMessage::text("fresh")]),
+    );
+    let path = root.path().to_path_buf();
+    let mut backend =
+        AnsiAgentBackend::with_session_factory(fresh, ModelStepBudget::Unlimited, move || {
+            Ok(agent(
+                &path,
+                ScriptedModel::new(vec![AssistantMessage::text("resumed")]),
+            ))
+        })
+        .with_fresh_session_store(&store);
+
+    assert!(backend.session_name().starts_with("session-"));
+    assert!(backend.agent().conversation().messages().is_empty());
+    backend
+        .submit(ReplInput::Text("fresh prompt".to_owned()), &mut |_event| {})
+        .unwrap();
+    let action = backend
+        .submit(
+            ReplInput::Magic(MagicCommand::Switch("main".to_owned())),
+            &mut |_event| {},
+        )
+        .unwrap();
+
+    assert_eq!(action, BackendAction::SessionChanged("main".to_owned()));
+    assert_eq!(backend.agent().conversation().messages().len(), 2);
+    backend
+        .submit(ReplInput::Text("continue".to_owned()), &mut |_event| {})
+        .unwrap();
+    assert_eq!(backend.agent().conversation().messages().len(), 4);
+}
+
+#[test]
+fn empty_fresh_sessions_are_not_persisted() {
+    let root = TempDir::new().unwrap();
+    let store = root.path().join("state/sessions.sqlite");
+    let empty = agent(root.path(), ScriptedModel::new(Vec::new()));
+    let mut empty =
+        AnsiAgentBackend::new(empty, ModelStepBudget::Unlimited).with_fresh_session_store(&store);
+    assert!(!store.exists());
+    assert!(empty.session_name().starts_with("session-"));
+    assert_eq!(empty.session_name().len(), "session-".len() + 16);
+    let session = empty.session_name().to_owned();
+    let mut output = Vec::new();
+    empty
+        .submit(ReplInput::Magic(MagicCommand::Sessions), &mut |event| {
+            output.push(event)
+        })
+        .unwrap();
+    assert!(store.exists());
+    assert_eq!(output, [ReplOutput::Notice(format!("{session} (current)"))]);
+    drop(empty);
+    let connection = Connection::open(&store).unwrap();
+    let stored = connection
+        .query_row(
+            "SELECT COUNT(*) FROM refs WHERE name LIKE '%/session-%'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 0);
+    drop(connection);
+
+    let initial = agent(
+        root.path(),
+        ScriptedModel::new(vec![AssistantMessage::text("first")]),
+    );
+    let mut initial = AnsiAgentBackend::new(initial, ModelStepBudget::Unlimited)
+        .with_session_store(&store)
+        .unwrap();
+    initial
+        .submit(ReplInput::Text("first prompt".to_owned()), &mut |_event| {})
+        .unwrap();
+    drop(initial);
+
+    let fresh = agent(root.path(), ScriptedModel::new(Vec::new()));
+    let fresh =
+        AnsiAgentBackend::new(fresh, ModelStepBudget::Unlimited).with_fresh_session_store(&store);
+    assert!(fresh.session_name().starts_with("session-"));
+    drop(fresh);
+    let connection = Connection::open(&store).unwrap();
+    let stored = connection
+        .query_row(
+            "SELECT COUNT(*) FROM refs WHERE name LIKE '%/session-%'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 0);
+    drop(connection);
+
+    let fresh = agent(
+        root.path(),
+        ScriptedModel::new(vec![AssistantMessage::text("saved")]),
+    );
+    let mut fresh =
+        AnsiAgentBackend::new(fresh, ModelStepBudget::Unlimited).with_fresh_session_store(&store);
+    let saved_session = fresh.session_name().to_owned();
+    fresh
+        .submit(ReplInput::Text("save this".to_owned()), &mut |_event| {})
+        .unwrap();
+    drop(fresh);
+
+    let next = agent(root.path(), ScriptedModel::new(Vec::new()));
+    let next =
+        AnsiAgentBackend::new(next, ModelStepBudget::Unlimited).with_fresh_session_store(&store);
+    assert_ne!(next.session_name(), saved_session);
+    let connection = Connection::open(&store).unwrap();
+    let stored = connection
+        .query_row(
+            "SELECT COUNT(*) FROM refs WHERE name LIKE '%/session-%'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 1);
+}
+
+#[test]
+fn named_session_store_rejects_an_unknown_session() {
+    let root = TempDir::new().unwrap();
+    let store = root.path().join("state/sessions.sqlite");
+    let agent = agent(root.path(), ScriptedModel::new(Vec::new()));
+
+    let error = AnsiAgentBackend::new(agent, ModelStepBudget::Unlimited)
+        .with_named_session_store(&store, "missing".to_owned())
+        .err()
+        .unwrap();
+
+    assert!(error.to_string().contains("session missing does not exist"));
+}
+
+#[test]
 fn sqlite_session_store_deduplicates_components_and_records_prompt_provenance() {
     let root = TempDir::new().unwrap();
     let workspace = root.path().join("workspace");

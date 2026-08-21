@@ -40,6 +40,20 @@ pub(crate) struct ContentSessionStore {
     event_ids: Vec<ObjectId>,
     conversations: Vec<Vec<ObjectId>>,
     heads: BTreeMap<String, ObjectId>,
+    fully_loaded: bool,
+}
+
+#[derive(Clone, Copy)]
+enum SessionLoad {
+    Full,
+    Catalog,
+}
+
+#[derive(Clone, Copy)]
+enum SessionSelection<'a> {
+    Active,
+    Fresh(&'a str),
+    Named(&'a str),
 }
 
 struct SessionNamespace {
@@ -152,6 +166,46 @@ impl ContentSessionStore {
         path: &Path,
         workspace_root: &Path,
     ) -> Result<(Self, SessionLog), ReplBackendError> {
+        Self::open_with(
+            path,
+            workspace_root,
+            SessionLoad::Full,
+            SessionSelection::Active,
+        )
+    }
+
+    pub(crate) fn open_fresh(
+        path: &Path,
+        workspace_root: &Path,
+        session: &str,
+    ) -> Result<(Self, SessionLog), ReplBackendError> {
+        Self::open_with(
+            path,
+            workspace_root,
+            SessionLoad::Catalog,
+            SessionSelection::Fresh(session),
+        )
+    }
+
+    pub(crate) fn open_named(
+        path: &Path,
+        workspace_root: &Path,
+        session: &str,
+    ) -> Result<(Self, SessionLog), ReplBackendError> {
+        Self::open_with(
+            path,
+            workspace_root,
+            SessionLoad::Full,
+            SessionSelection::Named(session),
+        )
+    }
+
+    fn open_with(
+        path: &Path,
+        workspace_root: &Path,
+        load: SessionLoad,
+        selection: SessionSelection<'_>,
+    ) -> Result<(Self, SessionLog), ReplBackendError> {
         let mut store = ContentStore::open(path).map_err(session_store_error)?;
         let namespace = SessionNamespace::new(workspace_root);
         let version = store.setting(FORMAT_SETTING).map_err(session_store_error)?;
@@ -167,9 +221,16 @@ impl ContentSessionStore {
         let root = store
             .setting(&namespace.root_setting)
             .map_err(session_store_error)?;
-        let root = match root {
-            Some(root) => load_root(&store, root)?,
-            None => initialize_scope(&mut store, &namespace)?,
+        let root = match (root, &selection) {
+            (Some(root), _selection) => load_root(&store, root)?,
+            (None, SessionSelection::Named(session)) => {
+                return Err(session_error(format!(
+                    "session {session} does not exist in this workspace"
+                )));
+            }
+            (None, SessionSelection::Active | SessionSelection::Fresh(_)) => {
+                initialize_scope(&mut store, &namespace)?
+            }
         };
         let event_ids = store
             .index(&namespace.event_index)
@@ -184,11 +245,22 @@ impl ContentSessionStore {
             };
             heads.insert(name.to_owned(), id);
         }
-        let active_branch = store
-            .setting(&namespace.active_branch_setting)
-            .map_err(session_store_error)?
-            .unwrap_or_else(|| "main".to_owned());
-        let (events, conversations) = load_events(&store, &event_ids)?;
+        let active_branch = match selection {
+            SessionSelection::Active => store
+                .setting(&namespace.active_branch_setting)
+                .map_err(session_store_error)?
+                .unwrap_or_else(|| "main".to_owned()),
+            SessionSelection::Fresh(session) => session.to_owned(),
+            SessionSelection::Named(session) => {
+                if !heads.contains_key(session) {
+                    return Err(session_error(format!(
+                        "session {session} does not exist in this workspace"
+                    )));
+                }
+                session.to_owned()
+            }
+        };
+        let (events, conversations) = load_events(&store, &event_ids, load)?;
         let mut branches = BTreeMap::new();
         for (name, head) in &heads {
             let head = if head == &root {
@@ -198,8 +270,25 @@ impl ContentSessionStore {
             };
             branches.insert(name.clone(), head);
         }
+        match selection {
+            SessionSelection::Active if branches.is_empty() => {
+                branches.insert(active_branch.clone(), None);
+            }
+            SessionSelection::Fresh(_session)
+                if branches.insert(active_branch.clone(), None).is_some() =>
+            {
+                return Err(session_error(format!(
+                    "generated session id {active_branch} already exists"
+                )));
+            }
+            SessionSelection::Active | SessionSelection::Fresh(_) | SessionSelection::Named(_) => {}
+        }
         let log = SessionLog {
             events,
+            event_offset: match load {
+                SessionLoad::Full => 0,
+                SessionLoad::Catalog => event_ids.len(),
+            },
             branches,
             active_branch,
         };
@@ -212,9 +301,43 @@ impl ContentSessionStore {
                 event_ids,
                 conversations,
                 heads,
+                fully_loaded: match load {
+                    SessionLoad::Full => true,
+                    SessionLoad::Catalog => false,
+                },
             },
             log,
         ))
+    }
+
+    pub(crate) const fn fully_loaded(&self) -> bool {
+        self.fully_loaded
+    }
+
+    pub(crate) fn load_full_log(
+        &mut self,
+        active_branch: String,
+    ) -> Result<SessionLog, ReplBackendError> {
+        let (events, conversations) = load_events(&self.store, &self.event_ids, SessionLoad::Full)?;
+        let mut branches = BTreeMap::new();
+        for (name, head) in &self.heads {
+            let head = if head == &self.root {
+                None
+            } else {
+                Some(event_id_for_object(&self.event_ids, head)?)
+            };
+            branches.insert(name.clone(), head);
+        }
+        let log = SessionLog {
+            events,
+            event_offset: 0,
+            branches,
+            active_branch,
+        };
+        log.validate()?;
+        self.conversations = conversations;
+        self.fully_loaded = true;
+        Ok(log)
     }
 
     pub(crate) fn persist(
@@ -222,14 +345,17 @@ impl ContentSessionStore {
         log: &SessionLog,
         system_prompt: &str,
     ) -> Result<(), ReplBackendError> {
-        if log.events.len() < self.event_ids.len() {
+        if log.event_offset > self.event_ids.len() {
+            return Err(session_error("session log cannot discard persisted events"));
+        }
+        let persisted_events = self.event_ids.len() - log.event_offset;
+        if log.events.len() < persisted_events {
             return Err(session_error("session log cannot discard persisted events"));
         }
         let mut event_ids = self.event_ids.clone();
         let mut conversations = self.conversations.clone();
         let transaction = self.store.transaction().map_err(session_store_error)?;
-        for index in self.event_ids.len()..log.events.len() {
-            let event = &log.events[index];
+        for event in &log.events[persisted_events..] {
             let parent = parent_object_id(event.parent, &event_ids, &self.root)?;
             let input = put_typed(
                 &transaction,
@@ -344,16 +470,10 @@ fn initialize_scope(
         Vec::new(),
     )?;
     transaction
-        .move_ref(&format!("{}main", namespace.branch_prefix), None, &root)
-        .map_err(session_store_error)?;
-    transaction
         .set_setting(FORMAT_SETTING, FORMAT_VERSION)
         .map_err(session_store_error)?;
     transaction
         .set_setting(&namespace.root_setting, root.as_str())
-        .map_err(session_store_error)?;
-    transaction
-        .set_setting(&namespace.active_branch_setting, "main")
         .map_err(session_store_error)?;
     transaction.commit().map_err(session_store_error)?;
     Ok(root)
@@ -368,7 +488,12 @@ fn load_root(store: &ContentStore, root: String) -> Result<ObjectId, ReplBackend
 fn load_events(
     store: &ContentStore,
     ids: &[ObjectId],
+    load: SessionLoad,
 ) -> Result<(Vec<ReplLogEntry>, Vec<Vec<ObjectId>>), ReplBackendError> {
+    match load {
+        SessionLoad::Full => {}
+        SessionLoad::Catalog => return load_event_catalog(ids),
+    }
     let mut events = Vec::new();
     let mut conversations = Vec::new();
     for (index, id) in ids.iter().enumerate() {
@@ -429,6 +554,16 @@ fn load_events(
         conversations.push(conversation);
     }
     Ok((events, conversations))
+}
+
+fn load_event_catalog(
+    ids: &[ObjectId],
+) -> Result<(Vec<ReplLogEntry>, Vec<Vec<ObjectId>>), ReplBackendError> {
+    let mut conversations = Vec::new();
+    for _id in ids {
+        conversations.push(Vec::new());
+    }
+    Ok((Vec::new(), conversations))
 }
 
 fn parent_object_id(

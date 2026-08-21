@@ -10,6 +10,7 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt as _;
 
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -171,6 +172,7 @@ fn help_exposes_one_session_surface() {
     assert!(!stdout.contains("  repl"));
     assert!(stdout.contains("completions"));
     assert!(stdout.contains("--ephemeral"));
+    assert!(stdout.contains("--session <SESSION_ID>"));
     assert!(stdout.contains("--max-steps"));
     assert!(stdout.contains("$HOME/.ansi/sessions.sqlite"));
     assert!(!stdout.contains("--max-turns"));
@@ -179,7 +181,7 @@ fn help_exposes_one_session_surface() {
 }
 
 #[test]
-fn default_session_store_restores_the_same_workspace() {
+fn default_starts_fresh_and_session_flag_resumes_the_requested_session() {
     let home = TempDir::new().unwrap();
     let root = TempDir::new().unwrap();
     let server = FakeServer::new(vec![assistant_stream("First answer.")]);
@@ -205,6 +207,19 @@ fn default_session_store_restores_the_same_workspace() {
 
     let store = home.path().join(".ansi/sessions.sqlite");
     assert!(store.is_file());
+    let connection = Connection::open(&store).unwrap();
+    let session = connection
+        .query_row(
+            "SELECT name FROM refs WHERE name LIKE '%/session-%'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap();
+    let Some((_prefix, session)) = session.rsplit_once('/') else {
+        panic!("the stored session ref should contain its session id");
+    };
+    let session = session.to_owned();
+    drop(connection);
 
     let server = FakeServer::new(vec![assistant_stream("Second answer.")]);
     let output = command()
@@ -227,9 +242,35 @@ fn default_session_store_restores_the_same_workspace() {
     );
     let requests = server.finish(1);
     let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(body["messages"][1]["content"], "second prompt");
+
+    let server = FakeServer::new(vec![assistant_stream("Resumed answer.")]);
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .args([
+            "resumed prompt",
+            "--session",
+            &session,
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = server.finish(1);
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
     assert_eq!(body["messages"][1]["content"], "first prompt");
     assert_eq!(body["messages"][2]["content"], "First answer.");
-    assert_eq!(body["messages"][3]["content"], "second prompt");
+    assert_eq!(body["messages"][3]["content"], "resumed prompt");
 
     let other_root = TempDir::new().unwrap();
     let server = FakeServer::new(vec![assistant_stream("Other answer.")]);
@@ -267,6 +308,44 @@ fn ephemeral_conflicts_with_an_explicit_session_store() {
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("cannot be used with"), "stderr: {stderr}");
+
+    let output = command()
+        .args(["--ephemeral", "--session", "main"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("cannot be used with"), "stderr: {stderr}");
+}
+
+#[test]
+fn session_flag_rejects_an_unknown_session() {
+    let home = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let store = home.path().join(".ansi/sessions.sqlite");
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .args([
+            "prompt",
+            "--session",
+            "missing",
+            "--base-url",
+            "http://127.0.0.1:1/v1",
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("session missing does not exist")
+    );
+    assert!(!store.exists());
 }
 
 #[test]

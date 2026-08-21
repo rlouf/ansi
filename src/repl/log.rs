@@ -48,6 +48,7 @@ pub(crate) struct ReplLogEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SessionLog {
     pub(crate) events: Vec<ReplLogEntry>,
+    pub(crate) event_offset: usize,
     pub(crate) branches: BTreeMap<String, Option<SessionEventId>>,
     pub(crate) active_branch: String,
 }
@@ -56,6 +57,7 @@ impl SessionLog {
     pub(crate) fn new() -> Self {
         Self {
             events: Vec::new(),
+            event_offset: 0,
             branches: BTreeMap::from([("main".to_owned(), None)]),
             active_branch: "main".to_owned(),
         }
@@ -66,7 +68,10 @@ impl SessionLog {
     }
 
     pub(crate) fn event(&self, id: SessionEventId) -> Option<&ReplLogEntry> {
-        let index = usize::try_from(id.0).ok()?.checked_sub(1)?;
+        let index = usize::try_from(id.0)
+            .ok()?
+            .checked_sub(1)?
+            .checked_sub(self.event_offset)?;
         self.events.get(index)
     }
 
@@ -121,7 +126,11 @@ impl SessionLog {
         turn: Option<u64>,
     ) {
         let parent = self.active_head();
-        let id = SessionEventId(self.events.len().saturating_add(1) as u64);
+        let id = self
+            .event_offset
+            .saturating_add(self.events.len())
+            .saturating_add(1) as u64;
+        let id = SessionEventId(id);
         self.events.push(ReplLogEntry {
             id,
             parent,
@@ -148,7 +157,8 @@ impl SessionLog {
             return Err(session_error("session log has no valid active branch"));
         }
         for (index, event) in self.events.iter().enumerate() {
-            let expected_id = SessionEventId(index.saturating_add(1) as u64);
+            let expected_id = self.event_offset.saturating_add(index).saturating_add(1) as u64;
+            let expected_id = SessionEventId(expected_id);
             if event.id != expected_id {
                 return Err(session_error(
                     "session event identifiers are not contiguous",
@@ -158,7 +168,11 @@ impl SessionLog {
                 if parent >= event.id {
                     return Err(session_error("session event parent is not an ancestor"));
                 }
-                if self.event(parent).is_none() {
+                let is_catalog_event = match usize::try_from(parent.0) {
+                    Ok(position) => position <= self.event_offset,
+                    Err(_error) => false,
+                };
+                if !is_catalog_event && self.event(parent).is_none() {
                     return Err(session_error("session event parent does not exist"));
                 }
             }
@@ -172,9 +186,14 @@ impl SessionLog {
             if name.trim().is_empty() {
                 return Err(session_error("session branch name cannot be empty"));
             }
-            if let Some(head) = head
-                && self.event(*head).is_none()
-            {
+            let Some(head) = head else {
+                continue;
+            };
+            let is_catalog_event = match usize::try_from(head.0) {
+                Ok(position) => position <= self.event_offset,
+                Err(_error) => false,
+            };
+            if !is_catalog_event && self.event(*head).is_none() {
                 return Err(session_error("session branch head does not exist"));
             }
         }
