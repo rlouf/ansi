@@ -102,10 +102,10 @@ where
         task: impl Into<String>,
         profile: ModelProfile,
     ) -> Result<Self, ConversationError> {
-        let registered = FilesystemProvider::definitions()
-            .into_iter()
-            .map(|definition| definition.id().clone())
-            .collect::<BTreeSet<_>>();
+        let mut registered = BTreeSet::new();
+        for contract in FilesystemProvider::contracts() {
+            registered.insert(contract.id().clone());
+        }
         let surface = ModelSurface::compile(profile.bindings(), &registered)
             .expect("profile targets must belong to the built-in filesystem provider");
         let root = tools.root().to_path_buf();

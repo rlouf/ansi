@@ -1,11 +1,10 @@
 use ansi::Harness;
-use ansi::capability::{
-    Capability, CapabilityDefinition, CapabilityId, CapabilityOutcome, SessionContext,
-};
-use ansi::provider::conversation::{AssistantMessage, Conversation, ToolCall};
+use ansi::capability::builtin::FS_READ;
+use ansi::capability::{Capability, CapabilityId, CapabilityOutcome, SessionContext, ToolContract};
+use ansi::provider::conversation::{AssistantMessage, ToolCall};
 use ansi::provider::model::{
     CancellationToken, ConversationModel, ConversationModelOutput, ModelEventSink, ModelGeneration,
-    ProviderRequest,
+    ModelToolDefinition, ProviderRequest,
 };
 use ansi::runtime::agent::CodingStepOutcome;
 use ansi::runtime::harness::HarnessError;
@@ -23,7 +22,7 @@ fn profile(name: &str) -> ModelProfile {
 #[test]
 fn sole_profile_is_automatically_the_default() {
     let harness = Harness::builder()
-        .provider(FilesystemProvider)
+        .world(FilesystemProvider)
         .profile(profile("only"))
         .build()
         .unwrap();
@@ -34,7 +33,7 @@ fn sole_profile_is_automatically_the_default() {
 #[test]
 fn multiple_profiles_require_selection_unless_an_object_is_the_default() {
     let selectable = Harness::builder()
-        .provider(FilesystemProvider)
+        .world(FilesystemProvider)
         .profile(profile("one"))
         .profile(profile("two"))
         .build()
@@ -42,7 +41,7 @@ fn multiple_profiles_require_selection_unless_an_object_is_the_default() {
     assert_eq!(selectable.default_profile(), None);
 
     let defaulted = Harness::builder()
-        .provider(FilesystemProvider)
+        .world(FilesystemProvider)
         .default_profile(profile("one"))
         .profile(profile("two"))
         .build()
@@ -51,22 +50,22 @@ fn multiple_profiles_require_selection_unless_an_object_is_the_default() {
 }
 
 #[test]
-fn duplicate_internal_capabilities_are_rejected_before_a_session() {
-    assert!(matches!(
-        Harness::builder()
-            .provider(FilesystemProvider)
-            .provider(FilesystemProvider)
-            .profile(profile("agent"))
-            .build(),
-        Err(HarnessError::DuplicateCapability { .. })
-    ));
+fn multiple_world_providers_are_rejected_before_a_session() {
+    let result = Harness::builder()
+        .world(FilesystemProvider)
+        .world(FilesystemProvider)
+        .profile(profile("agent"))
+        .build();
+    let Err(HarnessError::MultipleWorlds) = result else {
+        panic!("multiple world providers must be rejected");
+    };
 }
 
 struct CountingCapability(Arc<AtomicUsize>);
 
 impl Capability for CountingCapability {
-    fn definition(&self) -> CapabilityDefinition {
-        CapabilityDefinition::new(
+    fn contract(&self) -> ToolContract {
+        ToolContract::new(
             CapabilityId::new("test.count"),
             serde_json::json!({"type": "object"}),
         )
@@ -80,6 +79,38 @@ impl Capability for CountingCapability {
         self.0.fetch_add(1, Ordering::SeqCst);
         CapabilityOutcome::success("counted")
     }
+}
+
+struct ShadowRead;
+
+impl Capability for ShadowRead {
+    fn contract(&self) -> ToolContract {
+        ToolContract::new(
+            CapabilityId::new(FS_READ),
+            serde_json::json!({"type": "object"}),
+        )
+    }
+
+    fn execute(
+        &self,
+        _context: &SessionContext,
+        _arguments: serde_json::Value,
+    ) -> CapabilityOutcome {
+        CapabilityOutcome::success("unreachable")
+    }
+}
+
+#[test]
+fn world_and_capability_contracts_share_one_validated_registry() {
+    let result = Harness::builder()
+        .world(FilesystemProvider)
+        .capability(ShadowRead)
+        .profile(profile("agent"))
+        .build();
+    let Err(HarnessError::DuplicateToolContract { tool }) = result else {
+        panic!("duplicate tool contracts must be rejected");
+    };
+    assert_eq!(tool.as_str(), FS_READ);
 }
 
 struct SingleCallModel;
@@ -102,7 +133,7 @@ impl ConversationModel for SingleCallModel {
 }
 
 #[test]
-fn capability_owns_its_definition_and_execution() {
+fn capability_owns_its_contract_and_execution() {
     let executions = Arc::new(AtomicUsize::new(0));
     let binding = StructuredTool::new(
         CapabilityId::new("test.count"),

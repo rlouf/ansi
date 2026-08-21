@@ -53,7 +53,7 @@ pub(crate) fn lower_invocation(
     workspace_root: &Path,
 ) -> Result<LoweredInvocation, PresentationError> {
     let tool = invocation.capability_id().as_str().to_owned();
-    const BUILTIN_CAPABILITIES: [&str; 6] = [
+    const WORLD_TOOLS: [&str; 6] = [
         "fs.read",
         "fs.write",
         "fs.edit",
@@ -61,7 +61,7 @@ pub(crate) fn lower_invocation(
         "fs.search",
         "process.bash",
     ];
-    if !BUILTIN_CAPABILITIES.contains(&tool.as_str()) {
+    if !WORLD_TOOLS.contains(&tool.as_str()) {
         return Ok(LoweredInvocation::Capability(invocation));
     }
     let (_tool, arguments) = invocation.into_parts();

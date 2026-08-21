@@ -286,6 +286,12 @@ Code `Read`, and `cat PATH` therefore lower to the same canonical `Action::Read`
 Unknown profile targets, duplicate model-visible names, and ambiguous text
 triggers are rejected when the runtime is built.
 
+`FilesystemProvider` registers `ToolContract`s for these model-callable entry
+points through `HarnessBuilder::world`. The contracts describe stable names and
+argument schemas; execution lowers them to typed semantic actions owned by the
+world. They are not extension capabilities and never pass through the capability
+router.
+
 ## Compile a custom ansi runtime
 
 Custom capabilities remain deliberately separate from semantic actions. Their
@@ -295,7 +301,7 @@ output can affect the model transcript, but they cannot inject facts into
 ```rust,no_run
 use ansi::Harness;
 use ansi::capability::{
-    Capability, CapabilityDefinition, CapabilityId, CapabilityOutcome, SessionContext,
+    Capability, CapabilityId, CapabilityOutcome, SessionContext, ToolContract,
 };
 use ansi::provider::model::ModelToolDefinition;
 use ansi::surface::presentation::StructuredTool;
@@ -304,8 +310,8 @@ use ansi::world::filesystem::FilesystemProvider;
 
 # struct LookupTicket;
 # impl Capability for LookupTicket {
-#     fn definition(&self) -> CapabilityDefinition {
-#         CapabilityDefinition::new(
+#     fn contract(&self) -> ToolContract {
+#         ToolContract::new(
 #             CapabilityId::new("project.lookup_ticket"),
 #             serde_json::json!({"type": "object"}),
 #         )
@@ -335,7 +341,7 @@ let profile = ModelProfile::new(
 .bind(lookup);
 
 let custom = Harness::builder()
-    .provider(FilesystemProvider)
+    .world(FilesystemProvider)
     .capability(LookupTicket)
     .profile(profile)
     .build()?;
@@ -368,7 +374,7 @@ src/world/             world interface and filesystem implementation
 src/surface/           profiles, presentations, lowering, compiler boundary
 src/runtime/           session events, projections, harness, and effect runner
 src/provider/          conversation protocol and OpenAI-compatible adapter
-src/capability/        capability definitions and extension execution
+src/capability/        tool contracts and extension capability execution
 src/store/             content-addressed objects and session journals
 ```
 

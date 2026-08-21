@@ -1,42 +1,41 @@
-//! Stable identities and model-independent definitions for built-in capabilities.
+//! Stable identities and contracts for tools backed by semantic world actions.
 
 use schemars::{JsonSchema, schema_for};
 use serde::Deserialize;
 
-use crate::capability::{CapabilityDefinition, CapabilityId};
+use crate::capability::{CapabilityId, ToolContract};
 use crate::semantic::action::SearchOutput;
 
-/// Canonical file-read capability.
+/// Identifies the canonical file-read tool contract.
 pub const FS_READ: &str = "fs.read";
-/// Canonical complete-file write capability.
+/// Identifies the canonical complete-file-write tool contract.
 pub const FS_WRITE: &str = "fs.write";
-/// Canonical exact-edit capability.
+/// Identifies the canonical exact-edit tool contract.
 pub const FS_EDIT: &str = "fs.edit";
-/// Canonical file-discovery capability.
+/// Identifies the canonical file-discovery tool contract.
 pub const FS_GLOB: &str = "fs.glob";
-/// Canonical content-search capability.
+/// Identifies the canonical content-search tool contract.
 pub const FS_SEARCH: &str = "fs.search";
-/// Canonical general-command capability.
+/// Identifies the canonical general-command tool contract.
 pub const PROCESS_BASH: &str = "process.bash";
 
-/// Returns the model-independent definitions implemented by the
-/// filesystem world.
+/// Returns the tool contracts that lower to filesystem-world actions.
 #[must_use]
-pub fn definitions() -> Vec<CapabilityDefinition> {
+pub fn contracts() -> Vec<ToolContract> {
     vec![
-        definition::<ReadArguments>(FS_READ),
-        definition::<WriteArguments>(FS_WRITE),
-        definition::<EditArguments>(FS_EDIT),
-        definition::<GlobArguments>(FS_GLOB),
-        definition::<SearchArguments>(FS_SEARCH),
-        definition::<BashArguments>(PROCESS_BASH),
+        contract::<ReadArguments>(FS_READ),
+        contract::<WriteArguments>(FS_WRITE),
+        contract::<EditArguments>(FS_EDIT),
+        contract::<GlobArguments>(FS_GLOB),
+        contract::<SearchArguments>(FS_SEARCH),
+        contract::<BashArguments>(PROCESS_BASH),
     ]
 }
 
-fn definition<T: JsonSchema>(id: &str) -> CapabilityDefinition {
+fn contract<T: JsonSchema>(id: &str) -> ToolContract {
     let parameters = serde_json::to_value(schema_for!(T))
         .expect("a generated JSON Schema is always serializable");
-    CapabilityDefinition::new(CapabilityId::new(id), parameters)
+    ToolContract::new(CapabilityId::new(id), parameters)
 }
 
 /// Canonical arguments for [`FS_READ`].
@@ -122,22 +121,28 @@ pub(crate) struct BashArguments {
 mod tests {
     use super::*;
 
+    fn contract_by_id<'a>(contracts: &'a [ToolContract], id: &str) -> &'a ToolContract {
+        for contract in contracts {
+            if contract.id().as_str() == id {
+                return contract;
+            }
+        }
+        panic!("missing {id} contract");
+    }
+
     #[test]
-    fn generated_definitions_match_canonical_argument_decoders() {
-        let definitions = definitions();
-        for definition in &definitions {
+    fn generated_contracts_match_canonical_argument_decoders() {
+        let contracts = contracts();
+        for contract in &contracts {
             assert_eq!(
-                definition.canonical_parameters()["additionalProperties"],
+                contract.canonical_parameters()["additionalProperties"],
                 false,
                 "{} must reject fields its decoder rejects",
-                definition.id().as_str()
+                contract.id().as_str()
             );
         }
 
-        let read = definitions
-            .iter()
-            .find(|definition| definition.id().as_str() == FS_READ)
-            .expect("read definition");
+        let read = contract_by_id(&contracts, FS_READ);
         assert_eq!(
             read.canonical_parameters()["properties"]["limit"]["maximum"],
             10_000
@@ -150,10 +155,7 @@ mod tests {
             .is_err()
         );
 
-        let edit = definitions
-            .iter()
-            .find(|definition| definition.id().as_str() == FS_EDIT)
-            .expect("edit definition");
+        let edit = contract_by_id(&contracts, FS_EDIT);
         assert_eq!(
             edit.canonical_parameters()["properties"]["edits"]["minItems"],
             1

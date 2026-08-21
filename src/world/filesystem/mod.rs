@@ -23,16 +23,14 @@ use regex::{Regex, RegexBuilder};
 use tempfile::NamedTempFile;
 use wait_timeout::ChildExt;
 
-use crate::capability::{
-    CapabilityDefinition, CapabilityProvider, CapabilitySetupError, SessionContext,
-};
+use crate::capability::{ProviderSetupError, SessionContext, ToolContract};
 use crate::semantic::action::{Action, Bash, Replacement, Search, SearchOutput, WriteTarget};
 use crate::semantic::observation::{
     ActionRejected, CommandFinished, EditApplied, FileRead, FileWritten, FilesFound, Observation,
     ObservedFile, RejectionReason, SearchCompleted, SearchMatch, WorkspaceObserved,
 };
 use crate::semantic::refs::{FileId, FileRef, Revision, WorkspaceRevision};
-use crate::world::{World, WorldError};
+use crate::world::{World, WorldError, WorldProvider};
 
 const DEFAULT_READ_LINES: usize = 2_000;
 const MAX_READ_LINES: usize = 10_000;
@@ -111,7 +109,7 @@ impl RootIdentity {
 /// Executes the packaged profile tools inside one canonical workspace root.
 ///
 /// File mutations require a current full-file digest established by `Read`.
-/// `Bash` is intentionally a general shell capability and therefore clears all
+/// `Bash` is intentionally a general shell action and therefore clears all
 /// such stamps after it starts.
 #[derive(Debug)]
 pub struct FilesystemWorld {
@@ -125,7 +123,7 @@ pub struct FilesystemWorld {
     workspace_epoch: u64,
 }
 
-/// Workspace-independent provider of the canonical filesystem/process tools.
+/// Provides tool contracts that lower to canonical filesystem and process actions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FilesystemProvider;
 
@@ -136,25 +134,20 @@ impl FilesystemProvider {
         Self
     }
 
-    /// Returns the canonical capabilities implemented by its semantic world.
+    /// Returns the tool contracts implemented by its semantic world.
     #[must_use]
-    pub fn definitions() -> Vec<CapabilityDefinition> {
-        crate::capability::builtin::definitions()
+    pub fn contracts() -> Vec<ToolContract> {
+        crate::capability::builtin::contracts()
     }
 }
 
-impl CapabilityProvider for FilesystemProvider {
-    fn definitions(&self) -> Vec<CapabilityDefinition> {
-        Self::definitions()
+impl WorldProvider for FilesystemProvider {
+    fn contracts(&self) -> Vec<ToolContract> {
+        Self::contracts()
     }
 
-    fn start_world(
-        &self,
-        context: &SessionContext,
-    ) -> Result<Option<Box<dyn World>>, CapabilitySetupError> {
-        Ok(Some(Box::new(FilesystemWorld::new(
-            context.workspace_root(),
-        )?)))
+    fn start(&self, context: &SessionContext) -> Result<Box<dyn World>, ProviderSetupError> {
+        Ok(Box::new(FilesystemWorld::new(context.workspace_root())?))
     }
 }
 

@@ -1,4 +1,4 @@
-//! Defines capability metadata, invocations, outcomes, and session lifecycles.
+//! Defines tool contracts, extension invocations, outcomes, and session lifecycles.
 
 use std::error::Error;
 use std::fmt;
@@ -7,21 +7,19 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::world::World;
-
 /// Classifies a recoverable capability failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityErrorCode {
     /// The function or internal capability is unavailable.
     UnknownCapability,
-    /// Arguments do not match the registered capability definition.
+    /// Arguments do not match the registered tool contract.
     InvalidArguments,
     /// The capability failed for an implementation-specific reason.
     Io,
 }
 
-/// Stable model-independent identity of one executable capability.
+/// Stores the stable model-independent identity of one model-callable tool.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct CapabilityId(String);
@@ -40,15 +38,27 @@ impl CapabilityId {
     }
 }
 
-/// Describes the identity and canonical arguments of one internal capability.
+/// Describes the identity and canonical arguments of one model-callable tool.
+///
+/// # Examples
+///
+/// ```
+/// use ansi::capability::{CapabilityId, ToolContract};
+///
+/// let contract = ToolContract::new(
+///     CapabilityId::new("project.lookup"),
+///     serde_json::json!({"type": "object"}),
+/// );
+/// assert_eq!(contract.id().as_str(), "project.lookup");
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CapabilityDefinition {
+pub struct ToolContract {
     id: CapabilityId,
     canonical_parameters: serde_json::Value,
 }
 
-impl CapabilityDefinition {
-    /// Creates a canonical capability definition.
+impl ToolContract {
+    /// Creates a model-independent tool contract.
     #[must_use]
     pub fn new(id: CapabilityId, canonical_parameters: serde_json::Value) -> Self {
         Self {
@@ -57,7 +67,7 @@ impl CapabilityDefinition {
         }
     }
 
-    /// Returns the internal capability identity.
+    /// Returns the internal tool identity.
     #[must_use]
     pub const fn id(&self) -> &CapabilityId {
         &self.id
@@ -70,7 +80,7 @@ impl CapabilityDefinition {
     }
 }
 
-/// One canonical invocation produced only through a validated presentation.
+/// Stores one canonical tool invocation produced through a validated presentation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityInvocation {
     capability_id: CapabilityId,
@@ -78,7 +88,7 @@ pub struct CapabilityInvocation {
 }
 
 impl CapabilityInvocation {
-    /// Creates a canonical invocation for one internal capability.
+    /// Creates a canonical invocation for one internal tool.
     #[must_use]
     pub fn new(capability_id: CapabilityId, arguments: serde_json::Value) -> Self {
         Self {
@@ -87,7 +97,7 @@ impl CapabilityInvocation {
         }
     }
 
-    /// Returns the internal capability identity.
+    /// Returns the internal tool identity.
     #[must_use]
     pub const fn capability_id(&self) -> &CapabilityId {
         &self.capability_id
@@ -158,7 +168,7 @@ impl CapabilityOutcome {
     }
 }
 
-/// Immutable per-session authority supplied to capability providers.
+/// Immutable per-session authority supplied to capability and world providers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionContext {
     workspace_root: PathBuf,
@@ -170,15 +180,13 @@ impl SessionContext {
     /// # Errors
     ///
     /// Returns an error when the path is missing, inaccessible, or not a directory.
-    pub fn new(root: impl AsRef<Path>) -> Result<Self, CapabilitySetupError> {
-        let workspace_root = fs::canonicalize(root).map_err(CapabilitySetupError::from)?;
+    pub fn new(root: impl AsRef<Path>) -> Result<Self, ProviderSetupError> {
+        let workspace_root = fs::canonicalize(root).map_err(ProviderSetupError::from)?;
         if !fs::metadata(&workspace_root)
-            .map_err(CapabilitySetupError::from)?
+            .map_err(ProviderSetupError::from)?
             .is_dir()
         {
-            return Err(CapabilitySetupError::new(
-                "workspace root is not a directory",
-            ));
+            return Err(ProviderSetupError::new("workspace root is not a directory"));
         }
         Ok(Self { workspace_root })
     }
@@ -190,13 +198,13 @@ impl SessionContext {
     }
 }
 
-/// Reports failure while creating a workspace-bound capability executor.
+/// Reports failure while creating a workspace-bound provider session.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CapabilitySetupError {
+pub struct ProviderSetupError {
     message: String,
 }
 
-impl CapabilitySetupError {
+impl ProviderSetupError {
     /// Creates a bounded setup error message.
     #[must_use]
     pub fn new(message: impl Into<String>) -> Self {
@@ -206,15 +214,15 @@ impl CapabilitySetupError {
     }
 }
 
-impl fmt::Display for CapabilitySetupError {
+impl fmt::Display for ProviderSetupError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.message)
     }
 }
 
-impl Error for CapabilitySetupError {}
+impl Error for ProviderSetupError {}
 
-impl From<std::io::Error> for CapabilitySetupError {
+impl From<std::io::Error> for ProviderSetupError {
     fn from(error: std::io::Error) -> Self {
         Self::new(error.to_string())
     }
@@ -226,10 +234,10 @@ pub trait CapabilityExecutor: Send {
     fn execute(&mut self, invocation: CapabilityInvocation) -> CapabilityOutcome;
 }
 
-/// Describes internal capabilities and creates their session executor.
+/// Describes directly executed capabilities and creates their session executor.
 pub trait CapabilityProvider: Send + Sync {
-    /// Returns the canonical definitions implemented by this provider.
-    fn definitions(&self) -> Vec<CapabilityDefinition>;
+    /// Returns the tool contracts implemented by this provider.
+    fn contracts(&self) -> Vec<ToolContract>;
 
     /// Creates mutable per-session execution state.
     ///
@@ -238,26 +246,14 @@ pub trait CapabilityProvider: Send + Sync {
     /// Returns an error when the provider cannot initialize for this session.
     fn start(
         &self,
-        _context: &SessionContext,
-    ) -> Result<Option<Box<dyn CapabilityExecutor>>, CapabilitySetupError> {
-        Ok(None)
-    }
-
-    /// Creates the session's authoritative semantic world when this provider owns it.
-    ///
-    /// Ordinary capability providers return no world.
-    fn start_world(
-        &self,
-        _context: &SessionContext,
-    ) -> Result<Option<Box<dyn World>>, CapabilitySetupError> {
-        Ok(None)
-    }
+        context: &SessionContext,
+    ) -> Result<Box<dyn CapabilityExecutor>, ProviderSetupError>;
 }
 
 /// Describes and executes one independently registered capability.
 pub trait Capability: Send + Sync {
-    /// Returns this capability's canonical internal definition.
-    fn definition(&self) -> CapabilityDefinition;
+    /// Returns this capability's model-independent tool contract.
+    fn contract(&self) -> ToolContract;
 
     /// Executes one canonical argument object in a workspace session.
     fn execute(&self, context: &SessionContext, arguments: serde_json::Value) -> CapabilityOutcome;

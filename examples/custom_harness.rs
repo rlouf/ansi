@@ -5,8 +5,7 @@ use std::process::ExitCode;
 
 use ansi::Harness;
 use ansi::capability::{
-    Capability, CapabilityDefinition, CapabilityErrorCode, CapabilityId, CapabilityOutcome,
-    SessionContext,
+    Capability, CapabilityErrorCode, CapabilityId, CapabilityOutcome, SessionContext, ToolContract,
 };
 use ansi::provider::model::ModelToolDefinition;
 use ansi::surface::presentation::StructuredTool;
@@ -16,8 +15,8 @@ use ansi::world::filesystem::FilesystemProvider;
 struct LookupTicket;
 
 impl Capability for LookupTicket {
-    fn definition(&self) -> CapabilityDefinition {
-        CapabilityDefinition::new(
+    fn contract(&self) -> ToolContract {
+        ToolContract::new(
             CapabilityId::new("project.lookup_ticket"),
             serde_json::json!({
                 "type": "object",
@@ -49,7 +48,7 @@ fn build_harness() -> Result<Harness, Box<dyn Error>> {
         ModelToolDefinition::new(
             "lookup_ticket",
             "Look up a project ticket by identifier.",
-            LookupTicket.definition().canonical_parameters().clone(),
+            LookupTicket.contract().canonical_parameters().clone(),
         ),
     );
     let profile = ModelProfile::new(
@@ -61,7 +60,7 @@ fn build_harness() -> Result<Harness, Box<dyn Error>> {
     .bind(lookup);
 
     Ok(Harness::builder()
-        .provider(FilesystemProvider)
+        .world(FilesystemProvider)
         .capability(LookupTicket)
         .profile(profile)
         .build()?)

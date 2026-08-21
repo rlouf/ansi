@@ -277,10 +277,10 @@ mod tests {
 
     #[test]
     fn dynamic_compiler_projects_readable_and_editable_path_domains() {
-        let registered = builtin::definitions()
-            .into_iter()
-            .map(|definition| definition.id().clone())
-            .collect::<BTreeSet<_>>();
+        let mut registered = BTreeSet::new();
+        for contract in builtin::contracts() {
+            registered.insert(contract.id().clone());
+        }
         let profile = ModelProfile::pi();
         let surface = ModelSurface::compile(profile.bindings(), &registered).expect("pi surface");
         let file = FileRef::new(FileId::new(1));

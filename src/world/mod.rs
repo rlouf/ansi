@@ -3,11 +3,35 @@
 use std::error::Error;
 use std::fmt;
 
+use crate::capability::{ProviderSetupError, SessionContext, ToolContract};
 use crate::semantic::action::Action;
 use crate::semantic::observation::{Observation, WorkspaceObserved};
 
 /// Filesystem-backed implementation used by the packaged ansi runtime.
 pub mod filesystem;
+
+/// Describes world-backed tool contracts and creates their semantic world.
+///
+/// # Examples
+///
+/// ```
+/// use ansi::world::WorldProvider;
+/// use ansi::world::filesystem::FilesystemProvider;
+///
+/// let contracts = WorldProvider::contracts(&FilesystemProvider);
+/// assert!(contracts.iter().any(|contract| contract.id().as_str() == "fs.read"));
+/// ```
+pub trait WorldProvider: Send + Sync {
+    /// Returns the tool contracts that lower to actions in this world.
+    fn contracts(&self) -> Vec<ToolContract>;
+
+    /// Creates the authoritative semantic world for one workspace session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the world cannot initialize for this session.
+    fn start(&self, context: &SessionContext) -> Result<Box<dyn World>, ProviderSetupError>;
+}
 
 /// Executes canonical actions and observes ambient state for one session.
 pub trait World: Send {

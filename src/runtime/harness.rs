@@ -1,4 +1,4 @@
-//! Statically composes capability providers and authored model profiles.
+//! Statically composes a semantic world, extension capabilities, and model profiles.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -8,9 +8,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use crate::capability::{
-    Capability, CapabilityDefinition, CapabilityErrorCode, CapabilityExecutor, CapabilityId,
-    CapabilityInvocation, CapabilityOutcome, CapabilityProvider, CapabilitySetupError,
-    SessionContext,
+    Capability, CapabilityErrorCode, CapabilityExecutor, CapabilityId, CapabilityInvocation,
+    CapabilityOutcome, CapabilityProvider, ProviderSetupError, SessionContext, ToolContract,
 };
 use crate::provider::conversation::ConversationError;
 use crate::provider::model::ConversationModel;
@@ -24,21 +23,21 @@ use crate::semantic::refs::WorkspaceRevision;
 use crate::surface::presentation::{ModelSurface, SurfaceError};
 use crate::surface::profile::ModelProfile;
 use crate::world::filesystem::FilesystemProvider;
-use crate::world::{World, WorldError};
+use crate::world::{World, WorldError, WorldProvider};
 
 /// Reports an invalid composition, selection, or session setup.
 #[derive(Debug)]
 pub enum HarnessError {
-    /// A provider registered an empty internal identity.
-    EmptyCapabilityId,
-    /// Two providers registered the same internal capability.
-    DuplicateCapability {
-        /// Stores the duplicated internal identity.
+    /// A provider registered an empty tool identity.
+    EmptyToolId,
+    /// Two providers registered the same tool contract.
+    DuplicateToolContract {
+        /// Stores the duplicated tool identity.
         tool: CapabilityId,
     },
-    /// A canonical definition did not contain an object-shaped parameter schema.
-    InvalidDefinition {
-        /// Stores the invalid internal identity.
+    /// A tool contract did not contain an object-shaped parameter schema.
+    InvalidToolContract {
+        /// Stores the invalid tool identity.
         tool: CapabilityId,
     },
     /// A profile identity was empty.
@@ -80,23 +79,21 @@ pub enum HarnessError {
         available: Vec<String>,
     },
     /// The workspace or one provider could not initialize for a session.
-    SessionSetup(CapabilitySetupError),
-    /// More than one provider attempted to own ambient world state.
+    SessionSetup(ProviderSetupError),
+    /// More than one semantic world provider was registered.
     MultipleWorlds,
 }
 
 impl fmt::Display for HarnessError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EmptyCapabilityId => {
-                formatter.write_str("internal capability IDs cannot be empty")
+            Self::EmptyToolId => formatter.write_str("internal tool IDs cannot be empty"),
+            Self::DuplicateToolContract { tool } => {
+                write!(formatter, "duplicate tool contract {}", tool.as_str())
             }
-            Self::DuplicateCapability { tool } => {
-                write!(formatter, "duplicate internal capability {}", tool.as_str())
-            }
-            Self::InvalidDefinition { tool } => write!(
+            Self::InvalidToolContract { tool } => write!(
                 formatter,
-                "internal capability {} has a non-object parameter schema",
+                "tool contract {} has a non-object parameter schema",
                 tool.as_str()
             ),
             Self::EmptyProfileIdentity => formatter.write_str("profile identity cannot be empty"),
@@ -128,7 +125,7 @@ impl fmt::Display for HarnessError {
             ),
             Self::SessionSetup(error) => write!(formatter, "tool session setup failed: {error}"),
             Self::MultipleWorlds => {
-                formatter.write_str("only one provider may own the session world")
+                formatter.write_str("only one semantic world provider may be registered")
             }
         }
     }
@@ -139,30 +136,40 @@ impl Error for HarnessError {
         match self {
             Self::Profile { source, .. } => Some(source),
             Self::SessionSetup(source) => Some(source),
-            _ => None,
+            Self::EmptyToolId
+            | Self::DuplicateToolContract { .. }
+            | Self::InvalidToolContract { .. }
+            | Self::EmptyProfileIdentity
+            | Self::EmptySystemPrompt { .. }
+            | Self::EmptyProfile { .. }
+            | Self::DuplicateProfile { .. }
+            | Self::NoProfiles
+            | Self::ProfileRequired { .. }
+            | Self::UnknownProfile { .. }
+            | Self::MultipleWorlds => None,
         }
     }
 }
 
 struct SingleCapabilityProvider {
     capability: Arc<dyn Capability>,
-    definition: CapabilityDefinition,
+    contract: ToolContract,
 }
 
 impl CapabilityProvider for SingleCapabilityProvider {
-    fn definitions(&self) -> Vec<CapabilityDefinition> {
-        vec![self.definition.clone()]
+    fn contracts(&self) -> Vec<ToolContract> {
+        vec![self.contract.clone()]
     }
 
     fn start(
         &self,
         context: &SessionContext,
-    ) -> Result<Option<Box<dyn CapabilityExecutor>>, CapabilitySetupError> {
-        Ok(Some(Box::new(SingleCapabilityExecutor {
-            capability_id: self.definition.id().clone(),
+    ) -> Result<Box<dyn CapabilityExecutor>, ProviderSetupError> {
+        Ok(Box::new(SingleCapabilityExecutor {
+            capability_id: self.contract.id().clone(),
             capability: Arc::clone(&self.capability),
             context: context.clone(),
-        })))
+        }))
     }
 }
 
@@ -190,6 +197,7 @@ impl CapabilityExecutor for SingleCapabilityExecutor {
 
 /// Builds one reusable, workspace-independent [`Harness`].
 pub struct HarnessBuilder {
+    world_providers: Vec<Box<dyn WorldProvider>>,
     providers: Vec<Box<dyn CapabilityProvider>>,
     profiles: Vec<ModelProfile>,
     default_profile: Option<String>,
@@ -198,13 +206,31 @@ pub struct HarnessBuilder {
 impl HarnessBuilder {
     fn new() -> Self {
         Self {
+            world_providers: Vec::new(),
             providers: Vec::new(),
             profiles: Vec::new(),
             default_profile: None,
         }
     }
 
-    /// Adds a provider of one or more canonical capabilities.
+    /// Adds the provider of one authoritative semantic world.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ansi::Harness;
+    /// use ansi::world::filesystem::FilesystemProvider;
+    ///
+    /// let builder = Harness::builder().world(FilesystemProvider);
+    /// # let _ = builder;
+    /// ```
+    #[must_use]
+    pub fn world(mut self, provider: impl WorldProvider + 'static) -> Self {
+        self.world_providers.push(Box::new(provider));
+        self
+    }
+
+    /// Adds a provider of one or more directly executed capabilities.
     #[must_use]
     pub fn provider(mut self, provider: impl CapabilityProvider + 'static) -> Self {
         self.providers.push(Box::new(provider));
@@ -214,10 +240,10 @@ impl HarnessBuilder {
     /// Adds one independently executable capability.
     #[must_use]
     pub fn capability(mut self, capability: impl Capability + 'static) -> Self {
-        let definition = capability.definition();
+        let contract = capability.contract();
         self.providers.push(Box::new(SingleCapabilityProvider {
             capability: Arc::new(capability),
-            definition,
+            contract,
         }));
         self
     }
@@ -237,27 +263,25 @@ impl HarnessBuilder {
         self
     }
 
-    /// Validates all internal definitions, profiles, and default semantics.
+    /// Validates all tool contracts, profiles, and default semantics.
     pub fn build(self) -> Result<Harness, HarnessError> {
+        if self.world_providers.len() > 1 {
+            return Err(HarnessError::MultipleWorlds);
+        }
+
         let mut registered_tools = BTreeSet::new();
+        if let Some(provider) = self.world_providers.first() {
+            for contract in provider.contracts() {
+                register_contract(&contract, &mut registered_tools)?;
+            }
+        }
+
         let mut provider_tools = Vec::with_capacity(self.providers.len());
         for provider in &self.providers {
             let mut owned = Vec::new();
-            for definition in provider.definitions() {
-                if definition.id().as_str().trim().is_empty() {
-                    return Err(HarnessError::EmptyCapabilityId);
-                }
-                if !definition.canonical_parameters().is_object() {
-                    return Err(HarnessError::InvalidDefinition {
-                        tool: definition.id().clone(),
-                    });
-                }
-                if !registered_tools.insert(definition.id().clone()) {
-                    return Err(HarnessError::DuplicateCapability {
-                        tool: definition.id().clone(),
-                    });
-                }
-                owned.push(definition.id().clone());
+            for contract in provider.contracts() {
+                register_contract(&contract, &mut registered_tools)?;
+                owned.push(contract.id().clone());
             }
             provider_tools.push(owned);
         }
@@ -304,13 +328,36 @@ impl HarnessBuilder {
             });
         }
 
+        let mut world_providers = self.world_providers;
+        let world_provider = world_providers.pop();
         Ok(Harness {
+            world_provider,
             providers: self.providers,
             provider_tools,
             profiles,
             default_profile,
         })
     }
+}
+
+fn register_contract(
+    contract: &ToolContract,
+    registered: &mut BTreeSet<CapabilityId>,
+) -> Result<(), HarnessError> {
+    if contract.id().as_str().trim().is_empty() {
+        return Err(HarnessError::EmptyToolId);
+    }
+    if !contract.canonical_parameters().is_object() {
+        return Err(HarnessError::InvalidToolContract {
+            tool: contract.id().clone(),
+        });
+    }
+    if !registered.insert(contract.id().clone()) {
+        return Err(HarnessError::DuplicateToolContract {
+            tool: contract.id().clone(),
+        });
+    }
+    Ok(())
 }
 
 struct CompiledProfile {
@@ -320,6 +367,7 @@ struct CompiledProfile {
 
 /// A validated, reusable runtime composed from static providers and profiles.
 pub struct Harness {
+    world_provider: Option<Box<dyn WorldProvider>>,
     providers: Vec<Box<dyn CapabilityProvider>>,
     provider_tools: Vec<Vec<CapabilityId>>,
     profiles: BTreeMap<String, CompiledProfile>,
@@ -336,7 +384,7 @@ impl Harness {
     /// Builds the packaged Pi-default runtime used by the repository binary.
     pub fn builtin() -> Result<Self, HarnessError> {
         Self::builder()
-            .provider(FilesystemProvider)
+            .world(FilesystemProvider)
             .default_profile(ModelProfile::pi())
             .profile(ModelProfile::claude_code())
             .profile(ModelProfile::shell_command())
@@ -389,16 +437,14 @@ impl Harness {
         let identity = self.resolve_profile(requested)?;
         let compiled = self.profiles.get(identity).expect("resolved profile");
         let context = SessionContext::new(root).map_err(HarnessError::SessionSetup)?;
+        let world = match &self.world_provider {
+            Some(provider) => provider
+                .start(&context)
+                .map_err(HarnessError::SessionSetup)?,
+            None => Box::new(EmptyWorld),
+        };
         let mut executors = Vec::with_capacity(self.providers.len());
-        let mut world = None;
         for provider in &self.providers {
-            if let Some(candidate) = provider
-                .start_world(&context)
-                .map_err(HarnessError::SessionSetup)?
-                && world.replace(candidate).is_some()
-            {
-                return Err(HarnessError::MultipleWorlds);
-            }
             executors.push(
                 provider
                     .start(&context)
@@ -417,7 +463,7 @@ impl Harness {
                 executors,
                 routes,
             },
-            world.unwrap_or_else(|| Box::new(EmptyWorld)),
+            world,
             compiled.profile.clone(),
             compiled.surface.clone(),
         ))
@@ -500,7 +546,7 @@ impl HarnessSession {
     }
 }
 
-/// Workspace-bound capability executor used by agents created from a harness session.
+/// Combines the workspace world and extension executors used by one agent session.
 pub struct SessionEnvironment {
     router: CapabilityRouter,
     world: Box<dyn World>,
@@ -533,7 +579,7 @@ impl AgentEnvironment for SessionEnvironment {
 /// Routes canonical invocations to workspace-bound provider executors.
 pub(crate) struct CapabilityRouter {
     root: PathBuf,
-    executors: Vec<Option<Box<dyn CapabilityExecutor>>>,
+    executors: Vec<Box<dyn CapabilityExecutor>>,
     routes: BTreeMap<CapabilityId, usize>,
 }
 
@@ -554,13 +600,7 @@ impl CapabilityExecutor for CapabilityRouter {
                 ),
             );
         };
-        let Some(executor) = self.executors[provider_index].as_mut() else {
-            return CapabilityOutcome::error(
-                CapabilityErrorCode::UnknownCapability,
-                "capability is implemented by the semantic world, not the capability router",
-            );
-        };
-        executor.execute(invocation)
+        self.executors[provider_index].execute(invocation)
     }
 }
 

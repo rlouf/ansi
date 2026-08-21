@@ -94,7 +94,7 @@ fn harness_rejects_unknown_targets_and_duplicate_model_names() {
         ));
     assert!(matches!(
         Harness::builder()
-            .provider(FilesystemProvider)
+            .world(FilesystemProvider)
             .profile(missing)
             .build(),
         Err(ansi::runtime::harness::HarnessError::Profile {
@@ -111,7 +111,7 @@ fn harness_rejects_unknown_targets_and_duplicate_model_names() {
         ));
     assert!(matches!(
         Harness::builder()
-            .provider(FilesystemProvider)
+            .world(FilesystemProvider)
             .profile(duplicate)
             .build(),
         Err(ansi::runtime::harness::HarnessError::Profile {
