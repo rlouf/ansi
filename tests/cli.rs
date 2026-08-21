@@ -591,6 +591,7 @@ fn json_mode_emits_structured_events() {
         if event["AssistantDelta"] == "Hello." {
             saw_answer = true;
         }
+        assert!(event.get("Status").is_none());
     }
     assert!(saw_thinking);
     assert!(saw_answer);

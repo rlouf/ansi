@@ -301,6 +301,9 @@ mod tests {
         let output = String::from_utf8(presenter.into_inner().unwrap()).unwrap();
         assert!(output.contains("Fixed it."));
         assert!(output.contains("✓ 1 step · 1 file edited · 1 command passed"));
+        let answer = output.find("Fixed it.").unwrap();
+        let summary = output.find("✓ 1 step").unwrap();
+        assert!(answer < summary);
         assert!(!output.contains("succeeded"));
         assert!(!output.contains("  > edited"));
     }
@@ -347,5 +350,17 @@ mod tests {
         assert!(output.contains("$ cargo test"));
         assert!(output.contains("succeeded"));
         assert!(!output.contains("✓ "));
+    }
+
+    #[test]
+    fn cancellation_summary_reports_where_the_turn_stopped() {
+        let mut digest = TurnDigest::new();
+        digest.model_steps = 4;
+        digest.model_attempts = 4;
+
+        assert_eq!(
+            digest.summary(TurnCompletion::Cancelled, 11_000),
+            "○ cancelled after 4 steps · 11s"
+        );
     }
 }

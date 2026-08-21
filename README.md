@@ -140,14 +140,23 @@ the default `$HOME/.ansi` directory to the current user.
 Assistant text streams from both the Codex Responses endpoint and compatible
 Chat Completions SSE endpoints. Codex response items, including encrypted
 reasoning state, are retained in durable conversation history and replayed
-verbatim on later turns. Transient elapsed `thinking` and `running` indicators
-remain visible while a model or command is otherwise silent. Completed Bash
-actions render an outcome, duration, captured-line count, and bounded evidence
-instead of dumping every line. Complete bounded stdout and stderr remain
-available to the agent and through `%output N`. Long model commands are shown
-as terminal-width previews while their exact text remains available through
-`%output N` and `--json`. Human `!` commands inherit the terminal and display
-their own output live.
+verbatim on later turns.
+
+In an interactive terminal, agent activity occupies one redrawable status line.
+Successful reads, searches, edits, and commands collapse into a turn summary
+after the streamed answer:
+
+```text
+Fixed escaped delimiters and added regression coverage.
+
+✓ 9 steps · 2 files edited · 3 commands passed · 23s
+```
+
+Failed commands, rejected actions, cancellations, and runtime errors remain
+visible. `%show N` replays the complete recorded trace, while `%output N`
+displays exact captured stdout and stderr. Raw non-terminal output and `--json`
+retain their detailed event behavior. Human `!` commands inherit the terminal
+and display their own output live.
 
 ## Run an isolated one-shot task
 

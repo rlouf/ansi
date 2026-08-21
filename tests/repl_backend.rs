@@ -447,7 +447,17 @@ fn failed_output_is_compact_but_remains_available_for_inspection() {
 #[test]
 fn history_and_show_use_recorded_repl_turns() {
     let root = TempDir::new().unwrap();
-    let model = ScriptedModel::new(vec![AssistantMessage::text("answer")]);
+    let model = ScriptedModel::new(vec![
+        AssistantMessage::new(
+            "",
+            vec![ToolCall::new(
+                "call_1",
+                "bash",
+                r#"{"command":"printf inspected"}"#,
+            )],
+        ),
+        AssistantMessage::text("answer"),
+    ]);
     let mut backend = backend(&root, model);
     backend
         .submit(ReplInput::Text("question".to_owned()), &mut |_event| {})
@@ -467,7 +477,16 @@ fn history_and_show_use_recorded_repl_turns() {
 
     assert_eq!(output[0], ReplOutput::Notice("1  question".to_owned()));
     assert_eq!(output[1], ReplOutput::Notice("1 │ question".to_owned()));
-    assert_eq!(output[2], ReplOutput::AssistantText("answer".to_owned()));
+    assert_eq!(
+        output[2],
+        ReplOutput::ShellCommand("printf inspected".to_owned())
+    );
+    let ReplOutput::CommandResult(result) = &output[3] else {
+        panic!("the detailed replay should retain the command result");
+    };
+    assert_eq!(result.outcome, CommandOutcome::Succeeded);
+    assert_eq!(result.excerpt, ["inspected"]);
+    assert_eq!(output[4], ReplOutput::AssistantText("answer".to_owned()));
 }
 
 #[test]
