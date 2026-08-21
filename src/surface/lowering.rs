@@ -2,9 +2,12 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 use crate::capability::CapabilityInvocation;
+use crate::capability::builtin::{
+    BashArguments, EditArguments, GlobArguments, ReadArguments, SearchArguments, WriteArguments,
+};
 use crate::semantic::action::{
     Action, Bash, Edit, Glob, Read, Replacement, Search, SearchOutput, Write, WriteTarget,
 };
@@ -64,7 +67,7 @@ pub(crate) fn lower_invocation(
     let (_tool, arguments) = invocation.into_parts();
     let action = match tool.as_str() {
         "fs.read" => {
-            let arguments: ReadArgs = parse(arguments, &tool)?;
+            let arguments: ReadArguments = parse(arguments, &tool)?;
             let path = normalize_path(&arguments.path, workspace_root)?;
             Action::Read(Read {
                 file: resolve_file(knowledge, &path)?,
@@ -73,7 +76,7 @@ pub(crate) fn lower_invocation(
             })
         }
         "fs.write" => {
-            let arguments: WriteArgs = parse(arguments, &tool)?;
+            let arguments: WriteArguments = parse(arguments, &tool)?;
             let path = normalize_path(&arguments.path, workspace_root)?;
             let target = match resolve_file_optional(knowledge, &path) {
                 Some(file) => {
@@ -96,7 +99,7 @@ pub(crate) fn lower_invocation(
             })
         }
         "fs.edit" => {
-            let arguments: EditArgs = parse(arguments, &tool)?;
+            let arguments: EditArguments = parse(arguments, &tool)?;
             let path = normalize_path(&arguments.path, workspace_root)?;
             let file = resolve_file(knowledge, &path)?;
             let snapshot = knowledge.fresh_snapshot(file).ok_or_else(|| {
@@ -117,7 +120,7 @@ pub(crate) fn lower_invocation(
             })
         }
         "fs.glob" => {
-            let arguments: GlobArgs = parse(arguments, &tool)?;
+            let arguments: GlobArguments = parse(arguments, &tool)?;
             Action::Glob(Glob {
                 pattern: arguments.pattern,
                 path: arguments
@@ -127,7 +130,7 @@ pub(crate) fn lower_invocation(
             })
         }
         "fs.search" => {
-            let arguments: SearchArgs = parse(arguments, &tool)?;
+            let arguments: SearchArguments = parse(arguments, &tool)?;
             Action::Search(Search {
                 pattern: arguments.pattern,
                 path: arguments
@@ -146,7 +149,7 @@ pub(crate) fn lower_invocation(
             })
         }
         "process.bash" => {
-            let arguments: BashArgs = parse(arguments, &tool)?;
+            let arguments: BashArguments = parse(arguments, &tool)?;
             Action::Bash(Bash {
                 command: arguments.command,
                 timeout_millis: arguments.timeout_millis,
@@ -314,7 +317,7 @@ fn rejection_tool_code(reason: RejectionReason) -> ModelResultErrorCode {
     }
 }
 
-fn parse<T: for<'de> Deserialize<'de>>(
+fn parse<T: DeserializeOwned>(
     arguments: serde_json::Value,
     tool: &str,
 ) -> Result<T, PresentationError> {
@@ -369,70 +372,4 @@ fn resolve_file_optional(
         .values()
         .find(|file| file.is_present() && file.path() == path)
         .map(|file| file.reference())
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReadArgs {
-    path: String,
-    offset: Option<usize>,
-    limit: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WriteArgs {
-    path: String,
-    content: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EditArgs {
-    path: String,
-    edits: Vec<ExactEdit>,
-    #[serde(default)]
-    replace_all: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ExactEdit {
-    old_text: String,
-    new_text: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GlobArgs {
-    pattern: String,
-    path: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SearchArgs {
-    pattern: String,
-    path: Option<String>,
-    glob: Option<String>,
-    output_mode: Option<SearchOutput>,
-    before: Option<usize>,
-    after: Option<usize>,
-    context: Option<usize>,
-    #[serde(rename = "line_numbers")]
-    _line_numbers: Option<bool>,
-    case_insensitive: Option<bool>,
-    file_type: Option<String>,
-    head_limit: Option<usize>,
-    offset: Option<usize>,
-    multiline: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BashArgs {
-    command: String,
-    timeout_millis: Option<u64>,
-    #[serde(rename = "description")]
-    _description: Option<String>,
 }

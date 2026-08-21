@@ -200,7 +200,7 @@ Most importantly, I would not weaken the semantic boundary to simplify the code.
 - [x] Address the ordered model-request manifest and record request/response derivations.
 - [ ] Replace overlapping snapshot, delta, trace, and trajectory persistence manifests with journal events and disposable checkpoints.
 - [x] Unify built-in and custom execution behind decode → canonical command → authorize → permit → execute → observation → render.
-- [ ] Generate canonical schemas and executor argument types from one tool definition.
+- [x] Generate canonical schemas and executor argument types from one tool definition.
 - [x] Replace content-bearing action contracts with lightweight revision references and authorize snapshot text through `KnowledgeState`.
 - [x] Replace full-workspace content hashing with stable paths, lazy file revisions, workspace epochs, and execution-time compare-and-swap checks.
 - [ ] Replace the dual synchronous model interface with one asynchronous event stream and cancellation token.

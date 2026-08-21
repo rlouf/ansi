@@ -1,6 +1,10 @@
 //! Stable identities and model-independent contracts for built-in capabilities.
 
+use schemars::{JsonSchema, schema_for};
+use serde::Deserialize;
+
 use crate::capability::{CapabilityContract, CapabilityId};
+use crate::semantic::action::SearchOutput;
 
 /// Canonical file-read capability.
 pub const FS_READ: &str = "fs.read";
@@ -15,76 +19,150 @@ pub const FS_SEARCH: &str = "fs.search";
 /// Canonical general-command capability.
 pub const PROCESS_BASH: &str = "process.bash";
 
-const MAX_READ_LINES: usize = 10_000;
-const MAX_BASH_TIMEOUT_MILLIS: u64 = 600_000;
-
 /// Returns the model-independent argument contracts implemented by the
 /// filesystem world.
 #[must_use]
 pub fn contracts() -> Vec<CapabilityContract> {
     vec![
-        contract(
-            FS_READ,
-            serde_json::json!({
-                "type": "object", "properties": {
-                    "path": {"type": "string"}, "offset": {"type": "integer", "minimum": 1},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_READ_LINES}
-                }, "required": ["path"], "additionalProperties": false
-            }),
-        ),
-        contract(
-            FS_WRITE,
-            serde_json::json!({
-                "type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
-                "required": ["path", "content"], "additionalProperties": false
-            }),
-        ),
-        contract(
-            FS_EDIT,
-            serde_json::json!({
-                "type": "object", "properties": {
-                    "path": {"type": "string"}, "edits": {"type": "array", "minItems": 1, "items": {
-                        "type": "object", "properties": {
-                            "old_text": {"type": "string", "minLength": 1}, "new_text": {"type": "string"}
-                        }, "required": ["old_text", "new_text"], "additionalProperties": false
-                    }}, "replace_all": {"type": "boolean", "default": false}
-                }, "required": ["path", "edits"], "additionalProperties": false
-            }),
-        ),
-        contract(
-            FS_GLOB,
-            serde_json::json!({
-                "type": "object", "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}},
-                "required": ["pattern"], "additionalProperties": false
-            }),
-        ),
-        contract(
-            FS_SEARCH,
-            serde_json::json!({
-                "type": "object", "properties": {
-                    "pattern": {"type": "string"}, "path": {"type": "string"}, "glob": {"type": "string"},
-                    "output_mode": {"type": "string", "enum": ["content", "files_with_matches", "count"]},
-                    "before": {"type": "integer", "minimum": 0}, "after": {"type": "integer", "minimum": 0},
-                    "context": {"type": "integer", "minimum": 0}, "line_numbers": {"type": "boolean"},
-                    "case_insensitive": {"type": "boolean"}, "file_type": {"type": "string"},
-                    "head_limit": {"type": "integer", "minimum": 0}, "offset": {"type": "integer", "minimum": 0},
-                    "multiline": {"type": "boolean"}
-                }, "required": ["pattern"], "additionalProperties": false
-            }),
-        ),
-        contract(
-            PROCESS_BASH,
-            serde_json::json!({
-                "type": "object", "properties": {
-                    "command": {"type": "string", "minLength": 1},
-                    "timeout_millis": {"type": "integer", "minimum": 1, "maximum": MAX_BASH_TIMEOUT_MILLIS},
-                    "description": {"type": "string"}
-                }, "required": ["command"], "additionalProperties": false
-            }),
-        ),
+        contract::<ReadArguments>(FS_READ),
+        contract::<WriteArguments>(FS_WRITE),
+        contract::<EditArguments>(FS_EDIT),
+        contract::<GlobArguments>(FS_GLOB),
+        contract::<SearchArguments>(FS_SEARCH),
+        contract::<BashArguments>(PROCESS_BASH),
     ]
 }
 
-fn contract(id: &str, parameters: serde_json::Value) -> CapabilityContract {
+fn contract<T: JsonSchema>(id: &str) -> CapabilityContract {
+    let parameters = serde_json::to_value(schema_for!(T))
+        .expect("a generated JSON Schema is always serializable");
     CapabilityContract::new(CapabilityId::new(id), parameters)
+}
+
+/// Canonical arguments for [`FS_READ`].
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReadArguments {
+    pub(crate) path: String,
+    #[schemars(range(min = 1))]
+    pub(crate) offset: Option<usize>,
+    #[schemars(range(min = 1, max = 10_000))]
+    pub(crate) limit: Option<usize>,
+}
+
+/// Canonical arguments for [`FS_WRITE`].
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WriteArguments {
+    pub(crate) path: String,
+    pub(crate) content: String,
+}
+
+/// Canonical arguments for [`FS_EDIT`].
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EditArguments {
+    pub(crate) path: String,
+    #[schemars(length(min = 1))]
+    pub(crate) edits: Vec<ExactEditArguments>,
+    #[serde(default)]
+    pub(crate) replace_all: bool,
+}
+
+/// One exact replacement in [`EditArguments`].
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExactEditArguments {
+    #[schemars(length(min = 1))]
+    pub(crate) old_text: String,
+    pub(crate) new_text: String,
+}
+
+/// Canonical arguments for [`FS_GLOB`].
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GlobArguments {
+    pub(crate) pattern: String,
+    pub(crate) path: Option<String>,
+}
+
+/// Canonical arguments for [`FS_SEARCH`].
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SearchArguments {
+    pub(crate) pattern: String,
+    pub(crate) path: Option<String>,
+    pub(crate) glob: Option<String>,
+    pub(crate) output_mode: Option<SearchOutput>,
+    pub(crate) before: Option<usize>,
+    pub(crate) after: Option<usize>,
+    pub(crate) context: Option<usize>,
+    #[serde(rename = "line_numbers")]
+    pub(crate) _line_numbers: Option<bool>,
+    pub(crate) case_insensitive: Option<bool>,
+    pub(crate) file_type: Option<String>,
+    pub(crate) head_limit: Option<usize>,
+    pub(crate) offset: Option<usize>,
+    pub(crate) multiline: Option<bool>,
+}
+
+/// Canonical arguments for [`PROCESS_BASH`].
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BashArguments {
+    #[schemars(length(min = 1))]
+    pub(crate) command: String,
+    #[schemars(range(min = 1, max = 600_000))]
+    pub(crate) timeout_millis: Option<u64>,
+    #[serde(rename = "description")]
+    pub(crate) _description: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_contracts_match_canonical_argument_decoders() {
+        let contracts = contracts();
+        for contract in &contracts {
+            assert_eq!(
+                contract.canonical_parameters()["additionalProperties"],
+                false,
+                "{} must reject fields its decoder rejects",
+                contract.id().as_str()
+            );
+        }
+
+        let read = contracts
+            .iter()
+            .find(|contract| contract.id().as_str() == FS_READ)
+            .expect("read contract");
+        assert_eq!(
+            read.canonical_parameters()["properties"]["limit"]["maximum"],
+            10_000
+        );
+        assert!(
+            serde_json::from_value::<ReadArguments>(serde_json::json!({
+                "path": "src/lib.rs",
+                "unknown": true
+            }))
+            .is_err()
+        );
+
+        let edit = contracts
+            .iter()
+            .find(|contract| contract.id().as_str() == FS_EDIT)
+            .expect("edit contract");
+        assert_eq!(
+            edit.canonical_parameters()["properties"]["edits"]["minItems"],
+            1
+        );
+        let decoded = serde_json::from_value::<EditArguments>(serde_json::json!({
+            "path": "src/lib.rs",
+            "edits": [{"old_text": "old", "new_text": "new"}]
+        }))
+        .expect("canonical edit arguments");
+        assert!(!decoded.replace_all);
+    }
 }
