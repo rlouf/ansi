@@ -11,7 +11,7 @@ use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use globset::{Glob as CompiledGlob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
@@ -79,6 +79,18 @@ struct RootIdentity {
     inode: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileFingerprint {
+    length: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ObservedRevision {
+    fingerprint: FileFingerprint,
+    revision: Revision,
+}
+
 impl RootIdentity {
     fn capture(metadata: &Metadata) -> Self {
         #[cfg(unix)]
@@ -107,8 +119,11 @@ pub struct FilesystemWorld {
     root: PathBuf,
     root_identity: RootIdentity,
     read_stamps: BTreeMap<PathBuf, blake3::Hash>,
+    observed_revisions: BTreeMap<PathBuf, ObservedRevision>,
     file_references: BTreeMap<PathBuf, FileRef>,
     next_file_id: u64,
+    revision_reads: usize,
+    workspace_epoch: u64,
 }
 
 /// Workspace-independent provider of the canonical filesystem/process tools.
@@ -164,8 +179,11 @@ impl FilesystemWorld {
             root,
             root_identity: RootIdentity::capture(&metadata),
             read_stamps: BTreeMap::new(),
+            observed_revisions: BTreeMap::new(),
             file_references: BTreeMap::new(),
             next_file_id: 1,
+            revision_reads: 0,
+            workspace_epoch: 0,
         })
     }
 
@@ -191,21 +209,48 @@ impl FilesystemWorld {
         let mut paths = self.walk_files(Path::new(""))?;
         paths.sort();
         let mut hasher = blake3::Hasher::new();
+        hasher.update(&self.workspace_epoch.to_le_bytes());
         let mut files = Vec::with_capacity(paths.len());
+        let mut present = BTreeSet::new();
         for relative in paths {
             let absolute = self.root.join(&relative);
-            let bytes = fs::read(&absolute).map_err(|error| self.io_failure(&absolute, error))?;
-            let revision = blake3::hash(&bytes);
+            let metadata =
+                fs::metadata(&absolute).map_err(|error| self.io_failure(&absolute, error))?;
+            let fingerprint = FileFingerprint {
+                length: metadata.len(),
+                modified: metadata.modified().ok(),
+            };
+            let observed = self.observed_revisions.get(&relative).cloned();
+            let revision = match observed {
+                Some(observed) => {
+                    if observed.fingerprint == fingerprint {
+                        observed.revision
+                    } else {
+                        self.read_revision(&absolute)?
+                    }
+                }
+                None => self.read_revision(&absolute)?,
+            };
+            self.observed_revisions.insert(
+                relative.clone(),
+                ObservedRevision {
+                    fingerprint,
+                    revision: revision.clone(),
+                },
+            );
+            present.insert(relative.clone());
             let path_bytes = relative.as_os_str().as_encoded_bytes();
             hasher.update(&(path_bytes.len() as u64).to_le_bytes());
             hasher.update(path_bytes);
-            hasher.update(revision.as_bytes());
+            hasher.update(revision.as_str().as_bytes());
             files.push(ObservedFile {
                 file: self.file_reference(&relative),
                 path: relative,
-                revision: Revision::new(revision.to_hex().to_string()),
+                revision,
             });
         }
+        self.observed_revisions
+            .retain(|path, _revision| present.contains(path));
         Ok(WorkspaceObserved {
             files,
             workspace_revision: WorkspaceRevision::new(hasher.finalize().to_hex().to_string()),
@@ -214,6 +259,18 @@ impl FilesystemWorld {
 
     fn workspace_revision(&mut self) -> Result<WorkspaceRevision, ActionFailure> {
         Ok(self.observe_workspace()?.workspace_revision)
+    }
+
+    fn read_revision(&mut self, path: &Path) -> Result<Revision, ActionFailure> {
+        self.revision_reads = self.revision_reads.saturating_add(1);
+        let bytes = fs::read(path).map_err(|error| self.io_failure(path, error))?;
+        Ok(Revision::new(blake3::hash(&bytes).to_hex().to_string()))
+    }
+
+    fn invalidate_observations(&mut self) {
+        self.read_stamps.clear();
+        self.observed_revisions.clear();
+        self.workspace_epoch = self.workspace_epoch.saturating_add(1);
     }
 
     fn read(&mut self, arguments: ReadArgs) -> Result<OperationResult, ActionFailure> {
@@ -251,6 +308,16 @@ impl FilesystemWorld {
 
         let revision = blake3::hash(&bytes);
         self.read_stamps.insert(relative.clone(), revision);
+        self.observed_revisions.insert(
+            relative.clone(),
+            ObservedRevision {
+                fingerprint: FileFingerprint {
+                    length: metadata.len(),
+                    modified: metadata.modified().ok(),
+                },
+                revision: Revision::new(revision.to_hex().to_string()),
+            },
+        );
         let file = self.file_reference(&relative);
         let observation = Observation::FileRead(FileRead {
             file,
@@ -309,6 +376,7 @@ impl FilesystemWorld {
         )?;
         let revision = blake3::hash(arguments.content.as_bytes());
         self.read_stamps.insert(relative.clone(), revision);
+        self.observed_revisions.remove(&relative);
         let file = self.file_reference(&relative);
         let workspace = self.observe_workspace()?;
         let observation = Observation::FileWritten(FileWritten {
@@ -442,6 +510,7 @@ impl FilesystemWorld {
         )?;
         let revision = blake3::hash(replacement.as_bytes());
         self.read_stamps.insert(relative.clone(), revision);
+        self.observed_revisions.remove(&relative);
         let file = self.file_reference(&relative);
         let workspace = self.observe_workspace()?;
         let observation = Observation::EditApplied(EditApplied {
@@ -640,7 +709,7 @@ impl FilesystemWorld {
                 format!("could not start bash: {error}"),
             )
         })?;
-        self.read_stamps.clear();
+        self.invalidate_observations();
         let child_id = child.id();
         let stdout = child.stdout.take().map(capture_pipe);
         let stderr = child.stderr.take().map(capture_pipe);
@@ -817,6 +886,7 @@ impl FilesystemWorld {
         let bytes = fs::read(&absolute).map_err(|error| self.io_failure(&absolute, error))?;
         if blake3::hash(&bytes) != expected {
             self.read_stamps.remove(relative);
+            self.observed_revisions.remove(relative);
             return Err(ActionFailure::new(
                 RejectionReason::StaleRevision,
                 format!(
@@ -888,6 +958,7 @@ impl FilesystemWorld {
                 Ok(current) => current,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     self.read_stamps.remove(relative);
+                    self.observed_revisions.remove(relative);
                     return Err(ActionFailure::new(
                         RejectionReason::StaleRevision,
                         format!(
@@ -900,6 +971,7 @@ impl FilesystemWorld {
             };
             if blake3::hash(&current) != expected {
                 self.read_stamps.remove(relative);
+                self.observed_revisions.remove(relative);
                 return Err(ActionFailure::new(
                     RejectionReason::StaleRevision,
                     format!(
@@ -998,6 +1070,10 @@ impl FilesystemWorld {
 }
 
 impl World for FilesystemWorld {
+    fn invalidate(&mut self) {
+        self.invalidate_observations();
+    }
+
     fn observe(&mut self) -> Result<WorkspaceObserved, WorldError> {
         self.observe_workspace()
             .map_err(|failure| WorldError::new(failure.message))
@@ -1121,6 +1197,7 @@ impl FilesystemWorld {
             Ok(())
         } else {
             self.read_stamps.remove(&relative);
+            self.observed_revisions.remove(&relative);
             Err(ActionFailure::new(
                 RejectionReason::StaleRevision,
                 format!(
@@ -1388,5 +1465,29 @@ fn io_error_code(error: &io::Error) -> RejectionReason {
         io::ErrorKind::NotFound => RejectionReason::NotFound,
         io::ErrorKind::PermissionDenied => RejectionReason::PermissionDenied,
         _ => RejectionReason::Io,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::FilesystemWorld;
+
+    #[test]
+    fn ambient_observation_hashes_only_new_or_changed_files() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("one.txt"), "one").unwrap();
+        fs::write(root.path().join("two.txt"), "two").unwrap();
+        let mut world = FilesystemWorld::new(root.path()).unwrap();
+
+        world.observe_workspace().unwrap();
+        assert_eq!(world.revision_reads, 2);
+        world.observe_workspace().unwrap();
+        assert_eq!(world.revision_reads, 2);
+
+        fs::write(root.path().join("one.txt"), "one changed").unwrap();
+        world.observe_workspace().unwrap();
+        assert_eq!(world.revision_reads, 3);
     }
 }

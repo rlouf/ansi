@@ -556,6 +556,10 @@ impl CapabilityExecutor for SessionEnvironment {
 }
 
 impl AgentEnvironment for SessionEnvironment {
+    fn invalidate_world(&mut self) {
+        self.world.invalidate();
+    }
+
     fn observe_world(&mut self) -> Result<WorkspaceObserved, WorldError> {
         self.world.observe()
     }

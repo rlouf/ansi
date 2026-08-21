@@ -11,6 +11,9 @@ pub mod filesystem;
 
 /// Executes canonical actions and observes ambient state for one session.
 pub trait World: Send {
+    /// Invalidates cached ambient state after an uncontrolled external effect.
+    fn invalidate(&mut self) {}
+
     /// Observes ambient workspace state without requiring a model action.
     fn observe(&mut self) -> Result<WorkspaceObserved, WorldError>;
 

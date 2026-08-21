@@ -1210,6 +1210,7 @@ where
                 actual: self.state,
             });
         }
+        self.tools.invalidate_world();
         let workspace =
             self.tools
                 .observe_world()
@@ -1538,6 +1539,9 @@ where
 
 /// Combined semantic-world and capability environment used by the agent.
 pub trait AgentEnvironment: Send {
+    /// Invalidates cached world state after an uncontrolled external effect.
+    fn invalidate_world(&mut self) {}
+
     /// Observes the authoritative ambient workspace.
     fn observe_world(
         &mut self,
@@ -1559,6 +1563,10 @@ pub trait AgentEnvironment: Send {
 }
 
 impl AgentEnvironment for FilesystemWorld {
+    fn invalidate_world(&mut self) {
+        World::invalidate(self);
+    }
+
     fn observe_world(
         &mut self,
     ) -> Result<crate::semantic::observation::WorkspaceObserved, WorldError> {
