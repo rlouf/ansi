@@ -18,16 +18,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::provider::model::{CancellationToken, ConversationModel};
 use crate::runtime::agent::{
-    AgentEnvironment, CodingAgent, CodingAgentDelta, CodingAgentError, CodingAgentEvent,
-    CodingAgentEventSink, CodingAgentSnapshot, CodingStepOutcome, ModelInvocationPreview,
-    UserShellInvocation,
+    AgentEnvironment, CodingAgent, CodingAgentError, CodingAgentEvent, CodingAgentEventSink,
+    CodingStepOutcome, ModelInvocationPreview, UserShellInvocation,
 };
 use crate::runtime::session::SessionEvent;
 use crate::semantic::action::{Action, Bash, WriteTarget};
 use crate::semantic::observation::{CommandFinished, Observation};
 use crate::semantic::refs::FileRef;
 
-use super::session_store::{ContentSessionStore, is_sqlite, legacy_backup_path, read_legacy};
+use super::session_store::ContentSessionStore;
 use super::{
     ActivityKind, CommandOutcome, CommandResult, MagicCommand, ReplActivity, ReplInput, ReplOutput,
     UserShellCommand,
@@ -147,12 +146,7 @@ pub(super) struct ReplLogEntry {
     pub(super) turn: Option<u64>,
     pub(super) input: SessionInput,
     pub(super) output: Vec<ReplOutput>,
-    #[serde(default)]
     pub(super) agent_events: Vec<SessionEvent>,
-    #[serde(default)]
-    pub(super) agent_delta: Option<CodingAgentDelta>,
-    #[serde(default)]
-    pub(super) checkpoint: Option<CodingAgentSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,8 +233,6 @@ impl SessionLog {
             input,
             output,
             agent_events,
-            agent_delta: None,
-            checkpoint: None,
         });
         self.branches.insert(self.active_branch.clone(), Some(id));
     }
@@ -294,12 +286,6 @@ impl SessionLog {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-pub(super) struct StoredReplSessions {
-    pub(super) version: u32,
-    pub(super) log: SessionLog,
-}
-
 type SessionFactory<M, T> = dyn FnMut() -> Result<CodingAgent<M, T>, String>;
 type FilePaths = BTreeMap<FileRef, PathBuf>;
 
@@ -350,9 +336,7 @@ where
     /// Loads an append-only session log from an explicit SQLite store.
     ///
     /// The store contains conversation and capability history and should be
-    /// protected like other local development state. A version-2 CBOR file is
-    /// imported once and retained beside the SQLite database with a
-    /// `.v2.cbor` suffix.
+    /// protected like other local development state.
     ///
     /// # Errors
     ///
@@ -370,60 +354,8 @@ where
                 parent.display()
             ),
         })?;
-        let legacy = if path.exists() && !is_sqlite(&path)? {
-            Some(read_legacy(&path)?)
-        } else {
-            None
-        };
-        if let Some(log) = &legacy
-            && !log.events.is_empty()
-        {
-            restore_agent_from_log(&mut self.agent, log, log.active_head())?;
-        }
-        let legacy_restored = legacy.is_some();
-        let backup = match &legacy {
-            Some(_log) => {
-                let backup = legacy_backup_path(&path)?;
-                if backup.exists() {
-                    return Err(ReplBackendError::Session {
-                        message: format!(
-                            "cannot import {}; backup {} already exists",
-                            path.display(),
-                            backup.display()
-                        ),
-                    });
-                }
-                fs::rename(&path, &backup).map_err(|error| ReplBackendError::Session {
-                    message: format!(
-                        "could not preserve legacy session store {} as {}: {error}",
-                        path.display(),
-                        backup.display()
-                    ),
-                })?;
-                Some(backup)
-            }
-            None => None,
-        };
-        let opened = ContentSessionStore::open(&path);
-        let (mut store, stored_log) = match opened {
-            Ok(opened) => opened,
-            Err(error) => {
-                restore_legacy_after_failed_import(&path, backup.as_deref())?;
-                return Err(error);
-            }
-        };
-        let log = match legacy {
-            Some(log) => {
-                if let Err(error) = store.persist(&log, self.agent.system_prompt()) {
-                    drop(store);
-                    restore_legacy_after_failed_import(&path, backup.as_deref())?;
-                    return Err(error);
-                }
-                log
-            }
-            None => stored_log,
-        };
-        if !legacy_restored && !log.events.is_empty() {
+        let (store, log) = ContentSessionStore::open(&path)?;
+        if !log.events.is_empty() {
             restore_agent_from_log(&mut self.agent, &log, log.active_head())?;
         }
         self.log = log;
@@ -1341,9 +1273,6 @@ fn format_command_status(command: &CommandFinished) -> String {
 }
 
 fn session_command_observations(entry: &ReplLogEntry) -> Vec<&CommandFinished> {
-    if let Some(delta) = &entry.agent_delta {
-        return delta.command_observations();
-    }
     let mut commands = Vec::new();
     for event in &entry.agent_events {
         let SessionEvent::KnowledgeObserved(observation) = event else {
@@ -1383,27 +1312,11 @@ where
     T: AgentEnvironment,
 {
     let lineage = log.lineage(head);
-    let mut replay_from = 0;
-    for (index, id) in lineage.iter().enumerate().rev() {
-        let Some(event) = log.event(*id) else {
+    for id in lineage {
+        let Some(event) = log.event(id) else {
             return Err(session_error("session lineage references a missing event"));
         };
-        let Some(checkpoint) = &event.checkpoint else {
-            continue;
-        };
-        agent.restore_snapshot(checkpoint.clone())?;
-        replay_from = index.saturating_add(1);
-        break;
-    }
-    for id in &lineage[replay_from..] {
-        let Some(event) = log.event(*id) else {
-            return Err(session_error("session lineage references a missing event"));
-        };
-        if !event.agent_events.is_empty() {
-            agent.apply_session_events(&event.agent_events)?;
-        } else if let Some(delta) = &event.agent_delta {
-            agent.apply_delta(delta.clone())?;
-        }
+        agent.apply_session_events(&event.agent_events)?;
     }
     Ok(())
 }
@@ -1421,36 +1334,6 @@ fn session_error(message: impl Into<String>) -> ReplBackendError {
     ReplBackendError::Session {
         message: message.into(),
     }
-}
-
-fn restore_legacy_after_failed_import(
-    path: &Path,
-    backup: Option<&Path>,
-) -> Result<(), ReplBackendError> {
-    let Some(backup) = backup else {
-        return Ok(());
-    };
-    for suffix in ["", "-wal", "-shm"] {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(suffix);
-        let candidate = PathBuf::from(name);
-        if candidate.exists() {
-            fs::remove_file(&candidate).map_err(|error| ReplBackendError::Session {
-                message: format!(
-                    "could not remove failed SQLite import {}: {error}",
-                    candidate.display()
-                ),
-            })?;
-        }
-    }
-    fs::rename(backup, path).map_err(|error| ReplBackendError::Session {
-        message: format!(
-            "could not restore legacy session store {} from {}: {error}",
-            path.display(),
-            backup.display()
-        ),
-    })?;
-    Ok(())
 }
 
 fn configured_shell() -> PathBuf {

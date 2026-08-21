@@ -24,14 +24,13 @@ Currently a turn is represented simultaneously as:
 - `CodingTraceEvent`
 - `Trajectory`
 - `UserActionTrace`
-- `CodingAgentDelta`
 - `SessionEvent`
 - stored manifests
 - rendered `ReplOutput`
 
 That duplication is visible in `src/runtime/agent.rs`, `src/runtime/trajectory.rs`, and `src/repl/backend.rs`.
 
-I’d define one immutable `SessionEvent` stream as the source of truth for orchestration: what happened, in what order, and how the session state changed. Conversation, knowledge, trajectory, history, context preview, JSON output, and UI rendering would all be projections derived from it. Checkpoints would be disposable caches, never another authoritative representation.
+One immutable `SessionEvent` stream is now the source of truth for orchestration: what happened, in what order, and how the session state changed. Conversation, knowledge, trajectory, history, context preview, JSON output, and UI rendering are projections derived from it.
 
 The content-addressed store would remain authoritative for the exact material that crosses the model boundary. Events would refer to those objects by ID. The journal owns sequencing; the object store owns context bytes.
 
@@ -148,7 +147,7 @@ ToolCompleted       { call_id, observation: b3:..., model_result: b3:... }
 TurnCompleted       { turn, next_state }
 ```
 
-Transient UI and lifecycle details that cannot affect future context remain journal events or ephemeral frontend events rather than independent context objects: spinner updates, terminal width, pager activity, cancellation requests, checkpoint creation, and branch selection.
+Transient UI and lifecycle details that cannot affect future context remain journal events or ephemeral frontend events rather than independent context objects: spinner updates, terminal width, pager activity, cancellation requests, and branch selection.
 
 A sufficient SQLite design would be roughly:
 
@@ -173,7 +172,7 @@ The library should expose something close to:
 RuntimeBuilder
 Session::dispatch(Command)
 Session::events()
-Session::snapshot()
+Session::projection()
 ```
 
 The terminal REPL, one-shot mode, JSONL output, and custom harness would be thin clients. CLI parsing and provider selection would move out of the library root; that composition now lives in `src/frontends/`.
@@ -198,7 +197,7 @@ Most importantly, I would not weaken the semantic boundary to simplify the code.
 - [x] Make conversation, knowledge, trajectory, and history projections of session events.
 - [x] Address exact system prompts, messages, rendered results, tool definitions, provider state, and request options.
 - [x] Address the ordered model-request manifest and record request/response derivations.
-- [x] Replace overlapping snapshot, delta, trace, and trajectory persistence manifests with journal events and disposable checkpoints.
+- [x] Replace overlapping snapshot, delta, trace, and trajectory persistence manifests with journal events.
 - [x] Unify built-in and custom execution behind decode → canonical command → authorize → permit → execute → observation → render.
 - [x] Generate canonical schemas and executor argument types from one tool definition.
 - [x] Specialize dynamic tool schemas from the exact-turn legal action and path domains.
@@ -207,5 +206,6 @@ Most importantly, I would not weaken the semantic boundary to simplify the code.
 - [x] Replace full-workspace content hashing with stable paths, lazy file revisions, workspace epochs, and execution-time compare-and-swap checks.
 - [x] Replace the dual synchronous model interface with one asynchronous event stream and cancellation token.
 - [x] Move CLI composition out of the library root and make REPL, one-shot, human, and JSONL frontends thin event consumers.
-- [x] Preserve format-3 import, exact context replay, branch restoration, and Unix CLI behavior.
+- [x] Remove legacy aliases, snapshot/delta persistence, and CBOR import paths.
+- [x] Preserve exact context replay, branch restoration, and Unix CLI behavior.
 - [x] Complete formatting, unit, integration, documentation, clippy, and replay-equivalence checks.

@@ -27,15 +27,12 @@ pub struct TurnTrace {
     /// Workspace revision used to derive the action domain.
     pub workspace_revision: Option<WorkspaceRevision>,
     /// Exact knowledge-derived semantic action domain.
-    #[serde(alias = "contract")]
     pub action_domain: ActionDomain,
     /// Exact provider-visible structured definitions.
     pub surface: Vec<ModelToolDefinition>,
     /// Generation constraint condition selected for this turn.
-    #[serde(alias = "constraint_mode")]
     pub schema_mode: SchemaConstraintMode,
     /// Provider, model, and options that affect the exact request.
-    #[serde(default)]
     pub request_metadata: ModelRequestMetadata,
     /// Conversation index of the generated assistant message.
     pub assistant_message_index: usize,
@@ -43,7 +40,6 @@ pub struct TurnTrace {
     pub actions: Vec<Action>,
     /// Typed world observations produced by those actions and refreshes.
     pub observations: Vec<Observation>,
-    #[serde(default)]
     pub(crate) executions: Vec<ActionExecutionTrace>,
     /// Provider usage metadata when available.
     pub usage: Option<ModelUsage>,

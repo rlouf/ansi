@@ -15,9 +15,7 @@ use crate::surface::presentation::ModelSurface;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum SchemaConstraintMode {
-    /// Supplies the authored tool surface as the compatibility baseline.
-    #[serde(alias = "unconstrained")]
-    #[value(alias = "unconstrained")]
+    /// Supplies the authored tool surface without schema narrowing.
     Baseline,
     /// Supplies the authored static schemas to a schema-aware decoder.
     Static,
@@ -111,7 +109,7 @@ pub trait ToolSurfaceCompiler: Send + Sync {
     ) -> Result<CompiledSurface, SurfaceCompileError>;
 }
 
-/// Compatibility baseline that performs no constrained-decoding compilation.
+/// Baseline compiler that performs no schema narrowing.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BaselineSchemaCompiler;
 

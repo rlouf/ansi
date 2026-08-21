@@ -518,20 +518,6 @@ impl Conversation {
         }
     }
 
-    pub(crate) fn cursor_at(&self, message_count: usize) -> Option<ConversationCursor> {
-        if message_count > self.messages.len() {
-            return None;
-        }
-        let mut chain_digest = empty_conversation_digest();
-        for message in &self.messages[..message_count] {
-            chain_digest = next_conversation_digest(chain_digest, message);
-        }
-        Some(ConversationCursor {
-            message_count,
-            chain_digest: format!("blake3:{}", chain_digest.to_hex()),
-        })
-    }
-
     fn append(&mut self, message: ConversationMessage) {
         self.chain_digest = next_conversation_digest(self.chain_digest, &message);
         self.messages.push(message);

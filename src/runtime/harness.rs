@@ -72,17 +72,12 @@ pub enum HarnessError {
         /// Stores the selectable profile identities.
         available: Vec<String>,
     },
-    /// A default, alias target, or caller selection names no compiled profile.
+    /// A default or caller selection names no compiled profile.
     UnknownProfile {
         /// Stores the unresolved selector.
         identity: String,
         /// Stores the selectable profile identities.
         available: Vec<String>,
-    },
-    /// An alias conflicts with a profile identity or another alias.
-    DuplicateProfileAlias {
-        /// Stores the conflicting alias.
-        alias: String,
     },
     /// The workspace or one provider could not initialize for a session.
     SessionSetup(CapabilitySetupError),
@@ -131,9 +126,6 @@ impl fmt::Display for HarnessError {
                 "unknown profile {identity}; compiled profiles are {}",
                 available.join(", ")
             ),
-            Self::DuplicateProfileAlias { alias } => {
-                write!(formatter, "duplicate profile alias {alias}")
-            }
             Self::SessionSetup(error) => write!(formatter, "tool session setup failed: {error}"),
             Self::MultipleWorlds => {
                 formatter.write_str("only one provider may own the session world")
@@ -200,7 +192,6 @@ impl CapabilityExecutor for SingleCapabilityExecutor {
 pub struct HarnessBuilder {
     providers: Vec<Box<dyn CapabilityProvider>>,
     profiles: Vec<ModelProfile>,
-    aliases: Vec<(String, String)>,
     default_profile: Option<String>,
 }
 
@@ -209,7 +200,6 @@ impl HarnessBuilder {
         Self {
             providers: Vec::new(),
             profiles: Vec::new(),
-            aliases: Vec::new(),
             default_profile: None,
         }
     }
@@ -247,14 +237,7 @@ impl HarnessBuilder {
         self
     }
 
-    /// Adds a backwards-compatible selector for one profile identity.
-    #[must_use]
-    pub fn profile_alias(mut self, alias: impl Into<String>, profile: impl Into<String>) -> Self {
-        self.aliases.push((alias.into(), profile.into()));
-        self
-    }
-
-    /// Validates all internal definitions, profiles, aliases, and default semantics.
+    /// Validates all internal definitions, profiles, and default semantics.
     pub fn build(self) -> Result<Harness, HarnessError> {
         let mut registered_tools = BTreeSet::new();
         let mut provider_tools = Vec::with_capacity(self.providers.len());
@@ -321,27 +304,10 @@ impl HarnessBuilder {
             });
         }
 
-        let mut aliases = BTreeMap::new();
-        for (alias, target) in self.aliases {
-            if alias.trim().is_empty()
-                || profiles.contains_key(&alias)
-                || aliases.insert(alias.clone(), target.clone()).is_some()
-            {
-                return Err(HarnessError::DuplicateProfileAlias { alias });
-            }
-            if !profiles.contains_key(&target) {
-                return Err(HarnessError::UnknownProfile {
-                    identity: target,
-                    available: profiles.keys().cloned().collect(),
-                });
-            }
-        }
-
         Ok(Harness {
             providers: self.providers,
             provider_tools,
             profiles,
-            aliases,
             default_profile,
         })
     }
@@ -357,7 +323,6 @@ pub struct Harness {
     providers: Vec<Box<dyn CapabilityProvider>>,
     provider_tools: Vec<Vec<CapabilityId>>,
     profiles: BTreeMap<String, CompiledProfile>,
-    aliases: BTreeMap<String, String>,
     default_profile: Option<String>,
 }
 
@@ -375,7 +340,6 @@ impl Harness {
             .default_profile(ModelProfile::pi())
             .profile(ModelProfile::claude_code())
             .profile(ModelProfile::shell_command())
-            .profile_alias("hybrid-typed-shell", "shell-command")
             .build()
     }
 
@@ -391,10 +355,7 @@ impl Harness {
     }
 
     pub(crate) fn profile_selectors(&self) -> impl Iterator<Item = &str> {
-        self.profiles
-            .keys()
-            .map(String::as_str)
-            .chain(self.aliases.keys().map(String::as_str))
+        self.profiles.keys().map(String::as_str)
     }
 
     /// Runs the standard CLI using this compiled harness.
@@ -472,17 +433,13 @@ impl Harness {
                     }
                 })?,
             };
-        let identity = self
-            .aliases
-            .get(requested)
-            .map_or(requested, String::as_str);
-        if !self.profiles.contains_key(identity) {
+        if !self.profiles.contains_key(requested) {
             return Err(HarnessError::UnknownProfile {
                 identity: requested.to_owned(),
                 available: self.profiles.keys().cloned().collect(),
             });
         }
-        Ok(identity)
+        Ok(requested)
     }
 }
 

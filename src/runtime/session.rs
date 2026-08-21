@@ -45,9 +45,9 @@ pub struct SessionProjection {
 }
 
 impl SessionProjection {
-    /// Creates a projection from a persisted checkpoint.
+    /// Creates a projection from its complete component state.
     #[must_use]
-    pub fn from_checkpoint(
+    pub fn from_parts(
         conversation: Conversation,
         knowledge: KnowledgeState,
         trace: Vec<CodingTraceEvent>,
@@ -67,14 +67,14 @@ impl SessionProjection {
         }
     }
 
-    /// Replays events over an existing checkpoint.
+    /// Replays events over an existing projection base.
     ///
     /// # Errors
     ///
     /// Returns a conversation protocol error if an appended message is illegal
     /// for the preceding projected conversation.
-    pub fn replay(checkpoint: Self, events: &[SessionEvent]) -> Result<Self, ConversationError> {
-        let mut projection = checkpoint;
+    pub fn replay(base: Self, events: &[SessionEvent]) -> Result<Self, ConversationError> {
+        let mut projection = base;
         for event in events {
             projection.apply(event)?;
         }
@@ -175,7 +175,7 @@ pub(crate) struct SessionJournal {
 }
 
 impl SessionJournal {
-    pub(crate) fn from_checkpoint(projection: SessionProjection) -> Self {
+    pub(crate) fn new(projection: SessionProjection) -> Self {
         Self {
             events: Vec::new(),
             projection,
@@ -209,7 +209,7 @@ mod tests {
 
     #[test]
     fn replay_is_a_pure_deterministic_projection() {
-        let checkpoint = SessionProjection::from_checkpoint(
+        let base = SessionProjection::from_parts(
             Conversation::empty(),
             KnowledgeState::new(),
             Vec::new(),
@@ -228,8 +228,8 @@ mod tests {
             SessionEvent::StateChanged(AgentState::AwaitingUser),
         ];
 
-        let first = SessionProjection::replay(checkpoint.clone(), &events).expect("first replay");
-        let second = SessionProjection::replay(checkpoint, &events).expect("second replay");
+        let first = SessionProjection::replay(base.clone(), &events).expect("first replay");
+        let second = SessionProjection::replay(base, &events).expect("second replay");
         assert_eq!(first, second);
         assert_eq!(first.conversation().messages().len(), 2);
         assert_eq!(first.turns(), 1);

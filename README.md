@@ -124,11 +124,9 @@ event graph in a later invocation, select an explicit SQLite state file:
 The store uses an append-only orchestration journal with atomic branch-head
 pointers. Journal events link independently content-addressed messages, action
 domains, tool definitions, actions, observations, and outputs; exact
-model-turn provenance is recorded as linked derivations. Legacy format-3
-delta/checkpoint objects remain readable, and version-2 CBOR stores are imported
-once with the original retained beside the database as `*.v2.cbor`. The store
-contains conversation and capability history and should be protected like other
-local development state.
+model-turn provenance is recorded as linked derivations. The store accepts only
+the current journal format; it contains conversation and capability history and
+should be protected like other local development state.
 
 Assistant text streams from both the Codex Responses endpoint and compatible
 Chat Completions SSE endpoints. Codex response items, including encrypted
@@ -157,7 +155,7 @@ cargo run --manifest-path /path/to/ansi/Cargo.toml --locked -- run \
 ```
 
 `--profile` accepts `pi`, `claude-code`, or `shell-command`; it defaults to
-`pi`. `hybrid-typed-shell` remains an alias for `shell-command`.
+`pi`.
 
 `--reasoning-effort` accepts `none`, `minimal`, `low`, `medium`, `high`, or
 `xhigh` and is omitted from the provider request unless explicitly selected.
@@ -174,8 +172,6 @@ read and edit path arguments from the current action domain. Applications can
 still implement `ToolSurfaceCompiler` and attach it with
 `CodingAgent::with_compiler`. Executor-side authorization and revision checks always
 remain active.
-
-`unconstrained` remains accepted as a compatibility alias for `baseline`.
 
 For authenticated OpenAI-compatible endpoints, pass the name of the token
 environment variable:

@@ -119,17 +119,14 @@ pub struct CommandFinished {
     /// Whether the process exceeded its configured deadline.
     pub timed_out: bool,
     /// Wall-clock execution time measured by the semantic world.
-    #[serde(default)]
     pub duration_millis: u64,
     /// Bounded standard output.
     pub stdout: String,
     /// Whether standard output exceeded its capture bound.
-    #[serde(default)]
     pub stdout_truncated: bool,
     /// Bounded standard error.
     pub stderr: String,
     /// Whether standard error exceeded its capture bound.
-    #[serde(default)]
     pub stderr_truncated: bool,
     /// Workspace revision observed after the command.
     pub workspace_revision: WorkspaceRevision,

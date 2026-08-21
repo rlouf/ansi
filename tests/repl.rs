@@ -82,14 +82,6 @@ fn rejects_malformed_commands_and_arguments() {
 }
 
 #[test]
-fn captured_shell_input_accepts_the_version_two_string_encoding() {
-    let encoded = serde_cbor::to_vec(&"cargo test").unwrap();
-    let command: UserShellCommand = serde_cbor::from_slice(&encoded).unwrap();
-
-    assert_eq!(command, UserShellCommand::Captured("cargo test".to_owned()));
-}
-
-#[test]
 fn assigns_turns_only_to_text_and_shell_submissions() {
     let Some(ReplEvent::Submitted(text)) = parse_event("hello", 12).unwrap() else {
         panic!("expected text submission");

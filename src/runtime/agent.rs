@@ -184,66 +184,6 @@ pub enum AgentState {
     AwaitingUser,
 }
 
-/// Stores the provider-neutral state required to resume an agent session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CodingAgentSnapshot {
-    pub(crate) workspace_root: PathBuf,
-    pub(crate) profile_identity: String,
-    pub(crate) conversation: Conversation,
-    pub(crate) knowledge: KnowledgeState,
-    pub(crate) trace: Vec<CodingTraceEvent>,
-    pub(crate) trajectory: Trajectory,
-    pub(crate) user_actions: Vec<UserActionTrace>,
-    pub(crate) turns: usize,
-    pub(crate) state: AgentState,
-}
-
-/// Identifies one append-only prefix of resumable agent state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CodingAgentCursor {
-    workspace_root: PathBuf,
-    profile_identity: String,
-    conversation: ConversationCursor,
-    trace_events: usize,
-    trajectory_turns: usize,
-    user_actions: usize,
-}
-
-/// Stores the state appended after one [`CodingAgentCursor`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CodingAgentDelta {
-    pub(crate) base: CodingAgentCursor,
-    pub(crate) messages: Vec<ConversationMessage>,
-    pub(crate) trace: Vec<CodingTraceEvent>,
-    pub(crate) trajectory: Vec<TurnTrace>,
-    pub(crate) user_actions: Vec<UserActionTrace>,
-    pub(crate) turns: usize,
-    pub(crate) state: AgentState,
-}
-
-impl CodingAgentDelta {
-    pub(crate) fn command_observations(
-        &self,
-    ) -> Vec<&crate::semantic::observation::CommandFinished> {
-        let mut commands = Vec::new();
-        for turn in &self.trajectory {
-            for observation in &turn.observations {
-                if let Observation::CommandFinished(command) = observation {
-                    commands.push(command);
-                }
-            }
-        }
-        for action in &self.user_actions {
-            for observation in action.observations() {
-                if let Observation::CommandFinished(command) = observation {
-                    commands.push(command);
-                }
-            }
-        }
-        commands
-    }
-}
-
 /// Identifies a human shell process that runs outside the model action DSL.
 ///
 /// # Examples
@@ -279,7 +219,7 @@ pub enum UserShellInvocation {
 /// let _ = trace;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UserActionTrace {
     /// Records a captured canonical action whose result enters model context.
     Semantic {
@@ -301,24 +241,6 @@ pub enum UserActionTrace {
         /// Stores the authoritative workspace refresh after the process exits.
         observations: Vec<Observation>,
     },
-}
-
-impl UserActionTrace {
-    fn observations(&self) -> &[Observation] {
-        match self {
-            Self::Semantic {
-                action: _action,
-                observations,
-                context_message_index: _context_message_index,
-            } => observations,
-            Self::UserShell {
-                invocation: _invocation,
-                shell: _shell,
-                exit_code: _exit_code,
-                observations,
-            } => observations,
-        }
-    }
 }
 
 /// Describes the exact provider request prefix for the next user turn.
@@ -468,9 +390,9 @@ pub enum CodingAgentError {
         /// Stores the actual state when the operation was attempted.
         actual: AgentState,
     },
-    /// Reports a snapshot created for a different workspace or profile.
-    SnapshotMismatch {
-        /// Stores a bounded mismatch diagnostic.
+    /// Reports a journal position outside the current event stream.
+    JournalCursorMismatch {
+        /// Stores a bounded cursor diagnostic.
         message: String,
     },
 }
@@ -498,8 +420,8 @@ impl fmt::Display for CodingAgentError {
                 formatter,
                 "agent state is {actual:?}; operation requires {expected:?}"
             ),
-            Self::SnapshotMismatch { message } => {
-                write!(formatter, "cannot restore agent snapshot: {message}")
+            Self::JournalCursorMismatch { message } => {
+                write!(formatter, "invalid session-event cursor: {message}")
             }
         }
     }
@@ -520,7 +442,7 @@ impl Error for CodingAgentError {
                 expected: _expected,
                 actual: _actual,
             } => None,
-            Self::SnapshotMismatch { message: _message } => None,
+            Self::JournalCursorMismatch { message: _message } => None,
         }
     }
 }
@@ -648,7 +570,7 @@ where
             compiler: Arc::new(BaselineSchemaCompiler::new()),
             system_prompt,
             workspace_root: workspace_root.to_path_buf(),
-            session: SessionJournal::from_checkpoint(SessionProjection::from_checkpoint(
+            session: SessionJournal::new(SessionProjection::from_parts(
                 conversation,
                 KnowledgeState::new(),
                 Vec::new(),
@@ -974,193 +896,6 @@ where
         Ok(())
     }
 
-    /// Captures the provider-neutral state needed to resume this session.
-    #[must_use]
-    pub fn snapshot(&self) -> CodingAgentSnapshot {
-        CodingAgentSnapshot {
-            workspace_root: self.workspace_root.clone(),
-            profile_identity: self.profile.identity().as_str().to_owned(),
-            conversation: self.conversation().clone(),
-            knowledge: self.knowledge().clone(),
-            trace: self.trace().to_vec(),
-            trajectory: self.trajectory().clone(),
-            user_actions: self.user_actions().to_vec(),
-            turns: self.session.projection().turns(),
-            state: self.state(),
-        }
-    }
-
-    /// Returns a compact cursor for computing a later append-only delta.
-    #[must_use]
-    pub fn cursor(&self) -> CodingAgentCursor {
-        CodingAgentCursor {
-            workspace_root: self.workspace_root.clone(),
-            profile_identity: self.profile.identity().as_str().to_owned(),
-            conversation: self.conversation().cursor(),
-            trace_events: self.trace().len(),
-            trajectory_turns: self.trajectory().turns().len(),
-            user_actions: self.user_actions().len(),
-        }
-    }
-
-    /// Captures only the state appended after an earlier cursor.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CodingAgentError::SnapshotMismatch`] when the cursor belongs
-    /// to another session or is not a prefix of the current state.
-    pub fn delta_since(
-        &self,
-        cursor: &CodingAgentCursor,
-    ) -> Result<CodingAgentDelta, CodingAgentError> {
-        self.validate_cursor(cursor)?;
-        Ok(CodingAgentDelta {
-            base: cursor.clone(),
-            messages: self.conversation().messages()[cursor.conversation.message_count()..]
-                .to_vec(),
-            trace: self.trace()[cursor.trace_events..].to_vec(),
-            trajectory: self.trajectory().turns()[cursor.trajectory_turns..].to_vec(),
-            user_actions: self.user_actions()[cursor.user_actions..].to_vec(),
-            turns: self.session.projection().turns(),
-            state: self.state(),
-        })
-    }
-
-    /// Applies one append-only delta to a matching agent prefix.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CodingAgentError::SnapshotMismatch`] when the delta does not
-    /// extend the current session prefix, or a conversation error when its
-    /// appended messages violate the provider-neutral protocol.
-    pub fn apply_delta(&mut self, delta: CodingAgentDelta) -> Result<(), CodingAgentError> {
-        if self.cursor() != delta.base {
-            return Err(CodingAgentError::SnapshotMismatch {
-                message: "delta base does not match the current agent prefix".to_owned(),
-            });
-        }
-        if !delta.trajectory.is_empty() && !delta.user_actions.is_empty() {
-            return Err(CodingAgentError::SnapshotMismatch {
-                message: "one delta cannot mix model turns with explicit user actions".to_owned(),
-            });
-        }
-        for message in delta.messages {
-            self.session
-                .record(SessionEvent::MessageAppended(message))?;
-        }
-        for turn in &delta.trajectory {
-            for observation in &turn.observations {
-                self.session
-                    .record_infallible(SessionEvent::KnowledgeObserved(observation.clone()));
-            }
-        }
-        for action in &delta.user_actions {
-            for observation in action.observations() {
-                self.session
-                    .record_infallible(SessionEvent::KnowledgeObserved(observation.clone()));
-            }
-        }
-        for event in delta.trace {
-            self.session
-                .record_infallible(SessionEvent::TraceAppended(event));
-        }
-        for turn in delta.trajectory {
-            self.session
-                .record_infallible(SessionEvent::TurnRecorded(turn));
-        }
-        for action in delta.user_actions {
-            self.session
-                .record_infallible(SessionEvent::UserActionRecorded(action));
-        }
-        self.session
-            .record_infallible(SessionEvent::TurnStarted(delta.turns));
-        self.session
-            .record_infallible(SessionEvent::StateChanged(delta.state));
-        self.turn_actions.clear();
-        self.turn_observations.clear();
-        self.turn_executions.clear();
-        Ok(())
-    }
-
-    /// Restores provider-neutral state into a newly composed session.
-    ///
-    /// The receiving agent retains its model, environment, profile, compiler,
-    /// and workspace authority.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CodingAgentError::SnapshotMismatch`] when the snapshot belongs
-    /// to another canonical workspace or model-facing profile.
-    pub fn with_snapshot(
-        mut self,
-        snapshot: CodingAgentSnapshot,
-    ) -> Result<Self, CodingAgentError> {
-        self.restore_snapshot(snapshot)?;
-        Ok(self)
-    }
-
-    /// Restores provider-neutral state without replacing session dependencies.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CodingAgentError::SnapshotMismatch`] when the snapshot belongs
-    /// to another canonical workspace or model-facing profile.
-    pub fn restore_snapshot(
-        &mut self,
-        snapshot: CodingAgentSnapshot,
-    ) -> Result<(), CodingAgentError> {
-        if snapshot.workspace_root != self.workspace_root {
-            return Err(CodingAgentError::SnapshotMismatch {
-                message: format!(
-                    "workspace {} differs from {}",
-                    snapshot.workspace_root.display(),
-                    self.workspace_root.display()
-                ),
-            });
-        }
-        if snapshot.profile_identity != self.profile.identity().as_str() {
-            return Err(CodingAgentError::SnapshotMismatch {
-                message: format!(
-                    "profile {} differs from {}",
-                    snapshot.profile_identity,
-                    self.profile.identity().as_str()
-                ),
-            });
-        }
-        self.session = SessionJournal::from_checkpoint(SessionProjection::from_checkpoint(
-            snapshot.conversation,
-            snapshot.knowledge,
-            snapshot.trace,
-            snapshot.trajectory,
-            snapshot.user_actions,
-            snapshot.turns,
-            snapshot.state,
-        ));
-        self.turn_actions.clear();
-        self.turn_observations.clear();
-        self.turn_executions.clear();
-        Ok(())
-    }
-
-    fn validate_cursor(&self, cursor: &CodingAgentCursor) -> Result<(), CodingAgentError> {
-        let conversation_matches = self
-            .conversation()
-            .cursor_at(cursor.conversation.message_count())
-            .is_some_and(|prefix| prefix == cursor.conversation);
-        if cursor.workspace_root != self.workspace_root
-            || cursor.profile_identity != self.profile.identity().as_str()
-            || !conversation_matches
-            || cursor.trace_events > self.trace().len()
-            || cursor.trajectory_turns > self.trajectory().turns().len()
-            || cursor.user_actions > self.user_actions().len()
-        {
-            return Err(CodingAgentError::SnapshotMismatch {
-                message: "cursor is not a prefix of this agent session".to_owned(),
-            });
-        }
-        Ok(())
-    }
-
     /// Executes one explicit user-authored action in the session environment.
     ///
     /// The semantic world performs the same path, revision, timeout, and output
@@ -1379,13 +1114,13 @@ where
         self.session.projection().user_actions()
     }
 
-    /// Returns orchestration events appended since the latest restored checkpoint.
+    /// Returns orchestration events appended in this session.
     #[must_use]
     pub fn session_events(&self) -> &[SessionEvent] {
         self.session.events()
     }
 
-    /// Returns a compact position in the post-checkpoint orchestration journal.
+    /// Returns a compact position in the orchestration journal.
     #[must_use]
     pub fn session_event_cursor(&self) -> usize {
         self.session.events().len()
@@ -1395,21 +1130,21 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`CodingAgentError::SnapshotMismatch`] when the position is not
-    /// a prefix of the current post-checkpoint journal.
+    /// Returns [`CodingAgentError::JournalCursorMismatch`] when the position is
+    /// not a prefix of the current journal.
     pub fn session_events_since(
         &self,
         cursor: usize,
     ) -> Result<Vec<SessionEvent>, CodingAgentError> {
         let Some(events) = self.session.events().get(cursor..) else {
-            return Err(CodingAgentError::SnapshotMismatch {
+            return Err(CodingAgentError::JournalCursorMismatch {
                 message: "session-event cursor is not a journal prefix".to_owned(),
             });
         };
         Ok(events.to_vec())
     }
 
-    /// Replays durable orchestration events after the current checkpoint.
+    /// Replays durable orchestration events into this session.
     ///
     /// # Errors
     ///

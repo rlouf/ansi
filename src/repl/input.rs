@@ -49,7 +49,7 @@ impl ReplInput {
 /// assert_eq!(command.to_string(), "!!cargo test");
 /// ```
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum UserShellCommand {
     /// Runs through `$SHELL` with inherited terminal streams.
     Inherited(UserShellInvocation),

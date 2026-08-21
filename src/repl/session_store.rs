@@ -1,24 +1,18 @@
 //! Persists the REPL event graph through content-addressed SQLite objects.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::provider::conversation::{Conversation, ConversationMessage};
+use crate::provider::conversation::ConversationMessage;
 use crate::provider::model::{ModelRequestMetadata, ModelTiming, ModelToolDefinition, ModelUsage};
-use crate::runtime::agent::{
-    AgentState, CodingAgentCursor, CodingAgentDelta, CodingAgentSnapshot, UserActionTrace,
-    UserShellInvocation,
-};
+use crate::runtime::agent::{AgentState, UserActionTrace, UserShellInvocation};
 use crate::runtime::session::SessionEvent;
-use crate::runtime::trajectory::{Trajectory, TurnTrace};
+use crate::runtime::trajectory::TurnTrace;
 use crate::semantic::domain::ActionDomain;
-use crate::semantic::knowledge::KnowledgeState;
 use crate::semantic::refs::WorkspaceRevision;
 use crate::storage::{
     ContentStore, Derivation, ObjectId, StoreError, StoreTransaction, StoredObject,
@@ -26,11 +20,9 @@ use crate::storage::{
 use crate::surface::compiler::SchemaConstraintMode;
 
 use super::ReplOutput;
-use super::backend::{
-    ReplBackendError, ReplLogEntry, SessionEventId, SessionInput, SessionLog, StoredReplSessions,
-};
+use super::backend::{ReplBackendError, ReplLogEntry, SessionEventId, SessionInput, SessionLog};
 
-const FORMAT_VERSION: &str = "3";
+const FORMAT_VERSION: &str = "1";
 const FORMAT_SETTING: &str = "ansi.session_store.version";
 const ROOT_SETTING: &str = "ansi.session.root";
 const ACTIVE_BRANCH_SETTING: &str = "ansi.session.active_branch";
@@ -40,8 +32,7 @@ const BRANCH_PREFIX: &str = "session/";
 const ROOT_KIND: &str = "ansi.session_root";
 const ROOT_SCHEMA: &str = "ansi.session_root.v1";
 const EVENT_KIND: &str = "ansi.session_event";
-const EVENT_SCHEMA_V1: &str = "ansi.session_event.v1";
-const EVENT_SCHEMA_V2: &str = "ansi.session_event.v2";
+const EVENT_SCHEMA: &str = "ansi.session_event.v1";
 const JOURNAL_EVENT_KIND: &str = "ansi.agent_session_event";
 const JOURNAL_EVENT_SCHEMA: &str = "ansi.agent_session_event.v1";
 
@@ -51,16 +42,6 @@ pub(super) struct ContentSessionStore {
     event_ids: Vec<ObjectId>,
     conversations: Vec<Vec<ObjectId>>,
     heads: BTreeMap<String, ObjectId>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct LegacyEventManifest {
-    parent: Option<ObjectId>,
-    turn: Option<u64>,
-    input: ObjectId,
-    output: Vec<ObjectId>,
-    delta: ObjectId,
-    checkpoint: Option<ObjectId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,40 +66,13 @@ enum JournalEventManifest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct DeltaManifest {
-    base: CodingAgentCursor,
-    messages: Vec<ObjectId>,
-    trace: Vec<ObjectId>,
-    trajectory: Vec<ObjectId>,
-    user_actions: Vec<ObjectId>,
-    turns: usize,
-    state: AgentState,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct SnapshotManifest {
-    workspace_root: PathBuf,
-    profile_identity: String,
-    messages: Vec<ObjectId>,
-    knowledge: ObjectId,
-    trace: Vec<ObjectId>,
-    trajectory: Vec<ObjectId>,
-    user_actions: Vec<ObjectId>,
-    turns: usize,
-    state: AgentState,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 struct TurnManifest {
     turn: usize,
     conversation: crate::provider::conversation::ConversationCursor,
     workspace_revision: Option<WorkspaceRevision>,
-    #[serde(rename = "contract")]
     action_domain: ObjectId,
     surface: Vec<ObjectId>,
-    #[serde(rename = "constraint_mode")]
     schema_mode: SchemaConstraintMode,
-    #[serde(default)]
     request_metadata: ModelRequestMetadata,
     assistant_message_index: usize,
     actions: Vec<ObjectId>,
@@ -148,12 +102,6 @@ enum UserActionManifest {
         exit_code: Option<i32>,
         observations: Vec<ObjectId>,
     },
-}
-
-struct DeltaArtifacts {
-    id: ObjectId,
-    messages: Vec<ObjectId>,
-    turns: Vec<TurnArtifacts>,
 }
 
 struct TurnArtifacts {
@@ -268,65 +216,34 @@ impl ContentSessionStore {
             }
             links.push(input.clone());
             links.extend(outputs.iter().cloned());
-            let event_id = if let Some(delta) = &event.agent_delta {
-                let delta = put_delta(&transaction, delta)?;
-                let checkpoint = match &event.checkpoint {
-                    Some(snapshot) => Some(put_snapshot(&transaction, snapshot)?),
-                    None => None,
-                };
-                conversation.extend(delta.messages.iter().cloned());
-                for turn in &delta.turns {
+            let mut journal = Vec::new();
+            for event in &event.agent_events {
+                let artifacts = put_journal_event(&transaction, event)?;
+                if let Some(message) = &artifacts.message {
+                    conversation.push(message.clone());
+                }
+                if let Some(turn) = &artifacts.turn {
                     put_prompt_provenance(&transaction, system_prompt, &conversation, turn)?;
                 }
-                let manifest = LegacyEventManifest {
-                    parent: event.parent.map(|_id| parent.clone()),
-                    turn: event.turn,
-                    input: input.clone(),
-                    output: outputs.clone(),
-                    delta: delta.id.clone(),
-                    checkpoint: checkpoint.clone(),
-                };
-                links.push(delta.id);
-                if let Some(checkpoint) = checkpoint {
-                    links.push(checkpoint);
-                }
-                put_typed(
-                    &transaction,
-                    EVENT_KIND,
-                    EVENT_SCHEMA_V1,
-                    &manifest,
-                    links.clone(),
-                )?
-            } else {
-                let mut journal = Vec::new();
-                for event in &event.agent_events {
-                    let artifacts = put_journal_event(&transaction, event)?;
-                    if let Some(message) = &artifacts.message {
-                        conversation.push(message.clone());
-                    }
-                    if let Some(turn) = &artifacts.turn {
-                        put_prompt_provenance(&transaction, system_prompt, &conversation, turn)?;
-                    }
-                    links.push(artifacts.id.clone());
-                    journal.push(artifacts.id);
-                }
-                let manifest = EventManifest {
-                    parent: event.parent.map(|_id| parent.clone()),
-                    turn: event.turn,
-                    input: input.clone(),
-                    output: outputs.clone(),
-                    journal,
-                };
-                put_typed(
-                    &transaction,
-                    EVENT_KIND,
-                    EVENT_SCHEMA_V2,
-                    &manifest,
-                    links.clone(),
-                )?
+                links.push(artifacts.id.clone());
+                journal.push(artifacts.id);
+            }
+            let manifest = EventManifest {
+                parent: event.parent.map(|_id| parent.clone()),
+                turn: event.turn,
+                input: input.clone(),
+                output: outputs.clone(),
+                journal,
             };
+            let event_id = put_typed(
+                &transaction,
+                EVENT_KIND,
+                EVENT_SCHEMA,
+                &manifest,
+                links.clone(),
+            )?;
             let derivation = Derivation::new(
-                "SessionAppend:v2",
+                "SessionAppend:v1",
                 event_id.clone(),
                 links,
                 &json!({"turn": event.turn}),
@@ -366,62 +283,6 @@ impl ContentSessionStore {
         self.heads = heads;
         Ok(())
     }
-}
-
-pub(super) fn is_sqlite(path: &Path) -> Result<bool, ReplBackendError> {
-    let mut file = fs::File::open(path).map_err(|error| {
-        session_error(format!(
-            "could not read session store {}: {error}",
-            path.display()
-        ))
-    })?;
-    if file.metadata().map_err(io_session_error)?.len() == 0 {
-        return Ok(true);
-    }
-    let mut header = [0_u8; 16];
-    file.read_exact(&mut header).map_err(|error| {
-        session_error(format!(
-            "could not read session-store header {}: {error}",
-            path.display()
-        ))
-    })?;
-    Ok(header == *b"SQLite format 3\0")
-}
-
-pub(super) fn read_legacy(path: &Path) -> Result<SessionLog, ReplBackendError> {
-    let bytes = fs::read(path).map_err(|error| {
-        session_error(format!(
-            "could not read legacy session store {}: {error}",
-            path.display()
-        ))
-    })?;
-    let stored = serde_cbor::from_slice::<StoredReplSessions>(&bytes).map_err(|error| {
-        session_error(format!(
-            "could not decode legacy session store {}: {error}",
-            path.display()
-        ))
-    })?;
-    if stored.version != 2 {
-        return Err(session_error(format!(
-            "unsupported legacy session-store version {} in {}; expected version 2",
-            stored.version,
-            path.display()
-        )));
-    }
-    stored.log.validate()?;
-    Ok(stored.log)
-}
-
-pub(super) fn legacy_backup_path(path: &Path) -> Result<PathBuf, ReplBackendError> {
-    let Some(name) = path.file_name() else {
-        return Err(session_error(format!(
-            "session store {} has no file name",
-            path.display()
-        )));
-    };
-    let mut backup_name = name.to_os_string();
-    backup_name.push(".v2.cbor");
-    Ok(path.with_file_name(backup_name))
 }
 
 fn initialize_store(store: &mut ContentStore) -> Result<ObjectId, ReplBackendError> {
@@ -474,58 +335,20 @@ fn load_events(
                 object.kind()
             )));
         }
-        let (
-            parent_object,
-            turn,
-            input_id,
-            output_ids,
-            agent_events,
-            agent_delta,
-            checkpoint,
-            messages,
-        ) = match object.schema() {
-            EVENT_SCHEMA_V1 => {
-                let manifest = object
-                    .decode_cbor::<LegacyEventManifest>()
-                    .map_err(session_store_error)?;
-                let (delta, messages) = get_delta(store, &manifest.delta)?;
-                let checkpoint = match &manifest.checkpoint {
-                    Some(checkpoint) => Some(get_snapshot(store, checkpoint)?),
-                    None => None,
-                };
-                (
-                    manifest.parent,
-                    manifest.turn,
-                    manifest.input,
-                    manifest.output,
-                    Vec::new(),
-                    Some(delta),
-                    checkpoint,
-                    messages,
-                )
-            }
-            EVENT_SCHEMA_V2 => {
-                let manifest = object
-                    .decode_cbor::<EventManifest>()
-                    .map_err(session_store_error)?;
-                let (agent_events, messages) = get_journal_events(store, &manifest.journal)?;
-                (
-                    manifest.parent,
-                    manifest.turn,
-                    manifest.input,
-                    manifest.output,
-                    agent_events,
-                    None,
-                    None,
-                    messages,
-                )
-            }
-            schema => {
-                return Err(session_error(format!(
-                    "object {id} has schema {schema}, expected {EVENT_SCHEMA_V1} or {EVENT_SCHEMA_V2}"
-                )));
-            }
-        };
+        if object.schema() != EVENT_SCHEMA {
+            return Err(session_error(format!(
+                "object {id} has schema {}, expected {EVENT_SCHEMA}",
+                object.schema()
+            )));
+        }
+        let manifest = object
+            .decode_cbor::<EventManifest>()
+            .map_err(session_store_error)?;
+        let (agent_events, messages) = get_journal_events(store, &manifest.journal)?;
+        let parent_object = manifest.parent;
+        let turn = manifest.turn;
+        let input_id = manifest.input;
+        let output_ids = manifest.output;
         let parent = match &parent_object {
             Some(parent) => Some(event_id_for_object(&ids[..index], parent)?),
             None => None,
@@ -556,8 +379,6 @@ fn load_events(
             input,
             output,
             agent_events,
-            agent_delta,
-            checkpoint,
         });
         conversations.push(conversation);
     }
@@ -765,197 +586,14 @@ fn get_journal_events(
     Ok((events, messages))
 }
 
-fn put_delta(
-    transaction: &StoreTransaction<'_>,
-    delta: &CodingAgentDelta,
-) -> Result<DeltaArtifacts, ReplBackendError> {
-    let messages = put_messages(transaction, &delta.messages)?;
-    let trace = put_values(
-        transaction,
-        &delta.trace,
-        "ansi.coding_trace_event",
-        "ansi.coding_trace_event.v1",
-    )?;
-    let mut turns = Vec::new();
-    let mut turn_ids = Vec::new();
-    for trace in &delta.trajectory {
-        let artifacts = put_turn(transaction, trace)?;
-        turn_ids.push(artifacts.id.clone());
-        turns.push(artifacts);
-    }
-    let user_actions = put_user_actions(transaction, &delta.user_actions)?;
-    let manifest = DeltaManifest {
-        base: delta.base.clone(),
-        messages: messages.clone(),
-        trace: trace.clone(),
-        trajectory: turn_ids.clone(),
-        user_actions: user_actions.clone(),
-        turns: delta.turns,
-        state: delta.state,
-    };
-    let mut links = messages.clone();
-    links.extend(trace);
-    links.extend(turn_ids);
-    links.extend(user_actions);
-    let id = put_typed(
-        transaction,
-        "ansi.agent_delta",
-        "ansi.agent_delta.v1",
-        &manifest,
-        links,
-    )?;
-    Ok(DeltaArtifacts {
-        id,
-        messages,
-        turns,
-    })
-}
-
-fn get_delta(
-    store: &ContentStore,
-    id: &ObjectId,
-) -> Result<(CodingAgentDelta, Vec<ObjectId>), ReplBackendError> {
-    let manifest =
-        get_typed::<DeltaManifest>(store, id, "ansi.agent_delta", "ansi.agent_delta.v1")?;
-    let messages = get_values(
-        store,
-        &manifest.messages,
-        "ansi.conversation_message",
-        "ansi.conversation_message.v1",
-    )?;
-    let trace = get_values(
-        store,
-        &manifest.trace,
-        "ansi.coding_trace_event",
-        "ansi.coding_trace_event.v1",
-    )?;
-    let mut trajectory = Vec::new();
-    for turn in &manifest.trajectory {
-        trajectory.push(get_turn(store, turn)?);
-    }
-    let user_actions = get_user_actions(store, &manifest.user_actions)?;
-    let ids = manifest.messages;
-    Ok((
-        CodingAgentDelta {
-            base: manifest.base,
-            messages,
-            trace,
-            trajectory,
-            user_actions,
-            turns: manifest.turns,
-            state: manifest.state,
-        },
-        ids,
-    ))
-}
-
-fn put_snapshot(
-    transaction: &StoreTransaction<'_>,
-    snapshot: &CodingAgentSnapshot,
-) -> Result<ObjectId, ReplBackendError> {
-    let messages = put_messages(transaction, snapshot.conversation.messages())?;
-    let knowledge = put_typed(
-        transaction,
-        "ansi.knowledge_state",
-        "ansi.knowledge_state.v1",
-        &snapshot.knowledge,
-        Vec::new(),
-    )?;
-    let trace = put_values(
-        transaction,
-        &snapshot.trace,
-        "ansi.coding_trace_event",
-        "ansi.coding_trace_event.v1",
-    )?;
-    let mut trajectory = Vec::new();
-    for turn in snapshot.trajectory.turns() {
-        trajectory.push(put_turn(transaction, turn)?.id);
-    }
-    let user_actions = put_user_actions(transaction, &snapshot.user_actions)?;
-    let manifest = SnapshotManifest {
-        workspace_root: snapshot.workspace_root.clone(),
-        profile_identity: snapshot.profile_identity.clone(),
-        messages: messages.clone(),
-        knowledge: knowledge.clone(),
-        trace: trace.clone(),
-        trajectory: trajectory.clone(),
-        user_actions: user_actions.clone(),
-        turns: snapshot.turns,
-        state: snapshot.state,
-    };
-    let mut links = messages;
-    links.push(knowledge);
-    links.extend(trace);
-    links.extend(trajectory);
-    links.extend(user_actions);
-    put_typed(
-        transaction,
-        "ansi.agent_checkpoint",
-        "ansi.agent_checkpoint.v1",
-        &manifest,
-        links,
-    )
-}
-
-fn get_snapshot(
-    store: &ContentStore,
-    id: &ObjectId,
-) -> Result<CodingAgentSnapshot, ReplBackendError> {
-    let manifest = get_typed::<SnapshotManifest>(
-        store,
-        id,
-        "ansi.agent_checkpoint",
-        "ansi.agent_checkpoint.v1",
-    )?;
-    let messages = get_values(
-        store,
-        &manifest.messages,
-        "ansi.conversation_message",
-        "ansi.conversation_message.v1",
-    )?;
-    let conversation = if messages.is_empty() {
-        Conversation::empty()
-    } else {
-        Conversation::from_messages(messages).map_err(session_encode_error)?
-    };
-    let knowledge = get_typed::<KnowledgeState>(
-        store,
-        &manifest.knowledge,
-        "ansi.knowledge_state",
-        "ansi.knowledge_state.v1",
-    )?;
-    let trace = get_values(
-        store,
-        &manifest.trace,
-        "ansi.coding_trace_event",
-        "ansi.coding_trace_event.v1",
-    )?;
-    let mut turns = Vec::new();
-    for turn in &manifest.trajectory {
-        turns.push(get_turn(store, turn)?);
-    }
-    let user_actions = get_user_actions(store, &manifest.user_actions)?;
-    Ok(CodingAgentSnapshot {
-        workspace_root: manifest.workspace_root,
-        profile_identity: manifest.profile_identity,
-        conversation,
-        knowledge,
-        trace,
-        trajectory: Trajectory { turns },
-        user_actions,
-        turns: manifest.turns,
-        state: manifest.state,
-    })
-}
-
 fn put_turn(
     transaction: &StoreTransaction<'_>,
     trace: &TurnTrace,
 ) -> Result<TurnArtifacts, ReplBackendError> {
     let action_domain = put_typed(
         transaction,
-        "ansi.action_contract",
-        "ansi.action_contract.v2",
+        "ansi.action_domain",
+        "ansi.action_domain.v1",
         &trace.action_domain,
         Vec::new(),
     )?;
@@ -1094,18 +732,6 @@ fn get_turn(store: &ContentStore, id: &ObjectId) -> Result<TurnTrace, ReplBacken
         usage: manifest.usage,
         timing: manifest.timing,
     })
-}
-
-fn put_messages(
-    transaction: &StoreTransaction<'_>,
-    messages: &[ConversationMessage],
-) -> Result<Vec<ObjectId>, ReplBackendError> {
-    put_values(
-        transaction,
-        messages,
-        "ansi.conversation_message",
-        "ansi.conversation_message.v1",
-    )
 }
 
 fn put_user_actions(
@@ -1443,20 +1069,19 @@ fn get_action_domain(
     let Some(object) = store.get_object(id).map_err(session_store_error)? else {
         return Err(session_error(format!("object {id} is missing")));
     };
-    if object.kind() != "ansi.action_contract" {
+    if object.kind() != "ansi.action_domain" {
         return Err(session_error(format!(
-            "object {id} has kind {}, expected ansi.action_contract",
+            "object {id} has kind {}, expected ansi.action_domain",
             object.kind()
         )));
     }
-    match object.schema() {
-        "ansi.action_contract.v1" | "ansi.action_contract.v2" => {
-            object.decode_cbor().map_err(session_store_error)
-        }
-        schema => Err(session_error(format!(
-            "object {id} has schema {schema}, expected ansi.action_contract.v1 or ansi.action_contract.v2"
-        ))),
+    if object.schema() != "ansi.action_domain.v1" {
+        return Err(session_error(format!(
+            "object {id} has schema {}, expected ansi.action_domain.v1",
+            object.schema()
+        )));
     }
+    object.decode_cbor().map_err(session_store_error)
 }
 
 fn get_typed_from_transaction<T: DeserializeOwned>(
@@ -1502,16 +1127,8 @@ fn put_derivation<T: Serialize>(
     Ok(())
 }
 
-fn io_session_error(error: std::io::Error) -> ReplBackendError {
-    session_error(error.to_string())
-}
-
 fn session_store_error(error: StoreError) -> ReplBackendError {
     session_error(error.to_string())
-}
-
-fn session_encode_error(error: impl std::fmt::Display) -> ReplBackendError {
-    session_error(format!("cannot decode session value: {error}"))
 }
 
 fn session_error(message: impl Into<String>) -> ReplBackendError {

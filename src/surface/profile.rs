@@ -163,7 +163,6 @@ pub enum BuiltinModelProfile {
     /// The core local Claude Code surface.
     ClaudeCode,
     /// Constrained `cat`/`rg` commands with structured mutations and Bash.
-    #[value(alias = "hybrid-typed-shell")]
     ShellCommand,
 }
 

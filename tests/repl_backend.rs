@@ -13,13 +13,8 @@ use ansi::repl::{
     ActivityKind, AnsiAgentBackend, BackendAction, CommandOutcome, MagicCommand, ReplActivity,
     ReplBackend, ReplInput, ReplOutput, UserShellCommand,
 };
-use ansi::runtime::agent::{
-    CodingAgentDelta, CodingAgentSnapshot, UserActionTrace, UserShellInvocation,
-};
-use ansi::semantic::action::{Action, Bash};
-use ansi::semantic::observation::Observation;
+use ansi::runtime::agent::UserShellInvocation;
 use rusqlite::Connection;
-use serde::Serialize;
 use tempfile::TempDir;
 
 struct ScriptedModel {
@@ -264,39 +259,6 @@ fn inherited_shell_requires_a_real_terminal() {
 
     assert!(error.to_string().contains("use `!!command`"));
     assert_eq!(backend.next_turn(), 1);
-}
-
-#[test]
-fn user_action_trace_accepts_the_version_two_struct_encoding() {
-    #[derive(Serialize)]
-    struct LegacyUserActionTrace {
-        action: Action,
-        observations: Vec<Observation>,
-        context_message_index: usize,
-    }
-
-    let legacy = LegacyUserActionTrace {
-        action: Action::Bash(Bash {
-            command: "cargo test".to_owned(),
-            timeout_millis: None,
-        }),
-        observations: Vec::new(),
-        context_message_index: 3,
-    };
-    let encoded = serde_cbor::to_vec(&legacy).unwrap();
-    let trace: UserActionTrace = serde_cbor::from_slice(&encoded).unwrap();
-
-    let UserActionTrace::Semantic {
-        action,
-        observations,
-        context_message_index,
-    } = trace
-    else {
-        panic!("legacy user actions should decode as semantic actions");
-    };
-    assert_eq!(action, legacy.action);
-    assert_eq!(observations, legacy.observations);
-    assert_eq!(context_message_index, legacy.context_message_index);
 }
 
 #[test]
@@ -565,7 +527,9 @@ fn context_renders_the_next_provider_request_prefix() {
     let model = ScriptedModel::new(Vec::new());
     let mut backend = backend(&root, model);
     let mut output = Vec::new();
-    let snapshot = backend.agent().snapshot();
+    let conversation = backend.agent().conversation().clone();
+    let knowledge = backend.agent().knowledge().clone();
+    let trajectory = backend.agent().trajectory().clone();
 
     backend
         .submit(ReplInput::Magic(MagicCommand::Context), &mut |event| {
@@ -582,7 +546,9 @@ fn context_renders_the_next_provider_request_prefix() {
     assert!(context.contains("action domain:"));
     assert!(context.contains("estimated input tokens:"));
     assert_eq!(backend.next_turn(), 1);
-    assert_eq!(backend.agent().snapshot(), snapshot);
+    assert_eq!(backend.agent().conversation(), &conversation);
+    assert_eq!(backend.agent().knowledge(), &knowledge);
+    assert_eq!(backend.agent().trajectory(), &trajectory);
 }
 
 #[test]
@@ -708,16 +674,14 @@ fn sqlite_session_store_deduplicates_components_and_records_prompt_provenance() 
     drop(backend);
 
     let connection = Connection::open(store).unwrap();
-    let domains = object_kind_count(&connection, "ansi.action_contract");
+    let domains = object_kind_count(&connection, "ansi.action_domain");
     let tools = object_kind_count(&connection, "ansi.model_tool_definition");
     let requests = object_kind_count(&connection, "ansi.model_request");
     let request_options = object_kind_count(&connection, "ansi.model_request_options");
     let journal_events = object_kind_count(&connection, "ansi.agent_session_event");
-    let legacy_deltas = object_kind_count(&connection, "ansi.agent_delta");
-    let legacy_checkpoints = object_kind_count(&connection, "ansi.agent_checkpoint");
-    let v2_events = connection
+    let session_events = connection
         .query_row(
-            "SELECT COUNT(*) FROM objects WHERE kind = 'ansi.session_event' AND schema = 'ansi.session_event.v2'",
+            "SELECT COUNT(*) FROM objects WHERE kind = 'ansi.session_event' AND schema = 'ansi.session_event.v1'",
             [],
             |row| row.get::<_, i64>(0),
         )
@@ -735,9 +699,7 @@ fn sqlite_session_store_deduplicates_components_and_records_prompt_provenance() 
     assert_eq!(request_options, 1);
     assert_eq!(responses, 2);
     assert!(journal_events > 0);
-    assert_eq!(v2_events, 2);
-    assert_eq!(legacy_deltas, 0);
-    assert_eq!(legacy_checkpoints, 0);
+    assert_eq!(session_events, 2);
 }
 
 #[test]
@@ -856,86 +818,6 @@ fn session_store_rejects_corrupt_reachable_objects() {
         .err()
         .unwrap();
     assert!(error.to_string().contains("corrupt"));
-}
-
-#[test]
-fn version_two_cbor_store_is_imported_with_a_backup() {
-    #[derive(Serialize)]
-    struct LegacyStore {
-        version: u32,
-        log: LegacyLog,
-    }
-
-    #[derive(Serialize)]
-    struct LegacyLog {
-        events: Vec<LegacyEvent>,
-        branches: std::collections::BTreeMap<String, Option<u64>>,
-        active_branch: String,
-    }
-
-    #[derive(Serialize)]
-    struct LegacyEvent {
-        id: u64,
-        parent: Option<u64>,
-        turn: Option<u64>,
-        input: LegacyInput,
-        output: Vec<ReplOutput>,
-        agent_delta: CodingAgentDelta,
-        checkpoint: Option<CodingAgentSnapshot>,
-    }
-
-    #[derive(Serialize)]
-    enum LegacyInput {
-        Text(String),
-    }
-
-    let root = TempDir::new().unwrap();
-    let store = root.path().join("state/legacy.cbor");
-    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
-    let mut source = agent(
-        root.path(),
-        ScriptedModel::new(vec![AssistantMessage::text("remembered")]),
-    );
-    let cursor = source.cursor();
-    source.submit_user("remember this").unwrap();
-    source.step().unwrap();
-    let delta = source.delta_since(&cursor).unwrap();
-    let checkpoint = source.snapshot();
-    let legacy = LegacyStore {
-        version: 2,
-        log: LegacyLog {
-            events: vec![LegacyEvent {
-                id: 1,
-                parent: None,
-                turn: Some(1),
-                input: LegacyInput::Text("remember this".to_owned()),
-                output: vec![ReplOutput::AssistantText("remembered".to_owned())],
-                agent_delta: delta,
-                checkpoint: Some(checkpoint),
-            }],
-            branches: std::collections::BTreeMap::from([("main".to_owned(), Some(1))]),
-            active_branch: "main".to_owned(),
-        },
-    };
-    std::fs::write(&store, serde_cbor::to_vec(&legacy).unwrap()).unwrap();
-
-    let initial = agent(root.path(), ScriptedModel::new(Vec::new()));
-    let backend = AnsiAgentBackend::new(initial, NonZeroUsize::new(10).unwrap())
-        .with_session_store(&store)
-        .unwrap();
-    assert_eq!(backend.next_turn(), 2);
-    assert_eq!(backend.agent().conversation().messages().len(), 2);
-    assert!(root.path().join("state/legacy.cbor.v2.cbor").exists());
-    let bytes = std::fs::read(store).unwrap();
-    assert!(bytes.starts_with(b"SQLite format 3\0"));
-
-    drop(backend);
-    let resumed = agent(root.path(), ScriptedModel::new(Vec::new()));
-    let reopened = AnsiAgentBackend::new(resumed, NonZeroUsize::new(10).unwrap())
-        .with_session_store(root.path().join("state/legacy.cbor"))
-        .unwrap();
-    assert_eq!(reopened.next_turn(), 2);
-    assert_eq!(reopened.agent().conversation().messages().len(), 2);
 }
 
 #[test]
