@@ -386,6 +386,55 @@ fn elapsed_running_updates_arrive_while_bash_is_blocked() {
 }
 
 #[test]
+fn file_read_has_a_running_activity_boundary() {
+    let root = TempDir::new().unwrap();
+    std::fs::write(root.path().join("input.txt"), "contents").unwrap();
+    let model = ScriptedModel::new(vec![
+        AssistantMessage::new(
+            "",
+            vec![ToolCall::new("call_1", "read", r#"{"path":"input.txt"}"#)],
+        ),
+        AssistantMessage::text("Done."),
+    ]);
+    let mut backend = backend(&root, model);
+    let mut output = Vec::new();
+
+    backend
+        .submit(ReplInput::Text("read it".to_owned()), &mut |event| {
+            output.push(event)
+        })
+        .unwrap();
+
+    let mut saw_status = false;
+    let mut saw_start = false;
+    let mut saw_finished = false;
+    for event in &output {
+        if let ReplOutput::Status(status) = event
+            && status.starts_with("reading ")
+        {
+            saw_status = true;
+        }
+        if let ReplOutput::Activity(ReplActivity {
+            kind: ActivityKind::Running,
+            elapsed_millis: 0,
+        }) = event
+        {
+            saw_start = true;
+        }
+        if let ReplOutput::ActivityFinished(ReplActivity {
+            kind: ActivityKind::Running,
+            elapsed_millis: _elapsed_millis,
+        }) = event
+        {
+            saw_finished = true;
+        }
+    }
+    assert!(saw_status);
+    assert!(saw_start);
+    assert!(saw_finished);
+}
+
+#[test]
 fn failed_output_is_compact_but_remains_available_for_inspection() {
     let root = TempDir::new().unwrap();
     let model = ScriptedModel::new(Vec::new());

@@ -270,6 +270,16 @@ pub enum CodingAgentEvent {
     Observation(crate::semantic::observation::Observation),
     /// Reports a custom capability immediately before it is executed.
     CapabilityStarted(CapabilityInvocation),
+    /// Reports the outcome of the custom capability currently executing.
+    CapabilityFinished {
+        /// Carries the stable capability error category when execution failed.
+        error: Option<CapabilityErrorCode>,
+    },
+    /// Reports that the canonical action currently executing failed without an observation.
+    ExecutionFailed {
+        /// Carries the executor diagnostic retained by the interactive transcript.
+        error: String,
+    },
     /// Reports a recoverable failed model attempt.
     ModelRetry {
         /// Stores the failed attempt number.

@@ -101,25 +101,26 @@ where
                         let observation = match self.tools.execute_action(action.clone()) {
                             Ok(observation) => observation,
                             Err(error) => {
+                                let error = error.to_string();
                                 if let Some((id, _retry_policy)) = &effect {
                                     let failed =
                                         SessionEvent::EffectRecorded(EffectEvent::Failed {
                                             id: id.clone(),
-                                            error: error.to_string(),
+                                            error: error.clone(),
                                         });
                                     if let Err(checkpoint) = self.checkpoint_effect(failed, sink) {
                                         return checkpoint;
                                     }
                                 }
+                                sink.emit(CodingAgentEvent::ExecutionFailed {
+                                    error: error.clone(),
+                                });
                                 self.turn_executions.push(ActionExecutionTrace {
                                     tool_call_id: call.id().to_owned(),
                                     action,
                                     observations: Vec::new(),
                                 });
-                                return ModelVisibleResult::error(
-                                    ModelResultErrorCode::Io,
-                                    error.to_string(),
-                                );
+                                return ModelVisibleResult::error(ModelResultErrorCode::Io, error);
                             }
                         };
                         self.session
@@ -177,6 +178,7 @@ where
                             return error;
                         }
                         let outcome = self.tools.execute_capability(invocation);
+                        let error = outcome.error_code();
                         let terminal = if outcome.is_error() {
                             EffectEvent::Failed {
                                 id,
@@ -193,6 +195,7 @@ where
                         {
                             return error;
                         }
+                        sink.emit(CodingAgentEvent::CapabilityFinished { error });
                         self.surface.encode_result(binding_index, outcome)
                     }
                     Err(error) => ModelVisibleResult::error(

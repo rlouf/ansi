@@ -195,7 +195,7 @@ pub struct ReplRenderer<W> {
     stream_at_line_start: bool,
     output_started: bool,
     output_kind: Option<OutputKind>,
-    activity_open: bool,
+    transient_rows: usize,
 }
 
 impl<W: Write> ReplRenderer<W> {
@@ -220,7 +220,7 @@ impl<W: Write> ReplRenderer<W> {
             stream_at_line_start: true,
             output_started: false,
             output_kind: None,
-            activity_open: false,
+            transient_rows: 0,
         }
     }
 
@@ -257,7 +257,7 @@ impl<W: Write> ReplRenderer<W> {
             | ReplOutput::Notice(_)
             | ReplOutput::Error(_) => {}
         }
-        let replaces_activity = self.activity_open;
+        let replaces_activity = self.transient_rows != 0;
         self.clear_activity()?;
         let output_kind = match output {
             ReplOutput::AssistantText(_) | ReplOutput::AssistantDelta(_) => OutputKind::Assistant,
@@ -318,19 +318,44 @@ impl<W: Write> ReplRenderer<W> {
         self.writer.flush()
     }
 
-    pub(crate) fn render_transient(&mut self, text: &str) -> io::Result<()> {
+    pub(crate) fn render_transient_stack(&mut self, lines: &[String]) -> io::Result<()> {
+        self.render_transient_stack_with_kind(lines, ActivityKind::Running)
+    }
+
+    fn render_transient_stack_with_kind(
+        &mut self,
+        lines: &[String],
+        kind: ActivityKind,
+    ) -> io::Result<()> {
         if self.style == OutputStyle::Plain {
             return Ok(());
         }
         self.finish_stream()?;
-        if !self.activity_open {
-            self.begin_activity(ActivityKind::Running)?;
+        if self.transient_rows == 0 && !lines.is_empty() {
+            self.begin_activity(kind)?;
+        }
+        let replacing = self.transient_rows != 0;
+        self.clear_activity()?;
+        if lines.is_empty() {
+            return self.writer.flush();
         }
         let indentation = self.indentation();
-        let width = self.command_columns().saturating_sub(indentation.len());
-        let text = command_preview(text, width);
-        write!(self.writer, "\r\x1b[2K\x1b[2m{indentation}{text}\x1b[0m")?;
-        self.activity_open = true;
+        let width = self
+            .command_columns()
+            .saturating_sub(indentation.len())
+            .saturating_sub(1);
+        for (index, line) in lines.iter().enumerate() {
+            if index != 0 {
+                self.writer.write_all(b"\r\n")?;
+            }
+            let line = command_preview(line, width);
+            if index == 0 && replacing {
+                write!(self.writer, "\x1b[2m{indentation}{line}\x1b[0m")?;
+            } else {
+                write!(self.writer, "\r\x1b[2K\x1b[2m{indentation}{line}\x1b[0m")?;
+            }
+        }
+        self.transient_rows = lines.len();
         self.writer.flush()
     }
 
@@ -410,40 +435,31 @@ impl<W: Write> ReplRenderer<W> {
     }
 
     fn render_activity(&mut self, activity: ReplActivity) -> io::Result<()> {
-        if self.style == OutputStyle::Plain {
-            return Ok(());
-        }
-        self.finish_stream()?;
-        if !self.activity_open {
-            self.begin_activity(activity.kind)?;
-        }
         self.draw_activity(activity)
     }
 
     fn finish_activity(&mut self, activity: ReplActivity) -> io::Result<()> {
-        if self.style == OutputStyle::Plain || !self.activity_open {
+        if self.style == OutputStyle::Plain || self.transient_rows == 0 {
             return Ok(());
         }
         self.draw_activity(activity)
     }
 
     fn draw_activity(&mut self, activity: ReplActivity) -> io::Result<()> {
-        let indentation = self.indentation();
-        write!(
-            self.writer,
-            "\r\x1b[2K\x1b[2m{indentation}{}\x1b[0m",
-            activity.rendered()
-        )?;
-        self.activity_open = true;
-        self.writer.flush()
+        self.render_transient_stack_with_kind(&[activity.rendered()], activity.kind)
     }
 
     fn clear_activity(&mut self) -> io::Result<()> {
-        if !self.activity_open {
+        if self.transient_rows == 0 {
             return Ok(());
         }
-        self.writer.write_all(b"\r\x1b[2K")?;
-        self.activity_open = false;
+        for row in 0..self.transient_rows {
+            self.writer.write_all(b"\r\x1b[2K")?;
+            if row + 1 != self.transient_rows {
+                self.writer.write_all(b"\x1b[1A")?;
+            }
+        }
+        self.transient_rows = 0;
         Ok(())
     }
 
@@ -632,7 +648,84 @@ fn take_suffix(text: &str, width: usize) -> String {
 mod tests {
     use unicode_width::UnicodeWidthStr as _;
 
-    use super::command_preview;
+    use super::{OutputStyle, ReplOutput, ReplRenderer, command_preview};
+
+    #[test]
+    fn multiline_transient_stack_redraws_and_clears_every_row() {
+        let mut renderer = ReplRenderer::new(Vec::new(), 12, OutputStyle::Ansi);
+        renderer
+            .render_transient_stack(&[
+                String::from("✓ read src/parser.rs"),
+                String::from("◌ thinking"),
+            ])
+            .unwrap();
+        renderer
+            .render_transient_stack(&[
+                String::from("✓ read src/parser.rs"),
+                String::from("✓ searched for parse_error"),
+                String::from("◌ editing src/parser.rs"),
+            ])
+            .unwrap();
+        renderer
+            .render(&ReplOutput::AssistantDelta(String::from("Done.")))
+            .unwrap();
+
+        let output = String::from_utf8(renderer.into_inner().unwrap()).unwrap();
+        assert_eq!(
+            output,
+            concat!(
+                "\n",
+                "\r\x1b[2K\x1b[2m   ✓ read src/parser.rs\x1b[0m",
+                "\r\n\r\x1b[2K\x1b[2m   ◌ thinking\x1b[0m",
+                "\r\x1b[2K\x1b[1A\r\x1b[2K",
+                "\x1b[2m   ✓ read src/parser.rs\x1b[0m",
+                "\r\n\r\x1b[2K\x1b[2m   ✓ searched for parse_error\x1b[0m",
+                "\r\n\r\x1b[2K\x1b[2m   ◌ editing src/parser.rs\x1b[0m",
+                "\r\x1b[2K\x1b[1A\r\x1b[2K\x1b[1A\r\x1b[2K",
+                "   Done.\n",
+            )
+        );
+    }
+
+    #[test]
+    fn plain_multiline_transient_stack_is_silent() {
+        let mut renderer = ReplRenderer::new(Vec::new(), 12, OutputStyle::Plain);
+        renderer
+            .render_transient_stack(&[
+                String::from("✓ read src/parser.rs"),
+                String::from("◌ thinking"),
+            ])
+            .unwrap();
+
+        assert_eq!(renderer.into_inner().unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn multiline_transient_stack_shrinks_before_durable_output() {
+        let mut renderer = ReplRenderer::new(Vec::new(), 12, OutputStyle::Ansi);
+        renderer
+            .render_transient_stack(&[
+                String::from("✓ read one"),
+                String::from("✓ read two"),
+                String::from("✓ read three"),
+                String::from("◌ thinking"),
+            ])
+            .unwrap();
+        renderer
+            .render_transient_stack(&[String::from("✓ read three"), String::from("◌ thinking")])
+            .unwrap();
+        renderer
+            .render(&ReplOutput::AssistantDelta(String::from("Done.")))
+            .unwrap();
+
+        let output = String::from_utf8(renderer.into_inner().unwrap()).unwrap();
+        assert!(output.contains(concat!(
+            "\r\x1b[2K\x1b[1A\r\x1b[2K\x1b[1A",
+            "\r\x1b[2K\x1b[1A\r\x1b[2K",
+            "\x1b[2m   ✓ read three\x1b[0m",
+        )));
+        assert!(output.ends_with(concat!("\r\x1b[2K\x1b[1A\r\x1b[2K", "   Done.\n",)));
+    }
 
     #[test]
     fn short_command_preview_is_exact() {

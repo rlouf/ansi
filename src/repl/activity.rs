@@ -10,7 +10,6 @@ use crate::runtime::agent::{
     AgentEnvironment, CodingAgent, CodingAgentError, CodingAgentEvent, CodingAgentEventSink,
 };
 use crate::runtime::session::SessionEvent;
-use crate::semantic::action::Action;
 use crate::semantic::observation::Observation;
 
 use super::backend::{ReplBackendError, emit_recorded};
@@ -84,6 +83,37 @@ impl<'a> BackendAgentEvents<'a> {
         }));
     }
 
+    fn finish_failed_activity(&mut self, error: String) {
+        let activity = self.activity.take();
+        self.emit_output(ReplOutput::Error(error));
+        let Some(activity) = activity else {
+            return;
+        };
+        let elapsed_millis = activity
+            .started
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        self.emit_transient(ReplOutput::ActivityFinished(ReplActivity {
+            kind: activity.kind,
+            elapsed_millis,
+        }));
+    }
+
+    fn discard_activity(&mut self) {
+        self.activity = None;
+    }
+
+    fn finish_remaining_activity(&mut self) {
+        let Some(activity) = &self.activity else {
+            return;
+        };
+        match activity.kind {
+            ActivityKind::Thinking { attempt: _attempt } => self.finish_activity(),
+            ActivityKind::Running => self.discard_activity(),
+        }
+    }
+
     fn finish_model_activity(&mut self, attempt: usize, elapsed_millis: u64) {
         let Some(activity) = self.activity.take() else {
             return;
@@ -137,40 +167,35 @@ impl<'a> BackendAgentEvents<'a> {
             }
             CodingAgentEvent::ActionStarted(action) => {
                 self.finish_activity();
-                let running = match &action {
-                    Action::Bash(_bash) => true,
-                    Action::Read(_read) => false,
-                    Action::Write(_write) => false,
-                    Action::Edit(_edit) => false,
-                    Action::Glob(_glob) => false,
-                    Action::Search(_search) => false,
-                };
                 if let Some(output) = render_action(&action, &self.paths) {
                     self.emit_output(output);
                 }
-                if running {
-                    self.start_activity(ActivityKind::Running);
-                }
+                self.start_activity(ActivityKind::Running);
             }
-            CodingAgentEvent::Observation(observation) => {
-                self.finish_activity();
-                match observation {
-                    Observation::FileWritten(_) | Observation::EditApplied(_) => {
-                        self.deferred.push(observation);
-                    }
-                    Observation::WorkspaceObserved(_)
-                    | Observation::FileRead(_)
-                    | Observation::FilesFound(_)
-                    | Observation::SearchCompleted(_)
-                    | Observation::CommandFinished(_)
-                    | Observation::StaleAction(_)
-                    | Observation::ActionRejected(_) => {
-                        if let Some(output) = render_observation(&observation, &self.paths) {
-                            self.emit_output(output);
-                        }
+            CodingAgentEvent::Observation(observation) => match observation {
+                Observation::StaleAction(_) | Observation::ActionRejected(_) => {
+                    let Some(ReplOutput::Error(error)) =
+                        render_observation(&observation, &self.paths)
+                    else {
+                        unreachable!("failed observations render as errors")
+                    };
+                    self.finish_failed_activity(error);
+                }
+                Observation::FileWritten(_) | Observation::EditApplied(_) => {
+                    self.finish_activity();
+                    self.deferred.push(observation);
+                }
+                Observation::WorkspaceObserved(_)
+                | Observation::FileRead(_)
+                | Observation::FilesFound(_)
+                | Observation::SearchCompleted(_)
+                | Observation::CommandFinished(_) => {
+                    self.finish_activity();
+                    if let Some(output) = render_observation(&observation, &self.paths) {
+                        self.emit_output(output);
                     }
                 }
-            }
+            },
             CodingAgentEvent::CapabilityStarted(invocation) => {
                 self.finish_activity();
                 self.emit_output(ReplOutput::Status(format!(
@@ -178,6 +203,15 @@ impl<'a> BackendAgentEvents<'a> {
                     invocation.capability_id().as_str()
                 )));
                 self.start_activity(ActivityKind::Running);
+            }
+            CodingAgentEvent::CapabilityFinished { error } => match error {
+                Some(error) => {
+                    self.finish_failed_activity(format!("capability failed ({error:?})"));
+                }
+                None => self.finish_activity(),
+            },
+            CodingAgentEvent::ExecutionFailed { error } => {
+                self.finish_failed_activity(error);
             }
             CodingAgentEvent::ModelRetry { attempt, error } => {
                 self.finish_activity();
@@ -282,10 +316,100 @@ where
             })?
             .map_err(ReplBackendError::Agent)
     });
-    events.finish_activity();
+    events.finish_remaining_activity();
     AgentRun {
         result,
         streamed: events.streamed,
         deferred: events.deferred,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::capability::{CapabilityErrorCode, CapabilityId, CapabilityInvocation};
+
+    use super::*;
+
+    #[test]
+    fn successful_capability_completion_finishes_its_running_activity() {
+        let mut emitted = Vec::new();
+        let mut output = Vec::new();
+        {
+            let mut emit = |event| emitted.push(event);
+            let mut events = BackendAgentEvents::new(&mut emit, &mut output, FilePaths::new());
+            events.handle(CodingAgentEvent::CapabilityStarted(
+                CapabilityInvocation::new(
+                    CapabilityId::new("project.lookup_ticket"),
+                    serde_json::json!({}),
+                ),
+            ));
+            events.handle(CodingAgentEvent::CapabilityFinished { error: None });
+        }
+
+        let finished = emitted.iter().any(|event| {
+            matches!(
+                event,
+                ReplOutput::ActivityFinished(ReplActivity {
+                    kind: ActivityKind::Running,
+                    elapsed_millis: _elapsed_millis,
+                })
+            )
+        });
+        assert!(finished);
+        assert_eq!(
+            output,
+            vec![ReplOutput::Status(String::from(
+                "using capability project.lookup_ticket"
+            ))]
+        );
+    }
+
+    #[test]
+    fn failed_capability_completion_keeps_durable_evidence() {
+        let mut emitted = Vec::new();
+        let mut output = Vec::new();
+        {
+            let mut emit = |event| emitted.push(event);
+            let mut events = BackendAgentEvents::new(&mut emit, &mut output, FilePaths::new());
+            events.handle(CodingAgentEvent::CapabilityStarted(
+                CapabilityInvocation::new(
+                    CapabilityId::new("project.lookup_ticket"),
+                    serde_json::json!({}),
+                ),
+            ));
+            events.handle(CodingAgentEvent::CapabilityFinished {
+                error: Some(CapabilityErrorCode::Io),
+            });
+        }
+
+        assert_eq!(
+            output,
+            vec![
+                ReplOutput::Status(String::from("using capability project.lookup_ticket")),
+                ReplOutput::Error(String::from("capability failed (Io)")),
+            ]
+        );
+        let error = emitted
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    ReplOutput::Error(message) if message == "capability failed (Io)"
+                )
+            })
+            .unwrap();
+        let finished = emitted
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    ReplOutput::ActivityFinished(ReplActivity {
+                        kind: ActivityKind::Running,
+                        elapsed_millis: _elapsed_millis,
+                    })
+                )
+            })
+            .unwrap();
+        assert!(error < finished);
     }
 }

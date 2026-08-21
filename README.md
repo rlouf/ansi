@@ -162,21 +162,23 @@ Chat Completions SSE endpoints. Codex response items, including encrypted
 reasoning state, are retained in durable conversation history and replayed
 verbatim on later turns.
 
-In an interactive terminal, agent activity occupies one redrawable status line.
-Successful reads, searches, edits, and commands collapse into a turn summary
-after the streamed answer:
+In an interactive terminal, agent activity occupies a transient stack of at
+most five rows. Completed reads, searches, edits, commands, and custom
+capabilities remain above the current activity; older entries collapse into an
+earlier-action count. Durations appear after one second. The stack disappears
+when assistant text starts streaming, leaving the answer and a turn summary:
 
 ```text
 Fixed escaped delimiters and added regression coverage.
 
-✓ 9 steps · 2 files edited · 3 commands passed · 23s
+✓ 9 steps · 2 files edited · 3 commands passed · 23s · %show 12 for details
 ```
 
 Failed commands, rejected actions, cancellations, and runtime errors remain
-visible. `%show N` replays the complete recorded trace, while `%output N`
-displays exact captured stdout and stderr. Raw non-terminal output and `--json`
-retain their detailed event behavior. Human `!` commands inherit the terminal
-and display their own output live.
+visible. The summary points to `%show N`, which replays the complete recorded
+trace; `%output N` displays exact captured stdout and stderr. Raw non-terminal
+output and `--json` retain their detailed event behavior. Human `!` commands
+inherit the terminal and display their own output live.
 
 ## Run an isolated one-shot task
 
