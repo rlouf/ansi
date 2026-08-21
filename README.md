@@ -114,15 +114,29 @@ Forks branch agent context but deliberately share the live workspace. The REPL
 states that explicitly when forking or switching. An isolated coding fork will
 require a separate Git-worktree feature.
 
-Named sessions persist by default in `$HOME/.ansi/sessions.sqlite`. Each ansi
-invocation starts a new session unless `--session SESSION_ID` selects an
-existing one. Use `%sessions` to see session IDs and `%switch` to select another
-session interactively. The shared database namespaces journals by canonical
-workspace identity, so a session from one repository cannot be resumed in
-another. Fresh sessions are allocated in memory without opening the journal;
-an invocation that exits without recording an event leaves no stored session.
-Historical context is reconstructed only when a session is explicitly resumed
-or selected.
+Sessions persist by default in `$HOME/.ansi/sessions.sqlite`. Each ansi
+invocation starts fresh unless `--continue` resumes the most recently updated
+session or `--resume SESSION` selects one by full ID, short ID, or name. Omit
+the `--resume` value in a terminal to choose from an interactive list.
+
+```bash
+ansi --name auth-fix "Investigate the login regression"
+ansi --continue
+ansi --resume auth-fix
+ansi sessions
+ansi sessions rename auth-fix login-regression
+```
+
+`ansi sessions` shows recency, names, and the first prompt as a preview without
+entering the REPL. Names are unique within a workspace and do not replace the
+stable session ID. Use `%sessions` and `%switch NAME_OR_ID` for the same
+discovery and selection workflow interactively.
+
+The shared database namespaces journals by canonical workspace identity, so a
+session from one repository cannot be resumed in another. Fresh sessions are
+allocated in memory without opening the journal; an invocation that exits
+without recording an event leaves no stored session. Historical context is
+reconstructed only when a session is explicitly resumed or selected.
 
 Use another SQLite file when sessions need an explicit location:
 
@@ -131,7 +145,7 @@ ansi --session-store /path/to/private/ansi-sessions.sqlite
 ```
 
 Pass `--ephemeral` to keep every session in memory for one process. It cannot
-be combined with `--session-store` or `--session`.
+be combined with `--session-store`, `--resume`, `--continue`, or `--name`.
 
 The store uses an append-only orchestration journal with atomic branch-head
 pointers. Journal events link independently content-addressed messages, action

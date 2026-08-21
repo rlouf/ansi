@@ -737,7 +737,7 @@ fn empty_fresh_sessions_are_not_persisted() {
     let connection = Connection::open(&store).unwrap();
     let stored = connection
         .query_row(
-            "SELECT COUNT(*) FROM refs WHERE name LIKE '%/session-%'",
+            "SELECT COUNT(*) FROM refs WHERE name LIKE 'session/%/session-%'",
             [],
             |row| row.get::<_, i64>(0),
         )
@@ -765,7 +765,7 @@ fn empty_fresh_sessions_are_not_persisted() {
     let connection = Connection::open(&store).unwrap();
     let stored = connection
         .query_row(
-            "SELECT COUNT(*) FROM refs WHERE name LIKE '%/session-%'",
+            "SELECT COUNT(*) FROM refs WHERE name LIKE 'session/%/session-%'",
             [],
             |row| row.get::<_, i64>(0),
         )
@@ -792,7 +792,7 @@ fn empty_fresh_sessions_are_not_persisted() {
     let connection = Connection::open(&store).unwrap();
     let stored = connection
         .query_row(
-            "SELECT COUNT(*) FROM refs WHERE name LIKE '%/session-%'",
+            "SELECT COUNT(*) FROM refs WHERE name LIKE 'session/%/session-%'",
             [],
             |row| row.get::<_, i64>(0),
         )

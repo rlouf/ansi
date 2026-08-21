@@ -23,7 +23,9 @@ use super::activity::{AgentRun, run_with_agent_events};
 use super::log::{SessionEventId, SessionInput, SessionLog};
 use super::render::*;
 use super::{MagicCommand, ReplInput, ReplOutput, UserShellCommand};
-use crate::store::session::ContentSessionStore;
+use crate::store::session::{
+    ContentSessionStore, SessionSummary, resolve_session, short_session_id,
+};
 
 /// Reports whether the host should continue reading prompts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +149,7 @@ where
     session_factory: Option<Box<SessionFactory<M, T>>>,
     session_store: Option<ContentSessionStore>,
     pending_session_store: Option<PathBuf>,
+    pending_session_name: Option<String>,
 }
 
 impl<M, T> AnsiAgentBackend<M, T>
@@ -168,6 +171,7 @@ where
             session_factory: None,
             session_store: None,
             pending_session_store: None,
+            pending_session_name: None,
         }
     }
 
@@ -195,14 +199,28 @@ where
     /// Configures lazy persistence for a fresh named session.
     #[must_use]
     pub fn with_fresh_session_store(mut self, path: impl Into<PathBuf>) -> Self {
+        self.configure_fresh_session_store(path.into(), None);
+        self
+    }
+
+    pub(crate) fn with_fresh_named_session_store(
+        mut self,
+        path: impl Into<PathBuf>,
+        name: String,
+    ) -> Self {
+        self.configure_fresh_session_store(path.into(), Some(name));
+        self
+    }
+
+    fn configure_fresh_session_store(&mut self, path: PathBuf, name: Option<String>) {
         let session = fresh_session_name();
         self.log = SessionLog::new();
         self.log.branches.clear();
         self.log.branches.insert(session.clone(), None);
         self.log.active_branch = session;
         self.session_store = None;
-        self.pending_session_store = Some(path.into());
-        self
+        self.pending_session_store = Some(path);
+        self.pending_session_name = name;
     }
 
     /// Opens a named session from an explicit SQLite store.
@@ -253,6 +271,7 @@ where
         self.log = log;
         self.session_store = Some(store);
         self.pending_session_store = None;
+        self.pending_session_name = None;
         Ok(self)
     }
 
@@ -278,6 +297,18 @@ where
     #[must_use]
     pub fn session_name(&self) -> &str {
         &self.log.active_branch
+    }
+
+    pub(crate) fn session_display_name(&self) -> &str {
+        if let Some(name) = self.pending_session_name.as_deref() {
+            return name;
+        }
+        let Some(store) = self.session_store.as_ref() else {
+            return &self.log.active_branch;
+        };
+        store
+            .display_name(&self.log.active_branch)
+            .unwrap_or(&self.log.active_branch)
     }
 
     fn text(
@@ -487,7 +518,7 @@ where
     ) -> Result<BackendAction, ReplBackendError> {
         match command {
             MagicCommand::Help => emit(ReplOutput::Notice(
-                "!command (interactive) · !!command (captured) · ! (subshell)\n%help %history %show N %output N %fork N %sessions %switch SESSION %context %diff %quit".to_owned(),
+                "!command (interactive) · !!command (captured) · ! (subshell)\n%help %history %show N %output N %fork N %sessions %switch NAME_OR_ID %context %diff %quit".to_owned(),
             )),
             MagicCommand::History => {
                 let history = self.render_history();
@@ -509,7 +540,7 @@ where
             MagicCommand::Fork(number) => return self.fork(number, emit),
             MagicCommand::Sessions => {
                 self.attach_pending_session_store()?;
-                emit(ReplOutput::Notice(self.render_sessions()));
+                emit(ReplOutput::Notice(self.render_sessions()?));
             }
             MagicCommand::Switch(session) => return self.switch(session, emit),
         }
@@ -606,14 +637,30 @@ where
         Ok(())
     }
 
-    fn render_sessions(&self) -> String {
+    fn render_sessions(&self) -> Result<String, ReplBackendError> {
+        let Some(store) = self.session_store.as_ref() else {
+            return Ok(self.render_branch_names());
+        };
+        let summaries = store.summaries(&self.log)?;
+        let mut rendered = String::new();
+        for summary in summaries {
+            rendered.push_str(&render_session_summary(
+                &summary,
+                summary.id == self.log.active_branch,
+            ));
+            rendered.push('\n');
+        }
+        Ok(rendered.trim_end().to_owned())
+    }
+
+    fn render_branch_names(&self) -> String {
         let mut rendered = String::new();
         for name in self.log.branches.keys() {
+            rendered.push_str(name);
             if name == &self.log.active_branch {
-                rendered.push_str(&format!("{name} (current)\n"));
-            } else {
-                rendered.push_str(&format!("{name}\n"));
+                rendered.push_str(" (current)");
             }
+            rendered.push('\n');
         }
         rendered.trim_end().to_owned()
     }
@@ -685,13 +732,24 @@ where
         emit: &mut dyn FnMut(ReplOutput),
     ) -> Result<BackendAction, ReplBackendError> {
         if session == self.log.active_branch {
-            emit(ReplOutput::Notice(format!("{session} is already current")));
+            emit(ReplOutput::Notice(format!(
+                "{} is already current",
+                self.session_display_name()
+            )));
             return Ok(BackendAction::Continue);
         }
         self.attach_pending_session_store()?;
-        if !self.log.branches.contains_key(&session) {
-            emit(ReplOutput::Error(format!(
-                "session {session} does not exist"
+        let session = match self.resolve_session_selector(&session) {
+            Ok(session) => session,
+            Err(error) => {
+                emit(ReplOutput::Error(error.to_string()));
+                return Ok(BackendAction::Continue);
+            }
+        };
+        if session == self.log.active_branch {
+            emit(ReplOutput::Notice(format!(
+                "{} is already current",
+                self.session_display_name()
             )));
             return Ok(BackendAction::Continue);
         }
@@ -707,10 +765,23 @@ where
         self.agent = agent;
         self.log.active_branch = session.clone();
         emit(ReplOutput::Notice(format!(
-            "switched to {session} · workspace shared"
+            "switched to {} · workspace shared",
+            self.session_display_name()
         )));
         self.persist_sessions()?;
         Ok(BackendAction::SessionChanged(session))
+    }
+
+    fn resolve_session_selector(&self, query: &str) -> Result<String, ReplBackendError> {
+        let Some(store) = self.session_store.as_ref() else {
+            if self.log.branches.contains_key(query) {
+                return Ok(query.to_owned());
+            }
+            return Err(session_error(format!("session {query} does not exist")));
+        };
+        let summaries = store.summaries(&self.log)?;
+        let summary = resolve_session(&summaries, query)?;
+        Ok(summary.id.clone())
     }
 
     fn load_full_session_log(&mut self, active_branch: String) -> Result<(), ReplBackendError> {
@@ -736,8 +807,12 @@ where
             ),
         })?;
         let session = self.log.active_branch.clone();
-        let (store, log) =
-            ContentSessionStore::open_fresh(path, self.agent.workspace_root(), &session)?;
+        let (store, log) = ContentSessionStore::open_fresh_named(
+            path,
+            self.agent.workspace_root(),
+            &session,
+            self.pending_session_name.as_deref(),
+        )?;
         self.log = log;
         self.session_store = Some(store);
         self.pending_session_store = None;
@@ -835,6 +910,21 @@ fn fresh_session_name() -> String {
     let identity = format!("{nanos}:{}:{nonce}", std::process::id());
     let address = blake3::hash(identity.as_bytes()).to_hex();
     format!("session-{}", &address[..16])
+}
+
+fn render_session_summary(summary: &SessionSummary, current: bool) -> String {
+    let mut rendered = match &summary.name {
+        Some(name) => format!("{name} ({})", short_session_id(&summary.id)),
+        None => summary.id.clone(),
+    };
+    if current {
+        rendered.push_str(" (current)");
+    }
+    if let Some(preview) = &summary.preview {
+        rendered.push_str(" — ");
+        rendered.push_str(preview);
+    }
+    rendered
 }
 
 fn session_error(message: impl Into<String>) -> ReplBackendError {

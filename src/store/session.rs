@@ -1,8 +1,10 @@
 //! Persists the REPL event graph through content-addressed SQLite objects.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use chrono::Utc;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -30,6 +32,8 @@ const ROOT_KIND: &str = "ansi.session_root";
 const ROOT_SCHEMA: &str = "ansi.session_root.v2";
 const EVENT_KIND: &str = "ansi.session_event";
 const EVENT_SCHEMA: &str = "ansi.session_event.v1";
+const METADATA_KIND: &str = "ansi.session_metadata";
+const METADATA_SCHEMA: &str = "ansi.session_metadata.v1";
 const JOURNAL_EVENT_KIND: &str = "ansi.agent_session_event";
 const JOURNAL_EVENT_SCHEMA: &str = "ansi.agent_session_event.v1";
 
@@ -40,7 +44,32 @@ pub(crate) struct ContentSessionStore {
     event_ids: Vec<ObjectId>,
     conversations: Vec<Vec<ObjectId>>,
     heads: BTreeMap<String, ObjectId>,
+    metadata: BTreeMap<String, SessionMetadata>,
+    metadata_heads: BTreeMap<String, ObjectId>,
     fully_loaded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionSummary {
+    pub(crate) id: String,
+    pub(crate) name: Option<String>,
+    pub(crate) preview: Option<String>,
+    pub(crate) updated_at_millis: Option<i64>,
+    pub(crate) last_event: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionMetadata {
+    session_id: String,
+    name: Option<String>,
+    preview: Option<String>,
+    created_at_millis: i64,
+    updated_at_millis: i64,
+}
+
+struct SessionMetadataCatalog {
+    entries: BTreeMap<String, SessionMetadata>,
+    heads: BTreeMap<String, ObjectId>,
 }
 
 #[derive(Clone, Copy)]
@@ -52,7 +81,7 @@ enum SessionLoad {
 #[derive(Clone, Copy)]
 enum SessionSelection<'a> {
     Active,
-    Fresh(&'a str),
+    Fresh { id: &'a str, name: Option<&'a str> },
     Named(&'a str),
 }
 
@@ -62,6 +91,7 @@ struct SessionNamespace {
     active_branch_setting: String,
     event_index: String,
     branch_prefix: String,
+    metadata_prefix: String,
 }
 
 impl SessionNamespace {
@@ -77,6 +107,7 @@ impl SessionNamespace {
             active_branch_setting: format!("{prefix}.active_branch"),
             event_index: format!("{prefix}.events"),
             branch_prefix: format!("session/{identity}/"),
+            metadata_prefix: format!("session-metadata/{identity}/"),
         }
     }
 }
@@ -174,16 +205,17 @@ impl ContentSessionStore {
         )
     }
 
-    pub(crate) fn open_fresh(
+    pub(crate) fn open_fresh_named(
         path: &Path,
         workspace_root: &Path,
         session: &str,
+        name: Option<&str>,
     ) -> Result<(Self, SessionLog), ReplBackendError> {
         Self::open_with(
             path,
             workspace_root,
             SessionLoad::Catalog,
-            SessionSelection::Fresh(session),
+            SessionSelection::Fresh { id: session, name },
         )
     }
 
@@ -208,16 +240,7 @@ impl ContentSessionStore {
     ) -> Result<(Self, SessionLog), ReplBackendError> {
         let mut store = ContentStore::open(path).map_err(session_store_error)?;
         let namespace = SessionNamespace::new(workspace_root);
-        let version = store.setting(FORMAT_SETTING).map_err(session_store_error)?;
-        match version.as_deref() {
-            None => {}
-            Some(FORMAT_VERSION) => {}
-            Some(version) => {
-                return Err(session_error(format!(
-                    "unsupported SQLite session-store version {version}; expected {FORMAT_VERSION}"
-                )));
-            }
-        };
+        validate_store_version(&store)?;
         let root = store
             .setting(&namespace.root_setting)
             .map_err(session_store_error)?;
@@ -228,7 +251,7 @@ impl ContentSessionStore {
                     "session {session} does not exist in this workspace"
                 )));
             }
-            (None, SessionSelection::Active | SessionSelection::Fresh(_)) => {
+            (None, SessionSelection::Active | SessionSelection::Fresh { id: _, name: _ }) => {
                 initialize_scope(&mut store, &namespace)?
             }
         };
@@ -250,7 +273,7 @@ impl ContentSessionStore {
                 .setting(&namespace.active_branch_setting)
                 .map_err(session_store_error)?
                 .unwrap_or_else(|| "main".to_owned()),
-            SessionSelection::Fresh(session) => session.to_owned(),
+            SessionSelection::Fresh { id, name: _ } => id.to_owned(),
             SessionSelection::Named(session) => {
                 if !heads.contains_key(session) {
                     return Err(session_error(format!(
@@ -274,14 +297,39 @@ impl ContentSessionStore {
             SessionSelection::Active if branches.is_empty() => {
                 branches.insert(active_branch.clone(), None);
             }
-            SessionSelection::Fresh(_session)
+            SessionSelection::Fresh { id: _, name: _ }
                 if branches.insert(active_branch.clone(), None).is_some() =>
             {
                 return Err(session_error(format!(
                     "generated session id {active_branch} already exists"
                 )));
             }
-            SessionSelection::Active | SessionSelection::Fresh(_) | SessionSelection::Named(_) => {}
+            SessionSelection::Active
+            | SessionSelection::Fresh { id: _, name: _ }
+            | SessionSelection::Named(_) => {}
+        }
+        let metadata_catalog = load_metadata(&store, &namespace)?;
+        let mut metadata = metadata_catalog.entries;
+        let metadata_heads = metadata_catalog.heads;
+        match selection {
+            SessionSelection::Fresh { id, name } => {
+                if let Some(name) = name {
+                    ensure_unique_session_name(&metadata, name, None)?;
+                }
+                let name = name.map(str::to_owned);
+                let now = Utc::now().timestamp_millis();
+                metadata.insert(
+                    id.to_owned(),
+                    SessionMetadata {
+                        session_id: id.to_owned(),
+                        name,
+                        preview: None,
+                        created_at_millis: now,
+                        updated_at_millis: now,
+                    },
+                );
+            }
+            SessionSelection::Active | SessionSelection::Named(_) => {}
         }
         let log = SessionLog {
             events,
@@ -301,6 +349,8 @@ impl ContentSessionStore {
                 event_ids,
                 conversations,
                 heads,
+                metadata,
+                metadata_heads,
                 fully_loaded: match load {
                     SessionLoad::Full => true,
                     SessionLoad::Catalog => false,
@@ -312,6 +362,50 @@ impl ContentSessionStore {
 
     pub(crate) const fn fully_loaded(&self) -> bool {
         self.fully_loaded
+    }
+
+    pub(crate) fn display_name(&self, session: &str) -> Option<&str> {
+        let metadata = self.metadata.get(session)?;
+        metadata.name.as_deref()
+    }
+
+    pub(crate) fn summaries(
+        &self,
+        log: &SessionLog,
+    ) -> Result<Vec<SessionSummary>, ReplBackendError> {
+        let mut summaries = build_session_summaries(
+            &self.store,
+            &self.root,
+            &self.event_ids,
+            &self.heads,
+            &self.metadata,
+        )?;
+        for (id, head) in &log.branches {
+            let mut found = false;
+            for summary in &summaries {
+                if &summary.id == id {
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                continue;
+            }
+            let metadata = self.metadata.get(id);
+            let (name, preview, updated_at_millis) = session_metadata_fields(metadata);
+            summaries.push(SessionSummary {
+                id: id.clone(),
+                name,
+                preview,
+                updated_at_millis,
+                last_event: match head {
+                    Some(head) => session_event_position(*head),
+                    None => None,
+                },
+            });
+        }
+        sort_session_summaries(&mut summaries);
+        Ok(summaries)
     }
 
     pub(crate) fn load_full_log(
@@ -354,6 +448,15 @@ impl ContentSessionStore {
         }
         let mut event_ids = self.event_ids.clone();
         let mut conversations = self.conversations.clone();
+        let mut metadata = self.metadata.clone();
+        let has_new_events = log.events.len() > persisted_events;
+        if has_new_events {
+            update_session_metadata(
+                &mut metadata,
+                &log.active_branch,
+                &log.events[persisted_events..],
+            );
+        }
         let transaction = self.store.transaction().map_err(session_store_error)?;
         for event in &log.events[persisted_events..] {
             let parent = parent_object_id(event.parent, &event_ids, &self.root)?;
@@ -436,6 +539,30 @@ impl ContentSessionStore {
             }
             heads.insert(name.clone(), head);
         }
+        let mut metadata_heads = self.metadata_heads.clone();
+        if has_new_events {
+            let Some(session_metadata) = metadata.get(&log.active_branch) else {
+                return Err(session_error("active session metadata is missing"));
+            };
+            let metadata_id = put_typed(
+                &transaction,
+                METADATA_KIND,
+                METADATA_SCHEMA,
+                session_metadata,
+                Vec::new(),
+            )?;
+            let expected = self.metadata_heads.get(&log.active_branch);
+            if expected != Some(&metadata_id) {
+                transaction
+                    .move_ref(
+                        &format!("{}{}", self.namespace.metadata_prefix, log.active_branch),
+                        expected,
+                        &metadata_id,
+                    )
+                    .map_err(session_store_error)?;
+            }
+            metadata_heads.insert(log.active_branch.clone(), metadata_id);
+        }
         let mut position = self.event_ids.len();
         for event_id in &event_ids[self.event_ids.len()..] {
             transaction
@@ -450,8 +577,384 @@ impl ContentSessionStore {
         self.event_ids = event_ids;
         self.conversations = conversations;
         self.heads = heads;
+        self.metadata = metadata;
+        self.metadata_heads = metadata_heads;
         Ok(())
     }
+}
+
+pub(crate) fn list_sessions(
+    path: &Path,
+    workspace_root: &Path,
+) -> Result<Vec<SessionSummary>, ReplBackendError> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let store = ContentStore::open(path).map_err(session_store_error)?;
+    validate_store_version(&store)?;
+    let namespace = SessionNamespace::new(workspace_root);
+    let root = store
+        .setting(&namespace.root_setting)
+        .map_err(session_store_error)?;
+    let Some(root) = root else {
+        return Ok(Vec::new());
+    };
+    let root = load_root(&store, root)?;
+    let event_ids = store
+        .index(&namespace.event_index)
+        .map_err(session_store_error)?;
+    let heads = load_heads(&store, &namespace)?;
+    let metadata = load_metadata(&store, &namespace)?.entries;
+    build_session_summaries(&store, &root, &event_ids, &heads, &metadata)
+}
+
+pub(crate) fn rename_session(
+    path: &Path,
+    workspace_root: &Path,
+    session: &str,
+    name: &str,
+) -> Result<(), ReplBackendError> {
+    validate_session_name(name)?;
+    if !path.exists() {
+        return Err(session_error(format!(
+            "session {session} does not exist in this workspace"
+        )));
+    }
+    let mut store = ContentStore::open(path).map_err(session_store_error)?;
+    validate_store_version(&store)?;
+    let namespace = SessionNamespace::new(workspace_root);
+    let heads = load_heads(&store, &namespace)?;
+    if !heads.contains_key(session) {
+        return Err(session_error(format!(
+            "session {session} does not exist in this workspace"
+        )));
+    }
+    let metadata_catalog = load_metadata(&store, &namespace)?;
+    let mut metadata = metadata_catalog.entries;
+    let metadata_heads = metadata_catalog.heads;
+    ensure_unique_session_name(&metadata, name, Some(session))?;
+    let now = Utc::now().timestamp_millis();
+    let metadata = metadata
+        .entry(session.to_owned())
+        .or_insert(SessionMetadata {
+            session_id: session.to_owned(),
+            name: None,
+            preview: None,
+            created_at_millis: now,
+            updated_at_millis: now,
+        });
+    metadata.name = Some(name.to_owned());
+    let transaction = store.transaction().map_err(session_store_error)?;
+    let metadata_id = put_typed(
+        &transaction,
+        METADATA_KIND,
+        METADATA_SCHEMA,
+        metadata,
+        Vec::new(),
+    )?;
+    let expected = metadata_heads.get(session);
+    transaction
+        .move_ref(
+            &format!("{}{session}", namespace.metadata_prefix),
+            expected,
+            &metadata_id,
+        )
+        .map_err(session_store_error)?;
+    transaction.commit().map_err(session_store_error)
+}
+
+pub(crate) fn validate_session_name(name: &str) -> Result<(), ReplBackendError> {
+    if name.trim().is_empty() {
+        return Err(session_error("session name cannot be empty"));
+    }
+    if name.chars().count() > 64 {
+        return Err(session_error("session name cannot exceed 64 characters"));
+    }
+    for character in name.chars() {
+        if character.is_control() {
+            return Err(session_error(
+                "session name cannot contain control characters",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_session<'a>(
+    summaries: &'a [SessionSummary],
+    query: &str,
+) -> Result<&'a SessionSummary, ReplBackendError> {
+    for summary in summaries {
+        if summary.id == query {
+            return Ok(summary);
+        }
+    }
+    let mut candidates = Vec::new();
+    for summary in summaries {
+        let name_matches = match &summary.name {
+            Some(name) => name.eq_ignore_ascii_case(query),
+            None => false,
+        };
+        let id = summary.id.strip_prefix("session-").unwrap_or(&summary.id);
+        let id_matches = summary.id.starts_with(query) || id.starts_with(query);
+        if name_matches || id_matches {
+            candidates.push(summary);
+        }
+    }
+    match candidates.as_slice() {
+        [summary] => Ok(*summary),
+        [] => Err(session_error(format!(
+            "session {query} does not exist in this workspace"
+        ))),
+        [_first, _second, ..] => Err(session_error(format!(
+            "session selector {query} is ambiguous"
+        ))),
+    }
+}
+
+pub(crate) fn short_session_id(id: &str) -> String {
+    let id = id.strip_prefix("session-").unwrap_or(id);
+    let mut short = String::new();
+    let mut count = 0_usize;
+    for character in id.chars() {
+        if count == 6 {
+            break;
+        }
+        short.push(character);
+        count = count.saturating_add(1);
+    }
+    short
+}
+
+fn load_heads(
+    store: &ContentStore,
+    namespace: &SessionNamespace,
+) -> Result<BTreeMap<String, ObjectId>, ReplBackendError> {
+    let refs = store
+        .refs(&namespace.branch_prefix)
+        .map_err(session_store_error)?;
+    let mut heads = BTreeMap::new();
+    for (name, id) in refs {
+        let Some(name) = name.strip_prefix(&namespace.branch_prefix) else {
+            return Err(session_error("session ref has an invalid namespace"));
+        };
+        heads.insert(name.to_owned(), id);
+    }
+    Ok(heads)
+}
+
+fn validate_store_version(store: &ContentStore) -> Result<(), ReplBackendError> {
+    let version = store.setting(FORMAT_SETTING).map_err(session_store_error)?;
+    match version.as_deref() {
+        None | Some(FORMAT_VERSION) => Ok(()),
+        Some(version) => Err(session_error(format!(
+            "unsupported SQLite session-store version {version}; expected {FORMAT_VERSION}"
+        ))),
+    }
+}
+
+fn load_metadata(
+    store: &ContentStore,
+    namespace: &SessionNamespace,
+) -> Result<SessionMetadataCatalog, ReplBackendError> {
+    let refs = store
+        .refs(&namespace.metadata_prefix)
+        .map_err(session_store_error)?;
+    let mut metadata = BTreeMap::new();
+    let mut heads = BTreeMap::new();
+    for (name, id) in refs {
+        let Some(session) = name.strip_prefix(&namespace.metadata_prefix) else {
+            return Err(session_error(
+                "session metadata ref has an invalid namespace",
+            ));
+        };
+        let manifest = get_typed::<SessionMetadata>(store, &id, METADATA_KIND, METADATA_SCHEMA)?;
+        if manifest.session_id != session {
+            return Err(session_error(format!(
+                "session metadata {id} belongs to {}, expected {session}",
+                manifest.session_id
+            )));
+        }
+        metadata.insert(session.to_owned(), manifest);
+        heads.insert(session.to_owned(), id);
+    }
+    Ok(SessionMetadataCatalog {
+        entries: metadata,
+        heads,
+    })
+}
+
+fn ensure_unique_session_name(
+    metadata: &BTreeMap<String, SessionMetadata>,
+    name: &str,
+    current_session: Option<&str>,
+) -> Result<(), ReplBackendError> {
+    validate_session_name(name)?;
+    for (session, metadata) in metadata {
+        if Some(session.as_str()) == current_session {
+            continue;
+        }
+        let Some(existing) = metadata.name.as_deref() else {
+            continue;
+        };
+        if existing.eq_ignore_ascii_case(name) {
+            return Err(session_error(format!(
+                "session name {name} is already used by {session}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn update_session_metadata(
+    metadata: &mut BTreeMap<String, SessionMetadata>,
+    session: &str,
+    events: &[ReplLogEntry],
+) {
+    let now = Utc::now().timestamp_millis();
+    let metadata = metadata
+        .entry(session.to_owned())
+        .or_insert(SessionMetadata {
+            session_id: session.to_owned(),
+            name: None,
+            preview: None,
+            created_at_millis: now,
+            updated_at_millis: now,
+        });
+    metadata.updated_at_millis = now;
+    if metadata.preview.is_some() {
+        return;
+    }
+    for event in events {
+        let preview = session_preview(&event.input);
+        if preview.is_some() {
+            metadata.preview = preview;
+            return;
+        }
+    }
+}
+
+fn build_session_summaries(
+    store: &ContentStore,
+    root: &ObjectId,
+    event_ids: &[ObjectId],
+    heads: &BTreeMap<String, ObjectId>,
+    metadata: &BTreeMap<String, SessionMetadata>,
+) -> Result<Vec<SessionSummary>, ReplBackendError> {
+    let mut summaries = Vec::new();
+    for (id, head) in heads {
+        let last_event = if head == root {
+            None
+        } else {
+            let event = event_id_for_object(event_ids, head)?;
+            session_event_position(event)
+        };
+        let metadata = metadata.get(id);
+        let (name, preview, updated_at_millis) = session_metadata_fields(metadata);
+        let preview = match preview {
+            Some(preview) => Some(preview),
+            None => load_event_preview(store, root, head)?,
+        };
+        summaries.push(SessionSummary {
+            id: id.clone(),
+            name,
+            preview,
+            updated_at_millis,
+            last_event,
+        });
+    }
+    sort_session_summaries(&mut summaries);
+    Ok(summaries)
+}
+
+fn sort_session_summaries(summaries: &mut [SessionSummary]) {
+    summaries.sort_by(|left, right| {
+        let ordering = right
+            .updated_at_millis
+            .unwrap_or_default()
+            .cmp(&left.updated_at_millis.unwrap_or_default());
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+        let ordering = right
+            .last_event
+            .unwrap_or_default()
+            .cmp(&left.last_event.unwrap_or_default());
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+        left.id.cmp(&right.id)
+    });
+}
+
+fn session_metadata_fields(
+    metadata: Option<&SessionMetadata>,
+) -> (Option<String>, Option<String>, Option<i64>) {
+    match metadata {
+        Some(metadata) => (
+            metadata.name.clone(),
+            metadata.preview.clone(),
+            Some(metadata.updated_at_millis),
+        ),
+        None => (None, None, None),
+    }
+}
+
+fn load_event_preview(
+    store: &ContentStore,
+    root: &ObjectId,
+    head: &ObjectId,
+) -> Result<Option<String>, ReplBackendError> {
+    if head == root {
+        return Ok(None);
+    }
+    let event = get_typed::<EventManifest>(store, head, EVENT_KIND, EVENT_SCHEMA)?;
+    let input = get_typed::<SessionInput>(
+        store,
+        &event.input,
+        "ansi.session_input",
+        "ansi.session_input.v1",
+    )?;
+    Ok(session_preview(&input))
+}
+
+fn session_preview(input: &SessionInput) -> Option<String> {
+    let text = match input {
+        SessionInput::Text(text) => text,
+        SessionInput::Shell(_) | SessionInput::Diff => return None,
+    };
+    let mut normalized = String::new();
+    let mut separated = false;
+    for character in text.chars() {
+        if character.is_whitespace() {
+            separated = !normalized.is_empty();
+            continue;
+        }
+        if separated {
+            normalized.push(' ');
+            separated = false;
+        }
+        normalized.push(character);
+    }
+    let text = normalized;
+    if text.is_empty() {
+        return None;
+    }
+    let mut preview = String::new();
+    let mut count = 0_usize;
+    for character in text.chars() {
+        if count == 80 {
+            preview.push('…');
+            break;
+        }
+        preview.push(character);
+        count = count.saturating_add(1);
+    }
+    Some(preview)
+}
+
+fn session_event_position(event: SessionEventId) -> Option<usize> {
+    usize::try_from(event.0).ok()
 }
 
 fn initialize_scope(

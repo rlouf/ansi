@@ -12,9 +12,11 @@ use std::process::ExitCode;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 
+use chrono::Utc;
 use clap::builder::PossibleValuesParser;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
+use serde_json::json;
 
 use crate::provider::codex::{ChatGptCodexConfig, ChatGptCodexModel, CodexAuthError};
 use crate::provider::conversation::Conversation;
@@ -30,6 +32,10 @@ use crate::repl::{
 };
 use crate::runtime::agent::{CodingAgent, CodingAgentError};
 use crate::runtime::harness::{Harness, HarnessError, HarnessSession, SessionEnvironment};
+use crate::store::session::{
+    SessionSummary, list_sessions, rename_session, resolve_session, short_session_id,
+    validate_session_name,
+};
 use crate::surface::compiler::{
     BaselineSchemaCompiler, DynamicSchemaCompiler, SchemaConstraintMode, StaticSchemaCompiler,
 };
@@ -50,12 +56,18 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Generates shell completion scripts.
     Completions(CompletionArgs),
+    /// Lists and manages sessions for the current workspace.
+    Sessions(SessionsArgs),
 }
 
 #[derive(Debug, Args)]
 struct CliSessionArgs {
-    #[arg(value_name = "PROMPT")]
+    #[arg(
+        value_name = "PROMPT",
+        help = "Prompt to run; omit for interactive mode"
+    )]
     prompt: Option<String>,
     #[command(flatten)]
     model: ModelArgs,
@@ -82,14 +94,28 @@ struct PersistenceArgs {
     session_store: Option<PathBuf>,
     #[arg(
         long,
-        value_name = "SESSION_ID",
-        conflicts_with = "ephemeral",
-        help = "Resume an existing session instead of starting a new one"
+        value_name = "SESSION",
+        num_args = 0..=1,
+        conflicts_with_all = ["ephemeral", "continue_session", "name"],
+        help = "Resume by ID or name; omit the value to choose interactively"
     )]
-    session: Option<String>,
+    resume: Option<Option<String>>,
+    #[arg(
+        long = "continue",
+        conflicts_with_all = ["ephemeral", "resume", "name"],
+        help = "Resume the most recently updated session in this workspace"
+    )]
+    continue_session: bool,
     #[arg(
         long,
-        conflicts_with_all = ["session_store", "session"],
+        value_name = "NAME",
+        conflicts_with_all = ["ephemeral", "resume", "continue_session"],
+        help = "Give a new session a workspace-local name"
+    )]
+    name: Option<String>,
+    #[arg(
+        long,
+        conflicts_with_all = ["session_store", "resume", "continue_session", "name"],
         help = "Disable session persistence for this invocation"
     )]
     ephemeral: bool,
@@ -101,38 +127,98 @@ struct CompletionArgs {
     shell: Shell,
 }
 
+#[derive(Debug, Args)]
+struct SessionsArgs {
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Override the default $HOME/.ansi/sessions.sqlite store"
+    )]
+    session_store: Option<PathBuf>,
+    #[arg(long, help = "Emit JSON instead of the human-readable list")]
+    json: bool,
+    #[command(subcommand)]
+    command: Option<SessionsCommand>,
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionsCommand {
+    /// Assigns a workspace-local name to a stored session.
+    Rename(SessionRenameArgs),
+}
+
+#[derive(Debug, Args)]
+struct SessionRenameArgs {
+    #[arg(value_name = "SESSION", help = "Session ID, short ID, or name")]
+    session: String,
+    #[arg(value_name = "NAME", help = "New workspace-local name")]
+    name: String,
+}
+
+enum SessionRequest {
+    Fresh { name: Option<String> },
+    Continue,
+    Resume { query: Option<String> },
+}
+
 impl PersistenceArgs {
-    fn resolve(self) -> Result<(Option<PathBuf>, Option<String>), CliError> {
+    fn resolve(self) -> Result<(Option<PathBuf>, SessionRequest), CliError> {
         if self.ephemeral {
-            return Ok((None, None));
+            return Ok((None, SessionRequest::Fresh { name: None }));
         }
-        let session = self.session;
-        if let Some(path) = self.session_store {
-            return Ok((Some(path), session));
-        }
-        let Some(home) = env::var_os("HOME") else {
-            return Err(CliError::Usage {
-                message: String::from("HOME is not set; pass --session-store PATH or --ephemeral"),
-            });
+        let request = if self.continue_session {
+            SessionRequest::Continue
+        } else {
+            match self.resume {
+                Some(query) => SessionRequest::Resume { query },
+                None => SessionRequest::Fresh { name: self.name },
+            }
         };
-        let directory = PathBuf::from(home).join(".ansi");
-        fs::create_dir_all(&directory).map_err(|error| CliError::Io {
-            message: format!(
-                "could not create default session directory {}: {error}",
-                directory.display()
-            ),
-        })?;
-        #[cfg(unix)]
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).map_err(|error| {
-            CliError::Io {
+        let path = session_store_path(self.session_store, DirectoryCreation::Create)?;
+        Ok((Some(path), request))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DirectoryCreation {
+    Create,
+    Preserve,
+}
+
+fn session_store_path(
+    path: Option<PathBuf>,
+    creation: DirectoryCreation,
+) -> Result<PathBuf, CliError> {
+    if let Some(path) = path {
+        return Ok(path);
+    }
+    let Some(home) = env::var_os("HOME") else {
+        return Err(CliError::Usage {
+            message: String::from("HOME is not set; pass --session-store PATH or --ephemeral"),
+        });
+    };
+    let directory = PathBuf::from(home).join(".ansi");
+    match creation {
+        DirectoryCreation::Create => {
+            fs::create_dir_all(&directory).map_err(|error| CliError::Io {
                 message: format!(
-                    "could not protect default session directory {}: {error}",
+                    "could not create default session directory {}: {error}",
                     directory.display()
                 ),
-            }
-        })?;
-        Ok((Some(directory.join("sessions.sqlite")), session))
+            })?;
+            #[cfg(unix)]
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).map_err(
+                |error| CliError::Io {
+                    message: format!(
+                        "could not protect default session directory {}: {error}",
+                        directory.display()
+                    ),
+                },
+            )?;
+        }
+        DirectoryCreation::Preserve => {}
     }
+    Ok(directory.join("sessions.sqlite"))
 }
 
 #[derive(Debug, Args)]
@@ -344,6 +430,7 @@ enum CliError {
     Harness(HarnessError),
     MissingBearerToken { name: String, message: String },
     Io { message: String },
+    Session { message: String },
     Usage { message: String },
 }
 
@@ -475,6 +562,7 @@ impl fmt::Display for CliError {
                 )
             }
             Self::Io { message } => write!(formatter, "terminal I/O failed: {message}"),
+            Self::Session { message } => formatter.write_str(message),
             Self::Usage { message } => formatter.write_str(message),
         }
     }
@@ -487,7 +575,10 @@ impl Error for CliError {
             Self::Configuration(error) => Some(error),
             Self::CodingAgent(error) => Some(error),
             Self::Harness(error) => Some(error),
-            Self::MissingBearerToken { .. } | Self::Io { .. } | Self::Usage { .. } => None,
+            Self::MissingBearerToken { .. }
+            | Self::Io { .. }
+            | Self::Session { .. }
+            | Self::Usage { .. } => None,
         }
     }
 }
@@ -577,8 +668,8 @@ fn configure_profile_argument(
         .value_parser(PossibleValuesParser::new(profile_names.to_vec()))
         .required(default_profile.is_none());
     match default_profile {
-        Some(default) => argument.help(format!("Compiled profile identity [default: {default}]")),
-        None => argument.help("Compiled profile identity (required by this ansi build)"),
+        Some(default) => argument.help(format!("Agent behavior profile [default: {default}]")),
+        None => argument.help("Agent behavior profile (required by this ansi build)"),
     }
 }
 
@@ -597,8 +688,270 @@ fn execute(cli: Cli, harness: Harness) -> Result<u8, CliError> {
             }
             Ok(0)
         }
+        Some(Command::Sessions(args)) => run_sessions(args),
         None => run_session(cli.session, harness),
     }
+}
+
+enum ResolvedSessionRequest {
+    Fresh { name: Option<String> },
+    Resume { id: String },
+}
+
+fn run_sessions(args: SessionsArgs) -> Result<u8, CliError> {
+    let path = session_store_path(args.session_store, DirectoryCreation::Preserve)?;
+    let workspace_root = fs::canonicalize(".").map_err(|error| CliError::Io {
+        message: format!("could not resolve current workspace: {error}"),
+    })?;
+    let summaries = list_sessions(&path, &workspace_root).map_err(session_backend_error)?;
+    match args.command {
+        Some(SessionsCommand::Rename(rename)) => {
+            let session = resolve_session_query(&summaries, &rename.session)?;
+            rename_session(&path, &workspace_root, &session.id, &rename.name)
+                .map_err(session_backend_error)?;
+            if args.json {
+                println!(
+                    "{}",
+                    encode_cli_json(&json!({
+                        "id": session.id,
+                        "name": rename.name,
+                    }))?
+                );
+            } else {
+                println!(
+                    "renamed {} to {}",
+                    short_session_id(&session.id),
+                    rename.name
+                );
+            }
+        }
+        None => render_session_catalog(&summaries, args.json)?,
+    }
+    Ok(0)
+}
+
+fn resolve_session_request(
+    path: Option<&std::path::Path>,
+    workspace_root: &std::path::Path,
+    request: SessionRequest,
+) -> Result<ResolvedSessionRequest, CliError> {
+    match request {
+        SessionRequest::Fresh { name } => {
+            if let Some(name) = &name {
+                validate_new_session_name(path, workspace_root, name)?;
+            }
+            Ok(ResolvedSessionRequest::Fresh { name })
+        }
+        SessionRequest::Continue => {
+            let summaries = load_requested_sessions(path, workspace_root)?;
+            let Some(summary) = summaries.first() else {
+                return Err(CliError::Usage {
+                    message: "no stored sessions exist in this workspace".to_owned(),
+                });
+            };
+            Ok(ResolvedSessionRequest::Resume {
+                id: summary.id.clone(),
+            })
+        }
+        SessionRequest::Resume { query: Some(query) } => {
+            let summaries = load_requested_sessions(path, workspace_root)?;
+            let summary = resolve_session_query(&summaries, &query)?;
+            Ok(ResolvedSessionRequest::Resume {
+                id: summary.id.clone(),
+            })
+        }
+        SessionRequest::Resume { query: None } => {
+            let summaries = load_requested_sessions(path, workspace_root)?;
+            let summary = choose_session(&summaries)?;
+            Ok(ResolvedSessionRequest::Resume { id: summary.id })
+        }
+    }
+}
+
+fn validate_new_session_name(
+    path: Option<&std::path::Path>,
+    workspace_root: &std::path::Path,
+    name: &str,
+) -> Result<(), CliError> {
+    validate_session_name(name).map_err(session_backend_error)?;
+    let Some(path) = path else {
+        return Err(CliError::Usage {
+            message: "named sessions require persistence".to_owned(),
+        });
+    };
+    let summaries = list_sessions(path, workspace_root).map_err(session_backend_error)?;
+    ensure_available_session_name(&summaries, name)
+}
+
+fn load_requested_sessions(
+    path: Option<&std::path::Path>,
+    workspace_root: &std::path::Path,
+) -> Result<Vec<SessionSummary>, CliError> {
+    let Some(path) = path else {
+        return Err(CliError::Usage {
+            message: "resuming requires session persistence".to_owned(),
+        });
+    };
+    let summaries = list_sessions(path, workspace_root).map_err(session_backend_error)?;
+    if summaries.is_empty() {
+        return Err(CliError::Usage {
+            message: "no stored sessions exist in this workspace".to_owned(),
+        });
+    }
+    Ok(summaries)
+}
+
+fn resolve_session_query<'a>(
+    summaries: &'a [SessionSummary],
+    query: &str,
+) -> Result<&'a SessionSummary, CliError> {
+    resolve_session(summaries, query).map_err(|error| CliError::Usage {
+        message: error.to_string(),
+    })
+}
+
+fn ensure_available_session_name(summaries: &[SessionSummary], name: &str) -> Result<(), CliError> {
+    for summary in summaries {
+        let Some(existing) = &summary.name else {
+            continue;
+        };
+        if existing.eq_ignore_ascii_case(name) {
+            return Err(CliError::Usage {
+                message: format!("session name {name} is already used by {}", summary.id),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn choose_session(summaries: &[SessionSummary]) -> Result<SessionSummary, CliError> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(CliError::Usage {
+            message: "--resume without a value requires a terminal; pass an ID or name".to_owned(),
+        });
+    }
+    println!("Select a session:\n");
+    for (index, summary) in summaries.iter().enumerate() {
+        println!(
+            "  {}) {}",
+            index.saturating_add(1),
+            format_session_summary(summary)
+        );
+    }
+    print!("\nSession [1]: ");
+    io::stdout().flush().map_err(|error| CliError::Io {
+        message: error.to_string(),
+    })?;
+    let mut selection = String::new();
+    io::stdin()
+        .read_line(&mut selection)
+        .map_err(|error| CliError::Io {
+            message: error.to_string(),
+        })?;
+    let selection = selection.trim();
+    if selection.is_empty() {
+        let Some(summary) = summaries.first() else {
+            return Err(CliError::Usage {
+                message: "no stored sessions exist in this workspace".to_owned(),
+            });
+        };
+        return Ok(summary.clone());
+    }
+    match selection.parse::<usize>() {
+        Ok(index) => {
+            let index = index.checked_sub(1);
+            let Some(index) = index else {
+                return Err(CliError::Usage {
+                    message: format!("invalid session selection {selection}"),
+                });
+            };
+            let Some(summary) = summaries.get(index) else {
+                return Err(CliError::Usage {
+                    message: format!("invalid session selection {selection}"),
+                });
+            };
+            return Ok(summary.clone());
+        }
+        Err(_error) => {}
+    }
+    resolve_session_query(summaries, selection).cloned()
+}
+
+fn render_session_catalog(summaries: &[SessionSummary], json_output: bool) -> Result<(), CliError> {
+    if json_output {
+        let mut values = Vec::new();
+        for summary in summaries {
+            values.push(json!({
+                "id": summary.id,
+                "name": summary.name,
+                "preview": summary.preview,
+                "updated_at_millis": summary.updated_at_millis,
+                "last_event": summary.last_event,
+            }));
+        }
+        println!("{}", encode_cli_json(&values)?);
+        return Ok(());
+    }
+    if summaries.is_empty() {
+        println!("No sessions in this workspace.");
+        return Ok(());
+    }
+    for summary in summaries {
+        println!("{}", format_session_summary(summary));
+    }
+    Ok(())
+}
+
+fn format_session_summary(summary: &SessionSummary) -> String {
+    let id = short_session_id(&summary.id);
+    let age = format_session_age(summary.updated_at_millis);
+    let mut description = match &summary.name {
+        Some(name) => name.clone(),
+        None => summary
+            .preview
+            .clone()
+            .unwrap_or_else(|| "(untitled)".to_owned()),
+    };
+    match (&summary.name, &summary.preview) {
+        (Some(_name), Some(preview)) if preview != &description => {
+            description.push_str(" — ");
+            description.push_str(preview);
+        }
+        (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) | (None, None) => {}
+    }
+    format!("{id:<8} {age:<12} {description}")
+}
+
+fn format_session_age(updated_at_millis: Option<i64>) -> String {
+    let Some(updated_at_millis) = updated_at_millis else {
+        return "unknown".to_owned();
+    };
+    let elapsed = Utc::now()
+        .timestamp_millis()
+        .saturating_sub(updated_at_millis)
+        / 1_000;
+    if elapsed < 60 {
+        return "now".to_owned();
+    }
+    if elapsed < 3_600 {
+        return format!("{}m ago", elapsed / 60);
+    }
+    if elapsed < 86_400 {
+        return format!("{}h ago", elapsed / 3_600);
+    }
+    format!("{}d ago", elapsed / 86_400)
+}
+
+fn session_backend_error(error: ReplBackendError) -> CliError {
+    CliError::Session {
+        message: error.to_string(),
+    }
+}
+
+fn encode_cli_json(value: &impl serde::Serialize) -> Result<String, CliError> {
+    serde_json::to_string(value).map_err(|error| CliError::Io {
+        message: format!("could not encode JSON output: {error}"),
+    })
 }
 
 fn run_session(args: CliSessionArgs, harness: Harness) -> Result<u8, CliError> {
@@ -609,10 +962,12 @@ fn run_session(args: CliSessionArgs, harness: Harness) -> Result<u8, CliError> {
         persistence,
         json,
     } = args;
-    let (session_store, selected_session) = persistence.resolve()?;
+    let (session_store, session_request) = persistence.resolve()?;
     let model = model.resolve()?;
     let session = harness.session(".", model.profile())?;
     let workspace_root = session.workspace_root().to_path_buf();
+    let selection =
+        resolve_session_request(session_store.as_deref(), &workspace_root, session_request)?;
     let header = format!(
         "{} · {}",
         session.workspace_root().display(),
@@ -631,13 +986,16 @@ fn run_session(args: CliSessionArgs, harness: Harness) -> Result<u8, CliError> {
         Ok(factory_model.interactive_agent(session))
     });
     let mut backend = match session_store {
-        Some(path) => match selected_session {
-            Some(session) => backend.with_named_session_store(path, session),
-            None => Ok(backend.with_fresh_session_store(path)),
+        Some(path) => match selection {
+            ResolvedSessionRequest::Fresh { name: Some(name) } => {
+                Ok(backend.with_fresh_named_session_store(path, name))
+            }
+            ResolvedSessionRequest::Fresh { name: None } => {
+                Ok(backend.with_fresh_session_store(path))
+            }
+            ResolvedSessionRequest::Resume { id } => backend.with_named_session_store(path, id),
         }
-        .map_err(|error| CliError::Io {
-            message: error.to_string(),
-        })?,
+        .map_err(session_backend_error)?,
         None => backend,
     };
     let _signal =
@@ -645,7 +1003,7 @@ fn run_session(args: CliSessionArgs, harness: Harness) -> Result<u8, CliError> {
             .map_err(|error| CliError::Io {
                 message: format!("could not install cancellation handler: {error}"),
             })?;
-    let mut session = ReplSession::new(header, backend.session_name(), backend.next_turn());
+    let mut session = ReplSession::new(header, backend.session_display_name(), backend.next_turn());
     let mut output = ReplCliOutput::new(session.next_turn(), json);
 
     if let Some(prompt) = prompt {
@@ -697,8 +1055,8 @@ fn run_session(args: CliSessionArgs, harness: Harness) -> Result<u8, CliError> {
                 match action {
                     Ok(BackendAction::Continue) => {}
                     Ok(BackendAction::Quit) => break,
-                    Ok(BackendAction::SessionChanged(name)) => {
-                        session.set_session_name(name);
+                    Ok(BackendAction::SessionChanged(_name)) => {
+                        session.set_session_name(backend.session_display_name());
                     }
                     Err(_error) => {}
                 }

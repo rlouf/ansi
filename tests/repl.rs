@@ -73,8 +73,11 @@ fn rejects_malformed_commands_and_arguments() {
         ("%show 1 2", "`%show` requires one turn number"),
         ("%output", "`%output` requires one turn number"),
         ("%fork nope", "invalid turn number `nope` for `%fork`"),
-        ("%switch", "`%switch` requires one session name"),
-        ("%switch one two", "`%switch` requires one session name"),
+        ("%switch", "`%switch` requires one session name or ID"),
+        (
+            "%switch one two",
+            "`%switch` requires one session name or ID",
+        ),
     ];
     for (input, expected) in cases {
         assert_eq!(parse_input(input).unwrap_err().to_string(), expected);

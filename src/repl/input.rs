@@ -84,7 +84,7 @@ pub enum MagicCommand {
     Fork(u64),
     /// Lists known sessions.
     Sessions,
-    /// Switches to a named session.
+    /// Switches to a session selected by name or identifier.
     Switch(String),
     /// Displays the current model context.
     Context,
@@ -242,7 +242,7 @@ fn turn_argument(
 fn session_argument(name: &str, arguments: &[&str]) -> Result<MagicCommand, ParseReplInputError> {
     let [session] = arguments else {
         return Err(ParseReplInputError::new(format!(
-            "`%{name}` requires one session name"
+            "`%{name}` requires one session name or ID"
         )));
     };
     Ok(MagicCommand::Switch((*session).to_owned()))

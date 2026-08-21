@@ -171,8 +171,11 @@ fn help_exposes_one_session_surface() {
     assert!(!stdout.contains("  run"));
     assert!(!stdout.contains("  repl"));
     assert!(stdout.contains("completions"));
+    assert!(stdout.contains("sessions"));
     assert!(stdout.contains("--ephemeral"));
-    assert!(stdout.contains("--session <SESSION_ID>"));
+    assert!(stdout.contains("--resume [<SESSION>]"));
+    assert!(stdout.contains("--continue"));
+    assert!(stdout.contains("--name <NAME>"));
     assert!(stdout.contains("--max-steps"));
     assert!(stdout.contains("$HOME/.ansi/sessions.sqlite"));
     assert!(!stdout.contains("--max-turns"));
@@ -181,7 +184,7 @@ fn help_exposes_one_session_surface() {
 }
 
 #[test]
-fn default_starts_fresh_and_session_flag_resumes_the_requested_session() {
+fn default_starts_fresh_and_resume_flag_restores_the_requested_session() {
     let home = TempDir::new().unwrap();
     let root = TempDir::new().unwrap();
     let server = FakeServer::new(vec![assistant_stream("First answer.")]);
@@ -210,7 +213,7 @@ fn default_starts_fresh_and_session_flag_resumes_the_requested_session() {
     let connection = Connection::open(&store).unwrap();
     let session = connection
         .query_row(
-            "SELECT name FROM refs WHERE name LIKE '%/session-%'",
+            "SELECT name FROM refs WHERE name LIKE 'session/%/session-%'",
             [],
             |row| row.get::<_, String>(0),
         )
@@ -251,7 +254,7 @@ fn default_starts_fresh_and_session_flag_resumes_the_requested_session() {
         .env("HOME", home.path())
         .args([
             "resumed prompt",
-            "--session",
+            "--resume",
             &session,
             "--base-url",
             server.endpoint(),
@@ -299,6 +302,280 @@ fn default_starts_fresh_and_session_flag_resumes_the_requested_session() {
 }
 
 #[test]
+fn named_sessions_can_be_listed_renamed_resumed_and_continued() {
+    let home = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let server = FakeServer::new(vec![assistant_stream("First answer.")]);
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .args([
+            "first named prompt",
+            "--name",
+            "alpha",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.finish(1);
+
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .args(["sessions", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let sessions: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let sessions = sessions.as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["name"], "alpha");
+    assert_eq!(sessions[0]["preview"], "first named prompt");
+    let session = sessions[0]["id"].as_str().unwrap().to_owned();
+
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .args([
+            "--resume",
+            "--base-url",
+            "http://127.0.0.1:1/v1",
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("--resume without a value requires a terminal"),
+        "stderr: {stderr}"
+    );
+
+    let server = FakeServer::new(vec![assistant_stream("Other answer.")]);
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .args([
+            "other prompt",
+            "--name",
+            "gamma",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.finish(1);
+
+    let server = FakeServer::new(vec![assistant_stream("Second answer.")]);
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .args([
+            "second prompt",
+            "--resume",
+            "alpha",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = server.finish(1);
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(body["messages"][1]["content"], "first named prompt");
+    assert_eq!(body["messages"][3]["content"], "second prompt");
+
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .args(["sessions", "rename", "alpha", "beta"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8(output.stdout).unwrap().contains("beta"));
+
+    let server = FakeServer::new(vec![assistant_stream("Continued answer.")]);
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .args([
+            "continued prompt",
+            "--continue",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = server.finish(1);
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(body["messages"][1]["content"], "first named prompt");
+    assert_eq!(body["messages"][3]["content"], "second prompt");
+    assert_eq!(body["messages"][5]["content"], "continued prompt");
+
+    let short = session.strip_prefix("session-").unwrap();
+    let short = &short[..6];
+    let server = FakeServer::new(vec![assistant_stream("Short answer.")]);
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .args([
+            "short prompt",
+            "--resume",
+            short,
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.finish(1);
+
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .args([
+            "duplicate prompt",
+            "--name",
+            "BETA",
+            "--base-url",
+            "http://127.0.0.1:1/v1",
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("session name BETA is already used")
+    );
+}
+
+#[test]
+fn continue_reports_when_workspace_has_no_sessions() {
+    let home = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .args(["--continue"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("no stored sessions exist"),
+        "stderr: {stderr}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resume_without_a_selector_opens_a_terminal_picker() {
+    let home = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let server = FakeServer::new(vec![assistant_stream("Saved.")]);
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .args([
+            "picker prompt",
+            "--name",
+            "picker-session",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    server.finish(1);
+
+    let binary = shell_words::quote(env!("CARGO_BIN_EXE_ansi"));
+    let invocation =
+        format!("{binary} --resume --base-url http://127.0.0.1:1/v1 --model test-model");
+    let mut child = Command::new("script")
+        .current_dir(root.path())
+        .args(["-qec", &invocation, "/dev/null"])
+        .env("HOME", home.path())
+        .env("XDG_STATE_HOME", state.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"1\n").unwrap();
+    input.flush().unwrap();
+    thread::sleep(Duration::from_millis(200));
+    input.write_all(b"\x1b[1;1R%quit\n").unwrap();
+    drop(input);
+
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("Select a session:"), "stdout: {stdout}");
+    assert!(stdout.contains("picker-session"), "stdout: {stdout}");
+}
+
+#[test]
 fn ephemeral_conflicts_with_an_explicit_session_store() {
     let output = command()
         .args(["--ephemeral", "--session-store", "sessions.sqlite"])
@@ -310,7 +587,7 @@ fn ephemeral_conflicts_with_an_explicit_session_store() {
     assert!(stderr.contains("cannot be used with"), "stderr: {stderr}");
 
     let output = command()
-        .args(["--ephemeral", "--session", "main"])
+        .args(["--ephemeral", "--resume", "main"])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -319,7 +596,7 @@ fn ephemeral_conflicts_with_an_explicit_session_store() {
 }
 
 #[test]
-fn session_flag_rejects_an_unknown_session() {
+fn resume_flag_rejects_an_unknown_session() {
     let home = TempDir::new().unwrap();
     let root = TempDir::new().unwrap();
     let store = home.path().join(".ansi/sessions.sqlite");
@@ -328,7 +605,7 @@ fn session_flag_rejects_an_unknown_session() {
         .env("HOME", home.path())
         .args([
             "prompt",
-            "--session",
+            "--resume",
             "missing",
             "--base-url",
             "http://127.0.0.1:1/v1",
@@ -343,7 +620,7 @@ fn session_flag_rejects_an_unknown_session() {
     assert!(
         String::from_utf8(output.stderr)
             .unwrap()
-            .contains("session missing does not exist")
+            .contains("no stored sessions exist")
     );
     assert!(!store.exists());
 }

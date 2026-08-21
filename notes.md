@@ -217,5 +217,6 @@ Most importantly, I would not weaken the semantic boundary to simplify the code.
 - [x] Remove the arbitrary default model-turn ceiling and provide an optional `--max-steps` budget.
 - [x] Project live agent activity into one redrawable line and retain a compact completed-turn summary.
 - [x] Start fresh sessions lazily by default, persist only nonempty sessions, and reconstruct history only on explicit resume.
+- [x] Add workspace-scoped session naming, discovery, interactive resume, and most-recent continuation.
 - [x] Preserve exact context replay, branch restoration, and Unix CLI behavior.
 - [x] Complete formatting, unit, integration, documentation, clippy, and replay-equivalence checks.
