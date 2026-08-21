@@ -19,14 +19,14 @@ use clap_complete::Shell;
 use crate::provider::codex::{ChatGptCodexConfig, ChatGptCodexModel, CodexAuthError};
 use crate::provider::conversation::Conversation;
 use crate::provider::model::{
-    BearerToken, CancellationToken, ConversationModel, ModelConfigError, ModelEventSink,
-    ModelGeneration, ModelRequestMetadata, ModelRequestMode, ModelToolDefinition,
+    BearerToken, CancellationToken, ConversationModel, ModelConfigError, ModelError,
+    ModelEventSink, ModelGeneration, ModelRequestMetadata, ModelRequestMode, ModelToolDefinition,
     OpenAiChatCompletionsConfig, OpenAiChatCompletionsModel, ReasoningEffort,
 };
 use crate::repl::{
-    AnsiAgentBackend, BackendAction, DEFAULT_COMMAND_COLUMNS, ModelStepBudget, OutputStyle,
-    ReplBackend, ReplBackendError, ReplEvent, ReplInput, ReplOutput, ReplRenderer, ReplSession,
-    TerminalRepl, command_preview,
+    AnsiAgentBackend, BackendAction, DEFAULT_COMMAND_COLUMNS, HumanTurnPresenter, ModelStepBudget,
+    OutputStyle, PresentationMode, ReplBackend, ReplBackendError, ReplEvent, ReplInput, ReplOutput,
+    ReplSession, TerminalRepl, TurnCompletion, command_preview,
 };
 use crate::runtime::agent::{CodingAgent, CodingAgentError};
 use crate::runtime::harness::{Harness, HarnessError, HarnessSession, SessionEnvironment};
@@ -340,7 +340,7 @@ enum CliError {
 }
 
 enum ReplCliOutput {
-    Human(ReplRenderer<io::Stdout>),
+    Human(HumanTurnPresenter<io::Stdout>),
     Raw { assistant: String },
     Json,
 }
@@ -353,7 +353,7 @@ impl ReplCliOutput {
         let stdout = io::stdout();
         if stdout.is_terminal() {
             let style = OutputStyle::detect(&stdout);
-            return Self::Human(ReplRenderer::new(stdout, turn, style));
+            return Self::Human(HumanTurnPresenter::new(stdout, turn, style));
         }
         Self::Raw {
             assistant: String::new(),
@@ -370,9 +370,9 @@ impl ReplCliOutput {
         }
     }
 
-    fn set_turn(&mut self, turn: u64) -> io::Result<()> {
+    fn begin_submission(&mut self, turn: u64, mode: PresentationMode) -> io::Result<()> {
         match self {
-            Self::Human(renderer) => renderer.set_turn(turn),
+            Self::Human(presenter) => presenter.begin_submission(turn, mode),
             Self::Raw {
                 assistant: _assistant,
             } => Ok(()),
@@ -382,7 +382,7 @@ impl ReplCliOutput {
 
     fn render(&mut self, output: &ReplOutput) -> io::Result<()> {
         match self {
-            Self::Human(renderer) => renderer.render(output),
+            Self::Human(presenter) => presenter.render(output),
             Self::Raw { assistant } => {
                 match output {
                     ReplOutput::AssistantText(text) => {
@@ -423,7 +423,7 @@ impl ReplCliOutput {
 
     fn finish(&mut self) -> io::Result<()> {
         match self {
-            Self::Human(renderer) => renderer.flush(),
+            Self::Human(presenter) => presenter.flush(),
             Self::Raw { assistant } => {
                 let mut stdout = io::stdout().lock();
                 stdout.write_all(assistant.as_bytes())?;
@@ -436,9 +436,9 @@ impl ReplCliOutput {
         }
     }
 
-    fn finish_turn(&mut self) -> io::Result<()> {
+    fn finish_turn(&mut self, completion: TurnCompletion) -> io::Result<()> {
         match self {
-            Self::Human(renderer) => renderer.flush(),
+            Self::Human(presenter) => presenter.finish_turn(completion),
             Self::Raw {
                 assistant: _assistant,
             } => Ok(()),
@@ -659,10 +659,7 @@ fn run_session(args: CliSessionArgs, harness: Harness) -> Result<u8, CliError> {
             Ok(BackendAction::Continue) => 0,
             Ok(BackendAction::SessionChanged(_name)) => 0,
             Ok(BackendAction::Quit) => 0,
-            Err(error) => {
-                output.render(&ReplOutput::Error(error.to_string()))?;
-                1
-            }
+            Err(_error) => 1,
         };
         output.finish()?;
         return Ok(exit_code);
@@ -693,7 +690,7 @@ fn run_session(args: CliSessionArgs, harness: Harness) -> Result<u8, CliError> {
                     Ok(BackendAction::SessionChanged(name)) => {
                         session.set_session_name(name);
                     }
-                    Err(error) => output.render(&ReplOutput::Error(error.to_string()))?,
+                    Err(_error) => {}
                 }
             }
             ReplEvent::InputCancelled => {}
@@ -737,8 +734,9 @@ fn submit_repl_input<B>(
 where
     B: ReplBackend,
 {
+    let mode = presentation_mode(&input);
     output
-        .set_turn(turn.unwrap_or(fallback_turn))
+        .begin_submission(turn.unwrap_or(fallback_turn), mode)
         .map_err(|error| CliError::Io {
             message: error.to_string(),
         })?;
@@ -757,8 +755,77 @@ where
             message: error.to_string(),
         });
     }
-    output.finish_turn().map_err(|error| CliError::Io {
-        message: error.to_string(),
-    })?;
+    if let Err(error) = &action {
+        output
+            .render(&ReplOutput::Error(error.to_string()))
+            .map_err(|error| CliError::Io {
+                message: error.to_string(),
+            })?;
+    }
+    let completion = turn_completion(&action);
+    output
+        .finish_turn(completion)
+        .map_err(|error| CliError::Io {
+            message: error.to_string(),
+        })?;
     Ok(action)
+}
+
+fn presentation_mode(input: &ReplInput) -> PresentationMode {
+    match input {
+        ReplInput::Text(_text) => PresentationMode::CompactAgentTurn,
+        ReplInput::Shell(_command) => PresentationMode::Detailed,
+        ReplInput::Magic(_command) => PresentationMode::Detailed,
+    }
+}
+
+fn turn_completion(action: &Result<BackendAction, ReplBackendError>) -> TurnCompletion {
+    let Err(error) = action else {
+        return TurnCompletion::Succeeded;
+    };
+    if let ReplBackendError::Agent(CodingAgentError::Model(ModelError::Cancelled)) = error {
+        return TurnCompletion::Cancelled;
+    }
+    TurnCompletion::Failed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_agent_text_uses_compact_presentation() {
+        assert_eq!(
+            presentation_mode(&ReplInput::Text(String::from("fix it"))),
+            PresentationMode::CompactAgentTurn
+        );
+        assert_eq!(
+            presentation_mode(&ReplInput::Shell(crate::repl::UserShellCommand::Captured(
+                String::from("cargo test")
+            ),)),
+            PresentationMode::Detailed
+        );
+        assert_eq!(
+            presentation_mode(&ReplInput::Magic(crate::repl::MagicCommand::Show(1))),
+            PresentationMode::Detailed
+        );
+    }
+
+    #[test]
+    fn completion_distinguishes_success_failure_and_cancellation() {
+        assert_eq!(
+            turn_completion(&Ok(BackendAction::Continue)),
+            TurnCompletion::Succeeded
+        );
+        assert_eq!(
+            turn_completion(&Err(ReplBackendError::StepLimit { limit: 1 })),
+            TurnCompletion::Failed
+        );
+        assert_eq!(
+            turn_completion(&Err(ReplBackendError::Agent(CodingAgentError::Model(
+                ModelError::Cancelled,
+            )))),
+            TurnCompletion::Cancelled
+        );
+    }
 }

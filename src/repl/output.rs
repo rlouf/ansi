@@ -318,6 +318,22 @@ impl<W: Write> ReplRenderer<W> {
         self.writer.flush()
     }
 
+    pub(crate) fn render_transient(&mut self, text: &str) -> io::Result<()> {
+        if self.style == OutputStyle::Plain {
+            return Ok(());
+        }
+        self.finish_stream()?;
+        if !self.activity_open {
+            self.begin_activity(ActivityKind::Running)?;
+        }
+        let indentation = self.indentation();
+        let width = self.command_columns().saturating_sub(indentation.len());
+        let text = command_preview(text, width);
+        write!(self.writer, "\r\x1b[2K\x1b[2m{indentation}{text}\x1b[0m")?;
+        self.activity_open = true;
+        self.writer.flush()
+    }
+
     /// Finishes any streamed line and flushes the writer.
     ///
     /// # Errors
@@ -511,7 +527,7 @@ enum OutputKind {
     Assistant,
 }
 
-fn format_duration(duration_millis: u64) -> String {
+pub(crate) fn format_duration(duration_millis: u64) -> String {
     if duration_millis < 1_000 {
         return format!("{duration_millis}ms");
     }

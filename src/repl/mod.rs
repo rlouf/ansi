@@ -9,6 +9,7 @@ mod backend;
 mod input;
 pub(crate) mod log;
 mod output;
+mod presentation;
 mod render;
 mod terminal;
 
@@ -19,6 +20,7 @@ pub use output::{
     ReplRenderer,
 };
 pub(crate) use output::{DEFAULT_COMMAND_COLUMNS, command_preview};
+pub(crate) use presentation::{HumanTurnPresenter, PresentationMode, TurnCompletion};
 pub use terminal::TerminalRepl;
 
 /// Holds the host-controlled session label and next turn number.
