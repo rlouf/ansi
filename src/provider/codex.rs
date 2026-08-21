@@ -18,7 +18,8 @@ use crate::provider::conversation::{
 };
 use crate::provider::model::{
     ConversationModel, ConversationModelOutput, ModelConfigError, ModelError, ModelEvent,
-    ModelEventSink, ModelTiming, ModelToolDefinition, ModelUsage, ReasoningEffort,
+    ModelEventSink, ModelRequestMetadata, ModelRequestMode, ModelTiming, ModelToolDefinition,
+    ModelUsage, ReasoningEffort,
 };
 
 const DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api";
@@ -527,6 +528,25 @@ impl fmt::Debug for ChatGptCodexModel {
 }
 
 impl ConversationModel for ChatGptCodexModel {
+    fn request_metadata(&self, _mode: ModelRequestMode) -> ModelRequestMetadata {
+        ModelRequestMetadata::new(
+            "openai-codex-responses",
+            &self.config.model,
+            serde_json::json!({
+                "include": ["reasoning.encrypted_content"],
+                "parallel_tool_calls": true,
+                "prompt_cache_key": self.session_id,
+                "reasoning": {
+                    "effort": self.config.reasoning_effort,
+                    "summary": "auto",
+                },
+                "store": false,
+                "stream": true,
+                "tool_choice": "auto",
+            }),
+        )
+    }
+
     fn generate_message(
         &mut self,
         system_prompt: &str,

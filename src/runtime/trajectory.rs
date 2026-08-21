@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::provider::conversation::ConversationCursor;
-use crate::provider::model::{ModelTiming, ModelToolDefinition, ModelUsage};
+use crate::provider::model::{ModelRequestMetadata, ModelTiming, ModelToolDefinition, ModelUsage};
 use crate::semantic::action::Action;
 use crate::semantic::contract::ActionContract;
 use crate::semantic::observation::Observation;
@@ -32,6 +32,9 @@ pub struct TurnTrace {
     pub surface: Vec<ModelToolDefinition>,
     /// Generation constraint condition selected for this turn.
     pub constraint_mode: ConstraintMode,
+    /// Provider, model, and options that affect the exact request.
+    #[serde(default)]
+    pub request_metadata: ModelRequestMetadata,
     /// Conversation index of the generated assistant message.
     pub assistant_message_index: usize,
     /// Canonical actions successfully lowered from this model turn.

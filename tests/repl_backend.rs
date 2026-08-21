@@ -713,6 +713,7 @@ fn sqlite_session_store_deduplicates_components_and_records_prompt_provenance() 
     let contracts = object_kind_count(&connection, "ansi.action_contract");
     let tools = object_kind_count(&connection, "ansi.model_tool_definition");
     let requests = object_kind_count(&connection, "ansi.model_request");
+    let request_options = object_kind_count(&connection, "ansi.model_request_options");
     let responses = connection
         .query_row(
             "SELECT COUNT(*) FROM derivations WHERE producer = 'ModelResponse:v1'",
@@ -723,6 +724,7 @@ fn sqlite_session_store_deduplicates_components_and_records_prompt_provenance() 
     assert_eq!(contracts, 1);
     assert_eq!(tools, expected_tools);
     assert_eq!(requests, 2);
+    assert_eq!(request_options, 1);
     assert_eq!(responses, 2);
 }
 

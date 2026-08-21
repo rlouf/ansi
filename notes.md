@@ -196,8 +196,8 @@ Most importantly, I would not weaken the semantic boundary to simplify the code.
 - [x] Add characterization tests for replay, provider-state identity, branching, provenance, corruption, and executor safety.
 - [ ] Introduce one durable session-event vocabulary and pure state projections.
 - [ ] Make conversation, knowledge, trajectory, and history projections of session events.
-- [ ] Address exact system prompts, messages, rendered results, tool definitions, provider state, and request options.
-- [ ] Address the ordered model-request manifest and record request/response derivations.
+- [x] Address exact system prompts, messages, rendered results, tool definitions, provider state, and request options.
+- [x] Address the ordered model-request manifest and record request/response derivations.
 - [ ] Replace overlapping snapshot, delta, trace, and trajectory persistence manifests with journal events and disposable checkpoints.
 - [ ] Unify built-in and custom execution behind decode → canonical command → authorize → permit → execute → observation → render.
 - [ ] Generate canonical schemas and executor argument types from one tool definition.

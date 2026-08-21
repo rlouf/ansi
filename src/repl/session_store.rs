@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::provider::conversation::{Conversation, ConversationMessage};
-use crate::provider::model::{ModelTiming, ModelToolDefinition, ModelUsage};
+use crate::provider::model::{ModelRequestMetadata, ModelTiming, ModelToolDefinition, ModelUsage};
 use crate::runtime::agent::{
     AgentState, CodingAgentCursor, CodingAgentDelta, CodingAgentSnapshot, UserActionTrace,
     UserShellInvocation,
@@ -91,6 +91,8 @@ struct TurnManifest {
     contract: ObjectId,
     surface: Vec<ObjectId>,
     constraint_mode: ConstraintMode,
+    #[serde(default)]
+    request_metadata: ModelRequestMetadata,
     assistant_message_index: usize,
     actions: Vec<ObjectId>,
     observations: Vec<ObjectId>,
@@ -749,6 +751,7 @@ fn put_turn(
         contract: contract.clone(),
         surface: surface.clone(),
         constraint_mode: trace.constraint_mode,
+        request_metadata: trace.request_metadata.clone(),
         assistant_message_index: trace.assistant_message_index,
         actions: actions.clone(),
         observations: observations.clone(),
@@ -824,6 +827,7 @@ fn get_turn(store: &ContentStore, id: &ObjectId) -> Result<TurnTrace, ReplBacken
         contract,
         surface,
         constraint_mode: manifest.constraint_mode,
+        request_metadata: manifest.request_metadata,
         assistant_message_index: manifest.assistant_message_index,
         actions,
         observations,
@@ -998,24 +1002,36 @@ fn put_prompt_provenance(
         &turn.surface,
         turn.surface.clone(),
     )?;
-    let inputs = vec![system, prefix, turn.contract.clone(), surface];
+    let options = put_typed(
+        transaction,
+        "ansi.model_request_options",
+        "ansi.model_request_options.v1",
+        turn.trace.request_metadata.options(),
+        Vec::new(),
+    )?;
+    let inputs = vec![system, prefix, surface, options];
     let prompt = put_typed(
         transaction,
         "ansi.model_request",
         "ansi.model_request.v1",
         &json!({
-            "constraint_mode": turn.trace.constraint_mode,
-            "workspace_revision": turn.trace.workspace_revision,
-            "turn": turn.trace.turn,
+            "model": turn.trace.request_metadata.model(),
+            "provider": turn.trace.request_metadata.provider(),
         }),
         inputs.clone(),
     )?;
+    let mut derivation_inputs = inputs.clone();
+    derivation_inputs.push(turn.contract.clone());
     put_derivation(
         transaction,
         "PromptCompilation:v1",
         prompt.clone(),
-        inputs,
-        &json!({"turn": turn.trace.turn}),
+        derivation_inputs,
+        &json!({
+            "constraint_mode": turn.trace.constraint_mode,
+            "turn": turn.trace.turn,
+            "workspace_revision": turn.trace.workspace_revision,
+        }),
     )?;
     let Some(response) = conversation.get(turn.trace.assistant_message_index) else {
         return Err(session_error("turn response index exceeds session history"));

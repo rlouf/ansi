@@ -339,6 +339,64 @@ pub struct ConversationModelOutput {
     pub timing: Option<ModelTiming>,
 }
 
+/// Identifies how one provider request is delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelRequestMode {
+    /// Requests one complete response without incremental delivery.
+    Complete,
+    /// Requests incremental provider events.
+    Streaming,
+}
+
+/// Stores provider-owned options that affect one exact model request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRequestMetadata {
+    provider: String,
+    model: String,
+    options: serde_json::Value,
+}
+
+impl ModelRequestMetadata {
+    /// Creates exact provider request metadata.
+    #[must_use]
+    pub fn new(
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        options: serde_json::Value,
+    ) -> Self {
+        Self {
+            provider: provider.into(),
+            model: model.into(),
+            options,
+        }
+    }
+
+    /// Returns the stable provider adapter identity.
+    #[must_use]
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    /// Returns the exact model identifier.
+    #[must_use]
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Returns provider-owned request options that affect the wire request.
+    #[must_use]
+    pub const fn options(&self) -> &serde_json::Value {
+        &self.options
+    }
+}
+
+impl Default for ModelRequestMetadata {
+    fn default() -> Self {
+        Self::new("custom", "unknown", serde_json::json!({}))
+    }
+}
+
 /// Represents incremental output produced while generating one assistant turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelEvent {
@@ -359,6 +417,11 @@ pub trait ModelEventSink {
 
 /// Generates a complete assistant turn from an append-only conversation.
 pub trait ConversationModel: Send {
+    /// Returns provider-owned metadata for one exact request mode.
+    fn request_metadata(&self, mode: ModelRequestMode) -> ModelRequestMetadata {
+        ModelRequestMetadata::new("custom", "unknown", serde_json::json!({"mode": mode}))
+    }
+
     /// Produces one assistant message using the supplied prompt and tools.
     ///
     /// # Errors
@@ -626,6 +689,22 @@ impl fmt::Debug for OpenAiChatCompletionsModel {
 }
 
 impl ConversationModel for OpenAiChatCompletionsModel {
+    fn request_metadata(&self, mode: ModelRequestMode) -> ModelRequestMetadata {
+        ModelRequestMetadata::new(
+            "openai-chat-completions",
+            &self.config.model,
+            serde_json::json!({
+                "n": 1,
+                "reasoning_effort": self.config.reasoning_effort,
+                "stream": match mode {
+                    ModelRequestMode::Complete => false,
+                    ModelRequestMode::Streaming => true,
+                },
+                "tool_choice": "auto",
+            }),
+        )
+    }
+
     fn generate_message(
         &mut self,
         system_prompt: &str,
@@ -1128,6 +1207,23 @@ mod tests {
         fn is_cancelled(&self) -> bool {
             self.cancelled
         }
+    }
+
+    #[test]
+    fn request_metadata_distinguishes_streaming_and_reasoning_options() {
+        let config = OpenAiChatCompletionsConfig::new("http://localhost/v1", "model")
+            .unwrap()
+            .with_reasoning_effort(ReasoningEffort::High);
+        let model = OpenAiChatCompletionsModel::new(config);
+        let complete = model.request_metadata(ModelRequestMode::Complete);
+        let streaming = model.request_metadata(ModelRequestMode::Streaming);
+
+        assert_eq!(complete.provider(), "openai-chat-completions");
+        assert_eq!(complete.model(), "model");
+        assert_eq!(complete.options()["stream"], false);
+        assert_eq!(streaming.options()["stream"], true);
+        assert_eq!(streaming.options()["reasoning_effort"], "high");
+        assert_ne!(complete, streaming);
     }
 
     #[test]

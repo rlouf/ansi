@@ -21,7 +21,7 @@ use crate::provider::conversation::{
 };
 use crate::provider::model::{
     ConversationModel, ConversationModelOutput, ModelError, ModelEvent, ModelEventSink,
-    ModelTiming, ModelToolDefinition, ModelUsage,
+    ModelRequestMetadata, ModelRequestMode, ModelTiming, ModelToolDefinition, ModelUsage,
 };
 use crate::semantic::action::Action;
 use crate::semantic::contract::{ActionContract, build_contract};
@@ -722,6 +722,12 @@ where
         let contract = self.action_contract();
         let compiled = self.compiler.compile(&self.surface, &contract)?;
         let attempts = self.recovery.model_attempts_per_turn();
+        let request_mode = if sink.wants_model_streaming() {
+            ModelRequestMode::Streaming
+        } else {
+            ModelRequestMode::Complete
+        };
+        let request_metadata = self.model.request_metadata(request_mode);
 
         let (attempt, usage, timing, tool_call_count) = loop {
             let attempt = self
@@ -736,7 +742,7 @@ where
                 + 1;
             sink.emit(CodingAgentEvent::ModelStarted { attempt });
             let started = Instant::now();
-            let generated = if sink.wants_model_streaming() {
+            let generated = if request_mode == ModelRequestMode::Streaming {
                 let mut model_sink = AgentModelEventSink { sink };
                 self.model.generate_message_streaming(
                     &self.system_prompt,
@@ -842,6 +848,7 @@ where
                 turn,
                 before,
                 compiled,
+                request_metadata,
                 assistant_message_index,
                 usage,
                 timing,
@@ -893,6 +900,7 @@ where
             turn,
             before,
             compiled,
+            request_metadata,
             assistant_message_index,
             usage,
             timing,
@@ -1504,6 +1512,7 @@ where
         turn: usize,
         conversation: ConversationCursor,
         compiled: CompiledSurface,
+        request_metadata: ModelRequestMetadata,
         assistant_message_index: usize,
         usage: Option<ModelUsage>,
         timing: Option<ModelTiming>,
@@ -1516,6 +1525,7 @@ where
             contract: compiled.contract().clone(),
             surface: compiled.definitions().to_vec(),
             constraint_mode: compiled.mode(),
+            request_metadata,
             assistant_message_index,
             actions: std::mem::take(&mut self.turn_actions),
             observations: std::mem::take(&mut self.turn_observations),

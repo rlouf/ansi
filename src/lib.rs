@@ -18,8 +18,8 @@ use crate::provider::codex::{ChatGptCodexConfig, ChatGptCodexModel, CodexAuthErr
 use crate::provider::conversation::Conversation;
 use crate::provider::model::{
     BearerToken, ConversationModel, ConversationModelOutput, ModelConfigError, ModelError,
-    ModelEventSink, ModelToolDefinition, OpenAiChatCompletionsConfig, OpenAiChatCompletionsModel,
-    ReasoningEffort,
+    ModelEventSink, ModelRequestMetadata, ModelRequestMode, ModelToolDefinition,
+    OpenAiChatCompletionsConfig, OpenAiChatCompletionsModel, ReasoningEffort,
 };
 use crate::repl::{
     AnsiAgentBackend, BackendAction, DEFAULT_COMMAND_COLUMNS, OutputStyle, ReplBackend,
@@ -209,6 +209,13 @@ enum CliModel {
 }
 
 impl ConversationModel for CliModel {
+    fn request_metadata(&self, mode: ModelRequestMode) -> ModelRequestMetadata {
+        match self {
+            Self::Codex(model) => model.request_metadata(mode),
+            Self::OpenAi(model) => model.request_metadata(mode),
+        }
+    }
+
     fn generate_message(
         &mut self,
         system_prompt: &str,
