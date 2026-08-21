@@ -20,14 +20,13 @@ use nix::sys::signal::{Signal, killpg};
 #[cfg(unix)]
 use nix::unistd::Pid;
 use regex::{Regex, RegexBuilder};
-use serde::Deserialize;
 use tempfile::NamedTempFile;
 use wait_timeout::ChildExt;
 
 use crate::capability::{
     CapabilityContract, CapabilityProvider, CapabilitySetupError, SessionContext,
 };
-use crate::semantic::action::{Action, SearchOutput, WriteTarget};
+use crate::semantic::action::{Action, Bash, Replacement, Search, SearchOutput, WriteTarget};
 use crate::semantic::observation::{
     ActionRejected, CommandFinished, EditApplied, FileRead, FileWritten, FilesFound, Observation,
     ObservedFile, RejectionReason, SearchCompleted, SearchMatch, WorkspaceObserved,
@@ -273,8 +272,13 @@ impl FilesystemWorld {
         self.workspace_epoch = self.workspace_epoch.saturating_add(1);
     }
 
-    fn read(&mut self, arguments: ReadArgs) -> Result<OperationResult, ActionFailure> {
-        let relative = self.file_path(&arguments.file_path, false)?;
+    fn read(
+        &mut self,
+        file_path: String,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<OperationResult, ActionFailure> {
+        let relative = self.file_path(&file_path, false)?;
         let absolute = self.root.join(&relative);
         let metadata = self.file_metadata(&relative)?;
         if metadata.len() > MAX_FILE_BYTES {
@@ -295,8 +299,8 @@ impl FilesystemWorld {
             )
         })?;
 
-        let offset = arguments.offset.unwrap_or(1);
-        let limit = arguments.limit.unwrap_or(DEFAULT_READ_LINES);
+        let offset = offset.unwrap_or(1);
+        let limit = limit.unwrap_or(DEFAULT_READ_LINES);
         if offset == 0 || limit == 0 || limit > MAX_READ_LINES {
             return Err(ActionFailure::new(
                 RejectionReason::InvalidArguments,
@@ -329,14 +333,18 @@ impl FilesystemWorld {
         Ok(OperationResult::new(observation))
     }
 
-    fn write(&mut self, arguments: WriteArgs) -> Result<OperationResult, ActionFailure> {
-        if arguments.content.len() > MAX_WRITE_BYTES {
+    fn write(
+        &mut self,
+        file_path: String,
+        content: String,
+    ) -> Result<OperationResult, ActionFailure> {
+        if content.len() > MAX_WRITE_BYTES {
             return Err(ActionFailure::new(
                 RejectionReason::InputTooLarge,
                 format!("Write accepts at most {MAX_WRITE_BYTES} bytes"),
             ));
         }
-        let relative = self.file_path(&arguments.file_path, true)?;
+        let relative = self.file_path(&file_path, true)?;
         let absolute = self.root.join(&relative);
         let existing = match fs::symlink_metadata(&absolute) {
             Ok(metadata) => Some(metadata),
@@ -369,12 +377,12 @@ impl FilesystemWorld {
         self.ensure_parent_directories(&relative)?;
         self.atomic_write(
             &relative,
-            arguments.content.as_bytes(),
+            content.as_bytes(),
             permissions,
             existing.is_none(),
             expected_revision,
         )?;
-        let revision = blake3::hash(arguments.content.as_bytes());
+        let revision = blake3::hash(content.as_bytes());
         self.read_stamps.insert(relative.clone(), revision);
         self.observed_revisions.remove(&relative);
         let file = self.file_reference(&relative);
@@ -384,7 +392,7 @@ impl FilesystemWorld {
             previous_revision: expected_revision
                 .map(|revision| Revision::new(revision.to_hex().to_string())),
             revision: Revision::new(revision.to_hex().to_string()),
-            contents: arguments.content,
+            contents: content,
             workspace_revision: workspace.workspace_revision.clone(),
         });
         Ok(OperationResult::new(observation))
@@ -393,7 +401,7 @@ impl FilesystemWorld {
     fn edit_exact(
         &mut self,
         file_path: String,
-        edits: Vec<ExactEdit>,
+        edits: Vec<Replacement>,
         replace_all: bool,
     ) -> Result<OperationResult, ActionFailure> {
         if edits.is_empty() {
@@ -403,13 +411,13 @@ impl FilesystemWorld {
             ));
         }
         for edit in &edits {
-            if edit.old_text.is_empty() {
+            if edit.search.is_empty() {
                 return Err(ActionFailure::new(
                     RejectionReason::InvalidArguments,
                     "edit target cannot be empty",
                 ));
             }
-            if edit.old_text == edit.new_text {
+            if edit.search == edit.replacement {
                 return Err(ActionFailure::new(
                     RejectionReason::NoChange,
                     "edit target and replacement are identical",
@@ -451,7 +459,7 @@ impl FilesystemWorld {
         let mut spans = Vec::new();
         for edit in &edits {
             let matches = content
-                .match_indices(&edit.old_text)
+                .match_indices(&edit.search)
                 .map(|(start, _matched)| start)
                 .collect::<Vec<_>>();
             if matches.is_empty() {
@@ -475,8 +483,8 @@ impl FilesystemWorld {
             {
                 spans.push(EditSpan {
                     start,
-                    end: start + edit.old_text.len(),
-                    new_text: edit.new_text.as_str(),
+                    end: start + edit.search.len(),
+                    new_text: edit.replacement.as_str(),
                 });
             }
         }
@@ -523,14 +531,19 @@ impl FilesystemWorld {
         Ok(OperationResult::new(observation))
     }
 
-    fn glob(&mut self, arguments: GlobArgs) -> Result<OperationResult, ActionFailure> {
-        if arguments.pattern.is_empty() {
+    fn glob(
+        &mut self,
+        pattern: String,
+        path: Option<PathBuf>,
+    ) -> Result<OperationResult, ActionFailure> {
+        if pattern.is_empty() {
             return Err(ActionFailure::new(
                 RejectionReason::InvalidArguments,
                 "pattern cannot be empty",
             ));
         }
-        let scope = self.scope_path(arguments.path.as_deref(), true)?;
+        let path = path.map(|path| path.to_string_lossy().into_owned());
+        let scope = self.scope_path(path.as_deref(), true)?;
         let metadata = fs::metadata(self.root.join(&scope))
             .map_err(|error| self.io_failure(&self.root.join(&scope), error))?;
         if !metadata.is_dir() {
@@ -539,7 +552,7 @@ impl FilesystemWorld {
                 format!("{} is not a directory", self.root.join(&scope).display()),
             ));
         }
-        let matcher = compile_glob(&arguments.pattern)?;
+        let matcher = compile_glob(&pattern)?;
         let mut matches = Vec::new();
         for relative in self.walk_files(&scope)? {
             let scoped = relative.strip_prefix(&scope).unwrap_or(&relative);
@@ -562,28 +575,41 @@ impl FilesystemWorld {
             .collect();
         let workspace_revision = self.workspace_revision()?;
         let observation = Observation::FilesFound(FilesFound {
-            pattern: arguments.pattern.clone(),
+            pattern,
             files: file_references,
             workspace_revision,
         });
         Ok(OperationResult::new(observation))
     }
 
-    fn grep(&mut self, arguments: GrepArgs) -> Result<OperationResult, ActionFailure> {
-        if arguments.pattern.is_empty() {
+    fn search(&mut self, search: Search) -> Result<OperationResult, ActionFailure> {
+        let Search {
+            pattern,
+            path,
+            glob,
+            output,
+            before,
+            after,
+            case_insensitive,
+            file_type,
+            head_limit,
+            offset,
+            multiline,
+        } = search;
+        if pattern.is_empty() {
             return Err(ActionFailure::new(
                 RejectionReason::InvalidArguments,
                 "pattern cannot be empty",
             ));
         }
-        let regex = compile_regex(&arguments)?;
-        let scope = self.scope_path(arguments.path.as_deref(), true)?;
-        let filter = arguments.glob.as_deref().map(compile_glob).transpose()?;
+        let regex = compile_regex(&pattern, case_insensitive, multiline)?;
+        let path = path.map(|path| path.to_string_lossy().into_owned());
+        let scope = self.scope_path(path.as_deref(), true)?;
+        let filter = glob.as_deref().map(compile_glob).transpose()?;
         let files = self.search_files(&scope)?;
-        let mode = arguments.output_mode.unwrap_or_default();
         let mut semantic_matches = Vec::new();
         for relative in files {
-            if !matches_file_filter(&relative, filter.as_ref(), arguments.file_type.as_deref()) {
+            if !matches_file_filter(&relative, filter.as_ref(), file_type.as_deref()) {
                 continue;
             }
             let absolute = self.root.join(&relative);
@@ -600,31 +626,27 @@ impl FilesystemWorld {
                 continue;
             };
             let lines = content.lines().collect::<Vec<_>>();
-            let matching_lines =
-                matching_line_indices(&regex, content, &lines, arguments.multiline);
+            let matching_lines = matching_line_indices(&regex, content, &lines, multiline);
             if matching_lines.is_empty() {
                 continue;
             }
             let file = self.file_reference(&relative);
-            match mode {
-                GrepOutputMode::FilesWithMatches => {
+            match output {
+                SearchOutput::FilesWithMatches => {
                     semantic_matches.push(SearchMatch {
                         file,
                         line: None,
                         excerpt: String::new(),
                     });
                 }
-                GrepOutputMode::Count => {
+                SearchOutput::Count => {
                     semantic_matches.push(SearchMatch {
                         file,
                         line: None,
                         excerpt: matching_lines.len().to_string(),
                     });
                 }
-                GrepOutputMode::Content => {
-                    let context = arguments.context.or(arguments.context_alias);
-                    let before = context.or(arguments.before_context).unwrap_or(0);
-                    let after = context.or(arguments.after_context).unwrap_or(0);
+                SearchOutput::Content => {
                     let mut selected = BTreeSet::new();
                     for line in &matching_lines {
                         let start = line.saturating_sub(before);
@@ -638,11 +660,7 @@ impl FilesystemWorld {
                     for index in selected {
                         semantic_matches.push(SearchMatch {
                             file,
-                            line: arguments
-                                .line_numbers
-                                .unwrap_or(true)
-                                .then(|| u64::try_from(index + 1).ok())
-                                .flatten(),
+                            line: u64::try_from(index + 1).ok(),
                             excerpt: lines[index].to_owned(),
                         });
                     }
@@ -650,8 +668,8 @@ impl FilesystemWorld {
             }
         }
 
-        let offset = arguments.offset.unwrap_or(0).min(semantic_matches.len());
-        let requested = arguments.head_limit.unwrap_or(DEFAULT_GREP_RESULTS);
+        let offset = offset.min(semantic_matches.len());
+        let requested = head_limit.unwrap_or(DEFAULT_GREP_RESULTS);
         let end = if requested == 0 {
             semantic_matches.len()
         } else {
@@ -661,12 +679,8 @@ impl FilesystemWorld {
         let semantic_matches = semantic_matches[offset..end].to_vec();
         let workspace_revision = self.workspace_revision()?;
         let observation = Observation::SearchCompleted(SearchCompleted {
-            query: arguments.pattern.clone(),
-            output: match mode {
-                GrepOutputMode::Content => SearchOutput::Content,
-                GrepOutputMode::FilesWithMatches => SearchOutput::FilesWithMatches,
-                GrepOutputMode::Count => SearchOutput::Count,
-            },
+            query: pattern,
+            output,
             matches: semantic_matches,
             truncated,
             workspace_revision,
@@ -674,14 +688,18 @@ impl FilesystemWorld {
         Ok(OperationResult::new(observation))
     }
 
-    fn bash(&mut self, arguments: BashArgs) -> Result<OperationResult, ActionFailure> {
-        if arguments.command.trim().is_empty() {
+    fn bash(&mut self, bash: Bash) -> Result<OperationResult, ActionFailure> {
+        let Bash {
+            command: command_text,
+            timeout_millis,
+        } = bash;
+        if command_text.trim().is_empty() {
             return Err(ActionFailure::new(
                 RejectionReason::InvalidArguments,
                 "command cannot be empty",
             ));
         }
-        let timeout = arguments.timeout.unwrap_or(DEFAULT_BASH_TIMEOUT_MILLIS);
+        let timeout = timeout_millis.unwrap_or(DEFAULT_BASH_TIMEOUT_MILLIS);
         if timeout == 0 || timeout > MAX_BASH_TIMEOUT_MILLIS {
             return Err(ActionFailure::new(
                 RejectionReason::InvalidArguments,
@@ -693,7 +711,7 @@ impl FilesystemWorld {
         let mut command = Command::new("bash");
         command
             .arg("-lc")
-            .arg(&arguments.command)
+            .arg(&command_text)
             .current_dir(&self.root)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -738,7 +756,7 @@ impl FilesystemWorld {
         let duration_millis = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         let workspace = self.observe_workspace()?;
         let observation = Observation::CommandFinished(CommandFinished {
-            command: arguments.command,
+            command: command_text,
             exit_code: status.code(),
             timed_out,
             duration_millis,
@@ -1082,72 +1100,28 @@ impl World for FilesystemWorld {
     fn execute(&mut self, action: Action) -> Result<Observation, WorldError> {
         let attempted = action.clone();
         let result = match action {
-            Action::Read(read) => self.path_for_reference(read.file).and_then(|path| {
-                self.read(ReadArgs {
-                    file_path: path,
-                    offset: read.offset,
-                    limit: read.limit,
-                })
-            }),
+            Action::Read(read) => self
+                .path_for_reference(read.file)
+                .and_then(|path| self.read(path, read.offset, read.limit)),
             Action::Write(write) => match write.target {
-                WriteTarget::Create { path } => self.write(WriteArgs {
-                    file_path: path.to_string_lossy().into_owned(),
-                    content: write.content,
-                }),
+                WriteTarget::Create { path } => {
+                    self.write(path.to_string_lossy().into_owned(), write.content)
+                }
                 WriteTarget::Overwrite {
                     file,
                     base_revision,
                 } => self.path_for_reference(file).and_then(|path| {
                     self.ensure_supplied_revision(&path, &base_revision)?;
-                    self.write(WriteArgs {
-                        file_path: path,
-                        content: write.content,
-                    })
+                    self.write(path, write.content)
                 }),
             },
             Action::Edit(edit) => self.path_for_reference(edit.file).and_then(|path| {
                 self.ensure_supplied_revision(&path, &edit.base_revision)?;
-                self.edit_exact(
-                    path,
-                    edit.replacements
-                        .into_iter()
-                        .map(|replacement| ExactEdit {
-                            old_text: replacement.search,
-                            new_text: replacement.replacement,
-                        })
-                        .collect(),
-                    edit.replace_all,
-                )
+                self.edit_exact(path, edit.replacements, edit.replace_all)
             }),
-            Action::Glob(glob) => self.glob(GlobArgs {
-                pattern: glob.pattern,
-                path: glob.path.map(|path| path.to_string_lossy().into_owned()),
-            }),
-            Action::Search(search) => self.grep(GrepArgs {
-                pattern: search.pattern,
-                path: search.path.map(|path| path.to_string_lossy().into_owned()),
-                glob: search.glob,
-                output_mode: Some(match search.output {
-                    SearchOutput::Content => GrepOutputMode::Content,
-                    SearchOutput::FilesWithMatches => GrepOutputMode::FilesWithMatches,
-                    SearchOutput::Count => GrepOutputMode::Count,
-                }),
-                before_context: Some(search.before),
-                after_context: Some(search.after),
-                context_alias: None,
-                context: None,
-                line_numbers: Some(true),
-                case_insensitive: search.case_insensitive,
-                file_type: search.file_type,
-                head_limit: search.head_limit,
-                offset: Some(search.offset),
-                multiline: search.multiline,
-            }),
-            Action::Bash(bash) => self.bash(BashArgs {
-                command: bash.command,
-                timeout: bash.timeout_millis,
-                _description: None,
-            }),
+            Action::Glob(glob) => self.glob(glob.pattern, glob.path),
+            Action::Search(search) => self.search(search),
+            Action::Bash(bash) => self.bash(bash),
         };
 
         match result {
@@ -1227,84 +1201,11 @@ impl FilesystemWorld {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReadArgs {
-    file_path: String,
-    offset: Option<usize>,
-    limit: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WriteArgs {
-    file_path: String,
-    content: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ExactEdit {
-    old_text: String,
-    new_text: String,
-}
-
 #[derive(Debug)]
 struct EditSpan<'a> {
     start: usize,
     end: usize,
     new_text: &'a str,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GlobArgs {
-    pattern: String,
-    path: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum GrepOutputMode {
-    Content,
-    #[default]
-    FilesWithMatches,
-    Count,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GrepArgs {
-    pattern: String,
-    path: Option<String>,
-    glob: Option<String>,
-    output_mode: Option<GrepOutputMode>,
-    #[serde(rename = "-B")]
-    before_context: Option<usize>,
-    #[serde(rename = "-A")]
-    after_context: Option<usize>,
-    #[serde(rename = "-C")]
-    context_alias: Option<usize>,
-    context: Option<usize>,
-    #[serde(rename = "-n")]
-    line_numbers: Option<bool>,
-    #[serde(rename = "-i", default)]
-    case_insensitive: bool,
-    #[serde(rename = "type")]
-    file_type: Option<String>,
-    head_limit: Option<usize>,
-    offset: Option<usize>,
-    #[serde(default)]
-    multiline: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BashArgs {
-    command: String,
-    timeout: Option<u64>,
-    #[serde(rename = "description")]
-    _description: Option<String>,
 }
 
 fn compile_glob(pattern: &str) -> Result<GlobSet, ActionFailure> {
@@ -1324,19 +1225,20 @@ fn compile_glob(pattern: &str) -> Result<GlobSet, ActionFailure> {
     })
 }
 
-fn compile_regex(arguments: &GrepArgs) -> Result<Regex, ActionFailure> {
-    RegexBuilder::new(&arguments.pattern)
-        .case_insensitive(arguments.case_insensitive)
+fn compile_regex(
+    pattern: &str,
+    case_insensitive: bool,
+    multiline: bool,
+) -> Result<Regex, ActionFailure> {
+    RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
         .multi_line(true)
-        .dot_matches_new_line(arguments.multiline)
+        .dot_matches_new_line(multiline)
         .build()
         .map_err(|error| {
             ActionFailure::new(
                 RejectionReason::InvalidRegex,
-                format!(
-                    "invalid regular expression {:?}: {error}",
-                    arguments.pattern
-                ),
+                format!("invalid regular expression {pattern:?}: {error}"),
             )
         })
 }

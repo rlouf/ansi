@@ -8,6 +8,7 @@ use crate::capability::CapabilityInvocation;
 use crate::semantic::action::{
     Action, Bash, Edit, Glob, Read, Replacement, Search, SearchOutput, Write, WriteTarget,
 };
+use crate::semantic::contract::{ActionContract, ActionPermit, ContractViolation};
 use crate::semantic::knowledge::KnowledgeState;
 use crate::semantic::observation::{Observation, RejectionReason};
 use crate::surface::presentation::{ModelResultErrorCode, ModelVisibleResult, PresentationError};
@@ -19,6 +20,29 @@ pub(crate) enum LoweredInvocation {
     Capability(CapabilityInvocation),
 }
 
+/// Either one authorized semantic action or one routed custom capability.
+#[derive(Debug)]
+pub(crate) enum AuthorizedInvocation {
+    Semantic(ActionPermit),
+    Capability(CapabilityInvocation),
+}
+
+/// Authorizes a lowered invocation against current semantic knowledge.
+pub(crate) fn authorize_invocation(
+    invocation: LoweredInvocation,
+    contract: &ActionContract,
+    knowledge: &KnowledgeState,
+) -> Result<AuthorizedInvocation, ContractViolation> {
+    match invocation {
+        LoweredInvocation::Semantic(action) => contract
+            .authorize(&action, knowledge)
+            .map(AuthorizedInvocation::Semantic),
+        LoweredInvocation::Capability(invocation) => {
+            Ok(AuthorizedInvocation::Capability(invocation))
+        }
+    }
+}
+
 /// Lowers canonical presentation arguments using current authoritative knowledge.
 pub(crate) fn lower_invocation(
     invocation: CapabilityInvocation,
@@ -26,10 +50,15 @@ pub(crate) fn lower_invocation(
     workspace_root: &Path,
 ) -> Result<LoweredInvocation, PresentationError> {
     let tool = invocation.capability_id().as_str().to_owned();
-    if !matches!(
-        tool.as_str(),
-        "fs.read" | "fs.write" | "fs.edit" | "fs.glob" | "fs.search" | "process.bash"
-    ) {
+    const BUILTIN_CAPABILITIES: [&str; 6] = [
+        "fs.read",
+        "fs.write",
+        "fs.edit",
+        "fs.glob",
+        "fs.search",
+        "process.bash",
+    ];
+    if !BUILTIN_CAPABILITIES.contains(&tool.as_str()) {
         return Ok(LoweredInvocation::Capability(invocation));
     }
     let (_tool, arguments) = invocation.into_parts();

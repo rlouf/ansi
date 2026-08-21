@@ -30,7 +30,9 @@ use crate::semantic::observation::Observation;
 use crate::surface::compiler::{
     ActionCompiler, CompileError, CompiledSurface, ConstraintMode, UnconstrainedCompiler,
 };
-use crate::surface::lowering::{LoweredInvocation, lower_invocation, render_observation};
+use crate::surface::lowering::{
+    AuthorizedInvocation, authorize_invocation, lower_invocation, render_observation,
+};
 use crate::surface::presentation::{ModelResultErrorCode, ModelSurface, ModelVisibleResult};
 use crate::surface::profile::ModelProfile;
 use crate::world::filesystem::{FilesystemProvider, FilesystemWorld};
@@ -1417,18 +1419,23 @@ where
         match decoded {
             Ok(Some(decoded)) => {
                 let binding_index = decoded.binding_index();
-                match lower_invocation(
+                let lowered = lower_invocation(
                     decoded.into_invocation(),
                     &self.knowledge,
                     &self.workspace_root,
-                ) {
-                    Ok(LoweredInvocation::Semantic(action)) => {
-                        if let Err(error) = contract.authorize(&action, &self.knowledge) {
-                            return ModelVisibleResult::error(
-                                ModelResultErrorCode::InvalidArguments,
-                                error.to_string(),
-                            );
-                        }
+                );
+                let lowered = match lowered {
+                    Ok(lowered) => lowered,
+                    Err(error) => {
+                        return ModelVisibleResult::error(
+                            ModelResultErrorCode::InvalidArguments,
+                            error.to_string(),
+                        );
+                    }
+                };
+                match authorize_invocation(lowered, contract, &self.knowledge) {
+                    Ok(AuthorizedInvocation::Semantic(permit)) => {
+                        let action = permit.into_action();
                         let refresh_after = match &action {
                             Action::Write(_) | Action::Edit(_) | Action::Bash(_) => true,
                             Action::Read(_) | Action::Glob(_) | Action::Search(_) => false,
@@ -1469,7 +1476,7 @@ where
                         });
                         render_observation(&observation, &self.knowledge)
                     }
-                    Ok(LoweredInvocation::Capability(invocation)) => {
+                    Ok(AuthorizedInvocation::Capability(invocation)) => {
                         sink.emit(CodingAgentEvent::CapabilityStarted(invocation.clone()));
                         let outcome = self.tools.execute_capability(invocation);
                         self.surface.encode_result(binding_index, outcome)

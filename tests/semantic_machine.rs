@@ -69,7 +69,7 @@ fn read_snapshot_unlocks_only_a_revision_bound_exact_edit() {
         }],
         replace_all: false,
     });
-    assert_eq!(after_read.authorize(&valid, &state), Ok(()));
+    assert!(after_read.authorize(&valid, &state).is_ok());
 
     let invented_search = Action::Edit(Edit {
         file: source,

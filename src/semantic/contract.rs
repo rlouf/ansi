@@ -45,6 +45,24 @@ pub struct ActionContract {
     bash_available: bool,
 }
 
+/// Carries one canonical action authorized against current knowledge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionPermit(Action);
+
+impl ActionPermit {
+    /// Returns the authorized canonical action.
+    #[must_use]
+    pub const fn action(&self) -> &Action {
+        &self.0
+    }
+
+    /// Consumes the permit and returns its canonical action.
+    #[must_use]
+    pub fn into_action(self) -> Action {
+        self.0
+    }
+}
+
 impl ActionContract {
     /// Returns the workspace revision against which this contract was derived.
     #[must_use]
@@ -201,20 +219,26 @@ impl ActionContract {
         &self,
         action: &Action,
         knowledge: &KnowledgeState,
-    ) -> Result<(), ContractViolation> {
+    ) -> Result<ActionPermit, ContractViolation> {
         self.validate(action)?;
-        let Action::Edit(edit) = action else {
-            return Ok(());
-        };
-        let Some(snapshot) = knowledge.snapshot(edit.file, &edit.base_revision) else {
-            return Err(ContractViolation::UneditableFile { file: edit.file });
-        };
-        for replacement in &edit.replacements {
-            if !snapshot.contents().contains(&replacement.search) {
-                return Err(ContractViolation::EditSearchNotInSnapshot);
+        match action {
+            Action::Edit(edit) => {
+                let Some(snapshot) = knowledge.snapshot(edit.file, &edit.base_revision) else {
+                    return Err(ContractViolation::UneditableFile { file: edit.file });
+                };
+                for replacement in &edit.replacements {
+                    if !snapshot.contents().contains(&replacement.search) {
+                        return Err(ContractViolation::EditSearchNotInSnapshot);
+                    }
+                }
             }
+            Action::Read(_read) => {}
+            Action::Write(_write) => {}
+            Action::Glob(_glob) => {}
+            Action::Search(_search) => {}
+            Action::Bash(_bash) => {}
         }
-        Ok(())
+        Ok(ActionPermit(action.clone()))
     }
 }
 
