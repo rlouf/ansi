@@ -1,124 +1,209 @@
-# Content-addressed session storage
+# Rewriting ansi from scratch
 
-Status: implemented as SQLite session-store format 3.
+Short version: I’d keep `ansi`’s semantic thesis and replace most of the orchestration around it.
 
-The content-addressed store sits underneath the canonical session event graph
-rather than replacing it. Runtime code continues to use typed Rust values;
-canonical encoding and generic object envelopes belong at the persistence
-boundary. The store is one transactional SQLite database, not a loose-files
-blob store.
-
-## 1. Introduce objects, derivations, and refs
-
-Add a small storage vocabulary:
+The strongest idea is still:
 
 ```text
-Object      immutable typed payload identified by its content
-Derivation  immutable explanation of how an output was produced
-Ref         mutable name pointing at an immutable object
+model syntax → canonical action → authorization → execution → observation
+                                                    ↓
+                                                knowledge
 ```
 
-Create domain-specific identifier newtypes for objects and derivations. Mint
-full BLAKE3 addresses from versioned, domain-separated canonical bytes. Define
-one canonical encoding and pin it with golden test vectors so field ordering,
-number formatting, and schema changes cannot silently alter identity.
+The read-before-write checks, model-independent actions, profile-specific tool surfaces, typed observations, Unix-friendly CLI, streaming REPL, and branchable sessions are all worth preserving.
 
-The initial SQLite schema should contain immutable objects, derivations and
-their ordered inputs, and named refs. Inserts are idempotent. Reads and imports
-must recompute and verify addresses. Keep schema version and creation metadata
-outside identity-bearing bytes.
+The storage invariant should be:
 
-Do not replace `Action`, `Observation`, `ConversationMessage`, or other runtime
-types with stringly typed graph values. Serialize those types into versioned
-object schemas only when crossing the storage boundary.
+> Anything that can affect the exact bytes sent to a model must be content-addressed.
 
-## 2. Record prompt provenance as an object graph
+## 1. Make one event log the source of truth
 
-Represent every exact model invocation as a prompt object linking separately
-addressed components:
+Currently a turn is represented simultaneously as:
+
+- `Conversation`
+- `CodingTraceEvent`
+- `Trajectory`
+- `UserActionTrace`
+- `CodingAgentDelta`
+- `SessionEvent`
+- stored manifests
+- rendered `ReplOutput`
+
+That duplication is visible in `src/runtime/agent.rs`, `src/runtime/trajectory.rs`, and `src/repl/backend.rs`.
+
+I’d define one immutable `SessionEvent` stream as the source of truth for orchestration: what happened, in what order, and how the session state changed. Conversation, knowledge, trajectory, history, context preview, JSON output, and UI rendering would all be projections derived from it. Checkpoints would be disposable caches, never another authoritative representation.
+
+The content-addressed store would remain authoritative for the exact material that crosses the model boundary. Events would refer to those objects by ID. The journal owns sequencing; the object store owns context bytes.
+
+## 2. Replace the giant agent with a reducer and effect runner
+
+`CodingAgent` currently owns the model, tools, profile, conversation, knowledge, several journals, temporary turn buffers, retries, and lifecycle state.
+
+I’d split it into:
 
 ```text
-system prompt
-conversation prefix
-model tool definitions
-ActionContract + workspace revision
-provider request options
-        -> prompt request
-        -> model response
-        -> tool call
-        -> observation
+Command → pure Session reducer → Effects → durable Events
+                              ↘ model / tools / shell
 ```
 
-Record derivations for prompt compilation, model response projection, tool
-lowering, capability or action execution, and knowledge refresh. Provider-only
-continuation state remains part of the relevant assistant-response object but
-does not become authoritative semantic knowledge.
+The state machine would have explicit states such as `Idle`, `Generating`, `ExecutingTools`, `AwaitingUser`, and `Failed`. This would make cancellation, retries, crash recovery, and replay much easier to reason about and test.
 
-`%context` renders the exact compiled components that would form the next
-invocation without mutating the session. Every completed invocation persists
-its exact prefix, system prompt, model surface, contract, request metadata,
-response, calls, lowered actions, and observations as linked objects and
-derivations. Prompt inspection, component-level diff, and replay by object id
-can be added later; creating and inspecting provenance must never invoke a
-model.
+## 3. Have one typed tool pipeline
 
-## 3. Content-address repeated heavy values
-
-Move repeated or potentially large values out of `SessionEvent` deltas and
-checkpoints first:
-
-- conversation messages and provider continuation items;
-- `ActionContract` and compiled model tool definitions;
-- actions and authoritative observations, including file and command output;
-- durable `ReplOutput` payloads;
-- checkpoint manifests.
-
-Session deltas and checkpoints should become small manifests of object ids.
-Componentize checkpoints rather than storing each complete snapshot as one
-opaque blob; otherwise a one-message change would still duplicate the whole
-snapshot. Preserve power-of-two checkpoints initially and measure restore cost
-before changing their cadence.
-
-Deduplication is a storage property, not an execution cache. Never reuse model,
-Bash, edit, write, or other effectful results merely because their inputs have
-the same addresses. Pure compilation products may be cached later if their
-complete inputs and implementation version are part of the key.
-
-## 4. Make branch heads atomic refs
-
-Store each parent-linked session event as an immutable object and point named
-session refs at event ids:
+The current built-in path effectively goes through:
 
 ```text
-session/main   -> event object id
-session/fork-3 -> event object id
+JSON
+→ CapabilityInvocation
+→ string-ID dispatch
+→ private argument structs
+→ Action
+→ another set of private argument structs
+→ filesystem operation
 ```
 
-Move a branch ref with compare-and-swap semantics: the write supplies the head
-it observed and the requested new head. A stale writer receives a conflict
-instead of silently discarding another append. Forking creates a new ref at an
-existing event; switching changes only the active ref selected by the frontend.
-Branch-local prompt numbers remain derived from event ancestry and are not
-part of global storage identity.
+I’d use one pipeline:
 
-Commit all objects, derivations, the new event, and the ref move in one SQLite
-transaction. A failed transaction must leave neither an advanced branch head
-nor a partially durable turn.
+```text
+provider call
+→ profile decoder
+→ CanonicalCommand
+→ authorize(state) → Permit
+→ execute(Permit)
+→ Effect/Observation
+→ profile renderer
+```
 
-## 5. Append instead of rewriting the CBOR store
+A `Permit` would contain the pinned file revision and relevant limits. Tool schemas, Rust input types, validation, and execution arguments would originate from one definition rather than being manually repeated.
 
-Whole-file CBOR persistence is replaced by incremental SQLite appends. One turn
-writes only previously unseen objects, its derivations, one session-event
-object, and one branch-ref update. Startup restores the selected head by finding
-the nearest checkpoint and replaying later delta manifests.
+## 4. Make contracts lightweight
 
-Format 3 includes a one-time importer for version-2 CBOR stores. It retains the
-old file with a `.v2.cbor` suffix and validates restoration before replacing it.
-Tests cover transaction rollback, stale writers, verified reads, corruption,
-fork/switch restoration, legacy import, and deduplication of repeated contracts
-and tool definitions.
+`EditTargetContract` currently embeds complete file contents. Contracts are then cloned into compiled surfaces and turn trajectories. That becomes expensive and complicates persistence.
 
-Garbage collection is a later, explicit operation. It should mark from all
-session refs and other retained roots, traverse event and object links, and
-only then sweep unreachable objects. Hash-chain notarization, remote stores,
-and automatic model-result memoization are outside this plan.
+I’d store file contents once as an artifact and let contracts refer to `(file, revision, artifact_id)`. Authorization can inspect the artifact when necessary; persisted turn metadata remains small.
+
+I’d also make dynamic constraints real. Today static and unconstrained compilation return essentially the same definitions, while dynamic compilation is an unsupported marker. In the rewrite, provider capabilities would determine whether known paths, limits, and legal variants can be specialized into the tool schema.
+
+## 5. Stop hashing the entire workspace before every model turn
+
+Workspace observation currently walks the repository and reads every file to compute a global revision. That will eventually dominate latency on large repositories.
+
+I’d use:
+
+- Stable workspace-relative path identities.
+- Lazy content hashes for files actually read or modified.
+- Exact compare-and-swap validation immediately before writes.
+- A workspace epoch that invalidates cached knowledge after Bash or human shell execution.
+- Optional filesystem notifications as an optimization, never as the safety mechanism.
+
+This keeps the important safety property without repeatedly hashing unrelated files.
+
+## 6. Make the runtime asynchronous internally
+
+Model streaming, cancellation, subprocess output, timeouts, and signals are naturally asynchronous. The current model API has separate complete and streaming methods with a cooperative sink, while the REPL backend owns threads and cancellation state.
+
+I’d use one streaming model interface and a cancellation token. OpenAI, Codex, tool execution, and terminal rendering would consume the same event stream. A synchronous facade could remain for library callers.
+
+## 7. Separate context addressing from orchestration
+
+I would keep the content-addressed model-context graph, append-only history, branching, provenance, deduplication, and transactional branch heads. The simplification is not to address only large values; it is to stop representing session control flow through several overlapping manifest hierarchies.
+
+Everything eligible to influence a provider request should have a stable content address:
+
+- system prompts;
+- ordered conversation messages;
+- exact rendered tool results and observations;
+- provider continuation and reasoning state;
+- tool definitions and JSON Schemas;
+- model, reasoning, and provider request options;
+- the ordered model-request manifest itself.
+
+Addressing each component is insufficient because ordering affects what the model sees. The complete request manifest should therefore also be addressed:
+
+```text
+ModelRequest
+├── provider + model
+├── system_prompt: b3:...
+├── messages: [b3:..., b3:..., b3:...]
+├── tools: [b3:..., b3:...]
+└── options: b3:...
+```
+
+Semantic observations and their exact model-visible rendering should be separate linked objects. This preserves replay across renderer changes:
+
+```text
+CommandFinished b3:semantic...
+    + tool-result-renderer-v2
+    → ToolResultMessage b3:context...
+```
+
+The append-only journal should contain the orchestration that links these objects:
+
+```text
+UserSubmitted       { message: b3:... }
+ModelRequested      { request: b3:... }
+AssistantCompleted  { request: b3:..., response: b3:... }
+ToolAuthorized      { call_id, action, pinned_revision }
+ToolCompleted       { call_id, observation: b3:..., model_result: b3:... }
+TurnCompleted       { turn, next_state }
+```
+
+Transient UI and lifecycle details that cannot affect future context remain journal events or ephemeral frontend events rather than independent context objects: spinner updates, terminal width, pager activity, cancellation requests, checkpoint creation, and branch selection.
+
+A sufficient SQLite design would be roughly:
+
+```text
+objects(id, kind, schema, bytes)
+derivations(id, producer, output_id, input_ids, parameters)
+events(id, parent_id, kind, payload, event_hash, created_at)
+branches(name, head_event_id)
+```
+
+Branch movement and all newly referenced objects should commit atomically. Events can form a hash chain for tamper-evident sequencing, while context objects retain independent content identity and deduplication.
+
+This still allows the CBOR → base64 → JSON representation and the session-specific manifest graph to be simplified. The goal is not less addressing at the model boundary; it is a clearer division:
+
+> Content-address the context; journal the orchestration.
+
+## 8. Make frontends boring
+
+The library should expose something close to:
+
+```rust
+RuntimeBuilder
+Session::dispatch(Command)
+Session::events()
+Session::snapshot()
+```
+
+The terminal REPL, one-shot mode, JSONL output, and custom harness would be thin clients. CLI parsing and provider selection would move out of the main library; `src/lib.rs` currently contains a substantial amount of binary-specific composition.
+
+The resulting source layout would probably be:
+
+```text
+core/       commands, events, reducer, projections
+tools/      canonical tools, authorization, executors
+models/     provider-neutral protocol and adapters
+store/      journal, branches, artifacts, migrations
+frontends/  REPL, human renderer, JSONL, one-shot CLI
+```
+
+Most importantly, I would not weaken the semantic boundary to simplify the code. The rewrite should still ensure that model-facing syntax never directly determines filesystem authority. I’d simplify how that invariant is represented—not remove it.
+
+## Implementation checklist
+
+- [x] Record the target architecture and the model-context addressing invariant.
+- [ ] Add characterization tests for replay, context identity, branching, and executor safety.
+- [ ] Introduce one durable session-event vocabulary and pure state projections.
+- [ ] Make conversation, knowledge, trajectory, and history projections of session events.
+- [ ] Address exact system prompts, messages, rendered results, tool definitions, provider state, and request options.
+- [ ] Address the ordered model-request manifest and record request/response derivations.
+- [ ] Replace overlapping snapshot, delta, trace, and trajectory persistence manifests with journal events and disposable checkpoints.
+- [ ] Unify built-in and custom execution behind decode → canonical command → authorize → permit → execute → observation → render.
+- [ ] Generate canonical schemas and executor argument types from one tool definition.
+- [ ] Replace content-bearing action contracts with lightweight artifact references.
+- [ ] Replace full-workspace content hashing with stable paths, lazy file revisions, workspace epochs, and execution-time compare-and-swap checks.
+- [ ] Replace the dual synchronous model interface with one asynchronous event stream and cancellation token.
+- [ ] Move CLI composition out of the library and make REPL, one-shot, human, and JSONL frontends thin event consumers.
+- [ ] Preserve format-3 import, exact context replay, branch restoration, and Unix CLI behavior.
+- [ ] Complete formatting, unit, integration, documentation, clippy, and replay-equivalence checks.
