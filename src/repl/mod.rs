@@ -4,9 +4,12 @@
 //! renders narrow runtime events. [`AnsiAgentBackend`] connects those events to
 //! a coding agent without coupling terminal mechanics to model execution.
 
-pub(crate) mod backend;
+mod activity;
+mod backend;
 mod input;
+pub(crate) mod log;
 mod output;
+mod render;
 mod terminal;
 
 pub use crate::runtime::agent::UserShellInvocation;

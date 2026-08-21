@@ -19,10 +19,8 @@ use crate::store::content::{
 };
 use crate::surface::compiler::SchemaConstraintMode;
 
-use crate::repl::ReplOutput;
-use crate::repl::backend::{
-    ReplBackendError, ReplLogEntry, SessionEventId, SessionInput, SessionLog,
-};
+use crate::repl::log::{ReplLogEntry, SessionEventId, SessionInput, SessionLog};
+use crate::repl::{ReplBackendError, ReplOutput};
 
 const FORMAT_VERSION: &str = "1";
 const FORMAT_SETTING: &str = "ansi.session_store.version";

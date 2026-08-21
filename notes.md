@@ -177,14 +177,17 @@ Session::projection()
 
 The terminal REPL, one-shot mode, JSONL output, and custom harness would be thin clients. CLI parsing and provider selection would move out of the library root; that composition now lives in `src/frontends/`.
 
-The resulting source layout would probably be:
+The resulting source layout is:
 
 ```text
-core/       commands, events, reducer, projections
-tools/      canonical tools, authorization, executors
-models/     provider-neutral protocol and adapters
-store/      journal, branches, artifacts, migrations
-frontends/  REPL, human renderer, JSONL, one-shot CLI
+semantic/   canonical actions, observations, knowledge, and authorization domains
+surface/    model-visible schemas, profiles, lowering, and presentation
+runtime/    agent execution, session projections, and orchestration
+provider/   provider-neutral model protocol and provider adapters
+store/      content-addressed objects and the current session journal
+repl/       session log, activity bridge, rendering, input, and terminal shell
+frontends/  one-shot, human, JSONL, and interactive CLI composition
+world/      verified filesystem observation and execution
 ```
 
 Most importantly, I would not weaken the semantic boundary to simplify the code. The rewrite should still ensure that model-facing syntax never directly determines filesystem authority. I’d simplify how that invariant is represented—not remove it.
@@ -208,5 +211,6 @@ Most importantly, I would not weaken the semantic boundary to simplify the code.
 - [x] Move CLI composition out of the library root and make REPL, one-shot, human, and JSONL frontends thin event consumers.
 - [x] Remove legacy aliases, snapshot/delta persistence, and CBOR import paths.
 - [x] Move content-addressed objects and session-journal persistence into `src/store/`.
+- [x] Split provider transport, agent execution, and REPL history/activity/rendering by responsibility.
 - [x] Preserve exact context replay, branch restoration, and Unix CLI behavior.
 - [x] Complete formatting, unit, integration, documentation, clippy, and replay-equivalence checks.
