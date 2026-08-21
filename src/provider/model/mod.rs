@@ -361,6 +361,93 @@ pub struct ModelRequestMetadata {
     options: serde_json::Value,
 }
 
+const PROVIDER_PAYLOAD_DOMAIN: &str = "ansi 2026-08 provider request payload";
+
+/// Holds one exact provider request prepared before dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderRequest {
+    metadata: ModelRequestMetadata,
+    mode: ModelRequestMode,
+    system_prompt: String,
+    conversation: Conversation,
+    tools: Vec<ModelToolDefinition>,
+    payload: serde_json::Value,
+    payload_hash: String,
+}
+
+impl ProviderRequest {
+    /// Creates a request from its provider-neutral inputs and exact wire payload.
+    #[must_use]
+    pub fn new(
+        metadata: ModelRequestMetadata,
+        mode: ModelRequestMode,
+        system_prompt: impl Into<String>,
+        conversation: Conversation,
+        tools: Vec<ModelToolDefinition>,
+        payload: serde_json::Value,
+    ) -> Self {
+        let payload_hash = provider_payload_hash(&payload);
+        Self {
+            metadata,
+            mode,
+            system_prompt: system_prompt.into(),
+            conversation,
+            tools,
+            payload,
+            payload_hash,
+        }
+    }
+
+    /// Returns provider and model metadata for this request.
+    #[must_use]
+    pub const fn metadata(&self) -> &ModelRequestMetadata {
+        &self.metadata
+    }
+
+    /// Returns how the request is delivered.
+    #[must_use]
+    pub const fn mode(&self) -> ModelRequestMode {
+        self.mode
+    }
+
+    /// Returns the exact system prompt supplied to the adapter.
+    #[must_use]
+    pub fn system_prompt(&self) -> &str {
+        &self.system_prompt
+    }
+
+    /// Returns the exact provider-neutral conversation supplied to the adapter.
+    #[must_use]
+    pub const fn conversation(&self) -> &Conversation {
+        &self.conversation
+    }
+
+    /// Returns the exact provider-visible tool definitions.
+    #[must_use]
+    pub fn tools(&self) -> &[ModelToolDefinition] {
+        &self.tools
+    }
+
+    /// Returns the exact JSON payload dispatched by the adapter.
+    #[must_use]
+    pub const fn payload(&self) -> &serde_json::Value {
+        &self.payload
+    }
+
+    /// Returns the domain-separated BLAKE3 hash of the serialized payload.
+    #[must_use]
+    pub fn payload_hash(&self) -> &str {
+        &self.payload_hash
+    }
+}
+
+fn provider_payload_hash(payload: &serde_json::Value) -> String {
+    let payload = payload.to_string();
+    let mut hasher = blake3::Hasher::new_derive_key(PROVIDER_PAYLOAD_DOMAIN);
+    hasher.update(payload.as_bytes());
+    format!("b3:{}", hasher.finalize().to_hex())
+}
+
 impl ModelRequestMetadata {
     /// Creates exact provider request metadata.
     #[must_use]
@@ -458,9 +545,35 @@ impl ModelEventSink for DiscardModelEvents {
 
 /// Generates assistant events and one completed turn from a conversation.
 pub trait ConversationModel: Send {
-    /// Returns provider-owned metadata for one exact request mode.
-    fn request_metadata(&self, mode: ModelRequestMode) -> ModelRequestMetadata {
-        ModelRequestMetadata::new("custom", "unknown", serde_json::json!({"mode": mode}))
+    /// Prepares one exact provider request without dispatching it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a model error when the settled conversation cannot be encoded
+    /// for this provider.
+    fn prepare_request(
+        &self,
+        system_prompt: &str,
+        conversation: &Conversation,
+        tools: &[ModelToolDefinition],
+        mode: ModelRequestMode,
+    ) -> Result<ProviderRequest, ModelError> {
+        let metadata =
+            ModelRequestMetadata::new("custom", "unknown", serde_json::json!({"mode": mode}));
+        let payload = serde_json::json!({
+            "system_prompt": system_prompt,
+            "conversation": conversation,
+            "tools": tools,
+            "mode": mode,
+        });
+        Ok(ProviderRequest::new(
+            metadata,
+            mode,
+            system_prompt,
+            conversation.clone(),
+            tools.to_vec(),
+            payload,
+        ))
     }
 
     /// Asynchronously produces one assistant message and optional text deltas.
@@ -471,10 +584,7 @@ pub trait ConversationModel: Send {
     /// call must not mutate the borrowed conversation.
     fn generate<'a>(
         &'a mut self,
-        system_prompt: &'a str,
-        conversation: &'a Conversation,
-        tools: &'a [ModelToolDefinition],
-        mode: ModelRequestMode,
+        request: &'a ProviderRequest,
         events: &'a mut dyn ModelEventSink,
         cancellation: CancellationToken,
     ) -> ModelGeneration<'a>;
@@ -487,20 +597,10 @@ pub trait ConversationModel: Send {
     /// [`ConversationModel::generate`].
     fn generate_blocking(
         &mut self,
-        system_prompt: &str,
-        conversation: &Conversation,
-        tools: &[ModelToolDefinition],
-        mode: ModelRequestMode,
+        request: &ProviderRequest,
         events: &mut dyn ModelEventSink,
         cancellation: CancellationToken,
     ) -> Result<ConversationModelOutput, ModelError> {
-        futures_lite::future::block_on(self.generate(
-            system_prompt,
-            conversation,
-            tools,
-            mode,
-            events,
-            cancellation,
-        ))
+        futures_lite::future::block_on(self.generate(request, events, cancellation))
     }
 }

@@ -7,7 +7,7 @@ use crate::semantic::knowledge::KnowledgeState;
 use crate::semantic::observation::Observation;
 
 use super::agent::{AgentState, CodingTraceEvent, UserActionTrace};
-use super::trajectory::{Trajectory, TurnTrace};
+use super::trajectory::{ModelInvocation, ModelInvocationFailure, Trajectory, TurnTrace};
 
 /// One durable fact in agent-session order.
 ///
@@ -16,6 +16,10 @@ use super::trajectory::{Trajectory, TurnTrace};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum SessionEvent {
+    /// Records one exact model invocation before provider dispatch.
+    ModelInvocationPrepared(ModelInvocation),
+    /// Records a prepared invocation that did not yield an accepted response.
+    ModelInvocationFailed(ModelInvocationFailure),
     /// Appends one protocol-checked conversation message.
     MessageAppended(ConversationMessage),
     /// Applies one authoritative observation to semantic knowledge.
@@ -42,6 +46,8 @@ pub struct SessionProjection {
     user_actions: Vec<UserActionTrace>,
     turns: usize,
     state: AgentState,
+    invocations: Vec<ModelInvocation>,
+    invocation_failures: Vec<ModelInvocationFailure>,
 }
 
 impl SessionProjection {
@@ -64,6 +70,8 @@ impl SessionProjection {
             user_actions,
             turns,
             state,
+            invocations: Vec::new(),
+            invocation_failures: Vec::new(),
         }
     }
 
@@ -89,6 +97,14 @@ impl SessionProjection {
     /// current transcript.
     pub fn apply(&mut self, event: &SessionEvent) -> Result<(), ConversationError> {
         match event {
+            SessionEvent::ModelInvocationPrepared(invocation) => {
+                self.invocations.push(invocation.clone());
+                Ok(())
+            }
+            SessionEvent::ModelInvocationFailed(failure) => {
+                self.invocation_failures.push(failure.clone());
+                Ok(())
+            }
             SessionEvent::MessageAppended(message) => match message {
                 ConversationMessage::User(message) => self.conversation.push_user(message.clone()),
                 ConversationMessage::Assistant(message) => {
@@ -165,6 +181,18 @@ impl SessionProjection {
     #[must_use]
     pub const fn state(&self) -> AgentState {
         self.state
+    }
+
+    /// Returns exact provider invocations in preparation order.
+    #[must_use]
+    pub fn invocations(&self) -> &[ModelInvocation] {
+        &self.invocations
+    }
+
+    /// Returns prepared invocations that did not yield accepted responses.
+    #[must_use]
+    pub fn invocation_failures(&self) -> &[ModelInvocationFailure] {
+        &self.invocation_failures
     }
 }
 

@@ -3,12 +3,102 @@
 use serde::{Deserialize, Serialize};
 
 use crate::provider::conversation::ConversationCursor;
-use crate::provider::model::{ModelRequestMetadata, ModelTiming, ModelToolDefinition, ModelUsage};
+use crate::provider::model::{
+    ModelRequestMetadata, ModelTiming, ModelToolDefinition, ModelUsage, ProviderRequest,
+};
 use crate::semantic::action::Action;
 use crate::semantic::domain::ActionDomain;
 use crate::semantic::observation::Observation;
 use crate::semantic::refs::WorkspaceRevision;
 use crate::surface::compiler::SchemaConstraintMode;
+
+const INVOCATION_ID_DOMAIN: &str = "ansi 2026-08 model invocation";
+
+/// Identifies one exact prepared model attempt.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct InvocationId(String);
+
+impl InvocationId {
+    /// Returns the domain-separated invocation identifier.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Records everything that determined one provider request before dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInvocation {
+    id: InvocationId,
+    /// Stores the one-based runtime turn number.
+    pub turn: usize,
+    /// Stores the provider-attempt number within the turn.
+    pub attempt: usize,
+    /// Commits to the exact settled conversation prefix.
+    pub conversation: ConversationCursor,
+    /// Stores the workspace revision used to derive authorization.
+    pub workspace_revision: Option<WorkspaceRevision>,
+    /// Stores the exact semantic authorization domain.
+    pub action_domain: ActionDomain,
+    /// Stores the exact provider-visible tool definitions.
+    pub surface: Vec<ModelToolDefinition>,
+    /// Stores the selected generation-constraint mode.
+    pub schema_mode: SchemaConstraintMode,
+    /// Stores the exact provider request prepared for dispatch.
+    pub request: ProviderRequest,
+}
+
+impl ModelInvocation {
+    /// Creates a stable invocation record from one prepared request.
+    #[must_use]
+    pub fn new(
+        turn: usize,
+        attempt: usize,
+        conversation: ConversationCursor,
+        workspace_revision: Option<WorkspaceRevision>,
+        action_domain: ActionDomain,
+        surface: Vec<ModelToolDefinition>,
+        schema_mode: SchemaConstraintMode,
+        request: ProviderRequest,
+    ) -> Self {
+        let mut hasher = blake3::Hasher::new_derive_key(INVOCATION_ID_DOMAIN);
+        hasher.update(&turn.to_le_bytes());
+        hasher.update(&attempt.to_le_bytes());
+        hasher.update(conversation.chain_digest().as_bytes());
+        if let Some(revision) = &workspace_revision {
+            hasher.update(revision.as_str().as_bytes());
+        }
+        hasher.update(request.payload_hash().as_bytes());
+        let id = InvocationId(format!("inv:{}", hasher.finalize().to_hex()));
+        Self {
+            id,
+            turn,
+            attempt,
+            conversation,
+            workspace_revision,
+            action_domain,
+            surface,
+            schema_mode,
+            request,
+        }
+    }
+
+    /// Returns the stable identity of this attempt.
+    #[must_use]
+    pub const fn id(&self) -> &InvocationId {
+        &self.id
+    }
+}
+
+/// Records a prepared invocation that did not produce an accepted response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInvocationFailure {
+    /// Identifies the failed invocation.
+    pub invocation_id: InvocationId,
+    /// Stores bounded provider or protocol diagnostics.
+    pub error: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ActionExecutionTrace {
@@ -22,6 +112,8 @@ pub(crate) struct ActionExecutionTrace {
 pub struct TurnTrace {
     /// One-based runtime turn number.
     pub turn: usize,
+    /// Identifies the exact provider invocation that completed this turn.
+    pub invocation_id: InvocationId,
     /// Exact conversation prefix supplied to the model.
     pub conversation: ConversationCursor,
     /// Workspace revision used to derive the action domain.

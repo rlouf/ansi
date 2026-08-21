@@ -22,8 +22,8 @@ use crate::provider::codex::{ChatGptCodexConfig, ChatGptCodexModel, CodexAuthErr
 use crate::provider::conversation::Conversation;
 use crate::provider::model::{
     BearerToken, CancellationToken, ConversationModel, ModelConfigError, ModelError,
-    ModelEventSink, ModelGeneration, ModelRequestMetadata, ModelRequestMode, ModelToolDefinition,
-    OpenAiChatCompletionsConfig, OpenAiChatCompletionsModel, ReasoningEffort,
+    ModelEventSink, ModelGeneration, ModelRequestMode, ModelToolDefinition,
+    OpenAiChatCompletionsConfig, OpenAiChatCompletionsModel, ProviderRequest, ReasoningEffort,
 };
 use crate::repl::{
     AnsiAgentBackend, BackendAction, DEFAULT_COMMAND_COLUMNS, HumanTurnPresenter, ModelStepBudget,
@@ -270,39 +270,28 @@ enum CliModel {
 }
 
 impl ConversationModel for CliModel {
-    fn request_metadata(&self, mode: ModelRequestMode) -> ModelRequestMetadata {
+    fn prepare_request(
+        &self,
+        system_prompt: &str,
+        conversation: &Conversation,
+        tools: &[ModelToolDefinition],
+        mode: ModelRequestMode,
+    ) -> Result<ProviderRequest, ModelError> {
         match self {
-            Self::Codex(model) => model.request_metadata(mode),
-            Self::OpenAi(model) => model.request_metadata(mode),
+            Self::Codex(model) => model.prepare_request(system_prompt, conversation, tools, mode),
+            Self::OpenAi(model) => model.prepare_request(system_prompt, conversation, tools, mode),
         }
     }
 
     fn generate<'a>(
         &'a mut self,
-        system_prompt: &'a str,
-        conversation: &'a Conversation,
-        tools: &'a [ModelToolDefinition],
-        mode: ModelRequestMode,
+        request: &'a ProviderRequest,
         events: &'a mut dyn ModelEventSink,
         cancellation: CancellationToken,
     ) -> ModelGeneration<'a> {
         match self {
-            Self::Codex(model) => model.generate(
-                system_prompt,
-                conversation,
-                tools,
-                mode,
-                events,
-                cancellation,
-            ),
-            Self::OpenAi(model) => model.generate(
-                system_prompt,
-                conversation,
-                tools,
-                mode,
-                events,
-                cancellation,
-            ),
+            Self::Codex(model) => model.generate(request, events, cancellation),
+            Self::OpenAi(model) => model.generate(request, events, cancellation),
         }
     }
 }

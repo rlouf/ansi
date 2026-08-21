@@ -112,11 +112,8 @@ impl OpenAiChatCompletionsModel {
 
     fn send(
         &self,
-        system_prompt: &str,
-        conversation: &Conversation,
-        tools: &[ModelToolDefinition],
+        provider_request: &ProviderRequest,
     ) -> Result<ConversationModelOutput, ModelError> {
-        let body = self.request(system_prompt, conversation, tools)?;
         let started = Instant::now();
         let mut request = self
             .agent
@@ -126,7 +123,7 @@ impl OpenAiChatCompletionsModel {
             request = request.header("authorization", format!("Bearer {}", token.as_str()));
         }
         let mut response = request
-            .send_json(&body)
+            .send_json(provider_request.payload())
             .map_err(|error| ModelError::Transport {
                 message: error.to_string(),
             })?;
@@ -175,13 +172,10 @@ impl OpenAiChatCompletionsModel {
 
     fn send_streaming(
         &self,
-        system_prompt: &str,
-        conversation: &Conversation,
-        tools: &[ModelToolDefinition],
+        provider_request: &ProviderRequest,
         sink: &mut dyn ModelEventSink,
         cancellation: &CancellationToken,
     ) -> Result<ConversationModelOutput, ModelError> {
-        let body = self.streaming_request(system_prompt, conversation, tools)?;
         let started = Instant::now();
         let mut request = self
             .agent
@@ -191,7 +185,7 @@ impl OpenAiChatCompletionsModel {
             request = request.header("authorization", format!("Bearer {}", token.as_str()));
         }
         let mut response = request
-            .send_json(&body)
+            .send_json(provider_request.payload())
             .map_err(|error| ModelError::Transport {
                 message: error.to_string(),
             })?;
@@ -245,8 +239,14 @@ impl fmt::Debug for OpenAiChatCompletionsModel {
 }
 
 impl ConversationModel for OpenAiChatCompletionsModel {
-    fn request_metadata(&self, mode: ModelRequestMode) -> ModelRequestMetadata {
-        ModelRequestMetadata::new(
+    fn prepare_request(
+        &self,
+        system_prompt: &str,
+        conversation: &Conversation,
+        tools: &[ModelToolDefinition],
+        mode: ModelRequestMode,
+    ) -> Result<ProviderRequest, ModelError> {
+        let metadata = ModelRequestMetadata::new(
             "openai-chat-completions",
             &self.config.model,
             serde_json::json!({
@@ -258,15 +258,26 @@ impl ConversationModel for OpenAiChatCompletionsModel {
                 },
                 "tool_choice": "auto",
             }),
-        )
+        );
+        let payload = match mode {
+            ModelRequestMode::Complete => self.request(system_prompt, conversation, tools)?,
+            ModelRequestMode::Streaming => {
+                self.streaming_request(system_prompt, conversation, tools)?
+            }
+        };
+        Ok(ProviderRequest::new(
+            metadata,
+            mode,
+            system_prompt,
+            conversation.clone(),
+            tools.to_vec(),
+            payload,
+        ))
     }
 
     fn generate<'a>(
         &'a mut self,
-        system_prompt: &'a str,
-        conversation: &'a Conversation,
-        tools: &'a [ModelToolDefinition],
-        mode: ModelRequestMode,
+        request: &'a ProviderRequest,
         events: &'a mut dyn ModelEventSink,
         cancellation: CancellationToken,
     ) -> ModelGeneration<'a> {
@@ -274,11 +285,9 @@ impl ConversationModel for OpenAiChatCompletionsModel {
             if cancellation.is_cancelled() {
                 return Err(ModelError::Cancelled);
             }
-            let output = match mode {
-                ModelRequestMode::Complete => self.send(system_prompt, conversation, tools),
-                ModelRequestMode::Streaming => {
-                    self.send_streaming(system_prompt, conversation, tools, events, &cancellation)
-                }
+            let output = match request.mode() {
+                ModelRequestMode::Complete => self.send(request),
+                ModelRequestMode::Streaming => self.send_streaming(request, events, &cancellation),
             }?;
             if cancellation.is_cancelled() {
                 return Err(ModelError::Cancelled);
@@ -769,13 +778,19 @@ mod tests {
     }
 
     #[test]
-    fn request_metadata_distinguishes_streaming_and_reasoning_options() {
+    fn prepared_requests_distinguish_streaming_and_reasoning_options() {
         let config = OpenAiChatCompletionsConfig::new("http://localhost/v1", "model")
             .unwrap()
             .with_reasoning_effort(ReasoningEffort::High);
         let model = OpenAiChatCompletionsModel::new(config);
-        let complete = model.request_metadata(ModelRequestMode::Complete);
-        let streaming = model.request_metadata(ModelRequestMode::Streaming);
+        let complete = model
+            .prepare_request("", &Conversation::empty(), &[], ModelRequestMode::Complete)
+            .unwrap();
+        let streaming = model
+            .prepare_request("", &Conversation::empty(), &[], ModelRequestMode::Streaming)
+            .unwrap();
+        let complete = complete.metadata();
+        let streaming = streaming.metadata();
 
         assert_eq!(complete.provider(), "openai-chat-completions");
         assert_eq!(complete.model(), "model");

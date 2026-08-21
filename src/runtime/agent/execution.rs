@@ -170,6 +170,7 @@ where
         self.session
             .record_infallible(SessionEvent::TurnRecorded(TurnTrace {
                 turn,
+                invocation_id: completion.invocation_id,
                 conversation,
                 workspace_revision,
                 action_domain: compiled.action_domain().clone(),

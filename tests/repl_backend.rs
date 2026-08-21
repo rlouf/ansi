@@ -7,7 +7,7 @@ use ansi::Harness;
 use ansi::provider::conversation::{AssistantMessage, Conversation, ConversationMessage, ToolCall};
 use ansi::provider::model::{
     CancellationToken, ConversationModel, ConversationModelOutput, ModelError, ModelEvent,
-    ModelEventSink, ModelGeneration, ModelRequestMode, ModelToolDefinition,
+    ModelEventSink, ModelGeneration, ProviderRequest,
 };
 use ansi::repl::{
     ActivityKind, AnsiAgentBackend, BackendAction, CommandOutcome, MagicCommand, ModelStepBudget,
@@ -68,10 +68,7 @@ impl ScriptedModel {
 impl ConversationModel for ScriptedModel {
     fn generate<'a>(
         &'a mut self,
-        _system_prompt: &'a str,
-        _conversation: &'a Conversation,
-        _tools: &'a [ModelToolDefinition],
-        _mode: ModelRequestMode,
+        _request: &'a ProviderRequest,
         events: &'a mut dyn ModelEventSink,
         cancellation: CancellationToken,
     ) -> ModelGeneration<'a> {

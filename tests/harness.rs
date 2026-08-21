@@ -5,7 +5,7 @@ use ansi::capability::{
 use ansi::provider::conversation::{AssistantMessage, Conversation, ToolCall};
 use ansi::provider::model::{
     CancellationToken, ConversationModel, ConversationModelOutput, ModelEventSink, ModelGeneration,
-    ModelRequestMode, ModelToolDefinition,
+    ProviderRequest,
 };
 use ansi::runtime::agent::CodingStepOutcome;
 use ansi::runtime::harness::HarnessError;
@@ -87,10 +87,7 @@ struct SingleCallModel;
 impl ConversationModel for SingleCallModel {
     fn generate<'a>(
         &'a mut self,
-        _system_prompt: &'a str,
-        _conversation: &'a Conversation,
-        _tools: &'a [ModelToolDefinition],
-        _mode: ModelRequestMode,
+        _request: &'a ProviderRequest,
         _events: &'a mut dyn ModelEventSink,
         _cancellation: CancellationToken,
     ) -> ModelGeneration<'a> {

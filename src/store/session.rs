@@ -13,7 +13,7 @@ use crate::provider::conversation::ConversationMessage;
 use crate::provider::model::{ModelRequestMetadata, ModelTiming, ModelToolDefinition, ModelUsage};
 use crate::runtime::agent::{AgentState, UserActionTrace, UserShellInvocation};
 use crate::runtime::session::SessionEvent;
-use crate::runtime::trajectory::TurnTrace;
+use crate::runtime::trajectory::{InvocationId, ModelInvocation, TurnTrace};
 use crate::semantic::domain::ActionDomain;
 use crate::semantic::refs::WorkspaceRevision;
 use crate::store::content::{
@@ -24,12 +24,12 @@ use crate::surface::compiler::SchemaConstraintMode;
 use crate::repl::log::{ReplLogEntry, SessionEventId, SessionInput, SessionLog};
 use crate::repl::{ReplBackendError, ReplOutput};
 
-const FORMAT_VERSION: &str = "2";
+const FORMAT_VERSION: &str = "3";
 const FORMAT_SETTING: &str = "ansi.session_store.version";
 const WORKSPACE_NAMESPACE_DOMAIN: &str = "ansi 2026-08 session workspace namespace";
 
 const ROOT_KIND: &str = "ansi.session_root";
-const ROOT_SCHEMA: &str = "ansi.session_root.v2";
+const ROOT_SCHEMA: &str = "ansi.session_root.v3";
 const EVENT_KIND: &str = "ansi.session_event";
 const EVENT_SCHEMA: &str = "ansi.session_event.v1";
 const METADATA_KIND: &str = "ansi.session_metadata";
@@ -124,6 +124,8 @@ struct EventManifest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 enum JournalEventManifest {
+    ModelInvocationPrepared(ObjectId),
+    ModelInvocationFailed(ObjectId),
     MessageAppended(ObjectId),
     KnowledgeObserved(ObjectId),
     TraceAppended(ObjectId),
@@ -136,6 +138,7 @@ enum JournalEventManifest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TurnManifest {
     turn: usize,
+    invocation_id: InvocationId,
     conversation: crate::provider::conversation::ConversationCursor,
     workspace_revision: Option<WorkspaceRevision>,
     action_domain: ObjectId,
@@ -1129,6 +1132,30 @@ fn put_journal_event(
     event: &SessionEvent,
 ) -> Result<JournalEventArtifacts, ReplBackendError> {
     let (manifest, links, message, turn) = match event {
+        SessionEvent::ModelInvocationPrepared(invocation) => {
+            let id = put_model_invocation(transaction, invocation)?;
+            (
+                JournalEventManifest::ModelInvocationPrepared(id.clone()),
+                vec![id],
+                None,
+                None,
+            )
+        }
+        SessionEvent::ModelInvocationFailed(failure) => {
+            let id = put_typed(
+                transaction,
+                "ansi.model_invocation_failure",
+                "ansi.model_invocation_failure.v1",
+                failure,
+                Vec::new(),
+            )?;
+            (
+                JournalEventManifest::ModelInvocationFailed(id.clone()),
+                vec![id],
+                None,
+                None,
+            )
+        }
         SessionEvent::MessageAppended(message) => {
             let id = put_typed(
                 transaction,
@@ -1228,6 +1255,17 @@ fn get_journal_events(
         let manifest =
             get_typed::<JournalEventManifest>(store, id, JOURNAL_EVENT_KIND, JOURNAL_EVENT_SCHEMA)?;
         let event = match manifest {
+            JournalEventManifest::ModelInvocationPrepared(invocation) => {
+                SessionEvent::ModelInvocationPrepared(get_model_invocation(store, &invocation)?)
+            }
+            JournalEventManifest::ModelInvocationFailed(failure) => {
+                SessionEvent::ModelInvocationFailed(get_typed(
+                    store,
+                    &failure,
+                    "ansi.model_invocation_failure",
+                    "ansi.model_invocation_failure.v1",
+                )?)
+            }
             JournalEventManifest::MessageAppended(message) => {
                 let value = get_typed(
                     store,
@@ -1268,6 +1306,60 @@ fn get_journal_events(
         events.push(event);
     }
     Ok((events, messages))
+}
+
+fn put_model_invocation(
+    transaction: &StoreTransaction<'_>,
+    invocation: &ModelInvocation,
+) -> Result<ObjectId, ReplBackendError> {
+    let action_domain = put_typed(
+        transaction,
+        "ansi.action_domain",
+        "ansi.action_domain.v1",
+        &invocation.action_domain,
+        Vec::new(),
+    )?;
+    let surface = put_values(
+        transaction,
+        &invocation.surface,
+        "ansi.model_tool_definition",
+        "ansi.model_tool_definition.v1",
+    )?;
+    let payload = put_typed(
+        transaction,
+        "ansi.provider_request_payload",
+        "ansi.provider_request_payload.v1",
+        invocation.request.payload(),
+        Vec::new(),
+    )?;
+    let request = put_typed(
+        transaction,
+        "ansi.provider_request",
+        "ansi.provider_request.v1",
+        &invocation.request,
+        vec![payload],
+    )?;
+    let mut links = vec![action_domain, request];
+    links.extend(surface);
+    put_typed(
+        transaction,
+        "ansi.model_invocation",
+        "ansi.model_invocation.v1",
+        invocation,
+        links,
+    )
+}
+
+fn get_model_invocation(
+    store: &ContentStore,
+    id: &ObjectId,
+) -> Result<ModelInvocation, ReplBackendError> {
+    get_typed(
+        store,
+        id,
+        "ansi.model_invocation",
+        "ansi.model_invocation.v1",
+    )
 }
 
 fn put_turn(
@@ -1332,6 +1424,7 @@ fn put_turn(
     }
     let manifest = TurnManifest {
         turn: trace.turn,
+        invocation_id: trace.invocation_id.clone(),
         conversation: trace.conversation.clone(),
         workspace_revision: trace.workspace_revision.clone(),
         action_domain: action_domain.clone(),
@@ -1403,6 +1496,7 @@ fn get_turn(store: &ContentStore, id: &ObjectId) -> Result<TurnTrace, ReplBacken
     }
     Ok(TurnTrace {
         turn: manifest.turn,
+        invocation_id: manifest.invocation_id,
         conversation: manifest.conversation,
         workspace_revision: manifest.workspace_revision,
         action_domain,

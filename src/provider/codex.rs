@@ -19,7 +19,7 @@ use crate::provider::conversation::{
 use crate::provider::model::{
     CancellationToken, ConversationModel, ConversationModelOutput, ModelConfigError, ModelError,
     ModelEvent, ModelEventSink, ModelGeneration, ModelRequestMetadata, ModelRequestMode,
-    ModelTiming, ModelToolDefinition, ModelUsage, ReasoningEffort,
+    ModelTiming, ModelToolDefinition, ModelUsage, ProviderRequest, ReasoningEffort,
 };
 
 const DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api";
@@ -456,13 +456,10 @@ impl ChatGptCodexModel {
 
     fn send_streaming(
         &self,
-        system_prompt: &str,
-        conversation: &Conversation,
-        tools: &[ModelToolDefinition],
+        request: &ProviderRequest,
         sink: &mut dyn ModelEventSink,
         cancellation: &CancellationToken,
     ) -> Result<ConversationModelOutput, ModelError> {
-        let body = self.request(system_prompt, conversation, tools)?;
         let credentials = self
             .credentials
             .load()
@@ -482,7 +479,7 @@ impl ChatGptCodexModel {
             .header("openai-beta", "responses=experimental")
             .header("session-id", &self.session_id)
             .header("accept", "text/event-stream")
-            .send_json(&body)
+            .send_json(request.payload())
             .map_err(|error| ModelError::Transport {
                 message: error.to_string(),
             })?;
@@ -529,8 +526,14 @@ impl fmt::Debug for ChatGptCodexModel {
 }
 
 impl ConversationModel for ChatGptCodexModel {
-    fn request_metadata(&self, _mode: ModelRequestMode) -> ModelRequestMetadata {
-        ModelRequestMetadata::new(
+    fn prepare_request(
+        &self,
+        system_prompt: &str,
+        conversation: &Conversation,
+        tools: &[ModelToolDefinition],
+        mode: ModelRequestMode,
+    ) -> Result<ProviderRequest, ModelError> {
+        let metadata = ModelRequestMetadata::new(
             "openai-codex-responses",
             &self.config.model,
             serde_json::json!({
@@ -545,15 +548,21 @@ impl ConversationModel for ChatGptCodexModel {
                 "stream": true,
                 "tool_choice": "auto",
             }),
-        )
+        );
+        let payload = self.request(system_prompt, conversation, tools)?;
+        Ok(ProviderRequest::new(
+            metadata,
+            mode,
+            system_prompt,
+            conversation.clone(),
+            tools.to_vec(),
+            payload,
+        ))
     }
 
     fn generate<'a>(
         &'a mut self,
-        system_prompt: &'a str,
-        conversation: &'a Conversation,
-        tools: &'a [ModelToolDefinition],
-        _mode: ModelRequestMode,
+        request: &'a ProviderRequest,
         events: &'a mut dyn ModelEventSink,
         cancellation: CancellationToken,
     ) -> ModelGeneration<'a> {
@@ -561,7 +570,7 @@ impl ConversationModel for ChatGptCodexModel {
             if cancellation.is_cancelled() {
                 return Err(ModelError::Cancelled);
             }
-            self.send_streaming(system_prompt, conversation, tools, events, &cancellation)
+            self.send_streaming(request, events, &cancellation)
         })
     }
 }

@@ -50,7 +50,9 @@ use crate::world::filesystem::{FilesystemProvider, FilesystemWorld};
 use crate::world::{World, WorldError};
 
 use super::session::{SessionEvent, SessionJournal, SessionProjection};
-use super::trajectory::{ActionExecutionTrace, Trajectory, TurnTrace};
+use super::trajectory::{
+    ActionExecutionTrace, ModelInvocation, ModelInvocationFailure, Trajectory, TurnTrace,
+};
 
 const TEXT_CALL_ID_PREFIX: &str = "presentation_text_";
 
@@ -252,9 +254,7 @@ where
         } else {
             ModelRequestMode::Complete
         };
-        let request_metadata = self.model.request_metadata(request_mode);
-
-        let (attempt, usage, timing, tool_call_count) = loop {
+        let (attempt, invocation_id, request_metadata, usage, timing, tool_call_count) = loop {
             let attempt = self
                 .session
                 .projection()
@@ -267,25 +267,46 @@ where
                 })
                 .count()
                 + 1;
-            sink.emit(CodingAgentEvent::ModelStarted { attempt });
             let started = Instant::now();
-            let cancellation = sink.cancellation_token();
-            let mut model_sink = AgentModelEventSink { sink };
-            let generated = self.model.generate_blocking(
+            let request = self.model.prepare_request(
                 &self.system_prompt,
                 self.session.projection().conversation(),
                 compiled.definitions(),
                 request_mode,
-                &mut model_sink,
-                cancellation,
             );
+            let generated = match request {
+                Ok(request) => {
+                    let metadata = request.metadata().clone();
+                    let invocation = ModelInvocation::new(
+                        turn,
+                        attempt,
+                        before.clone(),
+                        compiled.action_domain().workspace_revision().cloned(),
+                        compiled.action_domain().clone(),
+                        compiled.definitions().to_vec(),
+                        compiled.mode(),
+                        request.clone(),
+                    );
+                    let invocation_id = invocation.id().clone();
+                    self.session
+                        .record_infallible(SessionEvent::ModelInvocationPrepared(invocation));
+                    sink.emit(CodingAgentEvent::ModelStarted { attempt });
+                    let cancellation = sink.cancellation_token();
+                    let mut model_sink = AgentModelEventSink { sink };
+                    self.model
+                        .generate_blocking(&request, &mut model_sink, cancellation)
+                        .map(|output| (output, metadata, invocation_id.clone()))
+                        .map_err(|error| (error, Some(invocation_id)))
+                }
+                Err(error) => Err((error, None)),
+            };
             let elapsed_millis = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
             sink.emit(CodingAgentEvent::ModelFinished {
                 attempt,
                 elapsed_millis,
             });
             match generated {
-                Ok(output) => {
+                Ok((output, request_metadata, invocation_id)) => {
                     let ConversationModelOutput {
                         mut message,
                         usage,
@@ -313,13 +334,29 @@ where
                         ConversationMessage::Assistant(message),
                     ));
                     match validation {
-                        Ok(()) => break (attempt, usage, timing, tool_call_count),
+                        Ok(()) => {
+                            break (
+                                attempt,
+                                invocation_id,
+                                request_metadata,
+                                usage,
+                                timing,
+                                tool_call_count,
+                            );
+                        }
                         Err(error) => {
                             let model_error = ModelError::InvalidResponse {
                                 message: format!(
                                     "assistant message violated conversation protocol: {error}"
                                 ),
                             };
+                            self.session
+                                .record_infallible(SessionEvent::ModelInvocationFailed(
+                                    ModelInvocationFailure {
+                                        invocation_id,
+                                        error: model_error.to_string(),
+                                    },
+                                ));
                             if let Some(failure) = self.record_model_failure(
                                 turn,
                                 attempt,
@@ -336,7 +373,16 @@ where
                         }
                     }
                 }
-                Err(error) => {
+                Err((error, invocation_id)) => {
+                    if let Some(invocation_id) = invocation_id {
+                        self.session
+                            .record_infallible(SessionEvent::ModelInvocationFailed(
+                                ModelInvocationFailure {
+                                    invocation_id,
+                                    error: error.to_string(),
+                                },
+                            ));
+                    }
                     if let Some(failure) = self.record_model_failure(
                         turn,
                         attempt,
@@ -375,6 +421,7 @@ where
                 before,
                 compiled,
                 TurnCompletion {
+                    invocation_id,
                     request_metadata,
                     assistant_message_index,
                     usage,
@@ -434,6 +481,7 @@ where
             before,
             compiled,
             TurnCompletion {
+                invocation_id,
                 request_metadata,
                 assistant_message_index,
                 usage,

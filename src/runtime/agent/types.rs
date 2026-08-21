@@ -3,6 +3,7 @@
 use super::*;
 
 pub(super) struct TurnCompletion {
+    pub(super) invocation_id: crate::runtime::trajectory::InvocationId,
     pub(super) request_metadata: ModelRequestMetadata,
     pub(super) assistant_message_index: usize,
     pub(super) usage: Option<ModelUsage>,
