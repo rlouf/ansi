@@ -212,5 +212,6 @@ Most importantly, I would not weaken the semantic boundary to simplify the code.
 - [x] Remove superseded CLI aliases, snapshot/delta persistence, and whole-session CBOR import paths.
 - [x] Move content-addressed objects and session-journal persistence into `src/store/`.
 - [x] Split provider transport, agent execution, and REPL history/activity/rendering by responsibility.
+- [x] Persist named sessions by default in `$HOME/.ansi/sessions.sqlite` with an explicit ephemeral mode.
 - [x] Preserve exact context replay, branch restoration, and Unix CLI behavior.
 - [x] Complete formatting, unit, integration, documentation, clippy, and replay-equivalence checks.

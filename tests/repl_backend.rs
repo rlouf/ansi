@@ -513,7 +513,7 @@ fn diff_is_persisted_as_an_unnumbered_session_event() {
     let connection = Connection::open(store).unwrap();
     let events = connection
         .query_row(
-            "SELECT COUNT(*) FROM object_indexes WHERE namespace = 'ansi.session.events'",
+            "SELECT COUNT(*) FROM object_indexes WHERE namespace LIKE 'ansi.workspace.%.events'",
             [],
             |row| row.get::<_, i64>(0),
         )
@@ -770,7 +770,7 @@ fn stale_session_writer_cannot_advance_a_branch() {
     let connection = Connection::open(store).unwrap();
     let events = connection
         .query_row(
-            "SELECT COUNT(*) FROM object_indexes WHERE namespace = 'ansi.session.events'",
+            "SELECT COUNT(*) FROM object_indexes WHERE namespace LIKE 'ansi.workspace.%.events'",
             [],
             |row| row.get::<_, i64>(0),
         )
@@ -799,7 +799,7 @@ fn session_store_rejects_corrupt_reachable_objects() {
     let connection = Connection::open(&store).unwrap();
     let event_id = connection
         .query_row(
-            "SELECT object_id FROM object_indexes WHERE namespace = 'ansi.session.events'",
+            "SELECT object_id FROM object_indexes WHERE namespace LIKE 'ansi.workspace.%.events'",
             [],
             |row| row.get::<_, String>(0),
         )

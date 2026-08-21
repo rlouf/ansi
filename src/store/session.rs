@@ -22,15 +22,12 @@ use crate::surface::compiler::SchemaConstraintMode;
 use crate::repl::log::{ReplLogEntry, SessionEventId, SessionInput, SessionLog};
 use crate::repl::{ReplBackendError, ReplOutput};
 
-const FORMAT_VERSION: &str = "1";
+const FORMAT_VERSION: &str = "2";
 const FORMAT_SETTING: &str = "ansi.session_store.version";
-const ROOT_SETTING: &str = "ansi.session.root";
-const ACTIVE_BRANCH_SETTING: &str = "ansi.session.active_branch";
-const EVENT_INDEX: &str = "ansi.session.events";
-const BRANCH_PREFIX: &str = "session/";
+const WORKSPACE_NAMESPACE_DOMAIN: &str = "ansi 2026-08 session workspace namespace";
 
 const ROOT_KIND: &str = "ansi.session_root";
-const ROOT_SCHEMA: &str = "ansi.session_root.v1";
+const ROOT_SCHEMA: &str = "ansi.session_root.v2";
 const EVENT_KIND: &str = "ansi.session_event";
 const EVENT_SCHEMA: &str = "ansi.session_event.v1";
 const JOURNAL_EVENT_KIND: &str = "ansi.agent_session_event";
@@ -38,10 +35,36 @@ const JOURNAL_EVENT_SCHEMA: &str = "ansi.agent_session_event.v1";
 
 pub(crate) struct ContentSessionStore {
     store: ContentStore,
+    namespace: SessionNamespace,
     root: ObjectId,
     event_ids: Vec<ObjectId>,
     conversations: Vec<Vec<ObjectId>>,
     heads: BTreeMap<String, ObjectId>,
+}
+
+struct SessionNamespace {
+    workspace_root: PathBuf,
+    root_setting: String,
+    active_branch_setting: String,
+    event_index: String,
+    branch_prefix: String,
+}
+
+impl SessionNamespace {
+    fn new(workspace_root: &Path) -> Self {
+        let identity = workspace_root.to_string_lossy();
+        let mut hasher = blake3::Hasher::new_derive_key(WORKSPACE_NAMESPACE_DOMAIN);
+        hasher.update(identity.as_bytes());
+        let identity = hasher.finalize().to_hex();
+        let prefix = format!("ansi.workspace.{identity}");
+        Self {
+            workspace_root: workspace_root.to_path_buf(),
+            root_setting: format!("{prefix}.root"),
+            active_branch_setting: format!("{prefix}.active_branch"),
+            event_index: format!("{prefix}.events"),
+            branch_prefix: format!("session/{identity}/"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,29 +148,44 @@ struct JournalEventArtifacts {
 }
 
 impl ContentSessionStore {
-    pub(crate) fn open(path: &Path) -> Result<(Self, SessionLog), ReplBackendError> {
+    pub(crate) fn open(
+        path: &Path,
+        workspace_root: &Path,
+    ) -> Result<(Self, SessionLog), ReplBackendError> {
         let mut store = ContentStore::open(path).map_err(session_store_error)?;
+        let namespace = SessionNamespace::new(workspace_root);
         let version = store.setting(FORMAT_SETTING).map_err(session_store_error)?;
-        let root = match version.as_deref() {
-            None => initialize_store(&mut store)?,
-            Some(FORMAT_VERSION) => load_root(&store)?,
+        match version.as_deref() {
+            None => {}
+            Some(FORMAT_VERSION) => {}
             Some(version) => {
                 return Err(session_error(format!(
                     "unsupported SQLite session-store version {version}; expected {FORMAT_VERSION}"
                 )));
             }
         };
-        let event_ids = store.index(EVENT_INDEX).map_err(session_store_error)?;
-        let refs = store.refs(BRANCH_PREFIX).map_err(session_store_error)?;
+        let root = store
+            .setting(&namespace.root_setting)
+            .map_err(session_store_error)?;
+        let root = match root {
+            Some(root) => load_root(&store, root)?,
+            None => initialize_scope(&mut store, &namespace)?,
+        };
+        let event_ids = store
+            .index(&namespace.event_index)
+            .map_err(session_store_error)?;
+        let refs = store
+            .refs(&namespace.branch_prefix)
+            .map_err(session_store_error)?;
         let mut heads = BTreeMap::new();
         for (name, id) in refs {
-            let Some(name) = name.strip_prefix(BRANCH_PREFIX) else {
+            let Some(name) = name.strip_prefix(&namespace.branch_prefix) else {
                 return Err(session_error("session ref has an invalid namespace"));
             };
             heads.insert(name.to_owned(), id);
         }
         let active_branch = store
-            .setting(ACTIVE_BRANCH_SETTING)
+            .setting(&namespace.active_branch_setting)
             .map_err(session_store_error)?
             .unwrap_or_else(|| "main".to_owned());
         let (events, conversations) = load_events(&store, &event_ids)?;
@@ -169,6 +207,7 @@ impl ContentSessionStore {
         Ok((
             Self {
                 store,
+                namespace,
                 root,
                 event_ids,
                 conversations,
@@ -262,7 +301,11 @@ impl ContentSessionStore {
             let expected = self.heads.get(name);
             if expected != Some(&head) {
                 transaction
-                    .move_ref(&format!("{BRANCH_PREFIX}{name}"), expected, &head)
+                    .move_ref(
+                        &format!("{}{name}", self.namespace.branch_prefix),
+                        expected,
+                        &head,
+                    )
                     .map_err(session_store_error)?;
             }
             heads.insert(name.clone(), head);
@@ -270,12 +313,12 @@ impl ContentSessionStore {
         let mut position = self.event_ids.len();
         for event_id in &event_ids[self.event_ids.len()..] {
             transaction
-                .append_index(EVENT_INDEX, position, event_id)
+                .append_index(&self.namespace.event_index, position, event_id)
                 .map_err(session_store_error)?;
             position = position.saturating_add(1);
         }
         transaction
-            .set_setting(ACTIVE_BRANCH_SETTING, &log.active_branch)
+            .set_setting(&self.namespace.active_branch_setting, &log.active_branch)
             .map_err(session_store_error)?;
         transaction.commit().map_err(session_store_error)?;
         self.event_ids = event_ids;
@@ -285,35 +328,38 @@ impl ContentSessionStore {
     }
 }
 
-fn initialize_store(store: &mut ContentStore) -> Result<ObjectId, ReplBackendError> {
+fn initialize_scope(
+    store: &mut ContentStore,
+    namespace: &SessionNamespace,
+) -> Result<ObjectId, ReplBackendError> {
     let transaction = store.transaction().map_err(session_store_error)?;
     let root = put_typed(
         &transaction,
         ROOT_KIND,
         ROOT_SCHEMA,
-        &json!({"version": 1}),
+        &json!({
+            "version": 2,
+            "workspace_root": namespace.workspace_root,
+        }),
         Vec::new(),
     )?;
     transaction
-        .move_ref("session/main", None, &root)
+        .move_ref(&format!("{}main", namespace.branch_prefix), None, &root)
         .map_err(session_store_error)?;
     transaction
         .set_setting(FORMAT_SETTING, FORMAT_VERSION)
         .map_err(session_store_error)?;
     transaction
-        .set_setting(ROOT_SETTING, root.as_str())
+        .set_setting(&namespace.root_setting, root.as_str())
         .map_err(session_store_error)?;
     transaction
-        .set_setting(ACTIVE_BRANCH_SETTING, "main")
+        .set_setting(&namespace.active_branch_setting, "main")
         .map_err(session_store_error)?;
     transaction.commit().map_err(session_store_error)?;
     Ok(root)
 }
 
-fn load_root(store: &ContentStore) -> Result<ObjectId, ReplBackendError> {
-    let Some(root) = store.setting(ROOT_SETTING).map_err(session_store_error)? else {
-        return Err(session_error("session store has no root setting"));
-    };
+fn load_root(store: &ContentStore, root: String) -> Result<ObjectId, ReplBackendError> {
     let root = root.parse().map_err(session_store_error)?;
     let _: serde_json::Value = get_typed(store, &root, ROOT_KIND, ROOT_SCHEMA)?;
     Ok(root)

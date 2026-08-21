@@ -199,8 +199,104 @@ fn help_exposes_run_and_repl_commands() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("run"));
     assert!(stdout.contains("repl"));
+    assert!(stdout.contains("--ephemeral"));
+    assert!(stdout.contains("$HOME/.ansi/sessions.sqlite"));
     assert!(!stdout.contains("--repo"));
     assert!(!stdout.contains("--policy"));
+}
+
+#[test]
+fn default_session_store_restores_the_same_workspace() {
+    let home = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let server = FakeServer::new(vec![assistant_stream("First answer.")]);
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .args([
+            "repl",
+            "first prompt",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.finish(1);
+
+    let store = home.path().join(".ansi/sessions.sqlite");
+    assert!(store.is_file());
+
+    let server = FakeServer::new(vec![assistant_stream("Second answer.")]);
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .args([
+            "repl",
+            "second prompt",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = server.finish(1);
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(body["messages"][1]["content"], "first prompt");
+    assert_eq!(body["messages"][2]["content"], "First answer.");
+    assert_eq!(body["messages"][3]["content"], "second prompt");
+
+    let other_root = TempDir::new().unwrap();
+    let server = FakeServer::new(vec![assistant_stream("Other answer.")]);
+    let output = command()
+        .current_dir(other_root.path())
+        .env("HOME", home.path())
+        .args([
+            "repl",
+            "other workspace prompt",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = server.finish(1);
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(body["messages"][1]["content"], "other workspace prompt");
+}
+
+#[test]
+fn ephemeral_conflicts_with_an_explicit_session_store() {
+    let output = command()
+        .args(["repl", "--ephemeral", "--session-store", "sessions.sqlite"])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("cannot be used with"), "stderr: {stderr}");
 }
 
 #[test]
@@ -211,6 +307,7 @@ fn piped_repl_streams_and_emits_only_the_raw_answer() {
         .current_dir(root.path())
         .args([
             "repl",
+            "--ephemeral",
             "--base-url",
             server.endpoint(),
             "--model",
@@ -250,6 +347,7 @@ fn raw_mode_discards_intermediate_assistant_tool_text() {
         .current_dir(root.path())
         .args([
             "repl",
+            "--ephemeral",
             "--base-url",
             server.endpoint(),
             "--model",
@@ -285,6 +383,7 @@ fn piped_repl_treats_all_stdin_as_one_prompt() {
         .current_dir(root.path())
         .args([
             "repl",
+            "--ephemeral",
             "--base-url",
             server.endpoint(),
             "--model",
@@ -332,6 +431,7 @@ fn piped_payload_does_not_parse_repl_prefixes() {
         .current_dir(root.path())
         .args([
             "repl",
+            "--ephemeral",
             "--base-url",
             server.endpoint(),
             "--model",
@@ -372,6 +472,7 @@ fn positional_prompt_combines_stdin_as_context() {
         .current_dir(root.path())
         .args([
             "repl",
+            "--ephemeral",
             "summarize this log",
             "--base-url",
             server.endpoint(),
@@ -415,6 +516,7 @@ fn direct_invocation_runs_a_one_shot_prompt() {
         .current_dir(root.path())
         .args([
             "direct prompt",
+            "--ephemeral",
             "--base-url",
             server.endpoint(),
             "--model",
@@ -461,6 +563,7 @@ fn codex_provider_reuses_cli_login_and_responses_protocol() {
         .env("CODEX_HOME", codex_home.path())
         .args([
             "subscription prompt",
+            "--ephemeral",
             "--provider",
             "codex",
             "--base-url",
@@ -500,6 +603,7 @@ fn json_mode_emits_structured_events() {
         .current_dir(root.path())
         .args([
             "repl",
+            "--ephemeral",
             "hello",
             "--base-url",
             server.endpoint(),
@@ -556,7 +660,8 @@ fn terminal_shell_uses_shell_pager_and_persistent_history() {
     fs::set_permissions(&shell, permissions.clone()).unwrap();
     fs::set_permissions(&pager, permissions).unwrap();
     let binary = shell_words::quote(env!("CARGO_BIN_EXE_ansi"));
-    let invocation = format!("{binary} repl --base-url http://127.0.0.1:1/v1 --model test-model");
+    let invocation =
+        format!("{binary} repl --ephemeral --base-url http://127.0.0.1:1/v1 --model test-model");
     let mut child = Command::new("script")
         .current_dir(root.path())
         .args(["-qec", &invocation, "/dev/null"])

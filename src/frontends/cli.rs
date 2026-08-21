@@ -3,9 +3,14 @@
 use std::env;
 use std::error::Error;
 use std::fmt;
+use std::fs;
 use std::io::{self, IsTerminal, Read as _, Write as _};
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::process::ExitCode;
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 
 use clap::builder::PossibleValuesParser;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
@@ -69,13 +74,27 @@ struct ReplArgs {
     model: ModelArgs,
     #[arg(long, default_value = "20")]
     max_turns: NonZeroUsize,
-    #[arg(
-        long,
-        help = "Explicit SQLite file used to persist named REPL sessions"
-    )]
-    session_store: Option<std::path::PathBuf>,
+    #[command(flatten)]
+    persistence: SessionArgs,
     #[arg(long, help = "Emit newline-delimited structured events")]
     json: bool,
+}
+
+#[derive(Debug, Args)]
+struct SessionArgs {
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "ephemeral",
+        help = "Override the default $HOME/.ansi/sessions.sqlite store"
+    )]
+    session_store: Option<PathBuf>,
+    #[arg(
+        long,
+        conflicts_with = "session_store",
+        help = "Disable session persistence for this invocation"
+    )]
+    ephemeral: bool,
 }
 
 #[derive(Debug, Args)]
@@ -110,11 +129,8 @@ struct DirectReplArgs {
     bearer_token_env: Option<String>,
     #[arg(long, default_value = "20")]
     max_turns: NonZeroUsize,
-    #[arg(
-        long,
-        help = "Explicit SQLite file used to persist named REPL sessions"
-    )]
-    session_store: Option<std::path::PathBuf>,
+    #[command(flatten)]
+    persistence: SessionArgs,
     #[arg(long, help = "Emit newline-delimited structured events")]
     json: bool,
 }
@@ -139,9 +155,42 @@ impl DirectReplArgs {
                 bearer_token_env: self.bearer_token_env,
             },
             max_turns: self.max_turns,
-            session_store: self.session_store,
+            persistence: self.persistence,
             json: self.json,
         }
+    }
+}
+
+impl SessionArgs {
+    fn resolve(self) -> Result<Option<PathBuf>, CliError> {
+        if self.ephemeral {
+            return Ok(None);
+        }
+        if let Some(path) = self.session_store {
+            return Ok(Some(path));
+        }
+        let Some(home) = env::var_os("HOME") else {
+            return Err(CliError::Usage {
+                message: String::from("HOME is not set; pass --session-store PATH or --ephemeral"),
+            });
+        };
+        let directory = PathBuf::from(home).join(".ansi");
+        fs::create_dir_all(&directory).map_err(|error| CliError::Io {
+            message: format!(
+                "could not create default session directory {}: {error}",
+                directory.display()
+            ),
+        })?;
+        #[cfg(unix)]
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).map_err(|error| {
+            CliError::Io {
+                message: format!(
+                    "could not protect default session directory {}: {error}",
+                    directory.display()
+                ),
+            }
+        })?;
+        Ok(Some(directory.join("sessions.sqlite")))
     }
 }
 
@@ -678,9 +727,10 @@ fn repl(args: ReplArgs, harness: Harness) -> Result<u8, CliError> {
         prompt,
         model,
         max_turns,
-        session_store,
+        persistence,
         json,
     } = args;
+    let session_store = persistence.resolve()?;
     let model = model.resolve()?;
     let session = harness.session(".", model.profile())?;
     let workspace_root = session.workspace_root().to_path_buf();

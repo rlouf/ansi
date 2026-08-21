@@ -172,7 +172,7 @@ where
                 parent.display()
             ),
         })?;
-        let (store, log) = ContentSessionStore::open(&path)?;
+        let (store, log) = ContentSessionStore::open(&path, self.agent.workspace_root())?;
         if !log.events.is_empty() {
             restore_agent_from_log(&mut self.agent, &log, log.active_head())?;
         }

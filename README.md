@@ -114,19 +114,28 @@ Forks branch agent context but deliberately share the live workspace. The REPL
 states that explicitly when forking or switching. An isolated coding fork will
 require a separate Git-worktree feature.
 
-Named sessions live for the duration of the process by default. To restore the
-event graph in a later invocation, select an explicit SQLite state file:
+Named sessions persist by default in `$HOME/.ansi/sessions.sqlite`. Starting
+ansi again from the same workspace restores the active session and makes its
+other branches available through `%sessions` and `%switch`. The shared database
+namespaces journals by canonical workspace identity, so context from one
+repository is not restored in another.
+
+Use another SQLite file when sessions need an explicit location:
 
 ```bash
 ... repl --session-store /path/to/private/ansi-sessions.sqlite
 ```
+
+Pass `--ephemeral` to keep every session in memory for one process. It cannot
+be combined with `--session-store`.
 
 The store uses an append-only orchestration journal with atomic branch-head
 pointers. Journal events link independently content-addressed messages, action
 domains, tool definitions, actions, observations, and outputs; exact
 model-turn provenance is recorded as linked derivations. The store accepts only
 the current journal format; it contains conversation and capability history and
-should be protected like other local development state.
+should be protected like other local development state. On Unix, ansi restricts
+the default `$HOME/.ansi` directory to the current user.
 
 Assistant text streams from both the Codex Responses endpoint and compatible
 Chat Completions SSE endpoints. Codex response items, including encrypted
