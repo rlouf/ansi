@@ -552,7 +552,7 @@ fn context_renders_the_next_provider_request_prefix() {
 }
 
 #[test]
-fn fork_and_switch_restore_named_conversation_snapshots() {
+fn fork_and_switch_restore_named_conversation_branches() {
     let root = TempDir::new().unwrap();
     let initial = agent(
         root.path(),

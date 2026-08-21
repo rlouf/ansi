@@ -209,7 +209,7 @@ Most importantly, I would not weaken the semantic boundary to simplify the code.
 - [x] Replace full-workspace content hashing with stable paths, lazy file revisions, workspace epochs, and execution-time compare-and-swap checks.
 - [x] Replace the dual synchronous model interface with one asynchronous event stream and cancellation token.
 - [x] Move CLI composition out of the library root and make REPL, one-shot, human, and JSONL frontends thin event consumers.
-- [x] Remove legacy aliases, snapshot/delta persistence, and CBOR import paths.
+- [x] Remove superseded CLI aliases, snapshot/delta persistence, and whole-session CBOR import paths.
 - [x] Move content-addressed objects and session-journal persistence into `src/store/`.
 - [x] Split provider transport, agent execution, and REPL history/activity/rendering by responsibility.
 - [x] Preserve exact context replay, branch restoration, and Unix CLI behavior.
