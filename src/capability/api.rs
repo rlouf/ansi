@@ -1,4 +1,4 @@
-//! Defines capability contracts, invocations, outcomes, and session lifecycles.
+//! Defines capability metadata, invocations, outcomes, and session lifecycles.
 
 use std::error::Error;
 use std::fmt;
@@ -15,7 +15,7 @@ use crate::world::World;
 pub enum CapabilityErrorCode {
     /// The function or internal capability is unavailable.
     UnknownCapability,
-    /// Arguments do not match the registered capability contract.
+    /// Arguments do not match the registered capability definition.
     InvalidArguments,
     /// The capability failed for an implementation-specific reason.
     Io,
@@ -40,15 +40,15 @@ impl CapabilityId {
     }
 }
 
-/// Describes the canonical argument contract of one internal capability.
+/// Describes the identity and canonical arguments of one internal capability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CapabilityContract {
+pub struct CapabilityDefinition {
     id: CapabilityId,
     canonical_parameters: serde_json::Value,
 }
 
-impl CapabilityContract {
-    /// Creates a canonical capability contract.
+impl CapabilityDefinition {
+    /// Creates a canonical capability definition.
     #[must_use]
     pub fn new(id: CapabilityId, canonical_parameters: serde_json::Value) -> Self {
         Self {
@@ -228,8 +228,8 @@ pub trait CapabilityExecutor: Send {
 
 /// Describes internal capabilities and creates their session executor.
 pub trait CapabilityProvider: Send + Sync {
-    /// Returns the canonical contracts implemented by this provider.
-    fn contracts(&self) -> Vec<CapabilityContract>;
+    /// Returns the canonical definitions implemented by this provider.
+    fn definitions(&self) -> Vec<CapabilityDefinition>;
 
     /// Creates mutable per-session execution state.
     ///
@@ -256,8 +256,8 @@ pub trait CapabilityProvider: Send + Sync {
 
 /// Describes and executes one independently registered capability.
 pub trait Capability: Send + Sync {
-    /// Returns this capability's canonical internal contract.
-    fn contract(&self) -> CapabilityContract;
+    /// Returns this capability's canonical internal definition.
+    fn definition(&self) -> CapabilityDefinition;
 
     /// Executes one canonical argument object in a workspace session.
     fn execute(&self, context: &SessionContext, arguments: serde_json::Value) -> CapabilityOutcome;

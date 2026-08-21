@@ -11,7 +11,7 @@ use crate::capability::builtin::{
 use crate::semantic::action::{
     Action, Bash, Edit, Glob, Read, Replacement, Search, SearchOutput, Write, WriteTarget,
 };
-use crate::semantic::contract::{ActionContract, ActionPermit, ContractViolation};
+use crate::semantic::domain::{ActionDomain, ActionPermit, AuthorizationError};
 use crate::semantic::knowledge::KnowledgeState;
 use crate::semantic::observation::{Observation, RejectionReason};
 use crate::surface::presentation::{ModelResultErrorCode, ModelVisibleResult, PresentationError};
@@ -33,11 +33,11 @@ pub(crate) enum AuthorizedInvocation {
 /// Authorizes a lowered invocation against current semantic knowledge.
 pub(crate) fn authorize_invocation(
     invocation: LoweredInvocation,
-    contract: &ActionContract,
+    domain: &ActionDomain,
     knowledge: &KnowledgeState,
-) -> Result<AuthorizedInvocation, ContractViolation> {
+) -> Result<AuthorizedInvocation, AuthorizationError> {
     match invocation {
-        LoweredInvocation::Semantic(action) => contract
+        LoweredInvocation::Semantic(action) => domain
             .authorize(&action, knowledge)
             .map(AuthorizedInvocation::Semantic),
         LoweredInvocation::Capability(invocation) => {

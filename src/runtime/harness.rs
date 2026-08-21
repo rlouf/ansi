@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use crate::capability::{
-    Capability, CapabilityContract, CapabilityErrorCode, CapabilityExecutor, CapabilityId,
+    Capability, CapabilityDefinition, CapabilityErrorCode, CapabilityExecutor, CapabilityId,
     CapabilityInvocation, CapabilityOutcome, CapabilityProvider, CapabilitySetupError,
     SessionContext,
 };
@@ -36,8 +36,8 @@ pub enum HarnessError {
         /// Stores the duplicated internal identity.
         tool: CapabilityId,
     },
-    /// A canonical contract did not contain an object-shaped parameter schema.
-    InvalidContract {
+    /// A canonical definition did not contain an object-shaped parameter schema.
+    InvalidDefinition {
         /// Stores the invalid internal identity.
         tool: CapabilityId,
     },
@@ -99,7 +99,7 @@ impl fmt::Display for HarnessError {
             Self::DuplicateCapability { tool } => {
                 write!(formatter, "duplicate internal capability {}", tool.as_str())
             }
-            Self::InvalidContract { tool } => write!(
+            Self::InvalidDefinition { tool } => write!(
                 formatter,
                 "internal capability {} has a non-object parameter schema",
                 tool.as_str()
@@ -154,12 +154,12 @@ impl Error for HarnessError {
 
 struct SingleCapabilityProvider {
     capability: Arc<dyn Capability>,
-    contract: CapabilityContract,
+    definition: CapabilityDefinition,
 }
 
 impl CapabilityProvider for SingleCapabilityProvider {
-    fn contracts(&self) -> Vec<CapabilityContract> {
-        vec![self.contract.clone()]
+    fn definitions(&self) -> Vec<CapabilityDefinition> {
+        vec![self.definition.clone()]
     }
 
     fn start(
@@ -167,7 +167,7 @@ impl CapabilityProvider for SingleCapabilityProvider {
         context: &SessionContext,
     ) -> Result<Option<Box<dyn CapabilityExecutor>>, CapabilitySetupError> {
         Ok(Some(Box::new(SingleCapabilityExecutor {
-            capability_id: self.contract.id().clone(),
+            capability_id: self.definition.id().clone(),
             capability: Arc::clone(&self.capability),
             context: context.clone(),
         })))
@@ -224,10 +224,10 @@ impl HarnessBuilder {
     /// Adds one independently executable capability.
     #[must_use]
     pub fn capability(mut self, capability: impl Capability + 'static) -> Self {
-        let contract = capability.contract();
+        let definition = capability.definition();
         self.providers.push(Box::new(SingleCapabilityProvider {
             capability: Arc::new(capability),
-            contract,
+            definition,
         }));
         self
     }
@@ -254,27 +254,27 @@ impl HarnessBuilder {
         self
     }
 
-    /// Validates all internal contracts, profiles, aliases, and default semantics.
+    /// Validates all internal definitions, profiles, aliases, and default semantics.
     pub fn build(self) -> Result<Harness, HarnessError> {
         let mut registered_tools = BTreeSet::new();
         let mut provider_tools = Vec::with_capacity(self.providers.len());
         for provider in &self.providers {
             let mut owned = Vec::new();
-            for contract in provider.contracts() {
-                if contract.id().as_str().trim().is_empty() {
+            for definition in provider.definitions() {
+                if definition.id().as_str().trim().is_empty() {
                     return Err(HarnessError::EmptyCapabilityId);
                 }
-                if !contract.canonical_parameters().is_object() {
-                    return Err(HarnessError::InvalidContract {
-                        tool: contract.id().clone(),
+                if !definition.canonical_parameters().is_object() {
+                    return Err(HarnessError::InvalidDefinition {
+                        tool: definition.id().clone(),
                     });
                 }
-                if !registered_tools.insert(contract.id().clone()) {
+                if !registered_tools.insert(definition.id().clone()) {
                     return Err(HarnessError::DuplicateCapability {
-                        tool: contract.id().clone(),
+                        tool: definition.id().clone(),
                     });
                 }
-                owned.push(contract.id().clone());
+                owned.push(definition.id().clone());
             }
             provider_tools.push(owned);
         }

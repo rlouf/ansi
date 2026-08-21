@@ -26,7 +26,7 @@ use crate::repl::{
 use crate::runtime::agent::{CodingAgent, CodingAgentError, CodingStepOutcome};
 use crate::runtime::harness::{Harness, HarnessError, HarnessSession, SessionEnvironment};
 use crate::surface::compiler::{
-    ConstraintMode, DotTxtCompiler, StaticSchemaCompiler, UnconstrainedCompiler,
+    BaselineSchemaCompiler, DynamicSchemaCompiler, SchemaConstraintMode, StaticSchemaCompiler,
 };
 
 #[derive(Debug, Parser)]
@@ -99,8 +99,8 @@ struct DirectReplArgs {
     model: Option<String>,
     #[arg(long, value_enum)]
     reasoning_effort: Option<ReasoningEffort>,
-    #[arg(long, value_enum, default_value = "unconstrained")]
-    constraints: ConstraintMode,
+    #[arg(long, value_enum, default_value = "baseline")]
+    constraints: SchemaConstraintMode,
     #[arg(long, help = "Compiled profile identity; defaults to the ansi default")]
     profile: Option<String>,
     #[arg(
@@ -164,8 +164,8 @@ struct ModelArgs {
     model: Option<String>,
     #[arg(long, value_enum)]
     reasoning_effort: Option<ReasoningEffort>,
-    #[arg(long, value_enum, default_value = "unconstrained")]
-    constraints: ConstraintMode,
+    #[arg(long, value_enum, default_value = "baseline")]
+    constraints: SchemaConstraintMode,
     #[arg(long, help = "Compiled profile identity; defaults to the ansi default")]
     profile: Option<String>,
     #[arg(
@@ -234,7 +234,7 @@ impl ConversationModel for CliModel {
 #[derive(Clone)]
 struct AgentLaunch {
     config: CliModelConfig,
-    constraints: ConstraintMode,
+    constraints: SchemaConstraintMode,
     profile: Option<String>,
 }
 
@@ -334,9 +334,9 @@ impl AgentLaunch {
 
     fn configure_agent(&self, agent: CliAgent) -> CliAgent {
         match self.constraints {
-            ConstraintMode::Unconstrained => agent.with_compiler(UnconstrainedCompiler::new()),
-            ConstraintMode::Static => agent.with_compiler(StaticSchemaCompiler::new()),
-            ConstraintMode::Dynamic => agent.with_compiler(DotTxtCompiler::new()),
+            SchemaConstraintMode::Baseline => agent.with_compiler(BaselineSchemaCompiler::new()),
+            SchemaConstraintMode::Static => agent.with_compiler(StaticSchemaCompiler::new()),
+            SchemaConstraintMode::Dynamic => agent.with_compiler(DynamicSchemaCompiler::new()),
         }
     }
 

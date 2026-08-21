@@ -28,7 +28,7 @@ pub enum Action {
 /// Reads a bounded range from one file selected by opaque reference.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Read {
-    /// File selected from the current action contract.
+    /// File selected from the current action domain.
     pub file: FileRef,
     /// Optional one-based starting line.
     pub offset: Option<usize>,
@@ -75,7 +75,7 @@ pub struct Replacement {
 /// Applies one or more exact replacements to a known file revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Edit {
-    /// File selected from the current action contract.
+    /// File selected from the current action domain.
     pub file: FileRef,
     /// Revision against which this action was generated.
     pub base_revision: Revision,

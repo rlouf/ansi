@@ -15,7 +15,7 @@ use super::trajectory::{Trajectory, TurnTrace};
 /// content-address their payloads, while this vocabulary owns sequencing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
-pub enum DurableSessionEvent {
+pub enum SessionEvent {
     /// Appends one protocol-checked conversation message.
     MessageAppended(ConversationMessage),
     /// Applies one authoritative observation to semantic knowledge.
@@ -32,7 +32,7 @@ pub enum DurableSessionEvent {
     StateChanged(AgentState),
 }
 
-/// Disposable state derived from an ordered [`DurableSessionEvent`] stream.
+/// Disposable state derived from an ordered [`SessionEvent`] stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionProjection {
     conversation: Conversation,
@@ -73,10 +73,7 @@ impl SessionProjection {
     ///
     /// Returns a conversation protocol error if an appended message is illegal
     /// for the preceding projected conversation.
-    pub fn replay(
-        checkpoint: Self,
-        events: &[DurableSessionEvent],
-    ) -> Result<Self, ConversationError> {
+    pub fn replay(checkpoint: Self, events: &[SessionEvent]) -> Result<Self, ConversationError> {
         let mut projection = checkpoint;
         for event in events {
             projection.apply(event)?;
@@ -90,9 +87,9 @@ impl SessionProjection {
     ///
     /// Returns a conversation protocol error if a message cannot extend the
     /// current transcript.
-    pub fn apply(&mut self, event: &DurableSessionEvent) -> Result<(), ConversationError> {
+    pub fn apply(&mut self, event: &SessionEvent) -> Result<(), ConversationError> {
         match event {
-            DurableSessionEvent::MessageAppended(message) => match message {
+            SessionEvent::MessageAppended(message) => match message {
                 ConversationMessage::User(message) => self.conversation.push_user(message.clone()),
                 ConversationMessage::Assistant(message) => {
                     self.conversation.push_assistant(message.clone())
@@ -101,27 +98,27 @@ impl SessionProjection {
                     self.conversation.push_tool_result(message.clone())
                 }
             },
-            DurableSessionEvent::KnowledgeObserved(observation) => {
+            SessionEvent::KnowledgeObserved(observation) => {
                 self.knowledge.apply(observation);
                 Ok(())
             }
-            DurableSessionEvent::TraceAppended(event) => {
+            SessionEvent::TraceAppended(event) => {
                 self.trace.push(event.clone());
                 Ok(())
             }
-            DurableSessionEvent::TurnRecorded(turn) => {
+            SessionEvent::TurnRecorded(turn) => {
                 self.trajectory.push(turn.clone());
                 Ok(())
             }
-            DurableSessionEvent::UserActionRecorded(action) => {
+            SessionEvent::UserActionRecorded(action) => {
                 self.user_actions.push(action.clone());
                 Ok(())
             }
-            DurableSessionEvent::TurnStarted(turn) => {
+            SessionEvent::TurnStarted(turn) => {
                 self.turns = *turn;
                 Ok(())
             }
-            DurableSessionEvent::StateChanged(state) => {
+            SessionEvent::StateChanged(state) => {
                 self.state = *state;
                 Ok(())
             }
@@ -173,7 +170,7 @@ impl SessionProjection {
 
 /// An event journal with a replaceable projection cache.
 pub(crate) struct SessionJournal {
-    events: Vec<DurableSessionEvent>,
+    events: Vec<SessionEvent>,
     projection: SessionProjection,
 }
 
@@ -189,17 +186,17 @@ impl SessionJournal {
         &self.projection
     }
 
-    pub(crate) fn events(&self) -> &[DurableSessionEvent] {
+    pub(crate) fn events(&self) -> &[SessionEvent] {
         &self.events
     }
 
-    pub(crate) fn record(&mut self, event: DurableSessionEvent) -> Result<(), ConversationError> {
+    pub(crate) fn record(&mut self, event: SessionEvent) -> Result<(), ConversationError> {
         self.projection.apply(&event)?;
         self.events.push(event);
         Ok(())
     }
 
-    pub(crate) fn record_infallible(&mut self, event: DurableSessionEvent) {
+    pub(crate) fn record_infallible(&mut self, event: SessionEvent) {
         self.record(event)
             .expect("non-conversation session events cannot violate the protocol");
     }
@@ -222,15 +219,13 @@ mod tests {
             AgentState::AwaitingUser,
         );
         let events = vec![
-            DurableSessionEvent::MessageAppended(ConversationMessage::User(UserMessage::new(
-                "hello",
+            SessionEvent::MessageAppended(ConversationMessage::User(UserMessage::new("hello"))),
+            SessionEvent::StateChanged(AgentState::Running),
+            SessionEvent::TurnStarted(1),
+            SessionEvent::MessageAppended(ConversationMessage::Assistant(AssistantMessage::text(
+                "world",
             ))),
-            DurableSessionEvent::StateChanged(AgentState::Running),
-            DurableSessionEvent::TurnStarted(1),
-            DurableSessionEvent::MessageAppended(ConversationMessage::Assistant(
-                AssistantMessage::text("world"),
-            )),
-            DurableSessionEvent::StateChanged(AgentState::AwaitingUser),
+            SessionEvent::StateChanged(AgentState::AwaitingUser),
         ];
 
         let first = SessionProjection::replay(checkpoint.clone(), &events).expect("first replay");

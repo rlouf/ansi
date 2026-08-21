@@ -24,7 +24,7 @@ use tempfile::NamedTempFile;
 use wait_timeout::ChildExt;
 
 use crate::capability::{
-    CapabilityContract, CapabilityProvider, CapabilitySetupError, SessionContext,
+    CapabilityDefinition, CapabilityProvider, CapabilitySetupError, SessionContext,
 };
 use crate::semantic::action::{Action, Bash, Replacement, Search, SearchOutput, WriteTarget};
 use crate::semantic::observation::{
@@ -138,14 +138,14 @@ impl FilesystemProvider {
 
     /// Returns the canonical capabilities implemented by its semantic world.
     #[must_use]
-    pub fn contracts() -> Vec<CapabilityContract> {
-        crate::capability::builtin::contracts()
+    pub fn definitions() -> Vec<CapabilityDefinition> {
+        crate::capability::builtin::definitions()
     }
 }
 
 impl CapabilityProvider for FilesystemProvider {
-    fn contracts(&self) -> Vec<CapabilityContract> {
-        Self::contracts()
+    fn definitions(&self) -> Vec<CapabilityDefinition> {
+        Self::definitions()
     }
 
     fn start_world(

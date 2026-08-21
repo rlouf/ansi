@@ -1,4 +1,4 @@
-//! Compiles one exact semantic action contract into a model generation surface.
+//! Compiles one exact action domain into a model generation surface.
 
 use std::error::Error;
 use std::fmt;
@@ -8,47 +8,49 @@ use serde::{Deserialize, Serialize};
 
 use crate::capability::builtin::{FS_EDIT, FS_GLOB, FS_READ, FS_SEARCH, FS_WRITE, PROCESS_BASH};
 use crate::provider::model::ModelToolDefinition;
-use crate::semantic::contract::ActionContract;
+use crate::semantic::domain::ActionDomain;
 use crate::surface::presentation::ModelSurface;
 
-/// Identifies the generation-time constraint condition used for one turn.
+/// Identifies the schema constraint condition used for one model turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
-pub enum ConstraintMode {
-    /// Supplies the authored tool surface without a constrained decoder.
-    Unconstrained,
+pub enum SchemaConstraintMode {
+    /// Supplies the authored tool surface as the compatibility baseline.
+    #[serde(alias = "unconstrained")]
+    #[value(alias = "unconstrained")]
+    Baseline,
     /// Supplies the authored static schemas to a schema-aware decoder.
     Static,
     /// Supplies knowledge-derived domains to a dynamic decoder.
     Dynamic,
 }
 
-/// An exact-turn provider surface paired with the semantic contract it encodes.
+/// An exact-turn provider surface paired with the action domain it encodes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompiledSurface {
-    mode: ConstraintMode,
+    mode: SchemaConstraintMode,
     definitions: Vec<ModelToolDefinition>,
-    contract: ActionContract,
+    domain: ActionDomain,
 }
 
 impl CompiledSurface {
     /// Creates an artifact for a custom compiler implementation.
     #[must_use]
     pub fn new(
-        mode: ConstraintMode,
+        mode: SchemaConstraintMode,
         definitions: Vec<ModelToolDefinition>,
-        contract: ActionContract,
+        domain: ActionDomain,
     ) -> Self {
         Self {
             mode,
             definitions,
-            contract,
+            domain,
         }
     }
 
     /// Returns the constraint condition represented by this artifact.
     #[must_use]
-    pub const fn mode(&self) -> ConstraintMode {
+    pub const fn mode(&self) -> SchemaConstraintMode {
         self.mode
     }
 
@@ -60,27 +62,27 @@ impl CompiledSurface {
 
     /// Returns the exact semantic domain used to compile this artifact.
     #[must_use]
-    pub const fn contract(&self) -> &ActionContract {
-        &self.contract
+    pub const fn action_domain(&self) -> &ActionDomain {
+        &self.domain
     }
 }
 
 /// Reports that a generation surface could not be compiled.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CompileError {
+pub enum SurfaceCompileError {
     /// The requested compiler backend is deliberately not linked.
     Unsupported {
         /// Human-readable integration name.
         integration: &'static str,
     },
-    /// A programmatic compiler rejected the surface or semantic contract.
+    /// A programmatic compiler rejected the surface or semantic domain.
     InvalidSurface {
         /// Bounded diagnostic suitable for a CLI error.
         message: String,
     },
 }
 
-impl fmt::Display for CompileError {
+impl fmt::Display for SurfaceCompileError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unsupported { integration } => {
@@ -91,11 +93,11 @@ impl fmt::Display for CompileError {
     }
 }
 
-impl Error for CompileError {}
+impl Error for SurfaceCompileError {}
 
-/// Converts an authored profile surface and current semantic contract into the
+/// Converts an authored profile surface and current semantic domain into the
 /// exact artifact passed to a model adapter.
-pub trait ActionCompiler: Send + Sync {
+pub trait ToolSurfaceCompiler: Send + Sync {
     /// Compiles one model turn without weakening executor-side revalidation.
     ///
     /// # Errors
@@ -105,15 +107,15 @@ pub trait ActionCompiler: Send + Sync {
     fn compile(
         &self,
         surface: &ModelSurface,
-        contract: &ActionContract,
-    ) -> Result<CompiledSurface, CompileError>;
+        domain: &ActionDomain,
+    ) -> Result<CompiledSurface, SurfaceCompileError>;
 }
 
 /// Compatibility baseline that performs no constrained-decoding compilation.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct UnconstrainedCompiler;
+pub struct BaselineSchemaCompiler;
 
-impl UnconstrainedCompiler {
+impl BaselineSchemaCompiler {
     /// Creates the baseline compiler.
     #[must_use]
     pub const fn new() -> Self {
@@ -121,16 +123,16 @@ impl UnconstrainedCompiler {
     }
 }
 
-impl ActionCompiler for UnconstrainedCompiler {
+impl ToolSurfaceCompiler for BaselineSchemaCompiler {
     fn compile(
         &self,
         surface: &ModelSurface,
-        contract: &ActionContract,
-    ) -> Result<CompiledSurface, CompileError> {
+        domain: &ActionDomain,
+    ) -> Result<CompiledSurface, SurfaceCompileError> {
         Ok(CompiledSurface::new(
-            ConstraintMode::Unconstrained,
+            SchemaConstraintMode::Baseline,
             surface.definitions().to_vec(),
-            contract.clone(),
+            domain.clone(),
         ))
     }
 }
@@ -147,16 +149,16 @@ impl StaticSchemaCompiler {
     }
 }
 
-impl ActionCompiler for StaticSchemaCompiler {
+impl ToolSurfaceCompiler for StaticSchemaCompiler {
     fn compile(
         &self,
         surface: &ModelSurface,
-        contract: &ActionContract,
-    ) -> Result<CompiledSurface, CompileError> {
+        domain: &ActionDomain,
+    ) -> Result<CompiledSurface, SurfaceCompileError> {
         Ok(CompiledSurface::new(
-            ConstraintMode::Static,
+            SchemaConstraintMode::Static,
             surface.definitions().to_vec(),
-            contract.clone(),
+            domain.clone(),
         ))
     }
 }
@@ -167,9 +169,9 @@ impl ActionCompiler for StaticSchemaCompiler {
 /// the files legal for the exact turn. Executor-side authorization remains the
 /// final authority if a provider does not enforce the narrowed schema.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct DotTxtCompiler;
+pub struct DynamicSchemaCompiler;
 
-impl DotTxtCompiler {
+impl DynamicSchemaCompiler {
     /// Creates the explicit dynamic compiler boundary.
     #[must_use]
     pub const fn new() -> Self {
@@ -177,22 +179,22 @@ impl DotTxtCompiler {
     }
 }
 
-impl ActionCompiler for DotTxtCompiler {
+impl ToolSurfaceCompiler for DynamicSchemaCompiler {
     fn compile(
         &self,
         surface: &ModelSurface,
-        contract: &ActionContract,
-    ) -> Result<CompiledSurface, CompileError> {
-        let readable = contract
+        domain: &ActionDomain,
+    ) -> Result<CompiledSurface, SurfaceCompileError> {
+        let readable = domain
             .readable_files()
             .iter()
-            .filter_map(|file| contract.file_label(*file))
+            .filter_map(|file| domain.file_label(*file))
             .map(|path| path.display().to_string())
             .collect::<Vec<_>>();
-        let editable = contract
+        let editable = domain
             .editable_files()
             .keys()
-            .filter_map(|file| contract.file_label(*file))
+            .filter_map(|file| domain.file_label(*file))
             .map(|path| path.display().to_string())
             .collect::<Vec<_>>();
         let mut definitions = Vec::new();
@@ -203,13 +205,13 @@ impl ActionCompiler for DotTxtCompiler {
             let compiled = match target {
                 Some(FS_READ) => specialize_required_path(definition, &readable)?,
                 Some(FS_EDIT) => specialize_required_path(definition, &editable)?,
-                Some(FS_WRITE) if !contract.create_available() => {
+                Some(FS_WRITE) if !domain.create_available() => {
                     specialize_required_path(definition, &editable)?
                 }
                 Some(FS_WRITE) => Some(definition.clone()),
-                Some(FS_GLOB) if !contract.glob_available() => None,
-                Some(FS_SEARCH) if !contract.search_available() => None,
-                Some(PROCESS_BASH) if !contract.bash_available() => None,
+                Some(FS_GLOB) if !domain.glob_available() => None,
+                Some(FS_SEARCH) if !domain.search_available() => None,
+                Some(PROCESS_BASH) if !domain.bash_available() => None,
                 Some(FS_GLOB | FS_SEARCH | PROCESS_BASH) | None => Some(definition.clone()),
                 Some(_custom) => Some(definition.clone()),
             };
@@ -218,9 +220,9 @@ impl ActionCompiler for DotTxtCompiler {
             }
         }
         Ok(CompiledSurface::new(
-            ConstraintMode::Dynamic,
+            SchemaConstraintMode::Dynamic,
             definitions,
-            contract.clone(),
+            domain.clone(),
         ))
     }
 }
@@ -228,7 +230,7 @@ impl ActionCompiler for DotTxtCompiler {
 fn specialize_required_path(
     definition: &ModelToolDefinition,
     legal_paths: &[String],
-) -> Result<Option<ModelToolDefinition>, CompileError> {
+) -> Result<Option<ModelToolDefinition>, SurfaceCompileError> {
     if legal_paths.is_empty() {
         return Ok(None);
     }
@@ -237,7 +239,7 @@ fn specialize_required_path(
         .get_mut("properties")
         .and_then(serde_json::Value::as_object_mut)
     else {
-        return Err(CompileError::InvalidSurface {
+        return Err(SurfaceCompileError::InvalidSurface {
             message: format!(
                 "dynamic tool {} has no object properties",
                 definition.name()
@@ -250,7 +252,7 @@ fn specialize_required_path(
         properties.get_mut("file_path")
     };
     let Some(path_schema) = path_schema.and_then(serde_json::Value::as_object_mut) else {
-        return Err(CompileError::InvalidSurface {
+        return Err(SurfaceCompileError::InvalidSurface {
             message: format!("dynamic tool {} has no path argument", definition.name()),
         });
     };
@@ -269,7 +271,7 @@ mod tests {
 
     use super::*;
     use crate::capability::builtin;
-    use crate::semantic::contract::build_contract;
+    use crate::semantic::domain::derive_action_domain;
     use crate::semantic::knowledge::KnowledgeState;
     use crate::semantic::observation::{FileRead, Observation, ObservedFile, WorkspaceObserved};
     use crate::semantic::refs::{FileId, FileRef, Revision, WorkspaceRevision};
@@ -277,9 +279,9 @@ mod tests {
 
     #[test]
     fn dynamic_compiler_projects_readable_and_editable_path_domains() {
-        let registered = builtin::contracts()
+        let registered = builtin::definitions()
             .into_iter()
-            .map(|contract| contract.id().clone())
+            .map(|definition| definition.id().clone())
             .collect::<BTreeSet<_>>();
         let profile = ModelProfile::pi();
         let surface = ModelSurface::compile(profile.bindings(), &registered).expect("pi surface");
@@ -295,10 +297,10 @@ mod tests {
             workspace_revision: WorkspaceRevision::new("workspace-1"),
         }));
 
-        let before_read = DotTxtCompiler::new()
-            .compile(&surface, &build_contract(&knowledge))
+        let before_read = DynamicSchemaCompiler::new()
+            .compile(&surface, &derive_action_domain(&knowledge))
             .expect("dynamic surface before read");
-        assert_eq!(before_read.mode(), ConstraintMode::Dynamic);
+        assert_eq!(before_read.mode(), SchemaConstraintMode::Dynamic);
         assert_eq!(path_enum(&before_read, "read"), &["src/lib.rs"]);
         assert!(definition(&before_read, "edit").is_none());
 
@@ -309,8 +311,8 @@ mod tests {
             limit: 2_000,
             contents: "fn main() {}\n".to_owned(),
         }));
-        let after_read = DotTxtCompiler::new()
-            .compile(&surface, &build_contract(&knowledge))
+        let after_read = DynamicSchemaCompiler::new()
+            .compile(&surface, &derive_action_domain(&knowledge))
             .expect("dynamic surface after read");
         assert_eq!(path_enum(&after_read, "edit"), &["src/lib.rs"]);
     }

@@ -176,7 +176,7 @@ fn builtins_emit_typed_observations_that_reduce_into_knowledge() {
 }
 
 #[test]
-fn packaged_profile_surfaces_preserve_pi_and_claude_contracts() {
+fn packaged_profile_surfaces_preserve_pi_and_claude_definitions() {
     let claude_definitions = claude_definitions();
     assert_eq!(
         claude_definitions

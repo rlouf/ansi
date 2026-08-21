@@ -25,11 +25,12 @@ use crate::provider::model::{
     ModelUsage,
 };
 use crate::semantic::action::Action;
-use crate::semantic::contract::{ActionContract, build_contract};
+use crate::semantic::domain::{ActionDomain, derive_action_domain};
 use crate::semantic::knowledge::KnowledgeState;
 use crate::semantic::observation::Observation;
 use crate::surface::compiler::{
-    ActionCompiler, CompileError, CompiledSurface, ConstraintMode, UnconstrainedCompiler,
+    BaselineSchemaCompiler, CompiledSurface, SchemaConstraintMode, SurfaceCompileError,
+    ToolSurfaceCompiler,
 };
 use crate::surface::lowering::{
     AuthorizedInvocation, authorize_invocation, lower_invocation, render_observation,
@@ -39,7 +40,7 @@ use crate::surface::profile::ModelProfile;
 use crate::world::filesystem::{FilesystemProvider, FilesystemWorld};
 use crate::world::{World, WorldError};
 
-use super::session::{DurableSessionEvent, SessionJournal, SessionProjection};
+use super::session::{SessionEvent, SessionJournal, SessionProjection};
 use super::trajectory::{ActionExecutionTrace, Trajectory, TurnTrace};
 
 const TEXT_CALL_ID_PREFIX: &str = "presentation_text_";
@@ -326,8 +327,8 @@ pub struct ModelInvocationPreview {
     system_prompt: String,
     messages: Vec<ConversationMessage>,
     tools: Vec<ModelToolDefinition>,
-    contract: ActionContract,
-    constraint_mode: ConstraintMode,
+    action_domain: ActionDomain,
+    schema_mode: SchemaConstraintMode,
     estimated_input_tokens: usize,
 }
 
@@ -350,16 +351,16 @@ impl ModelInvocationPreview {
         &self.tools
     }
 
-    /// Returns the exact knowledge-derived semantic action contract.
+    /// Returns the exact knowledge-derived semantic action domain.
     #[must_use]
-    pub const fn contract(&self) -> &ActionContract {
-        &self.contract
+    pub const fn action_domain(&self) -> &ActionDomain {
+        &self.action_domain
     }
 
     /// Returns the generation constraint mode selected by the compiler.
     #[must_use]
-    pub const fn constraint_mode(&self) -> ConstraintMode {
-        self.constraint_mode
+    pub const fn schema_mode(&self) -> SchemaConstraintMode {
+        self.schema_mode
     }
 
     /// Returns a four-characters-per-token estimate for the serialized request.
@@ -459,7 +460,7 @@ pub enum CodingAgentError {
         message: String,
     },
     /// Reports failure to compile the exact turn's model surface.
-    Compilation(CompileError),
+    Compilation(SurfaceCompileError),
     /// Reports a method call that is invalid in the current interactive state.
     InvalidState {
         /// Stores the state required by the attempted operation.
@@ -530,8 +531,8 @@ impl From<ConversationError> for CodingAgentError {
     }
 }
 
-impl From<CompileError> for CodingAgentError {
-    fn from(error: CompileError) -> Self {
+impl From<SurfaceCompileError> for CodingAgentError {
+    fn from(error: SurfaceCompileError) -> Self {
         Self::Compilation(error)
     }
 }
@@ -542,7 +543,7 @@ pub struct CodingAgent<M, T = FilesystemWorld> {
     tools: T,
     profile: ModelProfile,
     surface: ModelSurface,
-    compiler: Arc<dyn ActionCompiler>,
+    compiler: Arc<dyn ToolSurfaceCompiler>,
     system_prompt: String,
     workspace_root: PathBuf,
     session: SessionJournal,
@@ -575,9 +576,9 @@ where
         task: impl Into<String>,
         profile: ModelProfile,
     ) -> Result<Self, ConversationError> {
-        let registered = FilesystemProvider::contracts()
+        let registered = FilesystemProvider::definitions()
             .into_iter()
-            .map(|contract| contract.id().clone())
+            .map(|definition| definition.id().clone())
             .collect::<BTreeSet<_>>();
         let surface = ModelSurface::compile(profile.bindings(), &registered)
             .expect("profile targets must belong to the built-in filesystem provider");
@@ -644,7 +645,7 @@ where
             tools,
             profile,
             surface,
-            compiler: Arc::new(UnconstrainedCompiler::new()),
+            compiler: Arc::new(BaselineSchemaCompiler::new()),
             system_prompt,
             workspace_root: workspace_root.to_path_buf(),
             session: SessionJournal::from_checkpoint(SessionProjection::from_checkpoint(
@@ -677,9 +678,9 @@ where
         self
     }
 
-    /// Selects the generation compiler used for every exact-turn contract.
+    /// Selects the generation compiler used for every exact-turn action domain.
     #[must_use]
-    pub fn with_compiler(mut self, compiler: impl ActionCompiler + 'static) -> Self {
+    pub fn with_compiler(mut self, compiler: impl ToolSurfaceCompiler + 'static) -> Self {
         self.compiler = Arc::new(compiler);
         self
     }
@@ -721,10 +722,10 @@ where
         self.refresh_knowledge()?;
         let turn = self.session.projection().turns().saturating_add(1);
         self.session
-            .record_infallible(DurableSessionEvent::TurnStarted(turn));
+            .record_infallible(SessionEvent::TurnStarted(turn));
         let before = self.conversation().cursor();
-        let contract = self.action_contract();
-        let compiled = self.compiler.compile(&self.surface, &contract)?;
+        let action_domain = self.action_domain();
+        let compiled = self.compiler.compile(&self.surface, &action_domain)?;
         let attempts = self.recovery.model_attempts_per_turn();
         let request_mode = if sink.wants_model_streaming() {
             ModelRequestMode::Streaming
@@ -788,7 +789,7 @@ where
                         }
                     }
                     let tool_call_count = message.tool_calls().len();
-                    let validation = self.session.record(DurableSessionEvent::MessageAppended(
+                    let validation = self.session.record(SessionEvent::MessageAppended(
                         ConversationMessage::Assistant(message),
                     ));
                     match validation {
@@ -835,20 +836,19 @@ where
 
         let assistant_message_index = self.conversation().messages().len() - 1;
         let terminal = tool_call_count == 0;
-        self.session
-            .record_infallible(DurableSessionEvent::TraceAppended(
-                CodingTraceEvent::AssistantAppended {
-                    turn,
-                    attempt,
-                    before: before.clone(),
-                    after: self.conversation().cursor(),
-                    message_index: assistant_message_index,
-                    tool_call_count,
-                    terminal,
-                    usage: usage.clone(),
-                    timing: timing.clone(),
-                },
-            ));
+        self.session.record_infallible(SessionEvent::TraceAppended(
+            CodingTraceEvent::AssistantAppended {
+                turn,
+                attempt,
+                before: before.clone(),
+                after: self.conversation().cursor(),
+                message_index: assistant_message_index,
+                tool_call_count,
+                terminal,
+                usage: usage.clone(),
+                timing: timing.clone(),
+            },
+        ));
         if terminal {
             self.record_turn(
                 turn,
@@ -862,7 +862,7 @@ where
                 },
             );
             self.session
-                .record_infallible(DurableSessionEvent::StateChanged(AgentState::AwaitingUser));
+                .record_infallible(SessionEvent::StateChanged(AgentState::AwaitingUser));
             return Ok(CodingStepOutcome::Finished {
                 message_index: assistant_message_index,
             });
@@ -887,7 +887,7 @@ where
                     ),
                 )
             } else {
-                self.execute_presented_call(&call, assistant_message_index, &contract, sink)
+                self.execute_presented_call(&call, assistant_message_index, &action_domain, sink)
             };
             let is_error = execution.is_error();
             let error_code = execution.error_code();
@@ -895,20 +895,19 @@ where
             let result =
                 ToolResultMessage::new(call.id(), call.name(), execution.into_content(), is_error);
             let result_message_index = self.conversation().messages().len();
-            self.session.record(DurableSessionEvent::MessageAppended(
+            self.session.record(SessionEvent::MessageAppended(
                 ConversationMessage::ToolResult(result),
             ))?;
-            self.session
-                .record_infallible(DurableSessionEvent::TraceAppended(
-                    CodingTraceEvent::ToolResultAppended {
-                        turn,
-                        assistant_message_index,
-                        call_index,
-                        result_message_index,
-                        is_error,
-                        error_code,
-                    },
-                ));
+            self.session.record_infallible(SessionEvent::TraceAppended(
+                CodingTraceEvent::ToolResultAppended {
+                    turn,
+                    assistant_message_index,
+                    call_index,
+                    result_message_index,
+                    is_error,
+                    error_code,
+                },
+            ));
         }
         self.record_turn(
             turn,
@@ -940,11 +939,12 @@ where
                 actual: self.state(),
             });
         }
-        self.session.record(DurableSessionEvent::MessageAppended(
-            ConversationMessage::User(crate::provider::conversation::UserMessage::new(message)),
-        ))?;
         self.session
-            .record_infallible(DurableSessionEvent::StateChanged(AgentState::Running));
+            .record(SessionEvent::MessageAppended(ConversationMessage::User(
+                crate::provider::conversation::UserMessage::new(message),
+            )))?;
+        self.session
+            .record_infallible(SessionEvent::StateChanged(AgentState::Running));
         Ok(())
     }
 
@@ -970,7 +970,7 @@ where
             ));
         }
         self.session
-            .record_infallible(DurableSessionEvent::StateChanged(AgentState::AwaitingUser));
+            .record_infallible(SessionEvent::StateChanged(AgentState::AwaitingUser));
         Ok(())
     }
 
@@ -1046,36 +1046,36 @@ where
         }
         for message in delta.messages {
             self.session
-                .record(DurableSessionEvent::MessageAppended(message))?;
+                .record(SessionEvent::MessageAppended(message))?;
         }
         for turn in &delta.trajectory {
             for observation in &turn.observations {
                 self.session
-                    .record_infallible(DurableSessionEvent::KnowledgeObserved(observation.clone()));
+                    .record_infallible(SessionEvent::KnowledgeObserved(observation.clone()));
             }
         }
         for action in &delta.user_actions {
             for observation in action.observations() {
                 self.session
-                    .record_infallible(DurableSessionEvent::KnowledgeObserved(observation.clone()));
+                    .record_infallible(SessionEvent::KnowledgeObserved(observation.clone()));
             }
         }
         for event in delta.trace {
             self.session
-                .record_infallible(DurableSessionEvent::TraceAppended(event));
+                .record_infallible(SessionEvent::TraceAppended(event));
         }
         for turn in delta.trajectory {
             self.session
-                .record_infallible(DurableSessionEvent::TurnRecorded(turn));
+                .record_infallible(SessionEvent::TurnRecorded(turn));
         }
         for action in delta.user_actions {
             self.session
-                .record_infallible(DurableSessionEvent::UserActionRecorded(action));
+                .record_infallible(SessionEvent::UserActionRecorded(action));
         }
         self.session
-            .record_infallible(DurableSessionEvent::TurnStarted(delta.turns));
+            .record_infallible(SessionEvent::TurnStarted(delta.turns));
         self.session
-            .record_infallible(DurableSessionEvent::StateChanged(delta.state));
+            .record_infallible(SessionEvent::StateChanged(delta.state));
         self.turn_actions.clear();
         self.turn_observations.clear();
         self.turn_executions.clear();
@@ -1191,7 +1191,7 @@ where
                     message: error.to_string(),
                 })?;
         self.session
-            .record_infallible(DurableSessionEvent::KnowledgeObserved(observation.clone()));
+            .record_infallible(SessionEvent::KnowledgeObserved(observation.clone()));
         sink.emit(CodingAgentEvent::Observation(observation.clone()));
         let mut observations = vec![observation.clone()];
         let refresh = match &observation {
@@ -1215,17 +1215,18 @@ where
                     })?;
             let ambient = crate::semantic::observation::Observation::WorkspaceObserved(workspace);
             self.session
-                .record_infallible(DurableSessionEvent::KnowledgeObserved(ambient.clone()));
+                .record_infallible(SessionEvent::KnowledgeObserved(ambient.clone()));
             sink.emit(CodingAgentEvent::Observation(ambient.clone()));
             observations.push(ambient);
         }
         let context = render_user_action_context(&executed_action, &observation, self.knowledge());
         let context_message_index = self.conversation().messages().len();
-        self.session.record(DurableSessionEvent::MessageAppended(
-            ConversationMessage::User(UserMessage::new(context)),
-        ))?;
         self.session
-            .record_infallible(DurableSessionEvent::UserActionRecorded(
+            .record(SessionEvent::MessageAppended(ConversationMessage::User(
+                UserMessage::new(context),
+            )))?;
+        self.session
+            .record_infallible(SessionEvent::UserActionRecorded(
                 UserActionTrace::Semantic {
                     action: executed_action,
                     observations,
@@ -1257,9 +1258,9 @@ where
                 })?;
         let observation = Observation::WorkspaceObserved(workspace);
         self.session
-            .record_infallible(DurableSessionEvent::KnowledgeObserved(observation.clone()));
+            .record_infallible(SessionEvent::KnowledgeObserved(observation.clone()));
         self.session
-            .record_infallible(DurableSessionEvent::UserActionRecorded(
+            .record_infallible(SessionEvent::UserActionRecorded(
                 UserActionTrace::UserShell {
                     invocation,
                     shell,
@@ -1296,7 +1297,7 @@ where
     /// Builds the exact next provider request prefix without mutating agent state.
     ///
     /// The returned messages precede the next user input. The preview performs
-    /// a fresh workspace observation so its action contract and compiled tools
+    /// a fresh workspace observation so its action domain and compiled tools
     /// match what generation would use at that moment.
     ///
     /// # Errors
@@ -1313,8 +1314,8 @@ where
                 })?;
         let mut knowledge = self.knowledge().clone();
         knowledge.apply(&Observation::WorkspaceObserved(workspace));
-        let contract = build_contract(&knowledge);
-        let compiled = self.compiler.compile(&self.surface, &contract)?;
+        let action_domain = derive_action_domain(&knowledge);
+        let compiled = self.compiler.compile(&self.surface, &action_domain)?;
         let messages = self.conversation().messages().to_vec();
         let message_chars =
             serde_json::to_string(&messages).map_or(0, |serialized| serialized.chars().count());
@@ -1330,8 +1331,8 @@ where
             system_prompt: self.system_prompt.clone(),
             messages,
             tools: compiled.definitions().to_vec(),
-            contract,
-            constraint_mode: compiled.mode(),
+            action_domain,
+            schema_mode: compiled.mode(),
             estimated_input_tokens: characters.div_ceil(4),
         })
     }
@@ -1356,8 +1357,8 @@ where
 
     /// Derives the legal semantic next-action domain from current knowledge.
     #[must_use]
-    pub fn action_contract(&self) -> ActionContract {
-        build_contract(self.knowledge())
+    pub fn action_domain(&self) -> ActionDomain {
+        derive_action_domain(self.knowledge())
     }
 
     /// Returns the payload-free execution journal.
@@ -1366,7 +1367,7 @@ where
         self.session.projection().trace()
     }
 
-    /// Returns exact semantic contracts, actions, and observations by turn.
+    /// Returns exact semantic domains, actions, and observations by turn.
     #[must_use]
     pub const fn trajectory(&self) -> &Trajectory {
         self.session.projection().trajectory()
@@ -1380,7 +1381,7 @@ where
 
     /// Returns orchestration events appended since the latest restored checkpoint.
     #[must_use]
-    pub fn session_events(&self) -> &[DurableSessionEvent] {
+    pub fn session_events(&self) -> &[SessionEvent] {
         self.session.events()
     }
 
@@ -1399,7 +1400,7 @@ where
     pub fn session_events_since(
         &self,
         cursor: usize,
-    ) -> Result<Vec<DurableSessionEvent>, CodingAgentError> {
+    ) -> Result<Vec<SessionEvent>, CodingAgentError> {
         let Some(events) = self.session.events().get(cursor..) else {
             return Err(CodingAgentError::SnapshotMismatch {
                 message: "session-event cursor is not a journal prefix".to_owned(),
@@ -1416,7 +1417,7 @@ where
     /// message ordering.
     pub fn apply_session_events(
         &mut self,
-        events: &[DurableSessionEvent],
+        events: &[SessionEvent],
     ) -> Result<(), CodingAgentError> {
         for event in events {
             self.session.record(event.clone())?;
@@ -1469,16 +1470,15 @@ where
         error: ModelError,
     ) -> Option<CodingAgentError> {
         let retryable = model_error_is_retryable(&error);
-        self.session
-            .record_infallible(DurableSessionEvent::TraceAppended(
-                CodingTraceEvent::ModelAttemptFailed {
-                    turn,
-                    attempt,
-                    conversation,
-                    retryable,
-                    error: error.to_string(),
-                },
-            ));
+        self.session.record_infallible(SessionEvent::TraceAppended(
+            CodingTraceEvent::ModelAttemptFailed {
+                turn,
+                attempt,
+                conversation,
+                retryable,
+                error: error.to_string(),
+            },
+        ));
         if !retryable {
             return Some(CodingAgentError::Model(error));
         }
@@ -1495,7 +1495,7 @@ where
         &mut self,
         call: &ToolCall,
         assistant_message_index: usize,
-        contract: &ActionContract,
+        action_domain: &ActionDomain,
         sink: &mut dyn CodingAgentEventSink,
     ) -> ModelVisibleResult {
         let decoded = if call.id().starts_with(TEXT_CALL_ID_PREFIX) {
@@ -1524,7 +1524,7 @@ where
                         );
                     }
                 };
-                match authorize_invocation(lowered, contract, self.knowledge()) {
+                match authorize_invocation(lowered, action_domain, self.knowledge()) {
                     Ok(AuthorizedInvocation::Semantic(permit)) => {
                         let action = permit.into_action();
                         let refresh_after = match &action {
@@ -1548,7 +1548,7 @@ where
                             }
                         };
                         self.session
-                            .record_infallible(DurableSessionEvent::KnowledgeObserved(
+                            .record_infallible(SessionEvent::KnowledgeObserved(
                                 observation.clone(),
                             ));
                         sink.emit(CodingAgentEvent::Observation(observation.clone()));
@@ -1560,7 +1560,7 @@ where
                                     workspace,
                                 );
                             self.session
-                                .record_infallible(DurableSessionEvent::KnowledgeObserved(
+                                .record_infallible(SessionEvent::KnowledgeObserved(
                                     ambient.clone(),
                                 ));
                             self.turn_observations.push(ambient.clone());
@@ -1608,7 +1608,7 @@ where
                 })?;
         let ambient = crate::semantic::observation::Observation::WorkspaceObserved(workspace);
         self.session
-            .record_infallible(DurableSessionEvent::KnowledgeObserved(ambient.clone()));
+            .record_infallible(SessionEvent::KnowledgeObserved(ambient.clone()));
         self.turn_observations.push(ambient);
         Ok(())
     }
@@ -1620,15 +1620,15 @@ where
         compiled: CompiledSurface,
         completion: TurnCompletion,
     ) {
-        let workspace_revision = compiled.contract().workspace_revision().cloned();
+        let workspace_revision = compiled.action_domain().workspace_revision().cloned();
         self.session
-            .record_infallible(DurableSessionEvent::TurnRecorded(TurnTrace {
+            .record_infallible(SessionEvent::TurnRecorded(TurnTrace {
                 turn,
                 conversation,
                 workspace_revision,
-                contract: compiled.contract().clone(),
+                action_domain: compiled.action_domain().clone(),
                 surface: compiled.definitions().to_vec(),
-                constraint_mode: compiled.mode(),
+                schema_mode: compiled.mode(),
                 request_metadata: completion.request_metadata,
                 assistant_message_index: completion.assistant_message_index,
                 actions: std::mem::take(&mut self.turn_actions),

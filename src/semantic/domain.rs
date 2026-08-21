@@ -11,14 +11,14 @@ use crate::semantic::action::{Action, WriteTarget};
 use crate::semantic::knowledge::KnowledgeState;
 use crate::semantic::refs::{FileRef, Revision, WorkspaceRevision};
 
-/// Dynamic edit domain for one freshly read file snapshot.
+/// Describes one freshly read file revision that may be edited.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EditTargetContract {
+pub struct EditableFile {
     file: FileRef,
     base_revision: Revision,
 }
 
-impl EditTargetContract {
+impl EditableFile {
     /// Returns the editable file.
     #[must_use]
     pub const fn file(&self) -> FileRef {
@@ -34,11 +34,11 @@ impl EditTargetContract {
 
 /// Complete semantic action space for one knowledge-state revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActionContract {
+pub struct ActionDomain {
     workspace_revision: Option<WorkspaceRevision>,
     readable_files: BTreeSet<FileRef>,
     file_labels: BTreeMap<FileRef, PathBuf>,
-    editable_files: BTreeMap<FileRef, EditTargetContract>,
+    editable_files: BTreeMap<FileRef, EditableFile>,
     search_available: bool,
     glob_available: bool,
     create_available: bool,
@@ -63,8 +63,8 @@ impl ActionPermit {
     }
 }
 
-impl ActionContract {
-    /// Returns the workspace revision against which this contract was derived.
+impl ActionDomain {
+    /// Returns the workspace revision against which this domain was derived.
     #[must_use]
     pub const fn workspace_revision(&self) -> Option<&WorkspaceRevision> {
         self.workspace_revision.as_ref()
@@ -90,7 +90,7 @@ impl ActionContract {
 
     /// Returns fresh revision-bound edit domains by file reference.
     #[must_use]
-    pub const fn editable_files(&self) -> &BTreeMap<FileRef, EditTargetContract> {
+    pub const fn editable_files(&self) -> &BTreeMap<FileRef, EditableFile> {
         &self.editable_files
     }
 
@@ -118,25 +118,25 @@ impl ActionContract {
         self.bash_available
     }
 
-    /// Checks one lowered action against this exact contract.
-    pub fn validate(&self, action: &Action) -> Result<(), ContractViolation> {
+    /// Checks one lowered action against this exact domain.
+    pub fn validate(&self, action: &Action) -> Result<(), AuthorizationError> {
         match action {
             Action::Read(read) => {
                 if !self.readable_files.contains(&read.file) {
-                    return Err(ContractViolation::UnreadableFile { file: read.file });
+                    return Err(AuthorizationError::UnreadableFile { file: read.file });
                 }
                 if read.offset == Some(0) || read.limit == Some(0) {
-                    return Err(ContractViolation::InvalidReadRange);
+                    return Err(AuthorizationError::InvalidReadRange);
                 }
                 Ok(())
             }
             Action::Write(write) => match &write.target {
                 WriteTarget::Create { path } => {
                     if !self.create_available {
-                        return Err(ContractViolation::UnavailableAction { action: "write" });
+                        return Err(AuthorizationError::UnavailableAction { action: "write" });
                     }
                     if path.as_os_str().is_empty() || path.is_absolute() {
-                        return Err(ContractViolation::InvalidCreatePath);
+                        return Err(AuthorizationError::InvalidCreatePath);
                     }
                     Ok(())
                 }
@@ -145,10 +145,10 @@ impl ActionContract {
                     base_revision,
                 } => {
                     let Some(target) = self.editable_files.get(file) else {
-                        return Err(ContractViolation::UneditableFile { file: *file });
+                        return Err(AuthorizationError::UneditableFile { file: *file });
                     };
                     if base_revision != &target.base_revision {
-                        return Err(ContractViolation::StaleEditRevision {
+                        return Err(AuthorizationError::StaleEditRevision {
                             expected: target.base_revision.clone(),
                             supplied: base_revision.clone(),
                         });
@@ -158,50 +158,50 @@ impl ActionContract {
             },
             Action::Glob(glob) => {
                 if !self.glob_available {
-                    Err(ContractViolation::UnavailableAction { action: "glob" })
+                    Err(AuthorizationError::UnavailableAction { action: "glob" })
                 } else if glob.pattern.is_empty() {
-                    Err(ContractViolation::EmptyGlobPattern)
+                    Err(AuthorizationError::EmptyGlobPattern)
                 } else {
                     Ok(())
                 }
             }
             Action::Search(search) => {
                 if !self.search_available {
-                    Err(ContractViolation::UnavailableAction { action: "search" })
+                    Err(AuthorizationError::UnavailableAction { action: "search" })
                 } else if search.pattern.is_empty() {
-                    Err(ContractViolation::EmptySearchQuery)
+                    Err(AuthorizationError::EmptySearchQuery)
                 } else {
                     Ok(())
                 }
             }
             Action::Edit(edit) => {
                 let Some(target) = self.editable_files.get(&edit.file) else {
-                    return Err(ContractViolation::UneditableFile { file: edit.file });
+                    return Err(AuthorizationError::UneditableFile { file: edit.file });
                 };
                 if edit.base_revision != target.base_revision {
-                    return Err(ContractViolation::StaleEditRevision {
+                    return Err(AuthorizationError::StaleEditRevision {
                         expected: target.base_revision.clone(),
                         supplied: edit.base_revision.clone(),
                     });
                 }
                 if edit.replacements.is_empty() {
-                    return Err(ContractViolation::EmptyEditBatch);
+                    return Err(AuthorizationError::EmptyEditBatch);
                 }
                 for replacement in &edit.replacements {
                     if replacement.search.is_empty() {
-                        return Err(ContractViolation::EmptyEditSearch);
+                        return Err(AuthorizationError::EmptyEditSearch);
                     }
                     if replacement.search == replacement.replacement {
-                        return Err(ContractViolation::NoChange);
+                        return Err(AuthorizationError::NoChange);
                     }
                 }
                 Ok(())
             }
             Action::Bash(bash) => {
                 if !self.bash_available {
-                    Err(ContractViolation::UnavailableAction { action: "bash" })
+                    Err(AuthorizationError::UnavailableAction { action: "bash" })
                 } else if bash.command.trim().is_empty() {
-                    Err(ContractViolation::EmptyCommand)
+                    Err(AuthorizationError::EmptyCommand)
                 } else {
                     Ok(())
                 }
@@ -209,26 +209,26 @@ impl ActionContract {
         }
     }
 
-    /// Authorizes one action against this contract and current knowledge.
+    /// Authorizes one action against this domain and current knowledge.
     ///
     /// # Errors
     ///
-    /// Returns [`ContractViolation`] when the action is structurally invalid,
+    /// Returns [`AuthorizationError`] when the action is structurally invalid,
     /// revision-stale, or refers to edit text absent from the pinned snapshot.
     pub fn authorize(
         &self,
         action: &Action,
         knowledge: &KnowledgeState,
-    ) -> Result<ActionPermit, ContractViolation> {
+    ) -> Result<ActionPermit, AuthorizationError> {
         self.validate(action)?;
         match action {
             Action::Edit(edit) => {
                 let Some(snapshot) = knowledge.snapshot(edit.file, &edit.base_revision) else {
-                    return Err(ContractViolation::UneditableFile { file: edit.file });
+                    return Err(AuthorizationError::UneditableFile { file: edit.file });
                 };
                 for replacement in &edit.replacements {
                     if !snapshot.contents().contains(&replacement.search) {
-                        return Err(ContractViolation::EditSearchNotInSnapshot);
+                        return Err(AuthorizationError::EditSearchNotInSnapshot);
                     }
                 }
             }
@@ -244,7 +244,7 @@ impl ActionContract {
 
 /// Builds the model's legal next-action domain from authoritative knowledge.
 #[must_use]
-pub fn build_contract(state: &KnowledgeState) -> ActionContract {
+pub fn derive_action_domain(state: &KnowledgeState) -> ActionDomain {
     let readable_files = state
         .files()
         .values()
@@ -265,14 +265,14 @@ pub fn build_contract(state: &KnowledgeState) -> ActionContract {
             let snapshot = state.fresh_snapshot(file.reference())?;
             Some((
                 file.reference(),
-                EditTargetContract {
+                EditableFile {
                     file: file.reference(),
                     base_revision: snapshot.revision().clone(),
                 },
             ))
         })
         .collect();
-    ActionContract {
+    ActionDomain {
         workspace_revision: state.workspace_revision().cloned(),
         readable_files,
         file_labels,
@@ -284,10 +284,10 @@ pub fn build_contract(state: &KnowledgeState) -> ActionContract {
     }
 }
 
-/// Reports why a lowered action is outside a knowledge-derived contract.
+/// Reports why a lowered action is outside a knowledge-derived domain.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ContractViolation {
-    /// The action kind is absent from this contract.
+pub enum AuthorizationError {
+    /// The action kind is absent from this domain.
     UnavailableAction {
         /// Stable semantic action name.
         action: &'static str,
@@ -302,9 +302,9 @@ pub enum ContractViolation {
         /// Rejected file reference.
         file: FileRef,
     },
-    /// An edit supplied a revision other than the contract's singleton revision.
+    /// An edit supplied a revision other than the domain's singleton revision.
     StaleEditRevision {
-        /// Current contract revision.
+        /// Current domain revision.
         expected: Revision,
         /// Model-supplied revision.
         supplied: Revision,
@@ -329,7 +329,7 @@ pub enum ContractViolation {
     EmptyCommand,
 }
 
-impl fmt::Display for ContractViolation {
+impl fmt::Display for AuthorizationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnavailableAction { action } => write!(formatter, "{action} is unavailable"),
@@ -358,4 +358,4 @@ impl fmt::Display for ContractViolation {
     }
 }
 
-impl Error for ContractViolation {}
+impl Error for AuthorizationError {}

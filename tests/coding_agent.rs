@@ -16,7 +16,7 @@ use ansi::semantic::observation::Observation;
 use ansi::surface::builtin::CLAUDE_TOOL_NAMES;
 use ansi::surface::profile::{ModelProfile, pi};
 use ansi::world::filesystem::FilesystemWorld;
-use ansi::{ConstraintMode, StaticSchemaCompiler};
+use ansi::{SchemaConstraintMode, StaticSchemaCompiler};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -180,7 +180,7 @@ fn typed_read_observation_unlocks_edit_and_ambient_change_revokes_it() {
             .contents(),
         "first\n"
     );
-    assert!(agent.action_contract().editable_files().contains_key(&file));
+    assert!(agent.action_domain().editable_files().contains_key(&file));
 
     std::fs::write(&path, "external\n").unwrap();
     assert!(matches!(
@@ -316,8 +316,8 @@ fn new_agent_uses_the_pi_profile_by_default() {
         ["read", "bash", "edit", "write"].map(String::from)
     );
     assert_eq!(
-        agent.trajectory().turns()[0].constraint_mode,
-        ConstraintMode::Unconstrained
+        agent.trajectory().turns()[0].schema_mode,
+        SchemaConstraintMode::Baseline
     );
 }
 
@@ -335,8 +335,8 @@ fn compiler_receives_and_records_the_exact_turn_surface() {
     agent.step().unwrap();
 
     let turn = &agent.trajectory().turns()[0];
-    assert_eq!(turn.constraint_mode, ConstraintMode::Static);
-    assert_eq!(turn.contract, agent.action_contract());
+    assert_eq!(turn.schema_mode, SchemaConstraintMode::Static);
+    assert_eq!(turn.action_domain, agent.action_domain());
     assert_eq!(turn.surface, agent.tool_definitions());
 }
 

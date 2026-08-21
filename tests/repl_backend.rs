@@ -579,7 +579,7 @@ fn context_renders_the_next_provider_request_prefix() {
     assert!(context.contains("system prompt:"));
     assert!(context.contains("messages:"));
     assert!(context.contains("tool definitions:"));
-    assert!(context.contains("action contract:"));
+    assert!(context.contains("action domain:"));
     assert!(context.contains("estimated input tokens:"));
     assert_eq!(backend.next_turn(), 1);
     assert_eq!(backend.agent().snapshot(), snapshot);
@@ -708,7 +708,7 @@ fn sqlite_session_store_deduplicates_components_and_records_prompt_provenance() 
     drop(backend);
 
     let connection = Connection::open(store).unwrap();
-    let contracts = object_kind_count(&connection, "ansi.action_contract");
+    let domains = object_kind_count(&connection, "ansi.action_contract");
     let tools = object_kind_count(&connection, "ansi.model_tool_definition");
     let requests = object_kind_count(&connection, "ansi.model_request");
     let request_options = object_kind_count(&connection, "ansi.model_request_options");
@@ -729,7 +729,7 @@ fn sqlite_session_store_deduplicates_components_and_records_prompt_provenance() 
             |row| row.get::<_, i64>(0),
         )
         .unwrap();
-    assert_eq!(contracts, 1);
+    assert_eq!(domains, 1);
     assert_eq!(tools, expected_tools);
     assert_eq!(requests, 2);
     assert_eq!(request_options, 1);

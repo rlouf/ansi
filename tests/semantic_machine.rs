@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use ansi::semantic::action::{Action, Edit, Read, Replacement};
-use ansi::semantic::contract::{ContractViolation, build_contract};
+use ansi::semantic::domain::{AuthorizationError, derive_action_domain};
 use ansi::semantic::knowledge::KnowledgeState;
 use ansi::semantic::observation::{
     FileRead, Observation, ObservedFile, StaleAction, WorkspaceObserved,
@@ -43,7 +43,7 @@ fn read_snapshot_unlocks_only_a_revision_bound_exact_edit() {
         &[(source, "src/retry.py", "file-1")],
     ));
 
-    let before_read = build_contract(&state);
+    let before_read = derive_action_domain(&state);
     assert!(before_read.readable_files().contains(&source));
     assert!(!before_read.editable_files().contains_key(&source));
 
@@ -54,7 +54,7 @@ fn read_snapshot_unlocks_only_a_revision_bound_exact_edit() {
         limit: 2_000,
         contents: "def retry():\n    return False\n".to_owned(),
     }));
-    let after_read = build_contract(&state);
+    let after_read = derive_action_domain(&state);
     let edit_domain = after_read.editable_files().get(&source).unwrap();
     assert_eq!(edit_domain.base_revision(), &revision("file-1"));
     let encoded = serde_cbor::to_vec(&after_read).unwrap();
@@ -82,7 +82,7 @@ fn read_snapshot_unlocks_only_a_revision_bound_exact_edit() {
     });
     assert_eq!(
         after_read.authorize(&invented_search, &state),
-        Err(ContractViolation::EditSearchNotInSnapshot)
+        Err(AuthorizationError::EditSearchNotInSnapshot)
     );
 }
 
@@ -102,7 +102,7 @@ fn external_revision_preserves_history_but_revokes_editability() {
         contents: "old contents".to_owned(),
     }));
     assert!(
-        build_contract(&state)
+        derive_action_domain(&state)
             .editable_files()
             .contains_key(&source)
     );
@@ -115,7 +115,7 @@ fn external_revision_preserves_history_but_revokes_editability() {
     assert!(state.snapshot(source, &revision("file-1")).is_some());
     assert!(state.fresh_snapshot(source).is_none());
     assert!(
-        !build_contract(&state)
+        !derive_action_domain(&state)
             .editable_files()
             .contains_key(&source)
     );
@@ -158,7 +158,7 @@ fn stale_action_updates_current_revision_without_erasing_the_old_snapshot() {
 }
 
 #[test]
-fn contract_can_hold_large_hidden_reference_domains() {
+fn domain_can_hold_large_hidden_reference_sets() {
     let mut state = KnowledgeState::new();
     let files = (0..1_000)
         .map(|value| {
@@ -181,10 +181,10 @@ fn contract_can_hold_large_hidden_reference_domains() {
         workspace_revision: workspace("large-workspace"),
     }));
 
-    let contract = build_contract(&state);
-    assert_eq!(contract.readable_files().len(), 1_000);
+    let domain = derive_action_domain(&state);
+    assert_eq!(domain.readable_files().len(), 1_000);
     assert_eq!(
-        contract.validate(&Action::Read(Read {
+        domain.validate(&Action::Read(Read {
             file: file(999),
             offset: None,
             limit: None,

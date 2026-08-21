@@ -1,9 +1,9 @@
-//! Stable identities and model-independent contracts for built-in capabilities.
+//! Stable identities and model-independent definitions for built-in capabilities.
 
 use schemars::{JsonSchema, schema_for};
 use serde::Deserialize;
 
-use crate::capability::{CapabilityContract, CapabilityId};
+use crate::capability::{CapabilityDefinition, CapabilityId};
 use crate::semantic::action::SearchOutput;
 
 /// Canonical file-read capability.
@@ -19,24 +19,24 @@ pub const FS_SEARCH: &str = "fs.search";
 /// Canonical general-command capability.
 pub const PROCESS_BASH: &str = "process.bash";
 
-/// Returns the model-independent argument contracts implemented by the
+/// Returns the model-independent definitions implemented by the
 /// filesystem world.
 #[must_use]
-pub fn contracts() -> Vec<CapabilityContract> {
+pub fn definitions() -> Vec<CapabilityDefinition> {
     vec![
-        contract::<ReadArguments>(FS_READ),
-        contract::<WriteArguments>(FS_WRITE),
-        contract::<EditArguments>(FS_EDIT),
-        contract::<GlobArguments>(FS_GLOB),
-        contract::<SearchArguments>(FS_SEARCH),
-        contract::<BashArguments>(PROCESS_BASH),
+        definition::<ReadArguments>(FS_READ),
+        definition::<WriteArguments>(FS_WRITE),
+        definition::<EditArguments>(FS_EDIT),
+        definition::<GlobArguments>(FS_GLOB),
+        definition::<SearchArguments>(FS_SEARCH),
+        definition::<BashArguments>(PROCESS_BASH),
     ]
 }
 
-fn contract<T: JsonSchema>(id: &str) -> CapabilityContract {
+fn definition<T: JsonSchema>(id: &str) -> CapabilityDefinition {
     let parameters = serde_json::to_value(schema_for!(T))
         .expect("a generated JSON Schema is always serializable");
-    CapabilityContract::new(CapabilityId::new(id), parameters)
+    CapabilityDefinition::new(CapabilityId::new(id), parameters)
 }
 
 /// Canonical arguments for [`FS_READ`].
@@ -123,21 +123,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generated_contracts_match_canonical_argument_decoders() {
-        let contracts = contracts();
-        for contract in &contracts {
+    fn generated_definitions_match_canonical_argument_decoders() {
+        let definitions = definitions();
+        for definition in &definitions {
             assert_eq!(
-                contract.canonical_parameters()["additionalProperties"],
+                definition.canonical_parameters()["additionalProperties"],
                 false,
                 "{} must reject fields its decoder rejects",
-                contract.id().as_str()
+                definition.id().as_str()
             );
         }
 
-        let read = contracts
+        let read = definitions
             .iter()
-            .find(|contract| contract.id().as_str() == FS_READ)
-            .expect("read contract");
+            .find(|definition| definition.id().as_str() == FS_READ)
+            .expect("read definition");
         assert_eq!(
             read.canonical_parameters()["properties"]["limit"]["maximum"],
             10_000
@@ -150,10 +150,10 @@ mod tests {
             .is_err()
         );
 
-        let edit = contracts
+        let edit = definitions
             .iter()
-            .find(|contract| contract.id().as_str() == FS_EDIT)
-            .expect("edit contract");
+            .find(|definition| definition.id().as_str() == FS_EDIT)
+            .expect("edit definition");
         assert_eq!(
             edit.canonical_parameters()["properties"]["edits"]["minItems"],
             1

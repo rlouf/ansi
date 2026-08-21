@@ -5,10 +5,10 @@ use serde::{Deserialize, Serialize};
 use crate::provider::conversation::ConversationCursor;
 use crate::provider::model::{ModelRequestMetadata, ModelTiming, ModelToolDefinition, ModelUsage};
 use crate::semantic::action::Action;
-use crate::semantic::contract::ActionContract;
+use crate::semantic::domain::ActionDomain;
 use crate::semantic::observation::Observation;
 use crate::semantic::refs::WorkspaceRevision;
-use crate::surface::compiler::ConstraintMode;
+use crate::surface::compiler::SchemaConstraintMode;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ActionExecutionTrace {
@@ -24,14 +24,16 @@ pub struct TurnTrace {
     pub turn: usize,
     /// Exact conversation prefix supplied to the model.
     pub conversation: ConversationCursor,
-    /// Workspace revision used to derive the contract.
+    /// Workspace revision used to derive the action domain.
     pub workspace_revision: Option<WorkspaceRevision>,
     /// Exact knowledge-derived semantic action domain.
-    pub contract: ActionContract,
+    #[serde(alias = "contract")]
+    pub action_domain: ActionDomain,
     /// Exact provider-visible structured definitions.
     pub surface: Vec<ModelToolDefinition>,
     /// Generation constraint condition selected for this turn.
-    pub constraint_mode: ConstraintMode,
+    #[serde(alias = "constraint_mode")]
+    pub schema_mode: SchemaConstraintMode,
     /// Provider, model, and options that affect the exact request.
     #[serde(default)]
     pub request_metadata: ModelRequestMetadata,

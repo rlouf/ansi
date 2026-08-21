@@ -5,15 +5,15 @@ verified world state, canonical actions, and model-specific presentation
 profiles, so the same coding operation can be presented as Pi `read`, Claude
 Code `Read`, or shell-shaped `cat` without duplicating execution policy.
 
-Knowledge-derived action contracts are the technical differentiator. The
+Knowledge-derived action domains are the technical differentiator. The
 interpreter offers the model actions justified by what the runtime has actually
 observed, then revalidates every action at execution time:
 
 ```text
 World.observe -> Observation -> KnowledgeState
-                              -> ActionContract
+                              -> ActionDomain
 
-ModelProfile + ActionContract -> ActionCompiler -> model surface
+ModelProfile + ActionDomain -> ToolSurfaceCompiler -> model surface
 model output -> profile lowering -> Action -> World.execute -> Observation
 ```
 
@@ -122,8 +122,8 @@ event graph in a later invocation, select an explicit SQLite state file:
 ```
 
 The store uses an append-only orchestration journal with atomic branch-head
-pointers. Journal events link independently content-addressed messages,
-contracts, tool definitions, actions, observations, and outputs; exact
+pointers. Journal events link independently content-addressed messages, action
+domains, tool definitions, actions, observations, and outputs; exact
 model-turn provenance is recorded as linked derivations. Legacy format-3
 delta/checkpoint objects remain readable, and version-2 CBOR stores are imported
 once with the original retained beside the database as `*.v2.cbor`. The store
@@ -152,7 +152,7 @@ cargo run --manifest-path /path/to/ansi/Cargo.toml --locked -- run \
   --task "Fix the failing parser tests." \
   --reasoning-effort high \
   --profile pi \
-  --constraints unconstrained \
+  --constraints baseline \
   --max-turns 20
 ```
 
@@ -164,16 +164,18 @@ cargo run --manifest-path /path/to/ansi/Cargo.toml --locked -- run \
 
 `--constraints` accepts:
 
-- `unconstrained`: the compatibility baseline;
+- `baseline`: the profile-authored surface without schema narrowing;
 - `static`: the profile-authored JSON Schemas;
 - `dynamic`: knowledge-derived schemas narrowed to actions and paths legal for
   the exact turn.
 
 The packaged dynamic compiler removes unavailable built-ins and specializes
-read and edit path arguments from the current action contract. Applications can
-still implement `ActionCompiler` and attach it with
-`CodingAgent::with_compiler`. Executor-side contract and revision checks always
+read and edit path arguments from the current action domain. Applications can
+still implement `ToolSurfaceCompiler` and attach it with
+`CodingAgent::with_compiler`. Executor-side authorization and revision checks always
 remain active.
+
+`unconstrained` remains accepted as a compatibility alias for `baseline`.
 
 For authenticated OpenAI-compatible endpoints, pass the name of the token
 environment variable:
@@ -217,14 +219,14 @@ Observation
 
 `KnowledgeState` changes only through `Observation`. It retains current file
 identities, revisions, and read snapshots needed to derive the next
-`ActionContract`. `Trajectory` is the model-turn projection of the canonical
+`ActionDomain`. `Trajectory` is the model-turn projection of the canonical
 REPL event log. It records the exact conversation cursor, workspace revision,
-contract, compiled model definitions, constraint mode, canonical actions,
+action domain, compiled model definitions, schema mode, canonical actions,
 typed observations, usage, and timing.
 
 The agent observes before every model turn and again after actions that may
-cause arbitrary workspace mutation. A contract is pinned for generation and
-all calls in that assistant response are validated against that same contract.
+cause arbitrary workspace mutation. An action domain is pinned for generation,
+and all calls in that assistant response are validated against that same domain.
 Generation constraints never replace live executor revalidation.
 
 ## Profiles and surfaces
@@ -257,7 +259,7 @@ output can affect the model transcript, but they cannot inject facts into
 ```rust,no_run
 use ansi::Harness;
 use ansi::capability::{
-    Capability, CapabilityContract, CapabilityId, CapabilityOutcome, SessionContext,
+    Capability, CapabilityDefinition, CapabilityId, CapabilityOutcome, SessionContext,
 };
 use ansi::provider::model::ModelToolDefinition;
 use ansi::surface::presentation::StructuredTool;
@@ -266,8 +268,8 @@ use ansi::world::filesystem::FilesystemProvider;
 
 # struct LookupTicket;
 # impl Capability for LookupTicket {
-#     fn contract(&self) -> CapabilityContract {
-#         CapabilityContract::new(
+#     fn definition(&self) -> CapabilityDefinition {
+#         CapabilityDefinition::new(
 #             CapabilityId::new("project.lookup_ticket"),
 #             serde_json::json!({"type": "object"}),
 #         )
@@ -325,12 +327,12 @@ repositories.
 ```text
 src/frontends/         CLI composition and human, raw, and JSONL consumers
 src/repl/              terminal interaction and canonical session backend
-src/semantic/          canonical actions, observations, knowledge, contracts
+src/semantic/          canonical actions, observations, knowledge, domains
 src/world/             world interface and filesystem implementation
 src/surface/           profiles, presentations, lowering, compiler boundary
 src/runtime/           session events, projections, harness, and effect runner
 src/provider/          conversation protocol and OpenAI-compatible adapter
-src/capability/        capability contracts and extension execution
+src/capability/        capability definitions and extension execution
 ```
 
 ## Development

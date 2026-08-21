@@ -1,6 +1,6 @@
 use ansi::Harness;
 use ansi::capability::{
-    Capability, CapabilityContract, CapabilityId, CapabilityOutcome, SessionContext,
+    Capability, CapabilityDefinition, CapabilityId, CapabilityOutcome, SessionContext,
 };
 use ansi::provider::conversation::{AssistantMessage, Conversation, ToolCall};
 use ansi::provider::model::{
@@ -65,8 +65,8 @@ fn duplicate_internal_capabilities_are_rejected_before_a_session() {
 struct CountingCapability(Arc<AtomicUsize>);
 
 impl Capability for CountingCapability {
-    fn contract(&self) -> CapabilityContract {
-        CapabilityContract::new(
+    fn definition(&self) -> CapabilityDefinition {
+        CapabilityDefinition::new(
             CapabilityId::new("test.count"),
             serde_json::json!({"type": "object"}),
         )
@@ -105,7 +105,7 @@ impl ConversationModel for SingleCallModel {
 }
 
 #[test]
-fn capability_owns_its_contract_and_execution() {
+fn capability_owns_its_definition_and_execution() {
     let executions = Arc::new(AtomicUsize::new(0));
     let binding = StructuredTool::new(
         CapabilityId::new("test.count"),

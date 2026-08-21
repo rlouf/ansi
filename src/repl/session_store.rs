@@ -15,19 +15,19 @@ use crate::runtime::agent::{
     AgentState, CodingAgentCursor, CodingAgentDelta, CodingAgentSnapshot, UserActionTrace,
     UserShellInvocation,
 };
-use crate::runtime::session::DurableSessionEvent;
+use crate::runtime::session::SessionEvent;
 use crate::runtime::trajectory::{Trajectory, TurnTrace};
-use crate::semantic::contract::ActionContract;
+use crate::semantic::domain::ActionDomain;
 use crate::semantic::knowledge::KnowledgeState;
 use crate::semantic::refs::WorkspaceRevision;
 use crate::storage::{
     ContentStore, Derivation, ObjectId, StoreError, StoreTransaction, StoredObject,
 };
-use crate::surface::compiler::ConstraintMode;
+use crate::surface::compiler::SchemaConstraintMode;
 
 use super::ReplOutput;
 use super::backend::{
-    ReplBackendError, SessionEvent, SessionEventId, SessionInput, SessionLog, StoredReplSessions,
+    ReplBackendError, ReplLogEntry, SessionEventId, SessionInput, SessionLog, StoredReplSessions,
 };
 
 const FORMAT_VERSION: &str = "3";
@@ -113,9 +113,11 @@ struct TurnManifest {
     turn: usize,
     conversation: crate::provider::conversation::ConversationCursor,
     workspace_revision: Option<WorkspaceRevision>,
-    contract: ObjectId,
+    #[serde(rename = "contract")]
+    action_domain: ObjectId,
     surface: Vec<ObjectId>,
-    constraint_mode: ConstraintMode,
+    #[serde(rename = "constraint_mode")]
+    schema_mode: SchemaConstraintMode,
     #[serde(default)]
     request_metadata: ModelRequestMetadata,
     assistant_message_index: usize,
@@ -157,7 +159,7 @@ struct DeltaArtifacts {
 struct TurnArtifacts {
     trace: TurnTrace,
     id: ObjectId,
-    contract: ObjectId,
+    action_domain: ObjectId,
     surface: Vec<ObjectId>,
     executions: Vec<ExecutionArtifacts>,
 }
@@ -459,7 +461,7 @@ fn load_root(store: &ContentStore) -> Result<ObjectId, ReplBackendError> {
 fn load_events(
     store: &ContentStore,
     ids: &[ObjectId],
-) -> Result<(Vec<SessionEvent>, Vec<Vec<ObjectId>>), ReplBackendError> {
+) -> Result<(Vec<ReplLogEntry>, Vec<Vec<ObjectId>>), ReplBackendError> {
     let mut events = Vec::new();
     let mut conversations = Vec::new();
     for (index, id) in ids.iter().enumerate() {
@@ -547,7 +549,7 @@ fn load_events(
         conversation.extend(messages);
         let event_number = u64::try_from(index.saturating_add(1))
             .map_err(|error| session_error(format!("too many session events: {error}")))?;
-        events.push(SessionEvent {
+        events.push(ReplLogEntry {
             id: SessionEventId(event_number),
             parent,
             turn,
@@ -619,10 +621,10 @@ fn event_id_for_object(
 
 fn put_journal_event(
     transaction: &StoreTransaction<'_>,
-    event: &DurableSessionEvent,
+    event: &SessionEvent,
 ) -> Result<JournalEventArtifacts, ReplBackendError> {
     let (manifest, links, message, turn) = match event {
-        DurableSessionEvent::MessageAppended(message) => {
+        SessionEvent::MessageAppended(message) => {
             let id = put_typed(
                 transaction,
                 "ansi.conversation_message",
@@ -637,7 +639,7 @@ fn put_journal_event(
                 None,
             )
         }
-        DurableSessionEvent::KnowledgeObserved(observation) => {
+        SessionEvent::KnowledgeObserved(observation) => {
             let id = put_typed(
                 transaction,
                 "ansi.observation",
@@ -652,7 +654,7 @@ fn put_journal_event(
                 None,
             )
         }
-        DurableSessionEvent::TraceAppended(trace) => {
+        SessionEvent::TraceAppended(trace) => {
             let id = put_typed(
                 transaction,
                 "ansi.coding_trace_event",
@@ -667,7 +669,7 @@ fn put_journal_event(
                 None,
             )
         }
-        DurableSessionEvent::TurnRecorded(trace) => {
+        SessionEvent::TurnRecorded(trace) => {
             let artifacts = put_turn(transaction, trace)?;
             (
                 JournalEventManifest::TurnRecorded(artifacts.id.clone()),
@@ -676,7 +678,7 @@ fn put_journal_event(
                 Some(artifacts),
             )
         }
-        DurableSessionEvent::UserActionRecorded(action) => {
+        SessionEvent::UserActionRecorded(action) => {
             let ids = put_user_actions(transaction, std::slice::from_ref(action))?;
             let Some(id) = ids.into_iter().next() else {
                 return Err(session_error("user-action event produced no object"));
@@ -688,13 +690,13 @@ fn put_journal_event(
                 None,
             )
         }
-        DurableSessionEvent::TurnStarted(turn) => (
+        SessionEvent::TurnStarted(turn) => (
             JournalEventManifest::TurnStarted(*turn),
             Vec::new(),
             None,
             None,
         ),
-        DurableSessionEvent::StateChanged(state) => (
+        SessionEvent::StateChanged(state) => (
             JournalEventManifest::StateChanged(*state),
             Vec::new(),
             None,
@@ -714,7 +716,7 @@ fn put_journal_event(
 fn get_journal_events(
     store: &ContentStore,
     ids: &[ObjectId],
-) -> Result<(Vec<DurableSessionEvent>, Vec<ObjectId>), ReplBackendError> {
+) -> Result<(Vec<SessionEvent>, Vec<ObjectId>), ReplBackendError> {
     let mut events = Vec::new();
     let mut messages = Vec::new();
     for id in ids {
@@ -729,36 +731,34 @@ fn get_journal_events(
                     "ansi.conversation_message.v1",
                 )?;
                 messages.push(message);
-                DurableSessionEvent::MessageAppended(value)
+                SessionEvent::MessageAppended(value)
             }
             JournalEventManifest::KnowledgeObserved(observation) => {
-                DurableSessionEvent::KnowledgeObserved(get_typed(
+                SessionEvent::KnowledgeObserved(get_typed(
                     store,
                     &observation,
                     "ansi.observation",
                     "ansi.observation.v1",
                 )?)
             }
-            JournalEventManifest::TraceAppended(trace) => {
-                DurableSessionEvent::TraceAppended(get_typed(
-                    store,
-                    &trace,
-                    "ansi.coding_trace_event",
-                    "ansi.coding_trace_event.v1",
-                )?)
-            }
+            JournalEventManifest::TraceAppended(trace) => SessionEvent::TraceAppended(get_typed(
+                store,
+                &trace,
+                "ansi.coding_trace_event",
+                "ansi.coding_trace_event.v1",
+            )?),
             JournalEventManifest::TurnRecorded(turn) => {
-                DurableSessionEvent::TurnRecorded(get_turn(store, &turn)?)
+                SessionEvent::TurnRecorded(get_turn(store, &turn)?)
             }
             JournalEventManifest::UserActionRecorded(action) => {
                 let mut actions = get_user_actions(store, std::slice::from_ref(&action))?;
                 let Some(action) = actions.pop() else {
                     return Err(session_error("user-action event has no value"));
                 };
-                DurableSessionEvent::UserActionRecorded(action)
+                SessionEvent::UserActionRecorded(action)
             }
-            JournalEventManifest::TurnStarted(turn) => DurableSessionEvent::TurnStarted(turn),
-            JournalEventManifest::StateChanged(state) => DurableSessionEvent::StateChanged(state),
+            JournalEventManifest::TurnStarted(turn) => SessionEvent::TurnStarted(turn),
+            JournalEventManifest::StateChanged(state) => SessionEvent::StateChanged(state),
         };
         events.push(event);
     }
@@ -952,11 +952,11 @@ fn put_turn(
     transaction: &StoreTransaction<'_>,
     trace: &TurnTrace,
 ) -> Result<TurnArtifacts, ReplBackendError> {
-    let contract = put_typed(
+    let action_domain = put_typed(
         transaction,
         "ansi.action_contract",
         "ansi.action_contract.v2",
-        &trace.contract,
+        &trace.action_domain,
         Vec::new(),
     )?;
     let surface = put_values(
@@ -1012,9 +1012,9 @@ fn put_turn(
         turn: trace.turn,
         conversation: trace.conversation.clone(),
         workspace_revision: trace.workspace_revision.clone(),
-        contract: contract.clone(),
+        action_domain: action_domain.clone(),
         surface: surface.clone(),
-        constraint_mode: trace.constraint_mode,
+        schema_mode: trace.schema_mode,
         request_metadata: trace.request_metadata.clone(),
         assistant_message_index: trace.assistant_message_index,
         actions: actions.clone(),
@@ -1023,7 +1023,7 @@ fn put_turn(
         usage: trace.usage.clone(),
         timing: trace.timing.clone(),
     };
-    let mut links = vec![contract.clone()];
+    let mut links = vec![action_domain.clone()];
     links.extend(surface.iter().cloned());
     links.extend(actions.iter().cloned());
     links.extend(observations.iter().cloned());
@@ -1038,7 +1038,7 @@ fn put_turn(
     Ok(TurnArtifacts {
         trace: trace.clone(),
         id,
-        contract,
+        action_domain,
         surface,
         executions,
     })
@@ -1046,7 +1046,7 @@ fn put_turn(
 
 fn get_turn(store: &ContentStore, id: &ObjectId) -> Result<TurnTrace, ReplBackendError> {
     let manifest = get_typed::<TurnManifest>(store, id, "ansi.turn_trace", "ansi.turn_trace.v1")?;
-    let contract = get_action_contract(store, &manifest.contract)?;
+    let action_domain = get_action_domain(store, &manifest.action_domain)?;
     let surface = get_values::<ModelToolDefinition>(
         store,
         &manifest.surface,
@@ -1083,9 +1083,9 @@ fn get_turn(store: &ContentStore, id: &ObjectId) -> Result<TurnTrace, ReplBacken
         turn: manifest.turn,
         conversation: manifest.conversation,
         workspace_revision: manifest.workspace_revision,
-        contract,
+        action_domain,
         surface,
-        constraint_mode: manifest.constraint_mode,
+        schema_mode: manifest.schema_mode,
         request_metadata: manifest.request_metadata,
         assistant_message_index: manifest.assistant_message_index,
         actions,
@@ -1280,14 +1280,14 @@ fn put_prompt_provenance(
         inputs.clone(),
     )?;
     let mut derivation_inputs = inputs.clone();
-    derivation_inputs.push(turn.contract.clone());
+    derivation_inputs.push(turn.action_domain.clone());
     put_derivation(
         transaction,
         "PromptCompilation:v1",
         prompt.clone(),
         derivation_inputs,
         &json!({
-            "constraint_mode": turn.trace.constraint_mode,
+            "schema_mode": turn.trace.schema_mode,
             "turn": turn.trace.turn,
             "workspace_revision": turn.trace.workspace_revision,
         }),
@@ -1436,10 +1436,10 @@ fn get_typed<T: DeserializeOwned>(
     decode_expected(object, id, kind, schema)
 }
 
-fn get_action_contract(
+fn get_action_domain(
     store: &ContentStore,
     id: &ObjectId,
-) -> Result<ActionContract, ReplBackendError> {
+) -> Result<ActionDomain, ReplBackendError> {
     let Some(object) = store.get_object(id).map_err(session_store_error)? else {
         return Err(session_error(format!("object {id} is missing")));
     };

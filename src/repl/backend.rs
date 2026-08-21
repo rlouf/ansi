@@ -22,7 +22,7 @@ use crate::runtime::agent::{
     CodingAgentEventSink, CodingAgentSnapshot, CodingStepOutcome, ModelInvocationPreview,
     UserShellInvocation,
 };
-use crate::runtime::session::DurableSessionEvent;
+use crate::runtime::session::SessionEvent;
 use crate::semantic::action::{Action, Bash, WriteTarget};
 use crate::semantic::observation::{CommandFinished, Observation};
 use crate::semantic::refs::FileRef;
@@ -141,14 +141,14 @@ impl SessionInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct SessionEvent {
+pub(super) struct ReplLogEntry {
     pub(super) id: SessionEventId,
     pub(super) parent: Option<SessionEventId>,
     pub(super) turn: Option<u64>,
     pub(super) input: SessionInput,
     pub(super) output: Vec<ReplOutput>,
     #[serde(default)]
-    pub(super) agent_events: Vec<DurableSessionEvent>,
+    pub(super) agent_events: Vec<SessionEvent>,
     #[serde(default)]
     pub(super) agent_delta: Option<CodingAgentDelta>,
     #[serde(default)]
@@ -157,7 +157,7 @@ pub(super) struct SessionEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct SessionLog {
-    pub(super) events: Vec<SessionEvent>,
+    pub(super) events: Vec<ReplLogEntry>,
     pub(super) branches: BTreeMap<String, Option<SessionEventId>>,
     pub(super) active_branch: String,
 }
@@ -175,7 +175,7 @@ impl SessionLog {
         self.branches.get(&self.active_branch).copied().flatten()
     }
 
-    fn event(&self, id: SessionEventId) -> Option<&SessionEvent> {
+    fn event(&self, id: SessionEventId) -> Option<&ReplLogEntry> {
         let index = usize::try_from(id.0).ok()?.checked_sub(1)?;
         self.events.get(index)
     }
@@ -194,7 +194,7 @@ impl SessionLog {
         lineage
     }
 
-    fn active_events(&self) -> Vec<&SessionEvent> {
+    fn active_events(&self) -> Vec<&ReplLogEntry> {
         let mut events = Vec::new();
         for id in self.lineage(self.active_head()) {
             let Some(event) = self.event(id) else {
@@ -227,12 +227,12 @@ impl SessionLog {
         &mut self,
         input: SessionInput,
         output: Vec<ReplOutput>,
-        agent_events: Vec<DurableSessionEvent>,
+        agent_events: Vec<SessionEvent>,
         turn: Option<u64>,
     ) {
         let parent = self.active_head();
         let id = SessionEventId(self.events.len().saturating_add(1) as u64);
-        self.events.push(SessionEvent {
+        self.events.push(ReplLogEntry {
             id,
             parent,
             turn,
@@ -1340,13 +1340,13 @@ fn format_command_status(command: &CommandFinished) -> String {
     compact_command_result(command).summary()
 }
 
-fn session_command_observations(event: &SessionEvent) -> Vec<&CommandFinished> {
-    if let Some(delta) = &event.agent_delta {
+fn session_command_observations(entry: &ReplLogEntry) -> Vec<&CommandFinished> {
+    if let Some(delta) = &entry.agent_delta {
         return delta.command_observations();
     }
     let mut commands = Vec::new();
-    for event in &event.agent_events {
-        let DurableSessionEvent::KnowledgeObserved(observation) = event else {
+    for event in &entry.agent_events {
+        let SessionEvent::KnowledgeObserved(observation) = event else {
             continue;
         };
         let Observation::CommandFinished(command) = observation else {
@@ -1363,13 +1363,13 @@ fn render_context(preview: &ModelInvocationPreview) -> Result<String, ReplBacken
     let tools = serde_json::to_string_pretty(preview.tools())
         .map_err(|error| session_error(format!("could not render context tools: {error}")))?;
     Ok(format!(
-        "next model request prefix (before the next user input)\n\nconstraint mode: {:?}\nestimated input tokens: ~{}\n\nsystem prompt:\n{}\n\nmessages:\n{}\n\ntool definitions:\n{}\n\naction contract:\n{:#?}",
-        preview.constraint_mode(),
+        "next model request prefix (before the next user input)\n\nschema mode: {:?}\nestimated input tokens: ~{}\n\nsystem prompt:\n{}\n\nmessages:\n{}\n\ntool definitions:\n{}\n\naction domain:\n{:#?}",
+        preview.schema_mode(),
         preview.estimated_input_tokens(),
         preview.system_prompt(),
         messages,
         tools,
-        preview.contract(),
+        preview.action_domain(),
     ))
 }
 

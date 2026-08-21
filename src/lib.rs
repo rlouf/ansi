@@ -16,6 +16,6 @@ pub mod world;
 pub use crate::frontends::{run_coding_cli, run_coding_cli_with};
 pub use crate::runtime::harness::{Harness, HarnessBuilder, HarnessSession, SessionEnvironment};
 pub use crate::surface::compiler::{
-    ActionCompiler, CompileError, CompiledSurface, ConstraintMode, DotTxtCompiler,
-    StaticSchemaCompiler, UnconstrainedCompiler,
+    BaselineSchemaCompiler, CompiledSurface, DynamicSchemaCompiler, SchemaConstraintMode,
+    StaticSchemaCompiler, SurfaceCompileError, ToolSurfaceCompiler,
 };

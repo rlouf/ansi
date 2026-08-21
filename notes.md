@@ -78,11 +78,11 @@ A `Permit` would contain the pinned file revision and relevant limits. Tool sche
 
 ## 4. Make contracts lightweight
 
-`EditTargetContract` currently embeds complete file contents. Contracts are then cloned into compiled surfaces and turn trajectories. That becomes expensive and complicates persistence.
+Before the rewrite, `EditTargetContract` embedded complete file contents. Those values were cloned into compiled surfaces and turn trajectories, which was expensive and complicated persistence.
 
-I’d store file contents once as an artifact and let contracts refer to `(file, revision, artifact_id)`. Authorization can inspect the artifact when necessary; persisted turn metadata remains small.
+The rewrite stores file contents once in knowledge and lets action domains refer to file revisions. Authorization inspects the snapshot when necessary, while persisted turn metadata remains small.
 
-I’d also make dynamic constraints real. Today static and unconstrained compilation return essentially the same definitions, while dynamic compilation is an unsupported marker. In the rewrite, provider capabilities would determine whether known paths, limits, and legal variants can be specialized into the tool schema.
+Dynamic constraints now specialize known paths and legal actions into the tool schema. The baseline mode retains the authored surface, while executor authorization remains authoritative in every schema mode.
 
 ## 5. Stop hashing the entire workspace before every model turn
 
@@ -202,7 +202,8 @@ Most importantly, I would not weaken the semantic boundary to simplify the code.
 - [x] Unify built-in and custom execution behind decode → canonical command → authorize → permit → execute → observation → render.
 - [x] Generate canonical schemas and executor argument types from one tool definition.
 - [x] Specialize dynamic tool schemas from the exact-turn legal action and path domains.
-- [x] Replace content-bearing action contracts with lightweight revision references and authorize snapshot text through `KnowledgeState`.
+- [x] Replace content-bearing action contracts with lightweight action domains and authorize snapshot text through `KnowledgeState`.
+- [x] Rename ambiguous contracts, constraint modes, compilers, and session events around their actual responsibilities.
 - [x] Replace full-workspace content hashing with stable paths, lazy file revisions, workspace epochs, and execution-time compare-and-swap checks.
 - [x] Replace the dual synchronous model interface with one asynchronous event stream and cancellation token.
 - [x] Move CLI composition out of the library root and make REPL, one-shot, human, and JSONL frontends thin event consumers.

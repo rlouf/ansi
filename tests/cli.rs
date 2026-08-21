@@ -440,6 +440,34 @@ fn direct_invocation_runs_a_one_shot_prompt() {
 }
 
 #[test]
+fn legacy_unconstrained_schema_mode_alias_is_accepted() {
+    let root = TempDir::new().unwrap();
+    let server = FakeServer::new(vec![assistant_text("Done.")]);
+    let output = command()
+        .current_dir(root.path())
+        .args([
+            "run",
+            "--task",
+            "Inspect this repository.",
+            "--constraints",
+            "unconstrained",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.finish(1);
+}
+
+#[test]
 fn codex_provider_reuses_cli_login_and_responses_protocol() {
     let root = TempDir::new().unwrap();
     let codex_home = TempDir::new().unwrap();
@@ -620,7 +648,7 @@ fn run_help_exposes_the_packaged_profiles() {
     assert!(stdout.contains("--profile <PROFILE>"));
     assert!(stdout.contains("--reasoning-effort <REASONING_EFFORT>"));
     assert!(stdout.contains("--constraints <CONSTRAINTS>"));
-    for mode in ["unconstrained", "static", "dynamic"] {
+    for mode in ["baseline", "static", "dynamic"] {
         assert!(stdout.contains(mode));
     }
     for effort in ["none", "minimal", "low", "medium", "high", "xhigh"] {
