@@ -47,6 +47,13 @@ const TEXT_CALL_ID_PREFIX: &str = "presentation_text_";
 const DEFAULT_MODEL_ATTEMPTS: usize = 3;
 const DEFAULT_TOOL_CALLS_PER_TURN: usize = 16;
 
+struct TurnCompletion {
+    request_metadata: ModelRequestMetadata,
+    assistant_message_index: usize,
+    usage: Option<ModelUsage>,
+    timing: Option<ModelTiming>,
+}
+
 /// The small Pi-style instruction used by the packaged coding agent.
 #[must_use]
 pub fn default_system_prompt(workspace_root: &Path) -> String {
@@ -847,10 +854,12 @@ where
                 turn,
                 before,
                 compiled,
-                request_metadata,
-                assistant_message_index,
-                usage,
-                timing,
+                TurnCompletion {
+                    request_metadata,
+                    assistant_message_index,
+                    usage,
+                    timing,
+                },
             );
             self.session
                 .record_infallible(DurableSessionEvent::StateChanged(AgentState::AwaitingUser));
@@ -905,10 +914,12 @@ where
             turn,
             before,
             compiled,
-            request_metadata,
-            assistant_message_index,
-            usage,
-            timing,
+            TurnCompletion {
+                request_metadata,
+                assistant_message_index,
+                usage,
+                timing,
+            },
         );
         Ok(CodingStepOutcome::Continue {
             tool_results: tool_call_count,
@@ -1607,10 +1618,7 @@ where
         turn: usize,
         conversation: ConversationCursor,
         compiled: CompiledSurface,
-        request_metadata: ModelRequestMetadata,
-        assistant_message_index: usize,
-        usage: Option<ModelUsage>,
-        timing: Option<ModelTiming>,
+        completion: TurnCompletion,
     ) {
         let workspace_revision = compiled.contract().workspace_revision().cloned();
         self.session
@@ -1621,13 +1629,13 @@ where
                 contract: compiled.contract().clone(),
                 surface: compiled.definitions().to_vec(),
                 constraint_mode: compiled.mode(),
-                request_metadata,
-                assistant_message_index,
+                request_metadata: completion.request_metadata,
+                assistant_message_index: completion.assistant_message_index,
                 actions: std::mem::take(&mut self.turn_actions),
                 observations: std::mem::take(&mut self.turn_observations),
                 executions: std::mem::take(&mut self.turn_executions),
-                usage,
-                timing,
+                usage: completion.usage,
+                timing: completion.timing,
             }));
     }
 }

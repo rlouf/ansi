@@ -121,14 +121,14 @@ event graph in a later invocation, select an explicit SQLite state file:
 ... repl --session-store /path/to/private/ansi-sessions.sqlite
 ```
 
-The store uses append-only semantic deltas, branch-head pointers, and sparse
-agent checkpoints instead of copying the cumulative agent snapshot into every
-turn. Repeated messages, contracts, tool definitions, actions, observations,
-and outputs are content-addressed and stored once. Branch heads move atomically,
-and exact model-turn provenance is recorded as linked derivations. Version-2
-CBOR stores are imported once with the original retained beside the database as
-`*.v2.cbor`. The store contains conversation and capability history and should
-be protected like other local development state.
+The store uses an append-only orchestration journal with atomic branch-head
+pointers. Journal events link independently content-addressed messages,
+contracts, tool definitions, actions, observations, and outputs; exact
+model-turn provenance is recorded as linked derivations. Legacy format-3
+delta/checkpoint objects remain readable, and version-2 CBOR stores are imported
+once with the original retained beside the database as `*.v2.cbor`. The store
+contains conversation and capability history and should be protected like other
+local development state.
 
 Assistant text streams from both the Codex Responses endpoint and compatible
 Chat Completions SSE endpoints. Codex response items, including encrypted
@@ -321,11 +321,12 @@ repositories.
 ## Source layout
 
 ```text
-src/repl/              terminal frontend and canonical session event backend
+src/frontends/         CLI composition and human, raw, and JSONL consumers
+src/repl/              terminal interaction and canonical session backend
 src/semantic/          canonical actions, observations, knowledge, contracts
 src/world/             world interface and filesystem implementation
 src/surface/           profiles, presentations, lowering, compiler boundary
-src/runtime/           harness composition, agent loop, trajectory
+src/runtime/           session events, projections, harness, and effect runner
 src/provider/          conversation protocol and OpenAI-compatible adapter
 src/capability/        capability contracts and extension execution
 ```

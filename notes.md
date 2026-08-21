@@ -176,7 +176,7 @@ Session::events()
 Session::snapshot()
 ```
 
-The terminal REPL, one-shot mode, JSONL output, and custom harness would be thin clients. CLI parsing and provider selection would move out of the main library; `src/lib.rs` currently contains a substantial amount of binary-specific composition.
+The terminal REPL, one-shot mode, JSONL output, and custom harness would be thin clients. CLI parsing and provider selection would move out of the library root; that composition now lives in `src/frontends/`.
 
 The resulting source layout would probably be:
 
@@ -205,5 +205,5 @@ Most importantly, I would not weaken the semantic boundary to simplify the code.
 - [x] Replace full-workspace content hashing with stable paths, lazy file revisions, workspace epochs, and execution-time compare-and-swap checks.
 - [x] Replace the dual synchronous model interface with one asynchronous event stream and cancellation token.
 - [x] Move CLI composition out of the library root and make REPL, one-shot, human, and JSONL frontends thin event consumers.
-- [ ] Preserve format-3 import, exact context replay, branch restoration, and Unix CLI behavior.
-- [ ] Complete formatting, unit, integration, documentation, clippy, and replay-equivalence checks.
+- [x] Preserve format-3 import, exact context replay, branch restoration, and Unix CLI behavior.
+- [x] Complete formatting, unit, integration, documentation, clippy, and replay-equivalence checks.
