@@ -344,7 +344,7 @@ where
             let store = &mut self.session_store;
             let AgentRun {
                 result,
-                streamed,
+                streamed_text,
                 deferred,
             } = run_with_agent_events(
                 &mut self.agent,
@@ -374,19 +374,35 @@ where
                     tool_errors: _tool_errors,
                 } => {}
                 CodingStepOutcome::Finished { message_index } => {
-                    if !streamed {
-                        let Some(message) = self.agent.assistant_text(message_index) else {
-                            return Err(ReplBackendError::Agent(
-                                CodingAgentError::Conversation(
-                                    crate::provider::conversation::ConversationError::EmptyAssistantMessage,
-                                ),
-                            ));
-                        };
+                    let Some(message) = self.agent.assistant_text(message_index) else {
+                        return Err(ReplBackendError::Agent(CodingAgentError::Conversation(
+                            crate::provider::conversation::ConversationError::EmptyAssistantMessage,
+                        )));
+                    };
+                    if streamed_text.is_empty() {
                         emit_recorded(
                             ReplOutput::AssistantText(message.to_owned()),
                             emit,
                             &mut output,
                         );
+                    } else {
+                        match message.strip_prefix(&streamed_text) {
+                            Some("") => {}
+                            Some(suffix) => {
+                                emit_recorded(
+                                    ReplOutput::AssistantDelta(suffix.to_owned()),
+                                    emit,
+                                    &mut output,
+                                );
+                            }
+                            None => {
+                                emit_recorded(
+                                    ReplOutput::AssistantText(message.to_owned()),
+                                    emit,
+                                    &mut output,
+                                );
+                            }
+                        }
                     }
                     self.record(cursor, SessionInput::Text(text), output)?;
                     return Ok(BackendAction::Continue);
@@ -424,7 +440,7 @@ where
         let store = &mut self.session_store;
         let AgentRun {
             result,
-            streamed: _streamed,
+            streamed_text: _streamed_text,
             deferred,
         } = run_with_agent_events(
             &mut self.agent,
@@ -518,7 +534,7 @@ where
         });
         let AgentRun {
             result,
-            streamed: _streamed,
+            streamed_text: _streamed_text,
             deferred,
         } = run_with_agent_events(
             &mut self.agent,

@@ -21,7 +21,7 @@ struct BackendAgentEvents<'a> {
     output: &'a mut Vec<ReplOutput>,
     paths: FilePaths,
     deferred: Vec<Observation>,
-    streamed: bool,
+    streamed_text: String,
     activity: Option<ActiveActivity>,
 }
 
@@ -42,7 +42,7 @@ impl<'a> BackendAgentEvents<'a> {
             output,
             paths,
             deferred: Vec::new(),
-            streamed: false,
+            streamed_text: String::new(),
             activity: None,
         }
     }
@@ -162,7 +162,7 @@ impl<'a> BackendAgentEvents<'a> {
             } => self.finish_model_activity(attempt, elapsed_millis),
             CodingAgentEvent::AssistantDelta(text) => {
                 self.finish_activity();
-                self.streamed = true;
+                self.streamed_text.push_str(&text);
                 self.emit_output(ReplOutput::AssistantDelta(text));
             }
             CodingAgentEvent::ActionStarted(action) => {
@@ -215,6 +215,7 @@ impl<'a> BackendAgentEvents<'a> {
             }
             CodingAgentEvent::ModelRetry { attempt, error } => {
                 self.finish_activity();
+                self.streamed_text.clear();
                 self.emit_output(ReplOutput::Status(format!(
                     "model attempt {attempt} failed; retrying: {error}"
                 )));
@@ -263,7 +264,7 @@ impl CodingAgentEventSink for ChannelAgentEvents {
 
 pub(super) struct AgentRun<R> {
     pub(super) result: Result<R, ReplBackendError>,
-    pub(super) streamed: bool,
+    pub(super) streamed_text: String,
     pub(super) deferred: Vec<Observation>,
 }
 
@@ -319,7 +320,7 @@ where
     events.finish_remaining_activity();
     AgentRun {
         result,
-        streamed: events.streamed,
+        streamed_text: events.streamed_text,
         deferred: events.deferred,
     }
 }

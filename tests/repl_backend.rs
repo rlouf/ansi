@@ -19,7 +19,7 @@ use tempfile::TempDir;
 
 struct ScriptedModel {
     output: VecDeque<ConversationModelOutput>,
-    stream: bool,
+    streamed_delta: Option<String>,
     delay: Duration,
 }
 
@@ -35,14 +35,21 @@ impl ScriptedModel {
         }
         Self {
             output,
-            stream: false,
+            streamed_delta: None,
             delay: Duration::ZERO,
         }
     }
 
     fn streaming(message: AssistantMessage) -> Self {
+        let delta = message.content().to_owned();
         let mut model = Self::new(vec![message]);
-        model.stream = true;
+        model.streamed_delta = Some(delta);
+        model
+    }
+
+    fn streaming_prefix(message: AssistantMessage, prefix: &str) -> Self {
+        let mut model = Self::new(vec![message]);
+        model.streamed_delta = Some(prefix.to_owned());
         model
     }
 
@@ -77,10 +84,8 @@ impl ConversationModel for ScriptedModel {
                 return Err(ModelError::Cancelled);
             }
             let output = self.next()?;
-            if self.stream {
-                events.emit(ModelEvent::AssistantTextDelta(
-                    output.message.content().to_owned(),
-                ));
+            if let Some(delta) = &self.streamed_delta {
+                events.emit(ModelEvent::AssistantTextDelta(delta.clone()));
             }
             Ok(output)
         })
@@ -300,6 +305,31 @@ fn backend_does_not_duplicate_genuinely_streamed_text() {
     assert_eq!(
         durable_output(&output),
         vec![ReplOutput::AssistantDelta("streamed".to_owned())]
+    );
+}
+
+#[test]
+fn backend_appends_the_unstreamed_final_suffix() {
+    let root = TempDir::new().unwrap();
+    let model = ScriptedModel::streaming_prefix(
+        AssistantMessage::text("streamed and complete"),
+        "streamed",
+    );
+    let mut backend = backend(&root, model);
+    let mut output = Vec::new();
+
+    backend
+        .submit(ReplInput::Text("answer".to_owned()), &mut |event| {
+            output.push(event)
+        })
+        .unwrap();
+
+    assert_eq!(
+        durable_output(&output),
+        vec![
+            ReplOutput::AssistantDelta("streamed".to_owned()),
+            ReplOutput::AssistantDelta(" and complete".to_owned()),
+        ]
     );
 }
 
