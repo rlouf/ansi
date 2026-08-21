@@ -10,8 +10,8 @@ use ansi::provider::model::{
     ModelEventSink, ModelGeneration, ModelRequestMode, ModelToolDefinition,
 };
 use ansi::repl::{
-    ActivityKind, AnsiAgentBackend, BackendAction, CommandOutcome, MagicCommand, ReplActivity,
-    ReplBackend, ReplInput, ReplOutput, UserShellCommand,
+    ActivityKind, AnsiAgentBackend, BackendAction, CommandOutcome, MagicCommand, ModelStepBudget,
+    ReplActivity, ReplBackend, ReplInput, ReplOutput, UserShellCommand,
 };
 use ansi::runtime::agent::UserShellInvocation;
 use rusqlite::Connection;
@@ -97,7 +97,7 @@ fn backend(
     let harness = Harness::builtin().unwrap();
     let session = harness.session(root.path(), None).unwrap();
     let agent = session.into_interactive_agent(model);
-    AnsiAgentBackend::new(agent, NonZeroUsize::new(10).unwrap())
+    AnsiAgentBackend::new(agent, ModelStepBudget::Unlimited)
 }
 
 fn agent(
@@ -500,7 +500,7 @@ fn diff_is_persisted_as_an_unnumbered_session_event() {
     let root = TempDir::new().unwrap();
     let store = root.path().join("state/diff-events.sqlite");
     let initial = agent(root.path(), ScriptedModel::new(Vec::new()));
-    let mut backend = AnsiAgentBackend::new(initial, NonZeroUsize::new(10).unwrap())
+    let mut backend = AnsiAgentBackend::new(initial, ModelStepBudget::Unlimited)
         .with_session_store(&store)
         .unwrap();
 
@@ -563,16 +563,13 @@ fn fork_and_switch_restore_named_conversation_branches() {
         vec![AssistantMessage::text("fork answer")],
         vec![AssistantMessage::text("main answer")],
     ]);
-    let mut backend = AnsiAgentBackend::with_session_factory(
-        initial,
-        NonZeroUsize::new(10).unwrap(),
-        move || {
+    let mut backend =
+        AnsiAgentBackend::with_session_factory(initial, ModelStepBudget::Unlimited, move || {
             let Some(script) = scripts.pop_front() else {
                 return Err("session script exhausted".to_owned());
             };
             Ok(agent(&path, ScriptedModel::new(script)))
-        },
-    );
+        });
     backend
         .submit(ReplInput::Text("first prompt".to_owned()), &mut |_event| {})
         .unwrap();
@@ -618,7 +615,7 @@ fn explicit_session_store_restores_history_and_conversation() {
         root.path(),
         ScriptedModel::new(vec![AssistantMessage::text("first")]),
     );
-    let mut backend = AnsiAgentBackend::new(initial, NonZeroUsize::new(10).unwrap())
+    let mut backend = AnsiAgentBackend::new(initial, ModelStepBudget::Unlimited)
         .with_session_store(&store)
         .unwrap();
     backend
@@ -630,7 +627,7 @@ fn explicit_session_store_restores_history_and_conversation() {
         root.path(),
         ScriptedModel::new(vec![AssistantMessage::text("second")]),
     );
-    let mut backend = AnsiAgentBackend::new(resumed, NonZeroUsize::new(10).unwrap())
+    let mut backend = AnsiAgentBackend::new(resumed, ModelStepBudget::Unlimited)
         .with_session_store(&store)
         .unwrap();
 
@@ -661,7 +658,7 @@ fn sqlite_session_store_deduplicates_components_and_records_prompt_provenance() 
             AssistantMessage::text("second"),
         ]),
     );
-    let mut backend = AnsiAgentBackend::new(initial, NonZeroUsize::new(10).unwrap())
+    let mut backend = AnsiAgentBackend::new(initial, ModelStepBudget::Unlimited)
         .with_session_store(&store)
         .unwrap();
     backend
@@ -722,7 +719,7 @@ fn sqlite_session_store_records_exact_action_provenance() {
             AssistantMessage::text("done"),
         ]),
     );
-    let mut backend = AnsiAgentBackend::new(initial, NonZeroUsize::new(10).unwrap())
+    let mut backend = AnsiAgentBackend::new(initial, ModelStepBudget::Unlimited)
         .with_session_store(&store)
         .unwrap();
     backend
@@ -751,10 +748,10 @@ fn stale_session_writer_cannot_advance_a_branch() {
         &workspace,
         ScriptedModel::new(vec![AssistantMessage::text("second")]),
     );
-    let mut first = AnsiAgentBackend::new(first, NonZeroUsize::new(10).unwrap())
+    let mut first = AnsiAgentBackend::new(first, ModelStepBudget::Unlimited)
         .with_session_store(&store)
         .unwrap();
-    let mut second = AnsiAgentBackend::new(second, NonZeroUsize::new(10).unwrap())
+    let mut second = AnsiAgentBackend::new(second, ModelStepBudget::Unlimited)
         .with_session_store(&store)
         .unwrap();
     first
@@ -788,7 +785,7 @@ fn session_store_rejects_corrupt_reachable_objects() {
         &workspace,
         ScriptedModel::new(vec![AssistantMessage::text("first")]),
     );
-    let mut backend = AnsiAgentBackend::new(initial, NonZeroUsize::new(10).unwrap())
+    let mut backend = AnsiAgentBackend::new(initial, ModelStepBudget::Unlimited)
         .with_session_store(&store)
         .unwrap();
     backend
@@ -813,7 +810,7 @@ fn session_store_rejects_corrupt_reachable_objects() {
     drop(connection);
 
     let resumed = agent(&workspace, ScriptedModel::new(Vec::new()));
-    let error = AnsiAgentBackend::new(resumed, NonZeroUsize::new(10).unwrap())
+    let error = AnsiAgentBackend::new(resumed, ModelStepBudget::Unlimited)
         .with_session_store(&store)
         .err()
         .unwrap();
@@ -831,7 +828,7 @@ fn session_store_replays_manual_action_journal_events() {
             AssistantMessage::text("second"),
         ]),
     );
-    let mut backend = AnsiAgentBackend::new(initial, NonZeroUsize::new(10).unwrap())
+    let mut backend = AnsiAgentBackend::new(initial, ModelStepBudget::Unlimited)
         .with_session_store(&store)
         .unwrap();
     backend
@@ -854,7 +851,7 @@ fn session_store_replays_manual_action_journal_events() {
         root.path(),
         ScriptedModel::new(vec![AssistantMessage::text("continued")]),
     );
-    let mut backend = AnsiAgentBackend::new(resumed, NonZeroUsize::new(10).unwrap())
+    let mut backend = AnsiAgentBackend::new(resumed, ModelStepBudget::Unlimited)
         .with_session_store(&store)
         .unwrap();
 
@@ -896,7 +893,34 @@ fn derivation_producer_count(connection: &Connection, producer: &str) -> i64 {
 }
 
 #[test]
-fn turn_limit_returns_to_a_state_that_accepts_another_prompt() {
+fn unlimited_step_budget_can_exceed_the_former_default() {
+    let root = TempDir::new().unwrap();
+    let mut messages = Vec::new();
+    for step in 1..=21 {
+        messages.push(AssistantMessage::new(
+            "",
+            vec![ToolCall::new(
+                format!("call_{step}"),
+                "bash",
+                r#"{"command":"printf step"}"#,
+            )],
+        ));
+    }
+    messages.push(AssistantMessage::text("Finished."));
+    let mut backend = backend(&root, ScriptedModel::new(messages));
+    let mut output = Vec::new();
+
+    backend
+        .submit(ReplInput::Text("keep going".to_owned()), &mut |event| {
+            output.push(event)
+        })
+        .unwrap();
+
+    assert!(output.contains(&ReplOutput::AssistantText("Finished.".to_owned())));
+}
+
+#[test]
+fn step_limit_returns_to_a_state_that_accepts_another_prompt() {
     let root = TempDir::new().unwrap();
     let model = ScriptedModel::new(vec![
         AssistantMessage::new(
@@ -912,7 +936,10 @@ fn turn_limit_returns_to_a_state_that_accepts_another_prompt() {
     let harness = Harness::builtin().unwrap();
     let session = harness.session(root.path(), None).unwrap();
     let agent = session.into_interactive_agent(model);
-    let mut backend = AnsiAgentBackend::new(agent, NonZeroUsize::new(1).unwrap());
+    let mut backend = AnsiAgentBackend::new(
+        agent,
+        ModelStepBudget::Limited(NonZeroUsize::new(1).unwrap()),
+    );
 
     assert!(
         backend

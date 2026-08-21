@@ -35,14 +35,33 @@ pub enum BackendAction {
     SessionChanged(String),
 }
 
+/// Selects the maximum number of model/tool steps for one user submission.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ModelStepBudget {
+    /// Allows the agent to continue until it finishes or is cancelled.
+    #[default]
+    Unlimited,
+    /// Stops the agent after the specified number of model/tool steps.
+    Limited(NonZeroUsize),
+}
+
+impl ModelStepBudget {
+    const fn maximum(self) -> Option<usize> {
+        match self {
+            Self::Unlimited => None,
+            Self::Limited(limit) => Some(limit.get()),
+        }
+    }
+}
+
 /// Reports a failed REPL runtime operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplBackendError {
     /// Wraps a coding-agent failure.
     Agent(CodingAgentError),
-    /// Reports exhaustion of the configured model-turn bound.
-    TurnLimit {
-        /// Stores the configured maximum number of model turns.
+    /// Reports exhaustion of the configured model-step bound.
+    StepLimit {
+        /// Stores the configured maximum number of model/tool steps.
         limit: usize,
     },
     /// Reports failure while creating, validating, or restoring a session.
@@ -61,9 +80,9 @@ impl fmt::Display for ReplBackendError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Agent(error) => error.fmt(formatter),
-            Self::TurnLimit { limit } => {
-                let noun = if *limit == 1 { "turn" } else { "turns" };
-                write!(formatter, "model turn limit reached after {limit} {noun}")
+            Self::StepLimit { limit } => {
+                let noun = if *limit == 1 { "step" } else { "steps" };
+                write!(formatter, "model step limit reached after {limit} {noun}")
             }
             Self::Session { message } => formatter.write_str(message),
             Self::UserShell { message } => formatter.write_str(message),
@@ -75,7 +94,7 @@ impl Error for ReplBackendError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Agent(error) => Some(error),
-            Self::TurnLimit { limit: _limit } => None,
+            Self::StepLimit { limit: _limit } => None,
             Self::Session { message: _message } => None,
             Self::UserShell { message: _message } => None,
         }
@@ -115,7 +134,7 @@ where
     T: AgentEnvironment,
 {
     agent: CodingAgent<M, T>,
-    max_turns: NonZeroUsize,
+    step_budget: ModelStepBudget,
     cancellation: Arc<AtomicBool>,
     log: SessionLog,
     session_factory: Option<Box<SessionFactory<M, T>>>,
@@ -128,11 +147,14 @@ where
     T: AgentEnvironment,
 {
     /// Creates a backend around one interactive coding-agent session.
+    ///
+    /// An unlimited budget lets the agent run until completion or cancellation.
+    /// A limited budget bounds model/tool cycles for each user submission.
     #[must_use]
-    pub fn new(agent: CodingAgent<M, T>, max_turns: NonZeroUsize) -> Self {
+    pub fn new(agent: CodingAgent<M, T>, step_budget: ModelStepBudget) -> Self {
         Self {
             agent,
-            max_turns,
+            step_budget,
             cancellation: Arc::new(AtomicBool::new(false)),
             log: SessionLog::new(),
             session_factory: None,
@@ -144,10 +166,10 @@ where
     #[must_use]
     pub fn with_session_factory(
         agent: CodingAgent<M, T>,
-        max_turns: NonZeroUsize,
+        step_budget: ModelStepBudget,
         factory: impl FnMut() -> Result<CodingAgent<M, T>, String> + 'static,
     ) -> Self {
-        let mut backend = Self::new(agent, max_turns);
+        let mut backend = Self::new(agent, step_budget);
         backend.session_factory = Some(Box::new(factory));
         backend
     }
@@ -215,7 +237,15 @@ where
         let cursor = self.agent.session_event_cursor();
         self.agent.submit_user(&text)?;
         let mut output = Vec::new();
-        for _turn in 0..self.max_turns.get() {
+        let maximum_steps = self.step_budget.maximum();
+        let mut steps = 0_usize;
+        loop {
+            if maximum_steps == Some(steps) {
+                self.agent.abandon_turn()?;
+                self.record(cursor, SessionInput::Text(text), output)?;
+                return Err(ReplBackendError::StepLimit { limit: steps });
+            }
+            steps = steps.saturating_add(1);
             let paths = known_paths(&self.agent);
             let AgentRun {
                 result,
@@ -264,11 +294,6 @@ where
                 }
             }
         }
-        self.agent.abandon_turn()?;
-        self.record(cursor, SessionInput::Text(text), output)?;
-        Err(ReplBackendError::TurnLimit {
-            limit: self.max_turns.get(),
-        })
     }
 
     fn shell(

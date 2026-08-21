@@ -171,7 +171,9 @@ fn help_exposes_one_session_surface() {
     assert!(!stdout.contains("  repl"));
     assert!(stdout.contains("completions"));
     assert!(stdout.contains("--ephemeral"));
+    assert!(stdout.contains("--max-steps"));
     assert!(stdout.contains("$HOME/.ansi/sessions.sqlite"));
+    assert!(!stdout.contains("--max-turns"));
     assert!(!stdout.contains("--repo"));
     assert!(!stdout.contains("--policy"));
 }
@@ -935,7 +937,7 @@ fn shell_command_profile_executes_command_text_without_exposing_read_or_search_t
 }
 
 #[test]
-fn tool_turn_respects_the_generation_limit() {
+fn tool_step_respects_the_explicit_step_limit() {
     let root = TempDir::new().unwrap();
     fs::write(root.path().join("Cargo.toml"), "[package]\n").unwrap();
     let server = FakeServer::new(vec![tool_call_stream(
@@ -954,7 +956,7 @@ fn tool_turn_respects_the_generation_limit() {
             "test-model",
             "--profile",
             "claude-code",
-            "--max-turns",
+            "--max-steps",
             "1",
         ])
         .output()
@@ -965,13 +967,13 @@ fn tool_turn_respects_the_generation_limit() {
     assert!(
         String::from_utf8(output.stderr)
             .unwrap()
-            .contains("model turn limit reached after 1 turn")
+            .contains("model step limit reached after 1 step")
     );
     server.finish(1);
 }
 
 #[test]
-fn zero_turns_are_rejected_before_generation() {
+fn zero_steps_are_rejected_before_generation() {
     let output = command()
         .args([
             "--ephemeral",
@@ -980,7 +982,7 @@ fn zero_turns_are_rejected_before_generation() {
             "http://127.0.0.1:1/v1",
             "--model",
             "test-model",
-            "--max-turns",
+            "--max-steps",
             "0",
         ])
         .output()

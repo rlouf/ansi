@@ -24,9 +24,9 @@ use crate::provider::model::{
     OpenAiChatCompletionsConfig, OpenAiChatCompletionsModel, ReasoningEffort,
 };
 use crate::repl::{
-    AnsiAgentBackend, BackendAction, DEFAULT_COMMAND_COLUMNS, OutputStyle, ReplBackend,
-    ReplBackendError, ReplEvent, ReplInput, ReplOutput, ReplRenderer, ReplSession, TerminalRepl,
-    command_preview,
+    AnsiAgentBackend, BackendAction, DEFAULT_COMMAND_COLUMNS, ModelStepBudget, OutputStyle,
+    ReplBackend, ReplBackendError, ReplEvent, ReplInput, ReplOutput, ReplRenderer, ReplSession,
+    TerminalRepl, command_preview,
 };
 use crate::runtime::agent::{CodingAgent, CodingAgentError};
 use crate::runtime::harness::{Harness, HarnessError, HarnessSession, SessionEnvironment};
@@ -59,8 +59,12 @@ struct CliSessionArgs {
     prompt: Option<String>,
     #[command(flatten)]
     model: ModelArgs,
-    #[arg(long, default_value = "20")]
-    max_turns: NonZeroUsize,
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Limit model/tool steps for one submission; unlimited when omitted"
+    )]
+    max_steps: Option<NonZeroUsize>,
     #[command(flatten)]
     persistence: PersistenceArgs,
     #[arg(long, help = "Emit newline-delimited structured events")]
@@ -593,7 +597,7 @@ fn run_session(args: CliSessionArgs, harness: Harness) -> Result<u8, CliError> {
     let CliSessionArgs {
         prompt,
         model,
-        max_turns,
+        max_steps,
         persistence,
         json,
     } = args;
@@ -608,7 +612,11 @@ fn run_session(args: CliSessionArgs, harness: Harness) -> Result<u8, CliError> {
     );
     let agent = model.interactive_agent(session);
     let factory_model = model.clone();
-    let backend = AnsiAgentBackend::with_session_factory(agent, max_turns, move || {
+    let step_budget = match max_steps {
+        Some(limit) => ModelStepBudget::Limited(limit),
+        None => ModelStepBudget::Unlimited,
+    };
+    let backend = AnsiAgentBackend::with_session_factory(agent, step_budget, move || {
         let session = harness
             .session(&workspace_root, factory_model.profile())
             .map_err(|error| error.to_string())?;

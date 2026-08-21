@@ -159,9 +159,11 @@ cd /path/to/repository
 ansi --ephemeral "Fix the failing parser tests." \
   --reasoning-effort high \
   --profile pi \
-  --constraints baseline \
-  --max-turns 20
+  --constraints baseline
 ```
+
+Model/tool steps are unlimited by default. For bounded automation, pass
+`--max-steps N` to stop a submission after `N` model/tool cycles.
 
 `--profile` accepts `pi`, `claude-code`, or `shell-command`; it defaults to
 `pi`.

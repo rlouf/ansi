@@ -182,4 +182,6 @@ pub fn parse_event(input: &str, next_turn: u64) -> Result<Option<ReplEvent>, Par
         input, next_turn,
     ))))
 }
-pub use backend::{AnsiAgentBackend, BackendAction, ReplBackend, ReplBackendError};
+pub use backend::{
+    AnsiAgentBackend, BackendAction, ModelStepBudget, ReplBackend, ReplBackendError,
+};
