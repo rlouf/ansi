@@ -37,6 +37,22 @@ const METADATA_SCHEMA: &str = "ansi.session_metadata.v1";
 const JOURNAL_EVENT_KIND: &str = "ansi.agent_session_event";
 const JOURNAL_EVENT_SCHEMA: &str = "ansi.agent_session_event.v1";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StoreVerificationReport {
+    pub(crate) objects: usize,
+    pub(crate) derivations: usize,
+    pub(crate) refs: usize,
+    pub(crate) index_entries: usize,
+    pub(crate) workspaces: usize,
+    pub(crate) sessions: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StoreRebuildReport {
+    pub(crate) workspaces: usize,
+    pub(crate) index_entries: usize,
+}
+
 pub(crate) struct ContentSessionStore {
     store: ContentStore,
     namespace: SessionNamespace,
@@ -627,6 +643,148 @@ pub(crate) fn list_sessions(
     build_session_summaries(&store, &root, &event_ids, &heads, &metadata)
 }
 
+pub(crate) fn verify_store(path: &Path) -> Result<StoreVerificationReport, ReplBackendError> {
+    if !path.exists() {
+        return Err(session_error(format!(
+            "session store {} does not exist",
+            path.display()
+        )));
+    }
+    let store = ContentStore::open(path).map_err(session_store_error)?;
+    validate_store_version(&store)?;
+    let content = store.verify().map_err(session_store_error)?;
+    let roots = store.settings(".root").map_err(session_store_error)?;
+    let mut workspaces = Vec::new();
+    for (_setting, root) in &roots {
+        let root = root.parse().map_err(session_store_error)?;
+        let root = get_typed::<serde_json::Value>(&store, &root, ROOT_KIND, ROOT_SCHEMA)?;
+        let Some(workspace) = root
+            .get("workspace_root")
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Err(session_error("session root has no workspace path"));
+        };
+        workspaces.push(PathBuf::from(workspace));
+    }
+    drop(store);
+
+    let mut sessions = 0_usize;
+    for workspace in &workspaces {
+        let (store, log) = ContentSessionStore::open(path, workspace)?;
+        log.validate()?;
+        sessions = sessions.saturating_add(store.heads.len());
+        for entry in &log.events {
+            for event in &entry.agent_events {
+                let SessionEvent::ModelInvocationPrepared(invocation) = event else {
+                    continue;
+                };
+                if !invocation.request.has_valid_payload_hash() {
+                    return Err(session_error(format!(
+                        "invocation {} has an invalid provider payload hash",
+                        invocation.id().as_str()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(StoreVerificationReport {
+        objects: content.objects,
+        derivations: content.derivations,
+        refs: content.refs,
+        index_entries: content.index_entries,
+        workspaces: workspaces.len(),
+        sessions,
+    })
+}
+
+pub(crate) fn rebuild_store(path: &Path) -> Result<StoreRebuildReport, ReplBackendError> {
+    if !path.exists() {
+        return Err(session_error(format!(
+            "session store {} does not exist",
+            path.display()
+        )));
+    }
+    let mut store = ContentStore::open(path).map_err(session_store_error)?;
+    validate_store_version(&store)?;
+    let roots = store.settings(".root").map_err(session_store_error)?;
+    let mut rebuilt = Vec::new();
+    for (setting, root) in roots {
+        let root = root.parse().map_err(session_store_error)?;
+        let value = get_typed::<serde_json::Value>(&store, &root, ROOT_KIND, ROOT_SCHEMA)?;
+        let Some(workspace) = value
+            .get("workspace_root")
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Err(session_error("session root has no workspace path"));
+        };
+        let namespace = SessionNamespace::new(Path::new(workspace));
+        if namespace.root_setting != setting {
+            return Err(session_error(format!(
+                "workspace root setting {setting} does not match its stored path"
+            )));
+        }
+        let heads = load_heads(&store, &namespace)?;
+        let ids = rebuild_event_index(&store, &heads)?;
+        rebuilt.push((namespace.event_index, ids));
+    }
+    let transaction = store.transaction().map_err(session_store_error)?;
+    let mut entries = 0_usize;
+    for (namespace, ids) in &rebuilt {
+        transaction
+            .replace_index(namespace, ids)
+            .map_err(session_store_error)?;
+        entries = entries.saturating_add(ids.len());
+    }
+    transaction.commit().map_err(session_store_error)?;
+    Ok(StoreRebuildReport {
+        workspaces: rebuilt.len(),
+        index_entries: entries,
+    })
+}
+
+fn rebuild_event_index(
+    store: &ContentStore,
+    heads: &BTreeMap<String, ObjectId>,
+) -> Result<Vec<ObjectId>, ReplBackendError> {
+    let mut events = BTreeMap::new();
+    let mut pending = Vec::new();
+    for head in heads.values() {
+        pending.push(head.clone());
+    }
+    while let Some(id) = pending.pop() {
+        if events.contains_key(&id) {
+            continue;
+        }
+        let manifest = get_typed::<EventManifest>(store, &id, EVENT_KIND, EVENT_SCHEMA)?;
+        if let Some(parent) = &manifest.parent {
+            pending.push(parent.clone());
+        }
+        events.insert(id, manifest.parent);
+    }
+
+    let mut ordered = Vec::new();
+    while !events.is_empty() {
+        let mut ready = Vec::new();
+        for (id, parent) in &events {
+            let ready_parent = match parent {
+                Some(parent) => ordered.contains(parent),
+                None => true,
+            };
+            if ready_parent {
+                ready.push(id.clone());
+            }
+        }
+        if ready.is_empty() {
+            return Err(session_error("session event graph contains a cycle"));
+        }
+        for id in ready {
+            events.remove(&id);
+            ordered.push(id);
+        }
+    }
+    Ok(ordered)
+}
+
 pub(crate) fn rename_session(
     path: &Path,
     workspace_root: &Path,
@@ -986,7 +1144,7 @@ fn initialize_scope(
         ROOT_KIND,
         ROOT_SCHEMA,
         &json!({
-            "version": 2,
+            "version": 3,
             "workspace_root": namespace.workspace_root,
         }),
         Vec::new(),

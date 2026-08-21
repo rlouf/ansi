@@ -33,8 +33,8 @@ use crate::repl::{
 use crate::runtime::agent::{CodingAgent, CodingAgentError};
 use crate::runtime::harness::{Harness, HarnessError, HarnessSession, SessionEnvironment};
 use crate::store::session::{
-    SessionSummary, list_sessions, rename_session, resolve_session, short_session_id,
-    validate_session_name,
+    SessionSummary, list_sessions, rebuild_store, rename_session, resolve_session,
+    short_session_id, validate_session_name, verify_store,
 };
 use crate::surface::compiler::{
     BaselineSchemaCompiler, DynamicSchemaCompiler, SchemaConstraintMode, StaticSchemaCompiler,
@@ -60,6 +60,30 @@ enum Command {
     Completions(CompletionArgs),
     /// Lists and manages sessions for the current workspace.
     Sessions(SessionsArgs),
+    /// Verifies or rebuilds the durable content store.
+    Store(StoreArgs),
+}
+
+#[derive(Debug, Args)]
+struct StoreArgs {
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Override the default $HOME/.ansi/sessions.sqlite store"
+    )]
+    session_store: Option<PathBuf>,
+    #[arg(long, help = "Emit JSON instead of human-readable output")]
+    json: bool,
+    #[command(subcommand)]
+    command: StoreCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum StoreCommand {
+    /// Verifies hashes, links, derivations, indexes, and session projections.
+    Verify,
+    /// Rebuilds disposable event indexes from canonical session graphs.
+    Rebuild,
 }
 
 #[derive(Debug, Args)]
@@ -678,8 +702,59 @@ fn execute(cli: Cli, harness: Harness) -> Result<u8, CliError> {
             Ok(0)
         }
         Some(Command::Sessions(args)) => run_sessions(args),
+        Some(Command::Store(args)) => run_store(args),
         None => run_session(cli.session, harness),
     }
+}
+
+fn run_store(args: StoreArgs) -> Result<u8, CliError> {
+    let path = session_store_path(args.session_store, DirectoryCreation::Preserve)?;
+    match args.command {
+        StoreCommand::Verify => {
+            let report = verify_store(&path).map_err(session_backend_error)?;
+            if args.json {
+                println!(
+                    "{}",
+                    encode_cli_json(&json!({
+                        "objects": report.objects,
+                        "derivations": report.derivations,
+                        "refs": report.refs,
+                        "index_entries": report.index_entries,
+                        "workspaces": report.workspaces,
+                        "sessions": report.sessions,
+                    }))?
+                );
+            } else {
+                println!(
+                    "verified {} objects, {} derivations, {} refs, and {} index entries across {} workspaces and {} sessions",
+                    report.objects,
+                    report.derivations,
+                    report.refs,
+                    report.index_entries,
+                    report.workspaces,
+                    report.sessions,
+                );
+            }
+        }
+        StoreCommand::Rebuild => {
+            let report = rebuild_store(&path).map_err(session_backend_error)?;
+            if args.json {
+                println!(
+                    "{}",
+                    encode_cli_json(&json!({
+                        "workspaces": report.workspaces,
+                        "index_entries": report.index_entries,
+                    }))?
+                );
+            } else {
+                println!(
+                    "rebuilt {} event indexes across {} workspaces",
+                    report.index_entries, report.workspaces,
+                );
+            }
+        }
+    }
+    Ok(0)
 }
 
 enum ResolvedSessionRequest {

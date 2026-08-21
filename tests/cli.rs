@@ -172,6 +172,7 @@ fn help_exposes_one_session_surface() {
     assert!(!stdout.contains("  repl"));
     assert!(stdout.contains("completions"));
     assert!(stdout.contains("sessions"));
+    assert!(stdout.contains("store"));
     assert!(stdout.contains("--ephemeral"));
     assert!(stdout.contains("--resume [<SESSION>]"));
     assert!(stdout.contains("--continue"));
@@ -181,6 +182,86 @@ fn help_exposes_one_session_surface() {
     assert!(!stdout.contains("--max-turns"));
     assert!(!stdout.contains("--repo"));
     assert!(!stdout.contains("--policy"));
+}
+
+#[test]
+fn store_verify_detects_and_rebuild_repairs_event_indexes() {
+    let home = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let store = home.path().join("sessions.sqlite");
+    let server = FakeServer::new(vec![assistant_stream("answer")]);
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .arg("store test")
+        .arg("--session-store")
+        .arg(&store)
+        .args(["--base-url", server.endpoint(), "--model", "test-model"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.finish(1);
+
+    let output = command()
+        .current_dir(root.path())
+        .args(["store", "--json", "--session-store"])
+        .arg(&store)
+        .arg("verify")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["workspaces"], 1);
+    assert_eq!(report["sessions"], 1);
+
+    let connection = Connection::open(&store).unwrap();
+    connection
+        .execute("DELETE FROM object_indexes", [])
+        .unwrap();
+    drop(connection);
+    let output = command()
+        .current_dir(root.path())
+        .args(["store", "--session-store"])
+        .arg(&store)
+        .arg("verify")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+
+    let output = command()
+        .current_dir(root.path())
+        .args(["store", "--session-store"])
+        .arg(&store)
+        .arg("rebuild")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = command()
+        .current_dir(root.path())
+        .args(["store", "--session-store"])
+        .arg(&store)
+        .arg("verify")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

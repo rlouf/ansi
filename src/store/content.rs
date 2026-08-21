@@ -270,6 +270,14 @@ pub(crate) struct ContentStore {
     connection: Connection,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContentVerification {
+    pub(crate) objects: usize,
+    pub(crate) derivations: usize,
+    pub(crate) refs: usize,
+    pub(crate) index_entries: usize,
+}
+
 impl ContentStore {
     pub(crate) fn open(path: &Path) -> Result<Self, StoreError> {
         let connection = Connection::open(path)?;
@@ -299,6 +307,180 @@ impl ContentStore {
     #[cfg(test)]
     fn get_derivation(&self, id: &DerivationId) -> Result<Option<Derivation>, StoreError> {
         read_derivation(&self.connection, id)
+    }
+
+    pub(crate) fn settings(&self, suffix: &str) -> Result<Vec<(String, String)>, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT key, value FROM settings WHERE key LIKE ?1 ORDER BY key")?;
+        let pattern = format!("%{}", escape_like(suffix));
+        let rows = statement.query_map(params![pattern], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut settings = Vec::new();
+        for row in rows {
+            settings.push(row?);
+        }
+        Ok(settings)
+    }
+
+    pub(crate) fn verify(&self) -> Result<ContentVerification, StoreError> {
+        let objects = self.verify_objects()?;
+        let derivations = self.verify_derivations()?;
+        let refs = self.verify_refs()?;
+        let index_entries = self.verify_indexes()?;
+        Ok(ContentVerification {
+            objects,
+            derivations,
+            refs,
+            index_entries,
+        })
+    }
+
+    fn verify_objects(&self) -> Result<usize, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT id, kind, schema, object_json FROM objects ORDER BY id")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            ))
+        })?;
+        let mut count = 0_usize;
+        for row in rows {
+            let (id, kind, schema, bytes) = row?;
+            let id = id.parse::<ObjectId>()?;
+            let object = serde_json::from_slice::<StoredObject>(&bytes).map_err(|error| {
+                StoreError::Corrupt(format!("object {id} is not valid JSON: {error}"))
+            })?;
+            let canonical = canonical_bytes(&object)?;
+            if bytes != canonical {
+                return Err(StoreError::Corrupt(format!(
+                    "object {id} is not canonically encoded"
+                )));
+            }
+            if object.id()? != id {
+                return Err(StoreError::Corrupt(format!(
+                    "object {id} has the wrong hash"
+                )));
+            }
+            if object.kind != kind || object.schema != schema {
+                return Err(StoreError::Corrupt(format!(
+                    "object {id} columns disagree with its encoded value"
+                )));
+            }
+            for link in &object.links {
+                if !row_exists(&self.connection, "objects", "id", link.as_str())? {
+                    return Err(StoreError::Corrupt(format!(
+                        "object {id} links to missing object {link}"
+                    )));
+                }
+            }
+            count = count.saturating_add(1);
+        }
+        Ok(count)
+    }
+
+    fn verify_derivations(&self) -> Result<usize, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, producer, output_id, derivation_json FROM derivations ORDER BY id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            ))
+        })?;
+        let mut count = 0_usize;
+        for row in rows {
+            let (id, producer, output, bytes) = row?;
+            let id = id.parse::<DerivationId>()?;
+            let derivation = serde_json::from_slice::<Derivation>(&bytes).map_err(|error| {
+                StoreError::Corrupt(format!("derivation {id} is not valid JSON: {error}"))
+            })?;
+            if bytes != canonical_bytes(&derivation)? || derivation.id()? != id {
+                return Err(StoreError::Corrupt(format!(
+                    "derivation {id} is not canonically addressed"
+                )));
+            }
+            if derivation.producer != producer || derivation.output.as_str() != output {
+                return Err(StoreError::Corrupt(format!(
+                    "derivation {id} columns disagree with its encoded value"
+                )));
+            }
+            if !row_exists(
+                &self.connection,
+                "objects",
+                "id",
+                derivation.output.as_str(),
+            )? {
+                return Err(StoreError::Corrupt(format!(
+                    "derivation {id} has missing output {}",
+                    derivation.output
+                )));
+            }
+            let inputs = derivation_inputs(&self.connection, &id)?;
+            if inputs != derivation.inputs {
+                return Err(StoreError::Corrupt(format!(
+                    "derivation {id} input index disagrees with its encoded value"
+                )));
+            }
+            for input in &inputs {
+                if !row_exists(&self.connection, "objects", "id", input.as_str())? {
+                    return Err(StoreError::Corrupt(format!(
+                        "derivation {id} has missing input {input}"
+                    )));
+                }
+            }
+            count = count.saturating_add(1);
+        }
+        Ok(count)
+    }
+
+    fn verify_refs(&self) -> Result<usize, StoreError> {
+        verify_object_targets(&self.connection, "refs", "name", "object_id")
+    }
+
+    fn verify_indexes(&self) -> Result<usize, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT namespace, position, object_id FROM object_indexes ORDER BY namespace, position",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut namespace = String::new();
+        let mut expected = 0_i64;
+        let mut count = 0_usize;
+        for row in rows {
+            let (seen_namespace, position, id) = row?;
+            if seen_namespace != namespace {
+                namespace = seen_namespace;
+                expected = 0;
+            }
+            if position != expected {
+                return Err(StoreError::Corrupt(format!(
+                    "index {namespace} has position {position}, expected {expected}"
+                )));
+            }
+            let id = id.parse::<ObjectId>()?;
+            if !row_exists(&self.connection, "objects", "id", id.as_str())? {
+                return Err(StoreError::Corrupt(format!(
+                    "index {namespace} points to missing object {id}"
+                )));
+            }
+            expected = expected.saturating_add(1);
+            count = count.saturating_add(1);
+        }
+        Ok(count)
     }
 
     pub(crate) fn refs(&self, prefix: &str) -> Result<Vec<(String, ObjectId)>, StoreError> {
@@ -462,6 +644,21 @@ impl StoreTransaction<'_> {
         Ok(())
     }
 
+    pub(crate) fn replace_index(
+        &self,
+        namespace: &str,
+        ids: &[ObjectId],
+    ) -> Result<(), StoreError> {
+        self.transaction.execute(
+            "DELETE FROM object_indexes WHERE namespace = ?1",
+            params![namespace],
+        )?;
+        for (position, id) in ids.iter().enumerate() {
+            self.append_index(namespace, position, id)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_setting(&self, key: &str, value: &str) -> Result<(), StoreError> {
         self.transaction.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
@@ -586,6 +783,57 @@ fn read_derivation(
     Ok(Some(derivation))
 }
 
+fn derivation_inputs(
+    connection: &Connection,
+    id: &DerivationId,
+) -> Result<Vec<ObjectId>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT input_id FROM derivation_inputs WHERE derivation_id = ?1 ORDER BY position",
+    )?;
+    let rows = statement.query_map(params![id.as_str()], |row| row.get::<_, String>(0))?;
+    let mut inputs = Vec::new();
+    for input in rows {
+        inputs.push(input?.parse()?);
+    }
+    Ok(inputs)
+}
+
+fn row_exists(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    value: &str,
+) -> Result<bool, StoreError> {
+    let query = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {column} = ?1)");
+    let exists = connection.query_row(&query, params![value], |row| row.get::<_, i64>(0))?;
+    Ok(exists != 0)
+}
+
+fn verify_object_targets(
+    connection: &Connection,
+    table: &str,
+    identity: &str,
+    target: &str,
+) -> Result<usize, StoreError> {
+    let query = format!("SELECT {identity}, {target} FROM {table} ORDER BY {identity}");
+    let mut statement = connection.prepare(&query)?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut count = 0_usize;
+    for row in rows {
+        let (identity, target) = row?;
+        let target = target.parse::<ObjectId>()?;
+        if !row_exists(connection, "objects", "id", target.as_str())? {
+            return Err(StoreError::Corrupt(format!(
+                "{table} entry {identity} points to missing object {target}"
+            )));
+        }
+        count = count.saturating_add(1);
+    }
+    Ok(count)
+}
+
 fn canonical_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
     let value = serde_json::to_value(value).map_err(encode_error)?;
     let mut bytes = Vec::new();
@@ -663,6 +911,8 @@ mod tests {
 
     #[test]
     fn canonical_object_identity_is_order_invariant_and_domain_separated() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../spec/vectors/cas-v1.json")).unwrap();
         let left = StoredObject::new_cbor(
             "example",
             "ansi.example.v1",
@@ -680,7 +930,7 @@ mod tests {
         assert_eq!(left.id().unwrap(), right.id().unwrap());
         assert_eq!(
             left.id().unwrap().as_str(),
-            "b3:ef6b778322182f99c7e8742fc2b86f0f584d78e7360c7d40ee43adc79ac1f9eb"
+            vectors["objects"][0]["id"].as_str().unwrap()
         );
         let derivation = Derivation::new(
             "example",
@@ -695,8 +945,30 @@ mod tests {
         );
         assert_eq!(
             derivation.id().unwrap().as_str(),
-            "b3:c080de798fae1956ad94a88e442ae4429109c14b65538cba30ae9176badd33ad"
+            vectors["derivations"][0]["id"].as_str().unwrap()
         );
+    }
+
+    #[test]
+    fn verification_rejects_dangling_links() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = ContentStore::open(&root.path().join("store.sqlite")).unwrap();
+        let missing = "b3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .parse()
+            .unwrap();
+        let object = StoredObject::new_cbor(
+            "example",
+            "ansi.example.v1",
+            &json!({"text": "hello"}),
+            vec![missing],
+        )
+        .unwrap();
+        let transaction = store.transaction().unwrap();
+        transaction.put_object(&object).unwrap();
+        transaction.commit().unwrap();
+
+        let error = store.verify().unwrap_err();
+        assert!(error.to_string().contains("links to missing object"));
     }
 
     #[test]

@@ -439,6 +439,12 @@ impl ProviderRequest {
     pub fn payload_hash(&self) -> &str {
         &self.payload_hash
     }
+
+    /// Returns whether the stored payload hash matches the exact JSON payload.
+    #[must_use]
+    pub fn has_valid_payload_hash(&self) -> bool {
+        self.payload_hash == provider_payload_hash(&self.payload)
+    }
 }
 
 fn provider_payload_hash(payload: &serde_json::Value) -> String {
