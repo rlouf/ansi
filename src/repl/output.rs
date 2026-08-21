@@ -537,25 +537,22 @@ pub(crate) fn command_preview(command: &str, width: usize) -> String {
         return prefix_with_suffix(&first_line, &suffix, width);
     }
 
-    let character_count = character_count(command);
     let command = display_command_line(command);
     if command.width() <= width {
         return command;
     }
-    let metadata = format!(" · {character_count} characters");
     let marker = " … ";
-    let reserved = metadata.width().saturating_add(marker.width());
-    if reserved >= width {
-        return take_prefix(&format!("…{metadata}"), width);
+    if marker.width() >= width {
+        return take_prefix("…", width);
     }
-    let content_width = width - reserved;
+    let content_width = width - marker.width();
     let tail_width = content_width / 3;
     let head_width = content_width - tail_width;
     let head = take_prefix(&command, head_width);
     let head = head.trim_end();
     let tail = take_suffix(&command, tail_width);
     let tail = tail.trim_start();
-    format!("{head}{marker}{tail}{metadata}")
+    format!("{head}{marker}{tail}")
 }
 
 fn display_command_line(command: &str) -> String {
@@ -568,14 +565,6 @@ fn display_command_line(command: &str) -> String {
         }
     }
     displayed
-}
-
-fn character_count(text: &str) -> usize {
-    let mut count = 0;
-    for _character in text.chars() {
-        count += 1;
-    }
-    count
 }
 
 fn prefix_with_suffix(text: &str, suffix: &str, width: usize) -> String {
@@ -641,8 +630,8 @@ mod tests {
 
         assert!(preview.width() <= 60);
         assert!(preview.starts_with("cargo test"));
-        assert!(preview.contains("nocapture"));
-        assert!(preview.ends_with("87 characters"));
+        assert!(preview.ends_with("--nocapture"));
+        assert!(!preview.contains("characters"));
         assert!(!preview.contains("--package ansi"));
     }
 
@@ -664,6 +653,9 @@ mod tests {
         let preview = command_preview(command, 32);
 
         assert!(preview.width() <= 32);
-        assert!(preview.ends_with("29 characters"));
+        assert!(preview.starts_with("printf"));
+        assert!(preview.contains('…'));
+        assert!(preview.contains('界'));
+        assert!(preview.ends_with('\''));
     }
 }

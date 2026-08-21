@@ -187,7 +187,8 @@ fn long_shell_commands_fit_the_rendering_width() {
     assert!(rendered.width() <= 120);
     assert!(rendered.contains("cargo test"));
     assert!(rendered.contains("--nocapture"));
-    assert!(rendered.ends_with(&format!("{} characters", command.len())));
+    assert!(rendered.ends_with("--nocapture"));
+    assert!(!rendered.contains("characters"));
     assert!(!rendered.contains(&command));
 }
 
