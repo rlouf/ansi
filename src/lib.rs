@@ -9,7 +9,7 @@ pub mod provider;
 pub mod repl;
 pub mod runtime;
 pub mod semantic;
-mod storage;
+mod store;
 pub mod surface;
 pub mod world;
 

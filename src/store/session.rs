@@ -14,13 +14,15 @@ use crate::runtime::session::SessionEvent;
 use crate::runtime::trajectory::TurnTrace;
 use crate::semantic::domain::ActionDomain;
 use crate::semantic::refs::WorkspaceRevision;
-use crate::storage::{
+use crate::store::content::{
     ContentStore, Derivation, ObjectId, StoreError, StoreTransaction, StoredObject,
 };
 use crate::surface::compiler::SchemaConstraintMode;
 
-use super::ReplOutput;
-use super::backend::{ReplBackendError, ReplLogEntry, SessionEventId, SessionInput, SessionLog};
+use crate::repl::ReplOutput;
+use crate::repl::backend::{
+    ReplBackendError, ReplLogEntry, SessionEventId, SessionInput, SessionLog,
+};
 
 const FORMAT_VERSION: &str = "1";
 const FORMAT_SETTING: &str = "ansi.session_store.version";
@@ -36,7 +38,7 @@ const EVENT_SCHEMA: &str = "ansi.session_event.v1";
 const JOURNAL_EVENT_KIND: &str = "ansi.agent_session_event";
 const JOURNAL_EVENT_SCHEMA: &str = "ansi.agent_session_event.v1";
 
-pub(super) struct ContentSessionStore {
+pub(crate) struct ContentSessionStore {
     store: ContentStore,
     root: ObjectId,
     event_ids: Vec<ObjectId>,
@@ -125,7 +127,7 @@ struct JournalEventArtifacts {
 }
 
 impl ContentSessionStore {
-    pub(super) fn open(path: &Path) -> Result<(Self, SessionLog), ReplBackendError> {
+    pub(crate) fn open(path: &Path) -> Result<(Self, SessionLog), ReplBackendError> {
         let mut store = ContentStore::open(path).map_err(session_store_error)?;
         let version = store.setting(FORMAT_SETTING).map_err(session_store_error)?;
         let root = match version.as_deref() {
@@ -178,7 +180,7 @@ impl ContentSessionStore {
         ))
     }
 
-    pub(super) fn persist(
+    pub(crate) fn persist(
         &mut self,
         log: &SessionLog,
         system_prompt: &str,

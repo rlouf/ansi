@@ -28,7 +28,7 @@ Currently a turn is represented simultaneously as:
 - stored manifests
 - rendered `ReplOutput`
 
-That duplication is visible in `src/runtime/agent.rs`, `src/runtime/trajectory.rs`, and `src/repl/backend.rs`.
+That duplication was visible in `src/runtime/agent.rs`, `src/runtime/trajectory.rs`, and the old persistence layer.
 
 One immutable `SessionEvent` stream is now the source of truth for orchestration: what happened, in what order, and how the session state changed. Conversation, knowledge, trajectory, history, context preview, JSON output, and UI rendering are projections derived from it.
 
@@ -207,5 +207,6 @@ Most importantly, I would not weaken the semantic boundary to simplify the code.
 - [x] Replace the dual synchronous model interface with one asynchronous event stream and cancellation token.
 - [x] Move CLI composition out of the library root and make REPL, one-shot, human, and JSONL frontends thin event consumers.
 - [x] Remove legacy aliases, snapshot/delta persistence, and CBOR import paths.
+- [x] Move content-addressed objects and session-journal persistence into `src/store/`.
 - [x] Preserve exact context replay, branch restoration, and Unix CLI behavior.
 - [x] Complete formatting, unit, integration, documentation, clippy, and replay-equivalence checks.

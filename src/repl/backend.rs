@@ -26,11 +26,11 @@ use crate::semantic::action::{Action, Bash, WriteTarget};
 use crate::semantic::observation::{CommandFinished, Observation};
 use crate::semantic::refs::FileRef;
 
-use super::session_store::ContentSessionStore;
 use super::{
     ActivityKind, CommandOutcome, CommandResult, MagicCommand, ReplActivity, ReplInput, ReplOutput,
     UserShellCommand,
 };
+use crate::store::session::ContentSessionStore;
 
 /// Reports whether the host should continue reading prompts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,10 +114,10 @@ pub trait ReplBackend {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(super) struct SessionEventId(pub(super) u64);
+pub(crate) struct SessionEventId(pub(crate) u64);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum SessionInput {
+pub(crate) enum SessionInput {
     Text(String),
     Shell(UserShellCommand),
     Diff,
@@ -140,20 +140,20 @@ impl SessionInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct ReplLogEntry {
-    pub(super) id: SessionEventId,
-    pub(super) parent: Option<SessionEventId>,
-    pub(super) turn: Option<u64>,
-    pub(super) input: SessionInput,
-    pub(super) output: Vec<ReplOutput>,
-    pub(super) agent_events: Vec<SessionEvent>,
+pub(crate) struct ReplLogEntry {
+    pub(crate) id: SessionEventId,
+    pub(crate) parent: Option<SessionEventId>,
+    pub(crate) turn: Option<u64>,
+    pub(crate) input: SessionInput,
+    pub(crate) output: Vec<ReplOutput>,
+    pub(crate) agent_events: Vec<SessionEvent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct SessionLog {
-    pub(super) events: Vec<ReplLogEntry>,
-    pub(super) branches: BTreeMap<String, Option<SessionEventId>>,
-    pub(super) active_branch: String,
+pub(crate) struct SessionLog {
+    pub(crate) events: Vec<ReplLogEntry>,
+    pub(crate) branches: BTreeMap<String, Option<SessionEventId>>,
+    pub(crate) active_branch: String,
 }
 
 impl SessionLog {
@@ -246,7 +246,7 @@ impl SessionLog {
         None
     }
 
-    pub(super) fn validate(&self) -> Result<(), ReplBackendError> {
+    pub(crate) fn validate(&self) -> Result<(), ReplBackendError> {
         if self.active_branch.trim().is_empty() || !self.branches.contains_key(&self.active_branch)
         {
             return Err(session_error("session log has no valid active branch"));

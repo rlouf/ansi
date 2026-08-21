@@ -322,13 +322,14 @@ repositories.
 
 ```text
 src/frontends/         CLI composition and human, raw, and JSONL consumers
-src/repl/              terminal interaction and canonical session backend
+src/repl/              terminal interaction and interactive runtime backend
 src/semantic/          canonical actions, observations, knowledge, domains
 src/world/             world interface and filesystem implementation
 src/surface/           profiles, presentations, lowering, compiler boundary
 src/runtime/           session events, projections, harness, and effect runner
 src/provider/          conversation protocol and OpenAI-compatible adapter
 src/capability/        capability definitions and extension execution
+src/store/             content-addressed objects and session journals
 ```
 
 ## Development
