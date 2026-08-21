@@ -88,6 +88,15 @@ pub enum MagicCommand {
     Switch(String),
     /// Displays the current model context.
     Context,
+    /// Displays the latest request or the latest attempt for one turn.
+    Request(Option<u64>),
+    /// Compares the latest requests for two turns.
+    RequestDiff {
+        /// Selects the earlier turn.
+        before: u64,
+        /// Selects the later turn.
+        after: u64,
+    },
     /// Displays the current workspace diff.
     Diff,
     /// Requests that the REPL detach or quit.
@@ -200,12 +209,43 @@ fn parse_magic(command: &str) -> Result<MagicCommand, ParseReplInputError> {
         "sessions" => no_arguments(name, &arguments, MagicCommand::Sessions),
         "switch" => session_argument(name, &arguments),
         "context" => no_arguments(name, &arguments, MagicCommand::Context),
+        "request" => request_arguments(&arguments),
         "diff" => no_arguments(name, &arguments, MagicCommand::Diff),
         "quit" => no_arguments(name, &arguments, MagicCommand::Quit),
         unknown => Err(ParseReplInputError::new(format!(
             "unknown magic command `%{unknown}`"
         ))),
     }
+}
+
+fn request_arguments(arguments: &[&str]) -> Result<MagicCommand, ParseReplInputError> {
+    if arguments.is_empty() {
+        return Ok(MagicCommand::Request(None));
+    }
+    if let [turn] = arguments {
+        let Ok(turn) = turn.parse::<u64>() else {
+            return Err(ParseReplInputError::new(format!(
+                "invalid turn number `{turn}` for `%request`"
+            )));
+        };
+        return Ok(MagicCommand::Request(Some(turn)));
+    }
+    if let ["diff", before, after] = arguments {
+        let Ok(before) = before.parse::<u64>() else {
+            return Err(ParseReplInputError::new(format!(
+                "invalid turn number `{before}` for `%request diff`"
+            )));
+        };
+        let Ok(after) = after.parse::<u64>() else {
+            return Err(ParseReplInputError::new(format!(
+                "invalid turn number `{after}` for `%request diff`"
+            )));
+        };
+        return Ok(MagicCommand::RequestDiff { before, after });
+    }
+    Err(ParseReplInputError::new(
+        "`%request` accepts no arguments, one turn, or `diff BEFORE AFTER`",
+    ))
 }
 
 fn no_arguments(

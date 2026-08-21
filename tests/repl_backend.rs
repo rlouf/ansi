@@ -568,6 +568,56 @@ fn context_renders_the_next_provider_request_prefix() {
 }
 
 #[test]
+fn request_commands_inspect_and_compare_dispatched_payloads() {
+    let root = TempDir::new().unwrap();
+    let model = ScriptedModel::new(vec![
+        AssistantMessage::text("first answer"),
+        AssistantMessage::text("second answer"),
+    ]);
+    let mut backend = backend(&root, model);
+    backend
+        .submit(ReplInput::Text("first prompt".to_owned()), &mut |_event| {})
+        .unwrap();
+    backend
+        .submit(
+            ReplInput::Text("second prompt".to_owned()),
+            &mut |_event| {},
+        )
+        .unwrap();
+
+    let mut output = Vec::new();
+    backend
+        .submit(
+            ReplInput::Magic(MagicCommand::Request(Some(1))),
+            &mut |event| output.push(event),
+        )
+        .unwrap();
+    let [ReplOutput::Notice(request)] = output.as_slice() else {
+        panic!("request should render one notice");
+    };
+    assert!(request.contains("turn: 1"));
+    assert!(request.contains("payload hash: b3:"));
+    assert!(request.contains("first prompt"));
+
+    output.clear();
+    backend
+        .submit(
+            ReplInput::Magic(MagicCommand::RequestDiff {
+                before: 1,
+                after: 2,
+            }),
+            &mut |event| output.push(event),
+        )
+        .unwrap();
+    let [ReplOutput::Notice(diff)] = output.as_slice() else {
+        panic!("request diff should render one notice");
+    };
+    assert!(diff.contains("model request diff: turn 1 -> turn 2"));
+    assert!(diff.contains("conversation: changed"));
+    assert!(diff.contains("provider payload: changed"));
+}
+
+#[test]
 fn fork_and_switch_restore_named_conversation_branches() {
     let root = TempDir::new().unwrap();
     let initial = agent(
@@ -863,6 +913,36 @@ fn sqlite_session_store_deduplicates_components_and_records_prompt_provenance() 
     assert_eq!(responses, 2);
     assert!(journal_events > 0);
     assert_eq!(session_events, 2);
+}
+
+#[test]
+fn sqlite_session_store_records_failed_provider_invocations() {
+    let root = TempDir::new().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let store = root.path().join("state/sessions.sqlite");
+    let initial = agent(&workspace, ScriptedModel::new(Vec::new()));
+    let mut backend = AnsiAgentBackend::new(initial, ModelStepBudget::Unlimited)
+        .with_session_store(&store)
+        .unwrap();
+
+    assert!(
+        backend
+            .submit(ReplInput::Text("fail".to_owned()), &mut |_event| {})
+            .is_err()
+    );
+    drop(backend);
+
+    let connection = Connection::open(store).unwrap();
+    assert_eq!(object_kind_count(&connection, "ansi.model_invocation"), 3);
+    assert_eq!(
+        object_kind_count(&connection, "ansi.model_invocation_failure"),
+        3
+    );
+    assert_eq!(
+        object_kind_count(&connection, "ansi.provider_request_payload"),
+        1
+    );
 }
 
 #[test]

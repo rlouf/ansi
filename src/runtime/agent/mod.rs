@@ -754,6 +754,18 @@ where
         self.session.projection().trajectory()
     }
 
+    /// Returns exact model invocations in provider-dispatch order.
+    #[must_use]
+    pub fn model_invocations(&self) -> &[ModelInvocation] {
+        self.session.projection().invocations()
+    }
+
+    /// Returns prepared invocations that did not yield accepted responses.
+    #[must_use]
+    pub fn model_invocation_failures(&self) -> &[ModelInvocationFailure] {
+        self.session.projection().invocation_failures()
+    }
+
     /// Returns explicit user actions recorded outside model generation.
     #[must_use]
     pub fn user_actions(&self) -> &[UserActionTrace] {

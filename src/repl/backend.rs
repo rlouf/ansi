@@ -518,7 +518,7 @@ where
     ) -> Result<BackendAction, ReplBackendError> {
         match command {
             MagicCommand::Help => emit(ReplOutput::Notice(
-                "!command (interactive) · !!command (captured) · ! (subshell)\n%help %history %show N %output N %fork N %sessions %switch NAME_OR_ID %context %diff %quit".to_owned(),
+                "!command (interactive) · !!command (captured) · ! (subshell)\n%help %history %show N %output N %fork N %sessions %switch NAME_OR_ID %context %request [N] %request diff A B %diff %quit".to_owned(),
             )),
             MagicCommand::History => {
                 let history = self.render_history();
@@ -535,6 +535,10 @@ where
                     emit(ReplOutput::Notice(context));
                 }
             }
+            MagicCommand::Request(turn) => self.request(turn, emit)?,
+            MagicCommand::RequestDiff { before, after } => {
+                self.request_diff(before, after, emit)?;
+            }
             MagicCommand::Diff => return self.diff(emit),
             MagicCommand::Quit => return Ok(BackendAction::Quit),
             MagicCommand::Fork(number) => return self.fork(number, emit),
@@ -545,6 +549,74 @@ where
             MagicCommand::Switch(session) => return self.switch(session, emit),
         }
         Ok(BackendAction::Continue)
+    }
+
+    fn request(
+        &self,
+        turn: Option<u64>,
+        emit: &mut dyn FnMut(ReplOutput),
+    ) -> Result<(), ReplBackendError> {
+        let invocation = match turn {
+            Some(turn) => {
+                let mut selected = None;
+                for invocation in self.agent.model_invocations().iter().rev() {
+                    if invocation.turn == turn as usize {
+                        selected = Some(invocation);
+                        break;
+                    }
+                }
+                selected
+            }
+            None => self.agent.model_invocations().last(),
+        };
+        let Some(invocation) = invocation else {
+            let message = match turn {
+                Some(turn) => format!("turn {turn} has no model request"),
+                None => "no model request has been sent".to_owned(),
+            };
+            emit(ReplOutput::Error(message));
+            return Ok(());
+        };
+        let rendered = render_request(invocation)?;
+        if !page_text(&rendered)? {
+            emit(ReplOutput::Notice(rendered));
+        }
+        Ok(())
+    }
+
+    fn request_diff(
+        &self,
+        before: u64,
+        after: u64,
+        emit: &mut dyn FnMut(ReplOutput),
+    ) -> Result<(), ReplBackendError> {
+        let mut before_invocation = None;
+        let mut after_invocation = None;
+        for invocation in self.agent.model_invocations().iter().rev() {
+            if before_invocation.is_none() && invocation.turn == before as usize {
+                before_invocation = Some(invocation);
+            }
+            if after_invocation.is_none() && invocation.turn == after as usize {
+                after_invocation = Some(invocation);
+            }
+        }
+        let Some(before_invocation) = before_invocation else {
+            emit(ReplOutput::Error(format!(
+                "turn {before} has no model request"
+            )));
+            return Ok(());
+        };
+        let Some(after_invocation) = after_invocation else {
+            emit(ReplOutput::Error(format!(
+                "turn {after} has no model request"
+            )));
+            return Ok(());
+        };
+        let rendered = render_request_diff(before_invocation, after_invocation)?;
+        if !page_text(&rendered)? {
+            emit(ReplOutput::Notice(rendered));
+        }
+        Ok(())
     }
 
     fn render_history(&self) -> String {

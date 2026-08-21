@@ -95,9 +95,11 @@ child shell. Open `!` when a sequence needs persistent shell-local state.
 
 `%help` lists the available commands. `%history` and `%show` inspect numbered
 events, `%output N` displays complete captured command output for turn `N`,
-`%context` prints the complete next provider-request prefix, `%diff` inspects
-the worktree without consuming a turn, and `%fork`, `%sessions`, and `%switch`
-manage context branches. Ctrl-C requests cancellation of streamed model output;
+`%context` prints the complete next provider-request prefix. `%request` shows
+the latest exact dispatched request, `%request N` selects a turn, and
+`%request diff A B` compares request components. `%diff` inspects the worktree
+without consuming a turn, and `%fork`, `%sessions`, and `%switch` manage
+context branches. Ctrl-C requests cancellation of streamed model output;
 Ctrl-D or `%quit` exits.
 
 `%diff` is still appended to the canonical event graph; it is simply an

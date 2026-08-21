@@ -45,6 +45,15 @@ fn parses_text_shell_and_magic_commands() {
             MagicCommand::Switch("experiment".into()),
         ),
         ("%context", MagicCommand::Context),
+        ("%request", MagicCommand::Request(None)),
+        ("%request 4", MagicCommand::Request(Some(4))),
+        (
+            "%request diff 2 4",
+            MagicCommand::RequestDiff {
+                before: 2,
+                after: 4,
+            },
+        ),
         ("%diff", MagicCommand::Diff),
         ("%quit", MagicCommand::Quit),
     ];
@@ -73,6 +82,11 @@ fn rejects_malformed_commands_and_arguments() {
         ("%show 1 2", "`%show` requires one turn number"),
         ("%output", "`%output` requires one turn number"),
         ("%fork nope", "invalid turn number `nope` for `%fork`"),
+        (
+            "%request diff 1",
+            "`%request` accepts no arguments, one turn, or `diff BEFORE AFTER`",
+        ),
+        ("%request nope", "invalid turn number `nope` for `%request`"),
         ("%switch", "`%switch` requires one session name or ID"),
         (
             "%switch one two",

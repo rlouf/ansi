@@ -193,6 +193,7 @@ struct JournalEventArtifacts {
     id: ObjectId,
     message: Option<ObjectId>,
     turn: Option<TurnArtifacts>,
+    invocation: Option<(InvocationId, ObjectId)>,
 }
 
 impl ContentSessionStore {
@@ -488,13 +489,28 @@ impl ContentSessionStore {
             links.push(input.clone());
             links.extend(outputs.iter().cloned());
             let mut journal = Vec::new();
+            let mut invocations = BTreeMap::new();
             for event in &event.agent_events {
                 let artifacts = put_journal_event(&transaction, event)?;
+                if let Some((invocation_id, object_id)) = &artifacts.invocation {
+                    invocations.insert(invocation_id.clone(), object_id.clone());
+                }
                 if let Some(message) = &artifacts.message {
                     conversation.push(message.clone());
                 }
                 if let Some(turn) = &artifacts.turn {
-                    put_prompt_provenance(&transaction, system_prompt, &conversation, turn)?;
+                    let Some(invocation) = invocations.get(&turn.trace.invocation_id) else {
+                        return Err(session_error(
+                            "completed turn has no prepared model invocation",
+                        ));
+                    };
+                    put_prompt_provenance(
+                        &transaction,
+                        system_prompt,
+                        &conversation,
+                        turn,
+                        invocation,
+                    )?;
                 }
                 links.push(artifacts.id.clone());
                 journal.push(artifacts.id);
@@ -1131,14 +1147,15 @@ fn put_journal_event(
     transaction: &StoreTransaction<'_>,
     event: &SessionEvent,
 ) -> Result<JournalEventArtifacts, ReplBackendError> {
-    let (manifest, links, message, turn) = match event {
+    let (manifest, links, message, turn, invocation) = match event {
         SessionEvent::ModelInvocationPrepared(invocation) => {
             let id = put_model_invocation(transaction, invocation)?;
             (
                 JournalEventManifest::ModelInvocationPrepared(id.clone()),
-                vec![id],
+                vec![id.clone()],
                 None,
                 None,
+                Some((invocation.id().clone(), id.clone())),
             )
         }
         SessionEvent::ModelInvocationFailed(failure) => {
@@ -1152,6 +1169,7 @@ fn put_journal_event(
             (
                 JournalEventManifest::ModelInvocationFailed(id.clone()),
                 vec![id],
+                None,
                 None,
                 None,
             )
@@ -1169,6 +1187,7 @@ fn put_journal_event(
                 vec![id.clone()],
                 Some(id),
                 None,
+                None,
             )
         }
         SessionEvent::KnowledgeObserved(observation) => {
@@ -1182,6 +1201,7 @@ fn put_journal_event(
             (
                 JournalEventManifest::KnowledgeObserved(id.clone()),
                 vec![id],
+                None,
                 None,
                 None,
             )
@@ -1199,6 +1219,7 @@ fn put_journal_event(
                 vec![id],
                 None,
                 None,
+                None,
             )
         }
         SessionEvent::TurnRecorded(trace) => {
@@ -1208,6 +1229,7 @@ fn put_journal_event(
                 vec![artifacts.id.clone()],
                 None,
                 Some(artifacts),
+                None,
             )
         }
         SessionEvent::UserActionRecorded(action) => {
@@ -1220,6 +1242,7 @@ fn put_journal_event(
                 vec![id],
                 None,
                 None,
+                None,
             )
         }
         SessionEvent::TurnStarted(turn) => (
@@ -1227,10 +1250,12 @@ fn put_journal_event(
             Vec::new(),
             None,
             None,
+            None,
         ),
         SessionEvent::StateChanged(state) => (
             JournalEventManifest::StateChanged(*state),
             Vec::new(),
+            None,
             None,
             None,
         ),
@@ -1242,7 +1267,12 @@ fn put_journal_event(
         &manifest,
         links,
     )?;
-    Ok(JournalEventArtifacts { id, message, turn })
+    Ok(JournalEventArtifacts {
+        id,
+        message,
+        turn,
+        invocation,
+    })
 }
 
 fn get_journal_events(
@@ -1636,6 +1666,7 @@ fn put_prompt_provenance(
     system_prompt: &str,
     conversation: &[ObjectId],
     turn: &TurnArtifacts,
+    invocation: &ObjectId,
 ) -> Result<(), ReplBackendError> {
     let system = put_typed(
         transaction,
@@ -1703,7 +1734,7 @@ fn put_prompt_provenance(
         transaction,
         "ModelResponse:v1",
         response.clone(),
-        vec![prompt],
+        vec![prompt, invocation.clone()],
         &json!({
             "usage": turn.trace.usage,
             "timing": turn.trace.timing,
