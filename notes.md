@@ -194,7 +194,7 @@ Most importantly, I would not weaken the semantic boundary to simplify the code.
 
 - [x] Record the target architecture and the model-context addressing invariant.
 - [x] Add characterization tests for replay, provider-state identity, branching, provenance, corruption, and executor safety.
-- [ ] Introduce one durable session-event vocabulary and pure state projections.
+- [x] Introduce one durable session-event vocabulary and pure state projections.
 - [ ] Make conversation, knowledge, trajectory, and history projections of session events.
 - [x] Address exact system prompts, messages, rendered results, tool definitions, provider state, and request options.
 - [x] Address the ordered model-request manifest and record request/response derivations.
