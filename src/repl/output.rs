@@ -261,8 +261,8 @@ impl<W: Write> ReplRenderer<W> {
         self.clear_activity()?;
         let output_kind = match output {
             ReplOutput::AssistantText(_) | ReplOutput::AssistantDelta(_) => OutputKind::Assistant,
-            ReplOutput::ShellCommand(_)
-            | ReplOutput::CommandOutput(_)
+            ReplOutput::ShellCommand(_) => OutputKind::ShellCommand,
+            ReplOutput::CommandOutput(_)
             | ReplOutput::CommandResult(_)
             | ReplOutput::FileEdited(_)
             | ReplOutput::Status(_)
@@ -401,14 +401,20 @@ impl<W: Write> ReplRenderer<W> {
             self.output_started = true;
         } else if !replaces_activity {
             match (self.output_kind, output_kind) {
-                (Some(OutputKind::Action), OutputKind::Assistant)
+                (None, OutputKind::ShellCommand)
+                | (Some(OutputKind::Action), OutputKind::ShellCommand)
+                | (Some(OutputKind::Assistant), OutputKind::ShellCommand)
+                | (Some(OutputKind::ShellCommand), OutputKind::ShellCommand)
+                | (Some(OutputKind::Action), OutputKind::Assistant)
+                | (Some(OutputKind::ShellCommand), OutputKind::Assistant)
                 | (Some(OutputKind::Assistant), OutputKind::Action) => {
                     self.writer.write_all(b"\n")?;
                 }
                 (None, OutputKind::Action)
                 | (None, OutputKind::Assistant)
                 | (Some(OutputKind::Action), OutputKind::Action)
-                | (Some(OutputKind::Assistant), OutputKind::Assistant) => {}
+                | (Some(OutputKind::Assistant), OutputKind::Assistant)
+                | (Some(OutputKind::ShellCommand), OutputKind::Action) => {}
             }
         }
         self.output_kind = Some(output_kind);
@@ -423,13 +429,15 @@ impl<W: Write> ReplRenderer<W> {
         }
         match (kind, self.output_kind) {
             (ActivityKind::Thinking { attempt: _ }, Some(OutputKind::Action))
-            | (ActivityKind::Thinking { attempt: _ }, Some(OutputKind::Assistant)) => {
+            | (ActivityKind::Thinking { attempt: _ }, Some(OutputKind::Assistant))
+            | (ActivityKind::Thinking { attempt: _ }, Some(OutputKind::ShellCommand)) => {
                 self.writer.write_all(b"\n")?;
             }
             (ActivityKind::Thinking { attempt: _ }, None)
             | (ActivityKind::Running, None)
             | (ActivityKind::Running, Some(OutputKind::Action))
-            | (ActivityKind::Running, Some(OutputKind::Assistant)) => {}
+            | (ActivityKind::Running, Some(OutputKind::Assistant))
+            | (ActivityKind::Running, Some(OutputKind::ShellCommand)) => {}
         }
         Ok(())
     }
@@ -541,6 +549,7 @@ enum LineKind {
 enum OutputKind {
     Action,
     Assistant,
+    ShellCommand,
 }
 
 pub(crate) fn format_duration(duration_millis: u64) -> String {

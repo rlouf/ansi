@@ -162,6 +162,46 @@ fn streamed_text_keeps_one_continuous_indentation_state() {
 }
 
 #[test]
+fn detailed_shell_commands_start_separate_trace_groups() {
+    let mut renderer = ReplRenderer::new(Vec::new(), 12, OutputStyle::Plain);
+    let result = CommandResult {
+        outcome: CommandOutcome::Succeeded,
+        exit_code: Some(0),
+        duration_millis: 20,
+        captured_lines: 0,
+        capture_truncated: false,
+        excerpt: Vec::new(),
+    };
+    let events = [
+        ReplOutput::Status(String::from("reading src/parser.rs")),
+        ReplOutput::Status(String::from("searching for parse_error")),
+        ReplOutput::ShellCommand(String::from("cargo test parser")),
+        ReplOutput::CommandResult(result),
+        ReplOutput::Status(String::from("editing src/parser.rs")),
+        ReplOutput::ShellCommand(String::from("cargo fmt --check")),
+    ];
+    for event in &events {
+        renderer.render(event).unwrap();
+    }
+
+    let output = String::from_utf8(renderer.into_inner().unwrap()).unwrap();
+    assert_eq!(
+        output,
+        concat!(
+            "\n",
+            "   reading src/parser.rs\n",
+            "   searching for parse_error\n",
+            "\n",
+            "   $ cargo test parser\n",
+            "     succeeded · 20ms\n",
+            "   editing src/parser.rs\n",
+            "\n",
+            "   $ cargo fmt --check\n",
+        )
+    );
+}
+
+#[test]
 fn plain_mode_has_no_ansi_and_tty_mode_styles_tool_activity() {
     let events = [
         ReplOutput::ShellCommand("cargo test".into()),
@@ -321,6 +361,7 @@ fn example_transcript_snapshot() {
             "     error: 2 tests failed\n",
             "   > edited src/parser.rs\n",
             "   > edited tests/parser.rs\n",
+            "\n",
             "   $ cargo test parser\n",
             "     succeeded · 900ms · 18 lines captured\n",
             "     ✓ 18 passed\n",
