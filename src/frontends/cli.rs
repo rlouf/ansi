@@ -28,7 +28,7 @@ use crate::repl::{
     ReplBackendError, ReplEvent, ReplInput, ReplOutput, ReplRenderer, ReplSession, TerminalRepl,
     command_preview,
 };
-use crate::runtime::agent::{CodingAgent, CodingAgentError, CodingStepOutcome};
+use crate::runtime::agent::{CodingAgent, CodingAgentError};
 use crate::runtime::harness::{Harness, HarnessError, HarnessSession, SessionEnvironment};
 use crate::surface::compiler::{
     BaselineSchemaCompiler, DynamicSchemaCompiler, SchemaConstraintMode, StaticSchemaCompiler,
@@ -39,35 +39,22 @@ use crate::surface::compiler::{
     name = "ansi",
     version,
     about = "Interprets interactive or one-shot coding-agent sessions",
-    args_conflicts_with_subcommands = true,
-    subcommand_negates_reqs = true
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
     #[command(flatten)]
-    direct: DirectReplArgs,
+    session: CliSessionArgs,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    Run(RunArgs),
-    Repl(ReplArgs),
     Completions(CompletionArgs),
 }
 
 #[derive(Debug, Args)]
-struct RunArgs {
-    #[arg(long)]
-    task: String,
-    #[command(flatten)]
-    model: ModelArgs,
-    #[arg(long, default_value = "20")]
-    max_turns: NonZeroUsize,
-}
-
-#[derive(Debug, Args)]
-struct ReplArgs {
+struct CliSessionArgs {
     #[arg(value_name = "PROMPT")]
     prompt: Option<String>,
     #[command(flatten)]
@@ -75,13 +62,13 @@ struct ReplArgs {
     #[arg(long, default_value = "20")]
     max_turns: NonZeroUsize,
     #[command(flatten)]
-    persistence: SessionArgs,
+    persistence: PersistenceArgs,
     #[arg(long, help = "Emit newline-delimited structured events")]
     json: bool,
 }
 
 #[derive(Debug, Args)]
-struct SessionArgs {
+struct PersistenceArgs {
     #[arg(
         long,
         value_name = "PATH",
@@ -98,70 +85,12 @@ struct SessionArgs {
 }
 
 #[derive(Debug, Args)]
-struct DirectReplArgs {
-    #[arg(value_name = "PROMPT")]
-    prompt: Option<String>,
-    #[arg(
-        long,
-        value_enum,
-        env = "ANSI_PROVIDER",
-        help = "Model transport; defaults to codex unless OpenAI endpoint flags are supplied"
-    )]
-    provider: Option<ModelProvider>,
-    #[arg(long, env = "ANSI_BASE_URL", help = "Provider API base URL")]
-    base_url: Option<String>,
-    #[arg(
-        long,
-        env = "ANSI_MODEL",
-        help = "Model identifier; Codex defaults to gpt-5.6-sol"
-    )]
-    model: Option<String>,
-    #[arg(long, value_enum)]
-    reasoning_effort: Option<ReasoningEffort>,
-    #[arg(long, value_enum, default_value = "baseline")]
-    constraints: SchemaConstraintMode,
-    #[arg(long, help = "Compiled profile identity; defaults to the ansi default")]
-    profile: Option<String>,
-    #[arg(
-        long,
-        help = "Environment variable containing an OpenAI-compatible token"
-    )]
-    bearer_token_env: Option<String>,
-    #[arg(long, default_value = "20")]
-    max_turns: NonZeroUsize,
-    #[command(flatten)]
-    persistence: SessionArgs,
-    #[arg(long, help = "Emit newline-delimited structured events")]
-    json: bool,
-}
-
-#[derive(Debug, Args)]
 struct CompletionArgs {
     #[arg(value_enum)]
     shell: Shell,
 }
 
-impl DirectReplArgs {
-    fn into_repl(self) -> ReplArgs {
-        ReplArgs {
-            prompt: self.prompt,
-            model: ModelArgs {
-                provider: self.provider,
-                base_url: self.base_url,
-                model: self.model,
-                reasoning_effort: self.reasoning_effort,
-                constraints: self.constraints,
-                profile: self.profile,
-                bearer_token_env: self.bearer_token_env,
-            },
-            max_turns: self.max_turns,
-            persistence: self.persistence,
-            json: self.json,
-        }
-    }
-}
-
-impl SessionArgs {
+impl PersistenceArgs {
     fn resolve(self) -> Result<Option<PathBuf>, CliError> {
         if self.ephemeral {
             return Ok(None);
@@ -389,17 +318,6 @@ impl AgentLaunch {
         }
     }
 
-    fn agent(
-        &self,
-        session: HarnessSession,
-        task: impl Into<String>,
-    ) -> Result<CliAgent, CodingAgentError> {
-        let agent = session
-            .into_agent(self.model(), task)
-            .map_err(CodingAgentError::from)?;
-        Ok(self.configure_agent(agent))
-    }
-
     fn interactive_agent(&self, session: HarnessSession) -> CliAgent {
         let agent = session.into_interactive_agent(self.model());
         self.configure_agent(agent)
@@ -413,7 +331,6 @@ enum CliError {
     CodingAgent(CodingAgentError),
     Harness(HarnessError),
     MissingBearerToken { name: String, message: String },
-    MissingTerminalMessage,
     Io { message: String },
     Usage { message: String },
 }
@@ -535,9 +452,6 @@ impl fmt::Display for CliError {
                     "could not read bearer token from {name}: {message}"
                 )
             }
-            Self::MissingTerminalMessage => {
-                formatter.write_str("terminal assistant turn contained no text")
-            }
             Self::Io { message } => write!(formatter, "terminal I/O failed: {message}"),
             Self::Usage { message } => formatter.write_str(message),
         }
@@ -551,10 +465,7 @@ impl Error for CliError {
             Self::Configuration(error) => Some(error),
             Self::CodingAgent(error) => Some(error),
             Self::Harness(error) => Some(error),
-            Self::MissingBearerToken { .. }
-            | Self::MissingTerminalMessage
-            | Self::Io { .. }
-            | Self::Usage { .. } => None,
+            Self::MissingBearerToken { .. } | Self::Io { .. } | Self::Usage { .. } => None,
         }
     }
 }
@@ -620,20 +531,9 @@ pub fn run_coding_cli_with(harness: Harness) -> ExitCode {
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let default_profile = harness.default_profile().map(str::to_owned);
-    let command = Cli::command()
-        .mut_arg("profile", |argument| {
-            configure_profile_argument(argument, &profile_names, default_profile.as_deref())
-        })
-        .mut_subcommand("run", |command| {
-            command.mut_arg("profile", |argument| {
-                configure_profile_argument(argument, &profile_names, default_profile.as_deref())
-            })
-        })
-        .mut_subcommand("repl", |command| {
-            command.mut_arg("profile", |argument| {
-                configure_profile_argument(argument, &profile_names, default_profile.as_deref())
-            })
-        });
+    let command = Cli::command().mut_arg("profile", |argument| {
+        configure_profile_argument(argument, &profile_names, default_profile.as_deref())
+    });
     let matches = command.get_matches();
     let cli = Cli::from_arg_matches(&matches).expect("clap matches must decode into the CLI");
     let exit_code = match execute(cli, harness) {
@@ -662,8 +562,6 @@ fn configure_profile_argument(
 
 fn execute(cli: Cli, harness: Harness) -> Result<u8, CliError> {
     match cli.command {
-        Some(Command::Run(args)) => run(args, harness),
-        Some(Command::Repl(args)) => repl(args, harness),
         Some(Command::Completions(args)) => {
             let mut command = Cli::command();
             let mut completion = Vec::new();
@@ -677,53 +575,12 @@ fn execute(cli: Cli, harness: Harness) -> Result<u8, CliError> {
             }
             Ok(0)
         }
-        None => repl(cli.direct.into_repl(), harness),
+        None => run_session(cli.session, harness),
     }
 }
 
-fn run(args: RunArgs, harness: Harness) -> Result<u8, CliError> {
-    let RunArgs {
-        task,
-        model,
-        max_turns,
-    } = args;
-    let model = model.resolve()?;
-    let session = harness.session(".", model.profile())?;
-    let mut agent = model.agent(session, task)?;
-
-    for turn in 1..=max_turns.get() {
-        match agent.step()? {
-            CodingStepOutcome::Continue {
-                tool_results,
-                tool_errors,
-            } => {
-                let result_noun = if tool_results == 1 {
-                    "tool result"
-                } else {
-                    "tool results"
-                };
-                let error_noun = if tool_errors == 1 { "error" } else { "errors" };
-                eprintln!("turn {turn}: {tool_results} {result_noun} ({tool_errors} {error_noun})");
-            }
-            CodingStepOutcome::Finished { message_index } => {
-                let Some(response) = agent.assistant_text(message_index) else {
-                    return Err(CliError::MissingTerminalMessage);
-                };
-                println!("{response}");
-                eprintln!("turn {turn}: complete");
-                return Ok(0);
-            }
-        }
-    }
-
-    let turns = max_turns.get();
-    let noun = if turns == 1 { "turn" } else { "turns" };
-    eprintln!("turn limit reached after {turns} {noun}");
-    Ok(2)
-}
-
-fn repl(args: ReplArgs, harness: Harness) -> Result<u8, CliError> {
-    let ReplArgs {
+fn run_session(args: CliSessionArgs, harness: Harness) -> Result<u8, CliError> {
+    let CliSessionArgs {
         prompt,
         model,
         max_turns,

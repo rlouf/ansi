@@ -109,36 +109,6 @@ fn command() -> Command {
     Command::new(env!("CARGO_BIN_EXE_ansi"))
 }
 
-fn assistant_text(content: &str) -> String {
-    json!({
-        "choices": [{
-            "index": 0,
-            "message": {"role": "assistant", "content": content},
-            "finish_reason": "stop"
-        }]
-    })
-    .to_string()
-}
-
-fn tool_call(name: &str, arguments: &str) -> String {
-    json!({
-        "choices": [{
-            "index": 0,
-            "message": {
-                "role": "assistant",
-                "content": null,
-                "tool_calls": [{
-                    "id": "call_1",
-                    "type": "function",
-                    "function": {"name": name, "arguments": arguments}
-                }]
-            },
-            "finish_reason": "tool_calls"
-        }]
-    })
-    .to_string()
-}
-
 fn assistant_stream(content: &str) -> String {
     let chunk = json!({
         "choices": [{
@@ -189,7 +159,7 @@ fn codex_stream(content: &str) -> String {
 }
 
 #[test]
-fn help_exposes_run_and_repl_commands() {
+fn help_exposes_one_session_surface() {
     let output = command().arg("--help").output().unwrap();
     assert!(
         output.status.success(),
@@ -197,8 +167,9 @@ fn help_exposes_run_and_repl_commands() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("run"));
-    assert!(stdout.contains("repl"));
+    assert!(!stdout.contains("  run"));
+    assert!(!stdout.contains("  repl"));
+    assert!(stdout.contains("completions"));
     assert!(stdout.contains("--ephemeral"));
     assert!(stdout.contains("$HOME/.ansi/sessions.sqlite"));
     assert!(!stdout.contains("--repo"));
@@ -214,7 +185,6 @@ fn default_session_store_restores_the_same_workspace() {
         .current_dir(root.path())
         .env("HOME", home.path())
         .args([
-            "repl",
             "first prompt",
             "--base-url",
             server.endpoint(),
@@ -239,7 +209,6 @@ fn default_session_store_restores_the_same_workspace() {
         .current_dir(root.path())
         .env("HOME", home.path())
         .args([
-            "repl",
             "second prompt",
             "--base-url",
             server.endpoint(),
@@ -266,7 +235,6 @@ fn default_session_store_restores_the_same_workspace() {
         .current_dir(other_root.path())
         .env("HOME", home.path())
         .args([
-            "repl",
             "other workspace prompt",
             "--base-url",
             server.endpoint(),
@@ -290,7 +258,7 @@ fn default_session_store_restores_the_same_workspace() {
 #[test]
 fn ephemeral_conflicts_with_an_explicit_session_store() {
     let output = command()
-        .args(["repl", "--ephemeral", "--session-store", "sessions.sqlite"])
+        .args(["--ephemeral", "--session-store", "sessions.sqlite"])
         .output()
         .unwrap();
 
@@ -306,7 +274,6 @@ fn piped_repl_streams_and_emits_only_the_raw_answer() {
     let mut child = command()
         .current_dir(root.path())
         .args([
-            "repl",
             "--ephemeral",
             "--base-url",
             server.endpoint(),
@@ -346,7 +313,6 @@ fn raw_mode_discards_intermediate_assistant_tool_text() {
     let mut child = command()
         .current_dir(root.path())
         .args([
-            "repl",
             "--ephemeral",
             "--base-url",
             server.endpoint(),
@@ -382,7 +348,6 @@ fn piped_repl_treats_all_stdin_as_one_prompt() {
     let mut child = command()
         .current_dir(root.path())
         .args([
-            "repl",
             "--ephemeral",
             "--base-url",
             server.endpoint(),
@@ -430,7 +395,6 @@ fn piped_payload_does_not_parse_repl_prefixes() {
     let mut child = command()
         .current_dir(root.path())
         .args([
-            "repl",
             "--ephemeral",
             "--base-url",
             server.endpoint(),
@@ -471,7 +435,6 @@ fn positional_prompt_combines_stdin_as_context() {
     let mut child = command()
         .current_dir(root.path())
         .args([
-            "repl",
             "--ephemeral",
             "summarize this log",
             "--base-url",
@@ -602,7 +565,6 @@ fn json_mode_emits_structured_events() {
     let output = command()
         .current_dir(root.path())
         .args([
-            "repl",
             "--ephemeral",
             "hello",
             "--base-url",
@@ -661,7 +623,7 @@ fn terminal_shell_uses_shell_pager_and_persistent_history() {
     fs::set_permissions(&pager, permissions).unwrap();
     let binary = shell_words::quote(env!("CARGO_BIN_EXE_ansi"));
     let invocation =
-        format!("{binary} repl --ephemeral --base-url http://127.0.0.1:1/v1 --model test-model");
+        format!("{binary} --ephemeral --base-url http://127.0.0.1:1/v1 --model test-model");
     let mut child = Command::new("script")
         .current_dir(root.path())
         .args(["-qec", &invocation, "/dev/null"])
@@ -714,8 +676,8 @@ fn terminal_shell_uses_shell_pager_and_persistent_history() {
 }
 
 #[test]
-fn run_help_exposes_the_packaged_profiles() {
-    let output = command().args(["run", "--help"]).output().unwrap();
+fn help_exposes_the_packaged_profiles() {
+    let output = command().arg("--help").output().unwrap();
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -741,12 +703,11 @@ fn run_help_exposes_the_packaged_profiles() {
 #[test]
 fn terminal_turn_defaults_to_the_exact_pi_tool_surface() {
     let root = TempDir::new().unwrap();
-    let server = FakeServer::new(vec![assistant_text("Done.")]);
+    let server = FakeServer::new(vec![assistant_stream("Done.")]);
     let output = command()
         .current_dir(root.path())
         .args([
-            "run",
-            "--task",
+            "--ephemeral",
             "Inspect this repository.",
             "--base-url",
             server.endpoint(),
@@ -762,10 +723,6 @@ fn terminal_turn_defaults_to_the_exact_pi_tool_surface() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "Done.\n");
-    assert_eq!(
-        String::from_utf8(output.stderr).unwrap(),
-        "turn 1: complete\n"
-    );
     let requests = server.finish(1);
     let body: Value = serde_json::from_str(&requests[0].body).unwrap();
     assert_eq!(body["messages"][1]["content"], "Inspect this repository.");
@@ -796,12 +753,11 @@ fn dynamic_constraints_narrow_the_provider_tool_surface() {
         "pub fn answer() -> u8 { 42 }\n",
     )
     .unwrap();
-    let server = FakeServer::new(vec![assistant_text("Done.")]);
+    let server = FakeServer::new(vec![assistant_stream("Done.")]);
     let output = command()
         .current_dir(root.path())
         .args([
-            "run",
-            "--task",
+            "--ephemeral",
             "Inspect this repository.",
             "--constraints",
             "dynamic",
@@ -841,12 +797,11 @@ fn dynamic_constraints_narrow_the_provider_tool_surface() {
 #[test]
 fn explicit_reasoning_effort_is_forwarded_to_the_api() {
     let root = TempDir::new().unwrap();
-    let server = FakeServer::new(vec![assistant_text("Done.")]);
+    let server = FakeServer::new(vec![assistant_stream("Done.")]);
     let output = command()
         .current_dir(root.path())
         .args([
-            "run",
-            "--task",
+            "--ephemeral",
             "Inspect this repository.",
             "--base-url",
             server.endpoint(),
@@ -872,8 +827,7 @@ fn explicit_reasoning_effort_is_forwarded_to_the_api() {
 fn unsupported_reasoning_effort_is_rejected_before_generation() {
     let output = command()
         .args([
-            "run",
-            "--task",
+            "--ephemeral",
             "Inspect.",
             "--base-url",
             "http://127.0.0.1:1/v1",
@@ -896,14 +850,13 @@ fn second_request_contains_call_and_correlated_result() {
     let root = TempDir::new().unwrap();
     fs::write(root.path().join("input.txt"), "alpha\nbeta\n").unwrap();
     let server = FakeServer::new(vec![
-        tool_call("read", r#"{"path":"input.txt"}"#),
-        assistant_text("Read completed."),
+        tool_call_stream("", "read", r#"{"path":"input.txt"}"#),
+        assistant_stream("Read completed."),
     ]);
     let output = command()
         .current_dir(root.path())
         .args([
-            "run",
-            "--task",
+            "--ephemeral",
             "Read input.txt.",
             "--base-url",
             server.endpoint(),
@@ -914,10 +867,6 @@ fn second_request_contains_call_and_correlated_result() {
         .unwrap();
 
     assert!(output.status.success());
-    assert_eq!(
-        String::from_utf8(output.stderr).unwrap(),
-        "turn 1: 1 tool result (0 errors)\nturn 2: complete\n"
-    );
     let requests = server.finish(2);
     let second: Value = serde_json::from_str(&requests[1].body).unwrap();
     let roles = second["messages"]
@@ -942,14 +891,13 @@ fn shell_command_profile_executes_command_text_without_exposing_read_or_search_t
     let root = TempDir::new().unwrap();
     fs::write(root.path().join("input.txt"), "alpha\nbeta\n").unwrap();
     let server = FakeServer::new(vec![
-        assistant_text("cat input.txt"),
-        assistant_text("Inspected."),
+        assistant_stream("cat input.txt"),
+        assistant_stream("Inspected."),
     ]);
     let output = command()
         .current_dir(root.path())
         .args([
-            "run",
-            "--task",
+            "--ephemeral",
             "Inspect input.txt.",
             "--base-url",
             server.endpoint(),
@@ -990,15 +938,15 @@ fn shell_command_profile_executes_command_text_without_exposing_read_or_search_t
 fn tool_turn_respects_the_generation_limit() {
     let root = TempDir::new().unwrap();
     fs::write(root.path().join("Cargo.toml"), "[package]\n").unwrap();
-    let server = FakeServer::new(vec![tool_call(
+    let server = FakeServer::new(vec![tool_call_stream(
+        "",
         "Grep",
         r#"{"pattern":"package","path":"Cargo.toml"}"#,
     )]);
     let output = command()
         .current_dir(root.path())
         .args([
-            "run",
-            "--task",
+            "--ephemeral",
             "Find the package declaration.",
             "--base-url",
             server.endpoint(),
@@ -1012,11 +960,12 @@ fn tool_turn_respects_the_generation_limit() {
         .output()
         .unwrap();
 
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    assert_eq!(
-        String::from_utf8(output.stderr).unwrap(),
-        "turn 1: 1 tool result (0 errors)\nturn limit reached after 1 turn\n"
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("model turn limit reached after 1 turn")
     );
     server.finish(1);
 }
@@ -1025,8 +974,7 @@ fn tool_turn_respects_the_generation_limit() {
 fn zero_turns_are_rejected_before_generation() {
     let output = command()
         .args([
-            "run",
-            "--task",
+            "--ephemeral",
             "Inspect.",
             "--base-url",
             "http://127.0.0.1:1/v1",

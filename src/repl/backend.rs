@@ -62,7 +62,8 @@ impl fmt::Display for ReplBackendError {
         match self {
             Self::Agent(error) => error.fmt(formatter),
             Self::TurnLimit { limit } => {
-                write!(formatter, "model turn limit reached after {limit} turns")
+                let noun = if *limit == 1 { "turn" } else { "turns" };
+                write!(formatter, "model turn limit reached after {limit} {noun}")
             }
             Self::Session { message } => formatter.write_str(message),
             Self::UserShell { message } => formatter.write_str(message),

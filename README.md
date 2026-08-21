@@ -123,7 +123,7 @@ repository is not restored in another.
 Use another SQLite file when sessions need an explicit location:
 
 ```bash
-... repl --session-store /path/to/private/ansi-sessions.sqlite
+ansi --session-store /path/to/private/ansi-sessions.sqlite
 ```
 
 Pass `--ephemeral` to keep every session in memory for one process. It cannot
@@ -149,14 +149,14 @@ as terminal-width previews while their exact text remains available through
 `%output N` and `--json`. Human `!` commands inherit the terminal and display
 their own output live.
 
-## Run a one-shot task
+## Run an isolated one-shot task
 
-The same kernel can run one task without the interactive frontend:
+Pass a prompt directly and disable persistence when the task should not join the
+durable workspace session:
 
 ```bash
 cd /path/to/repository
-cargo run --manifest-path /path/to/ansi/Cargo.toml --locked -- run \
-  --task "Fix the failing parser tests." \
+ansi --ephemeral "Fix the failing parser tests." \
   --reasoning-effort high \
   --profile pi \
   --constraints baseline \
@@ -190,8 +190,8 @@ environment variable:
 ```
 
 Progress goes to stderr and the terminal assistant response goes to stdout.
-Exit code `0` means completion, `1` means an execution/configuration failure,
-and `2` means the turn budget expired.
+Exit code `0` means completion, `1` means an execution, configuration, or turn
+budget failure, and `2` means the command line was invalid.
 
 The `repl_demo` example remains a credential-free visual fixture. It
 demonstrates numbered prompts, tool activity, streamed output, line editing,
