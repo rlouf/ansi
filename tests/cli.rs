@@ -174,7 +174,8 @@ fn help_exposes_one_session_surface() {
     assert!(stdout.contains("sessions"));
     assert!(stdout.contains("store"));
     assert!(stdout.contains("--ephemeral"));
-    assert!(stdout.contains("--resume [<SESSION>]"));
+    assert!(stdout.contains("--resume <SESSION>"));
+    assert!(stdout.contains("--choose-session"));
     assert!(stdout.contains("--continue"));
     assert!(stdout.contains("--name <NAME>"));
     assert!(stdout.contains("--max-steps"));
@@ -183,6 +184,41 @@ fn help_exposes_one_session_surface() {
     assert!(!stdout.contains("--max-turns"));
     assert!(!stdout.contains("--repo"));
     assert!(!stdout.contains("--policy"));
+}
+
+#[test]
+fn command_names_can_be_literal_prompts_and_admin_commands_reject_run_options() {
+    let root = TempDir::new().unwrap();
+    let server = FakeServer::new(vec![assistant_stream("Literal answer.")]);
+    let output = command()
+        .current_dir(root.path())
+        .args([
+            "--ephemeral",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+            "--",
+            "sessions",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let requests = server.finish(1);
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(body["messages"][1]["content"], "sessions");
+
+    let output = command()
+        .args(["--model", "ignored", "sessions"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("interpreter options")
+    );
 }
 
 #[test]
@@ -221,6 +257,7 @@ fn store_verify_detects_and_rebuild_repairs_event_indexes() {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["schema"], "ansi.store_verification.v1");
     assert_eq!(report["workspaces"], 1);
     assert_eq!(report["sessions"], 1);
 
@@ -418,31 +455,23 @@ fn named_sessions_can_be_listed_renamed_resumed_and_continued() {
         .unwrap();
     assert!(output.status.success());
     let sessions: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let sessions = sessions.as_array().unwrap();
+    assert_eq!(sessions["schema"], "ansi.session_catalog.v1");
+    assert_eq!(
+        sessions["workspace_root"],
+        root.path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .as_ref()
+    );
+    let sessions = sessions["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0]["name"], "alpha");
     assert_eq!(sessions[0]["preview"], "first named prompt");
     let session = sessions[0]["id"].as_str().unwrap().to_owned();
 
-    let output = command()
-        .current_dir(root.path())
-        .env("HOME", home.path())
-        .args([
-            "--resume",
-            "--base-url",
-            "http://127.0.0.1:1/v1",
-            "--model",
-            "test-model",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        stderr.contains("--resume without a value requires a terminal"),
-        "stderr: {stderr}"
-    );
+    let output = command().args(["--resume"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
 
     let server = FakeServer::new(vec![assistant_stream("Other answer.")]);
     let output = command()
@@ -572,12 +601,169 @@ fn named_sessions_can_be_listed_renamed_resumed_and_continued() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
     assert!(
         String::from_utf8(output.stderr)
             .unwrap()
             .contains("session name BETA is already used")
     );
+}
+
+#[test]
+fn sessions_cli_inspects_renames_and_deletes_without_running_a_model() {
+    let home = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let caller = TempDir::new().unwrap();
+    let server = FakeServer::new(vec![assistant_stream("Stored answer.")]);
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .args([
+            "stored prompt",
+            "--name",
+            "inspect-me",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.finish(1);
+
+    let output = command()
+        .current_dir(caller.path())
+        .env("HOME", home.path())
+        .arg("-C")
+        .arg(root.path())
+        .args(["sessions", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let catalog: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(catalog["schema"], "ansi.session_catalog.v1");
+    assert_eq!(catalog["sessions"][0]["snapshot_state"], "settled");
+    assert_eq!(catalog["sessions"][0]["checkpoint_count"], 0);
+    let session = catalog["sessions"][0]["id"].as_str().unwrap().to_owned();
+
+    let store = home.path().join(".ansi/sessions.sqlite");
+    let before = fs::read(&store).unwrap();
+    let output = command()
+        .current_dir(caller.path())
+        .env("HOME", home.path())
+        .arg("--workspace")
+        .arg(root.path())
+        .args(["sessions", "show", "inspect-me", "--turn", "1", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let inspection: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(inspection["schema"], "ansi.session_inspection.v1");
+    assert_eq!(inspection["session"]["id"], session);
+    assert_eq!(inspection["view"]["kind"], "turn");
+    assert_eq!(inspection["view"]["turn"]["input"]["text"], "stored prompt");
+    assert_eq!(fs::read(&store).unwrap(), before);
+
+    let output = command()
+        .current_dir(caller.path())
+        .env("HOME", home.path())
+        .arg("-C")
+        .arg(root.path())
+        .args(["sessions", "show", "inspect-me", "--request", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let request: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(request["view"]["kind"], "request");
+    assert_eq!(
+        request["view"]["invocation"]["request"]["model"],
+        "test-model"
+    );
+
+    let output = command()
+        .current_dir(caller.path())
+        .env("HOME", home.path())
+        .arg("-C")
+        .arg(root.path())
+        .args([
+            "sessions",
+            "show",
+            "inspect-me",
+            "--events",
+            "--limit",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let events: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(events["view"]["kind"], "events");
+    assert_eq!(events["view"]["events"].as_array().unwrap().len(), 1);
+
+    let output = command()
+        .current_dir(caller.path())
+        .env("HOME", home.path())
+        .arg("-C")
+        .arg(root.path())
+        .args(["sessions", "rename", "inspect-me", "renamed", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let rename: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rename["schema"], "ansi.session_rename.v1");
+    assert_eq!(rename["old_name"], "inspect-me");
+    assert_eq!(rename["name"], "renamed");
+
+    let output = command()
+        .current_dir(caller.path())
+        .env("HOME", home.path())
+        .arg("-C")
+        .arg(root.path())
+        .args(["sessions", "delete", "renamed"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+
+    let output = command()
+        .current_dir(caller.path())
+        .env("HOME", home.path())
+        .arg("-C")
+        .arg(root.path())
+        .args(["sessions", "delete", "renamed", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let deletion: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(deletion["schema"], "ansi.session_deletion.v1");
+    assert_eq!(deletion["objects_deleted"], 0);
+
+    let output = command()
+        .current_dir(caller.path())
+        .env("HOME", home.path())
+        .arg("-C")
+        .arg(root.path())
+        .args(["sessions", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let catalog: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(catalog["sessions"].as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -592,7 +778,7 @@ fn continue_reports_when_workspace_has_no_sessions() {
         .output()
         .unwrap();
 
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
         stderr.contains("no stored sessions exist"),
@@ -602,7 +788,7 @@ fn continue_reports_when_workspace_has_no_sessions() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn resume_without_a_selector_opens_a_terminal_picker() {
+fn choose_session_opens_a_terminal_picker() {
     let home = TempDir::new().unwrap();
     let root = TempDir::new().unwrap();
     let state = TempDir::new().unwrap();
@@ -627,7 +813,7 @@ fn resume_without_a_selector_opens_a_terminal_picker() {
 
     let binary = shell_words::quote(env!("CARGO_BIN_EXE_ansi"));
     let invocation =
-        format!("{binary} --resume --base-url http://127.0.0.1:1/v1 --model test-model");
+        format!("{binary} --choose-session --base-url http://127.0.0.1:1/v1 --model test-model");
     let mut child = Command::new("script")
         .current_dir(root.path())
         .args(["-qec", &invocation, "/dev/null"])
@@ -698,7 +884,7 @@ fn resume_flag_rejects_an_unknown_session() {
         .output()
         .unwrap();
 
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
     assert!(
         String::from_utf8(output.stderr)
             .unwrap()
@@ -1011,7 +1197,7 @@ fn json_mode_emits_structured_events() {
             server.endpoint(),
             "--model",
             "test-model",
-            "--json",
+            "--jsonl",
         ])
         .stdin(Stdio::null())
         .output()
@@ -1023,13 +1209,13 @@ fn json_mode_emits_structured_events() {
     let mut saw_answer = false;
     for line in stdout.lines() {
         let event: Value = serde_json::from_str(line).unwrap();
-        if event.get("Activity").is_some() {
+        assert_eq!(event["schema"], "ansi.runtime_event.v1");
+        if event["event"]["kind"] == "activity" {
             saw_thinking = true;
         }
-        if event["AssistantDelta"] == "Hello." {
+        if event["event"]["kind"] == "assistant_delta" && event["event"]["text"] == "Hello." {
             saw_answer = true;
         }
-        assert!(event.get("Status").is_none());
     }
     assert!(saw_thinking);
     assert!(saw_answer);

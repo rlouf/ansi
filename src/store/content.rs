@@ -543,6 +543,22 @@ pub(crate) struct StoreTransaction<'store> {
 }
 
 impl StoreTransaction<'_> {
+    pub(crate) fn refs(&self, prefix: &str) -> Result<Vec<(String, ObjectId)>, StoreError> {
+        let mut statement = self.transaction.prepare(
+            "SELECT name, object_id FROM refs WHERE name LIKE ?1 ESCAPE '\\' ORDER BY name",
+        )?;
+        let pattern = format!("{}%", escape_like(prefix));
+        let rows = statement.query_map(params![pattern], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut refs = Vec::new();
+        for row in rows {
+            let (name, id) = row?;
+            refs.push((name, id.parse()?));
+        }
+        Ok(refs)
+    }
+
     pub(crate) fn put_object(&self, object: &StoredObject) -> Result<ObjectId, StoreError> {
         let id = object.id()?;
         let bytes = canonical_bytes(object)?;
@@ -668,6 +684,29 @@ impl StoreTransaction<'_> {
         self.transaction.execute(
             "DELETE FROM refs WHERE name LIKE ?1 ESCAPE '\\'",
             params![pattern],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn delete_ref(&self, name: &str, expected: &ObjectId) -> Result<(), StoreError> {
+        let changed = self.transaction.execute(
+            "DELETE FROM refs WHERE name = ?1 AND object_id = ?2",
+            params![name, expected.as_str()],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict {
+                name: name.to_owned(),
+                expected: Some(expected.clone()),
+                actual: read_ref(&self.transaction, name)?,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn delete_setting(&self, key: &str, expected: &str) -> Result<(), StoreError> {
+        self.transaction.execute(
+            "DELETE FROM settings WHERE key = ?1 AND value = ?2",
+            params![key, expected],
         )?;
         Ok(())
     }

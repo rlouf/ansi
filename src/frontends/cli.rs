@@ -14,9 +14,10 @@ use std::os::unix::fs::PermissionsExt as _;
 
 use chrono::Utc;
 use clap::builder::PossibleValuesParser;
-use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use clap::parser::ValueSource;
+use clap::{ArgGroup, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::provider::codex::{ChatGptCodexConfig, ChatGptCodexModel, CodexAuthError};
 use crate::provider::conversation::Conversation;
@@ -25,16 +26,22 @@ use crate::provider::model::{
     ModelEventSink, ModelGeneration, ModelRequestMode, ModelToolDefinition,
     OpenAiChatCompletionsConfig, OpenAiChatCompletionsModel, ProviderRequest, ReasoningEffort,
 };
+use crate::repl::log::{ReplLogEntry, SessionInput};
+use crate::repl::render::{format_command_status, render_request, session_command_observations};
 use crate::repl::{
-    AnsiAgentBackend, BackendAction, DEFAULT_COMMAND_COLUMNS, HumanTurnPresenter, ModelStepBudget,
-    OutputStyle, PresentationMode, ReplBackend, ReplBackendError, ReplEvent, ReplInput, ReplOutput,
-    ReplSession, TerminalRepl, TurnCompletion, command_preview,
+    ActivityKind, AnsiAgentBackend, BackendAction, CommandOutcome, DEFAULT_COMMAND_COLUMNS,
+    HumanTurnPresenter, ModelStepBudget, OutputStyle, PresentationMode, ReplBackend,
+    ReplBackendError, ReplEvent, ReplInput, ReplOutput, ReplSession, TerminalRepl, TurnCompletion,
+    command_preview,
 };
 use crate::runtime::agent::{CodingAgent, CodingAgentError};
 use crate::runtime::harness::{Harness, HarnessError, HarnessSession, SessionEnvironment};
+use crate::runtime::session::SessionEvent;
+use crate::runtime::trajectory::ModelInvocation;
 use crate::store::session::{
-    SessionSummary, list_sessions, rebuild_store, rename_session, resolve_session,
-    short_session_id, validate_session_name, verify_store,
+    SessionDeletion, SessionSnapshot, SessionSummary, delete_session, inspect_session,
+    list_sessions, rebuild_store, rename_session, resolve_session, short_session_id,
+    validate_session_name, verify_store,
 };
 use crate::surface::compiler::{
     BaselineSchemaCompiler, DynamicSchemaCompiler, SchemaConstraintMode, StaticSchemaCompiler,
@@ -45,13 +52,34 @@ use crate::surface::compiler::{
     name = "ansi",
     version,
     about = "Interprets interactive or one-shot coding-agent sessions",
-    args_conflicts_with_subcommands = true
+    subcommand_precedence_over_arg = true
 )]
 struct Cli {
+    #[command(flatten)]
+    shared: SharedArgs,
     #[command(subcommand)]
     command: Option<Command>,
     #[command(flatten)]
     session: CliSessionArgs,
+}
+
+#[derive(Debug, Args)]
+struct SharedArgs {
+    #[arg(
+        short = 'C',
+        long,
+        global = true,
+        value_name = "PATH",
+        help = "Select the workspace without changing the invoking shell directory"
+    )]
+    workspace: Option<PathBuf>,
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        help = "Override the default $HOME/.ansi/sessions.sqlite store"
+    )]
+    session_store: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -68,11 +96,9 @@ enum Command {
 struct StoreArgs {
     #[arg(
         long,
-        value_name = "PATH",
-        help = "Override the default $HOME/.ansi/sessions.sqlite store"
+        global = true,
+        help = "Emit JSON instead of human-readable output"
     )]
-    session_store: Option<PathBuf>,
-    #[arg(long, help = "Emit JSON instead of human-readable output")]
     json: bool,
     #[command(subcommand)]
     command: StoreCommand,
@@ -110,43 +136,45 @@ struct CliSessionArgs {
     environment_discovery: bool,
     #[command(flatten)]
     persistence: PersistenceArgs,
-    #[arg(long, help = "Emit newline-delimited structured events")]
-    json: bool,
+    #[arg(
+        long = "jsonl",
+        alias = "json",
+        help = "Emit versioned newline-delimited runtime events"
+    )]
+    jsonl: bool,
 }
 
 #[derive(Debug, Args)]
 struct PersistenceArgs {
     #[arg(
         long,
-        value_name = "PATH",
-        conflicts_with = "ephemeral",
-        help = "Override the default $HOME/.ansi/sessions.sqlite store"
-    )]
-    session_store: Option<PathBuf>,
-    #[arg(
-        long,
         value_name = "SESSION",
-        num_args = 0..=1,
-        conflicts_with_all = ["ephemeral", "continue_session", "name"],
-        help = "Resume by ID or name; omit the value to choose interactively"
+        conflicts_with_all = ["ephemeral", "continue_session", "choose_session", "name"],
+        help = "Resume by full ID, short ID, or name"
     )]
-    resume: Option<Option<String>>,
+    resume: Option<String>,
     #[arg(
         long = "continue",
-        conflicts_with_all = ["ephemeral", "resume", "name"],
+        conflicts_with_all = ["ephemeral", "resume", "choose_session", "name"],
         help = "Resume the most recently updated session in this workspace"
     )]
     continue_session: bool,
     #[arg(
         long,
         value_name = "NAME",
-        conflicts_with_all = ["ephemeral", "resume", "continue_session"],
+        conflicts_with_all = ["ephemeral", "resume", "continue_session", "choose_session"],
         help = "Give a new session a workspace-local name"
     )]
     name: Option<String>,
     #[arg(
         long,
-        conflicts_with_all = ["session_store", "resume", "continue_session", "name"],
+        conflicts_with_all = ["ephemeral", "resume", "continue_session", "name"],
+        help = "Choose a stored session interactively"
+    )]
+    choose_session: bool,
+    #[arg(
+        long,
+        conflicts_with_all = ["session_store", "resume", "continue_session", "choose_session", "name"],
         help = "Disable session persistence for this invocation"
     )]
     ephemeral: bool,
@@ -160,13 +188,7 @@ struct CompletionArgs {
 
 #[derive(Debug, Args)]
 struct SessionsArgs {
-    #[arg(
-        long,
-        value_name = "PATH",
-        help = "Override the default $HOME/.ansi/sessions.sqlite store"
-    )]
-    session_store: Option<PathBuf>,
-    #[arg(long, help = "Emit JSON instead of the human-readable list")]
+    #[arg(long, global = true, help = "Emit one versioned JSON document")]
     json: bool,
     #[command(subcommand)]
     command: Option<SessionsCommand>,
@@ -174,8 +196,35 @@ struct SessionsArgs {
 
 #[derive(Debug, Subcommand)]
 enum SessionsCommand {
+    /// Lists sessions in descending update order.
+    List,
+    /// Inspects one stored session without entering the REPL.
+    Show(SessionShowArgs),
     /// Assigns a workspace-local name to a stored session.
     Rename(SessionRenameArgs),
+    /// Removes a session namespace without deleting stored objects.
+    Delete(SessionDeleteArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("turn_selector").args(["turn", "last"]).multiple(false)))]
+struct SessionShowArgs {
+    #[arg(value_name = "SESSION", help = "Session ID, short ID, or name")]
+    session: String,
+    #[arg(long, value_name = "TURN", conflicts_with = "events")]
+    turn: Option<u64>,
+    #[arg(long, conflicts_with = "events")]
+    last: bool,
+    #[arg(long, requires = "turn_selector", conflicts_with_all = ["events", "request"])]
+    output: bool,
+    #[arg(long, conflicts_with = "events")]
+    request: bool,
+    #[arg(long, conflicts_with_all = ["turn", "last", "output", "request"])]
+    events: bool,
+    #[arg(long, value_name = "EVENT", requires = "events")]
+    after: Option<u64>,
+    #[arg(long, value_name = "N", requires = "events")]
+    limit: Option<NonZeroUsize>,
 }
 
 #[derive(Debug, Args)]
@@ -186,26 +235,36 @@ struct SessionRenameArgs {
     name: String,
 }
 
+#[derive(Debug, Args)]
+struct SessionDeleteArgs {
+    #[arg(value_name = "SESSION", help = "Session ID, short ID, or name")]
+    session: String,
+    #[arg(long, help = "Skip interactive confirmation")]
+    yes: bool,
+}
+
 enum SessionRequest {
     Fresh { name: Option<String> },
     Continue,
-    Resume { query: Option<String> },
+    Resume { query: String },
+    Choose,
 }
 
 impl PersistenceArgs {
-    fn resolve(self) -> Result<(Option<PathBuf>, SessionRequest), CliError> {
+    fn resolve(self, path: Option<PathBuf>) -> Result<(Option<PathBuf>, SessionRequest), CliError> {
         if self.ephemeral {
             return Ok((None, SessionRequest::Fresh { name: None }));
         }
         let request = if self.continue_session {
             SessionRequest::Continue
+        } else if self.choose_session {
+            SessionRequest::Choose
+        } else if let Some(query) = self.resume {
+            SessionRequest::Resume { query }
         } else {
-            match self.resume {
-                Some(query) => SessionRequest::Resume { query },
-                None => SessionRequest::Fresh { name: self.name },
-            }
+            SessionRequest::Fresh { name: self.name }
         };
-        let path = session_store_path(self.session_store, DirectoryCreation::Create)?;
+        let path = session_store_path(path, DirectoryCreation::Create)?;
         Ok((Some(path), request))
     }
 }
@@ -271,8 +330,8 @@ struct ModelArgs {
     model: Option<String>,
     #[arg(long, value_enum)]
     reasoning_effort: Option<ReasoningEffort>,
-    #[arg(long, value_enum, default_value = "baseline")]
-    constraints: SchemaConstraintMode,
+    #[arg(long, value_enum, help = "Schema constraint mode [default: baseline]")]
+    constraints: Option<SchemaConstraintMode>,
     #[arg(long, help = "Compiled profile identity; defaults to the ansi default")]
     profile: Option<String>,
     #[arg(
@@ -399,7 +458,7 @@ impl ModelArgs {
         };
         Ok(AgentLaunch {
             config,
-            constraints,
+            constraints: constraints.unwrap_or(SchemaConstraintMode::Baseline),
             profile,
         })
     }
@@ -452,6 +511,24 @@ enum CliError {
     Io { message: String },
     Session { message: String },
     Usage { message: String },
+}
+
+impl CliError {
+    const fn exit_code(&self) -> u8 {
+        match self {
+            Self::Usage { message: _message } => 2,
+            Self::CodexAuth(_error) => 1,
+            Self::Configuration(_error) => 1,
+            Self::CodingAgent(_error) => 1,
+            Self::Harness(_error) => 1,
+            Self::MissingBearerToken {
+                name: _name,
+                message: _message,
+            } => 1,
+            Self::Io { message: _message } => 1,
+            Self::Session { message: _message } => 1,
+        }
+    }
 }
 
 enum ReplCliOutput {
@@ -527,8 +604,11 @@ impl ReplCliOutput {
                 Ok(())
             }
             Self::Json => {
-                let output = serde_json::to_string(output)
-                    .map_err(|error| io::Error::other(error.to_string()))?;
+                let output = serde_json::to_string(&json!({
+                    "schema": "ansi.runtime_event.v1",
+                    "event": runtime_output_value(output),
+                }))
+                .map_err(|error| io::Error::other(error.to_string()))?;
                 let mut stdout = io::stdout().lock();
                 writeln!(stdout, "{output}")?;
                 stdout.flush()
@@ -668,15 +748,34 @@ pub fn run_coding_cli_with(harness: Harness) -> ExitCode {
         configure_profile_argument(argument, &profile_names, default_profile.as_deref())
     });
     let matches = command.get_matches();
+    let explicit_run_options = has_explicit_run_options(&matches);
     let cli = Cli::from_arg_matches(&matches).expect("clap matches must decode into the CLI");
-    let exit_code = match execute(cli, harness) {
+    let exit_code = match execute(cli, harness, explicit_run_options) {
         Ok(exit_code) => exit_code,
         Err(error) => {
             eprintln!("error: {error}");
-            1
+            error.exit_code()
         }
     };
     ExitCode::from(exit_code)
+}
+
+fn has_explicit_run_options(matches: &clap::ArgMatches) -> bool {
+    let option_ids = [
+        "provider",
+        "base_url",
+        "model",
+        "reasoning_effort",
+        "constraints",
+        "profile",
+        "bearer_token_env",
+    ];
+    for id in option_ids {
+        if matches.value_source(id) == Some(ValueSource::CommandLine) {
+            return true;
+        }
+    }
+    false
 }
 
 fn configure_profile_argument(
@@ -693,9 +792,21 @@ fn configure_profile_argument(
     }
 }
 
-fn execute(cli: Cli, harness: Harness) -> Result<u8, CliError> {
-    match cli.command {
+fn execute(cli: Cli, harness: Harness, explicit_run_options: bool) -> Result<u8, CliError> {
+    let Cli {
+        shared,
+        command,
+        session,
+    } = cli;
+    match command {
         Some(Command::Completions(args)) => {
+            reject_run_options(&session, explicit_run_options)?;
+            if shared.workspace.is_some() || shared.session_store.is_some() {
+                return Err(CliError::Usage {
+                    message: "completions does not accept workspace or session-store selection"
+                        .to_owned(),
+                });
+            }
             let mut command = Cli::command();
             let mut completion = Vec::new();
             clap_complete::generate(args.shell, &mut command, "ansi", &mut completion);
@@ -708,14 +819,46 @@ fn execute(cli: Cli, harness: Harness) -> Result<u8, CliError> {
             }
             Ok(0)
         }
-        Some(Command::Sessions(args)) => run_sessions(args),
-        Some(Command::Store(args)) => run_store(args),
-        None => run_session(cli.session, harness),
+        Some(Command::Sessions(args)) => {
+            reject_run_options(&session, explicit_run_options)?;
+            run_sessions(args, shared)
+        }
+        Some(Command::Store(args)) => {
+            reject_run_options(&session, explicit_run_options)?;
+            if shared.workspace.is_some() {
+                return Err(CliError::Usage {
+                    message: "store commands do not accept workspace selection".to_owned(),
+                });
+            }
+            run_store(args, shared.session_store)
+        }
+        None => run_session(session, harness, shared),
     }
 }
 
-fn run_store(args: StoreArgs) -> Result<u8, CliError> {
-    let path = session_store_path(args.session_store, DirectoryCreation::Preserve)?;
+fn reject_run_options(args: &CliSessionArgs, explicit_model_options: bool) -> Result<(), CliError> {
+    let persistence = &args.persistence;
+    let has_persistence_option = persistence.resume.is_some()
+        || persistence.continue_session
+        || persistence.name.is_some()
+        || persistence.choose_session
+        || persistence.ephemeral;
+    if args.prompt.is_some()
+        || explicit_model_options
+        || !args.environment_discovery
+        || has_persistence_option
+        || args.max_steps.is_some()
+        || args.jsonl
+    {
+        return Err(usage_error(
+            "interpreter options cannot be used with an administrative command",
+        ));
+    }
+    Ok(())
+}
+
+fn run_store(args: StoreArgs, session_store: Option<PathBuf>) -> Result<u8, CliError> {
+    let path = session_store_path(session_store, DirectoryCreation::Preserve)?;
     match args.command {
         StoreCommand::Verify => {
             let report = verify_store(&path).map_err(session_backend_error)?;
@@ -723,6 +866,7 @@ fn run_store(args: StoreArgs) -> Result<u8, CliError> {
                 println!(
                     "{}",
                     encode_cli_json(&json!({
+                        "schema": "ansi.store_verification.v1",
                         "objects": report.objects,
                         "derivations": report.derivations,
                         "refs": report.refs,
@@ -749,6 +893,7 @@ fn run_store(args: StoreArgs) -> Result<u8, CliError> {
                 println!(
                     "{}",
                     encode_cli_json(&json!({
+                        "schema": "ansi.store_rebuild.v1",
                         "workspaces": report.workspaces,
                         "index_entries": report.index_entries,
                     }))?
@@ -769,22 +914,32 @@ enum ResolvedSessionRequest {
     Resume { id: String },
 }
 
-fn run_sessions(args: SessionsArgs) -> Result<u8, CliError> {
-    let path = session_store_path(args.session_store, DirectoryCreation::Preserve)?;
-    let workspace_root = fs::canonicalize(".").map_err(|error| CliError::Io {
-        message: format!("could not resolve current workspace: {error}"),
-    })?;
+fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8, CliError> {
+    let path = session_store_path(shared.session_store, DirectoryCreation::Preserve)?;
+    let workspace_root = canonical_workspace(shared.workspace.as_deref())?;
     let summaries = list_sessions(&path, &workspace_root).map_err(session_backend_error)?;
     match args.command {
+        Some(SessionsCommand::List) | None => {
+            render_session_catalog(&workspace_root, &summaries, args.json)?;
+        }
+        Some(SessionsCommand::Show(show)) => {
+            let session = resolve_session_query(&summaries, &show.session)?;
+            let snapshot = inspect_session(&path, &workspace_root, &session.id)
+                .map_err(session_backend_error)?;
+            render_session_inspection(&workspace_root, &snapshot, &show, args.json)?;
+        }
         Some(SessionsCommand::Rename(rename)) => {
             let session = resolve_session_query(&summaries, &rename.session)?;
+            let old_name = session.name.clone();
             rename_session(&path, &workspace_root, &session.id, &rename.name)
                 .map_err(session_backend_error)?;
             if args.json {
                 println!(
                     "{}",
                     encode_cli_json(&json!({
+                        "schema": "ansi.session_rename.v1",
                         "id": session.id,
+                        "old_name": old_name,
                         "name": rename.name,
                     }))?
                 );
@@ -796,7 +951,24 @@ fn run_sessions(args: SessionsArgs) -> Result<u8, CliError> {
                 );
             }
         }
-        None => render_session_catalog(&summaries, args.json)?,
+        Some(SessionsCommand::Delete(delete)) => {
+            let session = resolve_session_query(&summaries, &delete.session)?;
+            if !delete.yes {
+                if args.json || !io::stdin().is_terminal() {
+                    return Err(CliError::Usage {
+                        message:
+                            "sessions delete requires --yes when confirmation cannot be requested"
+                                .to_owned(),
+                    });
+                }
+                if !confirm_session_deletion(session)? {
+                    return Ok(1);
+                }
+            }
+            let deletion = delete_session(&path, &workspace_root, &session.id)
+                .map_err(session_backend_error)?;
+            render_session_deletion(&deletion, args.json)?;
+        }
     }
     Ok(0)
 }
@@ -824,14 +996,14 @@ fn resolve_session_request(
                 id: summary.id.clone(),
             })
         }
-        SessionRequest::Resume { query: Some(query) } => {
+        SessionRequest::Resume { query } => {
             let summaries = load_requested_sessions(path, workspace_root)?;
             let summary = resolve_session_query(&summaries, &query)?;
             Ok(ResolvedSessionRequest::Resume {
                 id: summary.id.clone(),
             })
         }
-        SessionRequest::Resume { query: None } => {
+        SessionRequest::Choose => {
             let summaries = load_requested_sessions(path, workspace_root)?;
             let summary = choose_session(&summaries)?;
             Ok(ResolvedSessionRequest::Resume { id: summary.id })
@@ -948,7 +1120,11 @@ fn choose_session(summaries: &[SessionSummary]) -> Result<SessionSummary, CliErr
     resolve_session_query(summaries, selection).cloned()
 }
 
-fn render_session_catalog(summaries: &[SessionSummary], json_output: bool) -> Result<(), CliError> {
+fn render_session_catalog(
+    workspace_root: &std::path::Path,
+    summaries: &[SessionSummary],
+    json_output: bool,
+) -> Result<(), CliError> {
     if json_output {
         let mut values = Vec::new();
         for summary in summaries {
@@ -958,9 +1134,18 @@ fn render_session_catalog(summaries: &[SessionSummary], json_output: bool) -> Re
                 "preview": summary.preview,
                 "updated_at_millis": summary.updated_at_millis,
                 "last_event": summary.last_event,
+                "snapshot_state": snapshot_state(summary.checkpoint_count),
+                "checkpoint_count": summary.checkpoint_count,
             }));
         }
-        println!("{}", encode_cli_json(&values)?);
+        println!(
+            "{}",
+            encode_cli_json(&json!({
+                "schema": "ansi.session_catalog.v1",
+                "workspace_root": workspace_root,
+                "sessions": values,
+            }))?
+        );
         return Ok(());
     }
     if summaries.is_empty() {
@@ -1013,6 +1198,539 @@ fn format_session_age(updated_at_millis: Option<i64>) -> String {
     format!("{}d ago", elapsed / 86_400)
 }
 
+fn canonical_workspace(path: Option<&std::path::Path>) -> Result<PathBuf, CliError> {
+    let path = path.unwrap_or_else(|| std::path::Path::new("."));
+    fs::canonicalize(path).map_err(|error| CliError::Io {
+        message: format!("could not resolve workspace {}: {error}", path.display()),
+    })
+}
+
+const fn snapshot_state(checkpoint_count: usize) -> &'static str {
+    if checkpoint_count == 0 {
+        "settled"
+    } else {
+        "unsettled"
+    }
+}
+
+fn confirm_session_deletion(session: &SessionSummary) -> Result<bool, CliError> {
+    let name = session.name.as_deref().unwrap_or("(unnamed)");
+    let last_event = match session.last_event {
+        Some(event) => event.to_string(),
+        None => "none".to_owned(),
+    };
+    println!(
+        "delete session {name} ({}, last event {last_event})\n\
+         This removes only its namespace; content-addressed objects are retained.",
+        short_session_id(&session.id),
+    );
+    print!("Continue? [y/N] ");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    let answer = answer.trim().to_ascii_lowercase();
+    Ok(answer == "y" || answer == "yes")
+}
+
+fn render_session_deletion(deletion: &SessionDeletion, json_output: bool) -> Result<(), CliError> {
+    if json_output {
+        println!(
+            "{}",
+            encode_cli_json(&json!({
+                "schema": "ansi.session_deletion.v1",
+                "id": deletion.id,
+                "name": deletion.name,
+                "last_event": deletion.last_event,
+                "objects_deleted": 0,
+            }))?
+        );
+    } else {
+        println!(
+            "deleted session namespace {} (0 objects deleted)",
+            short_session_id(&deletion.id)
+        );
+    }
+    Ok(())
+}
+
+fn render_session_inspection(
+    workspace_root: &std::path::Path,
+    snapshot: &SessionSnapshot,
+    args: &SessionShowArgs,
+    json_output: bool,
+) -> Result<(), CliError> {
+    let view = inspection_view(snapshot, args)?;
+    if json_output {
+        println!(
+            "{}",
+            encode_cli_json(&json!({
+                "schema": "ansi.session_inspection.v1",
+                "session": inspection_session_value(workspace_root, &snapshot.summary),
+                "view": view,
+            }))?
+        );
+        return Ok(());
+    }
+    render_inspection_human(snapshot, args)
+}
+
+fn inspection_session_value(workspace_root: &std::path::Path, summary: &SessionSummary) -> Value {
+    json!({
+        "id": summary.id,
+        "name": summary.name,
+        "workspace_root": workspace_root,
+        "preview": summary.preview,
+        "created_at_millis": summary.created_at_millis,
+        "updated_at_millis": summary.updated_at_millis,
+        "head_event": summary.last_event,
+        "snapshot_state": snapshot_state(summary.checkpoint_count),
+        "checkpoint_count": summary.checkpoint_count,
+    })
+}
+
+fn inspection_view(snapshot: &SessionSnapshot, args: &SessionShowArgs) -> Result<Value, CliError> {
+    if args.events {
+        return Ok(events_view(snapshot, args.after, args.limit));
+    }
+    let selected = selected_turn(snapshot, args)?;
+    if args.output {
+        let Some(entry) = selected else {
+            return Err(usage_error("--output requires a selected turn"));
+        };
+        let mut commands = Vec::new();
+        for command in session_command_observations(entry) {
+            commands.push(command_value(command));
+        }
+        return Ok(json!({
+            "kind": "command_output",
+            "turn": entry.turn,
+            "event": entry.id.0,
+            "commands": commands,
+        }));
+    }
+    if args.request {
+        let invocation = selected_invocation(snapshot, selected)?;
+        return Ok(json!({
+            "kind": "request",
+            "invocation": invocation_value(invocation),
+        }));
+    }
+    if let Some(entry) = selected {
+        return Ok(json!({
+            "kind": "turn",
+            "turn": turn_value(entry, true),
+        }));
+    }
+    let mut turns = Vec::new();
+    for entry in snapshot.log.active_events() {
+        if entry.turn.is_some() {
+            turns.push(turn_value(entry, false));
+        }
+    }
+    Ok(json!({"kind": "history", "turns": turns}))
+}
+
+fn selected_turn<'a>(
+    snapshot: &'a SessionSnapshot,
+    args: &SessionShowArgs,
+) -> Result<Option<&'a ReplLogEntry>, CliError> {
+    if let Some(turn) = args.turn {
+        for entry in snapshot.log.active_events() {
+            if entry.turn == Some(turn) {
+                return Ok(Some(entry));
+            }
+        }
+        return Err(usage_error(format!("turn {turn} does not exist")));
+    }
+    if args.last {
+        let events = snapshot.log.active_events();
+        for entry in events.into_iter().rev() {
+            if entry.turn.is_some() {
+                return Ok(Some(entry));
+            }
+        }
+        return Err(usage_error("session has no numbered turns"));
+    }
+    Ok(None)
+}
+
+fn selected_invocation<'a>(
+    snapshot: &'a SessionSnapshot,
+    selected: Option<&'a ReplLogEntry>,
+) -> Result<&'a ModelInvocation, CliError> {
+    if let Some(entry) = selected {
+        for event in entry.agent_events.iter().rev() {
+            if let SessionEvent::ModelInvocationPrepared(invocation) = event {
+                return Ok(invocation);
+            }
+        }
+        let turn = entry.turn.unwrap_or_default();
+        return Err(usage_error(format!("turn {turn} has no model request")));
+    }
+    let events = snapshot.log.active_events();
+    for entry in events.into_iter().rev() {
+        for event in entry.agent_events.iter().rev() {
+            if let SessionEvent::ModelInvocationPrepared(invocation) = event {
+                return Ok(invocation);
+            }
+        }
+    }
+    Err(usage_error("session has no committed model request"))
+}
+
+fn turn_value(entry: &ReplLogEntry, complete: bool) -> Value {
+    let mut value = json!({
+        "turn": entry.turn,
+        "event": entry.id.0,
+        "parent_event": event_number(entry.parent),
+        "input": session_input_value(&entry.input),
+    });
+    if complete {
+        let mut outputs = Vec::new();
+        for output in &entry.output {
+            outputs.push(runtime_output_value(output));
+        }
+        let mut journal = Vec::new();
+        for event in &entry.agent_events {
+            journal.push(session_event_value(event));
+        }
+        value["outputs"] = Value::Array(outputs);
+        value["journal"] = Value::Array(journal);
+    }
+    value
+}
+
+fn session_input_value(input: &SessionInput) -> Value {
+    match input {
+        SessionInput::Text(text) => json!({"kind": "text", "text": text}),
+        SessionInput::Shell(command) => json!({"kind": "shell", "command": command}),
+        SessionInput::Diff => json!({"kind": "diff"}),
+        SessionInput::Recovery => json!({"kind": "recovery"}),
+    }
+}
+
+fn runtime_output_value(output: &ReplOutput) -> Value {
+    match output {
+        ReplOutput::AssistantText(text) => json!({"kind": "assistant_text", "text": text}),
+        ReplOutput::AssistantDelta(text) => json!({"kind": "assistant_delta", "text": text}),
+        ReplOutput::ShellCommand(command) => json!({"kind": "shell_command", "command": command}),
+        ReplOutput::CommandOutput(output) => json!({"kind": "command_output", "output": output}),
+        ReplOutput::CommandResult(result) => json!({
+            "kind": "command_result",
+            "outcome": command_outcome_name(result.outcome),
+            "exit_code": result.exit_code,
+            "duration_millis": result.duration_millis,
+            "captured_lines": result.captured_lines,
+            "capture_truncated": result.capture_truncated,
+            "excerpt": result.excerpt,
+        }),
+        ReplOutput::Activity(activity) => activity_value("activity", activity),
+        ReplOutput::ActivityFinished(activity) => activity_value("activity_finished", activity),
+        ReplOutput::FileEdited(path) => json!({"kind": "file_edited", "path": path}),
+        ReplOutput::Status(status) => json!({"kind": "status", "message": status}),
+        ReplOutput::Notice(notice) => json!({"kind": "notice", "message": notice}),
+        ReplOutput::Error(error) => json!({"kind": "error", "message": error}),
+    }
+}
+
+fn activity_value(kind: &str, activity: &crate::repl::ReplActivity) -> Value {
+    let (activity_kind, attempt) = match activity.kind {
+        ActivityKind::Thinking { attempt } => ("thinking", Some(attempt)),
+        ActivityKind::Running => ("running", None),
+    };
+    json!({
+        "kind": kind,
+        "activity": activity_kind,
+        "attempt": attempt,
+        "elapsed_millis": activity.elapsed_millis,
+    })
+}
+
+const fn command_outcome_name(outcome: CommandOutcome) -> &'static str {
+    match outcome {
+        CommandOutcome::Succeeded => "succeeded",
+        CommandOutcome::Failed => "failed",
+        CommandOutcome::TimedOut => "timed_out",
+        CommandOutcome::Signalled => "signalled",
+    }
+}
+
+fn command_value(command: &crate::semantic::observation::CommandFinished) -> Value {
+    json!({
+        "command": command.command,
+        "outcome": command_outcome_name(crate::repl::render::compact_command_result(command).outcome),
+        "exit_code": command.exit_code,
+        "stdout": command.stdout,
+        "stdout_truncated": command.stdout_truncated,
+        "stderr": command.stderr,
+        "stderr_truncated": command.stderr_truncated,
+        "duration_millis": command.duration_millis,
+        "timed_out": command.timed_out,
+    })
+}
+
+fn invocation_value(invocation: &ModelInvocation) -> Value {
+    let request = &invocation.request;
+    json!({
+        "id": invocation.id().as_str(),
+        "turn": invocation.turn,
+        "attempt": invocation.attempt,
+        "schema_mode": invocation.schema_mode,
+        "workspace_revision": invocation.workspace_revision,
+        "action_domain": invocation.action_domain,
+        "request": {
+            "provider": request.metadata().provider(),
+            "model": request.metadata().model(),
+            "options": request.metadata().options(),
+            "mode": request.mode(),
+            "system_prompt": request.system_prompt(),
+            "conversation": request.conversation(),
+            "tools": request.tools(),
+            "payload": request.payload(),
+            "payload_hash": request.payload_hash(),
+        },
+    })
+}
+
+fn session_event_value(event: &SessionEvent) -> Value {
+    match event {
+        SessionEvent::ModelInvocationPrepared(invocation) => {
+            json!({"kind": "model_invocation_prepared", "invocation": invocation_value(invocation)})
+        }
+        SessionEvent::ModelInvocationFailed(failure) => {
+            json!({"kind": "model_invocation_failed", "failure": failure})
+        }
+        SessionEvent::EffectRecorded(effect) => {
+            json!({"kind": "effect_recorded", "effect": effect})
+        }
+        SessionEvent::ContextTransformed(transform) => {
+            json!({"kind": "context_transformed", "transform": transform})
+        }
+        SessionEvent::MessageAppended(message) => {
+            json!({"kind": "message_appended", "message": message})
+        }
+        SessionEvent::KnowledgeObserved(observation) => {
+            json!({"kind": "knowledge_observed", "observation": observation})
+        }
+        SessionEvent::TraceAppended(trace) => json!({"kind": "trace_appended", "trace": trace}),
+        SessionEvent::TurnRecorded(turn) => json!({"kind": "turn_recorded", "turn": turn}),
+        SessionEvent::UserActionRecorded(action) => {
+            json!({"kind": "user_action_recorded", "action": action})
+        }
+        SessionEvent::TurnStarted(turn) => json!({"kind": "turn_started", "turn": turn}),
+        SessionEvent::StateChanged(state) => json!({"kind": "state_changed", "state": state}),
+    }
+}
+
+fn events_view(
+    snapshot: &SessionSnapshot,
+    after: Option<u64>,
+    limit: Option<NonZeroUsize>,
+) -> Value {
+    let after = after.unwrap_or_default();
+    let mut events = Vec::new();
+    for entry in snapshot.log.active_events() {
+        if entry.id.0 <= after {
+            continue;
+        }
+        if let Some(limit) = limit
+            && events.len() == limit.get()
+        {
+            break;
+        }
+        let mut outputs = Vec::new();
+        for output in &entry.output {
+            outputs.push(runtime_output_value(output));
+        }
+        let mut journal = Vec::new();
+        for event in &entry.agent_events {
+            journal.push(session_event_value(event));
+        }
+        events.push(json!({
+            "event": entry.id.0,
+            "parent_event": event_number(entry.parent),
+            "turn": entry.turn,
+            "input": session_input_value(&entry.input),
+            "outputs": outputs,
+            "journal": journal,
+        }));
+    }
+    let next_after = events
+        .last()
+        .and_then(|event| event.get("event"))
+        .and_then(Value::as_u64)
+        .unwrap_or(after);
+    let mut checkpoints = Vec::new();
+    for checkpoint in &snapshot.checkpoints {
+        checkpoints.push(session_event_value(checkpoint));
+    }
+    json!({
+        "kind": "events",
+        "events": events,
+        "checkpoints": checkpoints,
+        "next_after": next_after,
+    })
+}
+
+fn event_number(event: Option<crate::repl::log::SessionEventId>) -> Option<u64> {
+    event.map(|event| event.0)
+}
+
+fn render_inspection_human(
+    snapshot: &SessionSnapshot,
+    args: &SessionShowArgs,
+) -> Result<(), CliError> {
+    if args.events {
+        return render_events_human(snapshot, args.after, args.limit);
+    }
+    let selected = selected_turn(snapshot, args)?;
+    if args.output {
+        let Some(entry) = selected else {
+            return Err(usage_error("--output requires a selected turn"));
+        };
+        return render_commands_human(entry);
+    }
+    if args.request {
+        let invocation = selected_invocation(snapshot, selected)?;
+        let rendered = render_request(invocation).map_err(session_backend_error)?;
+        println!("{rendered}");
+        return Ok(());
+    }
+    if let Some(entry) = selected {
+        println!(
+            "{} │ {}",
+            entry.turn.unwrap_or_default(),
+            entry.input.display()
+        );
+        for output in &entry.output {
+            render_recorded_output(output);
+        }
+        return Ok(());
+    }
+    let summary = &snapshot.summary;
+    let name = summary.name.as_deref().unwrap_or("(unnamed)");
+    println!("session  {}  {name}", summary.id);
+    println!("updated  {}", format_session_age(summary.updated_at_millis));
+    println!("state    {}", snapshot_state(summary.checkpoint_count));
+    match summary.last_event {
+        Some(event) => println!("head     event {event}"),
+        None => println!("head     none"),
+    }
+    println!();
+    let mut found = false;
+    for entry in snapshot.log.active_events() {
+        let Some(turn) = entry.turn else {
+            continue;
+        };
+        found = true;
+        println!("{turn}  {}", entry.input.display());
+    }
+    if !found {
+        println!("no submitted turns");
+    }
+    Ok(())
+}
+
+fn render_events_human(
+    snapshot: &SessionSnapshot,
+    after: Option<u64>,
+    limit: Option<NonZeroUsize>,
+) -> Result<(), CliError> {
+    let after = after.unwrap_or_default();
+    let mut count = 0_usize;
+    for entry in snapshot.log.active_events() {
+        if entry.id.0 <= after {
+            continue;
+        }
+        if let Some(limit) = limit
+            && count == limit.get()
+        {
+            break;
+        }
+        match entry.turn {
+            Some(turn) => println!(
+                "event {}  turn {turn}  {}",
+                entry.id.0,
+                entry.input.display()
+            ),
+            None => println!("event {}  {}", entry.id.0, entry.input.display()),
+        }
+        count = count.saturating_add(1);
+    }
+    for checkpoint in &snapshot.checkpoints {
+        println!("checkpoint  {}", session_event_kind(checkpoint));
+    }
+    Ok(())
+}
+
+const fn session_event_kind(event: &SessionEvent) -> &'static str {
+    match event {
+        SessionEvent::ModelInvocationPrepared(_invocation) => "model_invocation_prepared",
+        SessionEvent::ModelInvocationFailed(_failure) => "model_invocation_failed",
+        SessionEvent::EffectRecorded(_effect) => "effect_recorded",
+        SessionEvent::ContextTransformed(_transform) => "context_transformed",
+        SessionEvent::MessageAppended(_message) => "message_appended",
+        SessionEvent::KnowledgeObserved(_observation) => "knowledge_observed",
+        SessionEvent::TraceAppended(_trace) => "trace_appended",
+        SessionEvent::TurnRecorded(_turn) => "turn_recorded",
+        SessionEvent::UserActionRecorded(_action) => "user_action_recorded",
+        SessionEvent::TurnStarted(_turn) => "turn_started",
+        SessionEvent::StateChanged(_state) => "state_changed",
+    }
+}
+
+fn render_recorded_output(output: &ReplOutput) {
+    match output {
+        ReplOutput::AssistantText(text)
+        | ReplOutput::AssistantDelta(text)
+        | ReplOutput::CommandOutput(text)
+        | ReplOutput::Status(text)
+        | ReplOutput::Notice(text) => println!("{text}"),
+        ReplOutput::ShellCommand(command) => println!("$ {command}"),
+        ReplOutput::CommandResult(result) => println!("{}", result.rendered()),
+        ReplOutput::FileEdited(path) => println!("> edited {}", path.display()),
+        ReplOutput::Error(error) => println!("error: {error}"),
+        ReplOutput::Activity(_activity) | ReplOutput::ActivityFinished(_activity) => {}
+    }
+}
+
+fn render_commands_human(entry: &ReplLogEntry) -> Result<(), CliError> {
+    let commands = session_command_observations(entry);
+    if commands.is_empty() {
+        println!(
+            "turn {} has no captured command output",
+            entry.turn.unwrap_or_default()
+        );
+        return Ok(());
+    }
+    for (index, command) in commands.iter().enumerate() {
+        if index != 0 {
+            println!();
+        }
+        println!("$ {}", command.command);
+        println!("{}", format_command_status(command));
+        println!("\nstdout:\n{}", empty_marker(&command.stdout));
+        if command.stdout_truncated {
+            println!("[stdout capture truncated]");
+        }
+        println!("\nstderr:\n{}", empty_marker(&command.stderr));
+        if command.stderr_truncated {
+            println!("[stderr capture truncated]");
+        }
+    }
+    Ok(())
+}
+
+fn empty_marker(value: &str) -> &str {
+    if value.is_empty() { "<empty>" } else { value }
+}
+
+fn usage_error(message: impl Into<String>) -> CliError {
+    CliError::Usage {
+        message: message.into(),
+    }
+}
+
 fn session_backend_error(error: ReplBackendError) -> CliError {
     CliError::Session {
         message: error.to_string(),
@@ -1025,23 +1743,28 @@ fn encode_cli_json(value: &impl serde::Serialize) -> Result<String, CliError> {
     })
 }
 
-fn run_session(args: CliSessionArgs, harness: Harness) -> Result<u8, CliError> {
+fn run_session(args: CliSessionArgs, harness: Harness, shared: SharedArgs) -> Result<u8, CliError> {
     let CliSessionArgs {
         prompt,
         model,
         max_steps,
         environment_discovery,
         persistence,
-        json,
+        jsonl,
     } = args;
     let harness = if environment_discovery {
         harness
     } else {
         harness.with_environment_discovery(false)
     };
-    let (session_store, session_request) = persistence.resolve()?;
+    if persistence.ephemeral && shared.session_store.is_some() {
+        return Err(usage_error("--ephemeral conflicts with --session-store"));
+    }
+    let prompt = one_shot_prompt(prompt)?;
+    let (session_store, session_request) = persistence.resolve(shared.session_store)?;
     let model = model.resolve()?;
-    let session = harness.session(".", model.profile())?;
+    let workspace = shared.workspace.unwrap_or_else(|| PathBuf::from("."));
+    let session = harness.session(&workspace, model.profile())?;
     let workspace_root = session.workspace_root().to_path_buf();
     let selection =
         resolve_session_request(session_store.as_deref(), &workspace_root, session_request)?;
@@ -1081,11 +1804,10 @@ fn run_session(args: CliSessionArgs, harness: Harness) -> Result<u8, CliError> {
                 message: format!("could not install cancellation handler: {error}"),
             })?;
     let mut session = ReplSession::new(header, backend.session_display_name(), backend.next_turn());
-    let mut output = ReplCliOutput::new(session.next_turn(), json);
+    let mut output = ReplCliOutput::new(session.next_turn(), jsonl);
 
     if let Some(prompt) = prompt {
         let display_prompt = prompt.clone();
-        let prompt = compose_one_shot_prompt(prompt)?;
         if output.is_human() {
             let mut stdout = io::stdout().lock();
             writeln!(stdout, "{}\n", session.display_header())?;
@@ -1153,9 +1875,9 @@ fn run_session(args: CliSessionArgs, harness: Harness) -> Result<u8, CliError> {
     Ok(0)
 }
 
-fn compose_one_shot_prompt(instruction: String) -> Result<String, CliError> {
+fn one_shot_prompt(prompt: Option<String>) -> Result<Option<String>, CliError> {
     if io::stdin().is_terminal() {
-        return Ok(instruction);
+        return Ok(prompt);
     }
     let mut context = String::new();
     io::stdin()
@@ -1163,10 +1885,15 @@ fn compose_one_shot_prompt(instruction: String) -> Result<String, CliError> {
         .map_err(|error| CliError::Io {
             message: error.to_string(),
         })?;
+    let Some(instruction) = prompt else {
+        return Ok(Some(context));
+    };
     if context.is_empty() {
-        return Ok(instruction);
+        return Ok(Some(instruction));
     }
-    Ok(format!("{instruction}\n\nInput from stdin:\n{context}"))
+    Ok(Some(format!(
+        "{instruction}\n\nInput from stdin:\n{context}"
+    )))
 }
 
 fn submit_repl_input<B>(

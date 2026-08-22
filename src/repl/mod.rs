@@ -10,7 +10,7 @@ mod input;
 pub(crate) mod log;
 mod output;
 mod presentation;
-mod render;
+pub(crate) mod render;
 mod terminal;
 
 pub use crate::runtime::agent::UserShellInvocation;

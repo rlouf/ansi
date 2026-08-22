@@ -74,6 +74,21 @@ pub(crate) struct SessionSummary {
     pub(crate) preview: Option<String>,
     pub(crate) updated_at_millis: Option<i64>,
     pub(crate) last_event: Option<usize>,
+    pub(crate) created_at_millis: Option<i64>,
+    pub(crate) checkpoint_count: usize,
+}
+
+pub(crate) struct SessionSnapshot {
+    pub(crate) summary: SessionSummary,
+    pub(crate) log: SessionLog,
+    pub(crate) checkpoints: Vec<SessionEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionDeletion {
+    pub(crate) id: String,
+    pub(crate) name: Option<String>,
+    pub(crate) last_event: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -400,6 +415,7 @@ impl ContentSessionStore {
     ) -> Result<Vec<SessionSummary>, ReplBackendError> {
         let mut summaries = build_session_summaries(
             &self.store,
+            &self.namespace,
             &self.root,
             &self.event_ids,
             &self.heads,
@@ -417,12 +433,16 @@ impl ContentSessionStore {
                 continue;
             }
             let metadata = self.metadata.get(id);
-            let (name, preview, updated_at_millis) = session_metadata_fields(metadata);
+            let (name, preview, created_at_millis, updated_at_millis) =
+                session_metadata_fields(metadata);
+            let checkpoint_count = self.checkpoint_count(id)?;
             summaries.push(SessionSummary {
                 id: id.clone(),
                 name,
                 preview,
                 updated_at_millis,
+                created_at_millis,
+                checkpoint_count,
                 last_event: match head {
                     Some(head) => session_event_position(*head),
                     None => None,
@@ -731,6 +751,12 @@ impl ContentSessionStore {
         }
         Ok(events)
     }
+
+    fn checkpoint_count(&self, session: &str) -> Result<usize, ReplBackendError> {
+        let prefix = format!("{}{session}/", self.namespace.checkpoint_prefix);
+        let refs = self.store.refs(&prefix).map_err(session_store_error)?;
+        Ok(refs.len())
+    }
 }
 
 fn put_model_invocation_checkpoint(
@@ -781,7 +807,32 @@ pub(crate) fn list_sessions(
         .map_err(session_store_error)?;
     let heads = load_heads(&store, &namespace)?;
     let metadata = load_metadata(&store, &namespace)?.entries;
-    build_session_summaries(&store, &root, &event_ids, &heads, &metadata)
+    build_session_summaries(&store, &namespace, &root, &event_ids, &heads, &metadata)
+}
+
+pub(crate) fn inspect_session(
+    path: &Path,
+    workspace_root: &Path,
+    session: &str,
+) -> Result<SessionSnapshot, ReplBackendError> {
+    if !path.exists() {
+        return Err(session_error(format!(
+            "session {session} does not exist in this workspace"
+        )));
+    }
+    let (store, log) = ContentSessionStore::open_named(path, workspace_root, session)?;
+    let summaries = store.summaries(&log)?;
+    let Some(summary) = summaries.into_iter().find(|summary| summary.id == session) else {
+        return Err(session_error(format!(
+            "session {session} does not exist in this workspace"
+        )));
+    };
+    let checkpoints = store.checkpoints(session)?;
+    Ok(SessionSnapshot {
+        summary,
+        log,
+        checkpoints,
+    })
 }
 
 pub(crate) fn verify_store(path: &Path) -> Result<StoreVerificationReport, ReplBackendError> {
@@ -981,6 +1032,105 @@ pub(crate) fn rename_session(
     transaction.commit().map_err(session_store_error)
 }
 
+pub(crate) fn delete_session(
+    path: &Path,
+    workspace_root: &Path,
+    session: &str,
+) -> Result<SessionDeletion, ReplBackendError> {
+    if !path.exists() {
+        return Err(session_error(format!(
+            "session {session} does not exist in this workspace"
+        )));
+    }
+    let mut store = ContentStore::open(path).map_err(session_store_error)?;
+    validate_store_version(&store)?;
+    let namespace = SessionNamespace::new(workspace_root);
+    let mut heads = load_heads(&store, &namespace)?;
+    let Some(head) = heads.remove(session) else {
+        return Err(session_error(format!(
+            "session {session} does not exist in this workspace"
+        )));
+    };
+    let checkpoint_prefix = format!("{}{session}/", namespace.checkpoint_prefix);
+    let checkpoints = store
+        .refs(&checkpoint_prefix)
+        .map_err(session_store_error)?;
+    if !checkpoints.is_empty() {
+        return Err(session_error(format!(
+            "session {session} has runtime checkpoints and cannot be deleted"
+        )));
+    }
+    let metadata_catalog = load_metadata(&store, &namespace)?;
+    let metadata = metadata_catalog.entries.get(session);
+    let name = metadata.and_then(|metadata| metadata.name.clone());
+    let event_ids = store
+        .index(&namespace.event_index)
+        .map_err(session_store_error)?;
+    let root = store
+        .setting(&namespace.root_setting)
+        .map_err(session_store_error)?;
+    let Some(root) = root else {
+        return Err(session_error("session workspace root is missing"));
+    };
+    let root = load_root(&store, root)?;
+    let last_event = if head == root {
+        None
+    } else {
+        let event = event_id_for_object(&event_ids, &head)?;
+        session_event_position(event)
+    };
+    let reachable = rebuild_event_index(&store, &heads)?;
+    let mut expected_heads = heads.clone();
+    expected_heads.insert(session.to_owned(), head.clone());
+    let transaction = store.transaction().map_err(session_store_error)?;
+    let actual_refs = transaction
+        .refs(&namespace.branch_prefix)
+        .map_err(session_store_error)?;
+    let mut actual_heads = BTreeMap::new();
+    for (name, id) in actual_refs {
+        let Some(name) = name.strip_prefix(&namespace.branch_prefix) else {
+            return Err(session_error("session ref has an invalid namespace"));
+        };
+        actual_heads.insert(name.to_owned(), id);
+    }
+    if actual_heads != expected_heads {
+        return Err(session_error(
+            "session catalog changed while deletion was being prepared",
+        ));
+    }
+    let current_checkpoints = transaction
+        .refs(&checkpoint_prefix)
+        .map_err(session_store_error)?;
+    if !current_checkpoints.is_empty() {
+        return Err(session_error(format!(
+            "session {session} has runtime checkpoints and cannot be deleted"
+        )));
+    }
+    transaction
+        .delete_ref(&format!("{}{session}", namespace.branch_prefix), &head)
+        .map_err(session_store_error)?;
+    if let Some(metadata_head) = metadata_catalog.heads.get(session) {
+        transaction
+            .delete_ref(
+                &format!("{}{session}", namespace.metadata_prefix),
+                metadata_head,
+            )
+            .map_err(session_store_error)?;
+    }
+    transaction
+        .delete_setting(&namespace.active_branch_setting, session)
+        .map_err(session_store_error)?;
+    transaction
+        .replace_index(&namespace.event_index, &reachable)
+        .map_err(session_store_error)?;
+    transaction.commit().map_err(session_store_error)?;
+    Ok(SessionDeletion {
+        id: session.to_owned(),
+        name,
+        last_event,
+    })
+}
+
 pub(crate) fn validate_session_name(name: &str) -> Result<(), ReplBackendError> {
     if name.trim().is_empty() {
         return Err(session_error("session name cannot be empty"));
@@ -1154,6 +1304,7 @@ fn update_session_metadata(
 
 fn build_session_summaries(
     store: &ContentStore,
+    namespace: &SessionNamespace,
     root: &ObjectId,
     event_ids: &[ObjectId],
     heads: &BTreeMap<String, ObjectId>,
@@ -1168,7 +1319,8 @@ fn build_session_summaries(
             session_event_position(event)
         };
         let metadata = metadata.get(id);
-        let (name, preview, updated_at_millis) = session_metadata_fields(metadata);
+        let (name, preview, created_at_millis, updated_at_millis) =
+            session_metadata_fields(metadata);
         let preview = match preview {
             Some(preview) => Some(preview),
             None => load_event_preview(store, root, head)?,
@@ -1179,6 +1331,11 @@ fn build_session_summaries(
             preview,
             updated_at_millis,
             last_event,
+            created_at_millis,
+            checkpoint_count: store
+                .refs(&format!("{}{id}/", namespace.checkpoint_prefix))
+                .map_err(session_store_error)?
+                .len(),
         });
     }
     sort_session_summaries(&mut summaries);
@@ -1207,14 +1364,15 @@ fn sort_session_summaries(summaries: &mut [SessionSummary]) {
 
 fn session_metadata_fields(
     metadata: Option<&SessionMetadata>,
-) -> (Option<String>, Option<String>, Option<i64>) {
+) -> (Option<String>, Option<String>, Option<i64>, Option<i64>) {
     match metadata {
         Some(metadata) => (
             metadata.name.clone(),
             metadata.preview.clone(),
+            Some(metadata.created_at_millis),
             Some(metadata.updated_at_millis),
         ),
-        None => (None, None, None),
+        None => (None, None, None, None),
     }
 }
 

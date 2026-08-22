@@ -94,7 +94,7 @@ pub(super) fn render_observation(
     }
 }
 
-pub(super) fn compact_command_result(command: &CommandFinished) -> CommandResult {
+pub(crate) fn compact_command_result(command: &CommandFinished) -> CommandResult {
     let outcome = if command.timed_out {
         CommandOutcome::TimedOut
     } else {
@@ -184,11 +184,11 @@ pub(super) fn trailing_meaningful_lines(lines: &[String], limit: usize) -> Vec<S
     excerpt
 }
 
-pub(super) fn format_command_status(command: &CommandFinished) -> String {
+pub(crate) fn format_command_status(command: &CommandFinished) -> String {
     compact_command_result(command).summary()
 }
 
-pub(super) fn session_command_observations(entry: &ReplLogEntry) -> Vec<&CommandFinished> {
+pub(crate) fn session_command_observations(entry: &ReplLogEntry) -> Vec<&CommandFinished> {
     let mut commands = Vec::new();
     for event in &entry.agent_events {
         let SessionEvent::KnowledgeObserved(observation) = event else {
@@ -218,7 +218,7 @@ pub(super) fn render_context(preview: &ModelInvocationPreview) -> Result<String,
     ))
 }
 
-pub(super) fn render_request(invocation: &ModelInvocation) -> Result<String, ReplBackendError> {
+pub(crate) fn render_request(invocation: &ModelInvocation) -> Result<String, ReplBackendError> {
     let messages = serde_json::to_string_pretty(invocation.request.conversation().messages())
         .map_err(|error| session_error(format!("could not render request messages: {error}")))?;
     let tools = serde_json::to_string_pretty(invocation.request.tools())
