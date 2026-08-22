@@ -5,6 +5,7 @@
 
 pub mod capability;
 pub mod effect;
+pub mod environment;
 pub mod frontends;
 pub mod provider;
 pub mod repl;

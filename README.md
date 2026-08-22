@@ -196,6 +196,12 @@ ansi --ephemeral "Fix the failing parser tests." \
 Model/tool steps are unlimited by default. For bounded automation, pass
 `--max-steps N` to stop a submission after `N` model/tool cycles.
 
+At session startup, ansi detects the platform and a small catalog of useful
+commands on `PATH`, exposes the typed inventory through the harness session,
+and adds the same facts to the Bash tool description. Pass
+`--no-environment-discovery` to disable this. Embedded runtimes can use
+`HarnessBuilder::environment_discovery(false)` instead.
+
 `--profile` accepts `pi`, `claude-code`, or `shell-command`; it defaults to
 `pi`.
 

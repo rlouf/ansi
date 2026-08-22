@@ -169,3 +169,72 @@ fn capability_owns_its_contract_and_execution() {
     );
     assert_eq!(executions.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn session_environment_is_shared_with_the_bash_description() {
+    let workspace = TempDir::new().unwrap();
+    let harness = Harness::builtin().unwrap();
+    let session = harness.session(workspace.path(), Some("pi")).unwrap();
+    let environment = session.execution_environment().unwrap();
+    let operating_system = environment.platform().operating_system().to_owned();
+    let architecture = environment.platform().architecture().to_owned();
+    let commands = environment
+        .cli_tools()
+        .iter()
+        .map(|tool| tool.command().to_owned())
+        .collect::<Vec<_>>();
+
+    let mut agent = session.into_interactive_agent(SingleCallModel);
+    let preview = agent.preview_model_invocation().unwrap();
+    let bash = preview
+        .tools()
+        .iter()
+        .find(|tool| tool.name() == "bash")
+        .expect("Pi Bash definition");
+
+    assert!(bash.description().contains(&operating_system));
+    assert!(bash.description().contains(&architecture));
+    assert!(
+        bash.description().contains(
+            &workspace
+                .path()
+                .canonicalize()
+                .unwrap()
+                .display()
+                .to_string()
+        )
+    );
+    for command in commands {
+        assert!(
+            bash.description().contains(&format!("`{command}`")),
+            "Bash description omitted discovered command {command}"
+        );
+    }
+}
+
+#[test]
+fn harness_can_disable_environment_discovery() {
+    let workspace = TempDir::new().unwrap();
+    let harness = Harness::builder()
+        .world(FilesystemProvider)
+        .default_profile(ModelProfile::pi())
+        .environment_discovery(false)
+        .build()
+        .unwrap();
+    assert!(!harness.environment_discovery_enabled());
+    let session = harness.session(workspace.path(), None).unwrap();
+    assert!(session.execution_environment().is_none());
+
+    let mut agent = session.into_interactive_agent(SingleCallModel);
+    let preview = agent.preview_model_invocation().unwrap();
+    let bash = preview
+        .tools()
+        .iter()
+        .find(|tool| tool.name() == "bash")
+        .expect("Pi Bash definition");
+
+    assert_eq!(
+        bash.description(),
+        "Execute a Bash command in the workspace."
+    );
+}

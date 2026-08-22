@@ -101,6 +101,13 @@ struct CliSessionArgs {
         help = "Limit model/tool steps for one submission; unlimited when omitted"
     )]
     max_steps: Option<NonZeroUsize>,
+    #[arg(
+        long = "no-environment-discovery",
+        action = clap::ArgAction::SetFalse,
+        default_value_t = true,
+        help = "Do not inspect platform details or catalogued CLI utilities"
+    )]
+    environment_discovery: bool,
     #[command(flatten)]
     persistence: PersistenceArgs,
     #[arg(long, help = "Emit newline-delimited structured events")]
@@ -1023,9 +1030,15 @@ fn run_session(args: CliSessionArgs, harness: Harness) -> Result<u8, CliError> {
         prompt,
         model,
         max_steps,
+        environment_discovery,
         persistence,
         json,
     } = args;
+    let harness = if environment_discovery {
+        harness
+    } else {
+        harness.with_environment_discovery(false)
+    };
     let (session_store, session_request) = persistence.resolve()?;
     let model = model.resolve()?;
     let session = harness.session(".", model.profile())?;

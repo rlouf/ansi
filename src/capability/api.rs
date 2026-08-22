@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::environment::ExecutionEnvironment;
+
 /// Classifies a recoverable capability failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -172,6 +174,7 @@ impl CapabilityOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionContext {
     workspace_root: PathBuf,
+    execution_environment: Option<ExecutionEnvironment>,
 }
 
 impl SessionContext {
@@ -181,6 +184,13 @@ impl SessionContext {
     ///
     /// Returns an error when the path is missing, inaccessible, or not a directory.
     pub fn new(root: impl AsRef<Path>) -> Result<Self, ProviderSetupError> {
+        Self::new_with_environment_discovery(root, true)
+    }
+
+    pub(crate) fn new_with_environment_discovery(
+        root: impl AsRef<Path>,
+        enabled: bool,
+    ) -> Result<Self, ProviderSetupError> {
         let workspace_root = fs::canonicalize(root).map_err(ProviderSetupError::from)?;
         if !fs::metadata(&workspace_root)
             .map_err(ProviderSetupError::from)?
@@ -188,13 +198,24 @@ impl SessionContext {
         {
             return Err(ProviderSetupError::new("workspace root is not a directory"));
         }
-        Ok(Self { workspace_root })
+        let execution_environment =
+            enabled.then(|| ExecutionEnvironment::discover(&workspace_root));
+        Ok(Self {
+            workspace_root,
+            execution_environment,
+        })
     }
 
     /// Returns the canonical workspace root.
     #[must_use]
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
+    }
+
+    /// Returns platform and CLI capabilities discovered for this session.
+    #[must_use]
+    pub const fn execution_environment(&self) -> Option<&ExecutionEnvironment> {
+        self.execution_environment.as_ref()
     }
 }
 

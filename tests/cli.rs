@@ -178,6 +178,7 @@ fn help_exposes_one_session_surface() {
     assert!(stdout.contains("--continue"));
     assert!(stdout.contains("--name <NAME>"));
     assert!(stdout.contains("--max-steps"));
+    assert!(stdout.contains("--no-environment-discovery"));
     assert!(stdout.contains("$HOME/.ansi/sessions.sqlite"));
     assert!(!stdout.contains("--max-turns"));
     assert!(!stdout.contains("--repo"));

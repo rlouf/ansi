@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -201,6 +201,7 @@ pub struct HarnessBuilder {
     providers: Vec<Box<dyn CapabilityProvider>>,
     profiles: Vec<ModelProfile>,
     default_profile: Option<String>,
+    environment_discovery: bool,
 }
 
 impl HarnessBuilder {
@@ -210,6 +211,7 @@ impl HarnessBuilder {
             providers: Vec::new(),
             profiles: Vec::new(),
             default_profile: None,
+            environment_discovery: true,
         }
     }
 
@@ -260,6 +262,13 @@ impl HarnessBuilder {
     pub fn default_profile(mut self, profile: ModelProfile) -> Self {
         self.default_profile = Some(profile.identity().as_str().to_owned());
         self.profiles.push(profile);
+        self
+    }
+
+    /// Enables or disables platform and catalogued CLI discovery for sessions.
+    #[must_use]
+    pub const fn environment_discovery(mut self, enabled: bool) -> Self {
+        self.environment_discovery = enabled;
         self
     }
 
@@ -336,6 +345,7 @@ impl HarnessBuilder {
             provider_tools,
             profiles,
             default_profile,
+            environment_discovery: self.environment_discovery,
         })
     }
 }
@@ -372,6 +382,7 @@ pub struct Harness {
     provider_tools: Vec<Vec<CapabilityId>>,
     profiles: BTreeMap<String, CompiledProfile>,
     default_profile: Option<String>,
+    environment_discovery: bool,
 }
 
 impl Harness {
@@ -400,6 +411,19 @@ impl Harness {
     #[must_use]
     pub fn default_profile(&self) -> Option<&str> {
         self.default_profile.as_deref()
+    }
+
+    /// Returns whether new sessions discover platform and catalogued CLI facts.
+    #[must_use]
+    pub const fn environment_discovery_enabled(&self) -> bool {
+        self.environment_discovery
+    }
+
+    /// Overrides platform and catalogued CLI discovery for subsequently created sessions.
+    #[must_use]
+    pub const fn with_environment_discovery(mut self, enabled: bool) -> Self {
+        self.environment_discovery = enabled;
+        self
     }
 
     pub(crate) fn profile_selectors(&self) -> impl Iterator<Item = &str> {
@@ -436,7 +460,9 @@ impl Harness {
     ) -> Result<(CapabilityRouter, Box<dyn World>, ModelProfile, ModelSurface), HarnessError> {
         let identity = self.resolve_profile(requested)?;
         let compiled = self.profiles.get(identity).expect("resolved profile");
-        let context = SessionContext::new(root).map_err(HarnessError::SessionSetup)?;
+        let context =
+            SessionContext::new_with_environment_discovery(root, self.environment_discovery)
+                .map_err(HarnessError::SessionSetup)?;
         let world = match &self.world_provider {
             Some(provider) => provider
                 .start(&context)
@@ -457,15 +483,22 @@ impl Harness {
                 routes.insert(tool.clone(), provider_index);
             }
         }
+        let mut surface = compiled.surface.clone();
+        if let Some(environment) = context.execution_environment() {
+            surface.append_description_for_target(
+                &CapabilityId::new(crate::capability::builtin::PROCESS_BASH),
+                &environment.bash_description_context(context.workspace_root()),
+            );
+        }
         Ok((
             CapabilityRouter {
-                root: context.workspace_root().to_path_buf(),
+                context,
                 executors,
                 routes,
             },
             world,
             compiled.profile.clone(),
-            compiled.surface.clone(),
+            surface,
         ))
     }
 
@@ -544,6 +577,12 @@ impl HarnessSession {
     pub fn workspace_root(&self) -> &Path {
         self.tools.router.root()
     }
+
+    /// Returns platform and CLI capabilities discovered for this session.
+    #[must_use]
+    pub fn execution_environment(&self) -> Option<&crate::environment::ExecutionEnvironment> {
+        self.tools.router.context.execution_environment()
+    }
 }
 
 /// Combines the workspace world and extension executors used by one agent session.
@@ -578,14 +617,14 @@ impl AgentEnvironment for SessionEnvironment {
 
 /// Routes canonical invocations to workspace-bound provider executors.
 pub(crate) struct CapabilityRouter {
-    root: PathBuf,
+    context: SessionContext,
     executors: Vec<Box<dyn CapabilityExecutor>>,
     routes: BTreeMap<CapabilityId, usize>,
 }
 
 impl CapabilityRouter {
     pub(crate) fn root(&self) -> &Path {
-        &self.root
+        self.context.workspace_root()
     }
 }
 

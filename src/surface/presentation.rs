@@ -593,6 +593,23 @@ impl ModelSurface {
         Some(self.bindings[binding].presentation().target())
     }
 
+    pub(crate) fn append_description_for_target(&mut self, target: &CapabilityId, context: &str) {
+        for definition in &mut self.structured_definitions {
+            let Some(binding_index) = self.structured_bindings.get(definition.name()).copied()
+            else {
+                continue;
+            };
+            if self.bindings[binding_index].presentation().target() != target {
+                continue;
+            }
+            *definition = ModelToolDefinition::new(
+                definition.name(),
+                format!("{} {context}", definition.description()),
+                definition.parameters().clone(),
+            );
+        }
+    }
+
     pub(crate) fn text_binding(&self, text: &str) -> Result<Option<usize>, PresentationError> {
         let matches = self
             .text_bindings
