@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver};
@@ -110,6 +111,19 @@ fn command() -> Command {
     Command::new(env!("CARGO_BIN_EXE_ansi"))
 }
 
+fn write_cli_skill(root: &Path, name: &str, description: &str) {
+    let directory = root.join(name);
+    fs::create_dir_all(directory.join("references")).unwrap();
+    fs::write(
+        directory.join("SKILL.md"),
+        format!(
+            "---\nname: {name}\ndescription: {description}\nlicense: MIT\n---\nFollow this skill.\n"
+        ),
+    )
+    .unwrap();
+    fs::write(directory.join("references/guide.md"), "Guide\n").unwrap();
+}
+
 fn assistant_stream(content: &str) -> String {
     let chunk = json!({
         "choices": [{
@@ -172,6 +186,7 @@ fn help_exposes_one_session_surface() {
     assert!(!stdout.contains("  repl"));
     assert!(stdout.contains("completions"));
     assert!(stdout.contains("sessions"));
+    assert!(stdout.contains("skills"));
     assert!(stdout.contains("store"));
     assert!(stdout.contains("--ephemeral"));
     assert!(stdout.contains("--resume <SESSION>"));
@@ -180,6 +195,8 @@ fn help_exposes_one_session_surface() {
     assert!(stdout.contains("--name <NAME>"));
     assert!(stdout.contains("--max-steps"));
     assert!(stdout.contains("--no-environment-discovery"));
+    assert!(stdout.contains("--skills <SELECTOR>"));
+    assert!(stdout.contains("--skill-dir <PATH>"));
     assert!(stdout.contains("$HOME/.ansi/sessions.sqlite"));
     assert!(!stdout.contains("--max-turns"));
     assert!(!stdout.contains("--repo"));
@@ -219,6 +236,147 @@ fn command_names_can_be_literal_prompts_and_admin_commands_reject_run_options() 
             .unwrap()
             .contains("interpreter options")
     );
+}
+
+#[test]
+fn skills_command_lists_and_shows_the_effective_catalog() {
+    let workspace = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let skills = workspace.path().join(".ansi/skills");
+    write_cli_skill(&skills, "review", "Review code carefully");
+
+    let output = command()
+        .current_dir(workspace.path())
+        .env("HOME", home.path())
+        .arg("skills")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let help = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(help.contains("Usage: ansi skills"));
+    assert!(help.contains("list"));
+    assert!(help.contains("show"));
+    assert!(help.contains("validate"));
+
+    let output = command()
+        .current_dir(workspace.path())
+        .env("HOME", home.path())
+        .args(["skills", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("$review [project] Review code carefully"));
+    assert!(stdout.contains(".ansi/skills/review/SKILL.md"));
+
+    let output = command()
+        .current_dir(workspace.path())
+        .env("HOME", home.path())
+        .args(["skills", "show", "review"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("name: review"));
+    assert!(stdout.contains("license: MIT"));
+    assert!(stdout.contains("digest: skill:"));
+    assert!(stdout.contains("references/guide.md"));
+    assert!(!stdout.contains("Follow this skill."));
+}
+
+#[test]
+fn skills_command_honors_selection_roots_and_json_output() {
+    let workspace = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let external = TempDir::new().unwrap();
+    write_cli_skill(external.path(), "review", "External review");
+
+    let output = command()
+        .current_dir(workspace.path())
+        .env("HOME", home.path())
+        .args(["skills", "list"])
+        .arg("--skill-dir")
+        .arg(external.path())
+        .args(["--skills", "only:review", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let catalog: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(catalog["effective"][0]["name"], "review");
+    assert_eq!(catalog["effective"][0]["scope"], "explicit");
+
+    let output = command()
+        .current_dir(workspace.path())
+        .env("HOME", home.path())
+        .args(["skills", "list", "--skills", "none"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "no selected skills\n"
+    );
+}
+
+#[test]
+fn skills_validate_accepts_valid_packages_and_rejects_invalid_manifests() {
+    let workspace = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let packages = workspace.path().join("packages");
+    write_cli_skill(&packages, "review", "Review code carefully");
+    let valid = packages.join("review");
+
+    let output = command()
+        .current_dir(workspace.path())
+        .env("HOME", home.path())
+        .args(["skills", "validate"])
+        .arg(&valid)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["valid"], true);
+    assert_eq!(report["skill"]["name"], "review");
+
+    let invalid = packages.join("invalid");
+    fs::create_dir_all(&invalid).unwrap();
+    fs::write(
+        invalid.join("SKILL.md"),
+        "---\nname: invalid\n---\nMissing a description.\n",
+    )
+    .unwrap();
+    let output = command()
+        .current_dir(workspace.path())
+        .env("HOME", home.path())
+        .args(["skills", "validate"])
+        .arg(&invalid)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("invalid skill"));
+    assert!(stdout.contains("error [required_field]"));
 }
 
 #[test]

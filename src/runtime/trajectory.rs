@@ -10,6 +10,7 @@ use crate::semantic::action::Action;
 use crate::semantic::domain::ActionDomain;
 use crate::semantic::observation::Observation;
 use crate::semantic::refs::WorkspaceRevision;
+use crate::skill::SkillDigest;
 use crate::surface::compiler::SchemaConstraintMode;
 
 const INVOCATION_ID_DOMAIN: &str = "ansi 2026-08 model invocation";
@@ -40,6 +41,10 @@ pub struct ModelInvocationBasis {
     pub surface: Vec<ModelToolDefinition>,
     /// Stores the selected generation-constraint mode.
     pub schema_mode: SchemaConstraintMode,
+    /// Stores the exact selected skill catalog digest when skills are enabled.
+    pub skill_catalog_digest: Option<SkillDigest>,
+    /// Stores ordered active manifest digests.
+    pub active_skill_digests: Vec<SkillDigest>,
 }
 
 /// Records everything that determined one provider request before dispatch.
@@ -60,6 +65,10 @@ pub struct ModelInvocation {
     pub surface: Vec<ModelToolDefinition>,
     /// Stores the selected generation-constraint mode.
     pub schema_mode: SchemaConstraintMode,
+    /// Stores the exact selected skill catalog digest when skills are enabled.
+    pub skill_catalog_digest: Option<SkillDigest>,
+    /// Stores ordered active manifest digests.
+    pub active_skill_digests: Vec<SkillDigest>,
     /// Stores the exact provider request prepared for dispatch.
     pub request: ProviderRequest,
 }
@@ -91,6 +100,8 @@ impl ModelInvocation {
             action_domain: basis.action_domain,
             surface: basis.surface,
             schema_mode: basis.schema_mode,
+            skill_catalog_digest: basis.skill_catalog_digest,
+            active_skill_digests: basis.active_skill_digests,
             request,
         }
     }

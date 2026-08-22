@@ -38,6 +38,9 @@ use crate::semantic::action::Action;
 use crate::semantic::domain::{ActionDomain, derive_action_domain};
 use crate::semantic::knowledge::KnowledgeState;
 use crate::semantic::observation::Observation;
+use crate::skill::{
+    SkillActivation, SkillCatalogSnapshot, SkillManifest, SkillResourceRead, read_skill_resource,
+};
 use crate::surface::compiler::{
     BaselineSchemaCompiler, CompiledSurface, SchemaConstraintMode, SurfaceCompileError,
     ToolSurfaceCompiler,
@@ -69,6 +72,7 @@ pub struct CodingAgent<M, T = FilesystemWorld> {
     tools: T,
     profile: ModelProfile,
     surface: ModelSurface,
+    skill_catalog: SkillCatalogSnapshot,
     compiler: Arc<dyn ToolSurfaceCompiler>,
     system_prompt: String,
     workspace_root: PathBuf,
@@ -109,7 +113,15 @@ where
         let surface = ModelSurface::compile(profile.bindings(), &registered)
             .expect("profile targets must belong to the built-in filesystem provider");
         let root = tools.root().to_path_buf();
-        Self::from_session(model, tools, task, profile, surface, &root)
+        Self::from_session(
+            model,
+            tools,
+            task,
+            profile,
+            surface,
+            SkillCatalogSnapshot::empty(),
+            &root,
+        )
     }
 }
 
@@ -124,6 +136,7 @@ where
         task: impl Into<String>,
         profile: ModelProfile,
         surface: ModelSurface,
+        skill_catalog: SkillCatalogSnapshot,
         workspace_root: &Path,
     ) -> Result<Self, ConversationError> {
         let conversation = Conversation::new(task)?;
@@ -132,6 +145,7 @@ where
             tools,
             profile,
             surface,
+            skill_catalog,
             workspace_root,
             conversation,
             AgentState::Running,
@@ -143,6 +157,7 @@ where
         tools: T,
         profile: ModelProfile,
         surface: ModelSurface,
+        skill_catalog: SkillCatalogSnapshot,
         workspace_root: &Path,
     ) -> Self {
         Self::from_conversation(
@@ -150,28 +165,32 @@ where
             tools,
             profile,
             surface,
+            skill_catalog,
             workspace_root,
             Conversation::empty(),
             AgentState::AwaitingUser,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_conversation(
         model: M,
         tools: T,
         profile: ModelProfile,
         surface: ModelSurface,
+        skill_catalog: SkillCatalogSnapshot,
         workspace_root: &Path,
         conversation: Conversation,
         state: AgentState,
     ) -> Self {
         let system_prompt = profile.system_prompt(workspace_root);
-        Self {
+        let mut agent = Self {
             model,
             tools,
             profile,
             surface,
             compiler: Arc::new(BaselineSchemaCompiler::new()),
+            skill_catalog: skill_catalog.clone(),
             system_prompt,
             workspace_root: workspace_root.to_path_buf(),
             session: SessionJournal::new(SessionProjection::from_parts(
@@ -187,7 +206,11 @@ where
             turn_actions: Vec::new(),
             turn_observations: Vec::new(),
             turn_executions: Vec::new(),
-        }
+        };
+        agent
+            .session
+            .record_infallible(SessionEvent::SkillCatalogObserved(skill_catalog));
+        agent
     }
 
     /// Replaces the system prompt without inserting a synthetic conversation turn.
@@ -209,6 +232,206 @@ where
     pub fn with_compiler(mut self, compiler: impl ToolSurfaceCompiler + 'static) -> Self {
         self.compiler = Arc::new(compiler);
         self
+    }
+    fn compile_with_skills(&self, compiled: CompiledSurface) -> CompiledSurface {
+        if self.skill_catalog.effective.is_empty() {
+            return compiled;
+        }
+        let mut definitions = compiled.definitions().to_vec();
+        let mut names = Vec::new();
+        for manifest in &self.skill_catalog.effective {
+            names.push(manifest.name.clone());
+        }
+        let mut description =
+            String::from("Activate a relevant skill before following it. Available skills:\n");
+        for manifest in &self.skill_catalog.effective {
+            description.push_str("- ");
+            description.push_str(&manifest.name);
+            description.push_str(": ");
+            description.push_str(&manifest.description);
+            description.push('\n');
+        }
+        definitions.push(ModelToolDefinition::new(
+            "activate_skill",
+            description,
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "enum": names}
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+        ));
+        let active = self.selected_active_skills();
+        if !active.is_empty() {
+            let mut names = Vec::new();
+            for manifest in &active {
+                names.push(manifest.name.clone());
+            }
+            definitions.push(ModelToolDefinition::new(
+                "read_skill_resource",
+                "Read one UTF-8 resource from an active skill package.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "skill": {"type": "string", "enum": names},
+                        "path": {"type": "string", "minLength": 1}
+                    },
+                    "required": ["skill", "path"],
+                    "additionalProperties": false
+                }),
+            ));
+        }
+        CompiledSurface::new(
+            compiled.mode(),
+            definitions,
+            compiled.action_domain().clone(),
+        )
+    }
+
+    fn selected_active_skills(&self) -> Vec<&SkillManifest> {
+        let mut active = Vec::new();
+        for manifest in self.session.projection().active_skills() {
+            if self.skill_catalog.get(&manifest.name).is_some() {
+                active.push(manifest);
+            }
+        }
+        active
+    }
+
+    fn compiled_system_prompt(&self) -> String {
+        let active = self.selected_active_skills();
+        if active.is_empty() {
+            return self.system_prompt.clone();
+        }
+        let mut prompt = self.system_prompt.clone();
+        prompt.push_str("\n\n<activated_skills>\n");
+        for manifest in active {
+            prompt.push_str("  <skill_content name=\"");
+            prompt.push_str(&escape_xml(&manifest.name));
+            prompt.push_str("\" location=\"");
+            prompt.push_str(&escape_xml(&manifest.discovered_path.display().to_string()));
+            prompt.push_str("\">\n");
+            prompt.push_str(&manifest.body);
+            if !manifest.body.ends_with('\n') {
+                prompt.push('\n');
+            }
+            prompt.push_str("    <skill_resources>\n");
+            for resource in &manifest.resources {
+                prompt.push_str("      <file>");
+                prompt.push_str(&escape_xml(&resource.display().to_string()));
+                prompt.push_str("</file>\n");
+            }
+            prompt.push_str("    </skill_resources>\n");
+            prompt.push_str(
+                "    Relative paths are resolved from the skill directory.\n  </skill_content>\n",
+            );
+        }
+        for resource in self.session.projection().skill_resource_reads() {
+            if self.skill_catalog.get(&resource.skill).is_none() {
+                continue;
+            }
+            prompt.push_str("  <skill_resource_content skill=\"");
+            prompt.push_str(&escape_xml(&resource.skill));
+            prompt.push_str("\" path=\"");
+            prompt.push_str(&escape_xml(&resource.path.display().to_string()));
+            prompt.push_str("\">\n");
+            prompt.push_str(&resource.contents);
+            if !resource.contents.ends_with('\n') {
+                prompt.push('\n');
+            }
+            prompt.push_str("  </skill_resource_content>\n");
+        }
+        prompt.push_str("</activated_skills>");
+        prompt
+    }
+
+    pub(super) fn execute_skill_call(&mut self, call: &ToolCall) -> Option<ModelVisibleResult> {
+        if call.name() == "activate_skill" {
+            let arguments = match serde_json::from_str::<serde_json::Value>(call.arguments_json()) {
+                Ok(arguments) => arguments,
+                Err(error) => {
+                    return Some(ModelVisibleResult::error(
+                        ModelResultErrorCode::InvalidArguments,
+                        error.to_string(),
+                    ));
+                }
+            };
+            let Some(name) = arguments.get("name").and_then(serde_json::Value::as_str) else {
+                return Some(ModelVisibleResult::error(
+                    ModelResultErrorCode::InvalidArguments,
+                    "activate_skill requires a string name",
+                ));
+            };
+            return Some(self.activate_skill_name(name));
+        }
+        if call.name() != "read_skill_resource" {
+            return None;
+        }
+        let arguments = match serde_json::from_str::<serde_json::Value>(call.arguments_json()) {
+            Ok(arguments) => arguments,
+            Err(error) => {
+                return Some(ModelVisibleResult::error(
+                    ModelResultErrorCode::InvalidArguments,
+                    error.to_string(),
+                ));
+            }
+        };
+        let Some(skill) = arguments.get("skill").and_then(serde_json::Value::as_str) else {
+            return Some(ModelVisibleResult::error(
+                ModelResultErrorCode::InvalidArguments,
+                "read_skill_resource requires a string skill",
+            ));
+        };
+        let Some(path) = arguments.get("path").and_then(serde_json::Value::as_str) else {
+            return Some(ModelVisibleResult::error(
+                ModelResultErrorCode::InvalidArguments,
+                "read_skill_resource requires a string path",
+            ));
+        };
+        let mut manifest = None;
+        for active in self.session.projection().active_skills() {
+            if active.name == skill && self.skill_catalog.get(skill).is_some() {
+                manifest = Some(active.clone());
+                break;
+            }
+        }
+        let Some(manifest) = manifest else {
+            return Some(ModelVisibleResult::error(
+                ModelResultErrorCode::NotFound,
+                format!("skill {skill} is not active"),
+            ));
+        };
+        match read_skill_resource(&manifest, Path::new(path)) {
+            Ok(resource) => {
+                let contents = resource.contents.clone();
+                self.session
+                    .record_infallible(SessionEvent::SkillResourceRead(resource));
+                Some(ModelVisibleResult::success(contents))
+            }
+            Err(error) => Some(ModelVisibleResult::error(
+                ModelResultErrorCode::InvalidPath,
+                error.to_string(),
+            )),
+        }
+    }
+
+    fn activate_skill_name(&mut self, name: &str) -> ModelVisibleResult {
+        let Some(manifest) = self.skill_catalog.get(name).cloned() else {
+            return ModelVisibleResult::error(
+                ModelResultErrorCode::NotFound,
+                format!("skill {name} is not in the selected catalog"),
+            );
+        };
+        for active in self.session.projection().active_skills() {
+            if active.name == name {
+                return ModelVisibleResult::success(format!("skill {name} is already active"));
+            }
+        }
+        self.session
+            .record_infallible(SessionEvent::SkillActivated(SkillActivation { manifest }));
+        ModelVisibleResult::success(format!("activated skill {name}"))
     }
 
     /// Generates one assistant turn and executes all of its correlated calls.
@@ -252,6 +475,17 @@ where
         let before = self.model_conversation().cursor();
         let action_domain = self.action_domain();
         let compiled = self.compiler.compile(&self.surface, &action_domain)?;
+        let compiled = self.compile_with_skills(compiled);
+        let skill_catalog_digest = if self.skill_catalog.effective.is_empty() {
+            None
+        } else {
+            Some(self.skill_catalog.digest.clone())
+        };
+        let mut active_skill_digests = Vec::new();
+        for manifest in self.selected_active_skills() {
+            active_skill_digests.push(manifest.digest.clone());
+        }
+        let system_prompt = self.compiled_system_prompt();
         let attempts = self.recovery.model_attempts_per_turn();
         let request_mode = if sink.wants_model_streaming() {
             ModelRequestMode::Streaming
@@ -273,7 +507,7 @@ where
                 + 1;
             let started = Instant::now();
             let request = self.model.prepare_request(
-                &self.system_prompt,
+                &system_prompt,
                 self.session.projection().model_conversation(),
                 compiled.definitions(),
                 request_mode,
@@ -293,6 +527,8 @@ where
                             action_domain: compiled.action_domain().clone(),
                             surface: compiled.definitions().to_vec(),
                             schema_mode: compiled.mode(),
+                            skill_catalog_digest: skill_catalog_digest.clone(),
+                            active_skill_digests: active_skill_digests.clone(),
                         },
                         request.clone(),
                     );
@@ -527,6 +763,20 @@ where
                 expected: AgentState::AwaitingUser,
                 actual: self.state(),
             });
+        }
+        self.session
+            .record_infallible(SessionEvent::SkillCatalogObserved(
+                self.skill_catalog.clone(),
+            ));
+        let message = message.into();
+        let mut names = Vec::new();
+        for manifest in &self.skill_catalog.effective {
+            names.push(manifest.name.clone());
+        }
+        for name in names {
+            if mentions_skill(&message, &name) {
+                self.activate_skill_name(&name);
+            }
         }
         self.session
             .record(SessionEvent::MessageAppended(ConversationMessage::User(
@@ -768,19 +1018,20 @@ where
         knowledge.apply(&Observation::WorkspaceObserved(workspace));
         let action_domain = derive_action_domain(&knowledge);
         let compiled = self.compiler.compile(&self.surface, &action_domain)?;
+        let compiled = self.compile_with_skills(compiled);
+        let system_prompt = self.compiled_system_prompt();
         let messages = self.model_conversation().messages().to_vec();
         let message_chars =
             serde_json::to_string(&messages).map_or(0, |serialized| serialized.chars().count());
         let tool_chars = serde_json::to_string(compiled.definitions())
             .map_or(0, |serialized| serialized.chars().count());
-        let characters = self
-            .system_prompt
+        let characters = system_prompt
             .chars()
             .count()
             .saturating_add(message_chars)
             .saturating_add(tool_chars);
         Ok(ModelInvocationPreview {
-            system_prompt: self.system_prompt.clone(),
+            system_prompt,
             messages,
             tools: compiled.definitions().to_vec(),
             action_domain,
@@ -955,6 +1206,23 @@ where
     pub fn system_prompt(&self) -> &str {
         &self.system_prompt
     }
+    /// Returns the process-selected skill catalog.
+    #[must_use]
+    pub const fn skill_catalog(&self) -> &SkillCatalogSnapshot {
+        &self.skill_catalog
+    }
+
+    /// Returns immutable active manifests in durable activation order.
+    #[must_use]
+    pub fn active_skills(&self) -> &[SkillManifest] {
+        self.session.projection().active_skills()
+    }
+
+    /// Returns exact durable resource reads in model-visible order.
+    #[must_use]
+    pub fn skill_resource_reads(&self) -> &[SkillResourceRead] {
+        self.session.projection().skill_resource_reads()
+    }
 
     /// Returns the model-facing profile selected for this session.
     #[must_use]
@@ -982,4 +1250,34 @@ where
             Some(ConversationMessage::User(_) | ConversationMessage::ToolResult(_)) | None => None,
         }
     }
+}
+fn escape_xml(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn mentions_skill(message: &str, name: &str) -> bool {
+    let needle = format!("${}", name);
+    let mut remainder = message;
+    while let Some(index) = remainder.find(&needle) {
+        let before = remainder[..index].chars().next_back();
+        let after = remainder[index.saturating_add(needle.len())..]
+            .chars()
+            .next();
+        let before_valid = before.is_none_or(|character| {
+            !character.is_ascii_alphanumeric() && character != '_' && character != '-'
+        });
+        let after_valid = after.is_none_or(|character| {
+            !character.is_ascii_alphanumeric() && character != '_' && character != '-'
+        });
+        if before_valid && after_valid {
+            return true;
+        }
+        remainder = &remainder[index.saturating_add(needle.len())..];
+    }
+    false
 }

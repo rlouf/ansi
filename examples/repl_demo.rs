@@ -108,6 +108,12 @@ impl MockHost {
                 ))?;
                 Ok(HostAction::Continue)
             }
+            MagicCommand::Skills => {
+                output.render(&ReplOutput::Notice(
+                    "mock host has no configured skills".into(),
+                ))?;
+                Ok(HostAction::Continue)
+            }
             MagicCommand::Request(turn) => {
                 output.render(&ReplOutput::Notice(format!(
                     "mock request inspection for {turn:?}: no model is connected"

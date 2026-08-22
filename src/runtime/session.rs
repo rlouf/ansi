@@ -6,6 +6,7 @@ use crate::effect::{EffectEvent, EffectId};
 use crate::provider::conversation::{Conversation, ConversationError, ConversationMessage};
 use crate::semantic::knowledge::KnowledgeState;
 use crate::semantic::observation::Observation;
+use crate::skill::{SkillActivation, SkillCatalogSnapshot, SkillManifest, SkillResourceRead};
 
 use super::agent::{AgentState, CodingTraceEvent, UserActionTrace};
 use super::context::ContextTransform;
@@ -40,6 +41,12 @@ pub enum SessionEvent {
     TurnStarted(usize),
     /// Changes the interactive lifecycle state.
     StateChanged(AgentState),
+    /// Records one exact discovered and selected skill catalog.
+    SkillCatalogObserved(SkillCatalogSnapshot),
+    /// Records one immutable skill activation.
+    SkillActivated(SkillActivation),
+    /// Records one exact read-only skill resource input.
+    SkillResourceRead(SkillResourceRead),
 }
 
 /// Disposable state derived from an ordered [`SessionEvent`] stream.
@@ -57,6 +64,9 @@ pub struct SessionProjection {
     invocation_failures: Vec<ModelInvocationFailure>,
     effect_events: Vec<EffectEvent>,
     context_transforms: Vec<ContextTransform>,
+    skill_catalogs: Vec<SkillCatalogSnapshot>,
+    active_skills: Vec<SkillManifest>,
+    skill_resource_reads: Vec<SkillResourceRead>,
 }
 
 impl SessionProjection {
@@ -84,6 +94,9 @@ impl SessionProjection {
             invocation_failures: Vec::new(),
             effect_events: Vec::new(),
             context_transforms: Vec::new(),
+            skill_catalogs: Vec::new(),
+            active_skills: Vec::new(),
+            skill_resource_reads: Vec::new(),
         }
     }
 
@@ -109,6 +122,27 @@ impl SessionProjection {
     /// current transcript.
     pub fn apply(&mut self, event: &SessionEvent) -> Result<(), ConversationError> {
         match event {
+            SessionEvent::SkillCatalogObserved(catalog) => {
+                self.skill_catalogs.push(catalog.clone());
+                Ok(())
+            }
+            SessionEvent::SkillActivated(activation) => {
+                let mut active = false;
+                for manifest in &self.active_skills {
+                    if manifest.name == activation.manifest.name {
+                        active = true;
+                        break;
+                    }
+                }
+                if !active {
+                    self.active_skills.push(activation.manifest.clone());
+                }
+                Ok(())
+            }
+            SessionEvent::SkillResourceRead(resource) => {
+                self.skill_resource_reads.push(resource.clone());
+                Ok(())
+            }
             SessionEvent::ModelInvocationPrepared(invocation) => {
                 self.invocations.push(invocation.clone());
                 Ok(())
@@ -242,6 +276,29 @@ impl SessionProjection {
         &self.context_transforms
     }
 
+    /// Returns observed catalogs in durable session order.
+    #[must_use]
+    pub fn skill_catalogs(&self) -> &[SkillCatalogSnapshot] {
+        &self.skill_catalogs
+    }
+
+    /// Returns immutable active manifests in activation order.
+    #[must_use]
+    pub fn active_skills(&self) -> &[SkillManifest] {
+        &self.active_skills
+    }
+
+    /// Returns exact skill resource results in read order.
+    #[must_use]
+    pub fn skill_resource_reads(&self) -> &[SkillResourceRead] {
+        &self.skill_resource_reads
+    }
+
+    /// Returns the latest observed skill catalog.
+    #[must_use]
+    pub fn latest_skill_catalog(&self) -> Option<&SkillCatalogSnapshot> {
+        self.skill_catalogs.last()
+    }
     /// Returns effects that started without a terminal fact.
     #[must_use]
     pub fn interrupted_effects(&self) -> Vec<EffectId> {

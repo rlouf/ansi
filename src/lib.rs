@@ -11,6 +11,7 @@ pub mod provider;
 pub mod repl;
 pub mod runtime;
 pub mod semantic;
+pub mod skill;
 mod store;
 pub mod surface;
 pub mod world;

@@ -290,6 +290,16 @@ where
         &self.agent
     }
 
+    /// Returns the selected names offered by interactive completion.
+    #[must_use]
+    pub fn skill_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for manifest in &self.agent.skill_catalog().effective {
+            names.push(manifest.name.clone());
+        }
+        names
+    }
+
     /// Returns a shareable cancellation flag for signal handlers.
     #[must_use]
     pub fn cancellation_flag(&self) -> Arc<AtomicBool> {
@@ -558,7 +568,7 @@ where
     ) -> Result<BackendAction, ReplBackendError> {
         match command {
             MagicCommand::Help => emit(ReplOutput::Notice(
-                "!command (interactive) · !!command (captured) · ! (subshell)\n%help %history %show N %output N %fork N %sessions %switch NAME_OR_ID %context %request [N] %request diff A B %diff %quit".to_owned(),
+                "!command (interactive) · !!command (captured) · ! (subshell)\n%help %history %show N %output N %fork N %sessions %switch NAME_OR_ID %context %skills %request [N] %request diff A B %diff %quit".to_owned(),
             )),
             MagicCommand::History => {
                 let history = self.render_history();
@@ -575,6 +585,7 @@ where
                     emit(ReplOutput::Notice(context));
                 }
             }
+            MagicCommand::Skills => emit(ReplOutput::Notice(self.render_skills())),
             MagicCommand::Request(turn) => self.request(turn, emit)?,
             MagicCommand::RequestDiff { before, after } => {
                 self.request_diff(before, after, emit)?;
@@ -589,6 +600,69 @@ where
             MagicCommand::Switch(session) => return self.switch(session, emit),
         }
         Ok(BackendAction::Continue)
+    }
+    fn render_skills(&self) -> String {
+        let catalog = self.agent.skill_catalog();
+        let mut rendered = String::new();
+        rendered.push_str("Available skills:\n");
+        if catalog.effective.is_empty() {
+            rendered.push_str("  (none)\n");
+        }
+        for manifest in &catalog.effective {
+            let scope = match manifest.scope {
+                crate::skill::SkillScope::Explicit => "explicit",
+                crate::skill::SkillScope::Project => "project",
+                crate::skill::SkillScope::Global => "global",
+            };
+            rendered.push_str("  $");
+            rendered.push_str(&manifest.name);
+            rendered.push_str(&format!(
+                " [{scope}] {}\n    {}\n",
+                manifest.description,
+                manifest.discovered_path.display()
+            ));
+        }
+        rendered.push_str("Active skills:\n");
+        let active = self.agent.active_skills();
+        if active.is_empty() {
+            rendered.push_str("  (none)\n");
+        }
+        for manifest in active {
+            rendered.push_str(&format!(
+                "  {} {}\n",
+                manifest.name,
+                manifest.digest.as_str()
+            ));
+        }
+        if !catalog.shadowed.is_empty() {
+            rendered.push_str("Shadowed skills:\n");
+            for shadowed in &catalog.shadowed {
+                rendered.push_str(&format!(
+                    "  {}: {} shadows {}\n",
+                    shadowed.name,
+                    shadowed.selected.display(),
+                    shadowed.shadowed.display()
+                ));
+            }
+        }
+        if !catalog.diagnostics.is_empty() {
+            rendered.push_str("Diagnostics:\n");
+            for diagnostic in &catalog.diagnostics {
+                let severity = match diagnostic.severity {
+                    crate::skill::SkillDiagnosticSeverity::Warning => "warning",
+                    crate::skill::SkillDiagnosticSeverity::Error => "error",
+                };
+                rendered.push_str(&format!(
+                    "  {severity} [{}] {}",
+                    diagnostic.code, diagnostic.message
+                ));
+                if let Some(path) = &diagnostic.path {
+                    rendered.push_str(&format!(" ({})", path.display()));
+                }
+                rendered.push('\n');
+            }
+        }
+        rendered
     }
 
     fn request(
