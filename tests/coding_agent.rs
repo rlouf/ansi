@@ -362,6 +362,15 @@ fn bash_observation_rescans_files_created_during_the_call() {
             ansi::runtime::session::SessionEvent::UserActionRecorded(action) => {
                 let _ = action;
             }
+            ansi::runtime::session::SessionEvent::SkillCatalogObserved(catalog) => {
+                let _ = catalog;
+            }
+            ansi::runtime::session::SessionEvent::SkillActivated(activation) => {
+                let _ = activation;
+            }
+            ansi::runtime::session::SessionEvent::SkillResourceRead(resource) => {
+                let _ = resource;
+            }
             ansi::runtime::session::SessionEvent::TurnStarted(turn) => {
                 let _ = turn;
             }

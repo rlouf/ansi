@@ -45,6 +45,7 @@ fn parses_text_shell_and_magic_commands() {
             MagicCommand::Switch("experiment".into()),
         ),
         ("%context", MagicCommand::Context),
+        ("%skills", MagicCommand::Skills),
         ("%request", MagicCommand::Request(None)),
         ("%request 4", MagicCommand::Request(Some(4))),
         (

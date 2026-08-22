@@ -45,18 +45,28 @@ impl TerminalRepl {
     /// ```
     #[must_use]
     pub fn new() -> Self {
+        Self::with_skill_names(&[])
+    }
+
+    /// Creates an editor that also completes selected `$skill-name` mentions.
+    #[must_use]
+    pub fn with_skill_names(skill_names: &[String]) -> Self {
         let ansi = io::stdout().is_terminal();
         let interactive = io::stdin().is_terminal() && ansi;
         let (editor, editor_file) = if interactive {
-            let commands = vec![
+            let mut commands = vec![
                 "%help".to_owned(),
                 "%history".to_owned(),
                 "%output".to_owned(),
                 "%context".to_owned(),
+                "%skills".to_owned(),
                 "%diff".to_owned(),
                 "%sessions".to_owned(),
                 "%quit".to_owned(),
             ];
+            for name in skill_names {
+                commands.push("$".to_owned() + name);
+            }
             let mut editor = Reedline::create()
                 .use_bracketed_paste(true)
                 .with_ansi_colors(ansi)

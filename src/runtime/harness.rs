@@ -20,6 +20,9 @@ use crate::semantic::observation::{
     ActionRejected, Observation, RejectionReason, WorkspaceObserved,
 };
 use crate::semantic::refs::WorkspaceRevision;
+use crate::skill::{
+    SkillCatalogSnapshot, SkillDiscoveryPolicy, SkillError, SkillSelector, discover_skills,
+};
 use crate::surface::presentation::{ModelSurface, SurfaceError};
 use crate::surface::profile::ModelProfile;
 use crate::world::filesystem::FilesystemProvider;
@@ -82,6 +85,13 @@ pub enum HarnessError {
     SessionSetup(ProviderSetupError),
     /// More than one semantic world provider was registered.
     MultipleWorlds,
+    /// Skill discovery or selection failed during session setup.
+    Skill(SkillError),
+    /// A profile already owns a runtime-reserved skill tool name.
+    SkillToolCollision {
+        /// Stores the colliding model-visible tool name.
+        name: String,
+    },
 }
 
 impl fmt::Display for HarnessError {
@@ -127,6 +137,13 @@ impl fmt::Display for HarnessError {
             Self::MultipleWorlds => {
                 formatter.write_str("only one semantic world provider may be registered")
             }
+            Self::Skill(error) => write!(formatter, "skill setup failed: {error}"),
+            Self::SkillToolCollision { name } => {
+                write!(
+                    formatter,
+                    "profile already defines runtime skill tool {name}"
+                )
+            }
         }
     }
 }
@@ -136,6 +153,7 @@ impl Error for HarnessError {
         match self {
             Self::Profile { source, .. } => Some(source),
             Self::SessionSetup(source) => Some(source),
+            Self::Skill(source) => Some(source),
             Self::EmptyToolId
             | Self::DuplicateToolContract { .. }
             | Self::InvalidToolContract { .. }
@@ -146,7 +164,8 @@ impl Error for HarnessError {
             | Self::NoProfiles
             | Self::ProfileRequired { .. }
             | Self::UnknownProfile { .. }
-            | Self::MultipleWorlds => None,
+            | Self::MultipleWorlds
+            | Self::SkillToolCollision { .. } => None,
         }
     }
 }
@@ -201,6 +220,7 @@ pub struct HarnessBuilder {
     providers: Vec<Box<dyn CapabilityProvider>>,
     profiles: Vec<ModelProfile>,
     default_profile: Option<String>,
+    skill_policy: SkillDiscoveryPolicy,
 }
 
 impl HarnessBuilder {
@@ -210,6 +230,7 @@ impl HarnessBuilder {
             providers: Vec::new(),
             profiles: Vec::new(),
             default_profile: None,
+            skill_policy: SkillDiscoveryPolicy::default(),
         }
     }
 
@@ -260,6 +281,13 @@ impl HarnessBuilder {
     pub fn default_profile(mut self, profile: ModelProfile) -> Self {
         self.default_profile = Some(profile.identity().as_str().to_owned());
         self.profiles.push(profile);
+        self
+    }
+
+    /// Selects independently configurable skill discovery behavior.
+    #[must_use]
+    pub fn skill_discovery(mut self, policy: SkillDiscoveryPolicy) -> Self {
+        self.skill_policy = policy;
         self
     }
 
@@ -336,6 +364,7 @@ impl HarnessBuilder {
             provider_tools,
             profiles,
             default_profile,
+            skill_policy: self.skill_policy,
         })
     }
 }
@@ -372,6 +401,7 @@ pub struct Harness {
     provider_tools: Vec<Vec<CapabilityId>>,
     profiles: BTreeMap<String, CompiledProfile>,
     default_profile: Option<String>,
+    skill_policy: SkillDiscoveryPolicy,
 }
 
 impl Harness {
@@ -418,7 +448,35 @@ impl Harness {
         root: impl AsRef<Path>,
         requested: Option<&str>,
     ) -> Result<HarnessSession, HarnessError> {
+        self.session_with_skills(root, requested, SkillSelector::All, Vec::new())
+    }
+
+    /// Creates a workspace-bound session with process-local skill selection.
+    pub fn session_with_skills(
+        &self,
+        root: impl AsRef<Path>,
+        requested: Option<&str>,
+        selector: SkillSelector,
+        additional_roots: Vec<PathBuf>,
+    ) -> Result<HarnessSession, HarnessError> {
         let (tools, world, profile, surface) = self.start_session(root, requested)?;
+        let mut policy = self.skill_policy.clone();
+        for root in additional_roots {
+            policy = policy.with_root(root);
+        }
+        let catalog =
+            discover_skills(tools.root(), &policy, &selector).map_err(HarnessError::Skill)?;
+        if !catalog.effective.is_empty() {
+            for definition in surface.definitions() {
+                if definition.name() == "activate_skill"
+                    || definition.name() == "read_skill_resource"
+                {
+                    return Err(HarnessError::SkillToolCollision {
+                        name: definition.name().to_owned(),
+                    });
+                }
+            }
+        }
         Ok(HarnessSession {
             tools: SessionEnvironment {
                 router: tools,
@@ -426,6 +484,7 @@ impl Harness {
             },
             profile,
             surface,
+            catalog,
         })
     }
 
@@ -494,9 +553,16 @@ pub struct HarnessSession {
     tools: SessionEnvironment,
     profile: ModelProfile,
     surface: ModelSurface,
+    catalog: SkillCatalogSnapshot,
 }
 
 impl HarnessSession {
+    /// Returns the exact discovered and selected skill catalog.
+    #[must_use]
+    pub const fn skill_catalog(&self) -> &SkillCatalogSnapshot {
+        &self.catalog
+    }
+
     /// Creates a coding agent using this session's executor, profile, and workspace.
     pub fn into_agent<M>(
         self,
@@ -507,7 +573,15 @@ impl HarnessSession {
         M: ConversationModel,
     {
         let root = self.tools.router.root().to_path_buf();
-        CodingAgent::from_session(model, self.tools, task, self.profile, self.surface, &root)
+        CodingAgent::from_session(
+            model,
+            self.tools,
+            task,
+            self.profile,
+            self.surface,
+            self.catalog,
+            &root,
+        )
     }
 
     /// Creates an agent that is waiting for its first interactive user turn.
@@ -530,7 +604,14 @@ impl HarnessSession {
         M: ConversationModel,
     {
         let root = self.tools.router.root().to_path_buf();
-        CodingAgent::from_interactive_session(model, self.tools, self.profile, self.surface, &root)
+        CodingAgent::from_interactive_session(
+            model,
+            self.tools,
+            self.profile,
+            self.surface,
+            self.catalog,
+            &root,
+        )
     }
 
     /// Returns the selected authored profile.

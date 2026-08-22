@@ -88,6 +88,8 @@ pub enum MagicCommand {
     Switch(String),
     /// Displays the current model context.
     Context,
+    /// Displays discovered, active, shadowed, and invalid skills.
+    Skills,
     /// Displays the latest request or the latest attempt for one turn.
     Request(Option<u64>),
     /// Compares the latest requests for two turns.
@@ -209,6 +211,7 @@ fn parse_magic(command: &str) -> Result<MagicCommand, ParseReplInputError> {
         "sessions" => no_arguments(name, &arguments, MagicCommand::Sessions),
         "switch" => session_argument(name, &arguments),
         "context" => no_arguments(name, &arguments, MagicCommand::Context),
+        "skills" => no_arguments(name, &arguments, MagicCommand::Skills),
         "request" => request_arguments(&arguments),
         "diff" => no_arguments(name, &arguments, MagicCommand::Diff),
         "quit" => no_arguments(name, &arguments, MagicCommand::Quit),

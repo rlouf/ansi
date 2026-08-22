@@ -29,6 +29,7 @@ tempfile = "3"
 ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 unicode-width = "0.2"
 wait-timeout = "0.2"
+serde_yaml = "0.9.34"
 
 [profile.release]
 lto = true

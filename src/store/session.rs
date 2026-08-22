@@ -154,6 +154,9 @@ enum JournalEventManifest {
     TurnRecorded(ObjectId),
     UserActionRecorded(ObjectId),
     TurnStarted(usize),
+    SkillCatalogObserved(ObjectId),
+    SkillActivated(ObjectId),
+    SkillResourceRead(ObjectId),
     StateChanged(AgentState),
 }
 
@@ -688,6 +691,15 @@ impl ContentSessionStore {
                 return Err(session_error("event is not a runtime checkpoint"));
             }
             SessionEvent::TurnStarted(_turn) => {
+                return Err(session_error("event is not a runtime checkpoint"));
+            }
+            SessionEvent::SkillCatalogObserved(_catalog) => {
+                return Err(session_error("event is not a runtime checkpoint"));
+            }
+            SessionEvent::SkillActivated(_activation) => {
+                return Err(session_error("event is not a runtime checkpoint"));
+            }
+            SessionEvent::SkillResourceRead(_resource) => {
                 return Err(session_error("event is not a runtime checkpoint"));
             }
             SessionEvent::StateChanged(_state) => {
@@ -1570,6 +1582,54 @@ fn put_journal_event(
                 None,
             )
         }
+        SessionEvent::SkillCatalogObserved(catalog) => {
+            let id = put_typed(
+                transaction,
+                "ansi.skill_catalog",
+                "ansi.skill_catalog.v1",
+                catalog,
+                Vec::new(),
+            )?;
+            (
+                JournalEventManifest::SkillCatalogObserved(id.clone()),
+                vec![id],
+                None,
+                None,
+                None,
+            )
+        }
+        SessionEvent::SkillActivated(activation) => {
+            let id = put_typed(
+                transaction,
+                "ansi.skill_activation",
+                "ansi.skill_activation.v1",
+                activation,
+                Vec::new(),
+            )?;
+            (
+                JournalEventManifest::SkillActivated(id.clone()),
+                vec![id],
+                None,
+                None,
+                None,
+            )
+        }
+        SessionEvent::SkillResourceRead(resource) => {
+            let id = put_typed(
+                transaction,
+                "ansi.skill_resource_read",
+                "ansi.skill_resource_read.v1",
+                resource,
+                Vec::new(),
+            )?;
+            (
+                JournalEventManifest::SkillResourceRead(id.clone()),
+                vec![id],
+                None,
+                None,
+                None,
+            )
+        }
         SessionEvent::TurnStarted(turn) => (
             JournalEventManifest::TurnStarted(*turn),
             Vec::new(),
@@ -1668,6 +1728,30 @@ fn get_journal_events(
                     return Err(session_error("user-action event has no value"));
                 };
                 SessionEvent::UserActionRecorded(action)
+            }
+            JournalEventManifest::SkillCatalogObserved(catalog) => {
+                SessionEvent::SkillCatalogObserved(get_typed(
+                    store,
+                    &catalog,
+                    "ansi.skill_catalog",
+                    "ansi.skill_catalog.v1",
+                )?)
+            }
+            JournalEventManifest::SkillActivated(activation) => {
+                SessionEvent::SkillActivated(get_typed(
+                    store,
+                    &activation,
+                    "ansi.skill_activation",
+                    "ansi.skill_activation.v1",
+                )?)
+            }
+            JournalEventManifest::SkillResourceRead(resource) => {
+                SessionEvent::SkillResourceRead(get_typed(
+                    store,
+                    &resource,
+                    "ansi.skill_resource_read",
+                    "ansi.skill_resource_read.v1",
+                )?)
             }
             JournalEventManifest::TurnStarted(turn) => SessionEvent::TurnStarted(turn),
             JournalEventManifest::StateChanged(state) => SessionEvent::StateChanged(state),
@@ -2102,7 +2186,18 @@ fn put_prompt_provenance(
         invocation_value.request.metadata().options(),
         Vec::new(),
     )?;
-    let inputs = vec![system, prefix, surface, options];
+    let mut inputs = vec![system, prefix, surface, options];
+    let skill_basis = put_typed(
+        transaction,
+        "ansi.skill_invocation_basis",
+        "ansi.skill_invocation_basis.v1",
+        &json!({
+            "catalog_digest": invocation_value.skill_catalog_digest,
+            "active_manifest_digests": invocation_value.active_skill_digests,
+        }),
+        Vec::new(),
+    )?;
+    inputs.push(skill_basis);
     let prompt = put_typed(
         transaction,
         "ansi.model_request",
@@ -2117,7 +2212,7 @@ fn put_prompt_provenance(
     derivation_inputs.push(turn.action_domain.clone());
     put_derivation(
         transaction,
-        "PromptCompilation:v1",
+        "PromptCompilation:v2",
         prompt.clone(),
         derivation_inputs,
         &json!({

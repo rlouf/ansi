@@ -6,7 +6,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, IsTerminal, Read as _, Write as _};
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[cfg(unix)]
@@ -32,6 +32,10 @@ use crate::repl::{
 };
 use crate::runtime::agent::{CodingAgent, CodingAgentError};
 use crate::runtime::harness::{Harness, HarnessError, HarnessSession, SessionEnvironment};
+use crate::skill::{
+    SkillCatalogSnapshot, SkillDiagnostic, SkillDiagnosticSeverity, SkillDiscoveryPolicy,
+    SkillError, SkillManifest, SkillScope, SkillSelector, discover_skills,
+};
 use crate::store::session::{
     SessionSummary, list_sessions, rebuild_store, rename_session, resolve_session,
     short_session_id, validate_session_name, verify_store,
@@ -62,6 +66,57 @@ enum Command {
     Sessions(SessionsArgs),
     /// Verifies or rebuilds the durable content store.
     Store(StoreArgs),
+    /// Inspects and validates discovered Agent Skills packages.
+    Skills(SkillsArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(arg_required_else_help = true)]
+struct SkillsArgs {
+    #[command(subcommand)]
+    command: SkillsCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum SkillsCommand {
+    /// Lists the effective selected skill catalog and discovery diagnostics.
+    List(SkillListArgs),
+    /// Shows one selected skill's metadata, location, resources, and digest.
+    Show(SkillShowArgs),
+    /// Validates one skill directory or SKILL.md file in isolation.
+    Validate(SkillValidateArgs),
+}
+
+#[derive(Debug, Args)]
+struct SkillListArgs {
+    #[command(flatten)]
+    discovery: SkillDiscoveryArgs,
+    #[arg(long, help = "Emit JSON instead of human-readable output")]
+    json: bool,
+}
+
+#[derive(Clone, Copy)]
+enum SkillValidation {
+    Valid,
+    Invalid,
+}
+
+#[derive(Debug, Args)]
+struct SkillShowArgs {
+    #[arg(value_name = "NAME", help = "Exact selected skill name")]
+    name: String,
+    #[command(flatten)]
+    discovery: SkillDiscoveryArgs,
+    #[arg(long, help = "Emit JSON instead of human-readable output")]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct SkillValidateArgs {
+    #[arg(value_name = "PATH", help = "Skill directory or SKILL.md path")]
+    path: PathBuf,
+    #[arg(long, help = "Emit JSON instead of human-readable output")]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -102,9 +157,43 @@ struct CliSessionArgs {
     )]
     max_steps: Option<NonZeroUsize>,
     #[command(flatten)]
+    discovery: SkillDiscoveryArgs,
+    #[command(flatten)]
     persistence: PersistenceArgs,
     #[arg(long, help = "Emit newline-delimited structured events")]
     json: bool,
+}
+
+#[derive(Debug, Args)]
+struct SkillDiscoveryArgs {
+    #[arg(
+        long,
+        default_value = "all",
+        value_name = "SELECTOR",
+        help = "Select skills: all, none, project, global, or only:NAME[,NAME...]"
+    )]
+    skills: String,
+    #[arg(
+        long = "skill-dir",
+        value_name = "PATH",
+        help = "Add a higher-precedence skill discovery root"
+    )]
+    skill_dirs: Vec<PathBuf>,
+}
+
+impl SkillDiscoveryArgs {
+    fn selector(&self) -> Result<SkillSelector, CliError> {
+        SkillSelector::parse(&self.skills).map_err(skill_usage)
+    }
+
+    fn catalog(&self, workspace: &Path) -> Result<SkillCatalogSnapshot, CliError> {
+        let selector = self.selector()?;
+        let mut policy = SkillDiscoveryPolicy::default();
+        for root in &self.skill_dirs {
+            policy = policy.with_root(root.clone());
+        }
+        discover_skills(workspace, &policy, &selector).map_err(skill_usage)
+    }
 }
 
 #[derive(Debug, Args)]
@@ -702,6 +791,7 @@ fn execute(cli: Cli, harness: Harness) -> Result<u8, CliError> {
             Ok(0)
         }
         Some(Command::Sessions(args)) => run_sessions(args),
+        Some(Command::Skills(args)) => run_skills(args),
         Some(Command::Store(args)) => run_store(args),
         None => run_session(cli.session, harness),
     }
@@ -755,6 +845,261 @@ fn run_store(args: StoreArgs) -> Result<u8, CliError> {
         }
     }
     Ok(0)
+}
+
+fn run_skills(args: SkillsArgs) -> Result<u8, CliError> {
+    let SkillsArgs { command } = args;
+    match command {
+        SkillsCommand::List(list) => {
+            let SkillListArgs { discovery, json } = list;
+            let workspace = canonical_workspace()?;
+            let catalog = discovery.catalog(&workspace)?;
+            render_skill_catalog(&catalog, json)?;
+            Ok(0)
+        }
+        SkillsCommand::Show(show) => {
+            let SkillShowArgs {
+                name,
+                discovery,
+                json,
+            } = show;
+            let workspace = canonical_workspace()?;
+            let catalog = discovery.catalog(&workspace)?;
+            render_skill(&catalog, &name, json)?;
+            Ok(0)
+        }
+        SkillsCommand::Validate(validate) => {
+            let SkillValidateArgs { path, json } = validate;
+            validate_skill(path, json)
+        }
+    }
+}
+
+fn canonical_workspace() -> Result<PathBuf, CliError> {
+    fs::canonicalize(".").map_err(|error| CliError::Io {
+        message: format!("could not resolve current workspace: {error}"),
+    })
+}
+
+fn render_skill_catalog(catalog: &SkillCatalogSnapshot, json_output: bool) -> Result<(), CliError> {
+    if json_output {
+        println!("{}", encode_cli_json(catalog)?);
+        return Ok(());
+    }
+    if catalog.effective.is_empty() {
+        println!("no selected skills");
+    }
+    for manifest in &catalog.effective {
+        println!(
+            "${} [{}] {}\n  {}",
+            manifest.name,
+            skill_scope(manifest.scope),
+            manifest.description,
+            manifest.discovered_path.display()
+        );
+    }
+    if !catalog.shadowed.is_empty() {
+        println!("shadowed skills:");
+        for shadowed in &catalog.shadowed {
+            println!(
+                "  {}: {} shadows {}",
+                shadowed.name,
+                shadowed.selected.display(),
+                shadowed.shadowed.display()
+            );
+        }
+    }
+    render_skill_diagnostics(&catalog.diagnostics);
+    Ok(())
+}
+
+fn render_skill(
+    catalog: &SkillCatalogSnapshot,
+    name: &str,
+    json_output: bool,
+) -> Result<(), CliError> {
+    let Some(manifest) = catalog.get(name) else {
+        return Err(CliError::Usage {
+            message: format!(
+                "skill {name} is not selected; selected skills are {}",
+                selected_skill_names(catalog)
+            ),
+        });
+    };
+    if json_output {
+        println!(
+            "{}",
+            encode_cli_json(&json!({
+                "skill": manifest,
+                "diagnostics": catalog.diagnostics,
+            }))?
+        );
+        return Ok(());
+    }
+    println!("name: {}", manifest.name);
+    println!("description: {}", manifest.description);
+    println!("scope: {}", skill_scope(manifest.scope));
+    println!("path: {}", manifest.discovered_path.display());
+    println!("digest: {}", manifest.digest.as_str());
+    if let Some(license) = &manifest.license {
+        println!("license: {license}");
+    }
+    if let Some(compatibility) = &manifest.compatibility {
+        println!("compatibility: {compatibility}");
+    }
+    if let Some(allowed_tools) = &manifest.allowed_tools {
+        println!("allowed-tools: {}", encode_cli_json(allowed_tools)?);
+    }
+    if !manifest.metadata.is_empty() {
+        println!("metadata: {}", encode_cli_json(&manifest.metadata)?);
+    }
+    println!("resources:");
+    if manifest.resources.is_empty() {
+        println!("  (none)");
+    }
+    for resource in &manifest.resources {
+        println!("  {}", resource.display());
+    }
+    render_skill_diagnostics(&catalog.diagnostics);
+    Ok(())
+}
+
+fn validate_skill(path: PathBuf, json_output: bool) -> Result<u8, CliError> {
+    let path = fs::canonicalize(&path).map_err(|error| CliError::Usage {
+        message: format!(
+            "could not resolve skill package {}: {error}",
+            path.display()
+        ),
+    })?;
+    let metadata = fs::metadata(&path).map_err(|error| CliError::Io {
+        message: error.to_string(),
+    })?;
+    let path = if metadata.is_dir() {
+        path.join("SKILL.md")
+    } else {
+        if path.file_name().and_then(|name| name.to_str()) != Some("SKILL.md") {
+            return Err(CliError::Usage {
+                message: "skill manifest file must be named SKILL.md".to_owned(),
+            });
+        }
+        path
+    };
+    if !path.is_file() {
+        return Err(CliError::Usage {
+            message: format!("skill package does not contain {}", path.display()),
+        });
+    }
+    let Some(root) = path.parent() else {
+        return Err(CliError::Usage {
+            message: "skill manifest has no package directory".to_owned(),
+        });
+    };
+    let policy = SkillDiscoveryPolicy::explicit(vec![root.to_path_buf()]);
+    let catalog = discover_skills(root, &policy, &SkillSelector::All).map_err(skill_usage)?;
+    let mut manifest = None;
+    for candidate in &catalog.effective {
+        if candidate.discovered_path == path {
+            manifest = Some(candidate);
+            break;
+        }
+    }
+    let mut validation = match manifest {
+        Some(_manifest) => SkillValidation::Valid,
+        None => SkillValidation::Invalid,
+    };
+    for diagnostic in &catalog.diagnostics {
+        match diagnostic.severity {
+            SkillDiagnosticSeverity::Warning => {}
+            SkillDiagnosticSeverity::Error => validation = SkillValidation::Invalid,
+        }
+    }
+    let valid = match validation {
+        SkillValidation::Valid => true,
+        SkillValidation::Invalid => false,
+    };
+    if json_output {
+        println!(
+            "{}",
+            encode_cli_json(&json!({
+                "valid": valid,
+                "skill": manifest,
+                "diagnostics": catalog.diagnostics,
+            }))?
+        );
+    } else {
+        match (manifest, validation) {
+            (Some(manifest), SkillValidation::Valid) => println!(
+                "valid skill {} ({})",
+                manifest.name,
+                manifest.digest.as_str()
+            ),
+            (Some(_manifest), SkillValidation::Invalid) => {
+                println!("invalid skill {}", path.display())
+            }
+            (None, SkillValidation::Valid) => {
+                println!("invalid skill {}", path.display())
+            }
+            (None, SkillValidation::Invalid) => {
+                println!("invalid skill {}", path.display())
+            }
+        }
+        render_skill_diagnostics(&catalog.diagnostics);
+    }
+    match validation {
+        SkillValidation::Valid => Ok(0),
+        SkillValidation::Invalid => Ok(1),
+    }
+}
+
+fn render_skill_diagnostics(diagnostics: &[SkillDiagnostic]) {
+    if diagnostics.is_empty() {
+        return;
+    }
+    println!("diagnostics:");
+    for diagnostic in diagnostics {
+        let severity = match diagnostic.severity {
+            SkillDiagnosticSeverity::Warning => "warning",
+            SkillDiagnosticSeverity::Error => "error",
+        };
+        match &diagnostic.path {
+            Some(path) => println!(
+                "  {severity} [{}] {} ({})",
+                diagnostic.code,
+                diagnostic.message,
+                path.display()
+            ),
+            None => println!("  {severity} [{}] {}", diagnostic.code, diagnostic.message),
+        }
+    }
+}
+
+fn skill_scope(scope: SkillScope) -> &'static str {
+    match scope {
+        SkillScope::Explicit => "explicit",
+        SkillScope::Project => "project",
+        SkillScope::Global => "global",
+    }
+}
+
+fn selected_skill_names(catalog: &SkillCatalogSnapshot) -> String {
+    let mut names = String::new();
+    for SkillManifest { name, .. } in &catalog.effective {
+        if !names.is_empty() {
+            names.push_str(", ");
+        }
+        names.push_str(name);
+    }
+    if names.is_empty() {
+        "(none)".to_owned()
+    } else {
+        names
+    }
+}
+
+fn skill_usage(error: SkillError) -> CliError {
+    CliError::Usage {
+        message: error.to_string(),
+    }
 }
 
 enum ResolvedSessionRequest {
@@ -1023,12 +1368,17 @@ fn run_session(args: CliSessionArgs, harness: Harness) -> Result<u8, CliError> {
         prompt,
         model,
         max_steps,
+        discovery,
         persistence,
         json,
     } = args;
     let (session_store, session_request) = persistence.resolve()?;
     let model = model.resolve()?;
-    let session = harness.session(".", model.profile())?;
+    let skills = discovery.selector()?;
+    let factory_skills = skills.clone();
+    let factory_skill_dirs = discovery.skill_dirs.clone();
+    let session =
+        harness.session_with_skills(".", model.profile(), skills, discovery.skill_dirs)?;
     let workspace_root = session.workspace_root().to_path_buf();
     let selection =
         resolve_session_request(session_store.as_deref(), &workspace_root, session_request)?;
@@ -1045,7 +1395,12 @@ fn run_session(args: CliSessionArgs, harness: Harness) -> Result<u8, CliError> {
     };
     let backend = AnsiAgentBackend::with_session_factory(agent, step_budget, move || {
         let session = harness
-            .session(&workspace_root, factory_model.profile())
+            .session_with_skills(
+                &workspace_root,
+                factory_model.profile(),
+                factory_skills.clone(),
+                factory_skill_dirs.clone(),
+            )
             .map_err(|error| error.to_string())?;
         Ok(factory_model.interactive_agent(session))
     });
@@ -1097,7 +1452,7 @@ fn run_session(args: CliSessionArgs, harness: Harness) -> Result<u8, CliError> {
         return Ok(exit_code);
     }
 
-    let mut terminal = TerminalRepl::new();
+    let mut terminal = TerminalRepl::with_skill_names(&backend.skill_names());
 
     loop {
         let event = terminal

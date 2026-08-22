@@ -46,6 +46,9 @@ where
         action_domain: &ActionDomain,
         sink: &mut dyn CodingAgentEventSink,
     ) -> ModelVisibleResult {
+        if let Some(result) = self.execute_skill_call(call) {
+            return result;
+        }
         let decoded = if call.id().starts_with(TEXT_CALL_ID_PREFIX) {
             let text = match &self.conversation().messages()[assistant_message_index] {
                 ConversationMessage::Assistant(message) => message.content(),
