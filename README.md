@@ -1,51 +1,71 @@
 # ansi
 
-**ansi** is an interactive interpreter for coding agents. Its kernel separates
-verified world state, canonical actions, and model-specific presentation
-profiles, so the same coding operation can be presented as Pi `read`, Claude
-Code `Read`, or shell-shaped `cat` without duplicating execution policy.
+**The inspectable agent REPL.**
 
-Knowledge-derived action domains are the technical differentiator. The
-interpreter offers the model actions justified by what the runtime has actually
-observed, then revalidates every action at execution time:
+ansi lets you work with a coding agent in an interactive terminal, steer it
+turn by turn, and return to the same session later. Every action is recorded,
+so you can inspect exactly what happened.
 
-```text
-World.observe -> Observation -> KnowledgeState
-                              -> ActionDomain
+## See it work
 
-ModelProfile + ActionDomain -> ToolSurfaceCompiler -> model surface
-model output -> profile lowering -> Action -> World.execute -> Observation
+Here is an abridged interactive session. The omitted lines are live tool
+activity.
+
+```console
+$ cd my-project
+$ ansi --name parser-fix
+/home/me/my-project · gpt-5.6-sol · parser-fix
+
+1 │ Find and fix the failing parser tests
+
+...
+
+Fixed escaped delimiters and added regression coverage.
+
+✓ 4 steps · 1 file edited · 2 commands passed · 18s · /show 1 for details
+
+Session saved as parser-fix (7d2e41).
+
+Next steps:
+  Resume it:  ansi --resume parser-fix
+  Inspect it: ansi sessions show parser-fix
+
+2 │ Does the fix preserve escaped delimiters?
+
+...
+
+Yes. I added coverage for escaped delimiters and the existing cases still pass.
+
+✓ 2 steps · 1 command passed · 6s · /show 2 for details
+
+^D
+
+$ ansi --resume parser-fix 'Run the full test suite'
+...
 ```
 
-The packaged CLI defaults to the Pi profile:
-
-```text
-read  bash  edit  write  search_web  fetch_url
-```
-
-It also includes a Claude Code compatibility profile (`Read`, `Write`, `Edit`,
-`Glob`, `Grep`, `Bash`) and a constrained shell-command profile. Profiles own
-the system prompt and model-visible syntax. They do not change action meaning
-or filesystem authority.
-
-Every packaged profile also includes `search_web` and `fetch_url`, backed by
-Parallel's [Search](https://docs.parallel.ai/search/search-quickstart) and
-[Extract](https://docs.parallel.ai/extract/extract-quickstart) APIs. Export a
-Parallel API key before starting ansi:
+`ansi --continue` resumes the most recently updated session in the current
+workspace. At any point, inspect a session without invoking a model:
 
 ```bash
-export PARALLEL_API_KEY="your-api-key"
-ansi
+ansi sessions list
+ansi sessions show parser-fix --last
+ansi sessions show parser-fix --last --output
+ansi sessions show parser-fix --last --request
 ```
 
-The provider reuses Parallel's session identifier between searches and fetches
-within one ansi session. Without `PARALLEL_API_KEY`, ansi still starts normally;
-a web-tool call returns a recoverable configuration error.
+## Get started
 
-## Run the interpreter
+### Install and connect a model
 
-Sign in with the Codex CLI once, then start the interpreter from the repository
-the agent should modify:
+Build and install ansi from this checkout:
+
+```bash
+cargo install --path .
+```
+
+Sign in with the Codex CLI once, then start the REPL from the repository the
+agent should modify:
 
 ```bash
 codex login
@@ -68,21 +88,51 @@ ansi --provider openai \
   --model your-model
 ```
 
-The same command is Unix-friendly outside a terminal:
+### Tools and profiles
+
+The packaged CLI defaults to the Pi tool profile:
+
+```text
+read  bash  edit  write  search_web  fetch_url
+```
+
+It also includes a Claude Code compatibility profile (`Read`, `Write`, `Edit`,
+`Glob`, `Grep`, `Bash`) and a constrained shell-command profile. Profiles own
+the system prompt and model-visible syntax. They do not change action meaning
+or filesystem authority.
+
+`search_web` and `fetch_url` use Parallel's
+[Search](https://docs.parallel.ai/search/search-quickstart) and
+[Extract](https://docs.parallel.ai/extract/extract-quickstart) APIs. To enable
+them, export an API key before starting ansi:
+
+```bash
+export PARALLEL_API_KEY="your-api-key"
+```
+
+Without `PARALLEL_API_KEY`, ansi still starts normally and web-tool calls return
+a recoverable configuration error. Search and fetch calls in one ansi session
+reuse the same Parallel session identifier.
+
+### One-shot tasks and pipelines
+
+ansi is also Unix-friendly outside a terminal:
 
 ```bash
 ansi "fix the parser tests"
 git diff | ansi "review this"
 ansi "summarize" < build.log
 ansi "explain the architecture" > answer.md
-ansi --json "fix the tests" > events.jsonl
+ansi --jsonl "fix the tests" > events.jsonl
 ```
 
 When stdout is a terminal, ansi renders the human transcript. When stdout is
 piped, only the final assistant answer is written there; tool activity and
-diagnostics go to stderr. `--json` emits newline-delimited structured runtime
+diagnostics go to stderr. `--jsonl` emits newline-delimited structured runtime
 events instead. Without a positional instruction, redirected stdin is read in
 full as one prompt rather than split into one turn per line.
+
+### Work in the REPL
 
 Natural-language prompts, user shell processes, model actions, observations,
 and rendered output belong to one numbered session history. Human and model
@@ -133,23 +183,25 @@ Forks branch agent context but deliberately share the live workspace. The REPL
 states that explicitly when forking or switching. An isolated coding fork will
 require a separate Git-worktree feature.
 
+### Persistent sessions
+
 Sessions persist by default in `$HOME/.ansi/sessions.sqlite`. Each ansi
 invocation starts fresh unless `--continue` resumes the most recently updated
-session or `--resume SESSION` selects one by full ID, short ID, or name. Omit
-the `--resume` value in a terminal to choose from an interactive list.
+session or `--resume SESSION` selects one by full ID, short ID, or name. Use
+`--choose-session` to choose from an interactive list.
 
 ```bash
 ansi --name auth-fix "Investigate the login regression"
 ansi --continue
 ansi --resume auth-fix
-ansi sessions
+ansi sessions list
 ansi sessions rename auth-fix login-regression
 ```
 
-`ansi sessions` shows recency, names, and the first prompt as a preview without
-entering the REPL. Names are unique within a workspace and do not replace the
-stable session ID. Use `/sessions` and `/switch NAME_OR_ID` for the same
-discovery and selection workflow interactively.
+`ansi sessions list` shows recency, names, and the first prompt as a preview
+without entering the REPL. Names are unique within a workspace and do not
+replace the stable session ID. Use `/sessions` and `/switch NAME_OR_ID` for the
+same discovery and selection workflow interactively.
 
 The shared database namespaces journals by canonical workspace identity, so a
 session from one repository cannot be resumed in another. Fresh sessions are
@@ -174,6 +226,8 @@ the current journal format; it contains conversation and capability history and
 should be protected like other local development state. On Unix, ansi restricts
 the default `$HOME/.ansi` directory to the current user.
 
+### Terminal output
+
 Assistant text streams from both the Codex Responses endpoint and compatible
 Chat Completions SSE endpoints. Codex response items, including encrypted
 reasoning state, are retained in durable conversation history and replayed
@@ -193,11 +247,11 @@ Fixed escaped delimiters and added regression coverage.
 
 Failed commands, rejected actions, cancellations, and runtime errors remain
 visible. `/show N` replays the complete recorded trace, while `/output N`
-displays exact captured stdout and stderr. Raw non-terminal output and `--json`
-retain their detailed event behavior. Human `!` commands inherit the terminal
-and display their own output live.
+displays exact captured stdout and stderr. Raw non-terminal output and
+`--jsonl` retain their detailed event behavior. Human `!` commands inherit the
+terminal and display their own output live.
 
-## Run an isolated one-shot task
+## Run a bounded, ephemeral task
 
 Pass a prompt directly and disable persistence when the task should not join the
 durable workspace session:
@@ -260,6 +314,36 @@ cargo run --example repl_demo
 The public `ansi::repl` module also exposes `AnsiAgentBackend`, which connects
 the terminal events to an interactive `CodingAgent` without coupling the
 renderer to a provider implementation.
+
+## How it works
+
+Profiles control the names and shapes a model sees. The runtime lowers those
+calls to canonical actions, validates them against observed workspace state,
+and records the complete result in the session journal.
+
+```text
+prompt
+  |
+  v
+model <---- profile + current action domain
+  |
+  v
+model-visible tool call
+  |
+  v
+canonical action ---> validate ---> world ---> observation
+       |                                      |
+       +------------- durable journal <-------+
+                            |
+                      +-----+-----+
+                      |           |
+                   resume      inspect
+```
+
+This separation means the same coding operation can appear as Pi `read`,
+Claude Code `Read`, or shell-shaped `cat` without duplicating execution policy.
+The runtime offers the model actions justified by what it has observed, then
+revalidates every action at execution time.
 
 ## Semantic runtime
 
