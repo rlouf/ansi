@@ -238,3 +238,27 @@ fn harness_can_disable_environment_discovery() {
         "Execute a Bash command in the workspace."
     );
 }
+
+#[test]
+fn builtin_profiles_present_parallel_web_tools() {
+    let harness = Harness::builtin().unwrap();
+    let workspace = TempDir::new().unwrap();
+
+    for profile in ["pi", "claude-code", "shell-command"] {
+        let session = harness.session(workspace.path(), Some(profile)).unwrap();
+        let mut agent = session.into_interactive_agent(SingleCallModel);
+        let preview = agent.preview_model_invocation().unwrap();
+        let mut search = false;
+        let mut fetch = false;
+        for tool in preview.tools() {
+            if tool.name() == "search_web" {
+                search = true;
+            }
+            if tool.name() == "fetch_url" {
+                fetch = true;
+            }
+        }
+        assert!(search, "{profile} omitted search_web");
+        assert!(fetch, "{profile} omitted fetch_url");
+    }
+}

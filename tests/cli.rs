@@ -1523,7 +1523,10 @@ fn terminal_turn_defaults_to_the_exact_pi_tool_surface() {
         .iter()
         .map(|tool| tool["function"]["name"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(names, ["read", "bash", "edit", "write"]);
+    assert_eq!(
+        names,
+        ["read", "bash", "edit", "write", "search_web", "fetch_url"]
+    );
     assert_eq!(body["tool_choice"], "auto");
     assert!(body.get("reasoning_effort").is_none());
     assert!(body.get("parallel_tool_calls").is_none());
@@ -1566,7 +1569,7 @@ fn dynamic_constraints_narrow_the_provider_tool_surface() {
         .iter()
         .map(|tool| tool["function"]["name"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(names, ["read", "bash", "write"]);
+    assert_eq!(names, ["read", "bash", "write", "search_web", "fetch_url"]);
     let read = tools
         .iter()
         .find(|tool| tool["function"]["name"] == "read")
@@ -1672,7 +1675,7 @@ fn second_request_contains_call_and_correlated_result() {
 }
 
 #[test]
-fn shell_command_profile_executes_command_text_without_exposing_read_or_search_tools() {
+fn shell_command_profile_executes_command_text_without_exposing_file_read_or_search_tools() {
     let root = TempDir::new().unwrap();
     fs::write(root.path().join("input.txt"), "alpha\nbeta\n").unwrap();
     let server = FakeServer::new(vec![
@@ -1704,7 +1707,7 @@ fn shell_command_profile_executes_command_text_without_exposing_read_or_search_t
         .iter()
         .map(|tool| tool["function"]["name"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(names, ["Edit", "Write", "Bash"]);
+    assert_eq!(names, ["Edit", "Write", "Bash", "search_web", "fetch_url"]);
     let second: Value = serde_json::from_str(&requests[1].body).unwrap();
     assert_eq!(second["messages"][2]["content"], "cat input.txt");
     assert_eq!(

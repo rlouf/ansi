@@ -20,13 +20,27 @@ model output -> profile lowering -> Action -> World.execute -> Observation
 The packaged CLI defaults to the Pi profile:
 
 ```text
-read  bash  edit  write
+read  bash  edit  write  search_web  fetch_url
 ```
 
 It also includes a Claude Code compatibility profile (`Read`, `Write`, `Edit`,
 `Glob`, `Grep`, `Bash`) and a constrained shell-command profile. Profiles own
 the system prompt and model-visible syntax. They do not change action meaning
 or filesystem authority.
+
+Every packaged profile also includes `search_web` and `fetch_url`, backed by
+Parallel's [Search](https://docs.parallel.ai/search/search-quickstart) and
+[Extract](https://docs.parallel.ai/extract/extract-quickstart) APIs. Export a
+Parallel API key before starting ansi:
+
+```bash
+export PARALLEL_API_KEY="your-api-key"
+ansi
+```
+
+The provider reuses Parallel's session identifier between searches and fetches
+within one ansi session. Without `PARALLEL_API_KEY`, ansi still starts normally;
+a web-tool call returns a recoverable configuration error.
 
 ## Run the interpreter
 

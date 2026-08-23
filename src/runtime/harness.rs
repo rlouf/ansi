@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use crate::capability::parallel::ParallelProvider;
 use crate::capability::{
     Capability, CapabilityErrorCode, CapabilityExecutor, CapabilityId, CapabilityInvocation,
     CapabilityOutcome, CapabilityProvider, ProviderSetupError, SessionContext, ToolContract,
@@ -426,9 +427,22 @@ impl Harness {
     pub fn builtin() -> Result<Self, HarnessError> {
         Self::builder()
             .world(FilesystemProvider)
-            .default_profile(ModelProfile::pi())
-            .profile(ModelProfile::claude_code())
-            .profile(ModelProfile::shell_command())
+            .provider(ParallelProvider::from_environment())
+            .default_profile(
+                ModelProfile::pi()
+                    .bind(crate::surface::profile::web::search())
+                    .bind(crate::surface::profile::web::fetch()),
+            )
+            .profile(
+                ModelProfile::claude_code()
+                    .bind(crate::surface::profile::web::search())
+                    .bind(crate::surface::profile::web::fetch()),
+            )
+            .profile(
+                ModelProfile::shell_command()
+                    .bind(crate::surface::profile::web::search())
+                    .bind(crate::surface::profile::web::fetch()),
+            )
             .build()
     }
 

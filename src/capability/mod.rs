@@ -2,6 +2,7 @@
 
 mod api;
 pub mod builtin;
+pub mod parallel;
 
 pub use api::{
     Capability, CapabilityErrorCode, CapabilityExecutor, CapabilityId, CapabilityInvocation,

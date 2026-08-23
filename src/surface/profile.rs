@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::capability::CapabilityId;
 use crate::capability::builtin::{FS_EDIT, FS_GLOB, FS_READ, FS_SEARCH, FS_WRITE, PROCESS_BASH};
+use crate::capability::parallel::{WEB_FETCH, WEB_SEARCH, fetch_contract, search_contract};
 use crate::provider::model::ModelToolDefinition;
 use crate::surface::builtin::{claude_definitions, pi_definitions};
 use crate::surface::presentation::{
@@ -269,6 +270,35 @@ pub mod shell {
             CommandTrigger::new("rg"),
             "shell_command",
             RgCodec,
+        )
+    }
+}
+
+/// Packaged web-tool presentation bindings.
+pub mod web {
+    use super::*;
+
+    /// Presents canonical web search as `search_web`.
+    pub fn search() -> StructuredTool {
+        StructuredTool::new(
+            CapabilityId::new(WEB_SEARCH),
+            ModelToolDefinition::new(
+                "search_web",
+                "Search the web for current or factual information. Provide one to five concise keyword queries and a self-contained objective when context would improve relevance.",
+                search_contract().canonical_parameters().clone(),
+            ),
+        )
+    }
+
+    /// Presents canonical URL extraction as `fetch_url`.
+    pub fn fetch() -> StructuredTool {
+        StructuredTool::new(
+            CapabilityId::new(WEB_FETCH),
+            ModelToolDefinition::new(
+                "fetch_url",
+                "Fetch relevant content from up to twenty public URLs. Use an objective for focused excerpts and request full_content only when the complete page is needed.",
+                fetch_contract().canonical_parameters().clone(),
+            ),
         )
     }
 }
