@@ -277,9 +277,9 @@ struct Frontmatter {
     license: Option<String>,
     compatibility: Option<String>,
     #[serde(default)]
-    metadata: BTreeMap<String, serde_yaml::Value>,
+    metadata: BTreeMap<String, serde_yaml_ng::Value>,
     #[serde(rename = "allowed-tools")]
-    allowed_tools: Option<serde_yaml::Value>,
+    allowed_tools: Option<serde_yaml_ng::Value>,
 }
 
 struct DiscoveryRoot {
@@ -534,7 +534,7 @@ fn parse_manifest(
         );
         return None;
     };
-    let value = match serde_yaml::from_str::<Frontmatter>(yaml) {
+    let value = match serde_yaml_ng::from_str::<Frontmatter>(yaml) {
         Ok(value) => value,
         Err(error) => {
             diag(

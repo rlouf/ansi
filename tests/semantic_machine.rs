@@ -57,7 +57,8 @@ fn read_snapshot_unlocks_only_a_revision_bound_exact_edit() {
     let after_read = derive_action_domain(&state);
     let edit_domain = after_read.editable_files().get(&source).unwrap();
     assert_eq!(edit_domain.base_revision(), &revision("file-1"));
-    let encoded = serde_cbor::to_vec(&after_read).unwrap();
+    let mut encoded = Vec::new();
+    ciborium::into_writer(&after_read, &mut encoded).unwrap();
     assert!(!String::from_utf8_lossy(&encoded).contains("return False"));
 
     let valid = Action::Edit(Edit {

@@ -200,8 +200,10 @@ impl StoredObject {
         data: &T,
         links: Vec<ObjectId>,
     ) -> Result<Self, StoreError> {
-        let value = serde_cbor::value::to_value(data).map_err(encode_error)?;
-        let bytes = serde_cbor::to_vec(&value).map_err(encode_error)?;
+        let mut value = ciborium::value::Value::serialized(data).map_err(encode_error)?;
+        canonicalize_cbor(&mut value);
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&value, &mut bytes).map_err(encode_error)?;
         Ok(Self {
             kind: kind.into(),
             schema: schema.into(),
@@ -232,8 +234,33 @@ impl StoredObject {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(content)
             .map_err(encode_error)?;
-        serde_cbor::from_slice(&bytes).map_err(encode_error)
+        ciborium::from_reader(bytes.as_slice()).map_err(encode_error)
     }
+}
+
+fn canonicalize_cbor(value: &mut ciborium::value::Value) {
+    if let Some((_tag, value)) = value.as_tag_mut() {
+        canonicalize_cbor(value);
+        return;
+    }
+    if let Some(values) = value.as_array_mut() {
+        for value in values {
+            canonicalize_cbor(value);
+        }
+        return;
+    }
+    let Some(entries) = value.as_map_mut() else {
+        return;
+    };
+    for (key, value) in entries.iter_mut() {
+        canonicalize_cbor(key);
+        canonicalize_cbor(value);
+    }
+    entries.sort_by(|(left, _), (right, _)| {
+        let left = ciborium::value::CanonicalValue::from(left.clone());
+        let right = ciborium::value::CanonicalValue::from(right.clone());
+        left.cmp(&right)
+    });
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -999,6 +1026,19 @@ mod tests {
             derivation.id().unwrap().as_str(),
             vectors["derivations"][0]["id"].as_str().unwrap()
         );
+    }
+
+    #[test]
+    fn canonical_cbor_orders_map_keys_by_encoded_length() {
+        let object = StoredObject::new_cbor(
+            "example",
+            "ansi.example.v1",
+            &json!({"aa": 1, "z": 2}),
+            Vec::new(),
+        )
+        .unwrap();
+
+        assert_eq!(object.data["content"], "omF6AmJhYQE=");
     }
 
     #[test]

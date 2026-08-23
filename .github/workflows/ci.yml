@@ -53,3 +53,22 @@ jobs:
         run: rustup toolchain install stable --profile minimal --component clippy
       - name: Run Clippy
         run: cargo +stable clippy --all-targets --all-features --locked -- -D warnings
+
+  dependencies:
+    name: Dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install dependency checks
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.22.2,cargo-deny@0.20.2
+          fallback: none
+      - name: Audit RustSec advisories
+        run: cargo audit --deny warnings
+      - name: Check dependency policy
+        run: cargo deny check advisories bans sources

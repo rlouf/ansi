@@ -53,8 +53,9 @@ fn provider_continuation_state_survives_persistence() {
         .push_assistant(AssistantMessage::text("done").with_provider_state(state))
         .unwrap();
 
-    let encoded = serde_cbor::to_vec(&conversation).unwrap();
-    let decoded: Conversation = serde_cbor::from_slice(&encoded).unwrap();
+    let mut encoded = Vec::new();
+    ciborium::into_writer(&conversation, &mut encoded).unwrap();
+    let decoded: Conversation = ciborium::from_reader(encoded.as_slice()).unwrap();
 
     assert_eq!(decoded, conversation);
     let ConversationMessage::Assistant(message) = &decoded.messages()[1] else {
