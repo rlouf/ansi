@@ -412,3 +412,7 @@ cargo test --doc --locked
 cargo clippy --all-targets --locked -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 ```
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
