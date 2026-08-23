@@ -3,6 +3,8 @@
 .env.*
 !.env.example
 /notes.md
+/cli.md
+/spec/
 
 # Added by cargo
 
