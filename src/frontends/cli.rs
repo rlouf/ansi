@@ -1,5 +1,16 @@
 //! Binary CLI composition, provider selection, and event rendering.
 
+mod model;
+mod sessions;
+mod skills;
+
+use self::model::ModelArgs;
+use self::sessions::{
+    canonical_workspace, encode_cli_json, run_session, run_sessions, runtime_output_value,
+    session_backend_error, usage_error,
+};
+use self::skills::{run_skills, skill_usage};
+
 use std::env;
 use std::error::Error;
 use std::fmt;
@@ -55,7 +66,10 @@ use crate::surface::compiler::{
 #[command(
     name = "ansi",
     version,
-    about = "Interprets interactive or one-shot coding-agent sessions",
+    about = "A terminal coding agent for interactive and one-shot work",
+    long_about = "ANSI is a terminal coding agent for interactive and one-shot work.\n\nRun it without a prompt to start an interactive session, or provide a prompt for one submission. Administrative commands inspect sessions, skills, and the durable store without starting the agent.",
+    after_long_help = "Examples:\n  ansi\n  ansi 'Explain this repository'\n  ansi --continue\n  ansi sessions list\n  ansi skills list\n\nRun `ansi <COMMAND> --help` for command-specific workflows.",
+    override_usage = "ansi [OPTIONS]\n       ansi [OPTIONS] 'PROMPT'\n       ansi <COMMAND> [OPTIONS]",
     subcommand_precedence_over_arg = true
 )]
 struct Cli {
@@ -72,15 +86,15 @@ struct SharedArgs {
     #[arg(
         short = 'C',
         long,
-        global = true,
         value_name = "PATH",
+        help_heading = "Environment and integrations",
         help = "Select the workspace without changing the invoking shell directory"
     )]
     workspace: Option<PathBuf>,
     #[arg(
         long,
-        global = true,
         value_name = "PATH",
+        help_heading = "Sessions",
         help = "Override the default $HOME/.ansi/sessions.sqlite store"
     )]
     session_store: Option<PathBuf>,
@@ -88,19 +102,43 @@ struct SharedArgs {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Generates shell completion scripts.
+    #[command(
+        about = "Generate a shell completion script",
+        long_about = "Generate ANSI command and option completions for a supported shell.",
+        after_long_help = "Examples:\n  ansi completions bash > ~/.local/share/bash-completion/completions/ansi\n  ansi completions fish > ~/.config/fish/completions/ansi.fish\n  ansi completions zsh > ~/.zfunc/_ansi\n  ansi completions powershell > ansi.ps1\n\nBash scripts may also be loaded for the current shell with:\n  source <(ansi completions bash)"
+    )]
     Completions(CompletionArgs),
-    /// Lists and manages sessions for the current workspace.
+    #[command(
+        about = "List and manage sessions for the current workspace",
+        long_about = "Sessions preserve agent conversations for one workspace. List them, inspect recorded turns and model requests, assign memorable names, or remove a session namespace without running a model.",
+        after_long_help = "Examples:\n  ansi sessions list\n  ansi sessions show NAME\n  ansi sessions rename OLD NEW\n  ansi sessions delete NAME"
+    )]
     Sessions(SessionsArgs),
-    /// Verifies or rebuilds the durable content store.
+    #[command(
+        about = "Verify or rebuild the durable content store",
+        long_about = "The durable store keeps canonical content-addressed session graphs and disposable event indexes. Verification is read-only and checks hashes, links, derivations, indexes, and session projections. Rebuilding replaces only disposable indexes derived from canonical graphs; it does not rewrite canonical objects.",
+        after_long_help = "Examples:\n  ansi store verify\n  ansi store verify --json\n  ansi store rebuild\n\nRun verification first. Rebuild only when verification reports an index or projection problem."
+    )]
     Store(StoreArgs),
-    /// Inspects and validates discovered Agent Skills packages.
+    #[command(
+        about = "Inspect and validate discovered Agent Skills packages",
+        long_about = "Skills are instruction packages discovered from explicit roots, project roots, and global roots, in that precedence order. Selection filters the merged catalog: `project` excludes global skills, `global` selects global skills, and `only:NAME[,NAME...]` selects exact effective names.\n\nUse `list` to discover selected skills, `show` to inspect one, and `validate` to check a package in isolation. Activate a selected skill in a prompt with `$skill-name`.",
+        after_long_help = "Examples:\n  ansi skills list\n  ansi skills list --skills project\n  ansi skills show review\n  ansi skills validate .ansi/skills/review\n  ansi '$review Check this change'\n\nDiscovery order:\n  1. Each --skill-dir PATH (highest precedence)\n  2. .ansi/skills and .agents/skills from the workspace to its Git root\n  3. $HOME/.ansi/skills and $HOME/.agents/skills"
+    )]
     Skills(SkillsArgs),
 }
 
 #[derive(Debug, Args)]
 #[command(arg_required_else_help = true)]
 struct SkillsArgs {
+    #[arg(
+        short = 'C',
+        long,
+        global = true,
+        value_name = "PATH",
+        help = "Select the workspace whose project skills are discovered"
+    )]
+    workspace: Option<PathBuf>,
     #[command(subcommand)]
     command: SkillsCommand,
 }
@@ -152,6 +190,13 @@ struct StoreArgs {
     #[arg(
         long,
         global = true,
+        value_name = "PATH",
+        help = "Override the default $HOME/.ansi/sessions.sqlite store"
+    )]
+    session_store: Option<PathBuf>,
+    #[arg(
+        long,
+        global = true,
         help = "Emit JSON instead of human-readable output"
     )]
     json: bool,
@@ -171,6 +216,7 @@ enum StoreCommand {
 struct CliSessionArgs {
     #[arg(
         value_name = "PROMPT",
+        help_heading = "Arguments",
         help = "Prompt to run; omit for interactive mode"
     )]
     prompt: Option<String>,
@@ -179,6 +225,7 @@ struct CliSessionArgs {
     #[arg(
         long,
         value_name = "N",
+        help_heading = "Agent behavior",
         help = "Limit model/tool steps for one submission; unlimited when omitted"
     )]
     max_steps: Option<NonZeroUsize>,
@@ -186,6 +233,7 @@ struct CliSessionArgs {
         long = "no-environment-discovery",
         action = clap::ArgAction::SetFalse,
         default_value_t = true,
+        help_heading = "Environment and integrations",
         help = "Do not inspect platform details or catalogued CLI utilities"
     )]
     environment_discovery: bool,
@@ -196,6 +244,7 @@ struct CliSessionArgs {
     #[arg(
         long = "jsonl",
         alias = "json",
+        help_heading = "Output",
         help = "Emit versioned newline-delimited runtime events"
     )]
     jsonl: bool,
@@ -207,13 +256,15 @@ struct SkillDiscoveryArgs {
         long,
         default_value = "all",
         value_name = "SELECTOR",
-        help = "Select skills: all, none, project, global, or only:NAME[,NAME...]"
+        help_heading = "Skills",
+        help = "Select all, none, project, global, or exact only:NAME[,NAME...] skills"
     )]
     skills: String,
     #[arg(
         long = "skill-dir",
         value_name = "PATH",
-        help = "Add a higher-precedence skill discovery root"
+        help_heading = "Skills",
+        help = "Add a discovery root before project and global roots; repeatable"
     )]
     skill_dirs: Vec<PathBuf>,
 }
@@ -239,12 +290,14 @@ struct PersistenceArgs {
         long,
         value_name = "SESSION",
         conflicts_with_all = ["ephemeral", "continue_session", "choose_session", "name"],
+        help_heading = "Sessions",
         help = "Resume by full ID, short ID, or name"
     )]
     resume: Option<String>,
     #[arg(
         long = "continue",
         conflicts_with_all = ["ephemeral", "resume", "choose_session", "name"],
+        help_heading = "Sessions",
         help = "Resume the most recently updated session in this workspace"
     )]
     continue_session: bool,
@@ -252,18 +305,21 @@ struct PersistenceArgs {
         long,
         value_name = "NAME",
         conflicts_with_all = ["ephemeral", "resume", "continue_session", "choose_session"],
+        help_heading = "Sessions",
         help = "Give a new session a workspace-local name"
     )]
     name: Option<String>,
     #[arg(
         long,
         conflicts_with_all = ["ephemeral", "resume", "continue_session", "name"],
+        help_heading = "Sessions",
         help = "Choose a stored session interactively"
     )]
     choose_session: bool,
     #[arg(
         long,
         conflicts_with_all = ["session_store", "resume", "continue_session", "choose_session", "name"],
+        help_heading = "Sessions",
         help = "Disable session persistence for this invocation"
     )]
     ephemeral: bool,
@@ -271,23 +327,52 @@ struct PersistenceArgs {
 
 #[derive(Debug, Args)]
 struct CompletionArgs {
-    #[arg(value_enum)]
+    #[arg(
+        value_enum,
+        value_name = "SHELL",
+        help = "Shell whose completion script to generate"
+    )]
     shell: Shell,
 }
 
 #[derive(Debug, Args)]
 struct SessionsArgs {
+    #[command(flatten)]
+    scope: SessionCommandScope,
     #[arg(long, global = true, help = "Emit one versioned JSON document")]
     json: bool,
     #[command(subcommand)]
     command: Option<SessionsCommand>,
 }
 
+#[derive(Debug, Args)]
+struct SessionCommandScope {
+    #[arg(
+        short = 'C',
+        long,
+        global = true,
+        value_name = "PATH",
+        help = "Select the workspace whose sessions are managed"
+    )]
+    workspace: Option<PathBuf>,
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        help = "Override the default $HOME/.ansi/sessions.sqlite store"
+    )]
+    session_store: Option<PathBuf>,
+}
+
 #[derive(Debug, Subcommand)]
 enum SessionsCommand {
     /// Lists sessions in descending update order.
     List,
-    /// Inspects one stored session without entering the REPL.
+    #[command(
+        about = "Inspect one stored session without entering the REPL",
+        long_about = "Inspect a stored session without running a model. With no view option, this shows session metadata and its submitted turns. Select `--turn N` or `--last` to replay a turn. Add `--output` for captured shell-command output, or `--request` for the last prepared model request. Use `--events` for event-oriented pagination.",
+        after_long_help = "Examples:\n  ansi sessions show NAME\n  ansi sessions show NAME --turn 2\n  ansi sessions show NAME --last\n  ansi sessions show NAME --turn 2 --output\n  ansi sessions show NAME --last --request\n  ansi sessions show NAME --events --after 100 --limit 25"
+    )]
     Show(SessionShowArgs),
     /// Assigns a workspace-local name to a stored session.
     Rename(SessionRenameArgs),
@@ -300,19 +385,51 @@ enum SessionsCommand {
 struct SessionShowArgs {
     #[arg(value_name = "SESSION", help = "Session ID, short ID, or name")]
     session: String,
-    #[arg(long, value_name = "TURN", conflicts_with = "events")]
+    #[arg(
+        long,
+        value_name = "TURN",
+        conflicts_with = "events",
+        help = "Show one numbered submitted turn"
+    )]
     turn: Option<u64>,
-    #[arg(long, conflicts_with = "events")]
+    #[arg(
+        long,
+        conflicts_with = "events",
+        help = "Select the most recent submitted turn"
+    )]
     last: bool,
-    #[arg(long, requires = "turn_selector", conflicts_with_all = ["events", "request"])]
+    #[arg(
+        long,
+        requires = "turn_selector",
+        conflicts_with_all = ["events", "request"],
+        help = "Show captured shell-command output for the selected turn"
+    )]
     output: bool,
-    #[arg(long, conflicts_with = "events")]
+    #[arg(
+        long,
+        conflicts_with = "events",
+        help = "Show the last prepared model request, optionally within a selected turn"
+    )]
     request: bool,
-    #[arg(long, conflicts_with_all = ["turn", "last", "output", "request"])]
+    #[arg(
+        long,
+        conflicts_with_all = ["turn", "last", "output", "request"],
+        help = "List recorded events instead of the turn-oriented view"
+    )]
     events: bool,
-    #[arg(long, value_name = "EVENT", requires = "events")]
+    #[arg(
+        long,
+        value_name = "EVENT",
+        requires = "events",
+        help = "Return events strictly after this event number"
+    )]
     after: Option<u64>,
-    #[arg(long, value_name = "N", requires = "events")]
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "events",
+        help = "Limit the number of returned events"
+    )]
     limit: Option<NonZeroUsize>,
 }
 
@@ -398,196 +515,6 @@ fn session_store_path(
         DirectoryCreation::Preserve => {}
     }
     Ok(directory.join("sessions.sqlite"))
-}
-
-#[derive(Debug, Args)]
-struct ModelArgs {
-    #[arg(
-        long,
-        value_enum,
-        env = "ANSI_PROVIDER",
-        help = "Model transport; defaults to codex unless OpenAI endpoint flags are supplied"
-    )]
-    provider: Option<ModelProvider>,
-    #[arg(long, env = "ANSI_BASE_URL", help = "Provider API base URL")]
-    base_url: Option<String>,
-    #[arg(
-        long,
-        env = "ANSI_MODEL",
-        help = "Model identifier; Codex defaults to gpt-5.6-sol"
-    )]
-    model: Option<String>,
-    #[arg(long, value_enum)]
-    reasoning_effort: Option<ReasoningEffort>,
-    #[arg(long, value_enum, help = "Schema constraint mode [default: baseline]")]
-    constraints: Option<SchemaConstraintMode>,
-    #[arg(long, help = "Compiled profile identity; defaults to the ansi default")]
-    profile: Option<String>,
-    #[arg(
-        long,
-        help = "Environment variable containing an OpenAI-compatible token"
-    )]
-    bearer_token_env: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum ModelProvider {
-    Codex,
-    #[value(name = "openai")]
-    OpenAi,
-}
-
-#[derive(Clone)]
-enum CliModelConfig {
-    Codex(ChatGptCodexConfig),
-    OpenAi(OpenAiChatCompletionsConfig),
-}
-
-enum CliModel {
-    Codex(ChatGptCodexModel),
-    OpenAi(OpenAiChatCompletionsModel),
-}
-
-impl ConversationModel for CliModel {
-    fn prepare_request(
-        &self,
-        system_prompt: &str,
-        conversation: &Conversation,
-        tools: &[ModelToolDefinition],
-        mode: ModelRequestMode,
-    ) -> Result<ProviderRequest, ModelError> {
-        match self {
-            Self::Codex(model) => model.prepare_request(system_prompt, conversation, tools, mode),
-            Self::OpenAi(model) => model.prepare_request(system_prompt, conversation, tools, mode),
-        }
-    }
-
-    fn generate<'a>(
-        &'a mut self,
-        request: &'a ProviderRequest,
-        events: &'a mut dyn ModelEventSink,
-        cancellation: CancellationToken,
-    ) -> ModelGeneration<'a> {
-        match self {
-            Self::Codex(model) => model.generate(request, events, cancellation),
-            Self::OpenAi(model) => model.generate(request, events, cancellation),
-        }
-    }
-}
-
-#[derive(Clone)]
-struct AgentLaunch {
-    config: CliModelConfig,
-    constraints: SchemaConstraintMode,
-    profile: Option<String>,
-}
-
-type CliAgent = CodingAgent<CliModel, SessionEnvironment>;
-
-impl ModelArgs {
-    fn resolve(self) -> Result<AgentLaunch, CliError> {
-        let Self {
-            provider,
-            base_url,
-            model,
-            reasoning_effort,
-            constraints,
-            profile,
-            bearer_token_env,
-        } = self;
-        let provider = provider.unwrap_or_else(|| {
-            if base_url.is_some() || bearer_token_env.is_some() {
-                ModelProvider::OpenAi
-            } else {
-                ModelProvider::Codex
-            }
-        });
-        let config = match provider {
-            ModelProvider::Codex => {
-                if bearer_token_env.is_some() {
-                    return Err(CliError::Usage {
-                        message: String::from(
-                            "--bearer-token-env is only valid with --provider openai",
-                        ),
-                    });
-                }
-                let mut config =
-                    ChatGptCodexConfig::subscription(base_url.as_deref(), model.as_deref())?;
-                if let Some(effort) = reasoning_effort {
-                    config = config.with_reasoning_effort(effort);
-                }
-                CliModelConfig::Codex(config)
-            }
-            ModelProvider::OpenAi => {
-                let Some(base_url) = base_url else {
-                    return Err(CliError::Usage {
-                        message: "--base-url or ANSI_BASE_URL is required for --provider openai"
-                            .to_owned(),
-                    });
-                };
-                let Some(model) = model else {
-                    return Err(CliError::Usage {
-                        message: "--model or ANSI_MODEL is required for --provider openai"
-                            .to_owned(),
-                    });
-                };
-                let mut config = OpenAiChatCompletionsConfig::new(base_url, model)?;
-                if let Some(effort) = reasoning_effort {
-                    config = config.with_reasoning_effort(effort);
-                }
-                if let Some(name) = bearer_token_env {
-                    let value = env::var(&name).map_err(|error| CliError::MissingBearerToken {
-                        name,
-                        message: error.to_string(),
-                    })?;
-                    config = config.with_bearer_token(BearerToken::new(value)?);
-                }
-                CliModelConfig::OpenAi(config)
-            }
-        };
-        Ok(AgentLaunch {
-            config,
-            constraints: constraints.unwrap_or(SchemaConstraintMode::Baseline),
-            profile,
-        })
-    }
-}
-
-impl AgentLaunch {
-    fn model_name(&self) -> &str {
-        match &self.config {
-            CliModelConfig::Codex(config) => config.model(),
-            CliModelConfig::OpenAi(config) => config.model(),
-        }
-    }
-
-    fn profile(&self) -> Option<&str> {
-        self.profile.as_deref()
-    }
-
-    fn model(&self) -> CliModel {
-        match &self.config {
-            CliModelConfig::Codex(config) => {
-                CliModel::Codex(ChatGptCodexModel::new(config.clone()))
-            }
-            CliModelConfig::OpenAi(config) => {
-                CliModel::OpenAi(OpenAiChatCompletionsModel::new(config.clone()))
-            }
-        }
-    }
-
-    fn configure_agent(&self, agent: CliAgent) -> CliAgent {
-        match self.constraints {
-            SchemaConstraintMode::Baseline => agent.with_compiler(BaselineSchemaCompiler::new()),
-            SchemaConstraintMode::Static => agent.with_compiler(StaticSchemaCompiler::new()),
-            SchemaConstraintMode::Dynamic => agent.with_compiler(DynamicSchemaCompiler::new()),
-        }
-    }
-
-    fn interactive_agent(&self, session: HarnessSession) -> CliAgent {
-        let agent = session.into_interactive_agent(self.model());
-        self.configure_agent(agent)
-    }
 }
 
 #[derive(Debug)]
@@ -836,10 +763,14 @@ pub fn run_coding_cli_with(harness: Harness) -> ExitCode {
     let command = Cli::command().mut_arg("profile", |argument| {
         configure_profile_argument(argument, &profile_names, default_profile.as_deref())
     });
-    let matches = command.get_matches();
+    let arguments = env::args_os().collect::<Vec<_>>();
+    let literal_prompt = arguments.iter().any(|argument| argument == "--");
+    let matches = command.get_matches_from(arguments);
     let explicit_run_options = has_explicit_run_options(&matches);
     let cli = Cli::from_arg_matches(&matches).expect("clap matches must decode into the CLI");
-    let exit_code = match execute(cli, harness, explicit_run_options) {
+    let result = protect_root_command_typos(&cli, literal_prompt)
+        .and_then(|()| execute(cli, harness, explicit_run_options));
+    let exit_code = match result {
         Ok(exit_code) => exit_code,
         Err(error) => {
             eprintln!("error: {error}");
@@ -847,6 +778,56 @@ pub fn run_coding_cli_with(harness: Harness) -> ExitCode {
         }
     };
     ExitCode::from(exit_code)
+}
+
+fn protect_root_command_typos(cli: &Cli, literal_prompt: bool) -> Result<(), CliError> {
+    if literal_prompt || cli.command.is_some() {
+        return Ok(());
+    }
+    let Some(prompt) = cli.session.prompt.as_deref() else {
+        return Ok(());
+    };
+    let mut suggestion = None;
+    let mut best_distance = usize::MAX;
+    for command in ["completions", "sessions", "skills", "store"] {
+        let distance = edit_distance(prompt, command);
+        if distance <= 2 && distance < best_distance {
+            suggestion = Some(command);
+            best_distance = distance;
+        }
+    }
+    let Some(command) = suggestion else {
+        return Ok(());
+    };
+    let prompt = shell_words::join([prompt]);
+    Err(usage_error(format!(
+        "Did you mean `ansi {command}`?\nTo send the text as a literal prompt, run `ansi -- {prompt}`."
+    )))
+}
+
+fn edit_distance(left: &str, right: &str) -> usize {
+    let left = left.chars().collect::<Vec<_>>();
+    let right = right.chars().collect::<Vec<_>>();
+    let mut previous = Vec::with_capacity(right.len().saturating_add(1));
+    for index in 0..=right.len() {
+        previous.push(index);
+    }
+    for (left_index, left_character) in left.iter().enumerate() {
+        let mut current = Vec::with_capacity(right.len().saturating_add(1));
+        current.push(left_index.saturating_add(1));
+        for (right_index, right_character) in right.iter().enumerate() {
+            let substitution = if left_character == right_character {
+                previous[right_index]
+            } else {
+                previous[right_index].saturating_add(1)
+            };
+            let deletion = previous[right_index.saturating_add(1)].saturating_add(1);
+            let insertion = current[right_index].saturating_add(1);
+            current.push(substitution.min(deletion).min(insertion));
+        }
+        previous = current;
+    }
+    previous[right.len()]
 }
 
 fn has_explicit_run_options(matches: &clap::ArgMatches) -> bool {
@@ -908,6 +889,7 @@ fn execute(cli: Cli, harness: Harness, explicit_run_options: bool) -> Result<u8,
                     message: error.to_string(),
                 });
             }
+            render_completion_guidance(args.shell);
             Ok(0)
         }
         Some(Command::Sessions(args)) => {
@@ -957,12 +939,65 @@ fn reject_run_options(args: &CliSessionArgs, explicit_model_options: bool) -> Re
     Ok(())
 }
 
+fn scoped_path(
+    root: Option<PathBuf>,
+    command: Option<PathBuf>,
+    option: &str,
+) -> Result<Option<PathBuf>, CliError> {
+    match (root, command) {
+        (Some(root), Some(command)) if root == command => Ok(Some(root)),
+        (Some(root), Some(command)) => Err(usage_error(format!(
+            "{option} may be specified only once (received {} and {})",
+            root.display(),
+            command.display()
+        ))),
+        (Some(root), None) => Ok(Some(root)),
+        (None, Some(command)) => Ok(Some(command)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn render_completion_guidance(shell: Shell) {
+    if !is_human_stdout() {
+        return;
+    }
+    let shell = shell.to_string();
+    let guidance = if shell == "bash" {
+        "Install for future Bash shells:\n  ansi completions bash > ~/.local/share/bash-completion/completions/ansi\n\nLoad in this shell:\n  source <(ansi completions bash)"
+    } else if shell == "elvish" {
+        "Load in this Elvish shell:\n  eval (ansi completions elvish | slurp)"
+    } else if shell == "fish" {
+        "Install for future Fish shells:\n  ansi completions fish > ~/.config/fish/completions/ansi.fish"
+    } else if shell == "powershell" {
+        "Save and load in PowerShell:\n  ansi completions powershell > ansi.ps1\n  . ./ansi.ps1"
+    } else if shell == "zsh" {
+        "Install for future Zsh shells:\n  mkdir -p ~/.zfunc\n  ansi completions zsh > ~/.zfunc/_ansi\n  Add ~/.zfunc to fpath before running compinit."
+    } else {
+        "See `ansi completions --help` for installation guidance."
+    };
+    eprintln!("\n{guidance}");
+}
+
+fn is_human_stdout() -> bool {
+    io::stdout().is_terminal()
+}
+
+fn is_human_stderr() -> bool {
+    io::stderr().is_terminal()
+}
+
 fn run_store(args: StoreArgs, session_store: Option<PathBuf>) -> Result<u8, CliError> {
+    let StoreArgs {
+        session_store: command_session_store,
+        json,
+        command,
+    } = args;
+    let session_store = scoped_path(session_store, command_session_store, "--session-store")?;
     let path = session_store_path(session_store, DirectoryCreation::Preserve)?;
-    match args.command {
+    match command {
         StoreCommand::Verify => {
             let report = verify_store(&path).map_err(session_backend_error)?;
-            if args.json {
+            if json {
                 println!(
                     "{}",
                     encode_cli_json(&json!({
@@ -985,11 +1020,14 @@ fn run_store(args: StoreArgs, session_store: Option<PathBuf>) -> Result<u8, CliE
                     report.workspaces,
                     report.sessions,
                 );
+                if is_human_stdout() {
+                    println!("\nThe durable store is consistent; no rebuild is needed.");
+                }
             }
         }
         StoreCommand::Rebuild => {
             let report = rebuild_store(&path).map_err(session_backend_error)?;
-            if args.json {
+            if json {
                 println!(
                     "{}",
                     encode_cli_json(&json!({
@@ -1003,1248 +1041,12 @@ fn run_store(args: StoreArgs, session_store: Option<PathBuf>) -> Result<u8, CliE
                     "rebuilt {} event indexes across {} workspaces",
                     report.index_entries, report.workspaces,
                 );
-            }
-        }
-    }
-    Ok(0)
-}
-
-fn run_skills(args: SkillsArgs, workspace: Option<PathBuf>) -> Result<u8, CliError> {
-    let SkillsArgs { command } = args;
-    match command {
-        SkillsCommand::List(list) => {
-            let SkillListArgs { discovery, json } = list;
-            let workspace = canonical_workspace(workspace.as_deref())?;
-            let catalog = discovery.catalog(&workspace)?;
-            render_skill_catalog(&catalog, json)?;
-            Ok(0)
-        }
-        SkillsCommand::Show(show) => {
-            let SkillShowArgs {
-                name,
-                discovery,
-                json,
-            } = show;
-            let workspace = canonical_workspace(workspace.as_deref())?;
-            let catalog = discovery.catalog(&workspace)?;
-            render_skill(&catalog, &name, json)?;
-            Ok(0)
-        }
-        SkillsCommand::Validate(validate) => {
-            let SkillValidateArgs { path, json } = validate;
-            validate_skill(path, json)
-        }
-    }
-}
-
-fn render_skill_catalog(catalog: &SkillCatalogSnapshot, json_output: bool) -> Result<(), CliError> {
-    if json_output {
-        println!("{}", encode_cli_json(catalog)?);
-        return Ok(());
-    }
-    if catalog.effective.is_empty() {
-        println!("no selected skills");
-    }
-    for manifest in &catalog.effective {
-        println!(
-            "${} [{}] {}\n  {}",
-            manifest.name,
-            skill_scope(manifest.scope),
-            manifest.description,
-            manifest.discovered_path.display()
-        );
-    }
-    if !catalog.shadowed.is_empty() {
-        println!("shadowed skills:");
-        for shadowed in &catalog.shadowed {
-            println!(
-                "  {}: {} shadows {}",
-                shadowed.name,
-                shadowed.selected.display(),
-                shadowed.shadowed.display()
-            );
-        }
-    }
-    render_skill_diagnostics(&catalog.diagnostics);
-    Ok(())
-}
-
-fn render_skill(
-    catalog: &SkillCatalogSnapshot,
-    name: &str,
-    json_output: bool,
-) -> Result<(), CliError> {
-    let Some(manifest) = catalog.get(name) else {
-        return Err(CliError::Usage {
-            message: format!(
-                "skill {name} is not selected; selected skills are {}",
-                selected_skill_names(catalog)
-            ),
-        });
-    };
-    if json_output {
-        println!(
-            "{}",
-            encode_cli_json(&json!({
-                "skill": manifest,
-                "diagnostics": catalog.diagnostics,
-            }))?
-        );
-        return Ok(());
-    }
-    println!("name: {}", manifest.name);
-    println!("description: {}", manifest.description);
-    println!("scope: {}", skill_scope(manifest.scope));
-    println!("path: {}", manifest.discovered_path.display());
-    println!("digest: {}", manifest.digest.as_str());
-    if let Some(license) = &manifest.license {
-        println!("license: {license}");
-    }
-    if let Some(compatibility) = &manifest.compatibility {
-        println!("compatibility: {compatibility}");
-    }
-    if let Some(allowed_tools) = &manifest.allowed_tools {
-        println!("allowed-tools: {}", encode_cli_json(allowed_tools)?);
-    }
-    if !manifest.metadata.is_empty() {
-        println!("metadata: {}", encode_cli_json(&manifest.metadata)?);
-    }
-    println!("resources:");
-    if manifest.resources.is_empty() {
-        println!("  (none)");
-    }
-    for resource in &manifest.resources {
-        println!("  {}", resource.display());
-    }
-    render_skill_diagnostics(&catalog.diagnostics);
-    Ok(())
-}
-
-fn validate_skill(path: PathBuf, json_output: bool) -> Result<u8, CliError> {
-    let path = fs::canonicalize(&path).map_err(|error| CliError::Usage {
-        message: format!(
-            "could not resolve skill package {}: {error}",
-            path.display()
-        ),
-    })?;
-    let metadata = fs::metadata(&path).map_err(|error| CliError::Io {
-        message: error.to_string(),
-    })?;
-    let path = if metadata.is_dir() {
-        path.join("SKILL.md")
-    } else {
-        if path.file_name().and_then(|name| name.to_str()) != Some("SKILL.md") {
-            return Err(CliError::Usage {
-                message: "skill manifest file must be named SKILL.md".to_owned(),
-            });
-        }
-        path
-    };
-    if !path.is_file() {
-        return Err(CliError::Usage {
-            message: format!("skill package does not contain {}", path.display()),
-        });
-    }
-    let Some(root) = path.parent() else {
-        return Err(CliError::Usage {
-            message: "skill manifest has no package directory".to_owned(),
-        });
-    };
-    let policy = SkillDiscoveryPolicy::explicit(vec![root.to_path_buf()]);
-    let catalog = discover_skills(root, &policy, &SkillSelector::All).map_err(skill_usage)?;
-    let mut manifest = None;
-    for candidate in &catalog.effective {
-        if candidate.discovered_path == path {
-            manifest = Some(candidate);
-            break;
-        }
-    }
-    let mut validation = match manifest {
-        Some(_manifest) => SkillValidation::Valid,
-        None => SkillValidation::Invalid,
-    };
-    for diagnostic in &catalog.diagnostics {
-        match diagnostic.severity {
-            SkillDiagnosticSeverity::Warning => {}
-            SkillDiagnosticSeverity::Error => validation = SkillValidation::Invalid,
-        }
-    }
-    let valid = match validation {
-        SkillValidation::Valid => true,
-        SkillValidation::Invalid => false,
-    };
-    if json_output {
-        println!(
-            "{}",
-            encode_cli_json(&json!({
-                "valid": valid,
-                "skill": manifest,
-                "diagnostics": catalog.diagnostics,
-            }))?
-        );
-    } else {
-        match (manifest, validation) {
-            (Some(manifest), SkillValidation::Valid) => println!(
-                "valid skill {} ({})",
-                manifest.name,
-                manifest.digest.as_str()
-            ),
-            (Some(_manifest), SkillValidation::Invalid) => {
-                println!("invalid skill {}", path.display())
-            }
-            (None, SkillValidation::Valid) => {
-                println!("invalid skill {}", path.display())
-            }
-            (None, SkillValidation::Invalid) => {
-                println!("invalid skill {}", path.display())
-            }
-        }
-        render_skill_diagnostics(&catalog.diagnostics);
-    }
-    match validation {
-        SkillValidation::Valid => Ok(0),
-        SkillValidation::Invalid => Ok(1),
-    }
-}
-
-fn render_skill_diagnostics(diagnostics: &[SkillDiagnostic]) {
-    if diagnostics.is_empty() {
-        return;
-    }
-    println!("diagnostics:");
-    for diagnostic in diagnostics {
-        let severity = match diagnostic.severity {
-            SkillDiagnosticSeverity::Warning => "warning",
-            SkillDiagnosticSeverity::Error => "error",
-        };
-        match &diagnostic.path {
-            Some(path) => println!(
-                "  {severity} [{}] {} ({})",
-                diagnostic.code,
-                diagnostic.message,
-                path.display()
-            ),
-            None => println!("  {severity} [{}] {}", diagnostic.code, diagnostic.message),
-        }
-    }
-}
-
-fn skill_scope(scope: SkillScope) -> &'static str {
-    match scope {
-        SkillScope::Explicit => "explicit",
-        SkillScope::Project => "project",
-        SkillScope::Global => "global",
-    }
-}
-
-fn selected_skill_names(catalog: &SkillCatalogSnapshot) -> String {
-    let mut names = String::new();
-    for SkillManifest { name, .. } in &catalog.effective {
-        if !names.is_empty() {
-            names.push_str(", ");
-        }
-        names.push_str(name);
-    }
-    if names.is_empty() {
-        "(none)".to_owned()
-    } else {
-        names
-    }
-}
-
-fn skill_usage(error: SkillError) -> CliError {
-    CliError::Usage {
-        message: error.to_string(),
-    }
-}
-
-enum ResolvedSessionRequest {
-    Fresh { name: Option<String> },
-    Resume { id: String },
-}
-
-fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8, CliError> {
-    let path = session_store_path(shared.session_store, DirectoryCreation::Preserve)?;
-    let workspace_root = canonical_workspace(shared.workspace.as_deref())?;
-    let summaries = list_sessions(&path, &workspace_root).map_err(session_backend_error)?;
-    match args.command {
-        Some(SessionsCommand::List) | None => {
-            render_session_catalog(&workspace_root, &summaries, args.json)?;
-        }
-        Some(SessionsCommand::Show(show)) => {
-            let session = resolve_session_query(&summaries, &show.session)?;
-            let snapshot = inspect_session(&path, &workspace_root, &session.id)
-                .map_err(session_backend_error)?;
-            render_session_inspection(&workspace_root, &snapshot, &show, args.json)?;
-        }
-        Some(SessionsCommand::Rename(rename)) => {
-            let session = resolve_session_query(&summaries, &rename.session)?;
-            let old_name = session.name.clone();
-            rename_session(&path, &workspace_root, &session.id, &rename.name)
-                .map_err(session_backend_error)?;
-            if args.json {
-                println!(
-                    "{}",
-                    encode_cli_json(&json!({
-                        "schema": "ansi.session_rename.v1",
-                        "id": session.id,
-                        "old_name": old_name,
-                        "name": rename.name,
-                    }))?
-                );
-            } else {
-                println!(
-                    "renamed {} to {}",
-                    short_session_id(&session.id),
-                    rename.name
-                );
-            }
-        }
-        Some(SessionsCommand::Delete(delete)) => {
-            let session = resolve_session_query(&summaries, &delete.session)?;
-            if !delete.yes {
-                if args.json || !io::stdin().is_terminal() {
-                    return Err(CliError::Usage {
-                        message:
-                            "sessions delete requires --yes when confirmation cannot be requested"
-                                .to_owned(),
-                    });
-                }
-                if !confirm_session_deletion(session)? {
-                    return Ok(1);
+                if is_human_stdout() {
+                    println!("\nNext step:\n  Verify the rebuilt indexes: ansi store verify");
                 }
             }
-            let deletion = delete_session(&path, &workspace_root, &session.id)
-                .map_err(session_backend_error)?;
-            render_session_deletion(&deletion, args.json)?;
         }
     }
-    Ok(0)
-}
-
-fn resolve_session_request(
-    path: Option<&std::path::Path>,
-    workspace_root: &std::path::Path,
-    request: SessionRequest,
-) -> Result<ResolvedSessionRequest, CliError> {
-    match request {
-        SessionRequest::Fresh { name } => {
-            if let Some(name) = &name {
-                validate_new_session_name(path, workspace_root, name)?;
-            }
-            Ok(ResolvedSessionRequest::Fresh { name })
-        }
-        SessionRequest::Continue => {
-            let summaries = load_requested_sessions(path, workspace_root)?;
-            let Some(summary) = summaries.first() else {
-                return Err(CliError::Usage {
-                    message: "no stored sessions exist in this workspace".to_owned(),
-                });
-            };
-            Ok(ResolvedSessionRequest::Resume {
-                id: summary.id.clone(),
-            })
-        }
-        SessionRequest::Resume { query } => {
-            let summaries = load_requested_sessions(path, workspace_root)?;
-            let summary = resolve_session_query(&summaries, &query)?;
-            Ok(ResolvedSessionRequest::Resume {
-                id: summary.id.clone(),
-            })
-        }
-        SessionRequest::Choose => {
-            let summaries = load_requested_sessions(path, workspace_root)?;
-            let summary = choose_session(&summaries)?;
-            Ok(ResolvedSessionRequest::Resume { id: summary.id })
-        }
-    }
-}
-
-fn validate_new_session_name(
-    path: Option<&std::path::Path>,
-    workspace_root: &std::path::Path,
-    name: &str,
-) -> Result<(), CliError> {
-    validate_session_name(name).map_err(session_backend_error)?;
-    let Some(path) = path else {
-        return Err(CliError::Usage {
-            message: "named sessions require persistence".to_owned(),
-        });
-    };
-    let summaries = list_sessions(path, workspace_root).map_err(session_backend_error)?;
-    ensure_available_session_name(&summaries, name)
-}
-
-fn load_requested_sessions(
-    path: Option<&std::path::Path>,
-    workspace_root: &std::path::Path,
-) -> Result<Vec<SessionSummary>, CliError> {
-    let Some(path) = path else {
-        return Err(CliError::Usage {
-            message: "resuming requires session persistence".to_owned(),
-        });
-    };
-    let summaries = list_sessions(path, workspace_root).map_err(session_backend_error)?;
-    if summaries.is_empty() {
-        return Err(CliError::Usage {
-            message: "no stored sessions exist in this workspace".to_owned(),
-        });
-    }
-    Ok(summaries)
-}
-
-fn resolve_session_query<'a>(
-    summaries: &'a [SessionSummary],
-    query: &str,
-) -> Result<&'a SessionSummary, CliError> {
-    resolve_session(summaries, query).map_err(|error| CliError::Usage {
-        message: error.to_string(),
-    })
-}
-
-fn ensure_available_session_name(summaries: &[SessionSummary], name: &str) -> Result<(), CliError> {
-    for summary in summaries {
-        let Some(existing) = &summary.name else {
-            continue;
-        };
-        if existing.eq_ignore_ascii_case(name) {
-            return Err(CliError::Usage {
-                message: format!("session name {name} is already used by {}", summary.id),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn choose_session(summaries: &[SessionSummary]) -> Result<SessionSummary, CliError> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(CliError::Usage {
-            message: "--resume without a value requires a terminal; pass an ID or name".to_owned(),
-        });
-    }
-    println!("Select a session:\n");
-    for (index, summary) in summaries.iter().enumerate() {
-        println!(
-            "  {}) {}",
-            index.saturating_add(1),
-            format_session_summary(summary)
-        );
-    }
-    print!("\nSession [1]: ");
-    io::stdout().flush().map_err(|error| CliError::Io {
-        message: error.to_string(),
-    })?;
-    let mut selection = String::new();
-    io::stdin()
-        .read_line(&mut selection)
-        .map_err(|error| CliError::Io {
-            message: error.to_string(),
-        })?;
-    let selection = selection.trim();
-    if selection.is_empty() {
-        let Some(summary) = summaries.first() else {
-            return Err(CliError::Usage {
-                message: "no stored sessions exist in this workspace".to_owned(),
-            });
-        };
-        return Ok(summary.clone());
-    }
-    match selection.parse::<usize>() {
-        Ok(index) => {
-            let index = index.checked_sub(1);
-            let Some(index) = index else {
-                return Err(CliError::Usage {
-                    message: format!("invalid session selection {selection}"),
-                });
-            };
-            let Some(summary) = summaries.get(index) else {
-                return Err(CliError::Usage {
-                    message: format!("invalid session selection {selection}"),
-                });
-            };
-            return Ok(summary.clone());
-        }
-        Err(_error) => {}
-    }
-    resolve_session_query(summaries, selection).cloned()
-}
-
-fn render_session_catalog(
-    workspace_root: &std::path::Path,
-    summaries: &[SessionSummary],
-    json_output: bool,
-) -> Result<(), CliError> {
-    if json_output {
-        let mut values = Vec::new();
-        for summary in summaries {
-            values.push(json!({
-                "id": summary.id,
-                "name": summary.name,
-                "preview": summary.preview,
-                "updated_at_millis": summary.updated_at_millis,
-                "last_event": summary.last_event,
-                "snapshot_state": snapshot_state(summary.checkpoint_count),
-                "checkpoint_count": summary.checkpoint_count,
-            }));
-        }
-        println!(
-            "{}",
-            encode_cli_json(&json!({
-                "schema": "ansi.session_catalog.v1",
-                "workspace_root": workspace_root,
-                "sessions": values,
-            }))?
-        );
-        return Ok(());
-    }
-    if summaries.is_empty() {
-        println!("No sessions in this workspace.");
-        return Ok(());
-    }
-    for summary in summaries {
-        println!("{}", format_session_summary(summary));
-    }
-    Ok(())
-}
-
-fn format_session_summary(summary: &SessionSummary) -> String {
-    let id = short_session_id(&summary.id);
-    let age = format_session_age(summary.updated_at_millis);
-    let mut description = match &summary.name {
-        Some(name) => name.clone(),
-        None => summary
-            .preview
-            .clone()
-            .unwrap_or_else(|| "(untitled)".to_owned()),
-    };
-    match (&summary.name, &summary.preview) {
-        (Some(_name), Some(preview)) if preview != &description => {
-            description.push_str(" — ");
-            description.push_str(preview);
-        }
-        (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) | (None, None) => {}
-    }
-    format!("{id:<8} {age:<12} {description}")
-}
-
-fn format_session_age(updated_at_millis: Option<i64>) -> String {
-    let Some(updated_at_millis) = updated_at_millis else {
-        return "unknown".to_owned();
-    };
-    let elapsed = Utc::now()
-        .timestamp_millis()
-        .saturating_sub(updated_at_millis)
-        / 1_000;
-    if elapsed < 60 {
-        return "now".to_owned();
-    }
-    if elapsed < 3_600 {
-        return format!("{}m ago", elapsed / 60);
-    }
-    if elapsed < 86_400 {
-        return format!("{}h ago", elapsed / 3_600);
-    }
-    format!("{}d ago", elapsed / 86_400)
-}
-
-fn canonical_workspace(path: Option<&std::path::Path>) -> Result<PathBuf, CliError> {
-    let path = path.unwrap_or_else(|| std::path::Path::new("."));
-    fs::canonicalize(path).map_err(|error| CliError::Io {
-        message: format!("could not resolve workspace {}: {error}", path.display()),
-    })
-}
-
-const fn snapshot_state(checkpoint_count: usize) -> &'static str {
-    if checkpoint_count == 0 {
-        "settled"
-    } else {
-        "unsettled"
-    }
-}
-
-fn confirm_session_deletion(session: &SessionSummary) -> Result<bool, CliError> {
-    let name = session.name.as_deref().unwrap_or("(unnamed)");
-    let last_event = match session.last_event {
-        Some(event) => event.to_string(),
-        None => "none".to_owned(),
-    };
-    println!(
-        "delete session {name} ({}, last event {last_event})\n\
-         This removes only its namespace; content-addressed objects are retained.",
-        short_session_id(&session.id),
-    );
-    print!("Continue? [y/N] ");
-    io::stdout().flush()?;
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    let answer = answer.trim().to_ascii_lowercase();
-    Ok(answer == "y" || answer == "yes")
-}
-
-fn render_session_deletion(deletion: &SessionDeletion, json_output: bool) -> Result<(), CliError> {
-    if json_output {
-        println!(
-            "{}",
-            encode_cli_json(&json!({
-                "schema": "ansi.session_deletion.v1",
-                "id": deletion.id,
-                "name": deletion.name,
-                "last_event": deletion.last_event,
-                "objects_deleted": 0,
-            }))?
-        );
-    } else {
-        println!(
-            "deleted session namespace {} (0 objects deleted)",
-            short_session_id(&deletion.id)
-        );
-    }
-    Ok(())
-}
-
-fn render_session_inspection(
-    workspace_root: &std::path::Path,
-    snapshot: &SessionSnapshot,
-    args: &SessionShowArgs,
-    json_output: bool,
-) -> Result<(), CliError> {
-    let view = inspection_view(snapshot, args)?;
-    if json_output {
-        println!(
-            "{}",
-            encode_cli_json(&json!({
-                "schema": "ansi.session_inspection.v1",
-                "session": inspection_session_value(workspace_root, &snapshot.summary),
-                "view": view,
-            }))?
-        );
-        return Ok(());
-    }
-    render_inspection_human(snapshot, args)
-}
-
-fn inspection_session_value(workspace_root: &std::path::Path, summary: &SessionSummary) -> Value {
-    json!({
-        "id": summary.id,
-        "name": summary.name,
-        "workspace_root": workspace_root,
-        "preview": summary.preview,
-        "created_at_millis": summary.created_at_millis,
-        "updated_at_millis": summary.updated_at_millis,
-        "head_event": summary.last_event,
-        "snapshot_state": snapshot_state(summary.checkpoint_count),
-        "checkpoint_count": summary.checkpoint_count,
-    })
-}
-
-fn inspection_view(snapshot: &SessionSnapshot, args: &SessionShowArgs) -> Result<Value, CliError> {
-    if args.events {
-        return Ok(events_view(snapshot, args.after, args.limit));
-    }
-    let selected = selected_turn(snapshot, args)?;
-    if args.output {
-        let Some(entry) = selected else {
-            return Err(usage_error("--output requires a selected turn"));
-        };
-        let mut commands = Vec::new();
-        for command in session_command_observations(entry) {
-            commands.push(command_value(command));
-        }
-        return Ok(json!({
-            "kind": "command_output",
-            "turn": entry.turn,
-            "event": entry.id.0,
-            "commands": commands,
-        }));
-    }
-    if args.request {
-        let invocation = selected_invocation(snapshot, selected)?;
-        return Ok(json!({
-            "kind": "request",
-            "invocation": invocation_value(invocation),
-        }));
-    }
-    if let Some(entry) = selected {
-        return Ok(json!({
-            "kind": "turn",
-            "turn": turn_value(entry, true),
-        }));
-    }
-    let mut turns = Vec::new();
-    for entry in snapshot.log.active_events() {
-        if entry.turn.is_some() {
-            turns.push(turn_value(entry, false));
-        }
-    }
-    Ok(json!({"kind": "history", "turns": turns}))
-}
-
-fn selected_turn<'a>(
-    snapshot: &'a SessionSnapshot,
-    args: &SessionShowArgs,
-) -> Result<Option<&'a ReplLogEntry>, CliError> {
-    if let Some(turn) = args.turn {
-        for entry in snapshot.log.active_events() {
-            if entry.turn == Some(turn) {
-                return Ok(Some(entry));
-            }
-        }
-        return Err(usage_error(format!("turn {turn} does not exist")));
-    }
-    if args.last {
-        let events = snapshot.log.active_events();
-        for entry in events.into_iter().rev() {
-            if entry.turn.is_some() {
-                return Ok(Some(entry));
-            }
-        }
-        return Err(usage_error("session has no numbered turns"));
-    }
-    Ok(None)
-}
-
-fn selected_invocation<'a>(
-    snapshot: &'a SessionSnapshot,
-    selected: Option<&'a ReplLogEntry>,
-) -> Result<&'a ModelInvocation, CliError> {
-    if let Some(entry) = selected {
-        for event in entry.agent_events.iter().rev() {
-            if let SessionEvent::ModelInvocationPrepared(invocation) = event {
-                return Ok(invocation);
-            }
-        }
-        let turn = entry.turn.unwrap_or_default();
-        return Err(usage_error(format!("turn {turn} has no model request")));
-    }
-    let events = snapshot.log.active_events();
-    for entry in events.into_iter().rev() {
-        for event in entry.agent_events.iter().rev() {
-            if let SessionEvent::ModelInvocationPrepared(invocation) = event {
-                return Ok(invocation);
-            }
-        }
-    }
-    Err(usage_error("session has no committed model request"))
-}
-
-fn turn_value(entry: &ReplLogEntry, complete: bool) -> Value {
-    let mut value = json!({
-        "turn": entry.turn,
-        "event": entry.id.0,
-        "parent_event": event_number(entry.parent),
-        "input": session_input_value(&entry.input),
-    });
-    if complete {
-        let mut outputs = Vec::new();
-        for output in &entry.output {
-            outputs.push(runtime_output_value(output));
-        }
-        let mut journal = Vec::new();
-        for event in &entry.agent_events {
-            journal.push(session_event_value(event));
-        }
-        value["outputs"] = Value::Array(outputs);
-        value["journal"] = Value::Array(journal);
-    }
-    value
-}
-
-fn session_input_value(input: &SessionInput) -> Value {
-    match input {
-        SessionInput::Text(text) => json!({"kind": "text", "text": text}),
-        SessionInput::Shell(command) => json!({"kind": "shell", "command": command}),
-        SessionInput::Diff => json!({"kind": "diff"}),
-        SessionInput::Recovery => json!({"kind": "recovery"}),
-    }
-}
-
-fn runtime_output_value(output: &ReplOutput) -> Value {
-    match output {
-        ReplOutput::AssistantText(text) => json!({"kind": "assistant_text", "text": text}),
-        ReplOutput::AssistantDelta(text) => json!({"kind": "assistant_delta", "text": text}),
-        ReplOutput::ShellCommand(command) => json!({"kind": "shell_command", "command": command}),
-        ReplOutput::CommandOutput(output) => json!({"kind": "command_output", "output": output}),
-        ReplOutput::CommandResult(result) => json!({
-            "kind": "command_result",
-            "outcome": command_outcome_name(result.outcome),
-            "exit_code": result.exit_code,
-            "duration_millis": result.duration_millis,
-            "captured_lines": result.captured_lines,
-            "capture_truncated": result.capture_truncated,
-            "excerpt": result.excerpt,
-        }),
-        ReplOutput::Activity(activity) => activity_value("activity", activity),
-        ReplOutput::ActivityFinished(activity) => activity_value("activity_finished", activity),
-        ReplOutput::FileEdited(path) => json!({"kind": "file_edited", "path": path}),
-        ReplOutput::Status(status) => json!({"kind": "status", "message": status}),
-        ReplOutput::Notice(notice) => json!({"kind": "notice", "message": notice}),
-        ReplOutput::Error(error) => json!({"kind": "error", "message": error}),
-    }
-}
-
-fn activity_value(kind: &str, activity: &crate::repl::ReplActivity) -> Value {
-    let (activity_kind, attempt) = match activity.kind {
-        ActivityKind::Thinking { attempt } => ("thinking", Some(attempt)),
-        ActivityKind::Running => ("running", None),
-    };
-    json!({
-        "kind": kind,
-        "activity": activity_kind,
-        "attempt": attempt,
-        "elapsed_millis": activity.elapsed_millis,
-    })
-}
-
-const fn command_outcome_name(outcome: CommandOutcome) -> &'static str {
-    match outcome {
-        CommandOutcome::Succeeded => "succeeded",
-        CommandOutcome::Failed => "failed",
-        CommandOutcome::TimedOut => "timed_out",
-        CommandOutcome::Signalled => "signalled",
-    }
-}
-
-fn command_value(command: &crate::semantic::observation::CommandFinished) -> Value {
-    json!({
-        "command": command.command,
-        "outcome": command_outcome_name(crate::repl::render::compact_command_result(command).outcome),
-        "exit_code": command.exit_code,
-        "stdout": command.stdout,
-        "stdout_truncated": command.stdout_truncated,
-        "stderr": command.stderr,
-        "stderr_truncated": command.stderr_truncated,
-        "duration_millis": command.duration_millis,
-        "timed_out": command.timed_out,
-    })
-}
-
-fn invocation_value(invocation: &ModelInvocation) -> Value {
-    let request = &invocation.request;
-    json!({
-        "id": invocation.id().as_str(),
-        "turn": invocation.turn,
-        "attempt": invocation.attempt,
-        "schema_mode": invocation.schema_mode,
-        "workspace_revision": invocation.workspace_revision,
-        "action_domain": invocation.action_domain,
-        "skill_catalog_digest": invocation.skill_catalog_digest,
-        "active_skill_digests": invocation.active_skill_digests,
-        "request": {
-            "provider": request.metadata().provider(),
-            "model": request.metadata().model(),
-            "options": request.metadata().options(),
-            "mode": request.mode(),
-            "system_prompt": request.system_prompt(),
-            "conversation": request.conversation(),
-            "tools": request.tools(),
-            "payload": request.payload(),
-            "payload_hash": request.payload_hash(),
-        },
-    })
-}
-
-fn session_event_value(event: &SessionEvent) -> Value {
-    match event {
-        SessionEvent::ModelInvocationPrepared(invocation) => {
-            json!({"kind": "model_invocation_prepared", "invocation": invocation_value(invocation)})
-        }
-        SessionEvent::ModelInvocationFailed(failure) => {
-            json!({"kind": "model_invocation_failed", "failure": failure})
-        }
-        SessionEvent::EffectRecorded(effect) => {
-            json!({"kind": "effect_recorded", "effect": effect})
-        }
-        SessionEvent::ContextTransformed(transform) => {
-            json!({"kind": "context_transformed", "transform": transform})
-        }
-        SessionEvent::MessageAppended(message) => {
-            json!({"kind": "message_appended", "message": message})
-        }
-        SessionEvent::KnowledgeObserved(observation) => {
-            json!({"kind": "knowledge_observed", "observation": observation})
-        }
-        SessionEvent::TraceAppended(trace) => json!({"kind": "trace_appended", "trace": trace}),
-        SessionEvent::TurnRecorded(turn) => json!({"kind": "turn_recorded", "turn": turn}),
-        SessionEvent::UserActionRecorded(action) => {
-            json!({"kind": "user_action_recorded", "action": action})
-        }
-        SessionEvent::TurnStarted(turn) => json!({"kind": "turn_started", "turn": turn}),
-        SessionEvent::StateChanged(state) => json!({"kind": "state_changed", "state": state}),
-        SessionEvent::SkillCatalogObserved(catalog) => {
-            json!({"kind": "skill_catalog_observed", "catalog": catalog})
-        }
-        SessionEvent::SkillActivated(activation) => {
-            json!({"kind": "skill_activated", "activation": activation})
-        }
-        SessionEvent::SkillResourceRead(resource) => {
-            json!({"kind": "skill_resource_read", "resource": resource})
-        }
-    }
-}
-
-fn events_view(
-    snapshot: &SessionSnapshot,
-    after: Option<u64>,
-    limit: Option<NonZeroUsize>,
-) -> Value {
-    let after = after.unwrap_or_default();
-    let mut events = Vec::new();
-    for entry in snapshot.log.active_events() {
-        if entry.id.0 <= after {
-            continue;
-        }
-        if let Some(limit) = limit
-            && events.len() == limit.get()
-        {
-            break;
-        }
-        let mut outputs = Vec::new();
-        for output in &entry.output {
-            outputs.push(runtime_output_value(output));
-        }
-        let mut journal = Vec::new();
-        for event in &entry.agent_events {
-            journal.push(session_event_value(event));
-        }
-        events.push(json!({
-            "event": entry.id.0,
-            "parent_event": event_number(entry.parent),
-            "turn": entry.turn,
-            "input": session_input_value(&entry.input),
-            "outputs": outputs,
-            "journal": journal,
-        }));
-    }
-    let next_after = events
-        .last()
-        .and_then(|event| event.get("event"))
-        .and_then(Value::as_u64)
-        .unwrap_or(after);
-    let mut checkpoints = Vec::new();
-    for checkpoint in &snapshot.checkpoints {
-        checkpoints.push(session_event_value(checkpoint));
-    }
-    json!({
-        "kind": "events",
-        "events": events,
-        "checkpoints": checkpoints,
-        "next_after": next_after,
-    })
-}
-
-fn event_number(event: Option<crate::repl::log::SessionEventId>) -> Option<u64> {
-    event.map(|event| event.0)
-}
-
-fn render_inspection_human(
-    snapshot: &SessionSnapshot,
-    args: &SessionShowArgs,
-) -> Result<(), CliError> {
-    if args.events {
-        return render_events_human(snapshot, args.after, args.limit);
-    }
-    let selected = selected_turn(snapshot, args)?;
-    if args.output {
-        let Some(entry) = selected else {
-            return Err(usage_error("--output requires a selected turn"));
-        };
-        return render_commands_human(entry);
-    }
-    if args.request {
-        let invocation = selected_invocation(snapshot, selected)?;
-        let rendered = render_request(invocation).map_err(session_backend_error)?;
-        println!("{rendered}");
-        return Ok(());
-    }
-    if let Some(entry) = selected {
-        println!(
-            "{} │ {}",
-            entry.turn.unwrap_or_default(),
-            entry.input.display()
-        );
-        for output in &entry.output {
-            render_recorded_output(output);
-        }
-        return Ok(());
-    }
-    let summary = &snapshot.summary;
-    let name = summary.name.as_deref().unwrap_or("(unnamed)");
-    println!("session  {}  {name}", summary.id);
-    println!("updated  {}", format_session_age(summary.updated_at_millis));
-    println!("state    {}", snapshot_state(summary.checkpoint_count));
-    match summary.last_event {
-        Some(event) => println!("head     event {event}"),
-        None => println!("head     none"),
-    }
-    println!();
-    let mut found = false;
-    for entry in snapshot.log.active_events() {
-        let Some(turn) = entry.turn else {
-            continue;
-        };
-        found = true;
-        println!("{turn}  {}", entry.input.display());
-    }
-    if !found {
-        println!("no submitted turns");
-    }
-    Ok(())
-}
-
-fn render_events_human(
-    snapshot: &SessionSnapshot,
-    after: Option<u64>,
-    limit: Option<NonZeroUsize>,
-) -> Result<(), CliError> {
-    let after = after.unwrap_or_default();
-    let mut count = 0_usize;
-    for entry in snapshot.log.active_events() {
-        if entry.id.0 <= after {
-            continue;
-        }
-        if let Some(limit) = limit
-            && count == limit.get()
-        {
-            break;
-        }
-        match entry.turn {
-            Some(turn) => println!(
-                "event {}  turn {turn}  {}",
-                entry.id.0,
-                entry.input.display()
-            ),
-            None => println!("event {}  {}", entry.id.0, entry.input.display()),
-        }
-        count = count.saturating_add(1);
-    }
-    for checkpoint in &snapshot.checkpoints {
-        println!("checkpoint  {}", session_event_kind(checkpoint));
-    }
-    Ok(())
-}
-
-const fn session_event_kind(event: &SessionEvent) -> &'static str {
-    match event {
-        SessionEvent::ModelInvocationPrepared(_invocation) => "model_invocation_prepared",
-        SessionEvent::ModelInvocationFailed(_failure) => "model_invocation_failed",
-        SessionEvent::EffectRecorded(_effect) => "effect_recorded",
-        SessionEvent::ContextTransformed(_transform) => "context_transformed",
-        SessionEvent::MessageAppended(_message) => "message_appended",
-        SessionEvent::KnowledgeObserved(_observation) => "knowledge_observed",
-        SessionEvent::TraceAppended(_trace) => "trace_appended",
-        SessionEvent::TurnRecorded(_turn) => "turn_recorded",
-        SessionEvent::UserActionRecorded(_action) => "user_action_recorded",
-        SessionEvent::TurnStarted(_turn) => "turn_started",
-        SessionEvent::StateChanged(_state) => "state_changed",
-        SessionEvent::SkillCatalogObserved(_catalog) => "skill_catalog_observed",
-        SessionEvent::SkillActivated(_activation) => "skill_activated",
-        SessionEvent::SkillResourceRead(_resource) => "skill_resource_read",
-    }
-}
-
-fn render_recorded_output(output: &ReplOutput) {
-    match output {
-        ReplOutput::AssistantText(text)
-        | ReplOutput::AssistantDelta(text)
-        | ReplOutput::CommandOutput(text)
-        | ReplOutput::Status(text)
-        | ReplOutput::Notice(text) => println!("{text}"),
-        ReplOutput::ShellCommand(command) => println!("$ {command}"),
-        ReplOutput::CommandResult(result) => println!("{}", result.rendered()),
-        ReplOutput::FileEdited(path) => println!("> edited {}", path.display()),
-        ReplOutput::Error(error) => println!("error: {error}"),
-        ReplOutput::Activity(_activity) | ReplOutput::ActivityFinished(_activity) => {}
-    }
-}
-
-fn render_commands_human(entry: &ReplLogEntry) -> Result<(), CliError> {
-    let commands = session_command_observations(entry);
-    if commands.is_empty() {
-        println!(
-            "turn {} has no captured command output",
-            entry.turn.unwrap_or_default()
-        );
-        return Ok(());
-    }
-    for (index, command) in commands.iter().enumerate() {
-        if index != 0 {
-            println!();
-        }
-        println!("$ {}", command.command);
-        println!("{}", format_command_status(command));
-        println!("\nstdout:\n{}", empty_marker(&command.stdout));
-        if command.stdout_truncated {
-            println!("[stdout capture truncated]");
-        }
-        println!("\nstderr:\n{}", empty_marker(&command.stderr));
-        if command.stderr_truncated {
-            println!("[stderr capture truncated]");
-        }
-    }
-    Ok(())
-}
-
-fn empty_marker(value: &str) -> &str {
-    if value.is_empty() { "<empty>" } else { value }
-}
-
-fn usage_error(message: impl Into<String>) -> CliError {
-    CliError::Usage {
-        message: message.into(),
-    }
-}
-
-fn session_backend_error(error: ReplBackendError) -> CliError {
-    CliError::Session {
-        message: error.to_string(),
-    }
-}
-
-fn encode_cli_json(value: &impl serde::Serialize) -> Result<String, CliError> {
-    serde_json::to_string(value).map_err(|error| CliError::Io {
-        message: format!("could not encode JSON output: {error}"),
-    })
-}
-
-fn run_session(args: CliSessionArgs, harness: Harness, shared: SharedArgs) -> Result<u8, CliError> {
-    let CliSessionArgs {
-        prompt,
-        model,
-        max_steps,
-        environment_discovery,
-        discovery,
-        persistence,
-        jsonl,
-    } = args;
-    let harness = if environment_discovery {
-        harness
-    } else {
-        harness.with_environment_discovery(false)
-    };
-    if persistence.ephemeral && shared.session_store.is_some() {
-        return Err(usage_error("--ephemeral conflicts with --session-store"));
-    }
-    let prompt = one_shot_prompt(prompt)?;
-    let (session_store, session_request) = persistence.resolve(shared.session_store)?;
-    let model = model.resolve()?;
-    let workspace = shared.workspace.unwrap_or_else(|| PathBuf::from("."));
-    let skills = discovery.selector()?;
-    let factory_skills = skills.clone();
-    let factory_skill_dirs = discovery.skill_dirs.clone();
-    let session =
-        harness.session_with_skills(&workspace, model.profile(), skills, discovery.skill_dirs)?;
-    let workspace_root = session.workspace_root().to_path_buf();
-    let selection =
-        resolve_session_request(session_store.as_deref(), &workspace_root, session_request)?;
-    let header = format!(
-        "{} · {}",
-        session.workspace_root().display(),
-        model.model_name()
-    );
-    let agent = model.interactive_agent(session);
-    let factory_model = model.clone();
-    let step_budget = match max_steps {
-        Some(limit) => ModelStepBudget::Limited(limit),
-        None => ModelStepBudget::Unlimited,
-    };
-    let backend = AnsiAgentBackend::with_session_factory(agent, step_budget, move || {
-        let session = harness
-            .session_with_skills(
-                &workspace_root,
-                factory_model.profile(),
-                factory_skills.clone(),
-                factory_skill_dirs.clone(),
-            )
-            .map_err(|error| error.to_string())?;
-        Ok(factory_model.interactive_agent(session))
-    });
-    let mut backend = match session_store {
-        Some(path) => match selection {
-            ResolvedSessionRequest::Fresh { name: Some(name) } => {
-                Ok(backend.with_fresh_named_session_store(path, name))
-            }
-            ResolvedSessionRequest::Fresh { name: None } => {
-                Ok(backend.with_fresh_session_store(path))
-            }
-            ResolvedSessionRequest::Resume { id } => backend.with_named_session_store(path, id),
-        }
-        .map_err(session_backend_error)?,
-        None => backend,
-    };
-    let _signal =
-        signal_hook::flag::register(signal_hook::consts::SIGINT, backend.cancellation_flag())
-            .map_err(|error| CliError::Io {
-                message: format!("could not install cancellation handler: {error}"),
-            })?;
-    let mut session = ReplSession::new(header, backend.session_display_name(), backend.next_turn());
-    let mut output = ReplCliOutput::new(session.next_turn(), jsonl);
-
-    if let Some(prompt) = prompt {
-        let display_prompt = prompt.clone();
-        if output.is_human() {
-            let mut stdout = io::stdout().lock();
-            writeln!(stdout, "{}\n", session.display_header())?;
-            writeln!(stdout, "{} │ {display_prompt}", session.next_turn())?;
-            stdout.flush()?;
-        }
-        let action = submit_repl_input(
-            &mut backend,
-            ReplInput::Text(prompt),
-            Some(session.next_turn()),
-            session.next_turn(),
-            &mut output,
-        )?;
-        session.set_next_turn(backend.next_turn());
-        let exit_code = match action {
-            Ok(BackendAction::Continue) => 0,
-            Ok(BackendAction::SessionChanged(_name)) => 0,
-            Ok(BackendAction::Quit) => 0,
-            Err(_error) => 1,
-        };
-        output.finish()?;
-        return Ok(exit_code);
-    }
-
-    let mut terminal = TerminalRepl::with_skill_names(&backend.skill_names());
-
-    loop {
-        let event = terminal
-            .read_event(&session)
-            .map_err(|error| CliError::Io {
-                message: error.to_string(),
-            })?;
-        match event {
-            ReplEvent::Submitted(submission) => {
-                let turn = submission.turn();
-                let action = submit_repl_input(
-                    &mut backend,
-                    submission.into_input(),
-                    turn,
-                    session.next_turn(),
-                    &mut output,
-                )?;
-                session.set_next_turn(backend.next_turn());
-                match action {
-                    Ok(BackendAction::Continue) => {}
-                    Ok(BackendAction::Quit) => break,
-                    Ok(BackendAction::SessionChanged(_name)) => {
-                        session.set_session_name(backend.session_display_name());
-                    }
-                    Err(_error) => {}
-                }
-            }
-            ReplEvent::InputCancelled => {}
-            ReplEvent::CancelRequested => {
-                backend.cancel();
-                output.render(&ReplOutput::Status("cancellation requested".to_owned()))?;
-            }
-            ReplEvent::QuitRequested => break,
-            ReplEvent::ParseError(error) => {
-                output.render(&ReplOutput::Error(error.to_string()))?;
-            }
-        }
-    }
-    output.finish()?;
     Ok(0)
 }
 

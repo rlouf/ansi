@@ -204,6 +204,125 @@ fn help_exposes_one_session_surface() {
 }
 
 #[test]
+fn rendered_help_tree_is_complete_and_scoped() {
+    let help_cases: &[&[&str]] = &[
+        &["--help"],
+        &["completions", "--help"],
+        &["sessions", "--help"],
+        &["sessions", "list", "--help"],
+        &["sessions", "show", "--help"],
+        &["sessions", "rename", "--help"],
+        &["sessions", "delete", "--help"],
+        &["skills", "--help"],
+        &["skills", "list", "--help"],
+        &["skills", "show", "--help"],
+        &["skills", "validate", "--help"],
+        &["store", "--help"],
+        &["store", "verify", "--help"],
+        &["store", "rebuild", "--help"],
+    ];
+    for args in help_cases {
+        let output = command().args(*args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "args: {args:?}\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("Usage: ansi"), "args: {args:?}\n{stdout}");
+    }
+
+    let long = command().arg("--help").output().unwrap();
+    let long = String::from_utf8(long.stdout).unwrap();
+    assert!(long.contains("ansi [OPTIONS]\n       ansi [OPTIONS] 'PROMPT'"));
+    assert!(long.contains("ansi <COMMAND> [OPTIONS]"));
+    assert!(!long.contains("[PROMPT] [COMMAND]"));
+    assert!(long.contains("Examples:\n  ansi\n"));
+    assert!(long.contains("Model selection:"));
+    assert!(long.contains("Agent behavior:"));
+    assert!(long.contains("Environment and integrations:"));
+    assert!(long.contains("Skills:"));
+    assert!(long.contains("Sessions:"));
+    assert!(long.contains("Output:"));
+
+    let short = command().arg("-h").output().unwrap();
+    let short = String::from_utf8(short.stdout).unwrap();
+    assert!(!short.contains("Examples:"));
+
+    let completions = command().args(["completions", "--help"]).output().unwrap();
+    let completions = String::from_utf8(completions.stdout).unwrap();
+    assert!(!completions.contains("--workspace"));
+    assert!(!completions.contains("--session-store"));
+    assert!(completions.contains("source <(ansi completions bash)"));
+
+    let skills = command().args(["skills", "--help"]).output().unwrap();
+    let skills = String::from_utf8(skills.stdout).unwrap();
+    assert!(skills.contains("Discovery order:"));
+    assert!(skills.contains("$skill-name"));
+    assert!(!skills.contains("--session-store"));
+
+    let store = command().args(["store", "--help"]).output().unwrap();
+    let store = String::from_utf8(store.stdout).unwrap();
+    assert!(store.contains("Verification is read-only"));
+    assert!(!store.contains("--workspace"));
+
+    let show = command()
+        .args(["sessions", "show", "--help"])
+        .output()
+        .unwrap();
+    let show = String::from_utf8(show.stdout).unwrap();
+    for description in [
+        "Show one numbered submitted turn",
+        "Select the most recent submitted turn",
+        "Show captured shell-command output",
+        "Show the last prepared model request",
+        "List recorded events",
+        "strictly after this event number",
+        "Limit the number of returned events",
+    ] {
+        assert!(
+            show.contains(description),
+            "missing {description:?}\n{show}"
+        );
+    }
+}
+
+#[test]
+fn near_miss_commands_require_the_literal_prompt_escape() {
+    let output = command()
+        .arg("skils")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "error: Did you mean `ansi skills`?\nTo send the text as a literal prompt, run `ansi -- skils`.\n"
+    );
+
+    let root = TempDir::new().unwrap();
+    let server = FakeServer::new(vec![assistant_stream("Literal typo answer.")]);
+    let output = command()
+        .current_dir(root.path())
+        .args([
+            "--ephemeral",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+            "--",
+            "skils",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let requests = server.finish(1);
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(body["messages"][1]["content"], "skils");
+}
+
+#[test]
 fn command_names_can_be_literal_prompts_and_admin_commands_reject_run_options() {
     let root = TempDir::new().unwrap();
     let server = FakeServer::new(vec![assistant_stream("Literal answer.")]);
@@ -942,6 +1061,40 @@ fn continue_reports_when_workspace_has_no_sessions() {
         stderr.contains("no stored sessions exist"),
         "stderr: {stderr}"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn terminal_empty_states_offer_guidance_without_changing_json() {
+    let home = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let store = home.path().join("sessions.sqlite");
+    let binary = shell_words::quote(env!("CARGO_BIN_EXE_ansi"));
+    let store = store.to_string_lossy().into_owned();
+    let store = shell_words::quote(&store).into_owned();
+
+    let invocation = format!("{binary} sessions list --session-store {store}");
+    let output = Command::new("script")
+        .current_dir(root.path())
+        .args(["-qec", &invocation, "/dev/null"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("No sessions in this workspace."));
+    assert!(stdout.contains("Next steps:"));
+    assert!(stdout.contains("ansi --name NAME"));
+
+    let invocation = format!("{binary} sessions list --session-store {store} --json");
+    let output = Command::new("script")
+        .current_dir(root.path())
+        .args(["-qec", &invocation, "/dev/null"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("ansi.session_catalog.v1"));
+    assert!(!stdout.contains("Next steps:"));
 }
 
 #[cfg(target_os = "linux")]
