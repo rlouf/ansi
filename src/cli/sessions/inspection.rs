@@ -92,7 +92,7 @@ fn inspection_view(snapshot: &SessionSnapshot, args: &SessionShowArgs) -> Result
 fn selected_turn<'a>(
     snapshot: &'a SessionSnapshot,
     args: &SessionShowArgs,
-) -> Result<Option<&'a ReplLogEntry>, CliError> {
+) -> Result<Option<&'a TranscriptEntry>, CliError> {
     if let Some(turn) = args.turn {
         for entry in snapshot.log.active_events() {
             if entry.turn == Some(turn) {
@@ -115,7 +115,7 @@ fn selected_turn<'a>(
 
 fn selected_invocation<'a>(
     snapshot: &'a SessionSnapshot,
-    selected: Option<&'a ReplLogEntry>,
+    selected: Option<&'a TranscriptEntry>,
 ) -> Result<&'a ModelInvocation, CliError> {
     if let Some(entry) = selected {
         for event in entry.agent_events.iter().rev() {
@@ -137,7 +137,7 @@ fn selected_invocation<'a>(
     Err(usage_error("session has no committed model request"))
 }
 
-fn turn_value(entry: &ReplLogEntry, complete: bool) -> Value {
+fn turn_value(entry: &TranscriptEntry, complete: bool) -> Value {
     let mut value = json!({
         "turn": entry.turn,
         "event": entry.id.0,
@@ -147,7 +147,7 @@ fn turn_value(entry: &ReplLogEntry, complete: bool) -> Value {
     if complete {
         let mut outputs = Vec::new();
         for output in &entry.output {
-            outputs.push(runtime_output_value(output));
+            outputs.push(recorded_output_value(output));
         }
         let mut journal = Vec::new();
         for event in &entry.agent_events {
@@ -168,13 +168,17 @@ fn session_input_value(input: &SessionInput) -> Value {
     }
 }
 
-pub(in crate::frontends::cli) fn runtime_output_value(output: &ReplOutput) -> Value {
+pub(in crate::cli) fn runtime_output_value(output: &InterpreterEvent) -> Value {
     match output {
-        ReplOutput::AssistantText(text) => json!({"kind": "assistant_text", "text": text}),
-        ReplOutput::AssistantDelta(text) => json!({"kind": "assistant_delta", "text": text}),
-        ReplOutput::ShellCommand(command) => json!({"kind": "shell_command", "command": command}),
-        ReplOutput::CommandOutput(output) => json!({"kind": "command_output", "output": output}),
-        ReplOutput::CommandResult(result) => json!({
+        InterpreterEvent::AssistantText(text) => json!({"kind": "assistant_text", "text": text}),
+        InterpreterEvent::AssistantDelta(text) => json!({"kind": "assistant_delta", "text": text}),
+        InterpreterEvent::ShellCommand(command) => {
+            json!({"kind": "shell_command", "command": command})
+        }
+        InterpreterEvent::CommandOutput(output) => {
+            json!({"kind": "command_output", "output": output})
+        }
+        InterpreterEvent::CommandResult(result) => json!({
             "kind": "command_result",
             "outcome": command_outcome_name(result.outcome),
             "exit_code": result.exit_code,
@@ -183,16 +187,23 @@ pub(in crate::frontends::cli) fn runtime_output_value(output: &ReplOutput) -> Va
             "capture_truncated": result.capture_truncated,
             "excerpt": result.excerpt,
         }),
-        ReplOutput::Activity(activity) => activity_value("activity", activity),
-        ReplOutput::ActivityFinished(activity) => activity_value("activity_finished", activity),
-        ReplOutput::FileEdited(path) => json!({"kind": "file_edited", "path": path}),
-        ReplOutput::Status(status) => json!({"kind": "status", "message": status}),
-        ReplOutput::Notice(notice) => json!({"kind": "notice", "message": notice}),
-        ReplOutput::Error(error) => json!({"kind": "error", "message": error}),
+        InterpreterEvent::Activity(activity) => activity_value("activity", activity),
+        InterpreterEvent::ActivityFinished(activity) => {
+            activity_value("activity_finished", activity)
+        }
+        InterpreterEvent::FileEdited(path) => json!({"kind": "file_edited", "path": path}),
+        InterpreterEvent::Status(status) => json!({"kind": "status", "message": status}),
+        InterpreterEvent::Notice(notice) => json!({"kind": "notice", "message": notice}),
+        InterpreterEvent::Error(error) => json!({"kind": "error", "message": error}),
     }
 }
 
-fn activity_value(kind: &str, activity: &crate::repl::ReplActivity) -> Value {
+fn recorded_output_value(output: &RecordedOutput) -> Value {
+    let output = InterpreterEvent::from(output.clone());
+    runtime_output_value(&output)
+}
+
+fn activity_value(kind: &str, activity: &InterpreterActivity) -> Value {
     let (activity_kind, attempt) = match activity.kind {
         ActivityKind::Thinking { attempt } => ("thinking", Some(attempt)),
         ActivityKind::Running => ("running", None),
@@ -217,7 +228,9 @@ const fn command_outcome_name(outcome: CommandOutcome) -> &'static str {
 fn command_value(command: &crate::semantic::observation::CommandFinished) -> Value {
     json!({
         "command": command.command,
-        "outcome": command_outcome_name(crate::repl::render::compact_command_result(command).outcome),
+        "outcome": command_outcome_name(
+            crate::interpreter::projection::compact_command_result(command).outcome
+        ),
         "exit_code": command.exit_code,
         "stdout": command.stdout,
         "stdout_truncated": command.stdout_truncated,
@@ -310,7 +323,7 @@ fn events_view(
         }
         let mut outputs = Vec::new();
         for output in &entry.output {
-            outputs.push(runtime_output_value(output));
+            outputs.push(recorded_output_value(output));
         }
         let mut journal = Vec::new();
         for event in &entry.agent_events {
@@ -342,7 +355,7 @@ fn events_view(
     })
 }
 
-fn event_number(event: Option<crate::repl::log::SessionEventId>) -> Option<u64> {
+fn event_number(event: Option<crate::session::transcript::TranscriptEventId>) -> Option<u64> {
     event.map(|event| event.0)
 }
 
@@ -452,22 +465,21 @@ const fn session_event_kind(event: &SessionEvent) -> &'static str {
     }
 }
 
-fn render_recorded_output(output: &ReplOutput) {
+fn render_recorded_output(output: &RecordedOutput) {
     match output {
-        ReplOutput::AssistantText(text)
-        | ReplOutput::AssistantDelta(text)
-        | ReplOutput::CommandOutput(text)
-        | ReplOutput::Status(text)
-        | ReplOutput::Notice(text) => println!("{text}"),
-        ReplOutput::ShellCommand(command) => println!("$ {command}"),
-        ReplOutput::CommandResult(result) => println!("{}", result.rendered()),
-        ReplOutput::FileEdited(path) => println!("> edited {}", path.display()),
-        ReplOutput::Error(error) => println!("error: {error}"),
-        ReplOutput::Activity(_activity) | ReplOutput::ActivityFinished(_activity) => {}
+        RecordedOutput::AssistantText(text)
+        | RecordedOutput::AssistantDelta(text)
+        | RecordedOutput::CommandOutput(text)
+        | RecordedOutput::Status(text)
+        | RecordedOutput::Notice(text) => println!("{text}"),
+        RecordedOutput::ShellCommand(command) => println!("$ {command}"),
+        RecordedOutput::CommandResult(result) => println!("{}", result.rendered()),
+        RecordedOutput::FileEdited(path) => println!("> edited {}", path.display()),
+        RecordedOutput::Error(error) => println!("error: {error}"),
     }
 }
 
-fn render_commands_human(entry: &ReplLogEntry) -> Result<(), CliError> {
+fn render_commands_human(entry: &TranscriptEntry) -> Result<(), CliError> {
     let commands = session_command_observations(entry);
     if commands.is_empty() {
         println!(

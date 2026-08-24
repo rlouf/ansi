@@ -1,10 +1,12 @@
 //! Binary CLI composition, provider selection, and event rendering.
 
 mod model;
+mod output;
 mod sessions;
 mod skills;
 
 use self::model::ModelArgs;
+use self::output::{CliOutput, submit_interpreter_request};
 use self::sessions::{
     canonical_workspace, encode_cli_json, run_session, run_sessions, runtime_output_value,
     session_backend_error, usage_error,
@@ -30,6 +32,14 @@ use clap::{ArgGroup, Args, CommandFactory, FromArgMatches, Parser, Subcommand, V
 use clap_complete::Shell;
 use serde_json::{Value, json};
 
+use crate::interpreter::projection::{
+    format_command_status, render_request, session_command_observations,
+};
+use crate::interpreter::{
+    ActivityKind, CommandOutcome, Interpreter, InterpreterActivity, InterpreterBackend,
+    InterpreterError, InterpreterEvent, InterpreterOutcome, InterpreterRequest, RecordedOutput,
+    StepBudget,
+};
 use crate::provider::codex::{ChatGptCodexConfig, ChatGptCodexModel, CodexAuthError};
 use crate::provider::conversation::Conversation;
 use crate::provider::model::{
@@ -37,18 +47,11 @@ use crate::provider::model::{
     ModelEventSink, ModelGeneration, ModelRequestMode, ModelToolDefinition,
     OpenAiChatCompletionsConfig, OpenAiChatCompletionsModel, ProviderRequest, ReasoningEffort,
 };
-use crate::repl::log::{ReplLogEntry, SessionInput};
-use crate::repl::render::{format_command_status, render_request, session_command_observations};
-use crate::repl::{
-    ActivityKind, AnsiAgentBackend, BackendAction, CommandOutcome, DEFAULT_COMMAND_COLUMNS,
-    HumanTurnPresenter, ModelStepBudget, OutputStyle, PresentationMode, ReplBackend,
-    ReplBackendError, ReplEvent, ReplInput, ReplOutput, ReplSession, TerminalRepl, TurnCompletion,
-    command_preview,
-};
 use crate::runtime::agent::{CodingAgent, CodingAgentError};
 use crate::runtime::harness::{Harness, HarnessError, HarnessSession, SessionEnvironment};
 use crate::runtime::session::SessionEvent;
 use crate::runtime::trajectory::ModelInvocation;
+use crate::session::transcript::{SessionInput, TranscriptEntry};
 use crate::skill::{
     SkillCatalogSnapshot, SkillDiagnostic, SkillDiagnosticSeverity, SkillDiscoveryPolicy,
     SkillError, SkillManifest, SkillScope, SkillSelector, discover_skills,
@@ -60,6 +63,10 @@ use crate::store::session::{
 };
 use crate::surface::compiler::{
     BaselineSchemaCompiler, DynamicSchemaCompiler, SchemaConstraintMode, StaticSchemaCompiler,
+};
+use crate::ui::line::{
+    DEFAULT_COMMAND_COLUMNS, HumanTurnPresenter, LineAction, OutputStyle, PresentationMode,
+    ReplEvent, ReplSession, TerminalHost, TerminalRepl, TurnCompletion, command_preview,
 };
 
 #[derive(Debug, Parser)]
@@ -547,117 +554,6 @@ impl CliError {
     }
 }
 
-enum ReplCliOutput {
-    Human(HumanTurnPresenter<io::Stdout>),
-    Raw { assistant: String },
-    Json,
-}
-
-impl ReplCliOutput {
-    fn new(turn: u64, json: bool) -> Self {
-        if json {
-            return Self::Json;
-        }
-        let stdout = io::stdout();
-        if stdout.is_terminal() {
-            let style = OutputStyle::detect(&stdout);
-            return Self::Human(HumanTurnPresenter::new(stdout, turn, style));
-        }
-        Self::Raw {
-            assistant: String::new(),
-        }
-    }
-
-    fn is_human(&self) -> bool {
-        match self {
-            Self::Human(_renderer) => true,
-            Self::Raw {
-                assistant: _assistant,
-            } => false,
-            Self::Json => false,
-        }
-    }
-
-    fn begin_submission(&mut self, turn: u64, mode: PresentationMode) -> io::Result<()> {
-        match self {
-            Self::Human(presenter) => presenter.begin_submission(turn, mode),
-            Self::Raw {
-                assistant: _assistant,
-            } => Ok(()),
-            Self::Json => Ok(()),
-        }
-    }
-
-    fn render(&mut self, output: &ReplOutput) -> io::Result<()> {
-        match self {
-            Self::Human(presenter) => presenter.render(output),
-            Self::Raw { assistant } => {
-                match output {
-                    ReplOutput::AssistantText(text) => {
-                        assistant.clear();
-                        assistant.push_str(text);
-                    }
-                    ReplOutput::AssistantDelta(text) => assistant.push_str(text),
-                    ReplOutput::ShellCommand(command) => {
-                        assistant.clear();
-                        let width = DEFAULT_COMMAND_COLUMNS.saturating_sub(2);
-                        eprintln!("$ {}", command_preview(command, width));
-                    }
-                    ReplOutput::CommandOutput(output) => eprintln!("{output}"),
-                    ReplOutput::CommandResult(result) => eprintln!("{}", result.rendered()),
-                    ReplOutput::Activity(_activity) | ReplOutput::ActivityFinished(_activity) => {}
-                    ReplOutput::FileEdited(path) => {
-                        assistant.clear();
-                        eprintln!("> edited {}", path.display());
-                    }
-                    ReplOutput::Status(status) => {
-                        assistant.clear();
-                        eprintln!("{status}");
-                    }
-                    ReplOutput::Notice(notice) => eprintln!("{notice}"),
-                    ReplOutput::Error(error) => eprintln!("error: {error}"),
-                }
-                Ok(())
-            }
-            Self::Json => {
-                let output = serde_json::to_string(&json!({
-                    "schema": "ansi.runtime_event.v1",
-                    "event": runtime_output_value(output),
-                }))
-                .map_err(|error| io::Error::other(error.to_string()))?;
-                let mut stdout = io::stdout().lock();
-                writeln!(stdout, "{output}")?;
-                stdout.flush()
-            }
-        }
-    }
-
-    fn finish(&mut self) -> io::Result<()> {
-        match self {
-            Self::Human(presenter) => presenter.flush(),
-            Self::Raw { assistant } => {
-                let mut stdout = io::stdout().lock();
-                stdout.write_all(assistant.as_bytes())?;
-                if !assistant.is_empty() && !assistant.ends_with('\n') {
-                    stdout.write_all(b"\n")?;
-                }
-                stdout.flush()
-            }
-            Self::Json => io::stdout().flush(),
-        }
-    }
-
-    fn finish_turn(&mut self, completion: TurnCompletion) -> io::Result<()> {
-        match self {
-            Self::Human(presenter) => presenter.finish_turn(completion),
-            Self::Raw {
-                assistant: _assistant,
-            } => Ok(()),
-            Self::Json => io::stdout().flush(),
-        }
-    }
-}
-
 impl From<CodexAuthError> for CliError {
     fn from(error: CodexAuthError) -> Self {
         Self::CodexAuth(error)
@@ -1069,110 +965,4 @@ fn one_shot_prompt(prompt: Option<String>) -> Result<Option<String>, CliError> {
     Ok(Some(format!(
         "{instruction}\n\nInput from stdin:\n{context}"
     )))
-}
-
-fn submit_repl_input<B>(
-    backend: &mut B,
-    input: ReplInput,
-    turn: Option<u64>,
-    fallback_turn: u64,
-    output: &mut ReplCliOutput,
-) -> Result<Result<BackendAction, ReplBackendError>, CliError>
-where
-    B: ReplBackend,
-{
-    let mode = presentation_mode(&input);
-    output
-        .begin_submission(turn.unwrap_or(fallback_turn), mode)
-        .map_err(|error| CliError::Io {
-            message: error.to_string(),
-        })?;
-    let mut render_error = None;
-    let mut emit = |event| {
-        if render_error.is_some() {
-            return;
-        }
-        if let Err(error) = output.render(&event) {
-            render_error = Some(error);
-        }
-    };
-    let action = backend.submit(input, &mut emit);
-    if let Some(error) = render_error {
-        return Err(CliError::Io {
-            message: error.to_string(),
-        });
-    }
-    if let Err(error) = &action {
-        output
-            .render(&ReplOutput::Error(error.to_string()))
-            .map_err(|error| CliError::Io {
-                message: error.to_string(),
-            })?;
-    }
-    let completion = turn_completion(&action);
-    output
-        .finish_turn(completion)
-        .map_err(|error| CliError::Io {
-            message: error.to_string(),
-        })?;
-    Ok(action)
-}
-
-fn presentation_mode(input: &ReplInput) -> PresentationMode {
-    match input {
-        ReplInput::Text(_text) => PresentationMode::CompactAgentTurn,
-        ReplInput::Shell(_command) => PresentationMode::Detailed,
-        ReplInput::Magic(_command) => PresentationMode::Detailed,
-    }
-}
-
-fn turn_completion(action: &Result<BackendAction, ReplBackendError>) -> TurnCompletion {
-    let Err(error) = action else {
-        return TurnCompletion::Succeeded;
-    };
-    if let ReplBackendError::Agent(CodingAgentError::Model(ModelError::Cancelled)) = error {
-        return TurnCompletion::Cancelled;
-    }
-    TurnCompletion::Failed
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_agent_text_uses_compact_presentation() {
-        assert_eq!(
-            presentation_mode(&ReplInput::Text(String::from("fix it"))),
-            PresentationMode::CompactAgentTurn
-        );
-        assert_eq!(
-            presentation_mode(&ReplInput::Shell(crate::repl::UserShellCommand::Captured(
-                String::from("cargo test")
-            ),)),
-            PresentationMode::Detailed
-        );
-        assert_eq!(
-            presentation_mode(&ReplInput::Magic(crate::repl::MagicCommand::Show(1))),
-            PresentationMode::Detailed
-        );
-    }
-
-    #[test]
-    fn completion_distinguishes_success_failure_and_cancellation() {
-        assert_eq!(
-            turn_completion(&Ok(BackendAction::Continue)),
-            TurnCompletion::Succeeded
-        );
-        assert_eq!(
-            turn_completion(&Err(ReplBackendError::StepLimit { limit: 1 })),
-            TurnCompletion::Failed
-        );
-        assert_eq!(
-            turn_completion(&Err(ReplBackendError::Agent(CodingAgentError::Model(
-                ModelError::Cancelled,
-            )))),
-            TurnCompletion::Cancelled
-        );
-    }
 }

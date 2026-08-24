@@ -3,7 +3,7 @@ use super::*;
 pub(crate) fn list_sessions(
     path: &Path,
     workspace_root: &Path,
-) -> Result<Vec<SessionSummary>, ReplBackendError> {
+) -> Result<Vec<SessionSummary>, SessionError> {
     if !path.exists() {
         return Ok(Vec::new());
     }
@@ -29,7 +29,7 @@ pub(crate) fn inspect_session(
     path: &Path,
     workspace_root: &Path,
     session: &str,
-) -> Result<SessionSnapshot, ReplBackendError> {
+) -> Result<SessionSnapshot, SessionError> {
     if !path.exists() {
         return Err(session_error(format!(
             "session {session} does not exist in this workspace"
@@ -50,7 +50,7 @@ pub(crate) fn inspect_session(
     })
 }
 
-pub(crate) fn verify_store(path: &Path) -> Result<StoreVerificationReport, ReplBackendError> {
+pub(crate) fn verify_store(path: &Path) -> Result<StoreVerificationReport, SessionError> {
     if !path.exists() {
         return Err(session_error(format!(
             "session store {} does not exist",
@@ -104,7 +104,7 @@ pub(crate) fn verify_store(path: &Path) -> Result<StoreVerificationReport, ReplB
     })
 }
 
-pub(crate) fn rebuild_store(path: &Path) -> Result<StoreRebuildReport, ReplBackendError> {
+pub(crate) fn rebuild_store(path: &Path) -> Result<StoreRebuildReport, SessionError> {
     if !path.exists() {
         return Err(session_error(format!(
             "session store {} does not exist",
@@ -152,7 +152,7 @@ pub(crate) fn rebuild_store(path: &Path) -> Result<StoreRebuildReport, ReplBacke
 pub(super) fn rebuild_event_index(
     store: &ContentStore,
     heads: &BTreeMap<String, ObjectId>,
-) -> Result<Vec<ObjectId>, ReplBackendError> {
+) -> Result<Vec<ObjectId>, SessionError> {
     let mut events = BTreeMap::new();
     let mut pending = Vec::new();
     for head in heads.values() {
@@ -197,7 +197,7 @@ pub(crate) fn rename_session(
     workspace_root: &Path,
     session: &str,
     name: &str,
-) -> Result<(), ReplBackendError> {
+) -> Result<(), SessionError> {
     validate_session_name(name)?;
     if !path.exists() {
         return Err(session_error(format!(
@@ -251,7 +251,7 @@ pub(crate) fn delete_session(
     path: &Path,
     workspace_root: &Path,
     session: &str,
-) -> Result<SessionDeletion, ReplBackendError> {
+) -> Result<SessionDeletion, SessionError> {
     if !path.exists() {
         return Err(session_error(format!(
             "session {session} does not exist in this workspace"
@@ -346,7 +346,7 @@ pub(crate) fn delete_session(
     })
 }
 
-pub(crate) fn validate_session_name(name: &str) -> Result<(), ReplBackendError> {
+pub(crate) fn validate_session_name(name: &str) -> Result<(), SessionError> {
     if name.trim().is_empty() {
         return Err(session_error("session name cannot be empty"));
     }
@@ -366,7 +366,7 @@ pub(crate) fn validate_session_name(name: &str) -> Result<(), ReplBackendError> 
 pub(crate) fn resolve_session<'a>(
     summaries: &'a [SessionSummary],
     query: &str,
-) -> Result<&'a SessionSummary, ReplBackendError> {
+) -> Result<&'a SessionSummary, SessionError> {
     for summary in summaries {
         if summary.id == query {
             return Ok(summary);
@@ -412,7 +412,7 @@ pub(crate) fn short_session_id(id: &str) -> String {
 pub(super) fn load_heads(
     store: &ContentStore,
     namespace: &SessionNamespace,
-) -> Result<BTreeMap<String, ObjectId>, ReplBackendError> {
+) -> Result<BTreeMap<String, ObjectId>, SessionError> {
     let refs = store
         .refs(&namespace.branch_prefix)
         .map_err(session_store_error)?;
@@ -426,7 +426,7 @@ pub(super) fn load_heads(
     Ok(heads)
 }
 
-pub(super) fn validate_store_version(store: &ContentStore) -> Result<(), ReplBackendError> {
+pub(super) fn validate_store_version(store: &ContentStore) -> Result<(), SessionError> {
     let version = store.setting(FORMAT_SETTING).map_err(session_store_error)?;
     match version.as_deref() {
         None | Some(FORMAT_VERSION) => Ok(()),
@@ -439,7 +439,7 @@ pub(super) fn validate_store_version(store: &ContentStore) -> Result<(), ReplBac
 pub(super) fn load_metadata(
     store: &ContentStore,
     namespace: &SessionNamespace,
-) -> Result<SessionMetadataCatalog, ReplBackendError> {
+) -> Result<SessionMetadataCatalog, SessionError> {
     let refs = store
         .refs(&namespace.metadata_prefix)
         .map_err(session_store_error)?;
@@ -471,7 +471,7 @@ pub(super) fn ensure_unique_session_name(
     metadata: &BTreeMap<String, SessionMetadata>,
     name: &str,
     current_session: Option<&str>,
-) -> Result<(), ReplBackendError> {
+) -> Result<(), SessionError> {
     validate_session_name(name)?;
     for (session, metadata) in metadata {
         if Some(session.as_str()) == current_session {
@@ -492,7 +492,7 @@ pub(super) fn ensure_unique_session_name(
 pub(super) fn update_session_metadata(
     metadata: &mut BTreeMap<String, SessionMetadata>,
     session: &str,
-    events: &[ReplLogEntry],
+    events: &[TranscriptEntry],
 ) {
     let now = Utc::now().timestamp_millis();
     let metadata = metadata
@@ -524,7 +524,7 @@ pub(super) fn build_session_summaries(
     event_ids: &[ObjectId],
     heads: &BTreeMap<String, ObjectId>,
     metadata: &BTreeMap<String, SessionMetadata>,
-) -> Result<Vec<SessionSummary>, ReplBackendError> {
+) -> Result<Vec<SessionSummary>, SessionError> {
     let mut summaries = Vec::new();
     for (id, head) in heads {
         let last_event = if head == root {
@@ -595,7 +595,7 @@ pub(super) fn load_event_preview(
     store: &ContentStore,
     root: &ObjectId,
     head: &ObjectId,
-) -> Result<Option<String>, ReplBackendError> {
+) -> Result<Option<String>, SessionError> {
     if head == root {
         return Ok(None);
     }
@@ -644,14 +644,14 @@ pub(super) fn session_preview(input: &SessionInput) -> Option<String> {
     Some(preview)
 }
 
-pub(super) fn session_event_position(event: SessionEventId) -> Option<usize> {
+pub(super) fn session_event_position(event: TranscriptEventId) -> Option<usize> {
     usize::try_from(event.0).ok()
 }
 
 pub(super) fn initialize_scope(
     store: &mut ContentStore,
     namespace: &SessionNamespace,
-) -> Result<ObjectId, ReplBackendError> {
+) -> Result<ObjectId, SessionError> {
     let transaction = store.transaction().map_err(session_store_error)?;
     let root = put_typed(
         &transaction,

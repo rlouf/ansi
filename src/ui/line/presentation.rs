@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use super::output::format_duration;
+use super::renderer::format_duration;
 use super::{ActivityKind, CommandOutcome, OutputStyle, ReplActivity, ReplOutput, ReplRenderer};
 
 const MAX_TRANSIENT_ACTIVITY_ROWS: usize = 5;
@@ -583,7 +583,7 @@ fn counted(count: usize, singular: &str, plural: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repl::{CommandResult, ReplOutput};
+    use crate::ui::line::{CommandResult, ReplOutput};
 
     fn command_result(outcome: CommandOutcome) -> CommandResult {
         CommandResult {

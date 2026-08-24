@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn put_model_invocation(
     transaction: &StoreTransaction<'_>,
     invocation: &ModelInvocation,
-) -> Result<ObjectId, ReplBackendError> {
+) -> Result<ObjectId, SessionError> {
     let action_domain = put_typed(
         transaction,
         "ansi.action_domain",
@@ -68,7 +68,7 @@ pub(super) fn put_model_invocation(
 pub(super) fn put_context_transform(
     transaction: &StoreTransaction<'_>,
     transform: &ContextTransform,
-) -> Result<ObjectId, ReplBackendError> {
+) -> Result<ObjectId, SessionError> {
     let source = put_conversation_prefix(transaction, transform.source())?;
     let replacement = put_conversation_prefix(transaction, transform.replacement())?;
     put_typed(
@@ -83,7 +83,7 @@ pub(super) fn put_context_transform(
 pub(super) fn put_conversation_prefix(
     transaction: &StoreTransaction<'_>,
     conversation: &crate::provider::conversation::Conversation,
-) -> Result<ObjectId, ReplBackendError> {
+) -> Result<ObjectId, SessionError> {
     let messages = put_values(
         transaction,
         conversation.messages(),
@@ -102,7 +102,7 @@ pub(super) fn put_conversation_prefix(
 pub(super) fn get_model_invocation(
     store: &ContentStore,
     id: &ObjectId,
-) -> Result<ModelInvocation, ReplBackendError> {
+) -> Result<ModelInvocation, SessionError> {
     get_typed(
         store,
         id,
@@ -114,7 +114,7 @@ pub(super) fn get_model_invocation(
 pub(super) fn put_turn(
     transaction: &StoreTransaction<'_>,
     trace: &TurnTrace,
-) -> Result<TurnArtifacts, ReplBackendError> {
+) -> Result<TurnArtifacts, SessionError> {
     let action_domain = put_typed(
         transaction,
         "ansi.action_domain",
@@ -207,7 +207,7 @@ pub(super) fn put_turn(
     })
 }
 
-pub(super) fn get_turn(store: &ContentStore, id: &ObjectId) -> Result<TurnTrace, ReplBackendError> {
+pub(super) fn get_turn(store: &ContentStore, id: &ObjectId) -> Result<TurnTrace, SessionError> {
     let manifest = get_typed::<TurnManifest>(store, id, "ansi.turn_trace", "ansi.turn_trace.v1")?;
     let action_domain = get_action_domain(store, &manifest.action_domain)?;
     let surface = get_values::<ModelToolDefinition>(
@@ -263,7 +263,7 @@ pub(super) fn get_turn(store: &ContentStore, id: &ObjectId) -> Result<TurnTrace,
 pub(super) fn put_user_actions(
     transaction: &StoreTransaction<'_>,
     actions: &[UserActionTrace],
-) -> Result<Vec<ObjectId>, ReplBackendError> {
+) -> Result<Vec<ObjectId>, SessionError> {
     let mut ids = Vec::new();
     for action in actions {
         let (manifest, mut links) = match action {
@@ -333,7 +333,7 @@ pub(super) fn put_user_actions(
 pub(super) fn get_user_actions(
     store: &ContentStore,
     ids: &[ObjectId],
-) -> Result<Vec<UserActionTrace>, ReplBackendError> {
+) -> Result<Vec<UserActionTrace>, SessionError> {
     let mut actions = Vec::new();
     for id in ids {
         let manifest = get_typed::<UserActionManifest>(
@@ -384,7 +384,7 @@ pub(super) fn put_prompt_provenance(
     conversation: &[ObjectId],
     turn: &TurnArtifacts,
     invocation: &ObjectId,
-) -> Result<(), ReplBackendError> {
+) -> Result<(), SessionError> {
     let invocation_value = get_typed_from_transaction::<ModelInvocation>(
         transaction,
         invocation,
@@ -481,7 +481,7 @@ pub(super) fn put_tool_provenance(
     conversation: &[ObjectId],
     turn: &TurnArtifacts,
     response: &ObjectId,
-) -> Result<(), ReplBackendError> {
+) -> Result<(), SessionError> {
     let response_message = get_typed_from_transaction::<ConversationMessage>(
         transaction,
         response,

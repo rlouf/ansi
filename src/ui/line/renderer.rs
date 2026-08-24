@@ -1,121 +1,17 @@
 //! Renders structured runtime output beneath a numbered prompt.
 
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+
+use crate::interpreter::{
+    ActivityKind, InterpreterActivity, InterpreterActivity as ReplActivity, InterpreterEvent,
+    InterpreterEvent as ReplOutput,
+};
 
 pub(crate) const DEFAULT_COMMAND_COLUMNS: usize = 120;
 
-/// Classifies the process outcome shown in a compact command result.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum CommandOutcome {
-    /// Indicates a process that returned exit code zero.
-    Succeeded,
-    /// Indicates a process that returned a nonzero exit code.
-    Failed,
-    /// Indicates a process terminated after exceeding its deadline.
-    TimedOut,
-    /// Indicates a process terminated without an exit code.
-    Signalled,
-}
-
-/// Summarizes one command while leaving complete output in semantic state.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct CommandResult {
-    /// Stores the classified process outcome.
-    pub outcome: CommandOutcome,
-    /// Stores the process exit code when one was available.
-    pub exit_code: Option<i32>,
-    /// Stores wall-clock execution time in milliseconds.
-    pub duration_millis: u64,
-    /// Stores the number of lines retained by the semantic observation.
-    pub captured_lines: usize,
-    /// Reports whether either output stream exceeded its capture bound.
-    pub capture_truncated: bool,
-    /// Stores a deterministic bounded excerpt for the default transcript.
-    pub excerpt: Vec<String>,
-}
-
-impl CommandResult {
-    /// Renders the compact outcome and evidence shown beneath a command.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use ansi::repl::{CommandOutcome, CommandResult};
-    ///
-    /// let result = CommandResult {
-    ///     outcome: CommandOutcome::Failed,
-    ///     exit_code: Some(1),
-    ///     duration_millis: 2_000,
-    ///     captured_lines: 12,
-    ///     capture_truncated: false,
-    ///     excerpt: vec!["error: failed".to_owned()],
-    /// };
-    /// assert!(result.rendered().starts_with("failed · exit 1 · 2s"));
-    /// ```
-    #[must_use]
-    pub fn rendered(&self) -> String {
-        let mut rendered = self.summary();
-        for line in &self.excerpt {
-            rendered.push('\n');
-            rendered.push_str(line);
-        }
-        rendered
-    }
-
-    pub(crate) fn summary(&self) -> String {
-        let mut segments = vec![match self.outcome {
-            CommandOutcome::Succeeded => String::from("succeeded"),
-            CommandOutcome::Failed => String::from("failed"),
-            CommandOutcome::TimedOut => String::from("timed out"),
-            CommandOutcome::Signalled => String::from("terminated by signal"),
-        }];
-        if self.outcome == CommandOutcome::Failed
-            && let Some(exit_code) = self.exit_code
-        {
-            segments.push(format!("exit {exit_code}"));
-        }
-        segments.push(format_duration(self.duration_millis));
-        if self.captured_lines != 0 {
-            let noun = if self.captured_lines == 1 {
-                "line"
-            } else {
-                "lines"
-            };
-            segments.push(format!("{} {noun} captured", self.captured_lines));
-        }
-        if self.capture_truncated {
-            segments.push(String::from("capture truncated"));
-        }
-        segments.join(" · ")
-    }
-}
-
-/// Identifies the transient operation currently occupying the agent runtime.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum ActivityKind {
-    /// Indicates a provider request awaiting a model response.
-    Thinking {
-        /// Identifies the provider attempt within the current model turn.
-        attempt: usize,
-    },
-    /// Indicates a canonical action or custom capability currently executing.
-    Running,
-}
-
-/// Reports elapsed time for one transient runtime operation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ReplActivity {
-    /// Identifies the current runtime phase.
-    pub kind: ActivityKind,
-    /// Stores elapsed wall-clock time in milliseconds.
-    pub elapsed_millis: u64,
-}
-
-impl ReplActivity {
+impl InterpreterActivity {
     fn rendered(self) -> String {
         let label = match self.kind {
             ActivityKind::Thinking { attempt: 1 } => String::from("thinking"),
@@ -127,33 +23,6 @@ impl ReplActivity {
         }
         format!("◌ {label} · {}s", self.elapsed_millis / 1_000)
     }
-}
-
-/// Represents structured output emitted by the enclosing runtime.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum ReplOutput {
-    /// Renders a complete assistant message.
-    AssistantText(String),
-    /// Appends a streamed fragment of an assistant message.
-    AssistantDelta(String),
-    /// Renders a shell command without executing it.
-    ShellCommand(String),
-    /// Renders output produced by the most recent command.
-    CommandOutput(String),
-    /// Renders one compact completed-command outcome.
-    CommandResult(CommandResult),
-    /// Updates transient model or action activity without entering history.
-    Activity(ReplActivity),
-    /// Clears one transient activity and exposes its final timing to monitors.
-    ActivityFinished(ReplActivity),
-    /// Renders a compact file-edit notification.
-    FileEdited(PathBuf),
-    /// Renders a low-emphasis runtime status.
-    Status(String),
-    /// Renders a host notice.
-    Notice(String),
-    /// Renders a distinguishable error.
-    Error(String),
 }
 
 /// Selects whether the renderer emits ANSI styling.
@@ -171,7 +40,7 @@ impl OutputStyle {
     /// # Examples
     ///
     /// ```
-    /// use ansi::repl::OutputStyle;
+    /// use ansi::ui::line::OutputStyle;
     ///
     /// let style = OutputStyle::detect(&std::io::stdout());
     /// let _ = style;
@@ -204,7 +73,7 @@ impl<W: Write> ReplRenderer<W> {
     /// # Examples
     ///
     /// ```
-    /// use ansi::repl::{OutputStyle, ReplOutput, ReplRenderer};
+    /// use ansi::ui::line::{OutputStyle, ReplOutput, ReplRenderer};
     ///
     /// let mut renderer = ReplRenderer::new(Vec::new(), 12, OutputStyle::Plain);
     /// renderer.render(&ReplOutput::AssistantText("Done.".into()))?;
@@ -243,7 +112,7 @@ impl<W: Write> ReplRenderer<W> {
     /// # Errors
     ///
     /// Returns an I/O error if the underlying writer fails.
-    pub fn render(&mut self, output: &ReplOutput) -> io::Result<()> {
+    pub fn render(&mut self, output: &InterpreterEvent) -> io::Result<()> {
         match output {
             ReplOutput::Activity(activity) => return self.render_activity(*activity),
             ReplOutput::ActivityFinished(activity) => return self.finish_activity(*activity),

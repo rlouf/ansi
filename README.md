@@ -307,13 +307,19 @@ The `repl_demo` example remains a credential-free visual fixture. It
 demonstrates numbered prompts, tool activity, streamed output, line editing,
 history, and multiline paste without running a model or executing a command:
 
+![Credential-free ANSI REPL demo](demo/repl-demo.gif)
+
 ```bash
 cargo run --example repl_demo
 ```
 
-The public `ansi::repl` module also exposes `AnsiAgentBackend`, which connects
-the terminal events to an interactive `CodingAgent` without coupling the
-renderer to a provider implementation.
+Regenerate the animation with `demo/record.sh`; it requires
+[asciinema](https://asciinema.org/) and
+[`agg`](https://docs.asciinema.org/manual/agg/).
+
+The public `ansi::ui::line` module owns line editing and rendering. It lowers
+input into the UI-independent `ansi::interpreter::Interpreter`, so another UI
+can consume the same requests and events without depending on `reedline`.
 
 ## How it works
 
@@ -476,8 +482,10 @@ repositories.
 ## Source layout
 
 ```text
-src/frontends/         CLI composition and human, raw, and JSONL consumers
-src/repl/              terminal interaction and interactive runtime backend
+src/cli/               argument parsing, model selection, and app composition
+src/ui/line/           reedline input, terminal host, and event presentation
+src/interpreter/       UI-independent requests, events, and session execution
+src/session/           durable transcript and recorded-output domain types
 src/semantic/          canonical actions, observations, knowledge, domains
 src/world/             world interface and filesystem implementation
 src/surface/           profiles, presentations, lowering, compiler boundary

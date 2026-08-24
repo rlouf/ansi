@@ -12,13 +12,14 @@ use crate::runtime::agent::{
 use crate::runtime::session::SessionEvent;
 use crate::semantic::observation::Observation;
 
-use super::backend::{ReplBackendError, emit_recorded};
-use super::render::{FilePaths, render_action, render_observation};
-use super::{ActivityKind, ReplActivity, ReplOutput};
+use super::driver::{InterpreterError, emit_recorded};
+use super::projection::{FilePaths, render_action, render_observation};
+use super::{ActivityKind, InterpreterActivity, InterpreterEvent};
+use crate::session::output::RecordedOutput;
 
 struct BackendAgentEvents<'a> {
-    emit: &'a mut dyn FnMut(ReplOutput),
-    output: &'a mut Vec<ReplOutput>,
+    emit: &'a mut dyn FnMut(InterpreterEvent),
+    output: &'a mut Vec<RecordedOutput>,
     paths: FilePaths,
     deferred: Vec<Observation>,
     streamed_text: String,
@@ -33,8 +34,8 @@ struct ActiveActivity {
 
 impl<'a> BackendAgentEvents<'a> {
     fn new(
-        emit: &'a mut dyn FnMut(ReplOutput),
-        output: &'a mut Vec<ReplOutput>,
+        emit: &'a mut dyn FnMut(InterpreterEvent),
+        output: &'a mut Vec<RecordedOutput>,
         paths: FilePaths,
     ) -> Self {
         Self {
@@ -47,11 +48,11 @@ impl<'a> BackendAgentEvents<'a> {
         }
     }
 
-    fn emit_output(&mut self, output: ReplOutput) {
+    fn emit_output(&mut self, output: RecordedOutput) {
         emit_recorded(output, self.emit, self.output);
     }
 
-    fn emit_transient(&mut self, output: ReplOutput) {
+    fn emit_transient(&mut self, output: InterpreterEvent) {
         (self.emit)(output);
     }
 
@@ -62,7 +63,7 @@ impl<'a> BackendAgentEvents<'a> {
             started: Instant::now(),
             reported_second: 0,
         });
-        self.emit_transient(ReplOutput::Activity(ReplActivity {
+        self.emit_transient(InterpreterEvent::Activity(InterpreterActivity {
             kind,
             elapsed_millis: 0,
         }));
@@ -77,7 +78,7 @@ impl<'a> BackendAgentEvents<'a> {
             .elapsed()
             .as_millis()
             .min(u128::from(u64::MAX)) as u64;
-        self.emit_transient(ReplOutput::ActivityFinished(ReplActivity {
+        self.emit_transient(InterpreterEvent::ActivityFinished(InterpreterActivity {
             kind: activity.kind,
             elapsed_millis,
         }));
@@ -85,7 +86,7 @@ impl<'a> BackendAgentEvents<'a> {
 
     fn finish_failed_activity(&mut self, error: String) {
         let activity = self.activity.take();
-        self.emit_output(ReplOutput::Error(error));
+        self.emit_output(RecordedOutput::Error(error));
         let Some(activity) = activity else {
             return;
         };
@@ -94,7 +95,7 @@ impl<'a> BackendAgentEvents<'a> {
             .elapsed()
             .as_millis()
             .min(u128::from(u64::MAX)) as u64;
-        self.emit_transient(ReplOutput::ActivityFinished(ReplActivity {
+        self.emit_transient(InterpreterEvent::ActivityFinished(InterpreterActivity {
             kind: activity.kind,
             elapsed_millis,
         }));
@@ -128,7 +129,7 @@ impl<'a> BackendAgentEvents<'a> {
                 .as_millis()
                 .min(u128::from(u64::MAX)) as u64
         };
-        self.emit_transient(ReplOutput::ActivityFinished(ReplActivity {
+        self.emit_transient(InterpreterEvent::ActivityFinished(InterpreterActivity {
             kind: activity.kind,
             elapsed_millis,
         }));
@@ -144,11 +145,11 @@ impl<'a> BackendAgentEvents<'a> {
             return;
         }
         activity.reported_second = second;
-        let status = ReplActivity {
+        let status = InterpreterActivity {
             kind: activity.kind,
             elapsed_millis: elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
         };
-        self.emit_transient(ReplOutput::Activity(status));
+        self.emit_transient(InterpreterEvent::Activity(status));
     }
 
     fn handle(&mut self, event: CodingAgentEvent) {
@@ -163,7 +164,7 @@ impl<'a> BackendAgentEvents<'a> {
             CodingAgentEvent::AssistantDelta(text) => {
                 self.finish_activity();
                 self.streamed_text.push_str(&text);
-                self.emit_output(ReplOutput::AssistantDelta(text));
+                self.emit_output(RecordedOutput::AssistantDelta(text));
             }
             CodingAgentEvent::ActionStarted(action) => {
                 self.finish_activity();
@@ -174,7 +175,7 @@ impl<'a> BackendAgentEvents<'a> {
             }
             CodingAgentEvent::Observation(observation) => match observation {
                 Observation::StaleAction(_) | Observation::ActionRejected(_) => {
-                    let Some(ReplOutput::Error(error)) =
+                    let Some(RecordedOutput::Error(error)) =
                         render_observation(&observation, &self.paths)
                     else {
                         unreachable!("failed observations render as errors")
@@ -198,7 +199,7 @@ impl<'a> BackendAgentEvents<'a> {
             },
             CodingAgentEvent::CapabilityStarted(invocation) => {
                 self.finish_activity();
-                self.emit_output(ReplOutput::Status(format!(
+                self.emit_output(RecordedOutput::Status(format!(
                     "using capability {}",
                     invocation.capability_id().as_str()
                 )));
@@ -216,7 +217,7 @@ impl<'a> BackendAgentEvents<'a> {
             CodingAgentEvent::ModelRetry { attempt, error } => {
                 self.finish_activity();
                 self.streamed_text.clear();
-                self.emit_output(ReplOutput::Status(format!(
+                self.emit_output(RecordedOutput::Status(format!(
                     "model attempt {attempt} failed; retrying: {error}"
                 )));
             }
@@ -263,7 +264,7 @@ impl CodingAgentEventSink for ChannelAgentEvents {
 }
 
 pub(super) struct AgentRun<R> {
-    pub(super) result: Result<R, ReplBackendError>,
+    pub(super) result: Result<R, InterpreterError>,
     pub(super) streamed_text: String,
     pub(super) deferred: Vec<Observation>,
 }
@@ -272,9 +273,9 @@ pub(super) fn run_with_agent_events<M, T, R>(
     agent: &mut CodingAgent<M, T>,
     cancellation: Arc<AtomicBool>,
     paths: FilePaths,
-    emit: &mut dyn FnMut(ReplOutput),
-    output: &mut Vec<ReplOutput>,
-    mut checkpoint: impl FnMut(&SessionEvent) -> Result<(), ReplBackendError>,
+    emit: &mut dyn FnMut(InterpreterEvent),
+    output: &mut Vec<RecordedOutput>,
+    mut checkpoint: impl FnMut(&SessionEvent) -> Result<(), InterpreterError>,
     operation: impl FnOnce(
         &mut CodingAgent<M, T>,
         &mut dyn CodingAgentEventSink,
@@ -312,10 +313,12 @@ where
         }
         worker
             .join()
-            .map_err(|_panic| ReplBackendError::Session {
-                message: String::from("agent execution worker panicked"),
+            .map_err(|_panic| {
+                InterpreterError::from(crate::session::SessionError::new(
+                    "agent execution worker panicked",
+                ))
             })?
-            .map_err(ReplBackendError::Agent)
+            .map_err(InterpreterError::Agent)
     });
     events.finish_remaining_activity();
     AgentRun {
@@ -347,19 +350,37 @@ mod tests {
             events.handle(CodingAgentEvent::CapabilityFinished { error: None });
         }
 
-        let finished = emitted.iter().any(|event| {
-            matches!(
-                event,
-                ReplOutput::ActivityFinished(ReplActivity {
-                    kind: ActivityKind::Running,
-                    elapsed_millis: _elapsed_millis,
-                })
-            )
+        let finished = emitted.iter().any(|event| match event {
+            InterpreterEvent::ActivityFinished(InterpreterActivity {
+                kind: ActivityKind::Running,
+                elapsed_millis: _elapsed_millis,
+            }) => true,
+            InterpreterEvent::AssistantText(_text) => false,
+            InterpreterEvent::AssistantDelta(_text) => false,
+            InterpreterEvent::ShellCommand(_text) => false,
+            InterpreterEvent::CommandOutput(_text) => false,
+            InterpreterEvent::CommandResult(_result) => false,
+            InterpreterEvent::Activity(InterpreterActivity {
+                kind: ActivityKind::Thinking { attempt: _attempt },
+                elapsed_millis: _elapsed_millis,
+            }) => false,
+            InterpreterEvent::Activity(InterpreterActivity {
+                kind: ActivityKind::Running,
+                elapsed_millis: _elapsed_millis,
+            }) => false,
+            InterpreterEvent::ActivityFinished(InterpreterActivity {
+                kind: ActivityKind::Thinking { attempt: _attempt },
+                elapsed_millis: _elapsed_millis,
+            }) => false,
+            InterpreterEvent::FileEdited(_path) => false,
+            InterpreterEvent::Status(_text) => false,
+            InterpreterEvent::Notice(_text) => false,
+            InterpreterEvent::Error(_text) => false,
         });
         assert!(finished);
         assert_eq!(
             output,
-            vec![ReplOutput::Status(String::from(
+            vec![RecordedOutput::Status(String::from(
                 "using capability project.lookup_ticket"
             ))]
         );
@@ -386,29 +407,47 @@ mod tests {
         assert_eq!(
             output,
             vec![
-                ReplOutput::Status(String::from("using capability project.lookup_ticket")),
-                ReplOutput::Error(String::from("capability failed (Io)")),
+                RecordedOutput::Status(String::from("using capability project.lookup_ticket")),
+                RecordedOutput::Error(String::from("capability failed (Io)")),
             ]
         );
         let error = emitted
             .iter()
-            .position(|event| {
-                matches!(
-                    event,
-                    ReplOutput::Error(message) if message == "capability failed (Io)"
-                )
+            .position(|event| match event {
+                InterpreterEvent::Error(message) => message == "capability failed (Io)",
+                InterpreterEvent::AssistantText(_text) => false,
+                InterpreterEvent::AssistantDelta(_text) => false,
+                InterpreterEvent::ShellCommand(_text) => false,
+                InterpreterEvent::CommandOutput(_text) => false,
+                InterpreterEvent::CommandResult(_result) => false,
+                InterpreterEvent::Activity(_activity) => false,
+                InterpreterEvent::ActivityFinished(_activity) => false,
+                InterpreterEvent::FileEdited(_path) => false,
+                InterpreterEvent::Status(_text) => false,
+                InterpreterEvent::Notice(_text) => false,
             })
             .unwrap();
         let finished = emitted
             .iter()
-            .position(|event| {
-                matches!(
-                    event,
-                    ReplOutput::ActivityFinished(ReplActivity {
-                        kind: ActivityKind::Running,
-                        elapsed_millis: _elapsed_millis,
-                    })
-                )
+            .position(|event| match event {
+                InterpreterEvent::ActivityFinished(InterpreterActivity {
+                    kind: ActivityKind::Running,
+                    elapsed_millis: _elapsed_millis,
+                }) => true,
+                InterpreterEvent::AssistantText(_text) => false,
+                InterpreterEvent::AssistantDelta(_text) => false,
+                InterpreterEvent::ShellCommand(_text) => false,
+                InterpreterEvent::CommandOutput(_text) => false,
+                InterpreterEvent::CommandResult(_result) => false,
+                InterpreterEvent::Activity(_activity) => false,
+                InterpreterEvent::ActivityFinished(InterpreterActivity {
+                    kind: ActivityKind::Thinking { attempt: _attempt },
+                    elapsed_millis: _elapsed_millis,
+                }) => false,
+                InterpreterEvent::FileEdited(_path) => false,
+                InterpreterEvent::Status(_text) => false,
+                InterpreterEvent::Notice(_text) => false,
+                InterpreterEvent::Error(_text) => false,
             })
             .unwrap();
         assert!(error < finished);

@@ -1,13 +1,10 @@
-//! Connects structured REPL input to the interactive coding runtime.
+//! Connects structured interpreter requests to the interactive coding runtime.
 
-use std::env;
 use std::error::Error;
 use std::fmt;
 use std::fs;
-use std::io::{self, IsTerminal, Write as _};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,29 +15,24 @@ use crate::runtime::agent::{
 };
 use crate::semantic::action::{Action, Bash};
 use crate::semantic::observation::Observation;
+use crate::session::SessionError;
 
 use super::activity::{AgentRun, run_with_agent_events};
-use super::log::{SessionEventId, SessionInput, SessionLog};
-use super::render::*;
-use super::{MagicCommand, ReplInput, ReplOutput, UserShellCommand, magic_command_help};
+use super::host::{DetachedHost, HostError, InterpreterHost};
+use super::projection::*;
+use super::{
+    InterpreterCommand, InterpreterEvent, InterpreterOutcome, InterpreterRequest,
+    ShellInput as UserShellCommand,
+};
+use crate::session::output::RecordedOutput;
+use crate::session::transcript::{SessionInput, SessionTranscript, TranscriptEventId};
 use crate::store::session::{
     ContentSessionStore, SessionSummary, resolve_session, short_session_id,
 };
 
-/// Reports whether the host should continue reading prompts.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BackendAction {
-    /// Keeps the current REPL session active.
-    Continue,
-    /// Stops the current REPL session cleanly.
-    Quit,
-    /// Reports that a magic command selected another named session.
-    SessionChanged(String),
-}
-
 /// Selects the maximum number of model/tool steps for one user submission.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ModelStepBudget {
+pub enum StepBudget {
     /// Allows the agent to continue until it finishes or is cancelled.
     #[default]
     Unlimited,
@@ -48,7 +40,7 @@ pub enum ModelStepBudget {
     Limited(NonZeroUsize),
 }
 
-impl ModelStepBudget {
+impl StepBudget {
     const fn maximum(self) -> Option<usize> {
         match self {
             Self::Unlimited => None,
@@ -57,9 +49,9 @@ impl ModelStepBudget {
     }
 }
 
-/// Reports a failed REPL runtime operation.
+/// Reports a failed interpreter operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReplBackendError {
+pub enum InterpreterError {
     /// Wraps a coding-agent failure.
     Agent(CodingAgentError),
     /// Reports exhaustion of the configured model-step bound.
@@ -68,10 +60,7 @@ pub enum ReplBackendError {
         limit: usize,
     },
     /// Reports failure while creating, validating, or restoring a session.
-    Session {
-        /// Stores a bounded session-management diagnostic.
-        message: String,
-    },
+    Session(SessionError),
     /// Reports failure while starting or waiting for a human shell process.
     UserShell {
         /// Stores the process-boundary diagnostic.
@@ -79,7 +68,7 @@ pub enum ReplBackendError {
     },
 }
 
-impl fmt::Display for ReplBackendError {
+impl fmt::Display for InterpreterError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Agent(error) => error.fmt(formatter),
@@ -87,31 +76,45 @@ impl fmt::Display for ReplBackendError {
                 let noun = if *limit == 1 { "step" } else { "steps" };
                 write!(formatter, "model step limit reached after {limit} {noun}")
             }
-            Self::Session { message } => formatter.write_str(message),
+            Self::Session(error) => error.fmt(formatter),
             Self::UserShell { message } => formatter.write_str(message),
         }
     }
 }
 
-impl Error for ReplBackendError {
+impl Error for InterpreterError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Agent(error) => Some(error),
             Self::StepLimit { limit: _limit } => None,
-            Self::Session { message: _message } => None,
+            Self::Session(error) => Some(error),
             Self::UserShell { message: _message } => None,
         }
     }
 }
 
-impl From<CodingAgentError> for ReplBackendError {
+impl From<CodingAgentError> for InterpreterError {
     fn from(error: CodingAgentError) -> Self {
         Self::Agent(error)
     }
 }
 
+impl From<SessionError> for InterpreterError {
+    fn from(error: SessionError) -> Self {
+        Self::Session(error)
+    }
+}
+
+impl From<HostError> for InterpreterError {
+    fn from(error: HostError) -> Self {
+        Self::UserShell {
+            message: error.to_string(),
+        }
+    }
+}
+
 /// Handles parsed input without depending on a terminal implementation.
-pub trait ReplBackend {
+pub trait InterpreterBackend {
     /// Processes one input and emits structured output in display order.
     ///
     /// # Errors
@@ -120,9 +123,9 @@ pub trait ReplBackend {
     /// cannot safely continue.
     fn submit(
         &mut self,
-        input: ReplInput,
-        emit: &mut dyn FnMut(ReplOutput),
-    ) -> Result<BackendAction, ReplBackendError>;
+        input: InterpreterRequest,
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<InterpreterOutcome, InterpreterError>;
 
     /// Requests cooperative cancellation of the active model generation.
     fn cancel(&mut self);
@@ -137,22 +140,23 @@ enum SessionStoreSelection {
 }
 
 /// Runs the terminal workflow against one stateful [`CodingAgent<M, T>`].
-pub struct AnsiAgentBackend<M, T>
+pub struct Interpreter<M, T>
 where
     M: ConversationModel,
     T: AgentEnvironment,
 {
     agent: CodingAgent<M, T>,
-    step_budget: ModelStepBudget,
+    step_budget: StepBudget,
     cancellation: Arc<AtomicBool>,
-    log: SessionLog,
+    log: SessionTranscript,
     session_factory: Option<Box<SessionFactory<M, T>>>,
     session_store: Option<ContentSessionStore>,
     pending_session_store: Option<PathBuf>,
     pending_session_name: Option<String>,
+    host: Box<dyn InterpreterHost>,
 }
 
-impl<M, T> AnsiAgentBackend<M, T>
+impl<M, T> Interpreter<M, T>
 where
     M: ConversationModel,
     T: AgentEnvironment,
@@ -162,24 +166,32 @@ where
     /// An unlimited budget lets the agent run until completion or cancellation.
     /// A limited budget bounds model/tool cycles for each user submission.
     #[must_use]
-    pub fn new(agent: CodingAgent<M, T>, step_budget: ModelStepBudget) -> Self {
+    pub fn new(agent: CodingAgent<M, T>, step_budget: StepBudget) -> Self {
         Self {
             agent,
             step_budget,
             cancellation: Arc::new(AtomicBool::new(false)),
-            log: SessionLog::new(),
+            log: SessionTranscript::new(),
             session_factory: None,
             session_store: None,
             pending_session_store: None,
             pending_session_name: None,
+            host: Box::new(DetachedHost),
         }
+    }
+
+    /// Supplies process and paging behavior owned by the enclosing interface.
+    #[must_use]
+    pub fn with_host(mut self, host: impl InterpreterHost + 'static) -> Self {
+        self.host = Box::new(host);
+        self
     }
 
     /// Creates a backend that can fork and switch named in-process sessions.
     #[must_use]
     pub fn with_session_factory(
         agent: CodingAgent<M, T>,
-        step_budget: ModelStepBudget,
+        step_budget: StepBudget,
         factory: impl FnMut() -> Result<CodingAgent<M, T>, String> + 'static,
     ) -> Self {
         let mut backend = Self::new(agent, step_budget);
@@ -192,7 +204,7 @@ where
     /// # Errors
     ///
     /// Returns a session error when the store cannot be read or restored.
-    pub fn with_session_store(self, path: impl Into<PathBuf>) -> Result<Self, ReplBackendError> {
+    pub fn with_session_store(self, path: impl Into<PathBuf>) -> Result<Self, InterpreterError> {
         self.open_session_store(path.into(), SessionStoreSelection::Active)
     }
 
@@ -214,7 +226,7 @@ where
 
     fn configure_fresh_session_store(&mut self, path: PathBuf, name: Option<String>) {
         let session = fresh_session_name();
-        self.log = SessionLog::new();
+        self.log = SessionTranscript::new();
         self.log.branches.clear();
         self.log.branches.insert(session.clone(), None);
         self.log.active_branch = session;
@@ -233,7 +245,7 @@ where
         self,
         path: impl Into<PathBuf>,
         session: String,
-    ) -> Result<Self, ReplBackendError> {
+    ) -> Result<Self, InterpreterError> {
         self.open_session_store(path.into(), SessionStoreSelection::Named(session))
     }
 
@@ -241,13 +253,13 @@ where
         mut self,
         path: PathBuf,
         selection: SessionStoreSelection,
-    ) -> Result<Self, ReplBackendError> {
+    ) -> Result<Self, InterpreterError> {
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|error| ReplBackendError::Session {
-            message: format!(
+        fs::create_dir_all(parent).map_err(|error| {
+            SessionError::new(format!(
                 "could not create session-store directory {}: {error}",
                 parent.display()
-            ),
+            ))
         })?;
         let (mut store, mut log) = match selection {
             SessionStoreSelection::Active => {
@@ -333,10 +345,11 @@ where
     fn text(
         &mut self,
         text: String,
-        emit: &mut dyn FnMut(ReplOutput),
-    ) -> Result<BackendAction, ReplBackendError> {
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<InterpreterOutcome, InterpreterError> {
         self.cancellation.store(false, Ordering::SeqCst);
         let cursor = self.agent.session_event_cursor();
+        self.agent.abandon_turn()?;
         self.agent.submit_user(&text)?;
         self.attach_pending_session_store()?;
         let mut output = Vec::new();
@@ -346,7 +359,7 @@ where
             if maximum_steps == Some(steps) {
                 self.agent.abandon_turn()?;
                 self.record(cursor, SessionInput::Text(text), output)?;
-                return Err(ReplBackendError::StepLimit { limit: steps });
+                return Err(InterpreterError::StepLimit { limit: steps });
             }
             steps = steps.saturating_add(1);
             let paths = known_paths(&self.agent);
@@ -363,7 +376,7 @@ where
                 emit,
                 &mut output,
                 |event| match store {
-                    Some(store) => store.checkpoint(&session, event),
+                    Some(store) => Ok(store.checkpoint(&session, event)?),
                     None => Ok(()),
                 },
                 |agent, sink| agent.step_with_events(sink),
@@ -385,13 +398,13 @@ where
                 } => {}
                 CodingStepOutcome::Finished { message_index } => {
                     let Some(message) = self.agent.assistant_text(message_index) else {
-                        return Err(ReplBackendError::Agent(CodingAgentError::Conversation(
+                        return Err(InterpreterError::Agent(CodingAgentError::Conversation(
                             crate::provider::conversation::ConversationError::EmptyAssistantMessage,
                         )));
                     };
                     if streamed_text.is_empty() {
                         emit_recorded(
-                            ReplOutput::AssistantText(message.to_owned()),
+                            RecordedOutput::AssistantText(message.to_owned()),
                             emit,
                             &mut output,
                         );
@@ -400,14 +413,14 @@ where
                             Some("") => {}
                             Some(suffix) => {
                                 emit_recorded(
-                                    ReplOutput::AssistantDelta(suffix.to_owned()),
+                                    RecordedOutput::AssistantDelta(suffix.to_owned()),
                                     emit,
                                     &mut output,
                                 );
                             }
                             None => {
                                 emit_recorded(
-                                    ReplOutput::AssistantText(message.to_owned()),
+                                    RecordedOutput::AssistantText(message.to_owned()),
                                     emit,
                                     &mut output,
                                 );
@@ -415,7 +428,7 @@ where
                         }
                     }
                     self.record(cursor, SessionInput::Text(text), output)?;
-                    return Ok(BackendAction::Continue);
+                    return Ok(InterpreterOutcome::Continue);
                 }
             }
         }
@@ -424,8 +437,8 @@ where
     fn shell(
         &mut self,
         command: UserShellCommand,
-        emit: &mut dyn FnMut(ReplOutput),
-    ) -> Result<BackendAction, ReplBackendError> {
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<InterpreterOutcome, InterpreterError> {
         match command {
             UserShellCommand::Inherited(invocation) => self.inherited_shell(invocation, emit),
             UserShellCommand::Captured(command) => self.captured_shell(command, emit),
@@ -435,8 +448,8 @@ where
     fn captured_shell(
         &mut self,
         command: String,
-        emit: &mut dyn FnMut(ReplOutput),
-    ) -> Result<BackendAction, ReplBackendError> {
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<InterpreterOutcome, InterpreterError> {
         self.cancellation.store(false, Ordering::SeqCst);
         let cursor = self.agent.session_event_cursor();
         self.attach_pending_session_store()?;
@@ -459,7 +472,7 @@ where
             emit,
             &mut output,
             |event| match store {
-                Some(store) => store.checkpoint(&session, event),
+                Some(store) => Ok(store.checkpoint(&session, event)?),
                 None => Ok(()),
             },
             move |agent, sink| agent.execute_user_action(action, sink),
@@ -471,71 +484,56 @@ where
             SessionInput::Shell(UserShellCommand::Captured(command)),
             output,
         )?;
-        Ok(BackendAction::Continue)
+        Ok(InterpreterOutcome::Continue)
     }
 
     fn inherited_shell(
         &mut self,
         invocation: UserShellInvocation,
-        emit: &mut dyn FnMut(ReplOutput),
-    ) -> Result<BackendAction, ReplBackendError> {
-        require_interactive_terminal(
-            "`!` requires an interactive terminal; use `!!command` to capture output",
-        )?;
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<InterpreterOutcome, InterpreterError> {
         let cursor = self.agent.session_event_cursor();
-        let shell = configured_shell();
+        let shell = self.host.shell_program();
         let display = match &invocation {
             UserShellInvocation::Interactive => shell.display().to_string(),
             UserShellInvocation::Command(command) => command.clone(),
         };
         let mut output = Vec::new();
-        emit_recorded(ReplOutput::ShellCommand(display), emit, &mut output);
-        let mut process = Command::new(&shell);
-        match &invocation {
-            UserShellInvocation::Interactive => {}
-            UserShellInvocation::Command(command) => {
-                process.arg("-ic").arg(command);
-            }
-        }
-        let status = run_inherited_process(
-            process,
-            self.agent.workspace_root(),
-            "start configured shell",
-        )?;
+        emit_recorded(RecordedOutput::ShellCommand(display), emit, &mut output);
+        let status = self
+            .host
+            .run_shell(&invocation, self.agent.workspace_root())?;
         self.agent
-            .record_user_shell(invocation.clone(), shell, status.code())?;
-        if let Some(status) = failed_process_status("shell", status) {
-            emit_recorded(ReplOutput::Status(status), emit, &mut output);
+            .record_user_shell(invocation.clone(), shell, status.exit_code())?;
+        if let Some(status) = status.failure_message("shell") {
+            emit_recorded(RecordedOutput::Status(status), emit, &mut output);
         }
         self.record(
             cursor,
             SessionInput::Shell(UserShellCommand::Inherited(invocation)),
             output,
         )?;
-        Ok(BackendAction::Continue)
+        Ok(InterpreterOutcome::Continue)
     }
 
     fn diff(
         &mut self,
-        emit: &mut dyn FnMut(ReplOutput),
-    ) -> Result<BackendAction, ReplBackendError> {
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<InterpreterOutcome, InterpreterError> {
         let cursor = self.agent.session_event_cursor();
         let mut output = Vec::new();
-        if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        if self.host.can_show_workspace_diff() {
             emit_recorded(
-                ReplOutput::ShellCommand("git diff --".to_owned()),
+                RecordedOutput::ShellCommand("git diff --".to_owned()),
                 emit,
                 &mut output,
             );
-            let mut process = Command::new("git");
-            process.args(["diff", "--"]);
-            let status =
-                run_inherited_process(process, self.agent.workspace_root(), "start git diff")?;
-            if let Some(status) = failed_process_status("git diff", status) {
-                emit_recorded(ReplOutput::Status(status), emit, &mut output);
+            let status = self.host.show_workspace_diff(self.agent.workspace_root())?;
+            if let Some(status) = status.failure_message("git diff") {
+                emit_recorded(RecordedOutput::Status(status), emit, &mut output);
             }
             self.record_transient(cursor, SessionInput::Diff, output)?;
-            return Ok(BackendAction::Continue);
+            return Ok(InterpreterOutcome::Continue);
         }
         let paths = known_paths(&self.agent);
         let action = Action::Bash(Bash {
@@ -558,46 +556,44 @@ where
         result?;
         self.render_deferred(deferred, emit, &mut output);
         self.record_transient(cursor, SessionInput::Diff, output)?;
-        Ok(BackendAction::Continue)
+        Ok(InterpreterOutcome::Continue)
     }
 
-    fn magic(
+    fn command(
         &mut self,
-        command: MagicCommand,
-        emit: &mut dyn FnMut(ReplOutput),
-    ) -> Result<BackendAction, ReplBackendError> {
+        command: InterpreterCommand,
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<InterpreterOutcome, InterpreterError> {
         match command {
-            MagicCommand::Help(topic) => emit(ReplOutput::Notice(magic_command_help(topic))),
-            MagicCommand::History => {
+            InterpreterCommand::History => {
                 let history = self.render_history();
-                if !page_text(&history)? {
-                    emit(ReplOutput::Notice(history));
+                if !self.host.page(&history)? {
+                    emit(InterpreterEvent::Notice(history));
                 }
             }
-            MagicCommand::Show(number) => self.show(number, emit),
-            MagicCommand::Output(number) => self.output(number, emit)?,
-            MagicCommand::Context => {
+            InterpreterCommand::Show(number) => self.show(number, emit),
+            InterpreterCommand::Output(number) => self.output(number, emit)?,
+            InterpreterCommand::Context => {
                 let preview = self.agent.preview_model_invocation()?;
                 let context = render_context(&preview)?;
-                if !page_text(&context)? {
-                    emit(ReplOutput::Notice(context));
+                if !self.host.page(&context)? {
+                    emit(InterpreterEvent::Notice(context));
                 }
             }
-            MagicCommand::Skills => emit(ReplOutput::Notice(self.render_skills())),
-            MagicCommand::Request(turn) => self.request(turn, emit)?,
-            MagicCommand::RequestDiff { before, after } => {
+            InterpreterCommand::Skills => emit(InterpreterEvent::Notice(self.render_skills())),
+            InterpreterCommand::Request(turn) => self.request(turn, emit)?,
+            InterpreterCommand::RequestDiff { before, after } => {
                 self.request_diff(before, after, emit)?;
             }
-            MagicCommand::Diff => return self.diff(emit),
-            MagicCommand::Quit => return Ok(BackendAction::Quit),
-            MagicCommand::Fork(number) => return self.fork(number, emit),
-            MagicCommand::Sessions => {
+            InterpreterCommand::Diff => return self.diff(emit),
+            InterpreterCommand::Fork(number) => return self.fork(number, emit),
+            InterpreterCommand::Sessions => {
                 self.attach_pending_session_store()?;
-                emit(ReplOutput::Notice(self.render_sessions()?));
+                emit(InterpreterEvent::Notice(self.render_sessions()?));
             }
-            MagicCommand::Switch(session) => return self.switch(session, emit),
+            InterpreterCommand::Switch(session) => return self.switch(session, emit),
         }
-        Ok(BackendAction::Continue)
+        Ok(InterpreterOutcome::Continue)
     }
     fn render_skills(&self) -> String {
         let catalog = self.agent.skill_catalog();
@@ -664,10 +660,10 @@ where
     }
 
     fn request(
-        &self,
+        &mut self,
         turn: Option<u64>,
-        emit: &mut dyn FnMut(ReplOutput),
-    ) -> Result<(), ReplBackendError> {
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<(), InterpreterError> {
         let invocation = match turn {
             Some(turn) => {
                 let mut selected = None;
@@ -686,22 +682,22 @@ where
                 Some(turn) => format!("turn {turn} has no model request"),
                 None => "no model request has been sent".to_owned(),
             };
-            emit(ReplOutput::Error(message));
+            emit(InterpreterEvent::Error(message));
             return Ok(());
         };
         let rendered = render_request(invocation)?;
-        if !page_text(&rendered)? {
-            emit(ReplOutput::Notice(rendered));
+        if !self.host.page(&rendered)? {
+            emit(InterpreterEvent::Notice(rendered));
         }
         Ok(())
     }
 
     fn request_diff(
-        &self,
+        &mut self,
         before: u64,
         after: u64,
-        emit: &mut dyn FnMut(ReplOutput),
-    ) -> Result<(), ReplBackendError> {
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<(), InterpreterError> {
         let mut before_invocation = None;
         let mut after_invocation = None;
         for invocation in self.agent.model_invocations().iter().rev() {
@@ -713,20 +709,20 @@ where
             }
         }
         let Some(before_invocation) = before_invocation else {
-            emit(ReplOutput::Error(format!(
+            emit(InterpreterEvent::Error(format!(
                 "turn {before} has no model request"
             )));
             return Ok(());
         };
         let Some(after_invocation) = after_invocation else {
-            emit(ReplOutput::Error(format!(
+            emit(InterpreterEvent::Error(format!(
                 "turn {after} has no model request"
             )));
             return Ok(());
         };
         let rendered = render_request_diff(before_invocation, after_invocation)?;
-        if !page_text(&rendered)? {
-            emit(ReplOutput::Notice(rendered));
+        if !self.host.page(&rendered)? {
+            emit(InterpreterEvent::Notice(rendered));
         }
         Ok(())
     }
@@ -747,44 +743,54 @@ where
         }
     }
 
-    fn show(&self, number: u64, emit: &mut dyn FnMut(ReplOutput)) {
+    fn show(&self, number: u64, emit: &mut dyn FnMut(InterpreterEvent)) {
         let Some(id) = self.log.event_at_active_turn(number) else {
-            emit(ReplOutput::Error(format!("turn {number} does not exist")));
+            emit(InterpreterEvent::Error(format!(
+                "turn {number} does not exist"
+            )));
             return;
         };
         let Some(event) = self.log.event(id) else {
-            emit(ReplOutput::Error(format!("turn {number} does not exist")));
+            emit(InterpreterEvent::Error(format!(
+                "turn {number} does not exist"
+            )));
             return;
         };
         let Some(turn) = event.turn else {
-            emit(ReplOutput::Error(format!("turn {number} does not exist")));
+            emit(InterpreterEvent::Error(format!(
+                "turn {number} does not exist"
+            )));
             return;
         };
-        emit(ReplOutput::Notice(format!(
+        emit(InterpreterEvent::Notice(format!(
             "{turn} │ {}",
             event.input.display()
         )));
         for output in &event.output {
-            emit(output.clone());
+            emit(output.clone().into());
         }
     }
 
     fn output(
-        &self,
+        &mut self,
         number: u64,
-        emit: &mut dyn FnMut(ReplOutput),
-    ) -> Result<(), ReplBackendError> {
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<(), InterpreterError> {
         let Some(id) = self.log.event_at_active_turn(number) else {
-            emit(ReplOutput::Error(format!("turn {number} does not exist")));
+            emit(InterpreterEvent::Error(format!(
+                "turn {number} does not exist"
+            )));
             return Ok(());
         };
         let Some(event) = self.log.event(id) else {
-            emit(ReplOutput::Error(format!("turn {number} does not exist")));
+            emit(InterpreterEvent::Error(format!(
+                "turn {number} does not exist"
+            )));
             return Ok(());
         };
         let commands = session_command_observations(event);
         if commands.is_empty() {
-            emit(ReplOutput::Notice(format!(
+            emit(InterpreterEvent::Notice(format!(
                 "turn {number} has no captured command output"
             )));
             return Ok(());
@@ -815,13 +821,13 @@ where
                 rendered.push_str("\n[stderr capture truncated]");
             }
         }
-        if !page_text(&rendered)? {
-            emit(ReplOutput::Notice(rendered));
+        if !self.host.page(&rendered)? {
+            emit(InterpreterEvent::Notice(rendered));
         }
         Ok(())
     }
 
-    fn render_sessions(&self) -> Result<String, ReplBackendError> {
+    fn render_sessions(&self) -> Result<String, InterpreterError> {
         let Some(store) = self.session_store.as_ref() else {
             return Ok(self.render_branch_names());
         };
@@ -852,8 +858,8 @@ where
     fn render_deferred(
         &self,
         observations: Vec<Observation>,
-        emit: &mut dyn FnMut(ReplOutput),
-        output: &mut Vec<ReplOutput>,
+        emit: &mut dyn FnMut(InterpreterEvent),
+        output: &mut Vec<RecordedOutput>,
     ) {
         for observation in observations {
             let event = render_observation(&observation, &known_paths(&self.agent));
@@ -867,8 +873,8 @@ where
         &mut self,
         cursor: usize,
         input: SessionInput,
-        output: Vec<ReplOutput>,
-    ) -> Result<(), ReplBackendError> {
+        output: Vec<RecordedOutput>,
+    ) -> Result<(), InterpreterError> {
         self.attach_pending_session_store()?;
         let turn = self.log.next_turn();
         let events = self.agent.session_events_since(cursor)?;
@@ -880,8 +886,8 @@ where
         &mut self,
         cursor: usize,
         input: SessionInput,
-        output: Vec<ReplOutput>,
-    ) -> Result<(), ReplBackendError> {
+        output: Vec<RecordedOutput>,
+    ) -> Result<(), InterpreterError> {
         self.attach_pending_session_store()?;
         let events = self.agent.session_events_since(cursor)?;
         self.log.append(input, output, events, None);
@@ -891,11 +897,13 @@ where
     fn fork(
         &mut self,
         number: u64,
-        emit: &mut dyn FnMut(ReplOutput),
-    ) -> Result<BackendAction, ReplBackendError> {
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<InterpreterOutcome, InterpreterError> {
         let Some(head) = self.log.event_at_active_turn(number) else {
-            emit(ReplOutput::Error(format!("turn {number} does not exist")));
-            return Ok(BackendAction::Continue);
+            emit(InterpreterEvent::Error(format!(
+                "turn {number} does not exist"
+            )));
+            return Ok(InterpreterOutcome::Continue);
         };
         let name = self.next_fork_name(number);
         let mut agent = self.new_session_agent()?;
@@ -903,60 +911,60 @@ where
         self.agent = agent;
         self.log.branches.insert(name.clone(), Some(head));
         self.log.active_branch = name.clone();
-        emit(ReplOutput::Notice(format!(
+        emit(InterpreterEvent::Notice(format!(
             "forked context from turn {number} as {name} · workspace shared"
         )));
         self.persist_sessions()?;
-        Ok(BackendAction::SessionChanged(name))
+        Ok(InterpreterOutcome::SessionChanged(name))
     }
 
     fn switch(
         &mut self,
         session: String,
-        emit: &mut dyn FnMut(ReplOutput),
-    ) -> Result<BackendAction, ReplBackendError> {
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<InterpreterOutcome, InterpreterError> {
         if session == self.log.active_branch {
-            emit(ReplOutput::Notice(format!(
+            emit(InterpreterEvent::Notice(format!(
                 "{} is already current",
                 self.session_display_name()
             )));
-            return Ok(BackendAction::Continue);
+            return Ok(InterpreterOutcome::Continue);
         }
         self.attach_pending_session_store()?;
         let session = match self.resolve_session_selector(&session) {
             Ok(session) => session,
             Err(error) => {
-                emit(ReplOutput::Error(error.to_string()));
-                return Ok(BackendAction::Continue);
+                emit(InterpreterEvent::Error(error.to_string()));
+                return Ok(InterpreterOutcome::Continue);
             }
         };
         if session == self.log.active_branch {
-            emit(ReplOutput::Notice(format!(
+            emit(InterpreterEvent::Notice(format!(
                 "{} is already current",
                 self.session_display_name()
             )));
-            return Ok(BackendAction::Continue);
+            return Ok(InterpreterOutcome::Continue);
         }
         self.load_full_session_log(session.clone())?;
         let Some(head) = self.log.branches.get(&session).copied() else {
-            emit(ReplOutput::Error(format!(
+            emit(InterpreterEvent::Error(format!(
                 "session {session} does not exist"
             )));
-            return Ok(BackendAction::Continue);
+            return Ok(InterpreterOutcome::Continue);
         };
         let mut agent = self.new_session_agent()?;
         restore_agent_from_log(&mut agent, &self.log, head)?;
         self.agent = agent;
         self.log.active_branch = session.clone();
-        emit(ReplOutput::Notice(format!(
+        emit(InterpreterEvent::Notice(format!(
             "switched to {} · workspace shared",
             self.session_display_name()
         )));
         self.persist_sessions()?;
-        Ok(BackendAction::SessionChanged(session))
+        Ok(InterpreterOutcome::SessionChanged(session))
     }
 
-    fn resolve_session_selector(&self, query: &str) -> Result<String, ReplBackendError> {
+    fn resolve_session_selector(&self, query: &str) -> Result<String, InterpreterError> {
         let Some(store) = self.session_store.as_ref() else {
             if self.log.branches.contains_key(query) {
                 return Ok(query.to_owned());
@@ -968,7 +976,7 @@ where
         Ok(summary.id.clone())
     }
 
-    fn load_full_session_log(&mut self, active_branch: String) -> Result<(), ReplBackendError> {
+    fn load_full_session_log(&mut self, active_branch: String) -> Result<(), InterpreterError> {
         let Some(store) = self.session_store.as_mut() else {
             return Ok(());
         };
@@ -979,16 +987,16 @@ where
         Ok(())
     }
 
-    fn attach_pending_session_store(&mut self) -> Result<(), ReplBackendError> {
+    fn attach_pending_session_store(&mut self) -> Result<(), InterpreterError> {
         let Some(path) = self.pending_session_store.as_ref() else {
             return Ok(());
         };
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|error| ReplBackendError::Session {
-            message: format!(
+        fs::create_dir_all(parent).map_err(|error| {
+            SessionError::new(format!(
                 "could not create session-store directory {}: {error}",
                 parent.display()
-            ),
+            ))
         })?;
         let session = self.log.active_branch.clone();
         let (store, log) = ContentSessionStore::open_fresh_named(
@@ -1003,13 +1011,11 @@ where
         Ok(())
     }
 
-    fn new_session_agent(&mut self) -> Result<CodingAgent<M, T>, ReplBackendError> {
+    fn new_session_agent(&mut self) -> Result<CodingAgent<M, T>, InterpreterError> {
         let Some(factory) = self.session_factory.as_mut() else {
-            return Err(ReplBackendError::Session {
-                message: "session forking requires a session factory".to_owned(),
-            });
+            return Err(SessionError::new("session forking requires a session factory").into());
         };
-        factory().map_err(|message| ReplBackendError::Session { message })
+        factory().map_err(|message| SessionError::new(message).into())
     }
 
     fn next_fork_name(&self, number: u64) -> String {
@@ -1027,28 +1033,28 @@ where
         }
     }
 
-    fn persist_sessions(&mut self) -> Result<(), ReplBackendError> {
+    fn persist_sessions(&mut self) -> Result<(), InterpreterError> {
         let Some(store) = &mut self.session_store else {
             return Ok(());
         };
-        store.persist(&self.log)
+        Ok(store.persist(&self.log)?)
     }
 }
 
-impl<M, T> ReplBackend for AnsiAgentBackend<M, T>
+impl<M, T> InterpreterBackend for Interpreter<M, T>
 where
     M: ConversationModel,
     T: AgentEnvironment,
 {
     fn submit(
         &mut self,
-        input: ReplInput,
-        emit: &mut dyn FnMut(ReplOutput),
-    ) -> Result<BackendAction, ReplBackendError> {
+        input: InterpreterRequest,
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<InterpreterOutcome, InterpreterError> {
         match input {
-            ReplInput::Text(text) => self.text(text, emit),
-            ReplInput::Shell(command) => self.shell(command, emit),
-            ReplInput::Magic(command) => self.magic(command, emit),
+            InterpreterRequest::Text(text) => self.text(text, emit),
+            InterpreterRequest::Shell(command) => self.shell(command, emit),
+            InterpreterRequest::Command(command) => self.command(command, emit),
         }
     }
 
@@ -1059,9 +1065,9 @@ where
 
 fn restore_agent_from_log<M, T>(
     agent: &mut CodingAgent<M, T>,
-    log: &SessionLog,
-    head: Option<SessionEventId>,
-) -> Result<(), ReplBackendError>
+    log: &SessionTranscript,
+    head: Option<TranscriptEventId>,
+) -> Result<(), InterpreterError>
 where
     M: ConversationModel,
     T: AgentEnvironment,
@@ -1077,12 +1083,12 @@ where
 }
 
 pub(super) fn emit_recorded(
-    output: ReplOutput,
-    emit: &mut dyn FnMut(ReplOutput),
-    recorded: &mut Vec<ReplOutput>,
+    output: RecordedOutput,
+    emit: &mut dyn FnMut(InterpreterEvent),
+    recorded: &mut Vec<RecordedOutput>,
 ) {
     recorded.push(output.clone());
-    emit(output);
+    emit(output.into());
 }
 
 fn fresh_session_name() -> String {
@@ -1111,98 +1117,6 @@ fn render_session_summary(summary: &SessionSummary, current: bool) -> String {
     rendered
 }
 
-fn session_error(message: impl Into<String>) -> ReplBackendError {
-    ReplBackendError::Session {
-        message: message.into(),
-    }
-}
-
-fn configured_shell() -> PathBuf {
-    let Some(shell) = env::var_os("SHELL") else {
-        return PathBuf::from("/bin/sh");
-    };
-    if shell.is_empty() {
-        return PathBuf::from("/bin/sh");
-    }
-    PathBuf::from(shell)
-}
-
-fn require_interactive_terminal(message: &str) -> Result<(), ReplBackendError> {
-    if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        return Ok(());
-    }
-    Err(ReplBackendError::UserShell {
-        message: message.to_owned(),
-    })
-}
-
-fn run_inherited_process(
-    mut command: Command,
-    workspace_root: &Path,
-    operation: &str,
-) -> Result<ExitStatus, ReplBackendError> {
-    io::stdout()
-        .flush()
-        .map_err(|error| user_shell_error("flush stdout", error))?;
-    io::stderr()
-        .flush()
-        .map_err(|error| user_shell_error("flush stderr", error))?;
-    command
-        .current_dir(workspace_root)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .map_err(|error| user_shell_error(operation, error))
-}
-
-fn failed_process_status(process: &str, status: ExitStatus) -> Option<String> {
-    if status.success() {
-        return None;
-    }
-    match status.code() {
-        Some(code) => Some(format!("{process} exited with status {code}")),
-        None => Some(format!("{process} terminated by signal")),
-    }
-}
-
-fn user_shell_error(operation: &str, error: io::Error) -> ReplBackendError {
-    ReplBackendError::UserShell {
-        message: format!("could not {operation}: {error}"),
-    }
-}
-
-fn page_text(content: &str) -> Result<bool, ReplBackendError> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Ok(false);
-    }
-    let Ok(pager) = env::var("PAGER") else {
-        return Ok(false);
-    };
-    let pager = shell_words::split(&pager).map_err(|error| ReplBackendError::UserShell {
-        message: format!("could not parse PAGER: {error}"),
-    })?;
-    let Some((program, arguments)) = pager.split_first() else {
-        return Ok(false);
-    };
-    let mut child = Command::new(program)
-        .args(arguments)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|error| user_shell_error("start configured pager", error))?;
-    let Some(mut input) = child.stdin.take() else {
-        return Err(ReplBackendError::UserShell {
-            message: "configured pager did not expose stdin".to_owned(),
-        });
-    };
-    input
-        .write_all(content.as_bytes())
-        .map_err(|error| user_shell_error("write to configured pager", error))?;
-    drop(input);
-    child
-        .wait()
-        .map_err(|error| user_shell_error("wait for configured pager", error))?;
-    Ok(true)
+fn session_error(message: impl Into<String>) -> InterpreterError {
+    SessionError::new(message).into()
 }

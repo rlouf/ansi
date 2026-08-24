@@ -38,7 +38,7 @@ impl TerminalRepl {
     /// # Examples
     ///
     /// ```no_run
-    /// use ansi::repl::TerminalRepl;
+    /// use ansi::ui::line::TerminalRepl;
     ///
     /// let mut repl = TerminalRepl::new();
     /// let _ = &mut repl;
@@ -280,7 +280,7 @@ mod tests {
     use reedline::{Prompt, PromptEditMode, Signal};
 
     use super::{AnsiColor, TurnPrompt, decode_signal};
-    use crate::repl::ReplEvent;
+    use crate::ui::line::ReplEvent;
 
     #[test]
     fn turn_prompt_uses_a_continuous_multiline_rail() {

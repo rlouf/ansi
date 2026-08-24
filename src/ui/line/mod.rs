@@ -1,28 +1,29 @@
-//! Provides the interactive terminal and backend boundary for an agent runtime.
+//! Provides the line-oriented terminal interface for the interpreter.
 //!
 //! The module parses user input, reads edited lines with [`reedline`], and
-//! renders narrow runtime events. [`AnsiAgentBackend`] connects those events to
-//! a coding agent without coupling terminal mechanics to model execution.
+//! renders structured interpreter events.
 
-mod activity;
-mod backend;
 mod command;
+mod host;
 mod input;
-pub(crate) mod log;
-mod output;
 mod presentation;
-pub(crate) mod render;
+mod renderer;
 mod terminal;
 
+pub use crate::interpreter::ShellInput;
+pub use crate::interpreter::ShellInput as UserShellCommand;
+pub use crate::interpreter::{
+    ActivityKind, CommandOutcome, CommandResult, InterpreterActivity as ReplActivity,
+    InterpreterEvent as ReplOutput,
+};
 pub use crate::runtime::agent::UserShellInvocation;
 pub use command::{MagicCommandName, magic_command_completions, magic_command_help};
-pub use input::{MagicCommand, ParseReplInputError, ReplInput, UserShellCommand, parse_input};
-pub use output::{
-    ActivityKind, CommandOutcome, CommandResult, OutputStyle, ReplActivity, ReplOutput,
-    ReplRenderer,
-};
-pub(crate) use output::{DEFAULT_COMMAND_COLUMNS, command_preview};
+pub use host::TerminalHost;
+pub(crate) use input::LineAction;
+pub use input::{MagicCommand, ParseReplInputError, ReplInput, parse_input};
 pub(crate) use presentation::{HumanTurnPresenter, PresentationMode, TurnCompletion};
+pub(crate) use renderer::{DEFAULT_COMMAND_COLUMNS, command_preview};
+pub use renderer::{OutputStyle, ReplRenderer};
 pub use terminal::TerminalRepl;
 
 /// Holds the host-controlled session label and next turn number.
@@ -41,7 +42,7 @@ impl ReplSession {
     /// # Examples
     ///
     /// ```
-    /// use ansi::repl::ReplSession;
+    /// use ansi::ui::line::ReplSession;
     ///
     /// let session = ReplSession::new("~/src/harness · codex", "main", 12);
     /// assert_eq!(session.display_header(), "~/src/harness · codex · main");
@@ -150,7 +151,7 @@ pub enum InterruptContext {
 /// # Examples
 ///
 /// ```
-/// use ansi::repl::{InterruptContext, ReplEvent, interrupt_event};
+/// use ansi::ui::line::{InterruptContext, ReplEvent, interrupt_event};
 ///
 /// assert_eq!(
 ///     interrupt_event(InterruptContext::RuntimeOutput),
@@ -170,13 +171,13 @@ pub const fn interrupt_event(context: InterruptContext) -> ReplEvent {
 /// # Examples
 ///
 /// ```
-/// use ansi::repl::{ReplEvent, parse_event};
+/// use ansi::ui::line::{ReplEvent, parse_event};
 ///
 /// let Some(ReplEvent::Submitted(submission)) = parse_event("hello", 12)? else {
 ///     panic!("expected a submission");
 /// };
 /// assert_eq!(submission.turn(), Some(12));
-/// # Ok::<(), ansi::repl::ParseReplInputError>(())
+/// # Ok::<(), ansi::ui::line::ParseReplInputError>(())
 /// ```
 pub fn parse_event(input: &str, next_turn: u64) -> Result<Option<ReplEvent>, ParseReplInputError> {
     let Some(input) = parse_input(input)? else {
@@ -186,6 +187,3 @@ pub fn parse_event(input: &str, next_turn: u64) -> Result<Option<ReplEvent>, Par
         input, next_turn,
     ))))
 }
-pub use backend::{
-    AnsiAgentBackend, BackendAction, ModelStepBudget, ReplBackend, ReplBackendError,
-};

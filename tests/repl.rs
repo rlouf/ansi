@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 
-use ansi::repl::{
+use ansi::runtime::agent::UserShellInvocation;
+use ansi::ui::line::{
     ActivityKind, CommandOutcome, CommandResult, InterruptContext, MagicCommand, MagicCommandName,
     OutputStyle, ReplActivity, ReplEvent, ReplInput, ReplOutput, ReplRenderer, UserShellCommand,
     interrupt_event, magic_command_completions, magic_command_help, parse_event, parse_input,
 };
-use ansi::runtime::agent::UserShellInvocation;
 use unicode_width::UnicodeWidthStr as _;
 
 #[test]

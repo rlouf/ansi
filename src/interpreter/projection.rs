@@ -11,9 +11,9 @@ use crate::semantic::action::{Action, WriteTarget};
 use crate::semantic::observation::{CommandFinished, Observation};
 use crate::semantic::refs::FileRef;
 
-use super::backend::ReplBackendError;
-use super::log::ReplLogEntry;
-use super::{CommandOutcome, CommandResult, ReplOutput};
+use super::driver::InterpreterError;
+use crate::session::output::{CommandOutcome, CommandResult, RecordedOutput};
+use crate::session::transcript::TranscriptEntry;
 
 pub(super) type FilePaths = BTreeMap<FileRef, PathBuf>;
 
@@ -36,10 +36,10 @@ pub(super) fn display_file(file: FileRef, paths: &FilePaths) -> String {
     path.display().to_string()
 }
 
-pub(super) fn render_action(action: &Action, paths: &FilePaths) -> Option<ReplOutput> {
+pub(super) fn render_action(action: &Action, paths: &FilePaths) -> Option<RecordedOutput> {
     match action {
-        Action::Bash(action) => Some(ReplOutput::ShellCommand(action.command.clone())),
-        Action::Read(action) => Some(ReplOutput::Status(format!(
+        Action::Bash(action) => Some(RecordedOutput::ShellCommand(action.command.clone())),
+        Action::Read(action) => Some(RecordedOutput::Status(format!(
             "reading {}",
             display_file(action.file, paths)
         ))),
@@ -51,17 +51,17 @@ pub(super) fn render_action(action: &Action, paths: &FilePaths) -> Option<ReplOu
                     base_revision: _base_revision,
                 } => display_file(*file, paths),
             };
-            Some(ReplOutput::Status(format!("writing {path}")))
+            Some(RecordedOutput::Status(format!("writing {path}")))
         }
-        Action::Edit(action) => Some(ReplOutput::Status(format!(
+        Action::Edit(action) => Some(RecordedOutput::Status(format!(
             "editing {}",
             display_file(action.file, paths)
         ))),
-        Action::Glob(action) => Some(ReplOutput::Status(format!(
+        Action::Glob(action) => Some(RecordedOutput::Status(format!(
             "finding files matching {}",
             action.pattern
         ))),
-        Action::Search(action) => Some(ReplOutput::Status(format!(
+        Action::Search(action) => Some(RecordedOutput::Status(format!(
             "searching for {}",
             action.pattern
         ))),
@@ -71,19 +71,21 @@ pub(super) fn render_action(action: &Action, paths: &FilePaths) -> Option<ReplOu
 pub(super) fn render_observation(
     observation: &Observation,
     paths: &FilePaths,
-) -> Option<ReplOutput> {
+) -> Option<RecordedOutput> {
     match observation {
-        Observation::FileWritten(write) => Some(ReplOutput::FileEdited(PathBuf::from(
+        Observation::FileWritten(write) => Some(RecordedOutput::FileEdited(PathBuf::from(
             display_file(write.file, paths),
         ))),
-        Observation::EditApplied(edit) => Some(ReplOutput::FileEdited(PathBuf::from(
+        Observation::EditApplied(edit) => Some(RecordedOutput::FileEdited(PathBuf::from(
             display_file(edit.file, paths),
         ))),
-        Observation::CommandFinished(command) => {
-            Some(ReplOutput::CommandResult(compact_command_result(command)))
+        Observation::CommandFinished(command) => Some(RecordedOutput::CommandResult(
+            compact_command_result(command),
+        )),
+        Observation::ActionRejected(rejected) => {
+            Some(RecordedOutput::Error(rejected.message.clone()))
         }
-        Observation::ActionRejected(rejected) => Some(ReplOutput::Error(rejected.message.clone())),
-        Observation::StaleAction(stale) => Some(ReplOutput::Error(format!(
+        Observation::StaleAction(stale) => Some(RecordedOutput::Error(format!(
             "action is stale: expected {:?}, found {:?}",
             stale.expected_revision, stale.actual_revision
         ))),
@@ -188,7 +190,7 @@ pub(crate) fn format_command_status(command: &CommandFinished) -> String {
     compact_command_result(command).summary()
 }
 
-pub(crate) fn session_command_observations(entry: &ReplLogEntry) -> Vec<&CommandFinished> {
+pub(crate) fn session_command_observations(entry: &TranscriptEntry) -> Vec<&CommandFinished> {
     let mut commands = Vec::new();
     for event in &entry.agent_events {
         let SessionEvent::KnowledgeObserved(observation) = event else {
@@ -202,7 +204,7 @@ pub(crate) fn session_command_observations(entry: &ReplLogEntry) -> Vec<&Command
     commands
 }
 
-pub(super) fn render_context(preview: &ModelInvocationPreview) -> Result<String, ReplBackendError> {
+pub(super) fn render_context(preview: &ModelInvocationPreview) -> Result<String, InterpreterError> {
     let messages = serde_json::to_string_pretty(preview.messages())
         .map_err(|error| session_error(format!("could not render context messages: {error}")))?;
     let tools = serde_json::to_string_pretty(preview.tools())
@@ -218,7 +220,7 @@ pub(super) fn render_context(preview: &ModelInvocationPreview) -> Result<String,
     ))
 }
 
-pub(crate) fn render_request(invocation: &ModelInvocation) -> Result<String, ReplBackendError> {
+pub(crate) fn render_request(invocation: &ModelInvocation) -> Result<String, InterpreterError> {
     let messages = serde_json::to_string_pretty(invocation.request.conversation().messages())
         .map_err(|error| session_error(format!("could not render request messages: {error}")))?;
     let tools = serde_json::to_string_pretty(invocation.request.tools())
@@ -249,7 +251,7 @@ pub(crate) fn render_request(invocation: &ModelInvocation) -> Result<String, Rep
 pub(super) fn render_request_diff(
     before: &ModelInvocation,
     after: &ModelInvocation,
-) -> Result<String, ReplBackendError> {
+) -> Result<String, InterpreterError> {
     let mut rendered = format!(
         "model request diff: turn {} -> turn {}\n\n{}\n{}\n",
         before.turn,
@@ -302,8 +304,6 @@ fn request_component_change(name: &str, before: &str, after: &str) -> String {
     format!("{name}: changed\n\n--- before\n{before}\n\n+++ after\n{after}")
 }
 
-fn session_error(message: impl Into<String>) -> ReplBackendError {
-    ReplBackendError::Session {
-        message: message.into(),
-    }
+fn session_error(message: impl Into<String>) -> InterpreterError {
+    crate::session::SessionError::new(message).into()
 }

@@ -419,7 +419,7 @@ pub(super) fn usage_error(message: impl Into<String>) -> CliError {
     }
 }
 
-pub(super) fn session_backend_error(error: ReplBackendError) -> CliError {
+pub(super) fn session_backend_error(error: impl std::fmt::Display) -> CliError {
     CliError::Session {
         message: error.to_string(),
     }
@@ -485,10 +485,10 @@ pub(super) fn run_session(
     let agent = model.interactive_agent(session);
     let factory_model = model.clone();
     let step_budget = match max_steps {
-        Some(limit) => ModelStepBudget::Limited(limit),
-        None => ModelStepBudget::Unlimited,
+        Some(limit) => StepBudget::Limited(limit),
+        None => StepBudget::Unlimited,
     };
-    let backend = AnsiAgentBackend::with_session_factory(agent, step_budget, move || {
+    let backend = Interpreter::with_session_factory(agent, step_budget, move || {
         let session = harness
             .session_with_skills(
                 &workspace_root,
@@ -498,7 +498,8 @@ pub(super) fn run_session(
             )
             .map_err(|error| error.to_string())?;
         Ok(factory_model.interactive_agent(session))
-    });
+    })
+    .with_host(TerminalHost::new());
     let mut backend = match session_store {
         Some(path) => match selection {
             ResolvedSessionRequest::Fresh { name: Some(name) } => {
@@ -518,7 +519,7 @@ pub(super) fn run_session(
                 message: format!("could not install cancellation handler: {error}"),
             })?;
     let mut session = ReplSession::new(header, backend.session_display_name(), backend.next_turn());
-    let mut output = ReplCliOutput::new(session.next_turn(), jsonl);
+    let mut output = CliOutput::new(session.next_turn(), jsonl);
 
     if let Some(prompt) = prompt {
         let display_prompt = prompt.clone();
@@ -528,25 +529,23 @@ pub(super) fn run_session(
             writeln!(stdout, "{} │ {display_prompt}", session.next_turn())?;
             stdout.flush()?;
         }
-        let action = submit_repl_input(
+        let action = submit_interpreter_request(
             &mut backend,
-            ReplInput::Text(prompt),
+            InterpreterRequest::Text(prompt),
             Some(session.next_turn()),
             session.next_turn(),
             &mut output,
         )?;
         session.set_next_turn(backend.next_turn());
         let exit_code = match &action {
-            Ok(BackendAction::Continue) => 0,
-            Ok(BackendAction::SessionChanged(_name)) => 0,
-            Ok(BackendAction::Quit) => 0,
+            Ok(InterpreterOutcome::Continue) => 0,
+            Ok(InterpreterOutcome::SessionChanged(_name)) => 0,
             Err(_error) => 1,
         };
         output.finish()?;
         let created = match &action {
-            Ok(BackendAction::Continue) => true,
-            Ok(BackendAction::SessionChanged(_name)) => false,
-            Ok(BackendAction::Quit) => false,
+            Ok(InterpreterOutcome::Continue) => true,
+            Ok(InterpreterOutcome::SessionChanged(_name)) => false,
             Err(_error) => false,
         };
         if announce_created_session && created && output.is_human() {
@@ -566,30 +565,39 @@ pub(super) fn run_session(
         match event {
             ReplEvent::Submitted(submission) => {
                 let turn = submission.turn();
-                let action = submit_repl_input(
+                let input = submission.into_input();
+                let request = match input.into_action() {
+                    LineAction::Quit => break,
+                    LineAction::ShowHelp(help) => {
+                        output.begin_submission(
+                            turn.unwrap_or(session.next_turn()),
+                            PresentationMode::Detailed,
+                        )?;
+                        output.render(&InterpreterEvent::Notice(help))?;
+                        output.finish_turn(TurnCompletion::Succeeded)?;
+                        continue;
+                    }
+                    LineAction::Submit(request) => request,
+                };
+                let action = submit_interpreter_request(
                     &mut backend,
-                    submission.into_input(),
+                    request,
                     turn,
                     session.next_turn(),
                     &mut output,
                 )?;
                 session.set_next_turn(backend.next_turn());
                 match &action {
-                    Ok(BackendAction::Continue) => {}
-                    Ok(BackendAction::Quit) => break,
-                    Ok(BackendAction::SessionChanged(_name)) => {
+                    Ok(InterpreterOutcome::Continue) => {}
+                    Ok(InterpreterOutcome::SessionChanged(_name)) => {
                         session.set_session_name(backend.session_display_name());
                     }
                     Err(_error) => {}
                 }
                 if announce_created_session && output.is_human() {
                     let created = match &action {
-                        Ok(BackendAction::Continue) => true,
-                        Ok(BackendAction::Quit) => {
-                            announce_created_session = false;
-                            false
-                        }
-                        Ok(BackendAction::SessionChanged(_name)) => {
+                        Ok(InterpreterOutcome::Continue) => true,
+                        Ok(InterpreterOutcome::SessionChanged(_name)) => {
                             announce_created_session = false;
                             false
                         }
@@ -607,11 +615,13 @@ pub(super) fn run_session(
             ReplEvent::InputCancelled => {}
             ReplEvent::CancelRequested => {
                 backend.cancel();
-                output.render(&ReplOutput::Status("cancellation requested".to_owned()))?;
+                output.render(&InterpreterEvent::Status(
+                    "cancellation requested".to_owned(),
+                ))?;
             }
             ReplEvent::QuitRequested => break,
             ReplEvent::ParseError(error) => {
-                output.render(&ReplOutput::Error(error.to_string()))?;
+                output.render(&InterpreterEvent::Error(error.to_string()))?;
             }
         }
     }

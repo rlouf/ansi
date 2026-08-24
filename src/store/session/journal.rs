@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn load_root(store: &ContentStore, root: String) -> Result<ObjectId, ReplBackendError> {
+pub(super) fn load_root(store: &ContentStore, root: String) -> Result<ObjectId, SessionError> {
     let root = root.parse().map_err(session_store_error)?;
     let _: serde_json::Value = get_typed(store, &root, ROOT_KIND, ROOT_SCHEMA)?;
     Ok(root)
@@ -10,7 +10,7 @@ pub(super) fn load_events(
     store: &ContentStore,
     ids: &[ObjectId],
     load: SessionLoad,
-) -> Result<(Vec<ReplLogEntry>, Vec<Vec<ObjectId>>), ReplBackendError> {
+) -> Result<(Vec<TranscriptEntry>, Vec<Vec<ObjectId>>), SessionError> {
     match load {
         SessionLoad::Full => {}
         SessionLoad::Catalog => return load_event_catalog(ids),
@@ -53,7 +53,7 @@ pub(super) fn load_events(
         )?;
         let mut output = Vec::new();
         for output_id in &output_ids {
-            output.push(get_typed::<ReplOutput>(
+            output.push(get_typed::<RecordedOutput>(
                 store,
                 output_id,
                 "ansi.repl_output",
@@ -64,8 +64,8 @@ pub(super) fn load_events(
         conversation.extend(messages);
         let event_number = u64::try_from(index.saturating_add(1))
             .map_err(|error| session_error(format!("too many session events: {error}")))?;
-        events.push(ReplLogEntry {
-            id: SessionEventId(event_number),
+        events.push(TranscriptEntry {
+            id: TranscriptEventId(event_number),
             parent,
             turn,
             input,
@@ -79,7 +79,7 @@ pub(super) fn load_events(
 
 pub(super) fn load_event_catalog(
     ids: &[ObjectId],
-) -> Result<(Vec<ReplLogEntry>, Vec<Vec<ObjectId>>), ReplBackendError> {
+) -> Result<(Vec<TranscriptEntry>, Vec<Vec<ObjectId>>), SessionError> {
     let mut conversations = Vec::new();
     for _id in ids {
         conversations.push(Vec::new());
@@ -88,10 +88,10 @@ pub(super) fn load_event_catalog(
 }
 
 pub(super) fn parent_object_id(
-    parent: Option<SessionEventId>,
+    parent: Option<TranscriptEventId>,
     ids: &[ObjectId],
     root: &ObjectId,
-) -> Result<ObjectId, ReplBackendError> {
+) -> Result<ObjectId, SessionError> {
     let Some(parent) = parent else {
         return Ok(root.clone());
     };
@@ -108,9 +108,9 @@ pub(super) fn parent_object_id(
 }
 
 pub(super) fn parent_conversation(
-    parent: Option<SessionEventId>,
+    parent: Option<TranscriptEventId>,
     conversations: &[Vec<ObjectId>],
-) -> Result<Vec<ObjectId>, ReplBackendError> {
+) -> Result<Vec<ObjectId>, SessionError> {
     let Some(parent) = parent else {
         return Ok(Vec::new());
     };
@@ -129,12 +129,12 @@ pub(super) fn parent_conversation(
 pub(super) fn event_id_for_object(
     ids: &[ObjectId],
     target: &ObjectId,
-) -> Result<SessionEventId, ReplBackendError> {
+) -> Result<TranscriptEventId, SessionError> {
     for (index, id) in ids.iter().enumerate() {
         if id == target {
             let id = u64::try_from(index.saturating_add(1))
                 .map_err(|error| session_error(format!("too many session events: {error}")))?;
-            return Ok(SessionEventId(id));
+            return Ok(TranscriptEventId(id));
         }
     }
     Err(session_error(format!(
@@ -145,7 +145,7 @@ pub(super) fn event_id_for_object(
 pub(super) fn put_journal_event(
     transaction: &StoreTransaction<'_>,
     event: &SessionEvent,
-) -> Result<JournalEventArtifacts, ReplBackendError> {
+) -> Result<JournalEventArtifacts, SessionError> {
     let (manifest, links, message, turn, invocation) = match event {
         SessionEvent::ModelInvocationPrepared(invocation) => {
             let id = put_model_invocation(transaction, invocation)?;
@@ -351,7 +351,7 @@ pub(super) fn put_journal_event(
 pub(super) fn get_journal_events(
     store: &ContentStore,
     ids: &[ObjectId],
-) -> Result<(Vec<SessionEvent>, Vec<ObjectId>), ReplBackendError> {
+) -> Result<(Vec<SessionEvent>, Vec<ObjectId>), SessionError> {
     let mut events = Vec::new();
     let mut messages = Vec::new();
     for id in ids {

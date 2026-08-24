@@ -3,11 +3,16 @@
 use std::error::Error;
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
-
+use crate::interpreter::{InterpreterCommand, InterpreterRequest, ShellInput};
 use crate::runtime::agent::UserShellInvocation;
 
-use super::command::{MagicCommandName, magic_command_name};
+use super::command::{MagicCommandName, magic_command_help, magic_command_name};
+
+pub(crate) enum LineAction {
+    Submit(InterpreterRequest),
+    ShowHelp(String),
+    Quit,
+}
 
 /// Represents input submitted from the agent prompt.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -15,7 +20,7 @@ pub enum ReplInput {
     /// Contains an ordinary natural-language instruction.
     Text(String),
     /// Contains a human or captured shell request.
-    Shell(UserShellCommand),
+    Shell(ShellInput),
     /// Contains a typed REPL command for the host to handle.
     Magic(MagicCommand),
 }
@@ -26,7 +31,7 @@ impl ReplInput {
     /// # Examples
     ///
     /// ```
-    /// use ansi::repl::{MagicCommand, ReplInput};
+    /// use ansi::ui::line::{MagicCommand, ReplInput};
     ///
     /// assert!(ReplInput::Text("help".into()).consumes_turn());
     /// assert!(!ReplInput::Magic(MagicCommand::Help(None)).consumes_turn());
@@ -38,35 +43,12 @@ impl ReplInput {
             Self::Magic(_) => false,
         }
     }
-}
 
-/// Selects the I/O and context policy for a user-authored shell request.
-///
-/// # Examples
-///
-/// ```
-/// use ansi::repl::UserShellCommand;
-///
-/// let command = UserShellCommand::Captured("cargo test".to_owned());
-/// assert_eq!(command.to_string(), "!!cargo test");
-/// ```
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
-pub enum UserShellCommand {
-    /// Runs through `$SHELL` with inherited terminal streams.
-    Inherited(UserShellInvocation),
-    /// Runs through the semantic Bash action and captures a model-visible result.
-    Captured(String),
-}
-
-impl fmt::Display for UserShellCommand {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    pub(crate) fn into_action(self) -> LineAction {
         match self {
-            Self::Inherited(UserShellInvocation::Interactive) => formatter.write_str("!"),
-            Self::Inherited(UserShellInvocation::Command(command)) => {
-                write!(formatter, "!{command}")
-            }
-            Self::Captured(command) => write!(formatter, "!!{command}"),
+            Self::Text(text) => LineAction::Submit(InterpreterRequest::Text(text)),
+            Self::Shell(shell) => LineAction::Submit(InterpreterRequest::Shell(shell)),
+            Self::Magic(command) => command.into_action(),
         }
     }
 }
@@ -107,6 +89,32 @@ pub enum MagicCommand {
     Quit,
 }
 
+impl MagicCommand {
+    fn into_action(self) -> LineAction {
+        match self {
+            Self::Help(topic) => LineAction::ShowHelp(magic_command_help(topic)),
+            Self::History => submit_command(InterpreterCommand::History),
+            Self::Show(turn) => submit_command(InterpreterCommand::Show(turn)),
+            Self::Output(turn) => submit_command(InterpreterCommand::Output(turn)),
+            Self::Fork(turn) => submit_command(InterpreterCommand::Fork(turn)),
+            Self::Sessions => submit_command(InterpreterCommand::Sessions),
+            Self::Switch(session) => submit_command(InterpreterCommand::Switch(session)),
+            Self::Context => submit_command(InterpreterCommand::Context),
+            Self::Skills => submit_command(InterpreterCommand::Skills),
+            Self::Request(turn) => submit_command(InterpreterCommand::Request(turn)),
+            Self::RequestDiff { before, after } => {
+                submit_command(InterpreterCommand::RequestDiff { before, after })
+            }
+            Self::Diff => submit_command(InterpreterCommand::Diff),
+            Self::Quit => LineAction::Quit,
+        }
+    }
+}
+
+fn submit_command(command: InterpreterCommand) -> LineAction {
+    LineAction::Submit(InterpreterRequest::Command(command))
+}
+
 /// Describes why a line could not be parsed as REPL input.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParseReplInputError {
@@ -144,7 +152,7 @@ impl Error for ParseReplInputError {}
 /// # Examples
 ///
 /// ```
-/// use ansi::repl::{MagicCommand, ReplInput, UserShellCommand, parse_input};
+/// use ansi::ui::line::{MagicCommand, ReplInput, UserShellCommand, parse_input};
 /// use ansi::runtime::agent::UserShellInvocation;
 ///
 /// assert_eq!(
@@ -157,7 +165,7 @@ impl Error for ParseReplInputError {}
 ///     parse_input("/fork 12")?,
 ///     Some(ReplInput::Magic(MagicCommand::Fork(12)))
 /// );
-/// # Ok::<(), ansi::repl::ParseReplInputError>(())
+/// # Ok::<(), ansi::ui::line::ParseReplInputError>(())
 /// ```
 pub fn parse_input(input: &str) -> Result<Option<ReplInput>, ParseReplInputError> {
     if input.trim().is_empty() {
@@ -172,7 +180,7 @@ pub fn parse_input(input: &str) -> Result<Option<ReplInput>, ParseReplInputError
                 "captured shell command after `!!` cannot be empty",
             ));
         }
-        return Ok(Some(ReplInput::Shell(UserShellCommand::Captured(
+        return Ok(Some(ReplInput::Shell(ShellInput::Captured(
             command.to_owned(),
         ))));
     }
@@ -183,9 +191,7 @@ pub fn parse_input(input: &str) -> Result<Option<ReplInput>, ParseReplInputError
         } else {
             UserShellInvocation::Command(command.to_owned())
         };
-        return Ok(Some(ReplInput::Shell(UserShellCommand::Inherited(
-            invocation,
-        ))));
+        return Ok(Some(ReplInput::Shell(ShellInput::Inherited(invocation))));
     }
     if let Some(command) = command.strip_prefix('/')
         && let Some(command) = parse_magic(command)?

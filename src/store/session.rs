@@ -1,4 +1,4 @@
-//! Persists the REPL event graph through content-addressed SQLite objects.
+//! Persists the session event graph through content-addressed SQLite objects.
 
 mod catalog;
 mod codec;
@@ -41,8 +41,11 @@ use crate::store::content::{
 };
 use crate::surface::compiler::SchemaConstraintMode;
 
-use crate::repl::log::{ReplLogEntry, SessionEventId, SessionInput, SessionLog};
-use crate::repl::{ReplBackendError, ReplOutput};
+use crate::session::SessionError;
+use crate::session::output::RecordedOutput;
+use crate::session::transcript::{
+    SessionInput, SessionTranscript, TranscriptEntry, TranscriptEventId,
+};
 
 const FORMAT_VERSION: &str = "3";
 const FORMAT_SETTING: &str = "ansi.session_store.version";
@@ -98,7 +101,7 @@ pub(crate) struct SessionSummary {
 
 pub(crate) struct SessionSnapshot {
     pub(crate) summary: SessionSummary,
-    pub(crate) log: SessionLog,
+    pub(crate) log: SessionTranscript,
     pub(crate) checkpoints: Vec<SessionEvent>,
 }
 
@@ -257,7 +260,7 @@ impl ContentSessionStore {
     pub(crate) fn open(
         path: &Path,
         workspace_root: &Path,
-    ) -> Result<(Self, SessionLog), ReplBackendError> {
+    ) -> Result<(Self, SessionTranscript), SessionError> {
         Self::open_with(
             path,
             workspace_root,
@@ -271,7 +274,7 @@ impl ContentSessionStore {
         workspace_root: &Path,
         session: &str,
         name: Option<&str>,
-    ) -> Result<(Self, SessionLog), ReplBackendError> {
+    ) -> Result<(Self, SessionTranscript), SessionError> {
         Self::open_with(
             path,
             workspace_root,
@@ -284,7 +287,7 @@ impl ContentSessionStore {
         path: &Path,
         workspace_root: &Path,
         session: &str,
-    ) -> Result<(Self, SessionLog), ReplBackendError> {
+    ) -> Result<(Self, SessionTranscript), SessionError> {
         Self::open_with(
             path,
             workspace_root,
@@ -298,7 +301,7 @@ impl ContentSessionStore {
         workspace_root: &Path,
         load: SessionLoad,
         selection: SessionSelection<'_>,
-    ) -> Result<(Self, SessionLog), ReplBackendError> {
+    ) -> Result<(Self, SessionTranscript), SessionError> {
         let mut store = ContentStore::open(path).map_err(session_store_error)?;
         let namespace = SessionNamespace::new(workspace_root);
         validate_store_version(&store)?;
@@ -392,7 +395,7 @@ impl ContentSessionStore {
             }
             SessionSelection::Active | SessionSelection::Named(_) => {}
         }
-        let log = SessionLog {
+        let log = SessionTranscript {
             events,
             event_offset: match load {
                 SessionLoad::Full => 0,
@@ -432,8 +435,8 @@ impl ContentSessionStore {
 
     pub(crate) fn summaries(
         &self,
-        log: &SessionLog,
-    ) -> Result<Vec<SessionSummary>, ReplBackendError> {
+        log: &SessionTranscript,
+    ) -> Result<Vec<SessionSummary>, SessionError> {
         let mut summaries = build_session_summaries(
             &self.store,
             &self.namespace,
@@ -477,7 +480,7 @@ impl ContentSessionStore {
     pub(crate) fn load_full_log(
         &mut self,
         active_branch: String,
-    ) -> Result<SessionLog, ReplBackendError> {
+    ) -> Result<SessionTranscript, SessionError> {
         let (events, conversations) = load_events(&self.store, &self.event_ids, SessionLoad::Full)?;
         let mut branches = BTreeMap::new();
         for (name, head) in &self.heads {
@@ -488,7 +491,7 @@ impl ContentSessionStore {
             };
             branches.insert(name.clone(), head);
         }
-        let log = SessionLog {
+        let log = SessionTranscript {
             events,
             event_offset: 0,
             branches,
@@ -500,7 +503,7 @@ impl ContentSessionStore {
         Ok(log)
     }
 
-    pub(crate) fn persist(&mut self, log: &SessionLog) -> Result<(), ReplBackendError> {
+    pub(crate) fn persist(&mut self, log: &SessionTranscript) -> Result<(), SessionError> {
         if log.event_offset > self.event_ids.len() {
             return Err(session_error("session log cannot discard persisted events"));
         }
@@ -663,7 +666,7 @@ impl ContentSessionStore {
         &mut self,
         session: &str,
         event: &SessionEvent,
-    ) -> Result<(), ReplBackendError> {
+    ) -> Result<(), SessionError> {
         if !self.heads.contains_key(session) {
             let transaction = self.store.transaction().map_err(session_store_error)?;
             transaction
@@ -756,7 +759,7 @@ impl ContentSessionStore {
         transaction.commit().map_err(session_store_error)
     }
 
-    pub(crate) fn checkpoints(&self, session: &str) -> Result<Vec<SessionEvent>, ReplBackendError> {
+    pub(crate) fn checkpoints(&self, session: &str) -> Result<Vec<SessionEvent>, SessionError> {
         let prefix = format!("{}{session}/", self.namespace.checkpoint_prefix);
         let refs = self.store.refs(&prefix).map_err(session_store_error)?;
         let mut events = Vec::new();
@@ -782,7 +785,7 @@ impl ContentSessionStore {
         Ok(events)
     }
 
-    fn checkpoint_count(&self, session: &str) -> Result<usize, ReplBackendError> {
+    fn checkpoint_count(&self, session: &str) -> Result<usize, SessionError> {
         let prefix = format!("{}{session}/", self.namespace.checkpoint_prefix);
         let refs = self.store.refs(&prefix).map_err(session_store_error)?;
         Ok(refs.len())
@@ -792,7 +795,7 @@ impl ContentSessionStore {
 fn put_model_invocation_checkpoint(
     store: &mut ContentStore,
     invocation: &ModelInvocation,
-) -> Result<ObjectId, ReplBackendError> {
+) -> Result<ObjectId, SessionError> {
     let transaction = store.transaction().map_err(session_store_error)?;
     let id = put_model_invocation(&transaction, invocation)?;
     transaction.commit().map_err(session_store_error)?;
@@ -802,7 +805,7 @@ fn put_model_invocation_checkpoint(
 fn put_effect_checkpoint(
     store: &mut ContentStore,
     event: &EffectEvent,
-) -> Result<ObjectId, ReplBackendError> {
+) -> Result<ObjectId, SessionError> {
     let transaction = store.transaction().map_err(session_store_error)?;
     let id = put_typed(
         &transaction,

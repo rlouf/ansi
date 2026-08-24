@@ -5,7 +5,7 @@
 /// # Examples
 ///
 /// ```
-/// use ansi::repl::MagicCommandName;
+/// use ansi::ui::line::MagicCommandName;
 ///
 /// assert_eq!(MagicCommandName::Request.as_str(), "request");
 /// ```
@@ -43,7 +43,7 @@ impl MagicCommandName {
     /// # Examples
     ///
     /// ```
-    /// use ansi::repl::MagicCommandName;
+    /// use ansi::ui::line::MagicCommandName;
     ///
     /// assert_eq!(MagicCommandName::History.as_str(), "history");
     /// ```
@@ -205,7 +205,7 @@ pub(crate) fn magic_command_name(name: &str) -> Option<MagicCommandName> {
 /// # Examples
 ///
 /// ```
-/// use ansi::repl::magic_command_completions;
+/// use ansi::ui::line::magic_command_completions;
 ///
 /// let completions = magic_command_completions();
 /// assert!(completions.contains(&"/request".to_owned()));
@@ -231,7 +231,7 @@ pub fn magic_command_completions() -> Vec<String> {
 /// # Examples
 ///
 /// ```
-/// use ansi::repl::{MagicCommandName, magic_command_help};
+/// use ansi::ui::line::{MagicCommandName, magic_command_help};
 ///
 /// assert!(magic_command_help(None).contains("/history"));
 /// assert!(magic_command_help(Some(MagicCommandName::Request)).contains("BEFORE AFTER"));

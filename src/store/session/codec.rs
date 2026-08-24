@@ -5,7 +5,7 @@ pub(super) fn put_values<T: Serialize>(
     values: &[T],
     kind: &str,
     schema: &str,
-) -> Result<Vec<ObjectId>, ReplBackendError> {
+) -> Result<Vec<ObjectId>, SessionError> {
     let mut ids = Vec::new();
     for value in values {
         ids.push(put_typed(transaction, kind, schema, value, Vec::new())?);
@@ -18,7 +18,7 @@ pub(super) fn get_values<T: DeserializeOwned>(
     ids: &[ObjectId],
     kind: &str,
     schema: &str,
-) -> Result<Vec<T>, ReplBackendError> {
+) -> Result<Vec<T>, SessionError> {
     let mut values = Vec::new();
     for id in ids {
         values.push(get_typed(store, id, kind, schema)?);
@@ -32,7 +32,7 @@ pub(super) fn put_typed<T: Serialize>(
     schema: &str,
     value: &T,
     links: Vec<ObjectId>,
-) -> Result<ObjectId, ReplBackendError> {
+) -> Result<ObjectId, SessionError> {
     let object = StoredObject::new_cbor(kind, schema, value, links).map_err(session_store_error)?;
     transaction.put_object(&object).map_err(session_store_error)
 }
@@ -42,7 +42,7 @@ pub(super) fn get_typed<T: DeserializeOwned>(
     id: &ObjectId,
     kind: &str,
     schema: &str,
-) -> Result<T, ReplBackendError> {
+) -> Result<T, SessionError> {
     let Some(object) = store.get_object(id).map_err(session_store_error)? else {
         return Err(session_error(format!("object {id} is missing")));
     };
@@ -52,7 +52,7 @@ pub(super) fn get_typed<T: DeserializeOwned>(
 pub(super) fn get_action_domain(
     store: &ContentStore,
     id: &ObjectId,
-) -> Result<ActionDomain, ReplBackendError> {
+) -> Result<ActionDomain, SessionError> {
     let Some(object) = store.get_object(id).map_err(session_store_error)? else {
         return Err(session_error(format!("object {id} is missing")));
     };
@@ -76,7 +76,7 @@ pub(super) fn get_typed_from_transaction<T: DeserializeOwned>(
     id: &ObjectId,
     kind: &str,
     schema: &str,
-) -> Result<T, ReplBackendError> {
+) -> Result<T, SessionError> {
     let Some(object) = transaction.get_object(id).map_err(session_store_error)? else {
         return Err(session_error(format!("object {id} is missing")));
     };
@@ -88,7 +88,7 @@ pub(super) fn decode_expected<T: DeserializeOwned>(
     id: &ObjectId,
     kind: &str,
     schema: &str,
-) -> Result<T, ReplBackendError> {
+) -> Result<T, SessionError> {
     if object.kind() != kind || object.schema() != schema {
         return Err(session_error(format!(
             "object {id} is {} {}, expected {kind} {schema}",
@@ -105,7 +105,7 @@ pub(super) fn put_derivation<T: Serialize>(
     output: ObjectId,
     inputs: Vec<ObjectId>,
     params: &T,
-) -> Result<(), ReplBackendError> {
+) -> Result<(), SessionError> {
     let derivation =
         Derivation::new(producer, output, inputs, params).map_err(session_store_error)?;
     transaction
@@ -114,12 +114,10 @@ pub(super) fn put_derivation<T: Serialize>(
     Ok(())
 }
 
-pub(super) fn session_store_error(error: StoreError) -> ReplBackendError {
+pub(super) fn session_store_error(error: StoreError) -> SessionError {
     session_error(error.to_string())
 }
 
-pub(super) fn session_error(message: impl Into<String>) -> ReplBackendError {
-    ReplBackendError::Session {
-        message: message.into(),
-    }
+pub(super) fn session_error(message: impl Into<String>) -> SessionError {
+    SessionError::new(message)
 }

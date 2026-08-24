@@ -3,7 +3,7 @@
 use std::env;
 use std::io;
 
-use ansi::repl::{
+use ansi::ui::line::{
     CommandOutcome, CommandResult, MagicCommand, OutputStyle, ReplEvent, ReplInput, ReplOutput,
     ReplRenderer, ReplSession, TerminalRepl, magic_command_help,
 };
