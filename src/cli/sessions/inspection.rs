@@ -193,6 +193,9 @@ pub(in crate::cli) fn runtime_output_value(output: &InterpreterEvent) -> Value {
         }
         InterpreterEvent::FileEdited(path) => json!({"kind": "file_edited", "path": path}),
         InterpreterEvent::Status(status) => json!({"kind": "status", "message": status}),
+        InterpreterEvent::Inspection(inspection) => {
+            json!({"kind": "inspection", "inspection": inspection})
+        }
         InterpreterEvent::Notice(notice) => json!({"kind": "notice", "message": notice}),
         InterpreterEvent::Error(error) => json!({"kind": "error", "message": error}),
     }
@@ -375,7 +378,8 @@ fn render_inspection_human(
     }
     if args.request {
         let invocation = selected_invocation(snapshot, selected)?;
-        let rendered = render_request(invocation).map_err(session_backend_error)?;
+        let inspection = InterpreterInspection::Request(Box::new(invocation.clone()));
+        let rendered = crate::ui::line::inspection::render_inspection(&inspection);
         println!("{rendered}");
         return Ok(());
     }
@@ -493,7 +497,10 @@ fn render_commands_human(entry: &TranscriptEntry) -> Result<(), CliError> {
             println!();
         }
         println!("$ {}", command.command);
-        println!("{}", format_command_status(command));
+        println!(
+            "{}",
+            crate::ui::line::inspection::render_command_status(command)
+        );
         println!("\nstdout:\n{}", empty_marker(&command.stdout));
         if command.stdout_truncated {
             println!("[stdout capture truncated]");

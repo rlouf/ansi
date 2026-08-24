@@ -374,6 +374,7 @@ mod tests {
             }) => false,
             InterpreterEvent::FileEdited(_path) => false,
             InterpreterEvent::Status(_text) => false,
+            InterpreterEvent::Inspection(_inspection) => false,
             InterpreterEvent::Notice(_text) => false,
             InterpreterEvent::Error(_text) => false,
         });
@@ -424,6 +425,7 @@ mod tests {
                 InterpreterEvent::ActivityFinished(_activity) => false,
                 InterpreterEvent::FileEdited(_path) => false,
                 InterpreterEvent::Status(_text) => false,
+                InterpreterEvent::Inspection(_inspection) => false,
                 InterpreterEvent::Notice(_text) => false,
             })
             .unwrap();
@@ -446,6 +448,7 @@ mod tests {
                 }) => false,
                 InterpreterEvent::FileEdited(_path) => false,
                 InterpreterEvent::Status(_text) => false,
+                InterpreterEvent::Inspection(_inspection) => false,
                 InterpreterEvent::Notice(_text) => false,
                 InterpreterEvent::Error(_text) => false,
             })

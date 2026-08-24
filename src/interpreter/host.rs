@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use crate::runtime::agent::UserShellInvocation;
 
+use super::InterpreterInspection;
+
 /// Describes the completion of a process attached to a user interface.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HostProcessStatus {
@@ -86,14 +88,15 @@ pub trait InterpreterHost {
         workspace_root: &Path,
     ) -> Result<HostProcessStatus, HostError>;
 
-    /// Presents long text outside the interpreter event stream when supported.
+    /// Presents structured inspection data outside the event stream when supported.
     ///
-    /// Returning `false` asks the interpreter to emit the text as an event.
+    /// Returning `false` asks the interpreter to emit the inspection as an event.
     ///
     /// # Errors
     ///
     /// Returns a host error when presentation was selected but failed.
-    fn page(&mut self, content: &str) -> Result<bool, HostError>;
+    fn present_inspection(&mut self, inspection: &InterpreterInspection)
+    -> Result<bool, HostError>;
 }
 
 pub(crate) struct DetachedHost;
@@ -124,7 +127,10 @@ impl InterpreterHost for DetachedHost {
         Err(HostError::new("attached workspace diff is unavailable"))
     }
 
-    fn page(&mut self, _content: &str) -> Result<bool, HostError> {
+    fn present_inspection(
+        &mut self,
+        _inspection: &InterpreterInspection,
+    ) -> Result<bool, HostError> {
         Ok(false)
     }
 }

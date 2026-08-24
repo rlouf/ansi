@@ -4,14 +4,12 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::provider::model::ConversationModel;
-use crate::runtime::agent::{AgentEnvironment, CodingAgent, ModelInvocationPreview};
+use crate::runtime::agent::{AgentEnvironment, CodingAgent};
 use crate::runtime::session::SessionEvent;
-use crate::runtime::trajectory::ModelInvocation;
 use crate::semantic::action::{Action, WriteTarget};
 use crate::semantic::observation::{CommandFinished, Observation};
 use crate::semantic::refs::FileRef;
 
-use super::driver::InterpreterError;
 use crate::session::output::{CommandOutcome, CommandResult, RecordedOutput};
 use crate::session::transcript::TranscriptEntry;
 
@@ -186,10 +184,6 @@ pub(super) fn trailing_meaningful_lines(lines: &[String], limit: usize) -> Vec<S
     excerpt
 }
 
-pub(crate) fn format_command_status(command: &CommandFinished) -> String {
-    compact_command_result(command).summary()
-}
-
 pub(crate) fn session_command_observations(entry: &TranscriptEntry) -> Vec<&CommandFinished> {
     let mut commands = Vec::new();
     for event in &entry.agent_events {
@@ -202,108 +196,4 @@ pub(crate) fn session_command_observations(entry: &TranscriptEntry) -> Vec<&Comm
         commands.push(command);
     }
     commands
-}
-
-pub(super) fn render_context(preview: &ModelInvocationPreview) -> Result<String, InterpreterError> {
-    let messages = serde_json::to_string_pretty(preview.messages())
-        .map_err(|error| session_error(format!("could not render context messages: {error}")))?;
-    let tools = serde_json::to_string_pretty(preview.tools())
-        .map_err(|error| session_error(format!("could not render context tools: {error}")))?;
-    Ok(format!(
-        "next model request prefix (before the next user input)\n\nschema mode: {:?}\nestimated input tokens: ~{}\n\nsystem prompt:\n{}\n\nmessages:\n{}\n\ntool definitions:\n{}\n\naction domain:\n{:#?}",
-        preview.schema_mode(),
-        preview.estimated_input_tokens(),
-        preview.system_prompt(),
-        messages,
-        tools,
-        preview.action_domain(),
-    ))
-}
-
-pub(crate) fn render_request(invocation: &ModelInvocation) -> Result<String, InterpreterError> {
-    let messages = serde_json::to_string_pretty(invocation.request.conversation().messages())
-        .map_err(|error| session_error(format!("could not render request messages: {error}")))?;
-    let tools = serde_json::to_string_pretty(invocation.request.tools())
-        .map_err(|error| session_error(format!("could not render request tools: {error}")))?;
-    let options = serde_json::to_string_pretty(invocation.request.metadata().options())
-        .map_err(|error| session_error(format!("could not render request options: {error}")))?;
-    let payload = serde_json::to_string_pretty(invocation.request.payload())
-        .map_err(|error| session_error(format!("could not render provider payload: {error}")))?;
-    Ok(format!(
-        "model request\n\ninvocation: {}\nturn: {}\nattempt: {}\nprovider: {}\nmodel: {}\nmode: {:?}\nschema mode: {:?}\npayload hash: {}\n\nsystem prompt:\n{}\n\nmessages:\n{}\n\ntool definitions:\n{}\n\nprovider options:\n{}\n\nexact provider payload:\n{}\n\naction domain:\n{:#?}",
-        invocation.id().as_str(),
-        invocation.turn,
-        invocation.attempt,
-        invocation.request.metadata().provider(),
-        invocation.request.metadata().model(),
-        invocation.request.mode(),
-        invocation.schema_mode,
-        invocation.request.payload_hash(),
-        invocation.request.system_prompt(),
-        messages,
-        tools,
-        options,
-        payload,
-        invocation.action_domain,
-    ))
-}
-
-pub(super) fn render_request_diff(
-    before: &ModelInvocation,
-    after: &ModelInvocation,
-) -> Result<String, InterpreterError> {
-    let mut rendered = format!(
-        "model request diff: turn {} -> turn {}\n\n{}\n{}\n",
-        before.turn,
-        after.turn,
-        request_component_change(
-            "system prompt",
-            before.request.system_prompt(),
-            after.request.system_prompt(),
-        ),
-        request_component_change(
-            "conversation",
-            &serde_json::to_string_pretty(before.request.conversation()).map_err(|error| {
-                session_error(format!("could not render earlier conversation: {error}"))
-            })?,
-            &serde_json::to_string_pretty(after.request.conversation()).map_err(|error| {
-                session_error(format!("could not render later conversation: {error}"))
-            })?,
-        ),
-    );
-    rendered.push_str(&request_component_change(
-        "tool definitions",
-        &serde_json::to_string_pretty(before.request.tools())
-            .map_err(|error| session_error(format!("could not render earlier tools: {error}")))?,
-        &serde_json::to_string_pretty(after.request.tools())
-            .map_err(|error| session_error(format!("could not render later tools: {error}")))?,
-    ));
-    rendered.push('\n');
-    rendered.push_str(&request_component_change(
-        "provider options",
-        &serde_json::to_string_pretty(before.request.metadata().options())
-            .map_err(|error| session_error(format!("could not render earlier options: {error}")))?,
-        &serde_json::to_string_pretty(after.request.metadata().options())
-            .map_err(|error| session_error(format!("could not render later options: {error}")))?,
-    ));
-    rendered.push('\n');
-    rendered.push_str(&request_component_change(
-        "provider payload",
-        &serde_json::to_string_pretty(before.request.payload())
-            .map_err(|error| session_error(format!("could not render earlier payload: {error}")))?,
-        &serde_json::to_string_pretty(after.request.payload())
-            .map_err(|error| session_error(format!("could not render later payload: {error}")))?,
-    ));
-    Ok(rendered)
-}
-
-fn request_component_change(name: &str, before: &str, after: &str) -> String {
-    if before == after {
-        return format!("{name}: unchanged");
-    }
-    format!("{name}: changed\n\n--- before\n{before}\n\n+++ after\n{after}")
-}
-
-fn session_error(message: impl Into<String>) -> InterpreterError {
-    crate::session::SessionError::new(message).into()
 }

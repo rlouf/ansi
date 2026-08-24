@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use ansi::Harness;
 use ansi::interpreter::{
-    Interpreter, InterpreterBackend, InterpreterCommand, InterpreterOutcome, InterpreterRequest,
-    StepBudget,
+    Interpreter, InterpreterBackend, InterpreterCommand, InterpreterInspection, InterpreterOutcome,
+    InterpreterRequest, RecordedOutput, StepBudget,
 };
 use ansi::provider::conversation::{AssistantMessage, ConversationMessage, ToolCall};
 use ansi::provider::model::{
@@ -124,6 +124,7 @@ fn durable_output(output: &[ReplOutput]) -> Vec<ReplOutput> {
             | ReplOutput::CommandResult(_)
             | ReplOutput::FileEdited(_)
             | ReplOutput::Status(_)
+            | ReplOutput::Inspection(_)
             | ReplOutput::Notice(_)
             | ReplOutput::Error(_) => durable.push(event.clone()),
         }
@@ -517,13 +518,19 @@ fn failed_output_is_compact_but_remains_available_for_inspection() {
             &mut |event| output.push(event),
         )
         .unwrap();
-    let [ReplOutput::Notice(output)] = output.as_slice() else {
-        panic!("full output should render as one inspection notice");
+    let [ReplOutput::Inspection(InterpreterInspection::CommandOutput(inspection))] =
+        output.as_slice()
+    else {
+        panic!("full output should remain structured inspection data");
     };
-    assert!(output.contains("out1"));
-    assert!(output.contains("err1"));
-    assert!(output.contains(command));
-    assert!(output.contains("failed · exit 2"));
+    assert_eq!(inspection.turn, 1);
+    let [command_output] = inspection.commands.as_slice() else {
+        panic!("the turn should contain one command");
+    };
+    assert!(command_output.stdout.contains("out1"));
+    assert!(command_output.stderr.contains("err1"));
+    assert_eq!(command_output.command, command);
+    assert_eq!(command_output.exit_code, Some(2));
 }
 
 #[test]
@@ -562,18 +569,31 @@ fn history_and_show_use_recorded_repl_turns() {
         )
         .unwrap();
 
-    assert_eq!(output[0], ReplOutput::Notice("1  question".to_owned()));
-    assert_eq!(output[1], ReplOutput::Notice("1 │ question".to_owned()));
+    let [
+        ReplOutput::Inspection(InterpreterInspection::History(history)),
+        ReplOutput::Inspection(InterpreterInspection::Turn(turn)),
+    ] = output.as_slice()
+    else {
+        panic!("history and turn replay should remain structured");
+    };
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].turn, 1);
+    assert_eq!(history[0].input, "question");
+    assert_eq!(turn.turn, 1);
+    assert_eq!(turn.input, "question");
     assert_eq!(
-        output[2],
-        ReplOutput::ShellCommand("printf inspected".to_owned())
+        turn.output[0],
+        RecordedOutput::ShellCommand("printf inspected".to_owned())
     );
-    let ReplOutput::CommandResult(result) = &output[3] else {
+    let RecordedOutput::CommandResult(result) = &turn.output[1] else {
         panic!("the detailed replay should retain the command result");
     };
     assert_eq!(result.outcome, CommandOutcome::Succeeded);
     assert_eq!(result.excerpt, ["inspected"]);
-    assert_eq!(output[4], ReplOutput::AssistantText("answer".to_owned()));
+    assert_eq!(
+        turn.output[2],
+        RecordedOutput::AssistantText("answer".to_owned())
+    );
 }
 
 #[test]
@@ -601,7 +621,9 @@ fn diff_is_transient_and_does_not_consume_a_numbered_turn() {
         .unwrap();
     assert_eq!(
         output,
-        vec![ReplOutput::Notice("no submitted turns".to_owned())]
+        vec![ReplOutput::Inspection(InterpreterInspection::History(
+            Vec::new()
+        ))]
     );
 }
 
@@ -651,14 +673,14 @@ fn context_renders_the_next_provider_request_prefix() {
         )
         .unwrap();
 
-    let [ReplOutput::Notice(context)] = output.as_slice() else {
-        panic!("context should render one notice");
+    let [ReplOutput::Inspection(InterpreterInspection::Context(context))] = output.as_slice()
+    else {
+        panic!("context should remain structured inspection data");
     };
-    assert!(context.contains("system prompt:"));
-    assert!(context.contains("messages:"));
-    assert!(context.contains("tool definitions:"));
-    assert!(context.contains("action domain:"));
-    assert!(context.contains("estimated input tokens:"));
+    assert!(!context.system_prompt.is_empty());
+    assert!(context.messages.is_empty());
+    assert!(!context.tools.is_empty());
+    assert!(context.estimated_input_tokens > 0);
     assert_eq!(backend.next_turn(), 1);
     assert_eq!(backend.agent().conversation(), &conversation);
     assert_eq!(backend.agent().knowledge(), &knowledge);
@@ -693,12 +715,19 @@ fn request_commands_inspect_and_compare_dispatched_payloads() {
             &mut |event| output.push(event),
         )
         .unwrap();
-    let [ReplOutput::Notice(request)] = output.as_slice() else {
-        panic!("request should render one notice");
+    let [ReplOutput::Inspection(InterpreterInspection::Request(request))] = output.as_slice()
+    else {
+        panic!("request should remain structured inspection data");
     };
-    assert!(request.contains("turn: 1"));
-    assert!(request.contains("payload hash: b3:"));
-    assert!(request.contains("first prompt"));
+    assert_eq!(request.turn, 1);
+    assert!(request.request.payload_hash().starts_with("b3:"));
+    assert!(
+        request
+            .request
+            .payload()
+            .to_string()
+            .contains("first prompt")
+    );
 
     output.clear();
     backend
@@ -710,12 +739,15 @@ fn request_commands_inspect_and_compare_dispatched_payloads() {
             &mut |event| output.push(event),
         )
         .unwrap();
-    let [ReplOutput::Notice(diff)] = output.as_slice() else {
-        panic!("request diff should render one notice");
+    let [ReplOutput::Inspection(InterpreterInspection::RequestDiff { before, after })] =
+        output.as_slice()
+    else {
+        panic!("request diff should remain structured inspection data");
     };
-    assert!(diff.contains("model request diff: turn 1 -> turn 2"));
-    assert!(diff.contains("conversation: changed"));
-    assert!(diff.contains("provider payload: changed"));
+    assert_eq!(before.turn, 1);
+    assert_eq!(after.turn, 2);
+    assert_ne!(before.conversation, after.conversation);
+    assert_ne!(before.request.payload_hash(), after.request.payload_hash());
 }
 
 #[test]
@@ -935,7 +967,13 @@ fn empty_fresh_sessions_are_not_persisted() {
         )
         .unwrap();
     assert!(store.exists());
-    assert_eq!(output, [ReplOutput::Notice(format!("{session} (current)"))]);
+    let [ReplOutput::Inspection(InterpreterInspection::Sessions(sessions))] = output.as_slice()
+    else {
+        panic!("sessions should remain structured inspection data");
+    };
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, session);
+    assert!(sessions[0].current);
     drop(empty);
     let connection = Connection::open(&store).unwrap();
     let stored = connection

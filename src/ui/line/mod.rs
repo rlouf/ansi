@@ -6,6 +6,7 @@
 mod command;
 mod host;
 mod input;
+pub(crate) mod inspection;
 mod presentation;
 mod renderer;
 mod terminal;

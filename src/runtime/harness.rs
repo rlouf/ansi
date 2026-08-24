@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
 use std::sync::Arc;
 
 use crate::capability::parallel::ParallelProvider;
@@ -472,12 +471,6 @@ impl Harness {
 
     pub(crate) fn profile_selectors(&self) -> impl Iterator<Item = &str> {
         self.profiles.keys().map(String::as_str)
-    }
-
-    /// Runs the standard CLI using this compiled harness.
-    #[must_use]
-    pub fn run_cli(self) -> ExitCode {
-        crate::run_coding_cli_with(self)
     }
 
     /// Creates a workspace-bound session using a profile identity or harness default.

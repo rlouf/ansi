@@ -2,12 +2,10 @@
 
 use std::error::Error;
 use std::fmt;
-use std::fs;
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::provider::model::ConversationModel;
 use crate::runtime::agent::{
@@ -20,15 +18,14 @@ use crate::session::SessionError;
 use super::activity::{AgentRun, run_with_agent_events};
 use super::host::{DetachedHost, HostError, InterpreterHost};
 use super::projection::*;
+use super::session::{SessionCoordinator, SessionRecording, SessionStoreSelection, SessionSwitch};
 use super::{
-    InterpreterCommand, InterpreterEvent, InterpreterOutcome, InterpreterRequest,
-    ShellInput as UserShellCommand,
+    CommandOutputInspection, ContextInspection, InterpreterCommand, InterpreterEvent,
+    InterpreterInspection, InterpreterOutcome, InterpreterRequest, ShellInput as UserShellCommand,
+    SkillInspection, TurnInspection, TurnSummary,
 };
 use crate::session::output::RecordedOutput;
-use crate::session::transcript::{SessionInput, SessionTranscript, TranscriptEventId};
-use crate::store::session::{
-    ContentSessionStore, SessionSummary, resolve_session, short_session_id,
-};
+use crate::session::transcript::SessionInput;
 
 /// Selects the maximum number of model/tool steps for one user submission.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -131,14 +128,6 @@ pub trait InterpreterBackend {
     fn cancel(&mut self);
 }
 
-type SessionFactory<M, T> = dyn FnMut() -> Result<CodingAgent<M, T>, String>;
-static SESSION_NONCE: AtomicU64 = AtomicU64::new(0);
-
-enum SessionStoreSelection {
-    Active,
-    Named(String),
-}
-
 /// Runs the terminal workflow against one stateful [`CodingAgent<M, T>`].
 pub struct Interpreter<M, T>
 where
@@ -148,11 +137,7 @@ where
     agent: CodingAgent<M, T>,
     step_budget: StepBudget,
     cancellation: Arc<AtomicBool>,
-    log: SessionTranscript,
-    session_factory: Option<Box<SessionFactory<M, T>>>,
-    session_store: Option<ContentSessionStore>,
-    pending_session_store: Option<PathBuf>,
-    pending_session_name: Option<String>,
+    sessions: SessionCoordinator<M, T>,
     host: Box<dyn InterpreterHost>,
 }
 
@@ -171,11 +156,7 @@ where
             agent,
             step_budget,
             cancellation: Arc::new(AtomicBool::new(false)),
-            log: SessionTranscript::new(),
-            session_factory: None,
-            session_store: None,
-            pending_session_store: None,
-            pending_session_name: None,
+            sessions: SessionCoordinator::new(),
             host: Box::new(DetachedHost),
         }
     }
@@ -195,7 +176,7 @@ where
         factory: impl FnMut() -> Result<CodingAgent<M, T>, String> + 'static,
     ) -> Self {
         let mut backend = Self::new(agent, step_budget);
-        backend.session_factory = Some(Box::new(factory));
+        backend.sessions.set_factory(factory);
         backend
     }
 
@@ -225,14 +206,7 @@ where
     }
 
     fn configure_fresh_session_store(&mut self, path: PathBuf, name: Option<String>) {
-        let session = fresh_session_name();
-        self.log = SessionTranscript::new();
-        self.log.branches.clear();
-        self.log.branches.insert(session.clone(), None);
-        self.log.active_branch = session;
-        self.session_store = None;
-        self.pending_session_store = Some(path);
-        self.pending_session_name = name;
+        self.sessions.configure_fresh_store(path, name);
     }
 
     /// Opens a named session from an explicit SQLite store.
@@ -254,45 +228,7 @@ where
         path: PathBuf,
         selection: SessionStoreSelection,
     ) -> Result<Self, InterpreterError> {
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|error| {
-            SessionError::new(format!(
-                "could not create session-store directory {}: {error}",
-                parent.display()
-            ))
-        })?;
-        let (mut store, mut log) = match selection {
-            SessionStoreSelection::Active => {
-                ContentSessionStore::open(&path, self.agent.workspace_root())?
-            }
-            SessionStoreSelection::Named(session) => {
-                if session.trim().is_empty() {
-                    return Err(session_error("session id cannot be empty"));
-                }
-                if !path.exists() {
-                    return Err(session_error(format!(
-                        "session {session} does not exist in this workspace"
-                    )));
-                }
-                ContentSessionStore::open_named(&path, self.agent.workspace_root(), &session)?
-            }
-        };
-        if log.active_head().is_some() {
-            restore_agent_from_log(&mut self.agent, &log, log.active_head())?;
-        }
-        let cursor = self.agent.session_event_cursor();
-        let checkpoints = store.checkpoints(&log.active_branch)?;
-        self.agent.apply_session_events(&checkpoints)?;
-        self.agent.recover_interrupted_effects();
-        let recovered = self.agent.session_events_since(cursor)?;
-        if !recovered.is_empty() {
-            log.append(SessionInput::Recovery, Vec::new(), recovered, None);
-            store.persist(&log)?;
-        }
-        self.log = log;
-        self.session_store = Some(store);
-        self.pending_session_store = None;
-        self.pending_session_name = None;
+        self.sessions.open_store(&mut self.agent, path, selection)?;
         Ok(self)
     }
 
@@ -321,25 +257,17 @@ where
     /// Returns the next numbered turn from the canonical active branch.
     #[must_use]
     pub fn next_turn(&self) -> u64 {
-        self.log.next_turn()
+        self.sessions.next_turn()
     }
 
     /// Returns the active named branch.
     #[must_use]
     pub fn session_name(&self) -> &str {
-        &self.log.active_branch
+        self.sessions.name()
     }
 
     pub(crate) fn session_display_name(&self) -> &str {
-        if let Some(name) = self.pending_session_name.as_deref() {
-            return name;
-        }
-        let Some(store) = self.session_store.as_ref() else {
-            return &self.log.active_branch;
-        };
-        store
-            .display_name(&self.log.active_branch)
-            .unwrap_or(&self.log.active_branch)
+        self.sessions.display_name()
     }
 
     fn text(
@@ -351,20 +279,25 @@ where
         let cursor = self.agent.session_event_cursor();
         self.agent.abandon_turn()?;
         self.agent.submit_user(&text)?;
-        self.attach_pending_session_store()?;
+        self.sessions.attach_pending(&self.agent)?;
         let mut output = Vec::new();
         let maximum_steps = self.step_budget.maximum();
         let mut steps = 0_usize;
         loop {
             if maximum_steps == Some(steps) {
                 self.agent.abandon_turn()?;
-                self.record(cursor, SessionInput::Text(text), output)?;
+                self.sessions.record(
+                    &self.agent,
+                    cursor,
+                    SessionInput::Text(text),
+                    output,
+                    SessionRecording::Numbered,
+                )?;
                 return Err(InterpreterError::StepLimit { limit: steps });
             }
             steps = steps.saturating_add(1);
             let paths = known_paths(&self.agent);
-            let session = self.log.active_branch.clone();
-            let store = &mut self.session_store;
+            let sessions = &mut self.sessions;
             let AgentRun {
                 result,
                 streamed_text,
@@ -375,10 +308,7 @@ where
                 paths,
                 emit,
                 &mut output,
-                |event| match store {
-                    Some(store) => Ok(store.checkpoint(&session, event)?),
-                    None => Ok(()),
-                },
+                |event| sessions.checkpoint(event),
                 |agent, sink| agent.step_with_events(sink),
             );
             let outcome = match result {
@@ -386,7 +316,13 @@ where
                 Err(error) => {
                     self.render_deferred(deferred, emit, &mut output);
                     self.agent.abandon_turn()?;
-                    self.record(cursor, SessionInput::Text(text), output)?;
+                    self.sessions.record(
+                        &self.agent,
+                        cursor,
+                        SessionInput::Text(text),
+                        output,
+                        SessionRecording::Numbered,
+                    )?;
                     return Err(error);
                 }
             };
@@ -427,7 +363,13 @@ where
                             }
                         }
                     }
-                    self.record(cursor, SessionInput::Text(text), output)?;
+                    self.sessions.record(
+                        &self.agent,
+                        cursor,
+                        SessionInput::Text(text),
+                        output,
+                        SessionRecording::Numbered,
+                    )?;
                     return Ok(InterpreterOutcome::Continue);
                 }
             }
@@ -452,15 +394,14 @@ where
     ) -> Result<InterpreterOutcome, InterpreterError> {
         self.cancellation.store(false, Ordering::SeqCst);
         let cursor = self.agent.session_event_cursor();
-        self.attach_pending_session_store()?;
+        self.sessions.attach_pending(&self.agent)?;
         let mut output = Vec::new();
         let paths = known_paths(&self.agent);
         let action = Action::Bash(Bash {
             command: command.clone(),
             timeout_millis: None,
         });
-        let session = self.log.active_branch.clone();
-        let store = &mut self.session_store;
+        let sessions = &mut self.sessions;
         let AgentRun {
             result,
             streamed_text: _streamed_text,
@@ -471,18 +412,17 @@ where
             paths,
             emit,
             &mut output,
-            |event| match store {
-                Some(store) => Ok(store.checkpoint(&session, event)?),
-                None => Ok(()),
-            },
+            |event| sessions.checkpoint(event),
             move |agent, sink| agent.execute_user_action(action, sink),
         );
         result?;
         self.render_deferred(deferred, emit, &mut output);
-        self.record(
+        self.sessions.record(
+            &self.agent,
             cursor,
             SessionInput::Shell(UserShellCommand::Captured(command)),
             output,
+            SessionRecording::Numbered,
         )?;
         Ok(InterpreterOutcome::Continue)
     }
@@ -508,10 +448,12 @@ where
         if let Some(status) = status.failure_message("shell") {
             emit_recorded(RecordedOutput::Status(status), emit, &mut output);
         }
-        self.record(
+        self.sessions.record(
+            &self.agent,
             cursor,
             SessionInput::Shell(UserShellCommand::Inherited(invocation)),
             output,
+            SessionRecording::Numbered,
         )?;
         Ok(InterpreterOutcome::Continue)
     }
@@ -532,7 +474,13 @@ where
             if let Some(status) = status.failure_message("git diff") {
                 emit_recorded(RecordedOutput::Status(status), emit, &mut output);
             }
-            self.record_transient(cursor, SessionInput::Diff, output)?;
+            self.sessions.record(
+                &self.agent,
+                cursor,
+                SessionInput::Diff,
+                output,
+                SessionRecording::Transient,
+            )?;
             return Ok(InterpreterOutcome::Continue);
         }
         let paths = known_paths(&self.agent);
@@ -555,7 +503,13 @@ where
         );
         result?;
         self.render_deferred(deferred, emit, &mut output);
-        self.record_transient(cursor, SessionInput::Diff, output)?;
+        self.sessions.record(
+            &self.agent,
+            cursor,
+            SessionInput::Diff,
+            output,
+            SessionRecording::Transient,
+        )?;
         Ok(InterpreterOutcome::Continue)
     }
 
@@ -566,21 +520,30 @@ where
     ) -> Result<InterpreterOutcome, InterpreterError> {
         match command {
             InterpreterCommand::History => {
-                let history = self.render_history();
-                if !self.host.page(&history)? {
-                    emit(InterpreterEvent::Notice(history));
-                }
+                let inspection = InterpreterInspection::History(self.history());
+                self.emit_inspection(inspection, emit)?;
             }
-            InterpreterCommand::Show(number) => self.show(number, emit),
+            InterpreterCommand::Show(number) => self.show(number, emit)?,
             InterpreterCommand::Output(number) => self.output(number, emit)?,
             InterpreterCommand::Context => {
                 let preview = self.agent.preview_model_invocation()?;
-                let context = render_context(&preview)?;
-                if !self.host.page(&context)? {
-                    emit(InterpreterEvent::Notice(context));
-                }
+                let inspection = InterpreterInspection::Context(Box::new(ContextInspection {
+                    system_prompt: preview.system_prompt().to_owned(),
+                    messages: preview.messages().to_vec(),
+                    tools: preview.tools().to_vec(),
+                    action_domain: preview.action_domain().clone(),
+                    schema_mode: preview.schema_mode(),
+                    estimated_input_tokens: preview.estimated_input_tokens(),
+                }));
+                self.emit_inspection(inspection, emit)?;
             }
-            InterpreterCommand::Skills => emit(InterpreterEvent::Notice(self.render_skills())),
+            InterpreterCommand::Skills => {
+                let inspection = InterpreterInspection::Skills(Box::new(SkillInspection {
+                    catalog: self.agent.skill_catalog().clone(),
+                    active: self.agent.active_skills().to_vec(),
+                }));
+                self.emit_inspection(inspection, emit)?;
+            }
             InterpreterCommand::Request(turn) => self.request(turn, emit)?,
             InterpreterCommand::RequestDiff { before, after } => {
                 self.request_diff(before, after, emit)?;
@@ -588,77 +551,14 @@ where
             InterpreterCommand::Diff => return self.diff(emit),
             InterpreterCommand::Fork(number) => return self.fork(number, emit),
             InterpreterCommand::Sessions => {
-                self.attach_pending_session_store()?;
-                emit(InterpreterEvent::Notice(self.render_sessions()?));
+                self.sessions.attach_pending(&self.agent)?;
+                let inspection = InterpreterInspection::Sessions(self.sessions.sessions()?);
+                self.emit_inspection(inspection, emit)?;
             }
             InterpreterCommand::Switch(session) => return self.switch(session, emit),
         }
         Ok(InterpreterOutcome::Continue)
     }
-    fn render_skills(&self) -> String {
-        let catalog = self.agent.skill_catalog();
-        let mut rendered = String::new();
-        rendered.push_str("Available skills:\n");
-        if catalog.effective.is_empty() {
-            rendered.push_str("  (none)\n");
-        }
-        for manifest in &catalog.effective {
-            let scope = match manifest.scope {
-                crate::skill::SkillScope::Explicit => "explicit",
-                crate::skill::SkillScope::Project => "project",
-                crate::skill::SkillScope::Global => "global",
-            };
-            rendered.push_str("  $");
-            rendered.push_str(&manifest.name);
-            rendered.push_str(&format!(
-                " [{scope}] {}\n    {}\n",
-                manifest.description,
-                manifest.discovered_path.display()
-            ));
-        }
-        rendered.push_str("Active skills:\n");
-        let active = self.agent.active_skills();
-        if active.is_empty() {
-            rendered.push_str("  (none)\n");
-        }
-        for manifest in active {
-            rendered.push_str(&format!(
-                "  {} {}\n",
-                manifest.name,
-                manifest.digest.as_str()
-            ));
-        }
-        if !catalog.shadowed.is_empty() {
-            rendered.push_str("Shadowed skills:\n");
-            for shadowed in &catalog.shadowed {
-                rendered.push_str(&format!(
-                    "  {}: {} shadows {}\n",
-                    shadowed.name,
-                    shadowed.selected.display(),
-                    shadowed.shadowed.display()
-                ));
-            }
-        }
-        if !catalog.diagnostics.is_empty() {
-            rendered.push_str("Diagnostics:\n");
-            for diagnostic in &catalog.diagnostics {
-                let severity = match diagnostic.severity {
-                    crate::skill::SkillDiagnosticSeverity::Warning => "warning",
-                    crate::skill::SkillDiagnosticSeverity::Error => "error",
-                };
-                rendered.push_str(&format!(
-                    "  {severity} [{}] {}",
-                    diagnostic.code, diagnostic.message
-                ));
-                if let Some(path) = &diagnostic.path {
-                    rendered.push_str(&format!(" ({})", path.display()));
-                }
-                rendered.push('\n');
-            }
-        }
-        rendered
-    }
-
     fn request(
         &mut self,
         turn: Option<u64>,
@@ -685,10 +585,10 @@ where
             emit(InterpreterEvent::Error(message));
             return Ok(());
         };
-        let rendered = render_request(invocation)?;
-        if !self.host.page(&rendered)? {
-            emit(InterpreterEvent::Notice(rendered));
-        }
+        self.emit_inspection(
+            InterpreterInspection::Request(Box::new(invocation.clone())),
+            emit,
+        )?;
         Ok(())
     }
 
@@ -720,55 +620,59 @@ where
             )));
             return Ok(());
         };
-        let rendered = render_request_diff(before_invocation, after_invocation)?;
-        if !self.host.page(&rendered)? {
-            emit(InterpreterEvent::Notice(rendered));
-        }
+        self.emit_inspection(
+            InterpreterInspection::RequestDiff {
+                before: Box::new(before_invocation.clone()),
+                after: Box::new(after_invocation.clone()),
+            },
+            emit,
+        )?;
         Ok(())
     }
 
-    fn render_history(&self) -> String {
-        let mut history = String::new();
-        for event in self.log.active_events() {
+    fn history(&self) -> Vec<TurnSummary> {
+        let mut history = Vec::new();
+        for event in self.sessions.transcript().active_events() {
             let Some(turn) = event.turn else {
                 continue;
             };
-            history.push_str(&format!("{turn}  {}\n", event.input.display()));
+            history.push(TurnSummary {
+                turn,
+                input: event.input.display(),
+            });
         }
-        let history = history.trim_end();
-        if history.is_empty() {
-            "no submitted turns".to_owned()
-        } else {
-            history.to_owned()
-        }
+        history
     }
 
-    fn show(&self, number: u64, emit: &mut dyn FnMut(InterpreterEvent)) {
-        let Some(id) = self.log.event_at_active_turn(number) else {
+    fn show(
+        &mut self,
+        number: u64,
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<(), InterpreterError> {
+        let Some(id) = self.sessions.transcript().event_at_active_turn(number) else {
             emit(InterpreterEvent::Error(format!(
                 "turn {number} does not exist"
             )));
-            return;
+            return Ok(());
         };
-        let Some(event) = self.log.event(id) else {
+        let Some(event) = self.sessions.transcript().event(id) else {
             emit(InterpreterEvent::Error(format!(
                 "turn {number} does not exist"
             )));
-            return;
+            return Ok(());
         };
         let Some(turn) = event.turn else {
             emit(InterpreterEvent::Error(format!(
                 "turn {number} does not exist"
             )));
-            return;
+            return Ok(());
         };
-        emit(InterpreterEvent::Notice(format!(
-            "{turn} │ {}",
-            event.input.display()
-        )));
-        for output in &event.output {
-            emit(output.clone().into());
-        }
+        let inspection = InterpreterInspection::Turn(Box::new(TurnInspection {
+            turn,
+            input: event.input.display(),
+            output: event.output.clone(),
+        }));
+        self.emit_inspection(inspection, emit)
     }
 
     fn output(
@@ -776,83 +680,41 @@ where
         number: u64,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<(), InterpreterError> {
-        let Some(id) = self.log.event_at_active_turn(number) else {
+        let Some(id) = self.sessions.transcript().event_at_active_turn(number) else {
             emit(InterpreterEvent::Error(format!(
                 "turn {number} does not exist"
             )));
             return Ok(());
         };
-        let Some(event) = self.log.event(id) else {
+        let Some(event) = self.sessions.transcript().event(id) else {
             emit(InterpreterEvent::Error(format!(
                 "turn {number} does not exist"
             )));
             return Ok(());
         };
-        let commands = session_command_observations(event);
-        if commands.is_empty() {
-            emit(InterpreterEvent::Notice(format!(
-                "turn {number} has no captured command output"
-            )));
-            return Ok(());
+        let mut commands = Vec::new();
+        for command in session_command_observations(event) {
+            commands.push(command.clone());
         }
-        let mut rendered = String::new();
-        for (index, command) in commands.iter().enumerate() {
-            if index != 0 {
-                rendered.push_str("\n\n");
-            }
-            rendered.push_str(&format!("$ {}\n", command.command));
-            rendered.push_str(&format_command_status(command));
-            rendered.push_str("\n\nstdout:\n");
-            if command.stdout.is_empty() {
-                rendered.push_str("<empty>");
-            } else {
-                rendered.push_str(command.stdout.trim_end());
-            }
-            if command.stdout_truncated {
-                rendered.push_str("\n[stdout capture truncated]");
-            }
-            rendered.push_str("\n\nstderr:\n");
-            if command.stderr.is_empty() {
-                rendered.push_str("<empty>");
-            } else {
-                rendered.push_str(command.stderr.trim_end());
-            }
-            if command.stderr_truncated {
-                rendered.push_str("\n[stderr capture truncated]");
-            }
-        }
-        if !self.host.page(&rendered)? {
-            emit(InterpreterEvent::Notice(rendered));
-        }
+        self.emit_inspection(
+            InterpreterInspection::CommandOutput(Box::new(CommandOutputInspection {
+                turn: number,
+                commands,
+            })),
+            emit,
+        )?;
         Ok(())
     }
 
-    fn render_sessions(&self) -> Result<String, InterpreterError> {
-        let Some(store) = self.session_store.as_ref() else {
-            return Ok(self.render_branch_names());
-        };
-        let summaries = store.summaries(&self.log)?;
-        let mut rendered = String::new();
-        for summary in summaries {
-            rendered.push_str(&render_session_summary(
-                &summary,
-                summary.id == self.log.active_branch,
-            ));
-            rendered.push('\n');
+    fn emit_inspection(
+        &mut self,
+        inspection: InterpreterInspection,
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<(), InterpreterError> {
+        if !self.host.present_inspection(&inspection)? {
+            emit(InterpreterEvent::Inspection(inspection));
         }
-        Ok(rendered.trim_end().to_owned())
-    }
-
-    fn render_branch_names(&self) -> String {
-        let mut rendered = String::new();
-        for name in self.log.branches.keys() {
-            rendered.push_str(name);
-            if name == &self.log.active_branch {
-                rendered.push_str(" (current)");
-            }
-            rendered.push('\n');
-        }
-        rendered.trim_end().to_owned()
+        Ok(())
     }
 
     fn render_deferred(
@@ -869,52 +731,20 @@ where
         }
     }
 
-    fn record(
-        &mut self,
-        cursor: usize,
-        input: SessionInput,
-        output: Vec<RecordedOutput>,
-    ) -> Result<(), InterpreterError> {
-        self.attach_pending_session_store()?;
-        let turn = self.log.next_turn();
-        let events = self.agent.session_events_since(cursor)?;
-        self.log.append(input, output, events, Some(turn));
-        self.persist_sessions()
-    }
-
-    fn record_transient(
-        &mut self,
-        cursor: usize,
-        input: SessionInput,
-        output: Vec<RecordedOutput>,
-    ) -> Result<(), InterpreterError> {
-        self.attach_pending_session_store()?;
-        let events = self.agent.session_events_since(cursor)?;
-        self.log.append(input, output, events, None);
-        self.persist_sessions()
-    }
-
     fn fork(
         &mut self,
         number: u64,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
-        let Some(head) = self.log.event_at_active_turn(number) else {
+        let Some(name) = self.sessions.fork(&mut self.agent, number)? else {
             emit(InterpreterEvent::Error(format!(
                 "turn {number} does not exist"
             )));
             return Ok(InterpreterOutcome::Continue);
         };
-        let name = self.next_fork_name(number);
-        let mut agent = self.new_session_agent()?;
-        restore_agent_from_log(&mut agent, &self.log, Some(head))?;
-        self.agent = agent;
-        self.log.branches.insert(name.clone(), Some(head));
-        self.log.active_branch = name.clone();
         emit(InterpreterEvent::Notice(format!(
             "forked context from turn {number} as {name} · workspace shared"
         )));
-        self.persist_sessions()?;
         Ok(InterpreterOutcome::SessionChanged(name))
     }
 
@@ -923,121 +753,24 @@ where
         session: String,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
-        if session == self.log.active_branch {
-            emit(InterpreterEvent::Notice(format!(
-                "{} is already current",
-                self.session_display_name()
-            )));
-            return Ok(InterpreterOutcome::Continue);
-        }
-        self.attach_pending_session_store()?;
-        let session = match self.resolve_session_selector(&session) {
-            Ok(session) => session,
-            Err(error) => {
-                emit(InterpreterEvent::Error(error.to_string()));
-                return Ok(InterpreterOutcome::Continue);
+        match self.sessions.switch(&mut self.agent, &session)? {
+            SessionSwitch::Rejected(message) => {
+                emit(InterpreterEvent::Error(message));
+                Ok(InterpreterOutcome::Continue)
             }
-        };
-        if session == self.log.active_branch {
-            emit(InterpreterEvent::Notice(format!(
-                "{} is already current",
-                self.session_display_name()
-            )));
-            return Ok(InterpreterOutcome::Continue);
-        }
-        self.load_full_session_log(session.clone())?;
-        let Some(head) = self.log.branches.get(&session).copied() else {
-            emit(InterpreterEvent::Error(format!(
-                "session {session} does not exist"
-            )));
-            return Ok(InterpreterOutcome::Continue);
-        };
-        let mut agent = self.new_session_agent()?;
-        restore_agent_from_log(&mut agent, &self.log, head)?;
-        self.agent = agent;
-        self.log.active_branch = session.clone();
-        emit(InterpreterEvent::Notice(format!(
-            "switched to {} · workspace shared",
-            self.session_display_name()
-        )));
-        self.persist_sessions()?;
-        Ok(InterpreterOutcome::SessionChanged(session))
-    }
-
-    fn resolve_session_selector(&self, query: &str) -> Result<String, InterpreterError> {
-        let Some(store) = self.session_store.as_ref() else {
-            if self.log.branches.contains_key(query) {
-                return Ok(query.to_owned());
+            SessionSwitch::Unchanged(display_name) => {
+                emit(InterpreterEvent::Notice(format!(
+                    "{display_name} is already current"
+                )));
+                Ok(InterpreterOutcome::Continue)
             }
-            return Err(session_error(format!("session {query} does not exist")));
-        };
-        let summaries = store.summaries(&self.log)?;
-        let summary = resolve_session(&summaries, query)?;
-        Ok(summary.id.clone())
-    }
-
-    fn load_full_session_log(&mut self, active_branch: String) -> Result<(), InterpreterError> {
-        let Some(store) = self.session_store.as_mut() else {
-            return Ok(());
-        };
-        if store.fully_loaded() {
-            return Ok(());
-        }
-        self.log = store.load_full_log(active_branch)?;
-        Ok(())
-    }
-
-    fn attach_pending_session_store(&mut self) -> Result<(), InterpreterError> {
-        let Some(path) = self.pending_session_store.as_ref() else {
-            return Ok(());
-        };
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|error| {
-            SessionError::new(format!(
-                "could not create session-store directory {}: {error}",
-                parent.display()
-            ))
-        })?;
-        let session = self.log.active_branch.clone();
-        let (store, log) = ContentSessionStore::open_fresh_named(
-            path,
-            self.agent.workspace_root(),
-            &session,
-            self.pending_session_name.as_deref(),
-        )?;
-        self.log = log;
-        self.session_store = Some(store);
-        self.pending_session_store = None;
-        Ok(())
-    }
-
-    fn new_session_agent(&mut self) -> Result<CodingAgent<M, T>, InterpreterError> {
-        let Some(factory) = self.session_factory.as_mut() else {
-            return Err(SessionError::new("session forking requires a session factory").into());
-        };
-        factory().map_err(|message| SessionError::new(message).into())
-    }
-
-    fn next_fork_name(&self, number: u64) -> String {
-        let base = format!("fork-{number}");
-        if !self.log.branches.contains_key(&base) {
-            return base;
-        }
-        let mut suffix = 2_u64;
-        loop {
-            let candidate = format!("{base}-{suffix}");
-            if !self.log.branches.contains_key(&candidate) {
-                return candidate;
+            SessionSwitch::Changed { id, display_name } => {
+                emit(InterpreterEvent::Notice(format!(
+                    "switched to {display_name} · workspace shared"
+                )));
+                Ok(InterpreterOutcome::SessionChanged(id))
             }
-            suffix = suffix.saturating_add(1);
         }
-    }
-
-    fn persist_sessions(&mut self) -> Result<(), InterpreterError> {
-        let Some(store) = &mut self.session_store else {
-            return Ok(());
-        };
-        Ok(store.persist(&self.log)?)
     }
 }
 
@@ -1063,25 +796,6 @@ where
     }
 }
 
-fn restore_agent_from_log<M, T>(
-    agent: &mut CodingAgent<M, T>,
-    log: &SessionTranscript,
-    head: Option<TranscriptEventId>,
-) -> Result<(), InterpreterError>
-where
-    M: ConversationModel,
-    T: AgentEnvironment,
-{
-    let lineage = log.lineage(head);
-    for id in lineage {
-        let Some(event) = log.event(id) else {
-            return Err(session_error("session lineage references a missing event"));
-        };
-        agent.apply_session_events(&event.agent_events)?;
-    }
-    Ok(())
-}
-
 pub(super) fn emit_recorded(
     output: RecordedOutput,
     emit: &mut dyn FnMut(InterpreterEvent),
@@ -1089,34 +803,4 @@ pub(super) fn emit_recorded(
 ) {
     recorded.push(output.clone());
     emit(output.into());
-}
-
-fn fresh_session_name() -> String {
-    let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_nanos(),
-        Err(_error) => 0,
-    };
-    let nonce = SESSION_NONCE.fetch_add(1, Ordering::Relaxed);
-    let identity = format!("{nanos}:{}:{nonce}", std::process::id());
-    let address = blake3::hash(identity.as_bytes()).to_hex();
-    format!("session-{}", &address[..16])
-}
-
-fn render_session_summary(summary: &SessionSummary, current: bool) -> String {
-    let mut rendered = match &summary.name {
-        Some(name) => format!("{name} ({})", short_session_id(&summary.id)),
-        None => summary.id.clone(),
-    };
-    if current {
-        rendered.push_str(" (current)");
-    }
-    if let Some(preview) = &summary.preview {
-        rendered.push_str(" — ");
-        rendered.push_str(preview);
-    }
-    rendered
-}
-
-fn session_error(message: impl Into<String>) -> InterpreterError {
-    SessionError::new(message).into()
 }

@@ -3,7 +3,7 @@ use std::io::{self, IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
-use crate::interpreter::{HostError, HostProcessStatus, InterpreterHost};
+use crate::interpreter::{HostError, HostProcessStatus, InterpreterHost, InterpreterInspection};
 use crate::runtime::agent::UserShellInvocation;
 
 /// Connects interpreter process requests to an interactive terminal.
@@ -57,7 +57,18 @@ impl InterpreterHost for TerminalHost {
         Ok(process_status(status))
     }
 
-    fn page(&mut self, content: &str) -> Result<bool, HostError> {
+    fn present_inspection(
+        &mut self,
+        inspection: &InterpreterInspection,
+    ) -> Result<bool, HostError> {
+        if matches!(
+            inspection,
+            InterpreterInspection::Turn(_)
+                | InterpreterInspection::Skills(_)
+                | InterpreterInspection::Sessions(_)
+        ) {
+            return Ok(false);
+        }
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Ok(false);
         }
@@ -79,8 +90,9 @@ impl InterpreterHost for TerminalHost {
         let Some(mut input) = child.stdin.take() else {
             return Err(HostError::new("configured pager did not expose stdin"));
         };
+        let inspection = super::inspection::render_inspection(inspection);
         input
-            .write_all(content.as_bytes())
+            .write_all(inspection.as_bytes())
             .map_err(|error| host_error("write to configured pager", error))?;
         drop(input);
         child

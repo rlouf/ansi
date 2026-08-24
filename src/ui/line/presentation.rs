@@ -149,6 +149,10 @@ impl<W: Write> HumanTurnPresenter<W> {
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
+            ReplOutput::Inspection(_inspection) => {
+                digest.activities.clear();
+                self.renderer.render(output)
+            }
             ReplOutput::Notice(_notice) => {
                 digest.activities.clear();
                 self.renderer.render(output)

@@ -68,7 +68,7 @@ fn build_harness() -> Result<Harness, Box<dyn Error>> {
 
 fn main() -> ExitCode {
     match build_harness() {
-        Ok(harness) => harness.run_cli(),
+        Ok(harness) => ansi::run_coding_cli_with(harness),
         Err(error) => {
             eprintln!("error: {error}");
             ExitCode::from(1)

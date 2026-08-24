@@ -123,6 +123,7 @@ impl<W: Write> ReplRenderer<W> {
             | ReplOutput::CommandResult(_)
             | ReplOutput::FileEdited(_)
             | ReplOutput::Status(_)
+            | ReplOutput::Inspection(_)
             | ReplOutput::Notice(_)
             | ReplOutput::Error(_) => {}
         }
@@ -135,6 +136,7 @@ impl<W: Write> ReplRenderer<W> {
             | ReplOutput::CommandResult(_)
             | ReplOutput::FileEdited(_)
             | ReplOutput::Status(_)
+            | ReplOutput::Inspection(_)
             | ReplOutput::Notice(_)
             | ReplOutput::Error(_) => OutputKind::Action,
             ReplOutput::Activity(_activity) | ReplOutput::ActivityFinished(_activity) => {
@@ -171,6 +173,13 @@ impl<W: Write> ReplRenderer<W> {
             ReplOutput::Status(status) => {
                 self.finish_stream()?;
                 self.render_block(status, LineKind::Tool)
+            }
+            ReplOutput::Inspection(inspection) => {
+                self.finish_stream()?;
+                self.render_block(
+                    &super::inspection::render_inspection(inspection),
+                    LineKind::Notice,
+                )
             }
             ReplOutput::Notice(notice) => {
                 self.finish_stream()?;

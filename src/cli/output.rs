@@ -68,6 +68,13 @@ impl CliOutput {
                         assistant.clear();
                         eprintln!("{status}");
                     }
+                    InterpreterEvent::Inspection(inspection) => {
+                        assistant.clear();
+                        eprintln!(
+                            "{}",
+                            crate::ui::line::inspection::render_inspection(inspection)
+                        );
+                    }
                     InterpreterEvent::Notice(notice) => eprintln!("{notice}"),
                     InterpreterEvent::Error(error) => eprintln!("error: {error}"),
                 }

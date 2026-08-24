@@ -460,8 +460,9 @@ let custom = Harness::builder()
 ```
 
 See [`examples/custom_harness.rs`](examples/custom_harness.rs) for a complete
-binary. A custom binary calls `custom.run_cli()`; CLI profile values are derived
-from that harness.
+binary. A custom binary passes its harness to
+`ansi::run_coding_cli_with(custom)`; CLI profile values are derived from that
+harness.
 
 ## Filesystem safety
 
