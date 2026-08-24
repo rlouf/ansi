@@ -313,10 +313,6 @@ history, and multiline paste without running a model or executing a command:
 cargo run --example repl_demo
 ```
 
-Regenerate the animation with `demo/record.sh`; it requires
-[asciinema](https://asciinema.org/) and
-[`agg`](https://docs.asciinema.org/manual/agg/).
-
 The public `ansi::ui::line` module owns line editing and rendering. It lowers
 input into the UI-independent `ansi::interpreter::Interpreter`, so another UI
 can consume the same requests and events without depending on `reedline`.
