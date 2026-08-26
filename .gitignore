@@ -4,7 +4,8 @@
 !.env.example
 /notes.md
 /cli.md
-/spec/
+/spec/*
+!/spec/vectors/
 
 # Added by cargo
 

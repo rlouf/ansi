@@ -1,0 +1,22 @@
+{
+  "domain": "ansi 2026-08 cas object",
+  "objects": [
+    {
+      "description": "CBOR-wrapped map with order-independent source keys",
+      "kind": "example",
+      "schema": "ansi.example.v1",
+      "value": {"a": 1, "z": 2},
+      "links": [],
+      "id": "b3:ef6b778322182f99c7e8742fc2b86f0f584d78e7360c7d40ee43adc79ac1f9eb"
+    }
+  ],
+  "derivations": [
+    {
+      "producer": "example",
+      "output": "b3:ef6b778322182f99c7e8742fc2b86f0f584d78e7360c7d40ee43adc79ac1f9eb",
+      "inputs": [],
+      "params": {"a": 1, "z": 2},
+      "id": "b3:c080de798fae1956ad94a88e442ae4429109c14b65538cba30ae9176badd33ad"
+    }
+  ]
+}
