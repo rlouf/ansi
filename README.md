@@ -279,15 +279,20 @@ Long sessions can apply one deterministic prompt policy:
 # Replace oversized successful historical read/search results with recovery stubs.
 ansi --trim-historical-tool-results-over 12000
 
-# Remove complete oldest exchanges until the deterministic estimate fits.
+# Remove the oldest exchanges, then the oldest completed rounds, until the
+# deterministic estimate fits.
 ansi --max-prompt-tokens 100000
 ```
 
-The options are mutually exclusive and accept only nonzero limits. Structural
-trimming protects tool errors, mutations, shell and extension output, and the
-latest user exchange. Token budgeting uses a stable four-characters-per-token
-estimate and never removes the latest exchange; ansi returns a typed error if
-that protected prompt cannot fit. Previewing with `/context` applies the policy
+The options are mutually exclusive and accept only nonzero limits. Both
+policies protect the latest user message and the in-flight round: the last
+assistant message and its tool results. Structural trimming also protects tool
+errors, mutations, shell and extension output, and replaces only oversized
+successful read and search results from earlier rounds, including earlier
+rounds of the current task. Token budgeting uses a stable
+four-characters-per-token estimate; it removes whole older exchanges first,
+then the oldest completed rounds of the remaining exchange, and returns a typed
+error if the protected prompt alone cannot fit. Previewing with `/context` applies the policy
 without changing the session. A generation that changes context records the
 exact source, replacement, parameters, and producer before its model attempt.
 Embedded callers can also supply an external summary through

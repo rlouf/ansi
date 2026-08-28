@@ -186,10 +186,7 @@ impl<'a> PromptBuilder<'a> {
         max_content_chars: usize,
     ) -> Result<PromptProjection, PromptError> {
         let messages = source_prompt.conversation().messages();
-        let protected_start = messages
-            .iter()
-            .rposition(|message| matches!(message, ConversationMessage::User(_)))
-            .unwrap_or(0);
+        let protected_start = protected_start(messages);
         let mut replacement_messages = messages.to_vec();
         let mut changed = false;
         for (index, message) in replacement_messages.iter_mut().enumerate() {
@@ -253,16 +250,7 @@ impl<'a> PromptBuilder<'a> {
         let source = source_prompt.conversation().clone();
         let mut replacement = source.clone();
         loop {
-            let next_exchange =
-                replacement
-                    .messages()
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .find_map(|(index, message)| {
-                        matches!(message, ConversationMessage::User(_)).then_some(index)
-                    });
-            let Some(next_exchange) = next_exchange else {
+            let Some(retained) = without_oldest_unit(replacement.messages()) else {
                 return Err(PromptError::BudgetTooSmall {
                     max_tokens,
                     required_tokens: Prompt::new(
@@ -273,10 +261,9 @@ impl<'a> PromptBuilder<'a> {
                     .estimated_tokens(),
                 });
             };
-            replacement = Conversation::from_messages(
-                replacement.messages()[next_exchange..].iter().cloned(),
-            )
-            .expect("dropping complete exchanges must preserve conversation protocol");
+            replacement = Conversation::from_messages(retained).expect(
+                "dropping complete exchanges or rounds must preserve conversation protocol",
+            );
             let replacement_prompt = Prompt::new(
                 source_prompt.system_prompt.clone(),
                 replacement.clone(),
@@ -423,6 +410,50 @@ impl<'a> PromptBuilder<'a> {
         prompt.push_str("</activated_skills>");
         prompt
     }
+}
+
+/// Returns the index where the protected tail of a conversation begins.
+///
+/// The latest user message anchors the current task, and the in-flight round
+/// (the last assistant message with its tool results) carries the evidence the
+/// model is acting on right now. Everything before that round is history the
+/// model has already consumed, including earlier rounds of the same exchange,
+/// which is what lets a single long task be compacted at all.
+fn protected_start(messages: &[ConversationMessage]) -> usize {
+    let latest_user = messages
+        .iter()
+        .rposition(|message| matches!(message, ConversationMessage::User(_)))
+        .unwrap_or(0);
+    messages
+        .iter()
+        .rposition(|message| matches!(message, ConversationMessage::Assistant(_)))
+        .filter(|round| *round > latest_user)
+        .unwrap_or(latest_user)
+}
+
+/// Removes the oldest unit that can go without breaking the protocol: a whole
+/// earlier exchange, or, once only the latest exchange remains, its oldest
+/// completed round. The in-flight round and the user message always stay.
+fn without_oldest_unit(messages: &[ConversationMessage]) -> Option<Vec<ConversationMessage>> {
+    let next_exchange = messages
+        .iter()
+        .skip(1)
+        .position(|message| matches!(message, ConversationMessage::User(_)));
+    if let Some(offset) = next_exchange {
+        return Some(messages[offset + 1..].to_vec());
+    }
+    let is_round_start =
+        |message: &ConversationMessage| matches!(message, ConversationMessage::Assistant(_));
+    let first_round = messages.iter().position(is_round_start)?;
+    let next_round = messages
+        .iter()
+        .skip(first_round + 1)
+        .position(is_round_start)?
+        + first_round
+        + 1;
+    let mut retained = messages[..first_round].to_vec();
+    retained.extend_from_slice(&messages[next_round..]);
+    Some(retained)
 }
 
 fn escape_xml(value: &str) -> String {

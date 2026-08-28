@@ -771,6 +771,172 @@ fn drop_oldest_removes_complete_exchanges_in_order_and_records_the_exact_policy(
 }
 
 #[test]
+fn structural_trim_replaces_completed_rounds_of_the_only_exchange() {
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(
+        workspace.path().join("first.txt"),
+        format!("FIRST_SENTINEL_{}\n", "f".repeat(320)),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.path().join("second.txt"),
+        format!("SECOND_SENTINEL_{}\n", "s".repeat(320)),
+    )
+    .unwrap();
+    let mut agent = agent(
+        &workspace,
+        vec![
+            output(AssistantMessage::new(
+                "Reading the first file.",
+                vec![call(
+                    "first_read",
+                    "Read",
+                    json!({"file_path": "first.txt"}),
+                )],
+            )),
+            output(AssistantMessage::new(
+                "Reading the second file.",
+                vec![call(
+                    "second_read",
+                    "Read",
+                    json!({"file_path": "second.txt"}),
+                )],
+            )),
+            output(AssistantMessage::text("Done.")),
+        ],
+    )
+    .with_prompt_transform(PromptTransform::StructuralTrim {
+        max_content_chars: 80,
+    });
+
+    for _round in 0..2 {
+        let CodingStepOutcome::Continue { .. } = agent.step().unwrap() else {
+            panic!("each read should continue the turn");
+        };
+    }
+    assert!(
+        agent.context_transforms().is_empty(),
+        "the in-flight round must not be trimmed"
+    );
+
+    let preview = agent.preview_prompt().unwrap();
+
+    let conversation = preview.prompt().conversation();
+    assert_trim_stub(tool_result(conversation, "first_read"), "read");
+    assert!(
+        tool_result(conversation, "second_read")
+            .content()
+            .contains("SECOND_SENTINEL")
+    );
+    let Some(ConversationMessage::User(user)) = conversation.messages().first() else {
+        panic!("the task message must remain first");
+    };
+    assert_eq!(user.content(), "Fix the workspace.");
+
+    let CodingStepOutcome::Finished { .. } = agent.step().unwrap() else {
+        panic!("the final answer should finish the turn");
+    };
+    let [transform] = agent.context_transforms() else {
+        panic!("trimming the completed round should record one transform");
+    };
+    assert_eq!(transform.producer(), "PromptStructuralTrim");
+    assert_trim_stub(
+        tool_result(agent.model_conversation(), "first_read"),
+        "read",
+    );
+    assert!(
+        tool_result(agent.conversation(), "first_read")
+            .content()
+            .contains("FIRST_SENTINEL")
+    );
+}
+
+#[test]
+fn drop_oldest_removes_completed_rounds_of_the_only_exchange_and_protects_the_in_flight_round() {
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(
+        workspace.path().join("first.txt"),
+        format!("FIRST_SENTINEL_{}\n", "f".repeat(320)),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.path().join("second.txt"),
+        format!("SECOND_SENTINEL_{}\n", "s".repeat(320)),
+    )
+    .unwrap();
+    let mut agent = agent(
+        &workspace,
+        vec![
+            output(AssistantMessage::new(
+                "Reading the first file.",
+                vec![call(
+                    "first_read",
+                    "Read",
+                    json!({"file_path": "first.txt"}),
+                )],
+            )),
+            output(AssistantMessage::new(
+                "Reading the second file.",
+                vec![call(
+                    "second_read",
+                    "Read",
+                    json!({"file_path": "second.txt"}),
+                )],
+            )),
+            output(AssistantMessage::text("Done.")),
+        ],
+    );
+    for _round in 0..2 {
+        let CodingStepOutcome::Continue { .. } = agent.step().unwrap() else {
+            panic!("each read should continue the turn");
+        };
+    }
+    let full = agent.preview_prompt().unwrap();
+    let messages = full.prompt().conversation().messages();
+    let mut expected_messages = vec![messages[0].clone()];
+    expected_messages.extend_from_slice(&messages[3..]);
+    let expected = Conversation::from_messages(expected_messages).unwrap();
+    let expected_prompt = Prompt::new(
+        full.prompt().system_prompt(),
+        expected.clone(),
+        full.prompt().tools().to_vec(),
+    );
+    let max_tokens = expected_prompt.estimated_tokens();
+    assert!(max_tokens < full.estimated_input_tokens());
+
+    let mut tight = agent.with_prompt_transform(PromptTransform::DropOldest {
+        max_tokens: max_tokens - 1,
+    });
+    let error = tight.preview_prompt().unwrap_err();
+    let CodingAgentError::Prompt(PromptError::BudgetTooSmall {
+        required_tokens, ..
+    }) = error
+    else {
+        panic!("the in-flight round must be protected: {error:?}");
+    };
+    assert_eq!(required_tokens, max_tokens);
+
+    let mut agent = tight.with_prompt_transform(PromptTransform::DropOldest { max_tokens });
+    let preview = agent.preview_prompt().unwrap();
+    assert_eq!(preview.prompt().conversation(), &expected);
+    assert!(
+        tool_result(preview.prompt().conversation(), "second_read")
+            .content()
+            .contains("SECOND_SENTINEL")
+    );
+
+    let CodingStepOutcome::Finished { .. } = agent.step().unwrap() else {
+        panic!("the final answer should finish the turn");
+    };
+    let [transform] = agent.context_transforms() else {
+        panic!("dropping the completed round should record one transform");
+    };
+    assert_eq!(transform.producer(), "PromptDropOldest");
+    assert_eq!(transform.replacement(), &expected);
+    assert_eq!(agent.conversation().messages()[..5], messages[..5]);
+}
+
+#[test]
 fn drop_oldest_that_already_fits_emits_no_identity_transform() {
     let workspace = TempDir::new().unwrap();
     let mut agent = agent(
