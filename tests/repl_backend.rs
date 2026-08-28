@@ -1773,6 +1773,54 @@ fn stale_session_writer_cannot_advance_a_branch() {
 }
 
 #[test]
+fn concurrent_workspace_writers_are_detected_inside_the_persist_transaction() {
+    let root = TempDir::new().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let store = root.path().join("state/sessions.sqlite");
+    let first = agent(
+        &workspace,
+        ScriptedModel::new(vec![
+            AssistantMessage::text("first"),
+            AssistantMessage::text("first again"),
+        ]),
+    );
+    let second = agent(
+        &workspace,
+        ScriptedModel::new(vec![AssistantMessage::text("second")]),
+    );
+    let mut first = Interpreter::new(first, StepBudget::Unlimited).with_fresh_session_store(&store);
+    let mut second =
+        Interpreter::new(second, StepBudget::Unlimited).with_fresh_session_store(&store);
+    first
+        .submit(InterpreterRequest::Text("one".to_owned()), &mut |_event| {})
+        .unwrap();
+    second
+        .submit(InterpreterRequest::Text("two".to_owned()), &mut |_event| {})
+        .unwrap();
+
+    let error = first
+        .submit(
+            InterpreterRequest::Text("three".to_owned()),
+            &mut |_event| {},
+        )
+        .unwrap_err();
+
+    assert!(error.to_string().contains("moved concurrently"), "{error}");
+    drop(first);
+    drop(second);
+    let connection = Connection::open(store).unwrap();
+    let events = connection
+        .query_row(
+            "SELECT COUNT(*) FROM object_indexes WHERE namespace LIKE 'ansi.workspace.%.events'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(events, 2);
+}
+
+#[test]
 fn session_store_rejects_corrupt_reachable_objects() {
     let root = TempDir::new().unwrap();
     let workspace = root.path().join("workspace");

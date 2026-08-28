@@ -573,6 +573,15 @@ impl ContentSessionStore {
             );
         }
         let transaction = self.store.transaction().map_err(session_store_error)?;
+        let stored_events = transaction
+            .index_len(&self.namespace.event_index)
+            .map_err(session_store_error)?;
+        if stored_events != self.event_ids.len() {
+            return Err(session_error(format!(
+                "workspace journal moved concurrently: {stored_events} events are stored but {} were loaded; reopen the session",
+                self.event_ids.len()
+            )));
+        }
         for event in &log.events[persisted_events..] {
             let parent = parent_object_id(event.parent, &event_ids, &self.root)?;
             let input = put_typed(

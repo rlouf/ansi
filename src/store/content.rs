@@ -676,6 +676,16 @@ impl StoreTransaction<'_> {
         Ok(())
     }
 
+    pub(crate) fn index_len(&self, namespace: &str) -> Result<usize, StoreError> {
+        let count = self.transaction.query_row(
+            "SELECT COUNT(*) FROM object_indexes WHERE namespace = ?1",
+            params![namespace],
+            |row| row.get::<_, i64>(0),
+        )?;
+        usize::try_from(count)
+            .map_err(|error| StoreError::Corrupt(format!("index length is negative: {error}")))
+    }
+
     pub(crate) fn append_index(
         &self,
         namespace: &str,
