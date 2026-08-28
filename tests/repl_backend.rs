@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
+use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
@@ -8,18 +9,20 @@ use ansi::interpreter::{
     Interpreter, InterpreterBackend, InterpreterCommand, InterpreterInspection, InterpreterOutcome,
     InterpreterRequest, RecordedOutput, StepBudget,
 };
-use ansi::provider::conversation::{AssistantMessage, Conversation, ConversationMessage, ToolCall};
+use ansi::provider::conversation::{AssistantMessage, ConversationMessage, ToolCall};
 use ansi::provider::model::{
-    CancellationToken, ConversationModel, ConversationModelOutput, ModelError, ModelEvent,
-    ModelEventSink, ModelGeneration, ModelRequest, ModelRequestMode, ModelToolDefinition,
+    CancellationToken, ConversationModel, ModelError, ModelEvent, ModelEventSink, ModelGeneration,
+    ModelOutput, ModelRequest, ModelRequestMode,
 };
 use ansi::runtime::agent::{AgentState, UserShellInvocation};
+use ansi::runtime::context::{Prompt, PromptTransform};
 use ansi::ui::line::{ActivityKind, CommandOutcome, ReplActivity, ReplOutput, UserShellCommand};
+use base64::Engine as _;
 use rusqlite::Connection;
 use tempfile::TempDir;
 
 struct ScriptedModel {
-    output: VecDeque<ConversationModelOutput>,
+    output: VecDeque<ModelOutput>,
     streamed_delta: Option<String>,
     delay: Duration,
 }
@@ -28,7 +31,7 @@ impl ScriptedModel {
     fn new(messages: Vec<AssistantMessage>) -> Self {
         let mut output = VecDeque::new();
         for message in messages {
-            output.push_back(ConversationModelOutput {
+            output.push_back(ModelOutput {
                 message,
                 usage: None,
                 timing: None,
@@ -60,7 +63,7 @@ impl ScriptedModel {
         model
     }
 
-    fn next(&mut self) -> Result<ConversationModelOutput, ModelError> {
+    fn next(&mut self) -> Result<ModelOutput, ModelError> {
         if !self.delay.is_zero() {
             thread::sleep(self.delay);
         }
@@ -98,9 +101,7 @@ struct RejectingRequestModel;
 impl ConversationModel for RejectingRequestModel {
     fn prepare_request(
         &self,
-        _system_prompt: &str,
-        _conversation: &Conversation,
-        _tools: &[ModelToolDefinition],
+        _prompt: &Prompt,
         _mode: ModelRequestMode,
     ) -> Result<ModelRequest, ModelError> {
         Err(ModelError::InvalidResponse {
@@ -139,6 +140,14 @@ fn agent<M: ConversationModel>(
     let harness = Harness::builtin().unwrap();
     let session = harness.session(root, None).unwrap();
     session.into_interactive_agent(model)
+}
+
+fn agent_with_prompt_transform<M: ConversationModel>(
+    root: &std::path::Path,
+    model: M,
+    transform: PromptTransform,
+) -> ansi::runtime::agent::CodingAgent<M, ansi::SessionEnvironment> {
+    agent(root, model).with_prompt_transform(transform)
 }
 
 fn durable_output(output: &[ReplOutput]) -> Vec<ReplOutput> {
@@ -686,8 +695,11 @@ fn diff_is_persisted_as_an_unnumbered_session_event() {
 }
 
 #[test]
-fn context_renders_the_next_provider_request_prefix() {
+fn context_renders_the_next_prompt() {
     let root = TempDir::new().unwrap();
+    let mut preview_agent = agent(root.path(), ScriptedModel::new(Vec::new()));
+    let preview = preview_agent.preview_prompt().unwrap();
+    let prompt = preview.prompt().clone();
     let model = ScriptedModel::new(Vec::new());
     let mut backend = backend(&root, model);
     let mut output = Vec::new();
@@ -704,16 +716,25 @@ fn context_renders_the_next_provider_request_prefix() {
 
     let [ReplOutput::Inspection(InterpreterInspection::Context(context))] = output.as_slice()
     else {
-        panic!("context should remain structured inspection data");
+        panic!("the next prompt should remain structured inspection data");
     };
-    assert!(!context.system_prompt.is_empty());
-    assert!(context.messages.is_empty());
-    assert!(!context.tools.is_empty());
-    assert!(context.estimated_input_tokens > 0);
+    assert_eq!(context.system_prompt, prompt.system_prompt());
+    assert_eq!(context.messages, prompt.conversation().messages());
+    assert_eq!(context.tools, prompt.tools());
+    assert_eq!(&context.action_domain, preview.action_domain());
+    assert_eq!(context.schema_mode, preview.schema_mode());
+    assert_eq!(
+        context.estimated_input_tokens,
+        preview.estimated_input_tokens()
+    );
+    assert!(!prompt.system_prompt().is_empty());
+    assert!(prompt.conversation().messages().is_empty());
+    assert!(!prompt.tools().is_empty());
+    assert!(preview.estimated_input_tokens() > 0);
     assert_eq!(backend.next_turn(), 1);
     assert_eq!(backend.agent().conversation(), &conversation);
     assert_eq!(backend.agent().knowledge(), &knowledge);
-    assert_eq!(backend.agent().trajectory(), &trajectory);
+    assert_eq!(backend.agent().trajectory(), trajectory);
 }
 
 #[test]
@@ -750,6 +771,12 @@ fn request_commands_inspect_and_compare_dispatched_payloads() {
     };
     assert_eq!(request.turn, 1);
     assert!(request.request.payload_hash().starts_with("b3:"));
+    let ConversationMessage::User(first_prompt) =
+        &request.request.prompt().conversation().messages()[0]
+    else {
+        panic!("the dispatched prompt should begin with its user message");
+    };
+    assert_eq!(first_prompt.content(), "first prompt");
     assert!(
         request
             .request
@@ -776,8 +803,8 @@ fn request_commands_inspect_and_compare_dispatched_payloads() {
     assert_eq!(before.turn, 1);
     assert_eq!(after.turn, 2);
     assert_ne!(
-        before.request.conversation().cursor(),
-        after.request.conversation().cursor()
+        before.request.prompt().conversation().cursor(),
+        after.request.prompt().conversation().cursor()
     );
     assert_ne!(before.request.payload_hash(), after.request.payload_hash());
 }
@@ -1113,9 +1140,13 @@ fn sqlite_session_store_records_the_request_attempt_response_graph() {
         .submit(InterpreterRequest::Text("two".to_owned()), &mut |_event| {})
         .unwrap();
     let expected_tools = i64::try_from(backend.agent().tool_definitions().len()).unwrap();
+    let mut expected_requests = Vec::new();
+    for attempt in backend.agent().model_attempts() {
+        expected_requests.push(attempt.request.clone());
+    }
     drop(backend);
 
-    let connection = Connection::open(store).unwrap();
+    let connection = Connection::open(&store).unwrap();
     let domains = object_kind_count(&connection, "ansi.action_domain");
     let tools = object_kind_count(&connection, "ansi.model_tool_definition");
     let requests = object_kind_count(&connection, "ansi.model_request");
@@ -1139,10 +1170,14 @@ fn sqlite_session_store_records_the_request_attempt_response_graph() {
     assert_eq!(tools, expected_tools);
     assert_eq!(requests, 2);
     assert_eq!(
-        object_schema_count(&connection, "ansi.model_request", "ansi.model_request.v2"),
+        object_schema_count(&connection, "ansi.model_request", "ansi.model_request.v3"),
         2
     );
     assert_eq!(attempts, 2);
+    assert_eq!(
+        object_schema_count(&connection, "ansi.model_attempt", "ansi.model_attempt.v2"),
+        2
+    );
     assert_eq!(
         object_link_count(&connection, "ansi.model_request"),
         2 * (expected_tools + 2)
@@ -1183,6 +1218,27 @@ fn sqlite_session_store_records_the_request_attempt_response_graph() {
         2
     );
     assert_eq!(
+        derivation_outputs_of_kind_count(
+            &connection,
+            "ModelResponse:v1",
+            "ansi.conversation_message"
+        ),
+        2
+    );
+    assert_eq!(attempts_with_exactly_one_model_outcome(&connection), 2);
+    assert_eq!(derivation_producer_count(&connection, "ModelFailure:v1"), 0);
+    assert_eq!(object_kind_count(&connection, "ansi.coding_trace_event"), 0);
+    assert_eq!(object_kind_count(&connection, "ansi.turn_trace"), 0);
+    assert_eq!(object_kind_count(&connection, "ansi.prompt"), 0);
+    let prompt_build_derivations = connection
+        .query_row(
+            "SELECT COUNT(*) FROM derivations WHERE producer LIKE 'PromptBuild%'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(prompt_build_derivations, 0);
+    assert_eq!(
         derivation_producer_count(&connection, "PromptCompilation:v2"),
         0
     );
@@ -1202,6 +1258,215 @@ fn sqlite_session_store_records_the_request_attempt_response_graph() {
     );
     assert!(journal_events > 0);
     assert_eq!(session_events, 2);
+
+    for (request, links) in object_manifests(&connection, "ansi.model_request") {
+        assert_manifest_link(&request, "system_prompt", &links);
+        assert_manifest_link(&request, "conversation", &links);
+        let Some(tools) = request.get("tools").and_then(serde_json::Value::as_array) else {
+            panic!("the request manifest should store ordered tool object IDs");
+        };
+        for tool in tools {
+            let Some(tool) = tool.as_str() else {
+                panic!("each request tool should be an object ID");
+            };
+            assert!(contains_link(&links, tool));
+        }
+        assert!(request.get("metadata").is_some());
+        assert!(request.get("mode").is_some());
+        assert!(request.get("payload").is_some());
+        assert!(request.get("payload_hash").is_some());
+    }
+
+    for (attempt, links) in object_manifests(&connection, "ansi.model_attempt") {
+        assert_manifest_link(&attempt, "request", &links);
+        assert_manifest_link(&attempt, "action_domain", &links);
+        assert_eq!(links.len(), 2);
+        assert!(attempt.get("id").is_some());
+        assert!(attempt.get("turn").is_some());
+        assert!(attempt.get("number").is_some());
+        assert!(attempt.get("schema_mode").is_some());
+    }
+
+    drop(connection);
+    let resumed = agent(&workspace, ScriptedModel::new(Vec::new()));
+    let resumed = Interpreter::new(resumed, StepBudget::Unlimited)
+        .with_session_store(&store)
+        .unwrap();
+    assert_eq!(
+        resumed.agent().model_attempts().len(),
+        expected_requests.len()
+    );
+    for (index, expected) in expected_requests.iter().enumerate() {
+        let actual = &resumed.agent().model_attempts()[index].request;
+        assert_eq!(actual.prompt(), expected.prompt());
+        assert_eq!(actual.payload(), expected.payload());
+        assert_eq!(actual.payload_hash(), expected.payload_hash());
+    }
+}
+
+#[test]
+fn automatic_context_transform_is_linked_before_its_request_and_survives_rebuild() {
+    const MAX_TOKENS: usize = 8_000;
+
+    let root = TempDir::new().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let store = root.path().join("state/sessions.sqlite");
+    let transform = PromptTransform::DropOldest {
+        max_tokens: MAX_TOKENS,
+    };
+    let initial = agent_with_prompt_transform(
+        &workspace,
+        ScriptedModel::new(vec![
+            AssistantMessage::text("x".repeat(40_000)),
+            AssistantMessage::text("second answer"),
+        ]),
+        transform,
+    );
+    let path = workspace.clone();
+    let mut backend =
+        Interpreter::with_session_factory(initial, StepBudget::Unlimited, move || {
+            Ok(agent_with_prompt_transform(
+                &path,
+                ScriptedModel::new(Vec::new()),
+                transform,
+            ))
+        })
+        .with_session_store(&store)
+        .unwrap();
+
+    backend
+        .submit(
+            InterpreterRequest::Text("first prompt".to_owned()),
+            &mut |_event| {},
+        )
+        .unwrap();
+    backend
+        .submit(
+            InterpreterRequest::Text("second prompt".to_owned()),
+            &mut |_event| {},
+        )
+        .unwrap();
+
+    let [recorded] = backend.agent().context_transforms() else {
+        panic!("the oversized earlier exchange should produce one transform");
+    };
+    assert_eq!(recorded.producer(), "PromptDropOldest");
+    assert_eq!(recorded.version(), "v1");
+    assert_eq!(
+        recorded.parameters().get("max_tokens"),
+        Some(&serde_json::json!(MAX_TOKENS))
+    );
+    let source_tokens = recorded
+        .parameters()
+        .get("estimated_tokens_before")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap();
+    let replacement_tokens = recorded
+        .parameters()
+        .get("estimated_tokens_after")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap();
+    assert!(source_tokens > u64::try_from(MAX_TOKENS).unwrap());
+    assert!(replacement_tokens <= u64::try_from(MAX_TOKENS).unwrap());
+    let transform_id = recorded.id().as_str().to_owned();
+    let canonical = backend.agent().conversation().clone();
+    let model_conversation = backend.agent().model_conversation().clone();
+    assert_eq!(canonical.messages().len(), 4);
+    assert_eq!(model_conversation.messages().len(), 2);
+    let prompt = backend.agent().model_attempts()[1].request.prompt();
+    let [ConversationMessage::User(current)] = prompt.conversation().messages() else {
+        panic!("drop-oldest should preserve exactly the current exchange at dispatch");
+    };
+    assert_eq!(current.content(), "second prompt");
+
+    let outcome = backend
+        .submit(
+            InterpreterRequest::Command(InterpreterCommand::Fork(2)),
+            &mut |_event| {},
+        )
+        .unwrap();
+    assert_eq!(
+        outcome,
+        InterpreterOutcome::SessionChanged("fork-2".to_owned())
+    );
+    assert_eq!(backend.agent().conversation(), &canonical);
+    assert_eq!(backend.agent().model_conversation(), &model_conversation);
+    drop(backend);
+
+    let connection = Connection::open(&store).unwrap();
+    assert_eq!(
+        object_schema_count(
+            &connection,
+            "ansi.context_transform",
+            "ansi.context_transform.v2"
+        ),
+        1
+    );
+    let transforms = object_manifests(&connection, "ansi.context_transform");
+    let [(manifest, links)] = transforms.as_slice() else {
+        panic!("one automatic replacement should store one transform manifest");
+    };
+    let Some(fields) = manifest.as_object() else {
+        panic!("context transform manifest should be an object");
+    };
+    assert_eq!(fields.len(), 6);
+    assert_eq!(
+        manifest.get("id").and_then(serde_json::Value::as_str),
+        Some(transform_id.as_str())
+    );
+    assert_eq!(
+        manifest.get("producer").and_then(serde_json::Value::as_str),
+        Some("PromptDropOldest")
+    );
+    assert_eq!(
+        manifest.get("version").and_then(serde_json::Value::as_str),
+        Some("v1")
+    );
+    assert_manifest_link(manifest, "source", links);
+    assert_manifest_link(manifest, "replacement", links);
+    assert_eq!(links.len(), 2);
+    let parameters = manifest.get("parameters").unwrap();
+    assert_eq!(
+        parameters.get("max_tokens"),
+        Some(&serde_json::json!(MAX_TOKENS))
+    );
+    let source = manifest
+        .get("source")
+        .and_then(serde_json::Value::as_str)
+        .unwrap();
+    let replacement = manifest
+        .get("replacement")
+        .and_then(serde_json::Value::as_str)
+        .unwrap();
+    let derivations = derivation_manifests(&connection, "PromptDropOldest:v1");
+    let [derivation] = derivations.as_slice() else {
+        panic!("one automatic replacement should have one exact derivation");
+    };
+    assert_eq!(
+        derivation.get("output").and_then(serde_json::Value::as_str),
+        Some(replacement)
+    );
+    assert_eq!(derivation.get("inputs"), Some(&serde_json::json!([source])));
+    assert_eq!(derivation.get("params"), Some(parameters));
+    let second_turn_journal = session_journal_kinds(&connection, 1);
+    let transform_position = event_kind_position(&second_turn_journal, "context_transformed");
+    let attempt_position = event_kind_position(&second_turn_journal, "model_attempt_prepared");
+    assert!(transform_position < attempt_position);
+    drop(connection);
+
+    assert_store_command(&workspace, &store, "verify");
+    assert_store_command(&workspace, &store, "rebuild");
+    assert_store_command(&workspace, &store, "verify");
+
+    let resumed =
+        agent_with_prompt_transform(&workspace, ScriptedModel::new(Vec::new()), transform);
+    let resumed = Interpreter::new(resumed, StepBudget::Unlimited)
+        .with_session_store(&store)
+        .unwrap();
+    assert_eq!(resumed.agent().conversation(), &canonical);
+    assert_eq!(resumed.agent().model_conversation(), &model_conversation);
+    assert_eq!(resumed.agent().context_transforms().len(), 1);
 }
 
 #[test]
@@ -1228,11 +1493,15 @@ fn sqlite_session_store_records_attempt_failure_derivations() {
     let connection = Connection::open(store).unwrap();
     assert_eq!(object_kind_count(&connection, "ansi.model_request"), 1);
     assert_eq!(
-        object_schema_count(&connection, "ansi.model_request", "ansi.model_request.v2"),
+        object_schema_count(&connection, "ansi.model_request", "ansi.model_request.v3"),
         1
     );
     assert_eq!(object_kind_count(&connection, "ansi.model_attempt"), 3);
     assert_eq!(object_kind_count(&connection, "ansi.model_failure"), 3);
+    assert_eq!(
+        object_schema_count(&connection, "ansi.model_attempt", "ansi.model_attempt.v2"),
+        3
+    );
     assert_eq!(object_link_count(&connection, "ansi.model_attempt"), 6);
     assert_eq!(
         object_links_to_kind_count(&connection, "ansi.model_attempt", "ansi.model_request"),
@@ -1249,6 +1518,11 @@ fn sqlite_session_store_records_attempt_failure_derivations() {
         3
     );
     assert_eq!(
+        derivation_outputs_of_kind_count(&connection, "ModelFailure:v1", "ansi.model_failure"),
+        3
+    );
+    assert_eq!(attempts_with_exactly_one_model_outcome(&connection), 3);
+    assert_eq!(
         derivation_producer_count(&connection, "ModelResponse:v1"),
         0
     );
@@ -1261,6 +1535,14 @@ fn sqlite_session_store_records_attempt_failure_derivations() {
         object_kind_count(&connection, "ansi.provider_request_payload"),
         0
     );
+    assert_eq!(object_kind_count(&connection, "ansi.coding_trace_event"), 0);
+    assert_eq!(object_kind_count(&connection, "ansi.turn_trace"), 0);
+    for (failure, _links) in object_manifests(&connection, "ansi.model_failure") {
+        assert_eq!(
+            failure.get("retryable"),
+            Some(&serde_json::Value::Bool(true))
+        );
+    }
 }
 
 #[test]
@@ -1306,7 +1588,7 @@ fn sqlite_session_store_rejects_the_previous_format() {
     let connection = Connection::open(&store).unwrap();
     connection
         .execute(
-            "UPDATE settings SET value = '3' WHERE key = 'ansi.session_store.version'",
+            "UPDATE settings SET value = '4' WHERE key = 'ansi.session_store.version'",
             [],
         )
         .unwrap();
@@ -1320,7 +1602,7 @@ fn sqlite_session_store_rejects_the_previous_format() {
     assert!(
         error
             .to_string()
-            .contains("unsupported SQLite session-store version 3; expected 4")
+            .contains("unsupported SQLite session-store version 4; expected 5")
     );
 }
 
@@ -1356,10 +1638,88 @@ fn sqlite_session_store_records_exact_action_provenance() {
     drop(backend);
 
     let connection = Connection::open(store).unwrap();
-    let lowering = derivation_producer_count(&connection, "ToolLowering:v1");
-    let observations = derivation_producer_count(&connection, "WorldObservation:v1");
-    assert_eq!(lowering, 1);
-    assert_eq!(observations, 2);
+    assert_exact_derivation_edges(
+        &connection,
+        "ModelResponse:v1",
+        "ansi.conversation_message",
+        "ansi.model_attempt",
+        2,
+    );
+    assert_exact_derivation_edges(
+        &connection,
+        "ToolCallProjection:v1",
+        "ansi.tool_call",
+        "ansi.conversation_message",
+        1,
+    );
+    assert_exact_derivation_edges(
+        &connection,
+        "ToolResultProjection:v1",
+        "ansi.conversation_message",
+        "ansi.tool_call",
+        1,
+    );
+    assert_exact_derivation_edges(
+        &connection,
+        "ToolLowering:v1",
+        "ansi.action",
+        "ansi.tool_call",
+        1,
+    );
+    assert_exact_derivation_edges(
+        &connection,
+        "WorldObservation:v1",
+        "ansi.observation",
+        "ansi.action",
+        2,
+    );
+    let executions = object_manifests(&connection, "ansi.action_execution");
+    let [(execution, links)] = executions.as_slice() else {
+        panic!("one lowered action should produce one action execution");
+    };
+    let Some(attempt_id) = execution
+        .get("attempt_id")
+        .and_then(serde_json::Value::as_str)
+    else {
+        panic!("an action execution should identify its model attempt");
+    };
+    let attempts = object_manifests(&connection, "ansi.model_attempt");
+    let mut has_attempt = false;
+    for (attempt, _links) in &attempts {
+        if attempt.get("id").and_then(serde_json::Value::as_str) == Some(attempt_id) {
+            has_attempt = true;
+            break;
+        }
+    }
+    assert!(has_attempt);
+    assert_eq!(
+        execution
+            .get("tool_call_id")
+            .and_then(serde_json::Value::as_str),
+        Some("call_1")
+    );
+    let calls = object_manifests(&connection, "ansi.tool_call");
+    let mut has_call = false;
+    for (call, _links) in &calls {
+        if call.get("id").and_then(serde_json::Value::as_str) == Some("call_1") {
+            has_call = true;
+            break;
+        }
+    }
+    assert!(has_call);
+    assert_manifest_link(execution, "action", links);
+    let Some(observations) = execution
+        .get("observations")
+        .and_then(serde_json::Value::as_array)
+    else {
+        panic!("an action execution should identify its observations");
+    };
+    for observation in observations {
+        let Some(observation) = observation.as_str() else {
+            panic!("each action-execution observation should be an object ID");
+        };
+        assert!(contains_link(links, observation));
+    }
     assert_eq!(object_kind_count(&connection, "ansi.effect_event"), 3);
     let checkpoints = connection
         .query_row(
@@ -1568,6 +1928,201 @@ fn derivation_inputs_from_kind_count(
             |row| row.get(0),
         )
         .unwrap()
+}
+
+fn derivation_outputs_of_kind_count(
+    connection: &Connection,
+    producer: &str,
+    output_kind: &str,
+) -> i64 {
+    connection
+        .query_row(
+            "SELECT COUNT(*)
+             FROM derivations
+             JOIN objects ON objects.id = derivations.output_id
+             WHERE derivations.producer = ?1 AND objects.kind = ?2",
+            [producer, output_kind],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn attempts_with_exactly_one_model_outcome(connection: &Connection) -> i64 {
+    connection
+        .query_row(
+            "SELECT COUNT(*)
+             FROM (
+                 SELECT derivation_inputs.input_id
+                 FROM derivations
+                 JOIN derivation_inputs
+                   ON derivation_inputs.derivation_id = derivations.id
+                 JOIN objects ON objects.id = derivation_inputs.input_id
+                 WHERE derivations.producer IN ('ModelResponse:v1', 'ModelFailure:v1')
+                   AND objects.kind = 'ansi.model_attempt'
+                 GROUP BY derivation_inputs.input_id
+                 HAVING COUNT(*) = 1
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn assert_exact_derivation_edges(
+    connection: &Connection,
+    producer: &str,
+    output_kind: &str,
+    input_kind: &str,
+    expected: i64,
+) {
+    assert_eq!(derivation_producer_count(connection, producer), expected);
+    assert_eq!(derivation_input_count(connection, producer), expected);
+    assert_eq!(
+        derivation_outputs_of_kind_count(connection, producer, output_kind),
+        expected
+    );
+    assert_eq!(
+        derivation_inputs_from_kind_count(connection, producer, input_kind),
+        expected
+    );
+}
+
+fn object_manifests(connection: &Connection, kind: &str) -> Vec<(serde_json::Value, Vec<String>)> {
+    let mut statement = connection
+        .prepare("SELECT object_json FROM objects WHERE kind = ?1 ORDER BY id")
+        .unwrap();
+    let rows = statement
+        .query_map([kind], |row| row.get::<_, Vec<u8>>(0))
+        .unwrap();
+    let mut manifests = Vec::new();
+    for row in rows {
+        manifests.push(decode_stored_object(&row.unwrap()));
+    }
+    manifests
+}
+
+fn object_manifest(connection: &Connection, id: &str) -> serde_json::Value {
+    let object = connection
+        .query_row(
+            "SELECT object_json FROM objects WHERE id = ?1",
+            [id],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .unwrap();
+    decode_stored_object(&object).0
+}
+
+fn decode_stored_object(object: &[u8]) -> (serde_json::Value, Vec<String>) {
+    let object: serde_json::Value = serde_json::from_slice(object).unwrap();
+    let Some(links) = object.get("links").and_then(serde_json::Value::as_array) else {
+        panic!("stored object should contain links");
+    };
+    let mut object_links = Vec::new();
+    for link in links {
+        let Some(link) = link.as_str() else {
+            panic!("stored object links should be object IDs");
+        };
+        object_links.push(link.to_owned());
+    }
+    let Some(content) = object
+        .get("data")
+        .and_then(|data| data.get("content"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        panic!("stored object should contain canonical CBOR data");
+    };
+    let content = base64::engine::general_purpose::STANDARD
+        .decode(content)
+        .unwrap();
+    let manifest = ciborium::from_reader(content.as_slice()).unwrap();
+    (manifest, object_links)
+}
+
+fn derivation_manifests(connection: &Connection, producer: &str) -> Vec<serde_json::Value> {
+    let mut statement = connection
+        .prepare("SELECT derivation_json FROM derivations WHERE producer = ?1 ORDER BY id")
+        .unwrap();
+    let rows = statement
+        .query_map([producer], |row| row.get::<_, Vec<u8>>(0))
+        .unwrap();
+    let mut derivations = Vec::new();
+    for row in rows {
+        derivations.push(serde_json::from_slice(&row.unwrap()).unwrap());
+    }
+    derivations
+}
+
+fn session_journal_kinds(connection: &Connection, event_position: usize) -> Vec<String> {
+    let event_position = i64::try_from(event_position).unwrap();
+    let event = connection
+        .query_row(
+            "SELECT objects.object_json
+             FROM object_indexes
+             JOIN objects ON objects.id = object_indexes.object_id
+             WHERE object_indexes.namespace LIKE 'ansi.workspace.%.events'
+               AND object_indexes.position = ?1",
+            [event_position],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .unwrap();
+    let event = decode_stored_object(&event).0;
+    let Some(journal) = event.get("journal").and_then(serde_json::Value::as_array) else {
+        panic!("session event should link its ordered agent journal");
+    };
+    let mut kinds = Vec::new();
+    for id in journal {
+        let Some(id) = id.as_str() else {
+            panic!("journal entries should be object IDs");
+        };
+        let event = object_manifest(connection, id);
+        let Some(kind) = event.get("kind").and_then(serde_json::Value::as_str) else {
+            panic!("agent journal entries should have an event kind");
+        };
+        kinds.push(kind.to_owned());
+    }
+    kinds
+}
+
+fn event_kind_position(kinds: &[String], expected: &str) -> usize {
+    for (position, kind) in kinds.iter().enumerate() {
+        if kind == expected {
+            return position;
+        }
+    }
+    panic!("agent journal has no {expected} event");
+}
+
+fn assert_store_command(workspace: &std::path::Path, store: &std::path::Path, command: &str) {
+    let output = Command::new(env!("CARGO_BIN_EXE_ansi"))
+        .current_dir(workspace)
+        .arg("store")
+        .arg("--session-store")
+        .arg(store)
+        .arg("--json")
+        .arg(command)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "store {command} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn assert_manifest_link(manifest: &serde_json::Value, field: &str, links: &[String]) {
+    let Some(id) = manifest.get(field).and_then(serde_json::Value::as_str) else {
+        panic!("manifest field {field} should be one object ID");
+    };
+    assert!(contains_link(links, id));
+}
+
+fn contains_link(links: &[String], id: &str) -> bool {
+    for link in links {
+        if link == id {
+            return true;
+        }
+    }
+    false
 }
 
 fn object_link_count(connection: &Connection, source_kind: &str) -> i64 {

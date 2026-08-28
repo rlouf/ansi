@@ -46,6 +46,22 @@ pub(super) struct ModelArgs {
     profile: Option<String>,
     #[arg(
         long,
+        value_name = "CHARS",
+        conflicts_with = "max_prompt_tokens",
+        help_heading = "Agent behavior",
+        help = "Trim oversized successful historical read and search results"
+    )]
+    trim_historical_tool_results_over: Option<NonZeroUsize>,
+    #[arg(
+        long,
+        value_name = "TOKENS",
+        conflicts_with = "trim_historical_tool_results_over",
+        help_heading = "Agent behavior",
+        help = "Drop complete oldest exchanges until the estimated prompt fits"
+    )]
+    max_prompt_tokens: Option<NonZeroUsize>,
+    #[arg(
+        long,
         value_name = "ENV",
         help_heading = "Environment and integrations",
         help = "Environment variable containing an OpenAI-compatible token"
@@ -74,14 +90,12 @@ pub(super) enum CliModel {
 impl ConversationModel for CliModel {
     fn prepare_request(
         &self,
-        system_prompt: &str,
-        conversation: &Conversation,
-        tools: &[ModelToolDefinition],
+        prompt: &Prompt,
         mode: ModelRequestMode,
     ) -> Result<ModelRequest, ModelError> {
         match self {
-            Self::Codex(model) => model.prepare_request(system_prompt, conversation, tools, mode),
-            Self::OpenAi(model) => model.prepare_request(system_prompt, conversation, tools, mode),
+            Self::Codex(model) => model.prepare_request(prompt, mode),
+            Self::OpenAi(model) => model.prepare_request(prompt, mode),
         }
     }
 
@@ -103,6 +117,7 @@ pub(super) struct AgentLaunch {
     config: CliModelConfig,
     constraints: SchemaConstraintMode,
     profile: Option<String>,
+    prompt_transform: PromptTransform,
 }
 
 pub(super) type CliAgent = CodingAgent<CliModel, SessionEnvironment>;
@@ -116,6 +131,8 @@ impl ModelArgs {
             reasoning_effort,
             constraints,
             profile,
+            trim_historical_tool_results_over,
+            max_prompt_tokens,
             bearer_token_env,
         } = self;
         let provider = provider.unwrap_or_else(|| {
@@ -168,10 +185,23 @@ impl ModelArgs {
                 CliModelConfig::OpenAi(config)
             }
         };
+        let prompt_transform = match (trim_historical_tool_results_over, max_prompt_tokens) {
+            (Some(max_content_chars), None) => PromptTransform::StructuralTrim {
+                max_content_chars: max_content_chars.get(),
+            },
+            (None, Some(max_tokens)) => PromptTransform::DropOldest {
+                max_tokens: max_tokens.get(),
+            },
+            (None, None) => PromptTransform::None,
+            (Some(_max_content_chars), Some(_max_tokens)) => {
+                unreachable!("clap rejects conflicting prompt transform options")
+            }
+        };
         Ok(AgentLaunch {
             config,
             constraints: constraints.unwrap_or(SchemaConstraintMode::Baseline),
             profile,
+            prompt_transform,
         })
     }
 }
@@ -200,6 +230,7 @@ impl AgentLaunch {
     }
 
     fn configure_agent(&self, agent: CliAgent) -> CliAgent {
+        let agent = agent.with_prompt_transform(self.prompt_transform);
         match self.constraints {
             SchemaConstraintMode::Baseline => agent.with_compiler(BaselineSchemaCompiler::new()),
             SchemaConstraintMode::Static => agent.with_compiler(StaticSchemaCompiler::new()),

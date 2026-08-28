@@ -43,13 +43,13 @@ use crate::interpreter::{
     InterpreterRequest, RecordedOutput, StepBudget,
 };
 use crate::provider::codex::{ChatGptCodexConfig, ChatGptCodexModel, CodexAuthError};
-use crate::provider::conversation::Conversation;
 use crate::provider::model::{
     BearerToken, CancellationToken, ConversationModel, ModelConfigError, ModelError,
-    ModelEventSink, ModelGeneration, ModelRequest, ModelRequestMode, ModelToolDefinition,
-    OpenAiChatCompletionsConfig, OpenAiChatCompletionsModel, ReasoningEffort,
+    ModelEventSink, ModelGeneration, ModelRequest, ModelRequestMode, OpenAiChatCompletionsConfig,
+    OpenAiChatCompletionsModel, ReasoningEffort,
 };
 use crate::runtime::agent::{CodingAgent, CodingAgentError};
+use crate::runtime::context::{Prompt, PromptTransform};
 use crate::runtime::harness::{Harness, HarnessError, HarnessSession, SessionEnvironment};
 use crate::runtime::session::SessionEvent;
 use crate::runtime::trajectory::ModelAttempt;

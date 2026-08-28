@@ -5,10 +5,11 @@ use std::path::Path;
 use ansi::Harness;
 use ansi::provider::conversation::{AssistantMessage, ConversationMessage, ToolCall};
 use ansi::provider::model::{
-    CancellationToken, ConversationModel, ConversationModelOutput, ModelError, ModelEventSink,
-    ModelGeneration, ModelRequest,
+    CancellationToken, ConversationModel, ModelError, ModelEventSink, ModelGeneration, ModelOutput,
+    ModelRequest, ModelRequestMetadata, ModelRequestMode,
 };
-use ansi::runtime::agent::CodingStepOutcome;
+use ansi::runtime::agent::{CodingStepOutcome, PromptPreview};
+use ansi::runtime::context::Prompt;
 use ansi::skill::{SkillDiscoveryPolicy, SkillSelector, discover_skills, read_skill_resource};
 use ansi::surface::profile::ModelProfile;
 use ansi::world::filesystem::FilesystemProvider;
@@ -29,6 +30,22 @@ impl RecordingModel {
 }
 
 impl ConversationModel for RecordingModel {
+    fn prepare_request(
+        &self,
+        prompt: &Prompt,
+        mode: ModelRequestMode,
+    ) -> Result<ModelRequest, ModelError> {
+        let metadata =
+            ModelRequestMetadata::new("recording", "test", serde_json::json!({"mode": mode}));
+        let payload = serde_json::json!({
+            "system_prompt": prompt.system_prompt(),
+            "conversation": prompt.conversation(),
+            "tools": prompt.tools(),
+            "mode": mode,
+        });
+        Ok(ModelRequest::new(metadata, mode, prompt.clone(), payload))
+    }
+
     fn generate<'a>(
         &'a mut self,
         request: &'a ModelRequest,
@@ -42,7 +59,7 @@ impl ConversationModel for RecordingModel {
                     message: "script exhausted".to_owned(),
                 });
             };
-            Ok(ConversationModelOutput {
+            Ok(ModelOutput {
                 message,
                 usage: None,
                 timing: None,
@@ -80,12 +97,25 @@ fn call(id: &str, name: &str, arguments: serde_json::Value) -> ToolCall {
 }
 
 fn has_tool(request: &ModelRequest, name: &str) -> bool {
-    for definition in request.tools() {
+    for definition in request.prompt().tools() {
         if definition.name() == name {
             return true;
         }
     }
     false
+}
+
+fn tool_names(prompt: &Prompt) -> Vec<String> {
+    let mut names = Vec::new();
+    for definition in prompt.tools() {
+        names.push(definition.name().to_owned());
+    }
+    names
+}
+
+fn appears_once(value: &str, needle: &str) -> bool {
+    let first = value.find(needle);
+    first.is_some() && first == value.rfind(needle)
 }
 
 #[test]
@@ -104,9 +134,14 @@ fn inactive_skill_exposes_catalog_enum_without_body() {
         panic!("expected a finished step");
     };
     let request = &agent.model().requests[0];
-    assert!(!request.system_prompt().contains("SECRET REVIEW BODY"));
+    assert!(
+        !request
+            .prompt()
+            .system_prompt()
+            .contains("SECRET REVIEW BODY")
+    );
     let mut activation = None;
-    for definition in request.tools() {
+    for definition in request.prompt().tools() {
         if definition.name() == "activate_skill" {
             activation = Some(definition);
         }
@@ -138,9 +173,16 @@ fn explicit_mention_activates_before_first_request_without_rewriting_user_text()
     agent.step().expect("step");
 
     let request = &agent.model().requests[0];
-    assert!(request.system_prompt().contains("SECRET REVIEW BODY"));
+    assert!(
+        request
+            .prompt()
+            .system_prompt()
+            .contains("SECRET REVIEW BODY")
+    );
     assert!(has_tool(request, "read_skill_resource"));
-    let Some(ConversationMessage::User(message)) = request.conversation().messages().last() else {
+    let Some(ConversationMessage::User(message)) =
+        request.prompt().conversation().messages().last()
+    else {
         panic!("exact user message must be present");
     };
     assert_eq!(message.content(), "$review inspect this");
@@ -179,11 +221,13 @@ fn model_activation_changes_the_next_request_without_external_effects() {
 
     assert!(
         !agent.model().requests[0]
+            .prompt()
             .system_prompt()
             .contains("SECRET REVIEW BODY")
     );
     assert!(
         agent.model().requests[1]
+            .prompt()
             .system_prompt()
             .contains("SECRET REVIEW BODY")
     );
@@ -209,7 +253,12 @@ fn none_selector_omits_all_runtime_skill_behavior() {
 
     agent.step().expect("step");
     let request = &agent.model().requests[0];
-    assert!(!request.system_prompt().contains("SECRET REVIEW BODY"));
+    assert!(
+        !request
+            .prompt()
+            .system_prompt()
+            .contains("SECRET REVIEW BODY")
+    );
     assert!(!has_tool(request, "activate_skill"));
 }
 
@@ -254,15 +303,62 @@ fn resource_reads_are_contained_and_protected_in_later_requests() {
     let CodingStepOutcome::Continue { .. } = agent.step().expect("resource step") else {
         panic!("expected resource read to continue");
     };
+    let knowledge = agent.knowledge().clone();
+    let conversation = agent.conversation().clone();
+    let model_conversation = agent.model_conversation().clone();
+    let events = agent.session_events().to_vec();
+    let state = agent.state();
+    let active_skills = agent.active_skills().to_vec();
+    let resource_reads = agent.skill_resource_reads().to_vec();
+    let preview: PromptPreview = agent.preview_prompt().expect("preview");
+    let repeated: PromptPreview = agent.preview_prompt().expect("repeated preview");
+
+    assert_eq!(preview, repeated);
+    assert_eq!(agent.knowledge(), &knowledge);
+    assert_eq!(agent.conversation(), &conversation);
+    assert_eq!(agent.model_conversation(), &model_conversation);
+    assert_eq!(agent.session_events(), events.as_slice());
+    assert_eq!(agent.state(), state);
+    assert_eq!(agent.active_skills(), active_skills.as_slice());
+    assert_eq!(agent.skill_resource_reads(), resource_reads.as_slice());
+
     let CodingStepOutcome::Finished { .. } = agent.step().expect("terminal step") else {
         panic!("expected terminal response");
     };
 
+    let activation_prompt = agent.model().requests[1].prompt();
+    let resource_prompt = agent.model().requests[2].prompt();
+    assert_eq!(preview.prompt(), resource_prompt);
+    assert_eq!(
+        tool_names(activation_prompt),
+        [
+            "read",
+            "bash",
+            "edit",
+            "write",
+            "activate_skill",
+            "read_skill_resource",
+        ]
+        .map(String::from)
+    );
+    assert_eq!(tool_names(resource_prompt), tool_names(activation_prompt));
+    assert!(appears_once(
+        activation_prompt.system_prompt(),
+        "SECRET REVIEW BODY"
+    ));
     assert!(
-        agent.model().requests[2]
+        !activation_prompt
             .system_prompt()
             .contains("RESOURCE CONTENT")
     );
+    assert!(appears_once(
+        resource_prompt.system_prompt(),
+        "SECRET REVIEW BODY"
+    ));
+    assert!(appears_once(
+        resource_prompt.system_prompt(),
+        "RESOURCE CONTENT"
+    ));
     assert_eq!(
         agent.skill_resource_reads()[0].contents,
         "RESOURCE CONTENT\n"
@@ -323,10 +419,15 @@ fn replay_keeps_the_activated_manifest_after_disk_changes() {
     replayed
         .apply_session_events(&events)
         .expect("replay events");
-    let preview = replayed.preview_model_request().expect("preview");
+    let preview: PromptPreview = replayed.preview_prompt().expect("preview");
 
-    assert!(preview.system_prompt().contains("SECRET REVIEW BODY"));
-    assert!(!preview.system_prompt().contains("NEW BODY"));
+    assert!(
+        preview
+            .prompt()
+            .system_prompt()
+            .contains("SECRET REVIEW BODY")
+    );
+    assert!(!preview.prompt().system_prompt().contains("NEW BODY"));
 }
 
 #[test]

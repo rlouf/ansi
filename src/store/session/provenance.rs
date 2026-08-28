@@ -8,23 +8,33 @@ pub(super) fn put_model_attempt(
         transaction,
         "ansi.system_prompt",
         "ansi.system_prompt.v1",
-        &attempt.request.system_prompt(),
+        &attempt.request.prompt().system_prompt(),
         Vec::new(),
     )?;
-    let conversation = put_conversation_prefix(transaction, attempt.request.conversation())?;
+    let conversation =
+        put_conversation_prefix(transaction, attempt.request.prompt().conversation())?;
     let tools = put_values(
         transaction,
-        attempt.request.tools(),
+        attempt.request.prompt().tools(),
         "ansi.model_tool_definition",
         "ansi.model_tool_definition.v1",
     )?;
+    let request_manifest = ModelRequestManifest {
+        metadata: attempt.request.metadata().clone(),
+        mode: attempt.request.mode(),
+        system_prompt: system.clone(),
+        conversation: conversation.clone(),
+        tools: tools.clone(),
+        payload: attempt.request.payload().clone(),
+        payload_hash: attempt.request.payload_hash().to_owned(),
+    };
     let mut request_links = vec![system, conversation];
     request_links.extend(tools);
     let request = put_typed(
         transaction,
         "ansi.model_request",
-        "ansi.model_request.v2",
-        &attempt.request,
+        MODEL_REQUEST_SCHEMA,
+        &request_manifest,
         request_links,
     )?;
     let action_domain = put_typed(
@@ -34,11 +44,21 @@ pub(super) fn put_model_attempt(
         &attempt.action_domain,
         Vec::new(),
     )?;
+    let manifest = ModelAttemptManifest {
+        id: attempt.id().clone(),
+        turn: attempt.turn,
+        number: attempt.number,
+        action_domain: action_domain.clone(),
+        schema_mode: attempt.schema_mode,
+        skill_catalog_digest: attempt.skill_catalog_digest.clone(),
+        active_skill_digests: attempt.active_skill_digests.clone(),
+        request: request.clone(),
+    };
     put_typed(
         transaction,
         "ansi.model_attempt",
-        "ansi.model_attempt.v1",
-        attempt,
+        MODEL_ATTEMPT_SCHEMA,
+        &manifest,
         vec![request, action_domain],
     )
 }
@@ -49,13 +69,29 @@ pub(super) fn put_context_transform(
 ) -> Result<ObjectId, SessionError> {
     let source = put_conversation_prefix(transaction, transform.source())?;
     let replacement = put_conversation_prefix(transaction, transform.replacement())?;
-    put_typed(
+    let manifest = ContextTransformManifest {
+        id: transform.id().clone(),
+        producer: transform.producer().to_owned(),
+        version: transform.version().to_owned(),
+        parameters: transform.parameters().clone(),
+        source: source.clone(),
+        replacement: replacement.clone(),
+    };
+    let id = put_typed(
         transaction,
         "ansi.context_transform",
-        "ansi.context_transform.v1",
-        transform,
-        vec![source, replacement],
-    )
+        CONTEXT_TRANSFORM_SCHEMA,
+        &manifest,
+        vec![source.clone(), replacement.clone()],
+    )?;
+    put_derivation(
+        transaction,
+        &format!("{}:{}", transform.producer(), transform.version()),
+        replacement,
+        vec![source],
+        transform.parameters(),
+    )?;
+    Ok(id)
 }
 
 pub(super) fn put_conversation_prefix(
@@ -68,11 +104,15 @@ pub(super) fn put_conversation_prefix(
         "ansi.conversation_message",
         "ansi.conversation_message.v1",
     )?;
+    let manifest = ConversationPrefixManifest {
+        cursor: conversation.cursor(),
+        messages: messages.clone(),
+    };
     put_typed(
         transaction,
         "ansi.conversation_prefix",
-        "ansi.conversation_prefix.v1",
-        &conversation.cursor(),
+        CONVERSATION_PREFIX_SCHEMA,
+        &manifest,
         messages,
     )
 }
@@ -81,154 +121,165 @@ pub(super) fn get_model_attempt(
     store: &ContentStore,
     id: &ObjectId,
 ) -> Result<ModelAttempt, SessionError> {
-    get_typed(store, id, "ansi.model_attempt", "ansi.model_attempt.v1")
+    let manifest =
+        get_typed::<ModelAttemptManifest>(store, id, "ansi.model_attempt", MODEL_ATTEMPT_SCHEMA)?;
+    let action_domain = get_action_domain(store, &manifest.action_domain)?;
+    let request = get_model_request(store, &manifest.request)?;
+    let attempt = ModelAttempt::new(
+        manifest.turn,
+        manifest.number,
+        action_domain,
+        manifest.schema_mode,
+        manifest.skill_catalog_digest,
+        manifest.active_skill_digests,
+        request,
+    );
+    if attempt.id() != &manifest.id {
+        return Err(session_error(format!(
+            "model attempt {id} has an invalid attempt identifier"
+        )));
+    }
+    Ok(attempt)
 }
 
-pub(super) fn put_turn(
-    transaction: &StoreTransaction<'_>,
-    trace: &TurnTrace,
-) -> Result<TurnArtifacts, SessionError> {
-    let action_domain = put_typed(
-        transaction,
-        "ansi.action_domain",
-        "ansi.action_domain.v1",
-        &trace.action_domain,
-        Vec::new(),
+fn get_model_request(store: &ContentStore, id: &ObjectId) -> Result<ModelRequest, SessionError> {
+    let manifest =
+        get_typed::<ModelRequestManifest>(store, id, "ansi.model_request", MODEL_REQUEST_SCHEMA)?;
+    let system_prompt = get_typed::<String>(
+        store,
+        &manifest.system_prompt,
+        "ansi.system_prompt",
+        "ansi.system_prompt.v1",
     )?;
-    let surface = put_values(
-        transaction,
-        &trace.surface,
+    let conversation = get_conversation_prefix(store, &manifest.conversation)?;
+    let tools = get_values::<ModelToolDefinition>(
+        store,
+        &manifest.tools,
         "ansi.model_tool_definition",
         "ansi.model_tool_definition.v1",
     )?;
-    let actions = put_values(transaction, &trace.actions, "ansi.action", "ansi.action.v1")?;
+    let prompt = crate::runtime::context::Prompt::new(system_prompt, conversation, tools);
+    let request = ModelRequest::new(manifest.metadata, manifest.mode, prompt, manifest.payload);
+    if request.payload_hash() != manifest.payload_hash {
+        return Err(session_error(format!(
+            "model request {id} has an invalid payload hash"
+        )));
+    }
+    Ok(request)
+}
+
+fn get_conversation_prefix(
+    store: &ContentStore,
+    id: &ObjectId,
+) -> Result<Conversation, SessionError> {
+    let manifest = get_typed::<ConversationPrefixManifest>(
+        store,
+        id,
+        "ansi.conversation_prefix",
+        CONVERSATION_PREFIX_SCHEMA,
+    )?;
+    let messages = get_values::<ConversationMessage>(
+        store,
+        &manifest.messages,
+        "ansi.conversation_message",
+        "ansi.conversation_message.v1",
+    )?;
+    let conversation = Conversation::from_messages(messages)
+        .map_err(|error| session_error(format!("invalid conversation prefix {id}: {error}")))?;
+    if conversation.cursor() != manifest.cursor {
+        return Err(session_error(format!(
+            "conversation prefix {id} has an invalid cursor"
+        )));
+    }
+    Ok(conversation)
+}
+
+pub(super) fn get_context_transform(
+    store: &ContentStore,
+    id: &ObjectId,
+) -> Result<ContextTransform, SessionError> {
+    let manifest = get_typed::<ContextTransformManifest>(
+        store,
+        id,
+        "ansi.context_transform",
+        CONTEXT_TRANSFORM_SCHEMA,
+    )?;
+    let transform = ContextTransform::with_parameters(
+        manifest.producer,
+        manifest.version,
+        manifest.parameters,
+        get_conversation_prefix(store, &manifest.source)?,
+        get_conversation_prefix(store, &manifest.replacement)?,
+    );
+    if transform.id() != &manifest.id {
+        return Err(session_error(format!(
+            "context transform {id} has an invalid transform identifier"
+        )));
+    }
+    Ok(transform)
+}
+
+pub(super) fn put_action_execution(
+    transaction: &StoreTransaction<'_>,
+    execution: &ActionExecution,
+) -> Result<(ObjectId, ExecutionArtifacts), SessionError> {
+    let action = put_typed(
+        transaction,
+        "ansi.action",
+        "ansi.action.v1",
+        &execution.action,
+        Vec::new(),
+    )?;
     let observations = put_values(
         transaction,
-        &trace.observations,
+        &execution.observations,
         "ansi.observation",
         "ansi.observation.v1",
     )?;
-    let mut executions = Vec::new();
-    let mut execution_ids = Vec::new();
-    for execution in &trace.executions {
-        let action = put_typed(
-            transaction,
-            "ansi.action",
-            "ansi.action.v1",
-            &execution.action,
-            Vec::new(),
-        )?;
-        let execution_observations = put_values(
-            transaction,
-            &execution.observations,
-            "ansi.observation",
-            "ansi.observation.v1",
-        )?;
-        let manifest = ExecutionManifest {
-            tool_call_id: execution.tool_call_id.clone(),
-            action: action.clone(),
-            observations: execution_observations.clone(),
-        };
-        let mut execution_links = vec![action.clone()];
-        execution_links.extend(execution_observations.iter().cloned());
-        execution_ids.push(put_typed(
-            transaction,
-            "ansi.action_execution",
-            "ansi.action_execution.v1",
-            &manifest,
-            execution_links,
-        )?);
-        executions.push(ExecutionArtifacts {
-            tool_call_id: execution.tool_call_id.clone(),
-            action,
-            observations: execution_observations,
-        });
-    }
-    let manifest = TurnManifest {
-        turn: trace.turn,
-        attempt_id: trace.attempt_id.clone(),
-        conversation: trace.conversation.clone(),
-        workspace_revision: trace.workspace_revision.clone(),
-        action_domain: action_domain.clone(),
-        surface: surface.clone(),
-        schema_mode: trace.schema_mode,
-        request_metadata: trace.request_metadata.clone(),
-        assistant_message_index: trace.assistant_message_index,
-        actions: actions.clone(),
+    let manifest = ActionExecutionManifest {
+        attempt_id: execution.attempt_id.clone(),
+        tool_call_id: execution.tool_call_id.clone(),
+        action: action.clone(),
         observations: observations.clone(),
-        executions: execution_ids.clone(),
-        usage: trace.usage.clone(),
-        timing: trace.timing.clone(),
     };
-    let mut links = vec![action_domain.clone()];
-    links.extend(surface.iter().cloned());
-    links.extend(actions.iter().cloned());
+    let mut links = vec![action.clone()];
     links.extend(observations.iter().cloned());
-    links.extend(execution_ids);
     let id = put_typed(
         transaction,
-        "ansi.turn_trace",
-        "ansi.turn_trace.v2",
+        "ansi.action_execution",
+        ACTION_EXECUTION_SCHEMA,
         &manifest,
         links,
     )?;
-    Ok(TurnArtifacts {
-        trace: trace.clone(),
-        id,
-        executions,
-    })
+    let artifacts = ExecutionArtifacts {
+        attempt_id: execution.attempt_id.clone(),
+        tool_call_id: execution.tool_call_id.clone(),
+        action,
+        observations,
+    };
+    Ok((id, artifacts))
 }
 
-pub(super) fn get_turn(store: &ContentStore, id: &ObjectId) -> Result<TurnTrace, SessionError> {
-    let manifest = get_typed::<TurnManifest>(store, id, "ansi.turn_trace", "ansi.turn_trace.v2")?;
-    let action_domain = get_action_domain(store, &manifest.action_domain)?;
-    let surface = get_values::<ModelToolDefinition>(
+pub(super) fn get_action_execution(
+    store: &ContentStore,
+    id: &ObjectId,
+) -> Result<ActionExecution, SessionError> {
+    let manifest = get_typed::<ActionExecutionManifest>(
         store,
-        &manifest.surface,
-        "ansi.model_tool_definition",
-        "ansi.model_tool_definition.v1",
+        id,
+        "ansi.action_execution",
+        ACTION_EXECUTION_SCHEMA,
     )?;
-    let actions = get_values(store, &manifest.actions, "ansi.action", "ansi.action.v1")?;
-    let observations = get_values(
-        store,
-        &manifest.observations,
-        "ansi.observation",
-        "ansi.observation.v1",
-    )?;
-    let mut executions = Vec::new();
-    for execution in &manifest.executions {
-        let execution = get_typed::<ExecutionManifest>(
-            store,
-            execution,
-            "ansi.action_execution",
-            "ansi.action_execution.v1",
-        )?;
-        executions.push(crate::runtime::trajectory::ActionExecutionTrace {
-            tool_call_id: execution.tool_call_id,
-            action: get_typed(store, &execution.action, "ansi.action", "ansi.action.v1")?,
-            observations: get_values(
-                store,
-                &execution.observations,
-                "ansi.observation",
-                "ansi.observation.v1",
-            )?,
-        });
-    }
-    Ok(TurnTrace {
-        turn: manifest.turn,
+    Ok(ActionExecution {
         attempt_id: manifest.attempt_id,
-        conversation: manifest.conversation,
-        workspace_revision: manifest.workspace_revision,
-        action_domain,
-        surface,
-        schema_mode: manifest.schema_mode,
-        request_metadata: manifest.request_metadata,
-        assistant_message_index: manifest.assistant_message_index,
-        actions,
-        observations,
-        executions,
-        usage: manifest.usage,
-        timing: manifest.timing,
+        tool_call_id: manifest.tool_call_id,
+        action: get_typed(store, &manifest.action, "ansi.action", "ansi.action.v1")?,
+        observations: get_values(
+            store,
+            &manifest.observations,
+            "ansi.observation",
+            "ansi.observation.v1",
+        )?,
     })
 }
 
@@ -353,35 +404,31 @@ pub(super) fn get_user_actions(
 
 pub(super) fn put_model_response_provenance(
     transaction: &StoreTransaction<'_>,
-    conversation: &[ObjectId],
-    turn: &TurnArtifacts,
+    response: &ModelResponseArtifacts,
     attempt: &ObjectId,
-) -> Result<(), SessionError> {
-    let attempt_value = get_typed_from_transaction::<ModelAttempt>(
+) -> Result<BTreeMap<String, ToolCallArtifacts>, SessionError> {
+    let attempt_manifest = get_typed_from_transaction::<ModelAttemptManifest>(
         transaction,
         attempt,
         "ansi.model_attempt",
-        "ansi.model_attempt.v1",
+        MODEL_ATTEMPT_SCHEMA,
     )?;
-    if attempt_value.request.conversation().cursor() != turn.trace.conversation {
+    if attempt_manifest.id != response.attempt_id {
         return Err(session_error(
-            "completed turn conversation does not match its model attempt",
+            "model response does not match its prepared attempt",
         ));
     }
-    let Some(response) = conversation.get(turn.trace.assistant_message_index) else {
-        return Err(session_error("turn response index exceeds session history"));
-    };
     put_derivation(
         transaction,
         "ModelResponse:v1",
-        response.clone(),
+        response.message.clone(),
         vec![attempt.clone()],
         &json!({
-            "usage": turn.trace.usage,
-            "timing": turn.trace.timing,
+            "usage": response.usage,
+            "timing": response.timing,
         }),
     )?;
-    put_tool_provenance(transaction, conversation, turn, response)
+    put_tool_call_provenance(transaction, &response.message)
 }
 
 pub(super) fn put_model_failure_provenance(
@@ -389,6 +436,23 @@ pub(super) fn put_model_failure_provenance(
     failure: &ObjectId,
     attempt: &ObjectId,
 ) -> Result<(), SessionError> {
+    let failure_value = get_typed_from_transaction::<ModelFailure>(
+        transaction,
+        failure,
+        "ansi.model_failure",
+        "ansi.model_failure.v1",
+    )?;
+    let attempt_manifest = get_typed_from_transaction::<ModelAttemptManifest>(
+        transaction,
+        attempt,
+        "ansi.model_attempt",
+        MODEL_ATTEMPT_SCHEMA,
+    )?;
+    if attempt_manifest.id != failure_value.attempt_id {
+        return Err(session_error(
+            "model failure does not match its prepared attempt",
+        ));
+    }
     put_derivation(
         transaction,
         "ModelFailure:v1",
@@ -398,12 +462,63 @@ pub(super) fn put_model_failure_provenance(
     )
 }
 
-pub(super) fn put_tool_provenance(
+pub(super) fn put_tool_result_provenance(
     transaction: &StoreTransaction<'_>,
-    conversation: &[ObjectId],
-    turn: &TurnArtifacts,
-    response: &ObjectId,
+    result: &ObjectId,
+    call: &ToolCallArtifacts,
 ) -> Result<(), SessionError> {
+    put_derivation(
+        transaction,
+        "ToolResultProjection:v1",
+        result.clone(),
+        vec![call.id.clone()],
+        &json!({"position": call.position}),
+    )
+}
+
+pub(super) fn put_action_execution_provenance(
+    transaction: &StoreTransaction<'_>,
+    execution: &ExecutionArtifacts,
+    attempt: &ObjectId,
+    call: &ToolCallArtifacts,
+) -> Result<(), SessionError> {
+    let attempt_manifest = get_typed_from_transaction::<ModelAttemptManifest>(
+        transaction,
+        attempt,
+        "ansi.model_attempt",
+        MODEL_ATTEMPT_SCHEMA,
+    )?;
+    if attempt_manifest.id != execution.attempt_id {
+        return Err(session_error(
+            "action execution does not match its prepared attempt",
+        ));
+    }
+    put_derivation(
+        transaction,
+        "ToolLowering:v1",
+        execution.action.clone(),
+        vec![call.id.clone()],
+        &json!({"tool_call_id": execution.tool_call_id}),
+    )?;
+    for observation in &execution.observations {
+        put_derivation(
+            transaction,
+            "WorldObservation:v1",
+            observation.clone(),
+            vec![execution.action.clone()],
+            &json!({
+                "tool_call_id": execution.tool_call_id,
+                "turn": attempt_manifest.turn,
+            }),
+        )?;
+    }
+    Ok(())
+}
+
+fn put_tool_call_provenance(
+    transaction: &StoreTransaction<'_>,
+    response: &ObjectId,
+) -> Result<BTreeMap<String, ToolCallArtifacts>, SessionError> {
     let response_message = get_typed_from_transaction::<ConversationMessage>(
         transaction,
         response,
@@ -415,7 +530,7 @@ pub(super) fn put_tool_provenance(
             "model response object is not an assistant message",
         ));
     };
-    let mut call_ids = BTreeMap::new();
+    let mut calls = BTreeMap::new();
     for (index, call) in assistant.tool_calls().iter().enumerate() {
         let call_id = put_typed(
             transaction,
@@ -431,48 +546,13 @@ pub(super) fn put_tool_provenance(
             vec![response.clone()],
             &json!({"position": index}),
         )?;
-        call_ids.insert(call.id().to_owned(), call_id.clone());
-        let result_index = turn
-            .trace
-            .assistant_message_index
-            .saturating_add(1)
-            .saturating_add(index);
-        if let Some(result) = conversation.get(result_index) {
-            put_derivation(
-                transaction,
-                "ToolResultProjection:v1",
-                result.clone(),
-                vec![call_id],
-                &json!({"position": index}),
-            )?;
-        }
+        calls.insert(
+            call.id().to_owned(),
+            ToolCallArtifacts {
+                id: call_id,
+                position: index,
+            },
+        );
     }
-    for execution in &turn.executions {
-        let Some(call_id) = call_ids.get(&execution.tool_call_id) else {
-            return Err(session_error(format!(
-                "action execution references unknown tool call {}",
-                execution.tool_call_id
-            )));
-        };
-        put_derivation(
-            transaction,
-            "ToolLowering:v1",
-            execution.action.clone(),
-            vec![call_id.clone()],
-            &json!({"tool_call_id": execution.tool_call_id}),
-        )?;
-        for observation in &execution.observations {
-            put_derivation(
-                transaction,
-                "WorldObservation:v1",
-                observation.clone(),
-                vec![execution.action.clone()],
-                &json!({
-                    "tool_call_id": execution.tool_call_id,
-                    "turn": turn.trace.turn,
-                }),
-            )?;
-        }
-    }
-    Ok(())
+    Ok(calls)
 }

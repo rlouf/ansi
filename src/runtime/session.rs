@@ -8,21 +8,26 @@ use crate::semantic::knowledge::KnowledgeState;
 use crate::semantic::observation::Observation;
 use crate::skill::{SkillActivation, SkillCatalogSnapshot, SkillManifest, SkillResourceRead};
 
-use super::agent::{AgentState, CodingTraceEvent, UserActionTrace};
+use super::agent::{AgentState, UserActionTrace};
 use super::context::ContextTransform;
-use super::trajectory::{ModelAttempt, ModelFailure, Trajectory, TurnTrace};
+use super::trajectory::{ActionExecution, ModelAttempt, ModelFailure, ModelResponse};
 
 /// One durable fact in agent-session order.
 ///
 /// Events contain provider-neutral values. Persistence may independently
 /// content-address their payloads, while this vocabulary owns sequencing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum SessionEvent {
     /// Records one exact model attempt before provider dispatch.
     ModelAttemptPrepared(ModelAttempt),
     /// Records a model attempt that did not yield an accepted response.
     ModelAttemptFailed(ModelFailure),
+    /// Accepts one assistant response and appends its message atomically.
+    ModelResponded(ModelResponse),
+    /// Records one semantic action executed for a correlated model tool call.
+    ActionExecuted(ActionExecution),
     /// Records one fact in an external effect lifecycle.
     EffectRecorded(EffectEvent),
     /// Replaces only the model-visible context and retains its exact source.
@@ -31,10 +36,6 @@ pub enum SessionEvent {
     MessageAppended(ConversationMessage),
     /// Applies one authoritative observation to semantic knowledge.
     KnowledgeObserved(Observation),
-    /// Appends one payload-light execution trace event.
-    TraceAppended(CodingTraceEvent),
-    /// Records one completed model turn.
-    TurnRecorded(TurnTrace),
     /// Records one explicit action initiated outside model generation.
     UserActionRecorded(UserActionTrace),
     /// Advances the monotonically increasing model-turn number.
@@ -55,13 +56,13 @@ pub struct SessionProjection {
     conversation: Conversation,
     model_conversation: Conversation,
     knowledge: KnowledgeState,
-    trace: Vec<CodingTraceEvent>,
-    trajectory: Trajectory,
     user_actions: Vec<UserActionTrace>,
     turns: usize,
     state: AgentState,
     attempts: Vec<ModelAttempt>,
     failures: Vec<ModelFailure>,
+    responses: Vec<ModelResponse>,
+    executions: Vec<ActionExecution>,
     effect_events: Vec<EffectEvent>,
     context_transforms: Vec<ContextTransform>,
     skill_catalogs: Vec<SkillCatalogSnapshot>,
@@ -75,8 +76,6 @@ impl SessionProjection {
     pub fn from_parts(
         conversation: Conversation,
         knowledge: KnowledgeState,
-        trace: Vec<CodingTraceEvent>,
-        trajectory: Trajectory,
         user_actions: Vec<UserActionTrace>,
         turns: usize,
         state: AgentState,
@@ -85,13 +84,13 @@ impl SessionProjection {
             model_conversation: conversation.clone(),
             conversation,
             knowledge,
-            trace,
-            trajectory,
             user_actions,
             turns,
             state,
             attempts: Vec::new(),
             failures: Vec::new(),
+            responses: Vec::new(),
+            executions: Vec::new(),
             effect_events: Vec::new(),
             context_transforms: Vec::new(),
             skill_catalogs: Vec::new(),
@@ -151,6 +150,20 @@ impl SessionProjection {
                 self.failures.push(failure.clone());
                 Ok(())
             }
+            SessionEvent::ModelResponded(response) => {
+                let mut conversation = self.conversation.clone();
+                let mut model_conversation = self.model_conversation.clone();
+                conversation.push_assistant(response.message.clone())?;
+                model_conversation.push_assistant(response.message.clone())?;
+                self.conversation = conversation;
+                self.model_conversation = model_conversation;
+                self.responses.push(response.clone());
+                Ok(())
+            }
+            SessionEvent::ActionExecuted(execution) => {
+                self.executions.push(execution.clone());
+                Ok(())
+            }
             SessionEvent::EffectRecorded(event) => {
                 self.effect_events.push(event.clone());
                 Ok(())
@@ -179,14 +192,6 @@ impl SessionProjection {
             }
             SessionEvent::KnowledgeObserved(observation) => {
                 self.knowledge.apply(observation);
-                Ok(())
-            }
-            SessionEvent::TraceAppended(event) => {
-                self.trace.push(event.clone());
-                Ok(())
-            }
-            SessionEvent::TurnRecorded(turn) => {
-                self.trajectory.push(turn.clone());
                 Ok(())
             }
             SessionEvent::UserActionRecorded(action) => {
@@ -222,18 +227,6 @@ impl SessionProjection {
         &self.knowledge
     }
 
-    /// Returns the projected payload-light trace.
-    #[must_use]
-    pub fn trace(&self) -> &[CodingTraceEvent] {
-        &self.trace
-    }
-
-    /// Returns the projected completed-turn trajectory.
-    #[must_use]
-    pub const fn trajectory(&self) -> &Trajectory {
-        &self.trajectory
-    }
-
     /// Returns the projected explicit user actions.
     #[must_use]
     pub fn user_actions(&self) -> &[UserActionTrace] {
@@ -262,6 +255,18 @@ impl SessionProjection {
     #[must_use]
     pub fn failures(&self) -> &[ModelFailure] {
         &self.failures
+    }
+
+    /// Returns accepted model responses in session order.
+    #[must_use]
+    pub fn responses(&self) -> &[ModelResponse] {
+        &self.responses
+    }
+
+    /// Returns lowered model actions in execution order.
+    #[must_use]
+    pub fn executions(&self) -> &[ActionExecution] {
+        &self.executions
     }
 
     /// Returns durable external-effect facts in lifecycle order.
@@ -387,15 +392,13 @@ impl SessionJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::conversation::{AssistantMessage, UserMessage};
+    use crate::provider::conversation::UserMessage;
 
     #[test]
     fn replay_is_a_pure_deterministic_projection() {
         let base = SessionProjection::from_parts(
             Conversation::empty(),
             KnowledgeState::new(),
-            Vec::new(),
-            Trajectory::new(),
             Vec::new(),
             0,
             AgentState::AwaitingUser,
@@ -404,16 +407,13 @@ mod tests {
             SessionEvent::MessageAppended(ConversationMessage::User(UserMessage::new("hello"))),
             SessionEvent::StateChanged(AgentState::Running),
             SessionEvent::TurnStarted(1),
-            SessionEvent::MessageAppended(ConversationMessage::Assistant(AssistantMessage::text(
-                "world",
-            ))),
             SessionEvent::StateChanged(AgentState::AwaitingUser),
         ];
 
         let first = SessionProjection::replay(base.clone(), &events).expect("first replay");
         let second = SessionProjection::replay(base, &events).expect("second replay");
         assert_eq!(first, second);
-        assert_eq!(first.conversation().messages().len(), 2);
+        assert_eq!(first.conversation().messages().len(), 1);
         assert_eq!(first.turns(), 1);
         assert_eq!(first.state(), AgentState::AwaitingUser);
     }

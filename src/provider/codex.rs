@@ -17,10 +17,11 @@ use crate::provider::conversation::{
     AssistantMessage, Conversation, ConversationMessage, ProviderState, ToolCall,
 };
 use crate::provider::model::{
-    CancellationToken, ConversationModel, ConversationModelOutput, ModelConfigError, ModelError,
-    ModelEvent, ModelEventSink, ModelGeneration, ModelRequest, ModelRequestMetadata,
-    ModelRequestMode, ModelTiming, ModelToolDefinition, ModelUsage, ReasoningEffort,
+    CancellationToken, ConversationModel, ModelConfigError, ModelError, ModelEvent, ModelEventSink,
+    ModelGeneration, ModelOutput, ModelRequest, ModelRequestMetadata, ModelRequestMode,
+    ModelTiming, ModelToolDefinition, ModelUsage, ReasoningEffort,
 };
+use crate::runtime::context::Prompt;
 
 const DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api";
 const DEFAULT_MODEL: &str = "gpt-5.6-sol";
@@ -459,7 +460,7 @@ impl ChatGptCodexModel {
         request: &ModelRequest,
         sink: &mut dyn ModelEventSink,
         cancellation: &CancellationToken,
-    ) -> Result<ConversationModelOutput, ModelError> {
+    ) -> Result<ModelOutput, ModelError> {
         let credentials = self
             .credentials
             .load()
@@ -528,9 +529,7 @@ impl fmt::Debug for ChatGptCodexModel {
 impl ConversationModel for ChatGptCodexModel {
     fn prepare_request(
         &self,
-        system_prompt: &str,
-        conversation: &Conversation,
-        tools: &[ModelToolDefinition],
+        prompt: &Prompt,
         mode: ModelRequestMode,
     ) -> Result<ModelRequest, ModelError> {
         let metadata = ModelRequestMetadata::new(
@@ -549,15 +548,12 @@ impl ConversationModel for ChatGptCodexModel {
                 "tool_choice": "auto",
             }),
         );
-        let payload = self.request(system_prompt, conversation, tools)?;
-        Ok(ModelRequest::new(
-            metadata,
-            mode,
-            system_prompt,
-            conversation.clone(),
-            tools.to_vec(),
-            payload,
-        ))
+        let payload = self.request(
+            prompt.system_prompt(),
+            prompt.conversation(),
+            prompt.tools(),
+        )?;
+        Ok(ModelRequest::new(metadata, mode, prompt.clone(), payload))
     }
 
     fn generate<'a>(
@@ -587,7 +583,7 @@ fn read_responses_stream(
     mut reader: impl BufRead,
     sink: &mut dyn ModelEventSink,
     cancellation: &CancellationToken,
-) -> Result<ConversationModelOutput, ModelError> {
+) -> Result<ModelOutput, ModelError> {
     let mut accumulator = ResponsesAccumulator::default();
     let mut data = String::new();
     let mut line = String::new();
@@ -673,9 +669,7 @@ fn apply_responses_event(
     Ok(())
 }
 
-fn finish_responses_stream(
-    accumulator: ResponsesAccumulator,
-) -> Result<ConversationModelOutput, ModelError> {
+fn finish_responses_stream(accumulator: ResponsesAccumulator) -> Result<ModelOutput, ModelError> {
     if !accumulator.completed {
         return Err(ModelError::InvalidResponse {
             message: String::from("Codex Responses stream ended before response.completed"),
@@ -687,7 +681,7 @@ fn finish_responses_stream(
         accumulator.output_items
     };
     let message = assistant_from_response_items(&items)?;
-    Ok(ConversationModelOutput {
+    Ok(ModelOutput {
         message,
         usage: accumulator.usage,
         timing: None,
@@ -1274,10 +1268,11 @@ mod tests {
         let conversation = Conversation::new("hello").unwrap();
         let tool =
             ModelToolDefinition::new("read", "Read a file", serde_json::json!({"type": "object"}));
+        let prompt = Prompt::new("system", conversation, vec![tool]);
 
         let mut events = RecordingEvents::default();
         let request = model
-            .prepare_request("system", &conversation, &[tool], ModelRequestMode::Complete)
+            .prepare_request(&prompt, ModelRequestMode::Complete)
             .unwrap();
         let output = model
             .generate_blocking(&request, &mut events, CancellationToken::new())

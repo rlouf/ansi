@@ -3,10 +3,11 @@ use ansi::capability::builtin::FS_READ;
 use ansi::capability::{Capability, CapabilityId, CapabilityOutcome, SessionContext, ToolContract};
 use ansi::provider::conversation::{AssistantMessage, ToolCall};
 use ansi::provider::model::{
-    CancellationToken, ConversationModel, ConversationModelOutput, ModelEventSink, ModelGeneration,
+    CancellationToken, ConversationModel, ModelEventSink, ModelGeneration, ModelOutput,
     ModelRequest, ModelToolDefinition,
 };
 use ansi::runtime::agent::CodingStepOutcome;
+use ansi::runtime::context::PromptTransform;
 use ansi::runtime::harness::HarnessError;
 use ansi::surface::presentation::StructuredTool;
 use ansi::surface::profile::{ModelProfile, pi};
@@ -123,7 +124,7 @@ impl ConversationModel for SingleCallModel {
         _cancellation: CancellationToken,
     ) -> ModelGeneration<'a> {
         Box::pin(async {
-            Ok(ConversationModelOutput {
+            Ok(ModelOutput {
                 message: AssistantMessage::new("", vec![ToolCall::new("call_1", "count", "{}")]),
                 usage: None,
                 timing: None,
@@ -185,8 +186,9 @@ fn session_environment_is_shared_with_the_bash_description() {
         .collect::<Vec<_>>();
 
     let mut agent = session.into_interactive_agent(SingleCallModel);
-    let preview = agent.preview_model_request().unwrap();
+    let preview = agent.preview_prompt().unwrap();
     let bash = preview
+        .prompt()
         .tools()
         .iter()
         .find(|tool| tool.name() == "bash")
@@ -226,8 +228,9 @@ fn harness_can_disable_environment_discovery() {
     assert!(session.execution_environment().is_none());
 
     let mut agent = session.into_interactive_agent(SingleCallModel);
-    let preview = agent.preview_model_request().unwrap();
+    let preview = agent.preview_prompt().unwrap();
     let bash = preview
+        .prompt()
         .tools()
         .iter()
         .find(|tool| tool.name() == "bash")
@@ -240,6 +243,60 @@ fn harness_can_disable_environment_discovery() {
 }
 
 #[test]
+fn harness_prompt_transform_is_propagated_to_coding_agents() {
+    let transform = PromptTransform::StructuralTrim {
+        max_content_chars: 256,
+    };
+    let workspace = TempDir::new().unwrap();
+    let harness = Harness::builder()
+        .world(FilesystemProvider)
+        .default_profile(ModelProfile::pi())
+        .prompt_transform(transform)
+        .build()
+        .unwrap();
+    let session = harness.session(workspace.path(), None).unwrap();
+    let agent = session.into_interactive_agent(SingleCallModel);
+
+    assert_eq!(agent.prompt_transform(), &transform);
+}
+
+#[test]
+fn coding_agent_prompt_transform_can_be_overridden() {
+    let transform = PromptTransform::DropOldest { max_tokens: 4096 };
+    let workspace = TempDir::new().unwrap();
+    let harness = Harness::builder()
+        .world(FilesystemProvider)
+        .default_profile(ModelProfile::pi())
+        .build()
+        .unwrap();
+    let session = harness.session(workspace.path(), None).unwrap();
+    let agent = session
+        .into_interactive_agent(SingleCallModel)
+        .with_prompt_transform(transform);
+
+    assert_eq!(agent.prompt_transform(), &transform);
+}
+
+#[test]
+fn harness_rejects_zero_prompt_transform_limits() {
+    for transform in [
+        PromptTransform::StructuralTrim {
+            max_content_chars: 0,
+        },
+        PromptTransform::DropOldest { max_tokens: 0 },
+    ] {
+        let result = Harness::builder()
+            .world(FilesystemProvider)
+            .default_profile(ModelProfile::pi())
+            .prompt_transform(transform)
+            .build();
+        let Err(HarnessError::InvalidPromptTransform { .. }) = result else {
+            panic!("a zero prompt-transform limit should be rejected");
+        };
+    }
+}
+
+#[test]
 fn builtin_profiles_present_parallel_web_tools() {
     let harness = Harness::builtin().unwrap();
     let workspace = TempDir::new().unwrap();
@@ -247,10 +304,10 @@ fn builtin_profiles_present_parallel_web_tools() {
     for profile in ["pi", "claude-code", "shell-command"] {
         let session = harness.session(workspace.path(), Some(profile)).unwrap();
         let mut agent = session.into_interactive_agent(SingleCallModel);
-        let preview = agent.preview_model_request().unwrap();
+        let preview = agent.preview_prompt().unwrap();
         let mut search = false;
         let mut fetch = false;
-        for tool in preview.tools() {
+        for tool in preview.prompt().tools() {
             if tool.name() == "search_web" {
                 search = true;
             }

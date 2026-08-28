@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use serde::Deserialize;
 
-use crate::provider::conversation::{ConversationMessage, ToolCall};
+use crate::provider::conversation::{Conversation, ConversationMessage, ToolCall};
 
 use super::*;
 
@@ -110,7 +110,7 @@ impl OpenAiChatCompletionsModel {
         Ok(request)
     }
 
-    fn send(&self, model_request: &ModelRequest) -> Result<ConversationModelOutput, ModelError> {
+    fn send(&self, model_request: &ModelRequest) -> Result<ModelOutput, ModelError> {
         let started = Instant::now();
         let mut request = self
             .agent
@@ -158,7 +158,7 @@ impl OpenAiChatCompletionsModel {
             })?;
         let (message, usage) = one_openai_message(response)?;
         let millis = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-        Ok(ConversationModelOutput {
+        Ok(ModelOutput {
             message,
             usage,
             timing: Some(ModelTiming {
@@ -172,7 +172,7 @@ impl OpenAiChatCompletionsModel {
         model_request: &ModelRequest,
         sink: &mut dyn ModelEventSink,
         cancellation: &CancellationToken,
-    ) -> Result<ConversationModelOutput, ModelError> {
+    ) -> Result<ModelOutput, ModelError> {
         let started = Instant::now();
         let mut request = self
             .agent
@@ -238,9 +238,7 @@ impl fmt::Debug for OpenAiChatCompletionsModel {
 impl ConversationModel for OpenAiChatCompletionsModel {
     fn prepare_request(
         &self,
-        system_prompt: &str,
-        conversation: &Conversation,
-        tools: &[ModelToolDefinition],
+        prompt: &Prompt,
         mode: ModelRequestMode,
     ) -> Result<ModelRequest, ModelError> {
         let metadata = ModelRequestMetadata::new(
@@ -257,19 +255,18 @@ impl ConversationModel for OpenAiChatCompletionsModel {
             }),
         );
         let payload = match mode {
-            ModelRequestMode::Complete => self.request(system_prompt, conversation, tools)?,
-            ModelRequestMode::Streaming => {
-                self.streaming_request(system_prompt, conversation, tools)?
-            }
+            ModelRequestMode::Complete => self.request(
+                prompt.system_prompt(),
+                prompt.conversation(),
+                prompt.tools(),
+            )?,
+            ModelRequestMode::Streaming => self.streaming_request(
+                prompt.system_prompt(),
+                prompt.conversation(),
+                prompt.tools(),
+            )?,
         };
-        Ok(ModelRequest::new(
-            metadata,
-            mode,
-            system_prompt,
-            conversation.clone(),
-            tools.to_vec(),
-            payload,
-        ))
+        Ok(ModelRequest::new(metadata, mode, prompt.clone(), payload))
     }
 
     fn generate<'a>(
@@ -403,7 +400,7 @@ fn read_openai_stream(
     mut reader: impl BufRead,
     sink: &mut dyn ModelEventSink,
     cancellation: &CancellationToken,
-) -> Result<ConversationModelOutput, ModelError> {
+) -> Result<ModelOutput, ModelError> {
     let mut accumulator = OpenAiStreamAccumulator::default();
     let mut data = String::new();
     let mut line = String::new();
@@ -539,9 +536,7 @@ fn apply_openai_stream_event(
     Ok(())
 }
 
-fn finish_openai_stream(
-    accumulator: OpenAiStreamAccumulator,
-) -> Result<ConversationModelOutput, ModelError> {
+fn finish_openai_stream(accumulator: OpenAiStreamAccumulator) -> Result<ModelOutput, ModelError> {
     let mut calls = Vec::with_capacity(accumulator.calls.len());
     for call in accumulator.calls {
         calls.push(OpenAiToolCall {
@@ -577,7 +572,7 @@ fn finish_openai_stream(
         usage: accumulator.usage,
     };
     let (message, usage) = one_openai_message(response)?;
-    Ok(ConversationModelOutput {
+    Ok(ModelOutput {
         message,
         usage,
         timing: None,
@@ -781,11 +776,12 @@ mod tests {
             .with_reasoning_effort(ReasoningEffort::High);
         let model = OpenAiChatCompletionsModel::new(config);
         let conversation = Conversation::new("hello").unwrap();
+        let prompt = Prompt::new("", conversation, Vec::new());
         let complete = model
-            .prepare_request("", &conversation, &[], ModelRequestMode::Complete)
+            .prepare_request(&prompt, ModelRequestMode::Complete)
             .unwrap();
         let streaming = model
-            .prepare_request("", &conversation, &[], ModelRequestMode::Streaming)
+            .prepare_request(&prompt, ModelRequestMode::Streaming)
             .unwrap();
         let complete = complete.metadata();
         let streaming = streaming.metadata();

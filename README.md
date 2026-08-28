@@ -160,7 +160,7 @@ child shell. Open `!` when a sequence needs persistent shell-local state.
 `/help` lists the available commands, and `/help COMMAND` explains one command.
 `/history` and `/show` inspect numbered events, `/output N` displays complete
 captured command output for turn `N`, and `/context` prints the complete next
-provider-request prefix. `/request` shows the latest exact dispatched request,
+provider-neutral prompt. `/request` shows the latest exact dispatched request,
 `/request N` selects a turn, and `/request diff A B` compares request
 components. `/diff` inspects the worktree without consuming a turn, and
 `/fork`, `/sessions`, and `/switch` manage
@@ -224,6 +224,9 @@ domains, tool definitions, actions, observations, and outputs. Each exact model
 request links its system prompt, conversation prefix, and ordered tool
 definitions. A numbered model attempt links that request and its action domain;
 the resulting response or failure is recorded as a derivation from the attempt.
+Context replacements link their source and replacement conversation prefixes
+through an exact producer-owned derivation. The canonical conversation is never
+rewritten.
 The store accepts only the current journal format; it contains conversation and
 capability history and should be protected like other local development state.
 On Unix, ansi restricts the default `$HOME/.ansi` directory to the current user.
@@ -248,7 +251,7 @@ Fixed escaped delimiters and added regression coverage.
 ```
 
 Failed commands, rejected actions, cancellations, and runtime errors remain
-visible. `/show N` replays the complete recorded trace, while `/output N`
+visible. `/show N` replays the complete recorded detail, while `/output N`
 displays exact captured stdout and stderr. Raw non-terminal output and
 `--jsonl` retain their detailed event behavior. Human `!` commands inherit the
 terminal and display their own output live.
@@ -268,6 +271,28 @@ ansi --ephemeral "Fix the failing parser tests." \
 
 Model/tool steps are unlimited by default. For bounded automation, pass
 `--max-steps N` to stop a submission after `N` model/tool cycles.
+
+Long sessions can apply one deterministic prompt policy:
+
+```bash
+# Replace oversized successful historical read/search results with recovery stubs.
+ansi --trim-historical-tool-results-over 12000
+
+# Remove complete oldest exchanges until the deterministic estimate fits.
+ansi --max-prompt-tokens 100000
+```
+
+The options are mutually exclusive and accept only nonzero limits. Structural
+trimming protects tool errors, mutations, shell and extension output, and the
+latest user exchange. Token budgeting uses a stable four-characters-per-token
+estimate and never removes the latest exchange; ansi returns a typed error if
+that protected prompt cannot fit. Previewing with `/context` applies the policy
+without changing the session. A generation that changes context records the
+exact source, replacement, parameters, and producer before its model attempt.
+Embedded callers can also supply an external summary through
+`CodingAgent::compact_context`; it uses the same provenance path. These
+policies reduce model input only: canonical history and its CAS audit data are
+retained.
 
 At session startup, ansi detects the platform and a small catalog of useful
 commands on `PATH`, exposes the typed inventory through the harness session,
@@ -326,10 +351,16 @@ calls to canonical actions, validates them against observed workspace state,
 and records the complete result in the session journal.
 
 ```text
-prompt
+Prompt { system instruction, conversation, ordered tools }
   |
   v
-model <---- profile + current action domain
+ModelRequest <---- provider adapter + request mode
+  |
+  v
+ModelAttempt <---- profile + current action domain
+  | success                  | failure
+  v                          v
+ModelResponse             ModelFailure
   |
   v
 model-visible tool call
@@ -368,10 +399,18 @@ Observation
 
 `KnowledgeState` changes only through `Observation`. It retains current file
 identities, revisions, and read snapshots needed to derive the next
-`ActionDomain`. `Trajectory` is the model-turn projection of the canonical
-REPL event log. It records the exact conversation cursor, workspace revision,
-action domain, compiled model definitions, schema mode, canonical actions,
-typed observations, usage, and timing.
+`ActionDomain`. `Trajectory` is derived on demand from normalized session facts:
+attempts, responses, action executions, observations, and turn boundaries. It
+records the exact conversation cursor, workspace revision, action domain,
+compiled model definitions, schema mode, canonical actions, typed observations,
+usage, and timing without maintaining a second trace-shaped event stream.
+
+`Prompt` is the exact provider-neutral boundary: one system instruction, one
+conversation, and one ordered tool list. The runtime builds it once; provider
+adapters only prepare their `ModelRequest` payload from that value. Embedded
+runtimes can inspect the next value with `CodingAgent::preview_prompt`, select a
+policy with `CodingAgent::with_prompt_transform`, or set the harness default
+with `HarnessBuilder::prompt_transform`.
 
 The agent observes before every model turn and again after actions that may
 cause arbitrary workspace mutation. An action domain is pinned for generation,

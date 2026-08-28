@@ -15,6 +15,7 @@ use crate::provider::conversation::ConversationError;
 use crate::provider::model::ConversationModel;
 use crate::runtime::agent::AgentEnvironment;
 use crate::runtime::agent::CodingAgent;
+use crate::runtime::context::PromptTransform;
 use crate::semantic::action::Action;
 use crate::semantic::observation::{
     ActionRejected, Observation, RejectionReason, WorkspaceObserved,
@@ -92,6 +93,11 @@ pub enum HarnessError {
         /// Stores the colliding model-visible tool name.
         name: String,
     },
+    /// A prompt transformation was configured with a zero limit.
+    InvalidPromptTransform {
+        /// Stores the invalid policy name.
+        policy: &'static str,
+    },
 }
 
 impl fmt::Display for HarnessError {
@@ -144,6 +150,9 @@ impl fmt::Display for HarnessError {
                     "profile already defines runtime skill tool {name}"
                 )
             }
+            Self::InvalidPromptTransform { policy } => {
+                write!(formatter, "{policy} prompt-transform limit must be nonzero")
+            }
         }
     }
 }
@@ -165,7 +174,8 @@ impl Error for HarnessError {
             | Self::ProfileRequired { .. }
             | Self::UnknownProfile { .. }
             | Self::MultipleWorlds
-            | Self::SkillToolCollision { .. } => None,
+            | Self::SkillToolCollision { .. }
+            | Self::InvalidPromptTransform { .. } => None,
         }
     }
 }
@@ -222,6 +232,7 @@ pub struct HarnessBuilder {
     default_profile: Option<String>,
     environment_discovery: bool,
     skill_policy: SkillDiscoveryPolicy,
+    prompt_transform: PromptTransform,
 }
 
 impl HarnessBuilder {
@@ -233,6 +244,7 @@ impl HarnessBuilder {
             default_profile: None,
             environment_discovery: true,
             skill_policy: SkillDiscoveryPolicy::default(),
+            prompt_transform: PromptTransform::None,
         }
     }
 
@@ -300,8 +312,32 @@ impl HarnessBuilder {
         self
     }
 
+    /// Selects the default deterministic context policy for created agents.
+    #[must_use]
+    pub const fn prompt_transform(mut self, transform: PromptTransform) -> Self {
+        self.prompt_transform = transform;
+        self
+    }
+
     /// Validates all tool contracts, profiles, and default semantics.
     pub fn build(self) -> Result<Harness, HarnessError> {
+        match self.prompt_transform {
+            PromptTransform::StructuralTrim {
+                max_content_chars: 0,
+            } => {
+                return Err(HarnessError::InvalidPromptTransform {
+                    policy: "structural-trim",
+                });
+            }
+            PromptTransform::DropOldest { max_tokens: 0 } => {
+                return Err(HarnessError::InvalidPromptTransform {
+                    policy: "drop-oldest",
+                });
+            }
+            PromptTransform::None
+            | PromptTransform::StructuralTrim { .. }
+            | PromptTransform::DropOldest { .. } => {}
+        }
         if self.world_providers.len() > 1 {
             return Err(HarnessError::MultipleWorlds);
         }
@@ -375,6 +411,7 @@ impl HarnessBuilder {
             default_profile,
             environment_discovery: self.environment_discovery,
             skill_policy: self.skill_policy,
+            prompt_transform: self.prompt_transform,
         })
     }
 }
@@ -413,6 +450,7 @@ pub struct Harness {
     default_profile: Option<String>,
     environment_discovery: bool,
     skill_policy: SkillDiscoveryPolicy,
+    prompt_transform: PromptTransform,
 }
 
 impl Harness {
@@ -516,6 +554,7 @@ impl Harness {
             profile,
             surface,
             catalog,
+            prompt_transform: self.prompt_transform,
         })
     }
 
@@ -594,6 +633,7 @@ pub struct HarnessSession {
     profile: ModelProfile,
     surface: ModelSurface,
     catalog: SkillCatalogSnapshot,
+    prompt_transform: PromptTransform,
 }
 
 impl HarnessSession {
@@ -613,7 +653,7 @@ impl HarnessSession {
         M: ConversationModel,
     {
         let root = self.tools.router.root().to_path_buf();
-        CodingAgent::from_session(
+        let agent = CodingAgent::from_session(
             model,
             self.tools,
             task,
@@ -621,7 +661,8 @@ impl HarnessSession {
             self.surface,
             self.catalog,
             &root,
-        )
+        )?;
+        Ok(agent.with_prompt_transform(self.prompt_transform))
     }
 
     /// Creates an agent that is waiting for its first interactive user turn.
@@ -652,6 +693,7 @@ impl HarnessSession {
             self.catalog,
             &root,
         )
+        .with_prompt_transform(self.prompt_transform)
     }
 
     /// Returns the selected authored profile.

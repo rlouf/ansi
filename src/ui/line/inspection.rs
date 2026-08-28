@@ -161,8 +161,8 @@ fn render_skills(skills: &SkillInspection) -> String {
 }
 
 fn render_request(attempt: &ModelAttempt) -> String {
-    let messages = pretty_json(attempt.request.conversation().messages());
-    let tools = pretty_json(attempt.request.tools());
+    let messages = pretty_json(attempt.request.prompt().conversation().messages());
+    let tools = pretty_json(attempt.request.prompt().tools());
     let options = pretty_json(attempt.request.metadata().options());
     let payload = pretty_json(attempt.request.payload());
     format!(
@@ -175,7 +175,7 @@ fn render_request(attempt: &ModelAttempt) -> String {
         attempt.request.mode(),
         attempt.schema_mode,
         attempt.request.payload_hash(),
-        attempt.request.system_prompt(),
+        attempt.request.prompt().system_prompt(),
         messages,
         tools,
         options,
@@ -191,19 +191,19 @@ fn render_request_diff(before: &ModelAttempt, after: &ModelAttempt) -> String {
         after.turn,
         request_component_change(
             "system prompt",
-            before.request.system_prompt(),
-            after.request.system_prompt(),
+            before.request.prompt().system_prompt(),
+            after.request.prompt().system_prompt(),
         ),
         request_component_change(
             "conversation",
-            &pretty_json(before.request.conversation()),
-            &pretty_json(after.request.conversation()),
+            &pretty_json(before.request.prompt().conversation()),
+            &pretty_json(after.request.prompt().conversation()),
         ),
     );
     rendered.push_str(&request_component_change(
         "tool definitions",
-        &pretty_json(before.request.tools()),
-        &pretty_json(after.request.tools()),
+        &pretty_json(before.request.prompt().tools()),
+        &pretty_json(after.request.prompt().tools()),
     ));
     rendered.push('\n');
     rendered.push_str(&request_component_change(
