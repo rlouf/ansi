@@ -191,7 +191,10 @@ impl OpenAiChatCompletionsConfig {
         self
     }
 
-    /// Replaces the complete request deadline.
+    /// Replaces the deadline for name resolution, connection, upload, the wait
+    /// for response headers, and each pause between response-body reads. A
+    /// generation may run longer than this in total as long as the server
+    /// keeps sending.
     #[must_use]
     pub const fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;

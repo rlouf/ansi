@@ -118,7 +118,10 @@ impl ChatGptCodexConfig {
         self
     }
 
-    /// Replaces the complete request deadline.
+    /// Replaces the deadline for name resolution, connection, upload, the wait
+    /// for response headers, and each pause between response-body reads. A
+    /// generation may run longer than this in total as long as the server
+    /// keeps sending.
     #[must_use]
     pub const fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -385,7 +388,11 @@ impl ChatGptCodexModel {
         let http_config = ureq::config::Config::builder()
             .http_status_as_error(false)
             .max_redirects(0)
-            .timeout_global(Some(config.timeout))
+            .timeout_resolve(Some(config.timeout))
+            .timeout_connect(Some(config.timeout))
+            .timeout_send_request(Some(config.timeout))
+            .timeout_send_body(Some(config.timeout))
+            .timeout_recv_body(Some(config.timeout))
             .build();
         let session_id = format!("ansi-{}-{}", std::process::id(), unix_timestamp_millis());
         Self {

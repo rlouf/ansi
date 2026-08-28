@@ -23,7 +23,11 @@ impl OpenAiChatCompletionsModel {
         let http_config = ureq::config::Config::builder()
             .http_status_as_error(false)
             .max_redirects(0)
-            .timeout_global(Some(config.timeout))
+            .timeout_resolve(Some(config.timeout))
+            .timeout_connect(Some(config.timeout))
+            .timeout_send_request(Some(config.timeout))
+            .timeout_send_body(Some(config.timeout))
+            .timeout_recv_body(Some(config.timeout))
             .build();
         Self {
             config,
@@ -924,6 +928,136 @@ mod tests {
             r#"{"command":"pwd"}"#
         );
         assert!(events.events.is_empty());
+    }
+
+    #[test]
+    fn streamed_bodies_are_not_bounded_by_the_phase_timeout() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _address) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4_096];
+            loop {
+                let count = stream.read(&mut chunk).unwrap();
+                assert!(count > 0, "client disconnected before sending its request");
+                request.extend_from_slice(&chunk[..count]);
+                let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let header = std::str::from_utf8(&request[..header_end]).unwrap();
+                let content_length = header
+                    .split("\r\n")
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap();
+                if request.len() >= header_end + 4 + content_length {
+                    break;
+                }
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            let first = serde_json::json!({
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hel"}, "finish_reason": null}]
+            });
+            stream
+                .write_all(format!("data: {first}\n\n").as_bytes())
+                .unwrap();
+            stream.flush().unwrap();
+            for piece in ["l", "o"] {
+                std::thread::sleep(Duration::from_millis(150));
+                let next = serde_json::json!({
+                    "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": null}]
+                });
+                stream
+                    .write_all(format!("data: {next}\n\n").as_bytes())
+                    .unwrap();
+                stream.flush().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            let last = serde_json::json!({
+                "choices": [{"index": 0, "delta": {"content": "!"}, "finish_reason": "stop"}]
+            });
+            stream
+                .write_all(format!("data: {last}\n\ndata: [DONE]\n\n").as_bytes())
+                .unwrap();
+        });
+        let config = OpenAiChatCompletionsConfig::new(endpoint, "model")
+            .unwrap()
+            .with_timeout(Duration::from_millis(300));
+        let mut model = OpenAiChatCompletionsModel::new(config);
+        let prompt = Prompt::new("", Conversation::new("hello").unwrap(), Vec::new());
+        let request = model
+            .prepare_request(&prompt, ModelRequestMode::Streaming)
+            .unwrap();
+
+        let output = model
+            .generate_blocking(
+                &request,
+                &mut RecordingModelEvents::default(),
+                CancellationToken::new(),
+            )
+            .unwrap();
+
+        server.join().unwrap();
+        assert_eq!(output.message.content(), "Hello!");
+    }
+
+    #[test]
+    fn stalled_streams_fail_after_the_idle_timeout() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _address) = listener.accept().unwrap();
+            let mut chunk = [0_u8; 4_096];
+            let _count = stream.read(&mut chunk).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            let first = serde_json::json!({
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hel"}, "finish_reason": null}]
+            });
+            stream
+                .write_all(format!("data: {first}\n\n").as_bytes())
+                .unwrap();
+            stream.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(700));
+        });
+        let config = OpenAiChatCompletionsConfig::new(endpoint, "model")
+            .unwrap()
+            .with_timeout(Duration::from_millis(200));
+        let mut model = OpenAiChatCompletionsModel::new(config);
+        let prompt = Prompt::new("", Conversation::new("hello").unwrap(), Vec::new());
+        let request = model
+            .prepare_request(&prompt, ModelRequestMode::Streaming)
+            .unwrap();
+
+        let error = model
+            .generate_blocking(
+                &request,
+                &mut RecordingModelEvents::default(),
+                CancellationToken::new(),
+            )
+            .unwrap_err();
+
+        server.join().unwrap();
+        let ModelError::Transport { message } = error else {
+            panic!("a stalled stream should be a transport failure: {error:?}");
+        };
+        assert!(message.contains("timeout"), "{message}");
     }
 
     #[test]
