@@ -360,6 +360,49 @@ fn search_is_scoped_typed_and_bounded() {
 }
 
 #[test]
+fn multiline_search_reports_matches_past_the_last_line_without_panicking() {
+    let workspace = TempDir::new().unwrap();
+    fs::write(workspace.path().join("empty.py"), "").unwrap();
+    fs::write(workspace.path().join("one.txt"), "alpha\n").unwrap();
+    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut knowledge = KnowledgeState::new();
+    observe(&mut world, &mut knowledge);
+
+    let search = |world: &mut FilesystemWorld, knowledge: &mut KnowledgeState, pattern: &str| {
+        execute(
+            world,
+            knowledge,
+            Action::Search(Search {
+                pattern: pattern.into(),
+                path: None,
+                glob: None,
+                output: SearchOutput::Content,
+                before: 0,
+                after: 0,
+                case_insensitive: false,
+                file_type: None,
+                head_limit: None,
+                offset: 0,
+                multiline: true,
+            }),
+        )
+    };
+
+    let Observation::SearchCompleted(start) = search(&mut world, &mut knowledge, "^") else {
+        panic!("expected a search observation");
+    };
+    assert_eq!(start.matches.len(), 1);
+    assert_eq!(start.matches[0].excerpt, "alpha");
+
+    let Observation::SearchCompleted(end) = search(&mut world, &mut knowledge, "$") else {
+        panic!("expected a search observation");
+    };
+    assert_eq!(end.matches.len(), 1);
+    assert_eq!(end.matches[0].line, Some(1));
+    assert_eq!(end.matches[0].excerpt, "alpha");
+}
+
+#[test]
 fn bash_does_not_revoke_revision_bound_edits() {
     let workspace = TempDir::new().unwrap();
     let path = workspace.path().join("notes.txt");

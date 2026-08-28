@@ -234,6 +234,31 @@ fn prompt_preserves_exact_system_conversation_and_tool_order() {
 }
 
 #[test]
+fn oversized_read_results_truncate_on_a_character_boundary() {
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(workspace.path().join("wide.txt"), "\u{e9}".repeat(60_000)).unwrap();
+    let mut agent = agent(
+        &workspace,
+        vec![
+            output(AssistantMessage::new(
+                "Reading a wide file.",
+                vec![call("wide_read", "Read", json!({"file_path": "wide.txt"}))],
+            )),
+            output(AssistantMessage::text("Done.")),
+        ],
+    );
+
+    let CodingStepOutcome::Continue { tool_errors, .. } = agent.step().unwrap() else {
+        panic!("the read should continue the turn");
+    };
+
+    assert_eq!(tool_errors, 0);
+    let result = tool_result(agent.conversation(), "wide_read");
+    assert!(result.content().ends_with("[Output truncated]."));
+    assert!(result.content().len() < 100_100);
+}
+
+#[test]
 fn preview_prompt_is_pure_and_matches_the_next_dispatched_prompt() {
     let workspace = TempDir::new().unwrap();
     let mut agent = agent(

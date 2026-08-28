@@ -188,7 +188,7 @@ pub(crate) fn render_observation(
                 for (index, line) in lines[start..end].iter().enumerate() {
                     rendered.push_str(&format!("{:>6}\t{}\n", start + index + 1, line));
                     if rendered.len() >= 100_000 {
-                        rendered.truncate(100_000);
+                        rendered.truncate(rendered.floor_char_boundary(100_000));
                         rendered.push_str("\n[Output truncated].");
                         break;
                     }

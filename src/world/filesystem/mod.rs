@@ -1255,6 +1255,9 @@ fn matching_line_indices(
             .filter_map(|(index, line)| regex.is_match(line).then_some(index))
             .collect();
     }
+    let Some(last_line) = lines.len().checked_sub(1) else {
+        return Vec::new();
+    };
     regex
         .find_iter(content)
         .map(|matched| {
@@ -1262,6 +1265,7 @@ fn matching_line_indices(
                 .bytes()
                 .filter(|byte| *byte == b'\n')
                 .count()
+                .min(last_line)
         })
         .collect::<BTreeSet<_>>()
         .into_iter()
