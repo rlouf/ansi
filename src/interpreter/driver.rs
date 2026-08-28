@@ -526,7 +526,7 @@ where
             InterpreterCommand::Show(number) => self.show(number, emit)?,
             InterpreterCommand::Output(number) => self.output(number, emit)?,
             InterpreterCommand::Context => {
-                let preview = self.agent.preview_model_invocation()?;
+                let preview = self.agent.preview_model_request()?;
                 let inspection = InterpreterInspection::Context(Box::new(ContextInspection {
                     system_prompt: preview.system_prompt().to_owned(),
                     messages: preview.messages().to_vec(),
@@ -564,20 +564,20 @@ where
         turn: Option<u64>,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<(), InterpreterError> {
-        let invocation = match turn {
+        let attempt = match turn {
             Some(turn) => {
                 let mut selected = None;
-                for invocation in self.agent.model_invocations().iter().rev() {
-                    if invocation.turn == turn as usize {
-                        selected = Some(invocation);
+                for attempt in self.agent.model_attempts().iter().rev() {
+                    if attempt.turn == turn as usize {
+                        selected = Some(attempt);
                         break;
                     }
                 }
                 selected
             }
-            None => self.agent.model_invocations().last(),
+            None => self.agent.model_attempts().last(),
         };
-        let Some(invocation) = invocation else {
+        let Some(attempt) = attempt else {
             let message = match turn {
                 Some(turn) => format!("turn {turn} has no model request"),
                 None => "no model request has been sent".to_owned(),
@@ -586,7 +586,7 @@ where
             return Ok(());
         };
         self.emit_inspection(
-            InterpreterInspection::Request(Box::new(invocation.clone())),
+            InterpreterInspection::Request(Box::new(attempt.clone())),
             emit,
         )?;
         Ok(())
@@ -598,23 +598,23 @@ where
         after: u64,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<(), InterpreterError> {
-        let mut before_invocation = None;
-        let mut after_invocation = None;
-        for invocation in self.agent.model_invocations().iter().rev() {
-            if before_invocation.is_none() && invocation.turn == before as usize {
-                before_invocation = Some(invocation);
+        let mut before_attempt = None;
+        let mut after_attempt = None;
+        for attempt in self.agent.model_attempts().iter().rev() {
+            if before_attempt.is_none() && attempt.turn == before as usize {
+                before_attempt = Some(attempt);
             }
-            if after_invocation.is_none() && invocation.turn == after as usize {
-                after_invocation = Some(invocation);
+            if after_attempt.is_none() && attempt.turn == after as usize {
+                after_attempt = Some(attempt);
             }
         }
-        let Some(before_invocation) = before_invocation else {
+        let Some(before_attempt) = before_attempt else {
             emit(InterpreterEvent::Error(format!(
                 "turn {before} has no model request"
             )));
             return Ok(());
         };
-        let Some(after_invocation) = after_invocation else {
+        let Some(after_attempt) = after_attempt else {
             emit(InterpreterEvent::Error(format!(
                 "turn {after} has no model request"
             )));
@@ -622,8 +622,8 @@ where
         };
         self.emit_inspection(
             InterpreterInspection::RequestDiff {
-                before: Box::new(before_invocation.clone()),
-                after: Box::new(after_invocation.clone()),
+                before: Box::new(before_attempt.clone()),
+                after: Box::new(after_attempt.clone()),
             },
             emit,
         )?;

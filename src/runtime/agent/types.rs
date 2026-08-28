@@ -3,7 +3,7 @@
 use super::*;
 
 pub(super) struct TurnCompletion {
-    pub(super) invocation_id: crate::runtime::trajectory::InvocationId,
+    pub(super) attempt_id: crate::runtime::trajectory::ModelAttemptId,
     pub(super) request_metadata: ModelRequestMetadata,
     pub(super) assistant_message_index: usize,
     pub(super) usage: Option<ModelUsage>,
@@ -198,9 +198,9 @@ pub enum UserActionTrace {
     },
 }
 
-/// Describes the exact provider request prefix for the next user turn.
+/// Describes the exact model request prefix for the next user turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelInvocationPreview {
+pub struct ModelRequestPreview {
     pub(super) system_prompt: String,
     pub(super) messages: Vec<ConversationMessage>,
     pub(super) tools: Vec<ModelToolDefinition>,
@@ -209,7 +209,7 @@ pub struct ModelInvocationPreview {
     pub(super) estimated_input_tokens: usize,
 }
 
-impl ModelInvocationPreview {
+impl ModelRequestPreview {
     /// Returns the complete system prompt supplied separately to the provider.
     #[must_use]
     pub fn system_prompt(&self) -> &str {
@@ -353,7 +353,7 @@ pub enum CodingAgentError {
     },
     /// Reports failure to compile the exact turn's model surface.
     Compilation(SurfaceCompileError),
-    /// Reports failure to durably checkpoint an invocation or external effect.
+    /// Reports failure to durably checkpoint a model attempt or external effect.
     Checkpoint {
         /// Stores bounded persistence diagnostics.
         message: String,

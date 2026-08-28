@@ -82,13 +82,13 @@ pub(crate) fn verify_store(path: &Path) -> Result<StoreVerificationReport, Sessi
         sessions = sessions.saturating_add(store.heads.len());
         for entry in &log.events {
             for event in &entry.agent_events {
-                let SessionEvent::ModelInvocationPrepared(invocation) = event else {
+                let SessionEvent::ModelAttemptPrepared(attempt) = event else {
                     continue;
                 };
-                if !invocation.request.has_valid_payload_hash() {
+                if !attempt.request.has_valid_payload_hash() {
                     return Err(session_error(format!(
-                        "invocation {} has an invalid provider payload hash",
-                        invocation.id().as_str()
+                        "model attempt {} has an invalid provider payload hash",
+                        attempt.id().as_str()
                     )));
                 }
             }
@@ -658,7 +658,7 @@ pub(super) fn initialize_scope(
         ROOT_KIND,
         ROOT_SCHEMA,
         &json!({
-            "version": 3,
+            "version": 4,
             "workspace_root": namespace.workspace_root,
         }),
         Vec::new(),

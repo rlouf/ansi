@@ -6,7 +6,7 @@ use ansi::Harness;
 use ansi::provider::conversation::{AssistantMessage, ConversationMessage, ToolCall};
 use ansi::provider::model::{
     CancellationToken, ConversationModel, ConversationModelOutput, ModelError, ModelEventSink,
-    ModelGeneration, ProviderRequest,
+    ModelGeneration, ModelRequest,
 };
 use ansi::runtime::agent::CodingStepOutcome;
 use ansi::skill::{SkillDiscoveryPolicy, SkillSelector, discover_skills, read_skill_resource};
@@ -16,7 +16,7 @@ use tempfile::TempDir;
 
 struct RecordingModel {
     outputs: VecDeque<AssistantMessage>,
-    requests: Vec<ProviderRequest>,
+    requests: Vec<ModelRequest>,
 }
 
 impl RecordingModel {
@@ -31,7 +31,7 @@ impl RecordingModel {
 impl ConversationModel for RecordingModel {
     fn generate<'a>(
         &'a mut self,
-        request: &'a ProviderRequest,
+        request: &'a ModelRequest,
         _events: &'a mut dyn ModelEventSink,
         _cancellation: CancellationToken,
     ) -> ModelGeneration<'a> {
@@ -79,7 +79,7 @@ fn call(id: &str, name: &str, arguments: serde_json::Value) -> ToolCall {
     )
 }
 
-fn has_tool(request: &ProviderRequest, name: &str) -> bool {
+fn has_tool(request: &ModelRequest, name: &str) -> bool {
     for definition in request.tools() {
         if definition.name() == name {
             return true;
@@ -323,7 +323,7 @@ fn replay_keeps_the_activated_manifest_after_disk_changes() {
     replayed
         .apply_session_events(&events)
         .expect("replay events");
-    let preview = replayed.preview_model_invocation().expect("preview");
+    let preview = replayed.preview_model_request().expect("preview");
 
     assert!(preview.system_prompt().contains("SECRET REVIEW BODY"));
     assert!(!preview.system_prompt().contains("NEW BODY"));

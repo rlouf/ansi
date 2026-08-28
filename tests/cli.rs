@@ -945,7 +945,7 @@ fn sessions_cli_inspects_renames_and_deletes_without_running_a_model() {
         String::from_utf8_lossy(&output.stderr)
     );
     let inspection: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(inspection["schema"], "ansi.session_inspection.v1");
+    assert_eq!(inspection["schema"], "ansi.session_inspection.v2");
     assert_eq!(inspection["session"]["id"], session);
     assert_eq!(inspection["view"]["kind"], "turn");
     assert_eq!(inspection["view"]["turn"]["input"]["text"], "stored prompt");
@@ -962,10 +962,7 @@ fn sessions_cli_inspects_renames_and_deletes_without_running_a_model() {
     assert!(output.status.success());
     let request: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(request["view"]["kind"], "request");
-    assert_eq!(
-        request["view"]["invocation"]["request"]["model"],
-        "test-model"
-    );
+    assert_eq!(request["view"]["attempt"]["request"]["model"], "test-model");
 
     let output = command()
         .current_dir(caller.path())

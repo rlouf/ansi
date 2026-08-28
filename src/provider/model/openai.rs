@@ -110,10 +110,7 @@ impl OpenAiChatCompletionsModel {
         Ok(request)
     }
 
-    fn send(
-        &self,
-        provider_request: &ProviderRequest,
-    ) -> Result<ConversationModelOutput, ModelError> {
+    fn send(&self, model_request: &ModelRequest) -> Result<ConversationModelOutput, ModelError> {
         let started = Instant::now();
         let mut request = self
             .agent
@@ -123,7 +120,7 @@ impl OpenAiChatCompletionsModel {
             request = request.header("authorization", format!("Bearer {}", token.as_str()));
         }
         let mut response = request
-            .send_json(provider_request.payload())
+            .send_json(model_request.payload())
             .map_err(|error| ModelError::Transport {
                 message: error.to_string(),
             })?;
@@ -172,7 +169,7 @@ impl OpenAiChatCompletionsModel {
 
     fn send_streaming(
         &self,
-        provider_request: &ProviderRequest,
+        model_request: &ModelRequest,
         sink: &mut dyn ModelEventSink,
         cancellation: &CancellationToken,
     ) -> Result<ConversationModelOutput, ModelError> {
@@ -185,7 +182,7 @@ impl OpenAiChatCompletionsModel {
             request = request.header("authorization", format!("Bearer {}", token.as_str()));
         }
         let mut response = request
-            .send_json(provider_request.payload())
+            .send_json(model_request.payload())
             .map_err(|error| ModelError::Transport {
                 message: error.to_string(),
             })?;
@@ -245,7 +242,7 @@ impl ConversationModel for OpenAiChatCompletionsModel {
         conversation: &Conversation,
         tools: &[ModelToolDefinition],
         mode: ModelRequestMode,
-    ) -> Result<ProviderRequest, ModelError> {
+    ) -> Result<ModelRequest, ModelError> {
         let metadata = ModelRequestMetadata::new(
             "openai-chat-completions",
             &self.config.model,
@@ -265,7 +262,7 @@ impl ConversationModel for OpenAiChatCompletionsModel {
                 self.streaming_request(system_prompt, conversation, tools)?
             }
         };
-        Ok(ProviderRequest::new(
+        Ok(ModelRequest::new(
             metadata,
             mode,
             system_prompt,
@@ -277,7 +274,7 @@ impl ConversationModel for OpenAiChatCompletionsModel {
 
     fn generate<'a>(
         &'a mut self,
-        request: &'a ProviderRequest,
+        request: &'a ModelRequest,
         events: &'a mut dyn ModelEventSink,
         cancellation: CancellationToken,
     ) -> ModelGeneration<'a> {

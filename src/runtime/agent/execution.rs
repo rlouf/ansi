@@ -41,7 +41,7 @@ where
         &mut self,
         call: &ToolCall,
         call_index: usize,
-        invocation_id: &crate::runtime::trajectory::InvocationId,
+        attempt_id: &crate::runtime::trajectory::ModelAttemptId,
         assistant_message_index: usize,
         action_domain: &ActionDomain,
         sink: &mut dyn CodingAgentEventSink,
@@ -84,7 +84,7 @@ where
                         };
                         sink.emit(CodingAgentEvent::ActionStarted(action.clone()));
                         self.turn_actions.push(action.clone());
-                        let effect = effect_for_action(invocation_id, call, call_index, &action);
+                        let effect = effect_for_action(attempt_id, call, call_index, &action);
                         if let Some((id, retry_policy)) = &effect {
                             let planned = SessionEvent::EffectRecorded(EffectEvent::Planned {
                                 id: id.clone(),
@@ -165,7 +165,7 @@ where
                     }
                     Ok(AuthorizedInvocation::Capability(invocation)) => {
                         sink.emit(CodingAgentEvent::CapabilityStarted(invocation.clone()));
-                        let id = EffectId::model_call(invocation_id, call.id(), call_index);
+                        let id = EffectId::for_model_tool_call(attempt_id, call.id(), call_index);
                         let retry_policy = self.tools.capability_retry_policy(&invocation);
                         let planned = SessionEvent::EffectRecorded(EffectEvent::Planned {
                             id: id.clone(),
@@ -261,7 +261,7 @@ where
         self.session
             .record_infallible(SessionEvent::TurnRecorded(TurnTrace {
                 turn,
-                invocation_id: completion.invocation_id,
+                attempt_id: completion.attempt_id,
                 conversation,
                 workspace_revision,
                 action_domain: compiled.action_domain().clone(),
@@ -279,14 +279,14 @@ where
 }
 
 fn effect_for_action(
-    invocation_id: &crate::runtime::trajectory::InvocationId,
+    attempt_id: &crate::runtime::trajectory::ModelAttemptId,
     call: &ToolCall,
     call_index: usize,
     action: &Action,
 ) -> Option<(EffectId, RetryPolicy)> {
     let retry_policy = action_retry_policy(action)?;
     Some((
-        EffectId::model_call(invocation_id, call.id(), call_index),
+        EffectId::for_model_tool_call(attempt_id, call.id(), call_index),
         retry_policy,
     ))
 }

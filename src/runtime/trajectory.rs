@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::provider::conversation::ConversationCursor;
 use crate::provider::model::{
-    ModelRequestMetadata, ModelTiming, ModelToolDefinition, ModelUsage, ProviderRequest,
+    ModelRequest, ModelRequestMetadata, ModelTiming, ModelToolDefinition, ModelUsage,
 };
 use crate::semantic::action::Action;
 use crate::semantic::domain::ActionDomain;
@@ -13,111 +13,86 @@ use crate::semantic::refs::WorkspaceRevision;
 use crate::skill::SkillDigest;
 use crate::surface::compiler::SchemaConstraintMode;
 
-const INVOCATION_ID_DOMAIN: &str = "ansi 2026-08 model invocation";
+const MODEL_ATTEMPT_ID_DOMAIN: &str = "ansi 2026-08 model attempt";
 
 /// Identifies one exact prepared model attempt.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct InvocationId(String);
+pub struct ModelAttemptId(String);
 
-impl InvocationId {
-    /// Returns the domain-separated invocation identifier.
+impl ModelAttemptId {
+    /// Returns the domain-separated attempt identifier.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// Holds the provider-neutral basis used to prepare one model attempt.
+/// Records one numbered execution of an exact model request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelInvocationBasis {
-    /// Commits to the exact model-visible conversation prefix.
-    pub conversation: ConversationCursor,
-    /// Stores the workspace revision used to derive authorization.
-    pub workspace_revision: Option<WorkspaceRevision>,
-    /// Stores the exact semantic authorization domain.
-    pub action_domain: ActionDomain,
-    /// Stores the exact provider-visible tool definitions.
-    pub surface: Vec<ModelToolDefinition>,
-    /// Stores the selected generation-constraint mode.
-    pub schema_mode: SchemaConstraintMode,
-    /// Stores the exact selected skill catalog digest when skills are enabled.
-    pub skill_catalog_digest: Option<SkillDigest>,
-    /// Stores ordered active manifest digests.
-    pub active_skill_digests: Vec<SkillDigest>,
-}
-
-/// Records everything that determined one provider request before dispatch.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelInvocation {
-    id: InvocationId,
+pub struct ModelAttempt {
+    id: ModelAttemptId,
     /// Stores the one-based runtime turn number.
     pub turn: usize,
-    /// Stores the provider-attempt number within the turn.
-    pub attempt: usize,
-    /// Commits to the exact settled conversation prefix.
-    pub conversation: ConversationCursor,
-    /// Stores the workspace revision used to derive authorization.
-    pub workspace_revision: Option<WorkspaceRevision>,
+    /// Stores this attempt's one-based number within the turn.
+    pub number: usize,
     /// Stores the exact semantic authorization domain.
     pub action_domain: ActionDomain,
-    /// Stores the exact provider-visible tool definitions.
-    pub surface: Vec<ModelToolDefinition>,
     /// Stores the selected generation-constraint mode.
     pub schema_mode: SchemaConstraintMode,
     /// Stores the exact selected skill catalog digest when skills are enabled.
     pub skill_catalog_digest: Option<SkillDigest>,
     /// Stores ordered active manifest digests.
     pub active_skill_digests: Vec<SkillDigest>,
-    /// Stores the exact provider request prepared for dispatch.
-    pub request: ProviderRequest,
+    /// Stores the exact model request prepared for dispatch.
+    pub request: ModelRequest,
 }
 
-impl ModelInvocation {
-    /// Creates a stable invocation record from one prepared request.
+impl ModelAttempt {
+    /// Creates a stable attempt record from one prepared request.
     #[must_use]
     pub fn new(
         turn: usize,
-        attempt: usize,
-        basis: ModelInvocationBasis,
-        request: ProviderRequest,
+        number: usize,
+        action_domain: ActionDomain,
+        schema_mode: SchemaConstraintMode,
+        skill_catalog_digest: Option<SkillDigest>,
+        active_skill_digests: Vec<SkillDigest>,
+        request: ModelRequest,
     ) -> Self {
-        let mut hasher = blake3::Hasher::new_derive_key(INVOCATION_ID_DOMAIN);
+        let mut hasher = blake3::Hasher::new_derive_key(MODEL_ATTEMPT_ID_DOMAIN);
         hasher.update(&turn.to_le_bytes());
-        hasher.update(&attempt.to_le_bytes());
-        hasher.update(basis.conversation.chain_digest().as_bytes());
-        if let Some(revision) = &basis.workspace_revision {
+        hasher.update(&number.to_le_bytes());
+        hasher.update(request.conversation().cursor().chain_digest().as_bytes());
+        if let Some(revision) = action_domain.workspace_revision() {
             hasher.update(revision.as_str().as_bytes());
         }
         hasher.update(request.payload_hash().as_bytes());
-        let id = InvocationId(format!("inv:{}", hasher.finalize().to_hex()));
+        let id = ModelAttemptId(format!("attempt:{}", hasher.finalize().to_hex()));
         Self {
             id,
             turn,
-            attempt,
-            conversation: basis.conversation,
-            workspace_revision: basis.workspace_revision,
-            action_domain: basis.action_domain,
-            surface: basis.surface,
-            schema_mode: basis.schema_mode,
-            skill_catalog_digest: basis.skill_catalog_digest,
-            active_skill_digests: basis.active_skill_digests,
+            number,
+            action_domain,
+            schema_mode,
+            skill_catalog_digest,
+            active_skill_digests,
             request,
         }
     }
 
     /// Returns the stable identity of this attempt.
     #[must_use]
-    pub const fn id(&self) -> &InvocationId {
+    pub const fn id(&self) -> &ModelAttemptId {
         &self.id
     }
 }
 
-/// Records a prepared invocation that did not produce an accepted response.
+/// Records a model attempt that did not produce an accepted response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelInvocationFailure {
-    /// Identifies the failed invocation.
-    pub invocation_id: InvocationId,
+pub struct ModelFailure {
+    /// Identifies the failed attempt.
+    pub attempt_id: ModelAttemptId,
     /// Stores bounded provider or protocol diagnostics.
     pub error: String,
 }
@@ -134,8 +109,8 @@ pub(crate) struct ActionExecutionTrace {
 pub struct TurnTrace {
     /// One-based runtime turn number.
     pub turn: usize,
-    /// Identifies the exact provider invocation that completed this turn.
-    pub invocation_id: InvocationId,
+    /// Identifies the exact model attempt that completed this turn.
+    pub attempt_id: ModelAttemptId,
     /// Exact conversation prefix supplied to the model.
     pub conversation: ConversationCursor,
     /// Workspace revision used to derive the action domain.

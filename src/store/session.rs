@@ -33,7 +33,7 @@ use crate::provider::model::{ModelRequestMetadata, ModelTiming, ModelToolDefinit
 use crate::runtime::agent::{AgentState, UserActionTrace, UserShellInvocation};
 use crate::runtime::context::ContextTransform;
 use crate::runtime::session::SessionEvent;
-use crate::runtime::trajectory::{InvocationId, ModelInvocation, TurnTrace};
+use crate::runtime::trajectory::{ModelAttempt, ModelAttemptId, TurnTrace};
 use crate::semantic::domain::ActionDomain;
 use crate::semantic::refs::WorkspaceRevision;
 use crate::store::content::{
@@ -47,18 +47,18 @@ use crate::session::transcript::{
     SessionInput, SessionTranscript, TranscriptEntry, TranscriptEventId,
 };
 
-const FORMAT_VERSION: &str = "3";
+const FORMAT_VERSION: &str = "4";
 const FORMAT_SETTING: &str = "ansi.session_store.version";
 const WORKSPACE_NAMESPACE_DOMAIN: &str = "ansi 2026-08 session workspace namespace";
 
 const ROOT_KIND: &str = "ansi.session_root";
-const ROOT_SCHEMA: &str = "ansi.session_root.v3";
+const ROOT_SCHEMA: &str = "ansi.session_root.v4";
 const EVENT_KIND: &str = "ansi.session_event";
 const EVENT_SCHEMA: &str = "ansi.session_event.v1";
 const METADATA_KIND: &str = "ansi.session_metadata";
 const METADATA_SCHEMA: &str = "ansi.session_metadata.v1";
 const JOURNAL_EVENT_KIND: &str = "ansi.agent_session_event";
-const JOURNAL_EVENT_SCHEMA: &str = "ansi.agent_session_event.v1";
+const JOURNAL_EVENT_SCHEMA: &str = "ansi.agent_session_event.v2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StoreVerificationReport {
@@ -180,8 +180,8 @@ struct EventManifest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 enum JournalEventManifest {
-    ModelInvocationPrepared(ObjectId),
-    ModelInvocationFailed(ObjectId),
+    ModelAttemptPrepared(ObjectId),
+    ModelAttemptFailed(ObjectId),
     EffectRecorded(ObjectId),
     ContextTransformed(ObjectId),
     MessageAppended(ObjectId),
@@ -199,7 +199,7 @@ enum JournalEventManifest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TurnManifest {
     turn: usize,
-    invocation_id: InvocationId,
+    attempt_id: ModelAttemptId,
     conversation: crate::provider::conversation::ConversationCursor,
     workspace_revision: Option<WorkspaceRevision>,
     action_domain: ObjectId,
@@ -239,7 +239,6 @@ enum UserActionManifest {
 struct TurnArtifacts {
     trace: TurnTrace,
     id: ObjectId,
-    action_domain: ObjectId,
     executions: Vec<ExecutionArtifacts>,
 }
 
@@ -253,7 +252,8 @@ struct JournalEventArtifacts {
     id: ObjectId,
     message: Option<ObjectId>,
     turn: Option<TurnArtifacts>,
-    invocation: Option<(InvocationId, ObjectId)>,
+    attempt: Option<(ModelAttemptId, ObjectId)>,
+    failure: Option<(ModelAttemptId, ObjectId)>,
 }
 
 impl ContentSessionStore {
@@ -550,22 +550,28 @@ impl ContentSessionStore {
             links.push(input.clone());
             links.extend(outputs.iter().cloned());
             let mut journal = Vec::new();
-            let mut invocations = BTreeMap::new();
+            let mut attempts = BTreeMap::new();
             for event in &event.agent_events {
                 let artifacts = put_journal_event(&transaction, event)?;
-                if let Some((invocation_id, object_id)) = &artifacts.invocation {
-                    invocations.insert(invocation_id.clone(), object_id.clone());
+                if let Some((attempt_id, object_id)) = &artifacts.attempt {
+                    attempts.insert(attempt_id.clone(), object_id.clone());
+                }
+                if let Some((attempt_id, failure)) = &artifacts.failure {
+                    let Some(attempt) = attempts.get(attempt_id) else {
+                        return Err(session_error("model failure has no prepared attempt"));
+                    };
+                    put_model_failure_provenance(&transaction, failure, attempt)?;
                 }
                 if let Some(message) = &artifacts.message {
                     conversation.push(message.clone());
                 }
                 if let Some(turn) = &artifacts.turn {
-                    let Some(invocation) = invocations.get(&turn.trace.invocation_id) else {
+                    let Some(attempt) = attempts.get(&turn.trace.attempt_id) else {
                         return Err(session_error(
-                            "completed turn has no prepared model invocation",
+                            "completed turn has no prepared model attempt",
                         ));
                     };
-                    put_prompt_provenance(&transaction, &conversation, turn, invocation)?;
+                    put_model_response_provenance(&transaction, &conversation, turn, attempt)?;
                 }
                 links.push(artifacts.id.clone());
                 journal.push(artifacts.id);
@@ -683,9 +689,9 @@ impl ContentSessionStore {
             self.heads.insert(session.to_owned(), self.root.clone());
         }
         let (suffix, object) = match event {
-            SessionEvent::ModelInvocationPrepared(invocation) => (
-                format!("0-invocation/{}", invocation.id().as_str()),
-                put_model_invocation_checkpoint(&mut self.store, invocation)?,
+            SessionEvent::ModelAttemptPrepared(attempt) => (
+                format!("0-attempt/{}", attempt.id().as_str()),
+                put_model_attempt_checkpoint(&mut self.store, attempt)?,
             ),
             SessionEvent::EffectRecorded(event) => {
                 let stage = match event {
@@ -710,7 +716,7 @@ impl ContentSessionStore {
                     put_effect_checkpoint(&mut self.store, event)?,
                 )
             }
-            SessionEvent::ModelInvocationFailed(_failure) => {
+            SessionEvent::ModelAttemptFailed(_failure) => {
                 return Err(session_error("event is not a runtime checkpoint"));
             }
             SessionEvent::ContextTransformed(_transform) => {
@@ -764,8 +770,8 @@ impl ContentSessionStore {
         let refs = self.store.refs(&prefix).map_err(session_store_error)?;
         let mut events = Vec::new();
         for (name, id) in refs {
-            if name.contains("/0-invocation/") {
-                events.push(SessionEvent::ModelInvocationPrepared(get_model_invocation(
+            if name.contains("/0-attempt/") {
+                events.push(SessionEvent::ModelAttemptPrepared(get_model_attempt(
                     &self.store,
                     &id,
                 )?));
@@ -792,12 +798,12 @@ impl ContentSessionStore {
     }
 }
 
-fn put_model_invocation_checkpoint(
+fn put_model_attempt_checkpoint(
     store: &mut ContentStore,
-    invocation: &ModelInvocation,
+    attempt: &ModelAttempt,
 ) -> Result<ObjectId, SessionError> {
     let transaction = store.transaction().map_err(session_store_error)?;
-    let id = put_model_invocation(&transaction, invocation)?;
+    let id = put_model_attempt(&transaction, attempt)?;
     transaction.commit().map_err(session_store_error)?;
     Ok(id)
 }

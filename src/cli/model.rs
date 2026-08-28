@@ -78,7 +78,7 @@ impl ConversationModel for CliModel {
         conversation: &Conversation,
         tools: &[ModelToolDefinition],
         mode: ModelRequestMode,
-    ) -> Result<ProviderRequest, ModelError> {
+    ) -> Result<ModelRequest, ModelError> {
         match self {
             Self::Codex(model) => model.prepare_request(system_prompt, conversation, tools, mode),
             Self::OpenAi(model) => model.prepare_request(system_prompt, conversation, tools, mode),
@@ -87,7 +87,7 @@ impl ConversationModel for CliModel {
 
     fn generate<'a>(
         &'a mut self,
-        request: &'a ProviderRequest,
+        request: &'a ModelRequest,
         events: &'a mut dyn ModelEventSink,
         cancellation: CancellationToken,
     ) -> ModelGeneration<'a> {

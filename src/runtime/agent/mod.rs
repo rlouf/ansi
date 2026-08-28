@@ -55,11 +55,7 @@ use crate::world::{World, WorldError};
 
 use super::context::ContextTransform;
 use super::session::{SessionEvent, SessionJournal, SessionProjection};
-use super::trajectory::{
-    ActionExecutionTrace, ModelInvocation, ModelInvocationBasis, ModelInvocationFailure,
-    Trajectory, TurnTrace,
-};
-use super::turn::{TurnInvocation, execute_local_turn};
+use super::trajectory::{ActionExecutionTrace, ModelAttempt, ModelFailure, Trajectory, TurnTrace};
 
 const TEXT_CALL_ID_PREFIX: &str = "presentation_text_";
 
@@ -492,8 +488,8 @@ where
         } else {
             ModelRequestMode::Complete
         };
-        let (attempt, invocation_id, request_metadata, usage, timing, tool_call_count) = loop {
-            let attempt = self
+        let (number, attempt_id, request_metadata, usage, timing, tool_call_count) = loop {
+            let number = self
                 .session
                 .projection()
                 .trace()
@@ -515,48 +511,38 @@ where
             let generated = match request {
                 Ok(request) => {
                     let metadata = request.metadata().clone();
-                    let invocation = ModelInvocation::new(
+                    let attempt = ModelAttempt::new(
                         turn,
-                        attempt,
-                        ModelInvocationBasis {
-                            conversation: before.clone(),
-                            workspace_revision: compiled
-                                .action_domain()
-                                .workspace_revision()
-                                .cloned(),
-                            action_domain: compiled.action_domain().clone(),
-                            surface: compiled.definitions().to_vec(),
-                            schema_mode: compiled.mode(),
-                            skill_catalog_digest: skill_catalog_digest.clone(),
-                            active_skill_digests: active_skill_digests.clone(),
-                        },
-                        request.clone(),
+                        number,
+                        compiled.action_domain().clone(),
+                        compiled.mode(),
+                        skill_catalog_digest.clone(),
+                        active_skill_digests.clone(),
+                        request,
                     );
-                    let invocation_id = invocation.id().clone();
-                    let invocation = TurnInvocation::new(invocation);
-                    let event =
-                        SessionEvent::ModelInvocationPrepared(invocation.invocation().clone());
+                    let attempt_id = attempt.id().clone();
+                    let event = SessionEvent::ModelAttemptPrepared(attempt.clone());
                     self.session.record_infallible(event.clone());
                     if let Err(message) = sink.checkpoint(&event) {
                         return Err(CodingAgentError::Checkpoint { message });
                     }
-                    sink.emit(CodingAgentEvent::ModelStarted { attempt });
+                    sink.emit(CodingAgentEvent::ModelStarted { attempt: number });
                     let cancellation = sink.cancellation_token();
                     let mut model_sink = AgentModelEventSink { sink };
-                    execute_local_turn(&mut self.model, &invocation, &mut model_sink, cancellation)
-                        .into_model_result()
-                        .map(|output| (output, metadata, invocation_id.clone()))
-                        .map_err(|error| (error, Some(invocation_id)))
+                    self.model
+                        .generate_blocking(&attempt.request, &mut model_sink, cancellation)
+                        .map(|output| (output, metadata, attempt_id.clone()))
+                        .map_err(|error| (error, Some(attempt_id)))
                 }
                 Err(error) => Err((error, None)),
             };
             let elapsed_millis = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
             sink.emit(CodingAgentEvent::ModelFinished {
-                attempt,
+                attempt: number,
                 elapsed_millis,
             });
             match generated {
-                Ok((output, request_metadata, invocation_id)) => {
+                Ok((output, request_metadata, attempt_id)) => {
                     let ConversationModelOutput {
                         mut message,
                         usage,
@@ -572,7 +558,7 @@ where
                             message = AssistantMessage::new(
                                 &content,
                                 vec![ToolCall::new(
-                                    format!("{TEXT_CALL_ID_PREFIX}{turn}_{attempt}"),
+                                    format!("{TEXT_CALL_ID_PREFIX}{turn}_{number}"),
                                     name,
                                     serde_json::json!({"command": content}).to_string(),
                                 )],
@@ -586,8 +572,8 @@ where
                     match validation {
                         Ok(()) => {
                             break (
-                                attempt,
-                                invocation_id,
+                                number,
+                                attempt_id,
                                 request_metadata,
                                 usage,
                                 timing,
@@ -601,15 +587,15 @@ where
                                 ),
                             };
                             self.session
-                                .record_infallible(SessionEvent::ModelInvocationFailed(
-                                    ModelInvocationFailure {
-                                        invocation_id,
+                                .record_infallible(SessionEvent::ModelAttemptFailed(
+                                    ModelFailure {
+                                        attempt_id,
                                         error: model_error.to_string(),
                                     },
                                 ));
                             if let Some(failure) = self.record_model_failure(
                                 turn,
-                                attempt,
+                                number,
                                 attempts,
                                 before.clone(),
                                 model_error.clone(),
@@ -617,25 +603,23 @@ where
                                 return Err(failure);
                             }
                             sink.emit(CodingAgentEvent::ModelRetry {
-                                attempt,
+                                attempt: number,
                                 error: model_error.to_string(),
                             });
                         }
                     }
                 }
-                Err((error, invocation_id)) => {
-                    if let Some(invocation_id) = invocation_id {
+                Err((error, attempt_id)) => {
+                    if let Some(attempt_id) = attempt_id {
                         self.session
-                            .record_infallible(SessionEvent::ModelInvocationFailed(
-                                ModelInvocationFailure {
-                                    invocation_id,
-                                    error: error.to_string(),
-                                },
-                            ));
+                            .record_infallible(SessionEvent::ModelAttemptFailed(ModelFailure {
+                                attempt_id,
+                                error: error.to_string(),
+                            }));
                     }
                     if let Some(failure) = self.record_model_failure(
                         turn,
-                        attempt,
+                        number,
                         attempts,
                         before.clone(),
                         error.clone(),
@@ -643,7 +627,7 @@ where
                         return Err(failure);
                     }
                     sink.emit(CodingAgentEvent::ModelRetry {
-                        attempt,
+                        attempt: number,
                         error: error.to_string(),
                     });
                 }
@@ -655,7 +639,7 @@ where
         self.session.record_infallible(SessionEvent::TraceAppended(
             CodingTraceEvent::AssistantAppended {
                 turn,
-                attempt,
+                attempt: number,
                 before: before.clone(),
                 after: self.conversation().cursor(),
                 message_index: assistant_message_index,
@@ -671,7 +655,7 @@ where
                 before,
                 compiled,
                 TurnCompletion {
-                    invocation_id,
+                    attempt_id,
                     request_metadata,
                     assistant_message_index,
                     usage,
@@ -707,7 +691,7 @@ where
                 self.execute_presented_call(
                     &call,
                     call_index,
-                    &invocation_id,
+                    &attempt_id,
                     assistant_message_index,
                     &action_domain,
                     sink,
@@ -738,7 +722,7 @@ where
             before,
             compiled,
             TurnCompletion {
-                invocation_id,
+                attempt_id,
                 request_metadata,
                 assistant_message_index,
                 usage,
@@ -1006,7 +990,7 @@ where
     ///
     /// Returns an observation error when the world cannot be inspected, or a
     /// compilation error when the selected compiler rejects the next surface.
-    pub fn preview_model_invocation(&mut self) -> Result<ModelInvocationPreview, CodingAgentError> {
+    pub fn preview_model_request(&mut self) -> Result<ModelRequestPreview, CodingAgentError> {
         let workspace =
             self.tools
                 .observe_world()
@@ -1030,7 +1014,7 @@ where
             .count()
             .saturating_add(message_chars)
             .saturating_add(tool_chars);
-        Ok(ModelInvocationPreview {
+        Ok(ModelRequestPreview {
             system_prompt,
             messages,
             tools: compiled.definitions().to_vec(),
@@ -1113,16 +1097,16 @@ where
         self.session.projection().trajectory()
     }
 
-    /// Returns exact model invocations in provider-dispatch order.
+    /// Returns exact model attempts in provider-dispatch order.
     #[must_use]
-    pub fn model_invocations(&self) -> &[ModelInvocation] {
-        self.session.projection().invocations()
+    pub fn model_attempts(&self) -> &[ModelAttempt] {
+        self.session.projection().attempts()
     }
 
-    /// Returns prepared invocations that did not yield accepted responses.
+    /// Returns model attempts that did not yield accepted responses.
     #[must_use]
-    pub fn model_invocation_failures(&self) -> &[ModelInvocationFailure] {
-        self.session.projection().invocation_failures()
+    pub fn model_failures(&self) -> &[ModelFailure] {
+        self.session.projection().failures()
     }
 
     /// Returns durable external-effect lifecycle facts.

@@ -363,9 +363,9 @@ pub struct ModelRequestMetadata {
 
 const PROVIDER_PAYLOAD_DOMAIN: &str = "ansi 2026-08 provider request payload";
 
-/// Holds one exact provider request prepared before dispatch.
+/// Holds one exact model request prepared before dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderRequest {
+pub struct ModelRequest {
     metadata: ModelRequestMetadata,
     mode: ModelRequestMode,
     system_prompt: String,
@@ -375,7 +375,7 @@ pub struct ProviderRequest {
     payload_hash: String,
 }
 
-impl ProviderRequest {
+impl ModelRequest {
     /// Creates a request from its provider-neutral inputs and exact wire payload.
     #[must_use]
     pub fn new(
@@ -563,7 +563,7 @@ pub trait ConversationModel: Send {
         conversation: &Conversation,
         tools: &[ModelToolDefinition],
         mode: ModelRequestMode,
-    ) -> Result<ProviderRequest, ModelError> {
+    ) -> Result<ModelRequest, ModelError> {
         let metadata =
             ModelRequestMetadata::new("custom", "unknown", serde_json::json!({"mode": mode}));
         let payload = serde_json::json!({
@@ -572,7 +572,7 @@ pub trait ConversationModel: Send {
             "tools": tools,
             "mode": mode,
         });
-        Ok(ProviderRequest::new(
+        Ok(ModelRequest::new(
             metadata,
             mode,
             system_prompt,
@@ -587,10 +587,10 @@ pub trait ConversationModel: Send {
     /// # Errors
     ///
     /// Returns a model error for transport failures or invalid output. A failed
-    /// call must not mutate the borrowed conversation.
+    /// attempt must not mutate the borrowed conversation.
     fn generate<'a>(
         &'a mut self,
-        request: &'a ProviderRequest,
+        request: &'a ModelRequest,
         events: &'a mut dyn ModelEventSink,
         cancellation: CancellationToken,
     ) -> ModelGeneration<'a>;
@@ -603,7 +603,7 @@ pub trait ConversationModel: Send {
     /// [`ConversationModel::generate`].
     fn generate_blocking(
         &mut self,
-        request: &ProviderRequest,
+        request: &ModelRequest,
         events: &mut dyn ModelEventSink,
         cancellation: CancellationToken,
     ) -> Result<ConversationModelOutput, ModelError> {

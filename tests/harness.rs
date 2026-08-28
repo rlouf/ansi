@@ -4,7 +4,7 @@ use ansi::capability::{Capability, CapabilityId, CapabilityOutcome, SessionConte
 use ansi::provider::conversation::{AssistantMessage, ToolCall};
 use ansi::provider::model::{
     CancellationToken, ConversationModel, ConversationModelOutput, ModelEventSink, ModelGeneration,
-    ModelToolDefinition, ProviderRequest,
+    ModelRequest, ModelToolDefinition,
 };
 use ansi::runtime::agent::CodingStepOutcome;
 use ansi::runtime::harness::HarnessError;
@@ -118,7 +118,7 @@ struct SingleCallModel;
 impl ConversationModel for SingleCallModel {
     fn generate<'a>(
         &'a mut self,
-        _request: &'a ProviderRequest,
+        _request: &'a ModelRequest,
         _events: &'a mut dyn ModelEventSink,
         _cancellation: CancellationToken,
     ) -> ModelGeneration<'a> {
@@ -185,7 +185,7 @@ fn session_environment_is_shared_with_the_bash_description() {
         .collect::<Vec<_>>();
 
     let mut agent = session.into_interactive_agent(SingleCallModel);
-    let preview = agent.preview_model_invocation().unwrap();
+    let preview = agent.preview_model_request().unwrap();
     let bash = preview
         .tools()
         .iter()
@@ -226,7 +226,7 @@ fn harness_can_disable_environment_discovery() {
     assert!(session.execution_environment().is_none());
 
     let mut agent = session.into_interactive_agent(SingleCallModel);
-    let preview = agent.preview_model_invocation().unwrap();
+    let preview = agent.preview_model_request().unwrap();
     let bash = preview
         .tools()
         .iter()
@@ -247,7 +247,7 @@ fn builtin_profiles_present_parallel_web_tools() {
     for profile in ["pi", "claude-code", "shell-command"] {
         let session = harness.session(workspace.path(), Some(profile)).unwrap();
         let mut agent = session.into_interactive_agent(SingleCallModel);
-        let preview = agent.preview_model_invocation().unwrap();
+        let preview = agent.preview_model_request().unwrap();
         let mut search = false;
         let mut fetch = false;
         for tool in preview.tools() {

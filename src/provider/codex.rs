@@ -18,8 +18,8 @@ use crate::provider::conversation::{
 };
 use crate::provider::model::{
     CancellationToken, ConversationModel, ConversationModelOutput, ModelConfigError, ModelError,
-    ModelEvent, ModelEventSink, ModelGeneration, ModelRequestMetadata, ModelRequestMode,
-    ModelTiming, ModelToolDefinition, ModelUsage, ProviderRequest, ReasoningEffort,
+    ModelEvent, ModelEventSink, ModelGeneration, ModelRequest, ModelRequestMetadata,
+    ModelRequestMode, ModelTiming, ModelToolDefinition, ModelUsage, ReasoningEffort,
 };
 
 const DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api";
@@ -456,7 +456,7 @@ impl ChatGptCodexModel {
 
     fn send_streaming(
         &self,
-        request: &ProviderRequest,
+        request: &ModelRequest,
         sink: &mut dyn ModelEventSink,
         cancellation: &CancellationToken,
     ) -> Result<ConversationModelOutput, ModelError> {
@@ -532,7 +532,7 @@ impl ConversationModel for ChatGptCodexModel {
         conversation: &Conversation,
         tools: &[ModelToolDefinition],
         mode: ModelRequestMode,
-    ) -> Result<ProviderRequest, ModelError> {
+    ) -> Result<ModelRequest, ModelError> {
         let metadata = ModelRequestMetadata::new(
             "openai-codex-responses",
             &self.config.model,
@@ -550,7 +550,7 @@ impl ConversationModel for ChatGptCodexModel {
             }),
         );
         let payload = self.request(system_prompt, conversation, tools)?;
-        Ok(ProviderRequest::new(
+        Ok(ModelRequest::new(
             metadata,
             mode,
             system_prompt,
@@ -562,7 +562,7 @@ impl ConversationModel for ChatGptCodexModel {
 
     fn generate<'a>(
         &'a mut self,
-        request: &'a ProviderRequest,
+        request: &'a ModelRequest,
         events: &'a mut dyn ModelEventSink,
         cancellation: CancellationToken,
     ) -> ModelGeneration<'a> {

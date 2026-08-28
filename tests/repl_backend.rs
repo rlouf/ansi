@@ -8,10 +8,10 @@ use ansi::interpreter::{
     Interpreter, InterpreterBackend, InterpreterCommand, InterpreterInspection, InterpreterOutcome,
     InterpreterRequest, RecordedOutput, StepBudget,
 };
-use ansi::provider::conversation::{AssistantMessage, ConversationMessage, ToolCall};
+use ansi::provider::conversation::{AssistantMessage, Conversation, ConversationMessage, ToolCall};
 use ansi::provider::model::{
     CancellationToken, ConversationModel, ConversationModelOutput, ModelError, ModelEvent,
-    ModelEventSink, ModelGeneration, ProviderRequest,
+    ModelEventSink, ModelGeneration, ModelRequest, ModelRequestMode, ModelToolDefinition,
 };
 use ansi::runtime::agent::{AgentState, UserShellInvocation};
 use ansi::ui::line::{ActivityKind, CommandOutcome, ReplActivity, ReplOutput, UserShellCommand};
@@ -76,7 +76,7 @@ impl ScriptedModel {
 impl ConversationModel for ScriptedModel {
     fn generate<'a>(
         &'a mut self,
-        _request: &'a ProviderRequest,
+        _request: &'a ModelRequest,
         events: &'a mut dyn ModelEventSink,
         cancellation: CancellationToken,
     ) -> ModelGeneration<'a> {
@@ -93,6 +93,35 @@ impl ConversationModel for ScriptedModel {
     }
 }
 
+struct RejectingRequestModel;
+
+impl ConversationModel for RejectingRequestModel {
+    fn prepare_request(
+        &self,
+        _system_prompt: &str,
+        _conversation: &Conversation,
+        _tools: &[ModelToolDefinition],
+        _mode: ModelRequestMode,
+    ) -> Result<ModelRequest, ModelError> {
+        Err(ModelError::InvalidResponse {
+            message: "request preparation failed".to_owned(),
+        })
+    }
+
+    fn generate<'a>(
+        &'a mut self,
+        _request: &'a ModelRequest,
+        _events: &'a mut dyn ModelEventSink,
+        _cancellation: CancellationToken,
+    ) -> ModelGeneration<'a> {
+        Box::pin(async {
+            Err(ModelError::InvalidResponse {
+                message: "generation should not run".to_owned(),
+            })
+        })
+    }
+}
+
 fn backend(
     root: &TempDir,
     model: ScriptedModel,
@@ -103,10 +132,10 @@ fn backend(
     Interpreter::new(agent, StepBudget::Unlimited)
 }
 
-fn agent(
+fn agent<M: ConversationModel>(
     root: &std::path::Path,
-    model: ScriptedModel,
-) -> ansi::runtime::agent::CodingAgent<ScriptedModel, ansi::SessionEnvironment> {
+    model: M,
+) -> ansi::runtime::agent::CodingAgent<M, ansi::SessionEnvironment> {
     let harness = Harness::builtin().unwrap();
     let session = harness.session(root, None).unwrap();
     session.into_interactive_agent(model)
@@ -746,7 +775,10 @@ fn request_commands_inspect_and_compare_dispatched_payloads() {
     };
     assert_eq!(before.turn, 1);
     assert_eq!(after.turn, 2);
-    assert_ne!(before.conversation, after.conversation);
+    assert_ne!(
+        before.request.conversation().cursor(),
+        after.request.conversation().cursor()
+    );
     assert_ne!(before.request.payload_hash(), after.request.payload_hash());
 }
 
@@ -1059,7 +1091,7 @@ fn named_session_store_rejects_an_unknown_session() {
 }
 
 #[test]
-fn sqlite_session_store_deduplicates_components_and_records_prompt_provenance() {
+fn sqlite_session_store_records_the_request_attempt_response_graph() {
     let root = TempDir::new().unwrap();
     let workspace = root.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
@@ -1087,7 +1119,7 @@ fn sqlite_session_store_deduplicates_components_and_records_prompt_provenance() 
     let domains = object_kind_count(&connection, "ansi.action_domain");
     let tools = object_kind_count(&connection, "ansi.model_tool_definition");
     let requests = object_kind_count(&connection, "ansi.model_request");
-    let request_options = object_kind_count(&connection, "ansi.model_request_options");
+    let attempts = object_kind_count(&connection, "ansi.model_attempt");
     let journal_events = object_kind_count(&connection, "ansi.agent_session_event");
     let session_events = connection
         .query_row(
@@ -1106,14 +1138,74 @@ fn sqlite_session_store_deduplicates_components_and_records_prompt_provenance() 
     assert_eq!(domains, 1);
     assert_eq!(tools, expected_tools);
     assert_eq!(requests, 2);
-    assert_eq!(request_options, 1);
+    assert_eq!(
+        object_schema_count(&connection, "ansi.model_request", "ansi.model_request.v2"),
+        2
+    );
+    assert_eq!(attempts, 2);
+    assert_eq!(
+        object_link_count(&connection, "ansi.model_request"),
+        2 * (expected_tools + 2)
+    );
+    assert_eq!(
+        object_links_to_kind_count(&connection, "ansi.model_request", "ansi.system_prompt"),
+        2
+    );
+    assert_eq!(
+        object_links_to_kind_count(
+            &connection,
+            "ansi.model_request",
+            "ansi.conversation_prefix"
+        ),
+        2
+    );
+    assert_eq!(
+        object_links_to_kind_count(
+            &connection,
+            "ansi.model_request",
+            "ansi.model_tool_definition"
+        ),
+        2 * expected_tools
+    );
+    assert_eq!(object_link_count(&connection, "ansi.model_attempt"), 4);
+    assert_eq!(
+        object_links_to_kind_count(&connection, "ansi.model_attempt", "ansi.model_request"),
+        2
+    );
+    assert_eq!(
+        object_links_to_kind_count(&connection, "ansi.model_attempt", "ansi.action_domain"),
+        2
+    );
     assert_eq!(responses, 2);
+    assert_eq!(derivation_input_count(&connection, "ModelResponse:v1"), 2);
+    assert_eq!(
+        derivation_inputs_from_kind_count(&connection, "ModelResponse:v1", "ansi.model_attempt"),
+        2
+    );
+    assert_eq!(
+        derivation_producer_count(&connection, "PromptCompilation:v2"),
+        0
+    );
+    assert_eq!(object_kind_count(&connection, "ansi.provider_request"), 0);
+    assert_eq!(
+        object_kind_count(&connection, "ansi.provider_request_payload"),
+        0
+    );
+    assert_eq!(
+        object_kind_count(&connection, "ansi.model_request_options"),
+        0
+    );
+    assert_eq!(object_kind_count(&connection, "ansi.model_surface"), 0);
+    assert_eq!(
+        object_kind_count(&connection, "ansi.skill_invocation_basis"),
+        0
+    );
     assert!(journal_events > 0);
     assert_eq!(session_events, 2);
 }
 
 #[test]
-fn sqlite_session_store_records_failed_provider_invocations() {
+fn sqlite_session_store_records_attempt_failure_derivations() {
     let root = TempDir::new().unwrap();
     let workspace = root.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
@@ -1134,14 +1226,101 @@ fn sqlite_session_store_records_failed_provider_invocations() {
     drop(backend);
 
     let connection = Connection::open(store).unwrap();
-    assert_eq!(object_kind_count(&connection, "ansi.model_invocation"), 3);
+    assert_eq!(object_kind_count(&connection, "ansi.model_request"), 1);
     assert_eq!(
-        object_kind_count(&connection, "ansi.model_invocation_failure"),
+        object_schema_count(&connection, "ansi.model_request", "ansi.model_request.v2"),
+        1
+    );
+    assert_eq!(object_kind_count(&connection, "ansi.model_attempt"), 3);
+    assert_eq!(object_kind_count(&connection, "ansi.model_failure"), 3);
+    assert_eq!(object_link_count(&connection, "ansi.model_attempt"), 6);
+    assert_eq!(
+        object_links_to_kind_count(&connection, "ansi.model_attempt", "ansi.model_request"),
         3
     );
     assert_eq!(
+        object_links_to_kind_count(&connection, "ansi.model_attempt", "ansi.action_domain"),
+        3
+    );
+    assert_eq!(derivation_producer_count(&connection, "ModelFailure:v1"), 3);
+    assert_eq!(derivation_input_count(&connection, "ModelFailure:v1"), 3);
+    assert_eq!(
+        derivation_inputs_from_kind_count(&connection, "ModelFailure:v1", "ansi.model_attempt"),
+        3
+    );
+    assert_eq!(
+        derivation_producer_count(&connection, "ModelResponse:v1"),
+        0
+    );
+    assert_eq!(object_kind_count(&connection, "ansi.model_invocation"), 0);
+    assert_eq!(
+        object_kind_count(&connection, "ansi.model_invocation_failure"),
+        0
+    );
+    assert_eq!(
         object_kind_count(&connection, "ansi.provider_request_payload"),
-        1
+        0
+    );
+}
+
+#[test]
+fn sqlite_session_store_does_not_record_an_attempt_when_request_preparation_fails() {
+    let root = TempDir::new().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let store = root.path().join("state/sessions.sqlite");
+    let initial = agent(&workspace, RejectingRequestModel);
+    let mut backend = Interpreter::new(initial, StepBudget::Unlimited)
+        .with_session_store(&store)
+        .unwrap();
+
+    assert!(
+        backend
+            .submit(
+                InterpreterRequest::Text("fail before dispatch".to_owned()),
+                &mut |_event| {}
+            )
+            .is_err()
+    );
+    drop(backend);
+
+    let connection = Connection::open(store).unwrap();
+    assert_eq!(object_kind_count(&connection, "ansi.model_request"), 0);
+    assert_eq!(object_kind_count(&connection, "ansi.model_attempt"), 0);
+    assert_eq!(object_kind_count(&connection, "ansi.model_failure"), 0);
+    assert_eq!(derivation_producer_count(&connection, "ModelFailure:v1"), 0);
+}
+
+#[test]
+fn sqlite_session_store_rejects_the_previous_format() {
+    let root = TempDir::new().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let store = root.path().join("state/sessions.sqlite");
+    let initial = agent(&workspace, ScriptedModel::new(Vec::new()));
+    let backend = Interpreter::new(initial, StepBudget::Unlimited)
+        .with_session_store(&store)
+        .unwrap();
+    drop(backend);
+
+    let connection = Connection::open(&store).unwrap();
+    connection
+        .execute(
+            "UPDATE settings SET value = '3' WHERE key = 'ansi.session_store.version'",
+            [],
+        )
+        .unwrap();
+    drop(connection);
+
+    let next = agent(&workspace, ScriptedModel::new(Vec::new()));
+    let error = Interpreter::new(next, StepBudget::Unlimited)
+        .with_session_store(&store)
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported SQLite session-store version 3; expected 4")
     );
 }
 
@@ -1340,11 +1519,83 @@ fn object_kind_count(connection: &Connection, kind: &str) -> i64 {
         .unwrap()
 }
 
+fn object_schema_count(connection: &Connection, kind: &str, schema: &str) -> i64 {
+    connection
+        .query_row(
+            "SELECT COUNT(*) FROM objects WHERE kind = ?1 AND schema = ?2",
+            [kind, schema],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
 fn derivation_producer_count(connection: &Connection, producer: &str) -> i64 {
     connection
         .query_row(
             "SELECT COUNT(*) FROM derivations WHERE producer = ?1",
             [producer],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn derivation_input_count(connection: &Connection, producer: &str) -> i64 {
+    connection
+        .query_row(
+            "SELECT COUNT(*)
+             FROM derivations
+             JOIN derivation_inputs ON derivation_inputs.derivation_id = derivations.id
+             WHERE derivations.producer = ?1",
+            [producer],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn derivation_inputs_from_kind_count(
+    connection: &Connection,
+    producer: &str,
+    input_kind: &str,
+) -> i64 {
+    connection
+        .query_row(
+            "SELECT COUNT(*)
+             FROM derivations
+             JOIN derivation_inputs ON derivation_inputs.derivation_id = derivations.id
+             JOIN objects ON objects.id = derivation_inputs.input_id
+             WHERE derivations.producer = ?1 AND objects.kind = ?2",
+            [producer, input_kind],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn object_link_count(connection: &Connection, source_kind: &str) -> i64 {
+    connection
+        .query_row(
+            "SELECT COUNT(*)
+             FROM objects AS source
+             CROSS JOIN json_each(CAST(source.object_json AS TEXT), '$.links') AS link
+             WHERE source.kind = ?1",
+            [source_kind],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn object_links_to_kind_count(
+    connection: &Connection,
+    source_kind: &str,
+    target_kind: &str,
+) -> i64 {
+    connection
+        .query_row(
+            "SELECT COUNT(*)
+             FROM objects AS source
+             CROSS JOIN json_each(CAST(source.object_json AS TEXT), '$.links') AS link
+             JOIN objects AS target ON target.id = link.value
+             WHERE source.kind = ?1 AND target.kind = ?2",
+            [source_kind, target_kind],
             |row| row.get(0),
         )
         .unwrap()

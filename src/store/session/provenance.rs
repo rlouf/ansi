@@ -1,67 +1,45 @@
 use super::*;
 
-pub(super) fn put_model_invocation(
+pub(super) fn put_model_attempt(
     transaction: &StoreTransaction<'_>,
-    invocation: &ModelInvocation,
+    attempt: &ModelAttempt,
 ) -> Result<ObjectId, SessionError> {
-    let action_domain = put_typed(
-        transaction,
-        "ansi.action_domain",
-        "ansi.action_domain.v1",
-        &invocation.action_domain,
-        Vec::new(),
-    )?;
-    let surface = put_values(
-        transaction,
-        &invocation.surface,
-        "ansi.model_tool_definition",
-        "ansi.model_tool_definition.v1",
-    )?;
-    let payload = put_typed(
-        transaction,
-        "ansi.provider_request_payload",
-        "ansi.provider_request_payload.v1",
-        invocation.request.payload(),
-        Vec::new(),
-    )?;
     let system = put_typed(
         transaction,
         "ansi.system_prompt",
         "ansi.system_prompt.v1",
-        &invocation.request.system_prompt(),
+        &attempt.request.system_prompt(),
         Vec::new(),
     )?;
-    let conversation = put_conversation_prefix(transaction, invocation.request.conversation())?;
-    let options = put_typed(
+    let conversation = put_conversation_prefix(transaction, attempt.request.conversation())?;
+    let tools = put_values(
         transaction,
-        "ansi.model_request_options",
-        "ansi.model_request_options.v1",
-        invocation.request.metadata().options(),
-        Vec::new(),
-    )?;
-    let request_surface = put_values(
-        transaction,
-        invocation.request.tools(),
+        attempt.request.tools(),
         "ansi.model_tool_definition",
         "ansi.model_tool_definition.v1",
     )?;
-    let mut request_links = vec![system, conversation, options, payload];
-    request_links.extend(request_surface);
+    let mut request_links = vec![system, conversation];
+    request_links.extend(tools);
     let request = put_typed(
         transaction,
-        "ansi.provider_request",
-        "ansi.provider_request.v1",
-        &invocation.request,
+        "ansi.model_request",
+        "ansi.model_request.v2",
+        &attempt.request,
         request_links,
     )?;
-    let mut links = vec![action_domain, request];
-    links.extend(surface);
+    let action_domain = put_typed(
+        transaction,
+        "ansi.action_domain",
+        "ansi.action_domain.v1",
+        &attempt.action_domain,
+        Vec::new(),
+    )?;
     put_typed(
         transaction,
-        "ansi.model_invocation",
-        "ansi.model_invocation.v1",
-        invocation,
-        links,
+        "ansi.model_attempt",
+        "ansi.model_attempt.v1",
+        attempt,
+        vec![request, action_domain],
     )
 }
 
@@ -99,16 +77,11 @@ pub(super) fn put_conversation_prefix(
     )
 }
 
-pub(super) fn get_model_invocation(
+pub(super) fn get_model_attempt(
     store: &ContentStore,
     id: &ObjectId,
-) -> Result<ModelInvocation, SessionError> {
-    get_typed(
-        store,
-        id,
-        "ansi.model_invocation",
-        "ansi.model_invocation.v1",
-    )
+) -> Result<ModelAttempt, SessionError> {
+    get_typed(store, id, "ansi.model_attempt", "ansi.model_attempt.v1")
 }
 
 pub(super) fn put_turn(
@@ -173,7 +146,7 @@ pub(super) fn put_turn(
     }
     let manifest = TurnManifest {
         turn: trace.turn,
-        invocation_id: trace.invocation_id.clone(),
+        attempt_id: trace.attempt_id.clone(),
         conversation: trace.conversation.clone(),
         workspace_revision: trace.workspace_revision.clone(),
         action_domain: action_domain.clone(),
@@ -195,20 +168,19 @@ pub(super) fn put_turn(
     let id = put_typed(
         transaction,
         "ansi.turn_trace",
-        "ansi.turn_trace.v1",
+        "ansi.turn_trace.v2",
         &manifest,
         links,
     )?;
     Ok(TurnArtifacts {
         trace: trace.clone(),
         id,
-        action_domain,
         executions,
     })
 }
 
 pub(super) fn get_turn(store: &ContentStore, id: &ObjectId) -> Result<TurnTrace, SessionError> {
-    let manifest = get_typed::<TurnManifest>(store, id, "ansi.turn_trace", "ansi.turn_trace.v1")?;
+    let manifest = get_typed::<TurnManifest>(store, id, "ansi.turn_trace", "ansi.turn_trace.v2")?;
     let action_domain = get_action_domain(store, &manifest.action_domain)?;
     let surface = get_values::<ModelToolDefinition>(
         store,
@@ -244,7 +216,7 @@ pub(super) fn get_turn(store: &ContentStore, id: &ObjectId) -> Result<TurnTrace,
     }
     Ok(TurnTrace {
         turn: manifest.turn,
-        invocation_id: manifest.invocation_id,
+        attempt_id: manifest.attempt_id,
         conversation: manifest.conversation,
         workspace_revision: manifest.workspace_revision,
         action_domain,
@@ -379,87 +351,23 @@ pub(super) fn get_user_actions(
     Ok(actions)
 }
 
-pub(super) fn put_prompt_provenance(
+pub(super) fn put_model_response_provenance(
     transaction: &StoreTransaction<'_>,
     conversation: &[ObjectId],
     turn: &TurnArtifacts,
-    invocation: &ObjectId,
+    attempt: &ObjectId,
 ) -> Result<(), SessionError> {
-    let invocation_value = get_typed_from_transaction::<ModelInvocation>(
+    let attempt_value = get_typed_from_transaction::<ModelAttempt>(
         transaction,
-        invocation,
-        "ansi.model_invocation",
-        "ansi.model_invocation.v1",
+        attempt,
+        "ansi.model_attempt",
+        "ansi.model_attempt.v1",
     )?;
-    if invocation_value.conversation != turn.trace.conversation {
+    if attempt_value.request.conversation().cursor() != turn.trace.conversation {
         return Err(session_error(
-            "completed turn conversation does not match its invocation",
+            "completed turn conversation does not match its model attempt",
         ));
     }
-    let system = put_typed(
-        transaction,
-        "ansi.system_prompt",
-        "ansi.system_prompt.v1",
-        &invocation_value.request.system_prompt(),
-        Vec::new(),
-    )?;
-    let prefix = put_conversation_prefix(transaction, invocation_value.request.conversation())?;
-    let request_tools = invocation_value.request.tools().to_vec();
-    let surface_values = put_values(
-        transaction,
-        &request_tools,
-        "ansi.model_tool_definition",
-        "ansi.model_tool_definition.v1",
-    )?;
-    let surface = put_typed(
-        transaction,
-        "ansi.model_surface",
-        "ansi.model_surface.v1",
-        &request_tools,
-        surface_values,
-    )?;
-    let options = put_typed(
-        transaction,
-        "ansi.model_request_options",
-        "ansi.model_request_options.v1",
-        invocation_value.request.metadata().options(),
-        Vec::new(),
-    )?;
-    let mut inputs = vec![system, prefix, surface, options];
-    let skill_basis = put_typed(
-        transaction,
-        "ansi.skill_invocation_basis",
-        "ansi.skill_invocation_basis.v1",
-        &json!({
-            "catalog_digest": invocation_value.skill_catalog_digest,
-            "active_manifest_digests": invocation_value.active_skill_digests,
-        }),
-        Vec::new(),
-    )?;
-    inputs.push(skill_basis);
-    let prompt = put_typed(
-        transaction,
-        "ansi.model_request",
-        "ansi.model_request.v1",
-        &json!({
-            "model": invocation_value.request.metadata().model(),
-            "provider": invocation_value.request.metadata().provider(),
-        }),
-        inputs.clone(),
-    )?;
-    let mut derivation_inputs = inputs.clone();
-    derivation_inputs.push(turn.action_domain.clone());
-    put_derivation(
-        transaction,
-        "PromptCompilation:v2",
-        prompt.clone(),
-        derivation_inputs,
-        &json!({
-            "schema_mode": turn.trace.schema_mode,
-            "turn": turn.trace.turn,
-            "workspace_revision": turn.trace.workspace_revision,
-        }),
-    )?;
     let Some(response) = conversation.get(turn.trace.assistant_message_index) else {
         return Err(session_error("turn response index exceeds session history"));
     };
@@ -467,13 +375,27 @@ pub(super) fn put_prompt_provenance(
         transaction,
         "ModelResponse:v1",
         response.clone(),
-        vec![prompt, invocation.clone()],
+        vec![attempt.clone()],
         &json!({
             "usage": turn.trace.usage,
             "timing": turn.trace.timing,
         }),
     )?;
     put_tool_provenance(transaction, conversation, turn, response)
+}
+
+pub(super) fn put_model_failure_provenance(
+    transaction: &StoreTransaction<'_>,
+    failure: &ObjectId,
+    attempt: &ObjectId,
+) -> Result<(), SessionError> {
+    put_derivation(
+        transaction,
+        "ModelFailure:v1",
+        failure.clone(),
+        vec![attempt.clone()],
+        &json!({}),
+    )
 }
 
 pub(super) fn put_tool_provenance(

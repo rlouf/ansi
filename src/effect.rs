@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::capability::CapabilityInvocation;
-use crate::runtime::trajectory::InvocationId;
+use crate::runtime::trajectory::ModelAttemptId;
 use crate::semantic::action::Action;
 use crate::semantic::observation::Observation;
 
@@ -29,11 +29,15 @@ pub enum RetryPolicy {
 pub struct EffectId(String);
 
 impl EffectId {
-    /// Derives an effect identity from its model invocation and call position.
+    /// Derives an effect identity from its model attempt and tool-call position.
     #[must_use]
-    pub fn model_call(invocation: &InvocationId, tool_call_id: &str, call_index: usize) -> Self {
+    pub fn for_model_tool_call(
+        attempt: &ModelAttemptId,
+        tool_call_id: &str,
+        call_index: usize,
+    ) -> Self {
         let mut hasher = blake3::Hasher::new_derive_key(EFFECT_ID_DOMAIN);
-        hasher.update(invocation.as_str().as_bytes());
+        hasher.update(attempt.as_str().as_bytes());
         hasher.update(tool_call_id.as_bytes());
         hasher.update(&call_index.to_le_bytes());
         Self(format!("eff:{}", hasher.finalize().to_hex()))

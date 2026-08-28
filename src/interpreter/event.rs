@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::provider::conversation::ConversationMessage;
 use crate::provider::model::ModelToolDefinition;
-use crate::runtime::trajectory::ModelInvocation;
+use crate::runtime::trajectory::ModelAttempt;
 use crate::semantic::domain::ActionDomain;
 use crate::semantic::observation::CommandFinished;
 use crate::session::output::{CommandResult, RecordedOutput};
@@ -92,13 +92,13 @@ pub enum InterpreterInspection {
     /// Describes the skill catalog and active manifests.
     Skills(Box<SkillInspection>),
     /// Preserves one exact dispatched model request.
-    Request(Box<ModelInvocation>),
+    Request(Box<ModelAttempt>),
     /// Preserves two exact requests selected for comparison.
     RequestDiff {
         /// Stores the earlier request.
-        before: Box<ModelInvocation>,
+        before: Box<ModelAttempt>,
         /// Stores the later request.
-        after: Box<ModelInvocation>,
+        after: Box<ModelAttempt>,
     },
     /// Lists sessions visible in the current workspace.
     Sessions(Vec<InterpreterSessionSummary>),

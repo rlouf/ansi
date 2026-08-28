@@ -220,11 +220,13 @@ be combined with `--session-store`, `--resume`, `--continue`, or `--name`.
 
 The store uses an append-only orchestration journal with atomic branch-head
 pointers. Journal events link independently content-addressed messages, action
-domains, tool definitions, actions, observations, and outputs; exact
-model-turn provenance is recorded as linked derivations. The store accepts only
-the current journal format; it contains conversation and capability history and
-should be protected like other local development state. On Unix, ansi restricts
-the default `$HOME/.ansi` directory to the current user.
+domains, tool definitions, actions, observations, and outputs. Each exact model
+request links its system prompt, conversation prefix, and ordered tool
+definitions. A numbered model attempt links that request and its action domain;
+the resulting response or failure is recorded as a derivation from the attempt.
+The store accepts only the current journal format; it contains conversation and
+capability history and should be protected like other local development state.
+On Unix, ansi restricts the default `$HOME/.ansi` directory to the current user.
 
 ### Terminal output
 

@@ -2,7 +2,7 @@ use crate::interpreter::{
     CommandOutputInspection, ContextInspection, InterpreterInspection, InterpreterSessionSummary,
     SkillInspection, TurnInspection, TurnSummary,
 };
-use crate::runtime::trajectory::ModelInvocation;
+use crate::runtime::trajectory::ModelAttempt;
 use crate::session::output::RecordedOutput;
 use crate::skill::{SkillDiagnosticSeverity, SkillScope};
 
@@ -160,31 +160,31 @@ fn render_skills(skills: &SkillInspection) -> String {
     rendered
 }
 
-fn render_request(invocation: &ModelInvocation) -> String {
-    let messages = pretty_json(invocation.request.conversation().messages());
-    let tools = pretty_json(invocation.request.tools());
-    let options = pretty_json(invocation.request.metadata().options());
-    let payload = pretty_json(invocation.request.payload());
+fn render_request(attempt: &ModelAttempt) -> String {
+    let messages = pretty_json(attempt.request.conversation().messages());
+    let tools = pretty_json(attempt.request.tools());
+    let options = pretty_json(attempt.request.metadata().options());
+    let payload = pretty_json(attempt.request.payload());
     format!(
-        "model request\n\ninvocation: {}\nturn: {}\nattempt: {}\nprovider: {}\nmodel: {}\nmode: {:?}\nschema mode: {:?}\npayload hash: {}\n\nsystem prompt:\n{}\n\nmessages:\n{}\n\ntool definitions:\n{}\n\nprovider options:\n{}\n\nexact provider payload:\n{}\n\naction domain:\n{:#?}",
-        invocation.id().as_str(),
-        invocation.turn,
-        invocation.attempt,
-        invocation.request.metadata().provider(),
-        invocation.request.metadata().model(),
-        invocation.request.mode(),
-        invocation.schema_mode,
-        invocation.request.payload_hash(),
-        invocation.request.system_prompt(),
+        "model request\n\nattempt: {}\nturn: {}\nnumber: {}\nprovider: {}\nmodel: {}\nmode: {:?}\nschema mode: {:?}\npayload hash: {}\n\nsystem prompt:\n{}\n\nmessages:\n{}\n\ntool definitions:\n{}\n\nprovider options:\n{}\n\nexact provider payload:\n{}\n\naction domain:\n{:#?}",
+        attempt.id().as_str(),
+        attempt.turn,
+        attempt.number,
+        attempt.request.metadata().provider(),
+        attempt.request.metadata().model(),
+        attempt.request.mode(),
+        attempt.schema_mode,
+        attempt.request.payload_hash(),
+        attempt.request.system_prompt(),
         messages,
         tools,
         options,
         payload,
-        invocation.action_domain,
+        attempt.action_domain,
     )
 }
 
-fn render_request_diff(before: &ModelInvocation, after: &ModelInvocation) -> String {
+fn render_request_diff(before: &ModelAttempt, after: &ModelAttempt) -> String {
     let mut rendered = format!(
         "model request diff: turn {} -> turn {}\n\n{}\n{}\n",
         before.turn,

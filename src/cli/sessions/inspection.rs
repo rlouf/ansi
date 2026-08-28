@@ -11,7 +11,7 @@ pub(super) fn render_session_inspection(
         println!(
             "{}",
             encode_cli_json(&json!({
-                "schema": "ansi.session_inspection.v1",
+                "schema": "ansi.session_inspection.v2",
                 "session": inspection_session_value(workspace_root, &snapshot.summary),
                 "view": view,
             }))?
@@ -68,10 +68,10 @@ fn inspection_view(snapshot: &SessionSnapshot, args: &SessionShowArgs) -> Result
         }));
     }
     if args.request {
-        let invocation = selected_invocation(snapshot, selected)?;
+        let attempt = selected_attempt(snapshot, selected)?;
         return Ok(json!({
             "kind": "request",
-            "invocation": invocation_value(invocation),
+            "attempt": attempt_value(attempt),
         }));
     }
     if let Some(entry) = selected {
@@ -113,14 +113,14 @@ fn selected_turn<'a>(
     Ok(None)
 }
 
-fn selected_invocation<'a>(
+fn selected_attempt<'a>(
     snapshot: &'a SessionSnapshot,
     selected: Option<&'a TranscriptEntry>,
-) -> Result<&'a ModelInvocation, CliError> {
+) -> Result<&'a ModelAttempt, CliError> {
     if let Some(entry) = selected {
         for event in entry.agent_events.iter().rev() {
-            if let SessionEvent::ModelInvocationPrepared(invocation) = event {
-                return Ok(invocation);
+            if let SessionEvent::ModelAttemptPrepared(attempt) = event {
+                return Ok(attempt);
             }
         }
         let turn = entry.turn.unwrap_or_default();
@@ -129,8 +129,8 @@ fn selected_invocation<'a>(
     let events = snapshot.log.active_events();
     for entry in events.into_iter().rev() {
         for event in entry.agent_events.iter().rev() {
-            if let SessionEvent::ModelInvocationPrepared(invocation) = event {
-                return Ok(invocation);
+            if let SessionEvent::ModelAttemptPrepared(attempt) = event {
+                return Ok(attempt);
             }
         }
     }
@@ -244,17 +244,17 @@ fn command_value(command: &crate::semantic::observation::CommandFinished) -> Val
     })
 }
 
-fn invocation_value(invocation: &ModelInvocation) -> Value {
-    let request = &invocation.request;
+fn attempt_value(attempt: &ModelAttempt) -> Value {
+    let request = &attempt.request;
     json!({
-        "id": invocation.id().as_str(),
-        "turn": invocation.turn,
-        "attempt": invocation.attempt,
-        "schema_mode": invocation.schema_mode,
-        "workspace_revision": invocation.workspace_revision,
-        "action_domain": invocation.action_domain,
-        "skill_catalog_digest": invocation.skill_catalog_digest,
-        "active_skill_digests": invocation.active_skill_digests,
+        "id": attempt.id().as_str(),
+        "turn": attempt.turn,
+        "number": attempt.number,
+        "schema_mode": attempt.schema_mode,
+        "workspace_revision": attempt.action_domain.workspace_revision(),
+        "action_domain": attempt.action_domain,
+        "skill_catalog_digest": attempt.skill_catalog_digest,
+        "active_skill_digests": attempt.active_skill_digests,
         "request": {
             "provider": request.metadata().provider(),
             "model": request.metadata().model(),
@@ -271,11 +271,11 @@ fn invocation_value(invocation: &ModelInvocation) -> Value {
 
 fn session_event_value(event: &SessionEvent) -> Value {
     match event {
-        SessionEvent::ModelInvocationPrepared(invocation) => {
-            json!({"kind": "model_invocation_prepared", "invocation": invocation_value(invocation)})
+        SessionEvent::ModelAttemptPrepared(attempt) => {
+            json!({"kind": "model_attempt_prepared", "attempt": attempt_value(attempt)})
         }
-        SessionEvent::ModelInvocationFailed(failure) => {
-            json!({"kind": "model_invocation_failed", "failure": failure})
+        SessionEvent::ModelAttemptFailed(failure) => {
+            json!({"kind": "model_attempt_failed", "failure": failure})
         }
         SessionEvent::EffectRecorded(effect) => {
             json!({"kind": "effect_recorded", "effect": effect})
@@ -377,8 +377,8 @@ fn render_inspection_human(
         return render_commands_human(entry);
     }
     if args.request {
-        let invocation = selected_invocation(snapshot, selected)?;
-        let inspection = InterpreterInspection::Request(Box::new(invocation.clone()));
+        let attempt = selected_attempt(snapshot, selected)?;
+        let inspection = InterpreterInspection::Request(Box::new(attempt.clone()));
         let rendered = crate::ui::line::inspection::render_inspection(&inspection);
         println!("{rendered}");
         return Ok(());
@@ -452,8 +452,8 @@ fn render_events_human(
 
 const fn session_event_kind(event: &SessionEvent) -> &'static str {
     match event {
-        SessionEvent::ModelInvocationPrepared(_invocation) => "model_invocation_prepared",
-        SessionEvent::ModelInvocationFailed(_failure) => "model_invocation_failed",
+        SessionEvent::ModelAttemptPrepared(_attempt) => "model_attempt_prepared",
+        SessionEvent::ModelAttemptFailed(_failure) => "model_attempt_failed",
         SessionEvent::EffectRecorded(_effect) => "effect_recorded",
         SessionEvent::ContextTransformed(_transform) => "context_transformed",
         SessionEvent::MessageAppended(_message) => "message_appended",

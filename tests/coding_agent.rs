@@ -7,14 +7,13 @@ use ansi::provider::conversation::{
 };
 use ansi::provider::model::{
     CancellationToken, ConversationModel, ConversationModelOutput, ModelError, ModelEventSink,
-    ModelGeneration, ProviderRequest,
+    ModelGeneration, ModelRequest,
 };
 use ansi::runtime::agent::{
     AgentState, CodingAgent, CodingAgentError, CodingAgentEvent, CodingAgentEventSink,
     CodingStepOutcome, CodingTraceEvent, RecoveryConfig,
 };
 use ansi::runtime::session::SessionEvent;
-use ansi::runtime::turn::TurnInvocation;
 use ansi::semantic::action::Action;
 use ansi::semantic::observation::Observation;
 use ansi::surface::builtin::CLAUDE_TOOL_NAMES;
@@ -64,7 +63,7 @@ impl ScriptedConversationModel {
 impl ConversationModel for ScriptedConversationModel {
     fn generate<'a>(
         &'a mut self,
-        request: &'a ProviderRequest,
+        request: &'a ModelRequest,
         _events: &'a mut dyn ModelEventSink,
         _cancellation: CancellationToken,
     ) -> ModelGeneration<'a> {
@@ -181,7 +180,7 @@ fn context_compaction_preserves_history_and_changes_only_model_input() {
 
     agent.submit_user("Continue.").unwrap();
     agent.step().unwrap();
-    let request = &agent.model_invocations()[1].request;
+    let request = &agent.model_attempts()[1].request;
     assert_eq!(request.conversation().messages().len(), 2);
     let ConversationMessage::User(summary) = &request.conversation().messages()[0] else {
         panic!("compacted request should start with the summary");
@@ -338,10 +337,10 @@ fn bash_observation_rescans_files_created_during_the_call() {
             ansi::runtime::session::SessionEvent::EffectRecorded(terminal) => {
                 let _ = terminal;
             }
-            ansi::runtime::session::SessionEvent::ModelInvocationPrepared(invocation) => {
+            ansi::runtime::session::SessionEvent::ModelAttemptPrepared(invocation) => {
                 let _ = invocation;
             }
-            ansi::runtime::session::SessionEvent::ModelInvocationFailed(failure) => {
+            ansi::runtime::session::SessionEvent::ModelAttemptFailed(failure) => {
                 let _ = failure;
             }
             ansi::runtime::session::SessionEvent::ContextTransformed(transform) => {
@@ -530,10 +529,11 @@ fn compiler_receives_and_records_the_exact_turn_surface() {
     assert_eq!(turn.schema_mode, SchemaConstraintMode::Static);
     assert_eq!(turn.action_domain, agent.action_domain());
     assert_eq!(turn.surface, agent.tool_definitions());
-    let invocation = TurnInvocation::new(agent.model_invocations()[0].clone());
-    let encoded = serde_json::to_vec(&invocation).unwrap();
-    let decoded: TurnInvocation = serde_json::from_slice(&encoded).unwrap();
-    assert_eq!(decoded, invocation);
+    let attempt = agent.model_attempts()[0].clone();
+    let encoded = serde_json::to_vec(&attempt).unwrap();
+    let decoded: ansi::runtime::trajectory::ModelAttempt =
+        serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded, attempt);
 }
 
 #[test]

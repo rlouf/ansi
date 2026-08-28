@@ -146,27 +146,29 @@ pub(super) fn put_journal_event(
     transaction: &StoreTransaction<'_>,
     event: &SessionEvent,
 ) -> Result<JournalEventArtifacts, SessionError> {
-    let (manifest, links, message, turn, invocation) = match event {
-        SessionEvent::ModelInvocationPrepared(invocation) => {
-            let id = put_model_invocation(transaction, invocation)?;
+    let mut failed_attempt = None;
+    let (manifest, links, message, turn, attempt) = match event {
+        SessionEvent::ModelAttemptPrepared(attempt) => {
+            let id = put_model_attempt(transaction, attempt)?;
             (
-                JournalEventManifest::ModelInvocationPrepared(id.clone()),
+                JournalEventManifest::ModelAttemptPrepared(id.clone()),
                 vec![id.clone()],
                 None,
                 None,
-                Some((invocation.id().clone(), id.clone())),
+                Some((attempt.id().clone(), id.clone())),
             )
         }
-        SessionEvent::ModelInvocationFailed(failure) => {
+        SessionEvent::ModelAttemptFailed(failure) => {
             let id = put_typed(
                 transaction,
-                "ansi.model_invocation_failure",
-                "ansi.model_invocation_failure.v1",
+                "ansi.model_failure",
+                "ansi.model_failure.v1",
                 failure,
                 Vec::new(),
             )?;
+            failed_attempt = Some((failure.attempt_id.clone(), id.clone()));
             (
-                JournalEventManifest::ModelInvocationFailed(id.clone()),
+                JournalEventManifest::ModelAttemptFailed(id.clone()),
                 vec![id],
                 None,
                 None,
@@ -344,7 +346,8 @@ pub(super) fn put_journal_event(
         id,
         message,
         turn,
-        invocation,
+        attempt,
+        failure: failed_attempt,
     })
 }
 
@@ -358,15 +361,15 @@ pub(super) fn get_journal_events(
         let manifest =
             get_typed::<JournalEventManifest>(store, id, JOURNAL_EVENT_KIND, JOURNAL_EVENT_SCHEMA)?;
         let event = match manifest {
-            JournalEventManifest::ModelInvocationPrepared(invocation) => {
-                SessionEvent::ModelInvocationPrepared(get_model_invocation(store, &invocation)?)
+            JournalEventManifest::ModelAttemptPrepared(attempt) => {
+                SessionEvent::ModelAttemptPrepared(get_model_attempt(store, &attempt)?)
             }
-            JournalEventManifest::ModelInvocationFailed(failure) => {
-                SessionEvent::ModelInvocationFailed(get_typed(
+            JournalEventManifest::ModelAttemptFailed(failure) => {
+                SessionEvent::ModelAttemptFailed(get_typed(
                     store,
                     &failure,
-                    "ansi.model_invocation_failure",
-                    "ansi.model_invocation_failure.v1",
+                    "ansi.model_failure",
+                    "ansi.model_failure.v1",
                 )?)
             }
             JournalEventManifest::EffectRecorded(event) => SessionEvent::EffectRecorded(get_typed(

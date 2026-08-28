@@ -10,7 +10,7 @@ use crate::skill::{SkillActivation, SkillCatalogSnapshot, SkillManifest, SkillRe
 
 use super::agent::{AgentState, CodingTraceEvent, UserActionTrace};
 use super::context::ContextTransform;
-use super::trajectory::{ModelInvocation, ModelInvocationFailure, Trajectory, TurnTrace};
+use super::trajectory::{ModelAttempt, ModelFailure, Trajectory, TurnTrace};
 
 /// One durable fact in agent-session order.
 ///
@@ -19,10 +19,10 @@ use super::trajectory::{ModelInvocation, ModelInvocationFailure, Trajectory, Tur
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum SessionEvent {
-    /// Records one exact model invocation before provider dispatch.
-    ModelInvocationPrepared(ModelInvocation),
-    /// Records a prepared invocation that did not yield an accepted response.
-    ModelInvocationFailed(ModelInvocationFailure),
+    /// Records one exact model attempt before provider dispatch.
+    ModelAttemptPrepared(ModelAttempt),
+    /// Records a model attempt that did not yield an accepted response.
+    ModelAttemptFailed(ModelFailure),
     /// Records one fact in an external effect lifecycle.
     EffectRecorded(EffectEvent),
     /// Replaces only the model-visible context and retains its exact source.
@@ -60,8 +60,8 @@ pub struct SessionProjection {
     user_actions: Vec<UserActionTrace>,
     turns: usize,
     state: AgentState,
-    invocations: Vec<ModelInvocation>,
-    invocation_failures: Vec<ModelInvocationFailure>,
+    attempts: Vec<ModelAttempt>,
+    failures: Vec<ModelFailure>,
     effect_events: Vec<EffectEvent>,
     context_transforms: Vec<ContextTransform>,
     skill_catalogs: Vec<SkillCatalogSnapshot>,
@@ -90,8 +90,8 @@ impl SessionProjection {
             user_actions,
             turns,
             state,
-            invocations: Vec::new(),
-            invocation_failures: Vec::new(),
+            attempts: Vec::new(),
+            failures: Vec::new(),
             effect_events: Vec::new(),
             context_transforms: Vec::new(),
             skill_catalogs: Vec::new(),
@@ -143,12 +143,12 @@ impl SessionProjection {
                 self.skill_resource_reads.push(resource.clone());
                 Ok(())
             }
-            SessionEvent::ModelInvocationPrepared(invocation) => {
-                self.invocations.push(invocation.clone());
+            SessionEvent::ModelAttemptPrepared(attempt) => {
+                self.attempts.push(attempt.clone());
                 Ok(())
             }
-            SessionEvent::ModelInvocationFailed(failure) => {
-                self.invocation_failures.push(failure.clone());
+            SessionEvent::ModelAttemptFailed(failure) => {
+                self.failures.push(failure.clone());
                 Ok(())
             }
             SessionEvent::EffectRecorded(event) => {
@@ -252,16 +252,16 @@ impl SessionProjection {
         self.state
     }
 
-    /// Returns exact provider invocations in preparation order.
+    /// Returns exact model attempts in preparation order.
     #[must_use]
-    pub fn invocations(&self) -> &[ModelInvocation] {
-        &self.invocations
+    pub fn attempts(&self) -> &[ModelAttempt] {
+        &self.attempts
     }
 
-    /// Returns prepared invocations that did not yield accepted responses.
+    /// Returns model attempts that did not yield accepted responses.
     #[must_use]
-    pub fn invocation_failures(&self) -> &[ModelInvocationFailure] {
-        &self.invocation_failures
+    pub fn failures(&self) -> &[ModelFailure] {
+        &self.failures
     }
 
     /// Returns durable external-effect facts in lifecycle order.
