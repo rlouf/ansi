@@ -1641,8 +1641,10 @@ fn help_exposes_the_packaged_profiles() {
 fn terminal_turn_defaults_to_the_exact_pi_tool_surface() {
     let root = TempDir::new().unwrap();
     let server = FakeServer::new(vec![assistant_stream("Done.")]);
+    let home = TempDir::new().unwrap();
     let output = command()
         .current_dir(root.path())
+        .env("HOME", home.path())
         .args([
             "--ephemeral",
             "Inspect this repository.",
@@ -1694,8 +1696,10 @@ fn dynamic_constraints_narrow_the_provider_tool_surface() {
     )
     .unwrap();
     let server = FakeServer::new(vec![assistant_stream("Done.")]);
+    let home = TempDir::new().unwrap();
     let output = command()
         .current_dir(root.path())
+        .env("HOME", home.path())
         .args([
             "--ephemeral",
             "Inspect this repository.",
@@ -1834,8 +1838,10 @@ fn shell_command_profile_executes_command_text_without_exposing_file_read_or_sea
         assistant_stream("cat input.txt"),
         assistant_stream("Inspected."),
     ]);
+    let home = TempDir::new().unwrap();
     let output = command()
         .current_dir(root.path())
+        .env("HOME", home.path())
         .args([
             "--ephemeral",
             "Inspect input.txt.",
