@@ -193,14 +193,13 @@ fn ranged_read_unlocks_revision_bound_batch_edit_and_overwrite() {
     let mut knowledge = KnowledgeState::new();
     observe(&mut world, &mut knowledge);
     let notes = file(&knowledge, "notes.txt");
-    let unread_revision = revision(&knowledge, notes);
 
-    let unread = execute(
+    let mismatched = execute(
         &mut world,
         &mut knowledge,
         Action::Edit(Edit {
             file: notes,
-            base_revision: unread_revision,
+            base_revision: Revision::new("0".repeat(64)),
             replacements: vec![Replacement {
                 search: "beta".into(),
                 replacement: "BETA".into(),
@@ -208,7 +207,8 @@ fn ranged_read_unlocks_revision_bound_batch_edit_and_overwrite() {
             replace_all: false,
         }),
     );
-    assert_eq!(rejection(unread), RejectionReason::MissingSnapshot);
+    assert_eq!(rejection(mismatched), RejectionReason::StaleRevision);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "alpha\nbeta\ngamma\n");
 
     let read = execute(
         &mut world,
@@ -357,6 +357,45 @@ fn search_is_scoped_typed_and_bounded() {
     assert_eq!(search.output, SearchOutput::Content);
     assert_eq!(search.matches.len(), 2);
     assert!(search.truncated);
+}
+
+#[test]
+fn bash_does_not_revoke_revision_bound_edits() {
+    let workspace = TempDir::new().unwrap();
+    let path = workspace.path().join("notes.txt");
+    fs::write(&path, "alpha\nbeta\n").unwrap();
+    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut knowledge = KnowledgeState::new();
+    observe(&mut world, &mut knowledge);
+    let notes = read(&mut world, &mut knowledge, "notes.txt");
+
+    let command = execute(
+        &mut world,
+        &mut knowledge,
+        Action::Bash(Bash {
+            command: "true".into(),
+            timeout_millis: Some(5_000),
+        }),
+    );
+    assert!(matches!(command, Observation::CommandFinished(_)));
+    observe(&mut world, &mut knowledge);
+    let base = revision(&knowledge, notes);
+
+    let edited = execute(
+        &mut world,
+        &mut knowledge,
+        Action::Edit(Edit {
+            file: notes,
+            base_revision: base,
+            replacements: vec![Replacement {
+                search: "beta".into(),
+                replacement: "BETA".into(),
+            }],
+            replace_all: false,
+        }),
+    );
+    assert!(matches!(edited, Observation::EditApplied(_)), "{edited:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "alpha\nBETA\n");
 }
 
 #[test]

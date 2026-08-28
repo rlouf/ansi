@@ -37,8 +37,6 @@ pub enum ModelResultErrorCode {
     InvalidGlob,
     /// A regular expression is invalid.
     InvalidRegex,
-    /// A mutation lacks a fresh snapshot.
-    MissingSnapshot,
     /// A generated revision is stale.
     StaleRevision,
     /// An edit target is absent.
@@ -72,7 +70,6 @@ impl ModelResultErrorCode {
             Self::InvalidUtf8 => "invalid_utf8",
             Self::InvalidGlob => "invalid_glob",
             Self::InvalidRegex => "invalid_regex",
-            Self::MissingSnapshot => "missing_snapshot",
             Self::StaleRevision => "stale_revision",
             Self::EditTargetNotFound => "edit_target_not_found",
             Self::AmbiguousEditTarget => "ambiguous_edit_target",

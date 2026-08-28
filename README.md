@@ -508,10 +508,11 @@ harness.
 ## Filesystem safety
 
 File operations reject parent traversal, paths outside the canonical root, and
-symbolic links in path components. Writes and exact edits require a fresh read
-snapshot for existing files and use atomic replacement. Bash clears read
-authority, captures bounded stdout/stderr concurrently, enforces a deadline,
-and kills the process group on timeout.
+symbolic links in path components. Overwrites and exact edits name the file
+revision the model observed; the executor rehashes the file immediately before
+atomic replacement and rejects the action as stale when the content moved.
+Bash invalidates cached workspace observations, captures bounded stdout/stderr
+concurrently, enforces a deadline, and kills the process group on timeout.
 
 This is not a security sandbox. Bash has the operating-system authority of the
 `ansi` process; use an OS or container boundary for untrusted models or

@@ -304,7 +304,6 @@ fn rejection_tool_code(reason: RejectionReason) -> ModelResultErrorCode {
         RejectionReason::InvalidUtf8 => ModelResultErrorCode::InvalidUtf8,
         RejectionReason::InvalidGlob => ModelResultErrorCode::InvalidGlob,
         RejectionReason::InvalidRegex => ModelResultErrorCode::InvalidRegex,
-        RejectionReason::MissingSnapshot => ModelResultErrorCode::MissingSnapshot,
         RejectionReason::StaleRevision => ModelResultErrorCode::StaleRevision,
         RejectionReason::EditTargetNotFound => ModelResultErrorCode::EditTargetNotFound,
         RejectionReason::AmbiguousEditTarget => ModelResultErrorCode::AmbiguousEditTarget,

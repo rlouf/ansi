@@ -167,8 +167,6 @@ pub enum RejectionReason {
     InvalidGlob,
     /// A regular expression is invalid.
     InvalidRegex,
-    /// A file lacks a fresh read snapshot required for mutation.
-    MissingSnapshot,
     /// A selected revision is no longer current.
     StaleRevision,
     /// An exact edit target was not found.
