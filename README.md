@@ -164,7 +164,8 @@ provider-neutral prompt. `/request` shows the latest exact dispatched request,
 `/request N` selects a turn, and `/request diff A B` compares request
 components. `/diff` inspects the worktree without consuming a turn, and
 `/fork`, `/sessions`, and `/switch` manage
-context branches. Ctrl-C requests cancellation of streamed model output;
+context branches. Ctrl-C cancels the turn: streamed model output stops and a
+running shell command's process group is killed;
 Ctrl-D or `/quit` exits. Only names in the command catalog are interpreted by
 the harness; other slash-prefixed input, including absolute paths, remains
 ordinary prompt text.
@@ -512,7 +513,8 @@ symbolic links in path components. Overwrites and exact edits name the file
 revision the model observed; the executor rehashes the file immediately before
 atomic replacement and rejects the action as stale when the content moved.
 Bash invalidates cached workspace observations, captures bounded stdout/stderr
-concurrently, enforces a deadline, and kills the process group on timeout.
+concurrently, enforces a deadline, and kills the process group on timeout or
+cancellation.
 
 This is not a security sandbox. Bash has the operating-system authority of the
 `ansi` process; use an OS or container boundary for untrusted models or

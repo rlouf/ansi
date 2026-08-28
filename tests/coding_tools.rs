@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use ansi::provider::model::CancellationToken;
 use ansi::semantic::action::{
     Action, Bash, Edit, Glob, Read, Replacement, Search, SearchOutput, Write, WriteTarget,
 };
@@ -35,7 +36,7 @@ fn execute(
     knowledge: &mut KnowledgeState,
     action: Action,
 ) -> Observation {
-    let observation = world.execute(action).unwrap();
+    let observation = world.execute(action, &CancellationToken::new()).unwrap();
     knowledge.apply(&observation);
     observation
 }
@@ -400,6 +401,36 @@ fn multiline_search_reports_matches_past_the_last_line_without_panicking() {
     assert_eq!(end.matches.len(), 1);
     assert_eq!(end.matches[0].line, Some(1));
     assert_eq!(end.matches[0].excerpt, "alpha");
+}
+
+#[test]
+fn bash_stops_when_cancellation_is_requested() {
+    let workspace = TempDir::new().unwrap();
+    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut knowledge = KnowledgeState::new();
+    observe(&mut world, &mut knowledge);
+    let cancellation = CancellationToken::new();
+    let trigger = cancellation.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        trigger.cancel();
+    });
+
+    let started = Instant::now();
+    let observation = world
+        .execute(
+            Action::Bash(Bash {
+                command: "sleep 5".into(),
+                timeout_millis: Some(5_000),
+            }),
+            &cancellation,
+        )
+        .unwrap();
+    canceller.join().unwrap();
+    knowledge.apply(&observation);
+
+    assert_eq!(rejection(observation), RejectionReason::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 #[test]

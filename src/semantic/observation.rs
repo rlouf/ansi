@@ -181,6 +181,8 @@ pub enum RejectionReason {
     SpawnFailed,
     /// A process exceeded its deadline.
     Timeout,
+    /// A process was stopped because the user cancelled the turn.
+    Cancelled,
     /// The world does not implement this semantic action.
     Unsupported,
     /// Another recoverable I/O failure occurred.

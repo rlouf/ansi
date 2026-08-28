@@ -53,6 +53,8 @@ pub enum ModelResultErrorCode {
     SpawnFailed,
     /// A process exceeded its deadline.
     Timeout,
+    /// A process was stopped because the user cancelled the turn.
+    Cancelled,
     /// A response exceeded the per-turn call bound.
     CallLimit,
 }
@@ -78,6 +80,7 @@ impl ModelResultErrorCode {
             Self::Io => "io",
             Self::SpawnFailed => "spawn_failed",
             Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
             Self::CallLimit => "call_limit",
         }
     }

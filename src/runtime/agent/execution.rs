@@ -98,7 +98,11 @@ where
                                 return error;
                             }
                         }
-                        let observation = match self.tools.execute_action(action.clone()) {
+                        let cancellation = sink.cancellation_token();
+                        let observation = match self
+                            .tools
+                            .execute_action(action.clone(), &cancellation)
+                        {
                             Ok(observation) => observation,
                             Err(error) => {
                                 let error = error.to_string();

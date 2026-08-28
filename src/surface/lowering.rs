@@ -311,6 +311,7 @@ fn rejection_tool_code(reason: RejectionReason) -> ModelResultErrorCode {
         RejectionReason::InputTooLarge => ModelResultErrorCode::InputTooLarge,
         RejectionReason::SpawnFailed => ModelResultErrorCode::SpawnFailed,
         RejectionReason::Timeout => ModelResultErrorCode::Timeout,
+        RejectionReason::Cancelled => ModelResultErrorCode::Cancelled,
         RejectionReason::Unsupported => ModelResultErrorCode::UnknownTool,
         RejectionReason::Io => ModelResultErrorCode::Io,
     }

@@ -666,7 +666,8 @@ where
                 sink,
             )?;
         }
-        let observation = match self.tools.execute_action(action) {
+        let cancellation = sink.cancellation_token();
+        let observation = match self.tools.execute_action(action, &cancellation) {
             Ok(observation) => observation,
             Err(error) => {
                 if let Some((id, _retry_policy)) = effect {
@@ -796,13 +797,14 @@ where
             });
         }
         sink.emit(CodingAgentEvent::ActionStarted(action.clone()));
-        let observation =
-            self.tools
-                .execute_action(action)
-                .map_err(|error| CodingAgentError::Observation {
-                    code: ModelResultErrorCode::Io,
-                    message: error.to_string(),
-                })?;
+        let cancellation = sink.cancellation_token();
+        let observation = self
+            .tools
+            .execute_action(action, &cancellation)
+            .map_err(|error| CodingAgentError::Observation {
+                code: ModelResultErrorCode::Io,
+                message: error.to_string(),
+            })?;
         sink.emit(CodingAgentEvent::Observation(observation.clone()));
         Ok(observation)
     }

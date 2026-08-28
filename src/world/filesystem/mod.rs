@@ -26,6 +26,7 @@ use tempfile::NamedTempFile;
 use wait_timeout::ChildExt;
 
 use crate::capability::{ProviderSetupError, SessionContext, ToolContract};
+use crate::provider::model::CancellationToken;
 use crate::semantic::action::{Action, Bash, Replacement, Search, SearchOutput, WriteTarget};
 use crate::semantic::observation::{
     ActionRejected, CommandFinished, EditApplied, FileRead, FileWritten, FilesFound, Observation,
@@ -43,6 +44,7 @@ const DEFAULT_GREP_RESULTS: usize = 250;
 const DEFAULT_BASH_TIMEOUT_MILLIS: u64 = 120_000;
 const MAX_BASH_TIMEOUT_MILLIS: u64 = 600_000;
 const MAX_BASH_CAPTURE_BYTES: usize = 1_048_576;
+const BASH_CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug)]
 struct ActionFailure {
@@ -676,7 +678,11 @@ impl FilesystemWorld {
         Ok(OperationResult::new(observation))
     }
 
-    fn bash(&mut self, bash: Bash) -> Result<OperationResult, ActionFailure> {
+    fn bash(
+        &mut self,
+        bash: Bash,
+        cancellation: &CancellationToken,
+    ) -> Result<OperationResult, ActionFailure> {
         let Bash {
             command: command_text,
             timeout_millis,
@@ -719,15 +725,24 @@ impl FilesystemWorld {
         let child_id = child.id();
         let stdout = child.stdout.take().map(capture_pipe);
         let stderr = child.stderr.take().map(capture_pipe);
-        let status = child
-            .wait_timeout(Duration::from_millis(timeout))
-            .map_err(|error| {
-                ActionFailure::new(
-                    RejectionReason::Io,
-                    format!("waiting for bash failed: {error}"),
-                )
-            })?;
-        let timed_out = status.is_none();
+        let deadline = started + Duration::from_millis(timeout);
+        let status = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let status = child
+                .wait_timeout(remaining.min(BASH_CANCELLATION_POLL_INTERVAL))
+                .map_err(|error| {
+                    ActionFailure::new(
+                        RejectionReason::Io,
+                        format!("waiting for bash failed: {error}"),
+                    )
+                })?;
+            if status.is_some() || cancellation.is_cancelled() || remaining.is_zero() {
+                break status;
+            }
+        };
+        let interrupted = status.is_none();
+        let cancelled = interrupted && cancellation.is_cancelled();
+        let timed_out = interrupted && !cancelled;
         let status = if let Some(status) = status {
             status
         } else {
@@ -735,13 +750,19 @@ impl FilesystemWorld {
             child.wait().map_err(|error| {
                 ActionFailure::new(
                     RejectionReason::Io,
-                    format!("reaping timed-out bash failed: {error}"),
+                    format!("reaping interrupted bash failed: {error}"),
                 )
             })?
         };
         let stdout = join_capture(stdout)?;
         let stderr = join_capture(stderr)?;
         let duration_millis = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        if cancelled {
+            return Err(ActionFailure::new(
+                RejectionReason::Cancelled,
+                format!("command cancelled after {duration_millis} ms"),
+            ));
+        }
         let workspace = self.observe_workspace()?;
         let observation = Observation::CommandFinished(CommandFinished {
             command: command_text,
@@ -1082,7 +1103,11 @@ impl World for FilesystemWorld {
             .map_err(|failure| WorldError::new(failure.message))
     }
 
-    fn execute(&mut self, action: Action) -> Result<Observation, WorldError> {
+    fn execute(
+        &mut self,
+        action: Action,
+        cancellation: &CancellationToken,
+    ) -> Result<Observation, WorldError> {
         let attempted = action.clone();
         let result = match action {
             Action::Read(read) => self
@@ -1106,7 +1131,7 @@ impl World for FilesystemWorld {
             }),
             Action::Glob(glob) => self.glob(glob.pattern, glob.path),
             Action::Search(search) => self.search(search),
-            Action::Bash(bash) => self.bash(bash),
+            Action::Bash(bash) => self.bash(bash, cancellation),
         };
 
         match result {

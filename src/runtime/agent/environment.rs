@@ -12,10 +12,11 @@ pub trait AgentEnvironment: Send {
         &mut self,
     ) -> Result<crate::semantic::observation::WorkspaceObserved, WorldError>;
 
-    /// Executes one canonical semantic action.
+    /// Executes one canonical semantic action, stopping early once `cancellation` is set.
     fn execute_action(
         &mut self,
         action: Action,
+        cancellation: &crate::provider::model::CancellationToken,
     ) -> Result<crate::semantic::observation::Observation, WorldError>;
 
     /// Executes one custom capability invocation.
@@ -49,7 +50,8 @@ impl AgentEnvironment for FilesystemWorld {
     fn execute_action(
         &mut self,
         action: Action,
+        cancellation: &crate::provider::model::CancellationToken,
     ) -> Result<crate::semantic::observation::Observation, WorldError> {
-        World::execute(self, action)
+        World::execute(self, action, cancellation)
     }
 }

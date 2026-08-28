@@ -12,7 +12,7 @@ use crate::capability::{
     CapabilityOutcome, CapabilityProvider, ProviderSetupError, SessionContext, ToolContract,
 };
 use crate::provider::conversation::ConversationError;
-use crate::provider::model::ConversationModel;
+use crate::provider::model::{CancellationToken, ConversationModel};
 use crate::runtime::agent::AgentEnvironment;
 use crate::runtime::agent::CodingAgent;
 use crate::runtime::context::PromptTransform;
@@ -736,8 +736,12 @@ impl AgentEnvironment for SessionEnvironment {
         self.world.observe()
     }
 
-    fn execute_action(&mut self, action: Action) -> Result<Observation, WorldError> {
-        self.world.execute(action)
+    fn execute_action(
+        &mut self,
+        action: Action,
+        cancellation: &CancellationToken,
+    ) -> Result<Observation, WorldError> {
+        self.world.execute(action, cancellation)
     }
 
     fn execute_capability(&mut self, invocation: CapabilityInvocation) -> CapabilityOutcome {
@@ -784,7 +788,11 @@ impl World for EmptyWorld {
         })
     }
 
-    fn execute(&mut self, action: Action) -> Result<Observation, WorldError> {
+    fn execute(
+        &mut self,
+        action: Action,
+        _cancellation: &CancellationToken,
+    ) -> Result<Observation, WorldError> {
         Ok(Observation::ActionRejected(ActionRejected {
             action,
             reason: RejectionReason::Unsupported,
