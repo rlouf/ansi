@@ -167,8 +167,6 @@ pub enum RejectionReason {
     InvalidGlob,
     /// A regular expression is invalid.
     InvalidRegex,
-    /// A file lacks a fresh read snapshot required for mutation.
-    MissingSnapshot,
     /// A selected revision is no longer current.
     StaleRevision,
     /// An exact edit target was not found.
@@ -183,6 +181,8 @@ pub enum RejectionReason {
     SpawnFailed,
     /// A process exceeded its deadline.
     Timeout,
+    /// A process was stopped because the user cancelled the turn.
+    Cancelled,
     /// The world does not implement this semantic action.
     Unsupported,
     /// Another recoverable I/O failure occurred.

@@ -1,8 +1,10 @@
 //! Implements the local coding tools exposed by the packaged profiles.
 //!
 //! The executor supports Pi's lowercase four-tool surface and a six-tool
-//! Claude Code compatibility surface. Runtime path checks and read-before-write
-//! stamps provide authority that must not be delegated to model-authored JSON.
+//! Claude Code compatibility surface. Runtime path checks and revision-bound
+//! mutations provide authority that must not be delegated to model-authored
+//! JSON: every write or edit names the file revision the action was generated
+//! against, and the executor rehashes the file before replacing it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -24,6 +26,7 @@ use tempfile::NamedTempFile;
 use wait_timeout::ChildExt;
 
 use crate::capability::{ProviderSetupError, SessionContext, ToolContract};
+use crate::provider::model::CancellationToken;
 use crate::semantic::action::{Action, Bash, Replacement, Search, SearchOutput, WriteTarget};
 use crate::semantic::observation::{
     ActionRejected, CommandFinished, EditApplied, FileRead, FileWritten, FilesFound, Observation,
@@ -41,6 +44,7 @@ const DEFAULT_GREP_RESULTS: usize = 250;
 const DEFAULT_BASH_TIMEOUT_MILLIS: u64 = 120_000;
 const MAX_BASH_TIMEOUT_MILLIS: u64 = 600_000;
 const MAX_BASH_CAPTURE_BYTES: usize = 1_048_576;
+const BASH_CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug)]
 struct ActionFailure {
@@ -115,7 +119,6 @@ impl RootIdentity {
 pub struct FilesystemWorld {
     root: PathBuf,
     root_identity: RootIdentity,
-    read_stamps: BTreeMap<PathBuf, blake3::Hash>,
     observed_revisions: BTreeMap<PathBuf, ObservedRevision>,
     file_references: BTreeMap<PathBuf, FileRef>,
     next_file_id: u64,
@@ -170,7 +173,6 @@ impl FilesystemWorld {
         Ok(Self {
             root,
             root_identity: RootIdentity::capture(&metadata),
-            read_stamps: BTreeMap::new(),
             observed_revisions: BTreeMap::new(),
             file_references: BTreeMap::new(),
             next_file_id: 1,
@@ -260,7 +262,6 @@ impl FilesystemWorld {
     }
 
     fn invalidate_observations(&mut self) {
-        self.read_stamps.clear();
         self.observed_revisions.clear();
         self.workspace_epoch = self.workspace_epoch.saturating_add(1);
     }
@@ -304,7 +305,6 @@ impl FilesystemWorld {
         }
 
         let revision = blake3::hash(&bytes);
-        self.read_stamps.insert(relative.clone(), revision);
         self.observed_revisions.insert(
             relative.clone(),
             ObservedRevision {
@@ -330,6 +330,7 @@ impl FilesystemWorld {
         &mut self,
         file_path: String,
         content: String,
+        base_revision: Option<blake3::Hash>,
     ) -> Result<OperationResult, ActionFailure> {
         if content.len() > MAX_WRITE_BYTES {
             return Err(ActionFailure::new(
@@ -355,10 +356,13 @@ impl FilesystemWorld {
                     format!("{} is not an ordinary file", absolute.display()),
                 ));
             }
-            let Some(expected) = self.read_stamps.get(&relative).copied() else {
+            let Some(expected) = base_revision else {
                 return Err(ActionFailure::new(
-                    RejectionReason::MissingSnapshot,
-                    format!("read {} before overwriting it", absolute.display()),
+                    RejectionReason::StaleRevision,
+                    format!(
+                        "{} was created after the action was generated; read it and overwrite it with its revision",
+                        absolute.display()
+                    ),
                 ));
             };
             self.ensure_current_revision(&relative, expected)?;
@@ -376,7 +380,6 @@ impl FilesystemWorld {
             expected_revision,
         )?;
         let revision = blake3::hash(content.as_bytes());
-        self.read_stamps.insert(relative.clone(), revision);
         self.observed_revisions.remove(&relative);
         let file = self.file_reference(&relative);
         let workspace = self.observe_workspace()?;
@@ -396,6 +399,7 @@ impl FilesystemWorld {
         file_path: String,
         edits: Vec<Replacement>,
         replace_all: bool,
+        expected: blake3::Hash,
     ) -> Result<OperationResult, ActionFailure> {
         if edits.is_empty() {
             return Err(ActionFailure::new(
@@ -419,12 +423,6 @@ impl FilesystemWorld {
         }
         let relative = self.file_path(&file_path, false)?;
         let absolute = self.root.join(&relative);
-        let Some(expected) = self.read_stamps.get(&relative).copied() else {
-            return Err(ActionFailure::new(
-                RejectionReason::MissingSnapshot,
-                format!("read {} before editing it", absolute.display()),
-            ));
-        };
         let metadata = self.file_metadata(&relative)?;
         if metadata.len() > MAX_FILE_BYTES {
             return Err(ActionFailure::new(
@@ -434,11 +432,11 @@ impl FilesystemWorld {
         }
         let bytes = fs::read(&absolute).map_err(|error| self.io_failure(&absolute, error))?;
         if blake3::hash(&bytes) != expected {
-            self.read_stamps.remove(&relative);
+            self.observed_revisions.remove(&relative);
             return Err(ActionFailure::new(
                 RejectionReason::StaleRevision,
                 format!(
-                    "{} changed after it was read; read it again",
+                    "{} changed after the action was generated; read it again",
                     absolute.display()
                 ),
             ));
@@ -510,7 +508,6 @@ impl FilesystemWorld {
             Some(expected),
         )?;
         let revision = blake3::hash(replacement.as_bytes());
-        self.read_stamps.insert(relative.clone(), revision);
         self.observed_revisions.remove(&relative);
         let file = self.file_reference(&relative);
         let workspace = self.observe_workspace()?;
@@ -681,7 +678,11 @@ impl FilesystemWorld {
         Ok(OperationResult::new(observation))
     }
 
-    fn bash(&mut self, bash: Bash) -> Result<OperationResult, ActionFailure> {
+    fn bash(
+        &mut self,
+        bash: Bash,
+        cancellation: &CancellationToken,
+    ) -> Result<OperationResult, ActionFailure> {
         let Bash {
             command: command_text,
             timeout_millis,
@@ -724,15 +725,24 @@ impl FilesystemWorld {
         let child_id = child.id();
         let stdout = child.stdout.take().map(capture_pipe);
         let stderr = child.stderr.take().map(capture_pipe);
-        let status = child
-            .wait_timeout(Duration::from_millis(timeout))
-            .map_err(|error| {
-                ActionFailure::new(
-                    RejectionReason::Io,
-                    format!("waiting for bash failed: {error}"),
-                )
-            })?;
-        let timed_out = status.is_none();
+        let deadline = started + Duration::from_millis(timeout);
+        let status = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let status = child
+                .wait_timeout(remaining.min(BASH_CANCELLATION_POLL_INTERVAL))
+                .map_err(|error| {
+                    ActionFailure::new(
+                        RejectionReason::Io,
+                        format!("waiting for bash failed: {error}"),
+                    )
+                })?;
+            if status.is_some() || cancellation.is_cancelled() || remaining.is_zero() {
+                break status;
+            }
+        };
+        let interrupted = status.is_none();
+        let cancelled = interrupted && cancellation.is_cancelled();
+        let timed_out = interrupted && !cancelled;
         let status = if let Some(status) = status {
             status
         } else {
@@ -740,13 +750,19 @@ impl FilesystemWorld {
             child.wait().map_err(|error| {
                 ActionFailure::new(
                     RejectionReason::Io,
-                    format!("reaping timed-out bash failed: {error}"),
+                    format!("reaping interrupted bash failed: {error}"),
                 )
             })?
         };
         let stdout = join_capture(stdout)?;
         let stderr = join_capture(stderr)?;
         let duration_millis = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        if cancelled {
+            return Err(ActionFailure::new(
+                RejectionReason::Cancelled,
+                format!("command cancelled after {duration_millis} ms"),
+            ));
+        }
         let workspace = self.observe_workspace()?;
         let observation = Observation::CommandFinished(CommandFinished {
             command: command_text,
@@ -896,12 +912,11 @@ impl FilesystemWorld {
         let absolute = self.root.join(relative);
         let bytes = fs::read(&absolute).map_err(|error| self.io_failure(&absolute, error))?;
         if blake3::hash(&bytes) != expected {
-            self.read_stamps.remove(relative);
             self.observed_revisions.remove(relative);
             return Err(ActionFailure::new(
                 RejectionReason::StaleRevision,
                 format!(
-                    "{} changed after it was read; read it again",
+                    "{} changed after the action was generated; read it again",
                     absolute.display()
                 ),
             ));
@@ -968,7 +983,6 @@ impl FilesystemWorld {
             let current = match fs::read(&absolute) {
                 Ok(current) => current,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    self.read_stamps.remove(relative);
                     self.observed_revisions.remove(relative);
                     return Err(ActionFailure::new(
                         RejectionReason::StaleRevision,
@@ -981,7 +995,6 @@ impl FilesystemWorld {
                 Err(error) => return Err(self.io_failure(&absolute, error)),
             };
             if blake3::hash(&current) != expected {
-                self.read_stamps.remove(relative);
                 self.observed_revisions.remove(relative);
                 return Err(ActionFailure::new(
                     RejectionReason::StaleRevision,
@@ -999,7 +1012,7 @@ impl FilesystemWorld {
         };
         persisted.map_err(|error| {
             let code = if create_new && error.error.kind() == io::ErrorKind::AlreadyExists {
-                RejectionReason::MissingSnapshot
+                RejectionReason::StaleRevision
             } else {
                 io_error_code(&error.error)
             };
@@ -1090,7 +1103,11 @@ impl World for FilesystemWorld {
             .map_err(|failure| WorldError::new(failure.message))
     }
 
-    fn execute(&mut self, action: Action) -> Result<Observation, WorldError> {
+    fn execute(
+        &mut self,
+        action: Action,
+        cancellation: &CancellationToken,
+    ) -> Result<Observation, WorldError> {
         let attempted = action.clone();
         let result = match action {
             Action::Read(read) => self
@@ -1098,23 +1115,23 @@ impl World for FilesystemWorld {
                 .and_then(|path| self.read(path, read.offset, read.limit)),
             Action::Write(write) => match write.target {
                 WriteTarget::Create { path } => {
-                    self.write(path.to_string_lossy().into_owned(), write.content)
+                    self.write(path.to_string_lossy().into_owned(), write.content, None)
                 }
                 WriteTarget::Overwrite {
                     file,
                     base_revision,
                 } => self.path_for_reference(file).and_then(|path| {
-                    self.ensure_supplied_revision(&path, &base_revision)?;
-                    self.write(path, write.content)
+                    let base_revision = supplied_hash(&base_revision)?;
+                    self.write(path, write.content, Some(base_revision))
                 }),
             },
             Action::Edit(edit) => self.path_for_reference(edit.file).and_then(|path| {
-                self.ensure_supplied_revision(&path, &edit.base_revision)?;
-                self.edit_exact(path, edit.replacements, edit.replace_all)
+                let base_revision = supplied_hash(&edit.base_revision)?;
+                self.edit_exact(path, edit.replacements, edit.replace_all, base_revision)
             }),
             Action::Glob(glob) => self.glob(glob.pattern, glob.path),
             Action::Search(search) => self.search(search),
-            Action::Bash(bash) => self.bash(bash),
+            Action::Bash(bash) => self.bash(bash, cancellation),
         };
 
         match result {
@@ -1151,30 +1168,6 @@ impl FilesystemWorld {
             })
     }
 
-    fn ensure_supplied_revision(
-        &mut self,
-        path: &str,
-        supplied: &Revision,
-    ) -> Result<(), ActionFailure> {
-        let relative = self.file_path(path, false)?;
-        let absolute = self.root.join(&relative);
-        let bytes = fs::read(&absolute).map_err(|error| self.io_failure(&absolute, error))?;
-        let current = blake3::hash(&bytes).to_hex().to_string();
-        if supplied.as_str() == current {
-            Ok(())
-        } else {
-            self.read_stamps.remove(&relative);
-            self.observed_revisions.remove(&relative);
-            Err(ActionFailure::new(
-                RejectionReason::StaleRevision,
-                format!(
-                    "{} changed after the action was generated",
-                    absolute.display()
-                ),
-            ))
-        }
-    }
-
     fn current_revision_for_action(&self, action: &Action) -> Option<Revision> {
         let file = match action {
             Action::Read(read) => Some(read.file),
@@ -1192,6 +1185,15 @@ impl FilesystemWorld {
         let bytes = fs::read(self.root.join(path)).ok()?;
         Some(Revision::new(blake3::hash(&bytes).to_hex().to_string()))
     }
+}
+
+fn supplied_hash(revision: &Revision) -> Result<blake3::Hash, ActionFailure> {
+    blake3::Hash::from_hex(revision.as_str()).map_err(|_error| {
+        ActionFailure::new(
+            RejectionReason::InvalidArguments,
+            format!("{revision} is not a file revision"),
+        )
+    })
 }
 
 #[derive(Debug)]
@@ -1278,6 +1280,9 @@ fn matching_line_indices(
             .filter_map(|(index, line)| regex.is_match(line).then_some(index))
             .collect();
     }
+    let Some(last_line) = lines.len().checked_sub(1) else {
+        return Vec::new();
+    };
     regex
         .find_iter(content)
         .map(|matched| {
@@ -1285,6 +1290,7 @@ fn matching_line_indices(
                 .bytes()
                 .filter(|byte| *byte == b'\n')
                 .count()
+                .min(last_line)
         })
         .collect::<BTreeSet<_>>()
         .into_iter()

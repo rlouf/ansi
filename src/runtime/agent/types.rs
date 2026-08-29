@@ -2,14 +2,6 @@
 
 use super::*;
 
-pub(super) struct TurnCompletion {
-    pub(super) attempt_id: crate::runtime::trajectory::ModelAttemptId,
-    pub(super) request_metadata: ModelRequestMetadata,
-    pub(super) assistant_message_index: usize,
-    pub(super) usage: Option<ModelUsage>,
-    pub(super) timing: Option<ModelTiming>,
-}
-
 /// The small Pi-style instruction used by the packaged coding agent.
 #[must_use]
 pub fn default_system_prompt(workspace_root: &Path) -> String {
@@ -56,61 +48,6 @@ impl Default for RecoveryConfig {
             NonZeroUsize::new(DEFAULT_TOOL_CALLS_PER_TURN).unwrap_or(NonZeroUsize::MIN),
         )
     }
-}
-
-/// One payload-free event in the coding-agent execution journal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum CodingTraceEvent {
-    /// Records a failed provider attempt against an unchanged conversation.
-    ModelAttemptFailed {
-        /// Identifies the user-visible agent turn.
-        turn: usize,
-        /// Identifies the attempt within that turn.
-        attempt: usize,
-        /// Commits to the exact settled conversation sent to the provider.
-        conversation: ConversationCursor,
-        /// Indicates whether another attempt is safe and configured.
-        retryable: bool,
-        /// Stores bounded diagnostic text, never transcript content.
-        error: String,
-    },
-    /// Records an assistant message by its index in the sole conversation store.
-    AssistantAppended {
-        /// Identifies the user-visible agent turn.
-        turn: usize,
-        /// Identifies the successful provider attempt.
-        attempt: usize,
-        /// Commits to the prefix before generation.
-        before: ConversationCursor,
-        /// Commits to the prefix including the assistant message.
-        after: ConversationCursor,
-        /// Locates the assistant message in the conversation.
-        message_index: usize,
-        /// Stores the number of calls without copying any call arguments.
-        tool_call_count: usize,
-        /// Marks a text-only assistant response.
-        terminal: bool,
-        /// Preserves small provider usage metadata.
-        usage: Option<ModelUsage>,
-        /// Preserves small provider timing metadata.
-        timing: Option<ModelTiming>,
-    },
-    /// Records one tool result through conversation indexes rather than payload copies.
-    ToolResultAppended {
-        /// Identifies the user-visible agent turn.
-        turn: usize,
-        /// Locates the assistant message that requested the call.
-        assistant_message_index: usize,
-        /// Locates the call inside that assistant message.
-        call_index: usize,
-        /// Locates the sole stored result message.
-        result_message_index: usize,
-        /// Marks normal recoverable tool failure.
-        is_error: bool,
-        /// Stores the typed failure category when one exists.
-        error_code: Option<ModelResultErrorCode>,
-    },
 }
 
 /// Reports whether one assistant generation needs another model turn.
@@ -198,34 +135,20 @@ pub enum UserActionTrace {
     },
 }
 
-/// Describes the exact model request prefix for the next user turn.
+/// Describes the exact provider-neutral prompt for the next model turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelRequestPreview {
-    pub(super) system_prompt: String,
-    pub(super) messages: Vec<ConversationMessage>,
-    pub(super) tools: Vec<ModelToolDefinition>,
+pub struct PromptPreview {
+    pub(super) prompt: Prompt,
     pub(super) action_domain: ActionDomain,
     pub(super) schema_mode: SchemaConstraintMode,
     pub(super) estimated_input_tokens: usize,
 }
 
-impl ModelRequestPreview {
-    /// Returns the complete system prompt supplied separately to the provider.
+impl PromptPreview {
+    /// Returns the exact provider-neutral prompt.
     #[must_use]
-    pub fn system_prompt(&self) -> &str {
-        &self.system_prompt
-    }
-
-    /// Returns the selected conversation prefix in provider-neutral form.
-    #[must_use]
-    pub fn messages(&self) -> &[ConversationMessage] {
-        &self.messages
-    }
-
-    /// Returns the exact compiled capability definitions for the next turn.
-    #[must_use]
-    pub fn tools(&self) -> &[ModelToolDefinition] {
-        &self.tools
+    pub const fn prompt(&self) -> &Prompt {
+        &self.prompt
     }
 
     /// Returns the exact knowledge-derived semantic action domain.
@@ -353,6 +276,8 @@ pub enum CodingAgentError {
     },
     /// Reports failure to compile the exact turn's model surface.
     Compilation(SurfaceCompileError),
+    /// Reports failure to satisfy the configured prompt policy.
+    Prompt(PromptError),
     /// Reports failure to durably checkpoint a model attempt or external effect.
     Checkpoint {
         /// Stores bounded persistence diagnostics.
@@ -391,6 +316,7 @@ impl fmt::Display for CodingAgentError {
                 )
             }
             Self::Compilation(error) => write!(formatter, "surface compilation failed: {error}"),
+            Self::Prompt(error) => error.fmt(formatter),
             Self::Checkpoint { message } => {
                 write!(formatter, "durable execution checkpoint failed: {message}")
             }
@@ -416,6 +342,7 @@ impl Error for CodingAgentError {
             } => Some(last_error),
             Self::Observation { .. } => None,
             Self::Compilation(error) => Some(error),
+            Self::Prompt(error) => Some(error),
             Self::Checkpoint { message: _message } => None,
             Self::InvalidState {
                 expected: _expected,
@@ -435,5 +362,11 @@ impl From<ConversationError> for CodingAgentError {
 impl From<SurfaceCompileError> for CodingAgentError {
     fn from(error: SurfaceCompileError) -> Self {
         Self::Compilation(error)
+    }
+}
+
+impl From<PromptError> for CodingAgentError {
+    fn from(error: PromptError) -> Self {
+        Self::Prompt(error)
     }
 }

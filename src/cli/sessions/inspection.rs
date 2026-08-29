@@ -260,9 +260,9 @@ fn attempt_value(attempt: &ModelAttempt) -> Value {
             "model": request.metadata().model(),
             "options": request.metadata().options(),
             "mode": request.mode(),
-            "system_prompt": request.system_prompt(),
-            "conversation": request.conversation(),
-            "tools": request.tools(),
+            "system_prompt": request.prompt().system_prompt(),
+            "conversation": request.prompt().conversation(),
+            "tools": request.prompt().tools(),
             "payload": request.payload(),
             "payload_hash": request.payload_hash(),
         },
@@ -277,6 +277,12 @@ fn session_event_value(event: &SessionEvent) -> Value {
         SessionEvent::ModelAttemptFailed(failure) => {
             json!({"kind": "model_attempt_failed", "failure": failure})
         }
+        SessionEvent::ModelResponded(response) => {
+            json!({"kind": "model_responded", "response": response})
+        }
+        SessionEvent::ActionExecuted(execution) => {
+            json!({"kind": "action_executed", "execution": execution})
+        }
         SessionEvent::EffectRecorded(effect) => {
             json!({"kind": "effect_recorded", "effect": effect})
         }
@@ -289,8 +295,6 @@ fn session_event_value(event: &SessionEvent) -> Value {
         SessionEvent::KnowledgeObserved(observation) => {
             json!({"kind": "knowledge_observed", "observation": observation})
         }
-        SessionEvent::TraceAppended(trace) => json!({"kind": "trace_appended", "trace": trace}),
-        SessionEvent::TurnRecorded(turn) => json!({"kind": "turn_recorded", "turn": turn}),
         SessionEvent::UserActionRecorded(action) => {
             json!({"kind": "user_action_recorded", "action": action})
         }
@@ -454,12 +458,12 @@ const fn session_event_kind(event: &SessionEvent) -> &'static str {
     match event {
         SessionEvent::ModelAttemptPrepared(_attempt) => "model_attempt_prepared",
         SessionEvent::ModelAttemptFailed(_failure) => "model_attempt_failed",
+        SessionEvent::ModelResponded(_response) => "model_responded",
+        SessionEvent::ActionExecuted(_execution) => "action_executed",
         SessionEvent::EffectRecorded(_effect) => "effect_recorded",
         SessionEvent::ContextTransformed(_transform) => "context_transformed",
         SessionEvent::MessageAppended(_message) => "message_appended",
         SessionEvent::KnowledgeObserved(_observation) => "knowledge_observed",
-        SessionEvent::TraceAppended(_trace) => "trace_appended",
-        SessionEvent::TurnRecorded(_turn) => "turn_recorded",
         SessionEvent::UserActionRecorded(_action) => "user_action_recorded",
         SessionEvent::TurnStarted(_turn) => "turn_started",
         SessionEvent::StateChanged(_state) => "state_changed",

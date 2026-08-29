@@ -4,6 +4,7 @@ use std::error::Error;
 use std::fmt;
 
 use crate::capability::{ProviderSetupError, SessionContext, ToolContract};
+use crate::provider::model::CancellationToken;
 use crate::semantic::action::Action;
 use crate::semantic::observation::{Observation, WorkspaceObserved};
 
@@ -42,7 +43,14 @@ pub trait World: Send {
     fn observe(&mut self) -> Result<WorkspaceObserved, WorldError>;
 
     /// Executes exactly one typed canonical action.
-    fn execute(&mut self, action: Action) -> Result<Observation, WorldError>;
+    ///
+    /// Long-running actions such as shell commands poll `cancellation` and
+    /// stop early, reporting a cancelled rejection, once it is set.
+    fn execute(
+        &mut self,
+        action: Action,
+        cancellation: &CancellationToken,
+    ) -> Result<Observation, WorldError>;
 }
 
 /// Fatal inability to observe or interact with the world at all.

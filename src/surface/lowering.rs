@@ -188,7 +188,7 @@ pub(crate) fn render_observation(
                 for (index, line) in lines[start..end].iter().enumerate() {
                     rendered.push_str(&format!("{:>6}\t{}\n", start + index + 1, line));
                     if rendered.len() >= 100_000 {
-                        rendered.truncate(100_000);
+                        rendered.truncate(rendered.floor_char_boundary(100_000));
                         rendered.push_str("\n[Output truncated].");
                         break;
                     }
@@ -304,7 +304,6 @@ fn rejection_tool_code(reason: RejectionReason) -> ModelResultErrorCode {
         RejectionReason::InvalidUtf8 => ModelResultErrorCode::InvalidUtf8,
         RejectionReason::InvalidGlob => ModelResultErrorCode::InvalidGlob,
         RejectionReason::InvalidRegex => ModelResultErrorCode::InvalidRegex,
-        RejectionReason::MissingSnapshot => ModelResultErrorCode::MissingSnapshot,
         RejectionReason::StaleRevision => ModelResultErrorCode::StaleRevision,
         RejectionReason::EditTargetNotFound => ModelResultErrorCode::EditTargetNotFound,
         RejectionReason::AmbiguousEditTarget => ModelResultErrorCode::AmbiguousEditTarget,
@@ -312,6 +311,7 @@ fn rejection_tool_code(reason: RejectionReason) -> ModelResultErrorCode {
         RejectionReason::InputTooLarge => ModelResultErrorCode::InputTooLarge,
         RejectionReason::SpawnFailed => ModelResultErrorCode::SpawnFailed,
         RejectionReason::Timeout => ModelResultErrorCode::Timeout,
+        RejectionReason::Cancelled => ModelResultErrorCode::Cancelled,
         RejectionReason::Unsupported => ModelResultErrorCode::UnknownTool,
         RejectionReason::Io => ModelResultErrorCode::Io,
     }

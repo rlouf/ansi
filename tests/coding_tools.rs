@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use ansi::provider::model::CancellationToken;
 use ansi::semantic::action::{
     Action, Bash, Edit, Glob, Read, Replacement, Search, SearchOutput, Write, WriteTarget,
 };
@@ -35,7 +36,7 @@ fn execute(
     knowledge: &mut KnowledgeState,
     action: Action,
 ) -> Observation {
-    let observation = world.execute(action).unwrap();
+    let observation = world.execute(action, &CancellationToken::new()).unwrap();
     knowledge.apply(&observation);
     observation
 }
@@ -193,14 +194,13 @@ fn ranged_read_unlocks_revision_bound_batch_edit_and_overwrite() {
     let mut knowledge = KnowledgeState::new();
     observe(&mut world, &mut knowledge);
     let notes = file(&knowledge, "notes.txt");
-    let unread_revision = revision(&knowledge, notes);
 
-    let unread = execute(
+    let mismatched = execute(
         &mut world,
         &mut knowledge,
         Action::Edit(Edit {
             file: notes,
-            base_revision: unread_revision,
+            base_revision: Revision::new("0".repeat(64)),
             replacements: vec![Replacement {
                 search: "beta".into(),
                 replacement: "BETA".into(),
@@ -208,7 +208,8 @@ fn ranged_read_unlocks_revision_bound_batch_edit_and_overwrite() {
             replace_all: false,
         }),
     );
-    assert_eq!(rejection(unread), RejectionReason::MissingSnapshot);
+    assert_eq!(rejection(mismatched), RejectionReason::StaleRevision);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "alpha\nbeta\ngamma\n");
 
     let read = execute(
         &mut world,
@@ -357,6 +358,118 @@ fn search_is_scoped_typed_and_bounded() {
     assert_eq!(search.output, SearchOutput::Content);
     assert_eq!(search.matches.len(), 2);
     assert!(search.truncated);
+}
+
+#[test]
+fn multiline_search_reports_matches_past_the_last_line_without_panicking() {
+    let workspace = TempDir::new().unwrap();
+    fs::write(workspace.path().join("empty.py"), "").unwrap();
+    fs::write(workspace.path().join("one.txt"), "alpha\n").unwrap();
+    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut knowledge = KnowledgeState::new();
+    observe(&mut world, &mut knowledge);
+
+    let search = |world: &mut FilesystemWorld, knowledge: &mut KnowledgeState, pattern: &str| {
+        execute(
+            world,
+            knowledge,
+            Action::Search(Search {
+                pattern: pattern.into(),
+                path: None,
+                glob: None,
+                output: SearchOutput::Content,
+                before: 0,
+                after: 0,
+                case_insensitive: false,
+                file_type: None,
+                head_limit: None,
+                offset: 0,
+                multiline: true,
+            }),
+        )
+    };
+
+    let Observation::SearchCompleted(start) = search(&mut world, &mut knowledge, "^") else {
+        panic!("expected a search observation");
+    };
+    assert_eq!(start.matches.len(), 1);
+    assert_eq!(start.matches[0].excerpt, "alpha");
+
+    let Observation::SearchCompleted(end) = search(&mut world, &mut knowledge, "$") else {
+        panic!("expected a search observation");
+    };
+    assert_eq!(end.matches.len(), 1);
+    assert_eq!(end.matches[0].line, Some(1));
+    assert_eq!(end.matches[0].excerpt, "alpha");
+}
+
+#[test]
+fn bash_stops_when_cancellation_is_requested() {
+    let workspace = TempDir::new().unwrap();
+    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut knowledge = KnowledgeState::new();
+    observe(&mut world, &mut knowledge);
+    let cancellation = CancellationToken::new();
+    let trigger = cancellation.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        trigger.cancel();
+    });
+
+    let started = Instant::now();
+    let observation = world
+        .execute(
+            Action::Bash(Bash {
+                command: "sleep 5".into(),
+                timeout_millis: Some(5_000),
+            }),
+            &cancellation,
+        )
+        .unwrap();
+    canceller.join().unwrap();
+    knowledge.apply(&observation);
+
+    assert_eq!(rejection(observation), RejectionReason::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn bash_does_not_revoke_revision_bound_edits() {
+    let workspace = TempDir::new().unwrap();
+    let path = workspace.path().join("notes.txt");
+    fs::write(&path, "alpha\nbeta\n").unwrap();
+    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut knowledge = KnowledgeState::new();
+    observe(&mut world, &mut knowledge);
+    let notes = read(&mut world, &mut knowledge, "notes.txt");
+
+    let command = execute(
+        &mut world,
+        &mut knowledge,
+        Action::Bash(Bash {
+            command: "true".into(),
+            timeout_millis: Some(5_000),
+        }),
+    );
+    assert!(matches!(command, Observation::CommandFinished(_)));
+    observe(&mut world, &mut knowledge);
+    let base = revision(&knowledge, notes);
+
+    let edited = execute(
+        &mut world,
+        &mut knowledge,
+        Action::Edit(Edit {
+            file: notes,
+            base_revision: base,
+            replacements: vec![Replacement {
+                search: "beta".into(),
+                replacement: "BETA".into(),
+            }],
+            replace_all: false,
+        }),
+    );
+    assert!(matches!(edited, Observation::EditApplied(_)), "{edited:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "alpha\nBETA\n");
 }
 
 #[test]

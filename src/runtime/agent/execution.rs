@@ -9,22 +9,20 @@ where
 {
     pub(super) fn record_model_failure(
         &mut self,
-        turn: usize,
+        attempt_id: Option<crate::runtime::trajectory::ModelAttemptId>,
         attempt: usize,
         maximum_attempts: usize,
-        conversation: ConversationCursor,
         error: ModelError,
     ) -> Option<CodingAgentError> {
         let retryable = model_error_is_retryable(&error);
-        self.session.record_infallible(SessionEvent::TraceAppended(
-            CodingTraceEvent::ModelAttemptFailed {
-                turn,
-                attempt,
-                conversation,
-                retryable,
-                error: error.to_string(),
-            },
-        ));
+        if let Some(attempt_id) = attempt_id {
+            self.session
+                .record_infallible(SessionEvent::ModelAttemptFailed(ModelFailure {
+                    attempt_id,
+                    retryable,
+                    error: error.to_string(),
+                }));
+        }
         if !retryable {
             return Some(CodingAgentError::Model(error));
         }
@@ -83,7 +81,6 @@ where
                             Action::Read(_) | Action::Glob(_) | Action::Search(_) => false,
                         };
                         sink.emit(CodingAgentEvent::ActionStarted(action.clone()));
-                        self.turn_actions.push(action.clone());
                         let effect = effect_for_action(attempt_id, call, call_index, &action);
                         if let Some((id, retry_policy)) = &effect {
                             let planned = SessionEvent::EffectRecorded(EffectEvent::Planned {
@@ -101,10 +98,15 @@ where
                                 return error;
                             }
                         }
-                        let observation = match self.tools.execute_action(action.clone()) {
+                        let cancellation = sink.cancellation_token();
+                        let observation = match self
+                            .tools
+                            .execute_action(action.clone(), &cancellation)
+                        {
                             Ok(observation) => observation,
                             Err(error) => {
                                 let error = error.to_string();
+                                self.record_action_execution(attempt_id, call, action, Vec::new());
                                 if let Some((id, _retry_policy)) = &effect {
                                     let failed =
                                         SessionEvent::EffectRecorded(EffectEvent::Failed {
@@ -118,11 +120,6 @@ where
                                 sink.emit(CodingAgentEvent::ExecutionFailed {
                                     error: error.clone(),
                                 });
-                                self.turn_executions.push(ActionExecutionTrace {
-                                    tool_call_id: call.id().to_owned(),
-                                    action,
-                                    observations: Vec::new(),
-                                });
                                 return ModelVisibleResult::error(ModelResultErrorCode::Io, error);
                             }
                         };
@@ -131,7 +128,6 @@ where
                                 observation.clone(),
                             ));
                         sink.emit(CodingAgentEvent::Observation(observation.clone()));
-                        self.turn_observations.push(observation.clone());
                         let mut execution_observations = vec![observation.clone()];
                         if refresh_after && let Ok(workspace) = self.tools.observe_world() {
                             let ambient =
@@ -142,14 +138,14 @@ where
                                 .record_infallible(SessionEvent::KnowledgeObserved(
                                     ambient.clone(),
                                 ));
-                            self.turn_observations.push(ambient.clone());
                             execution_observations.push(ambient);
                         }
-                        self.turn_executions.push(ActionExecutionTrace {
-                            tool_call_id: call.id().to_owned(),
+                        self.record_action_execution(
+                            attempt_id,
+                            call,
                             action,
-                            observations: execution_observations.clone(),
-                        });
+                            execution_observations.clone(),
+                        );
                         if let Some((id, _retry_policy)) = effect {
                             let completed = SessionEvent::EffectRecorded(EffectEvent::Completed {
                                 id,
@@ -221,6 +217,22 @@ where
         }
     }
 
+    fn record_action_execution(
+        &mut self,
+        attempt_id: &crate::runtime::trajectory::ModelAttemptId,
+        call: &ToolCall,
+        action: Action,
+        observations: Vec<Observation>,
+    ) {
+        self.session
+            .record_infallible(SessionEvent::ActionExecuted(ActionExecution {
+                attempt_id: attempt_id.clone(),
+                tool_call_id: call.id().to_owned(),
+                action,
+                observations,
+            }));
+    }
+
     fn checkpoint_effect(
         &mut self,
         event: SessionEvent,
@@ -235,7 +247,7 @@ where
         })
     }
 
-    pub(super) fn refresh_knowledge(&mut self) -> Result<(), CodingAgentError> {
+    pub(super) fn observe_knowledge(&mut self) -> Result<Observation, CodingAgentError> {
         let workspace =
             self.tools
                 .observe_world()
@@ -243,38 +255,7 @@ where
                     code: ModelResultErrorCode::Io,
                     message: error.to_string(),
                 })?;
-        let ambient = crate::semantic::observation::Observation::WorkspaceObserved(workspace);
-        self.session
-            .record_infallible(SessionEvent::KnowledgeObserved(ambient.clone()));
-        self.turn_observations.push(ambient);
-        Ok(())
-    }
-
-    pub(super) fn record_turn(
-        &mut self,
-        turn: usize,
-        conversation: ConversationCursor,
-        compiled: CompiledSurface,
-        completion: TurnCompletion,
-    ) {
-        let workspace_revision = compiled.action_domain().workspace_revision().cloned();
-        self.session
-            .record_infallible(SessionEvent::TurnRecorded(TurnTrace {
-                turn,
-                attempt_id: completion.attempt_id,
-                conversation,
-                workspace_revision,
-                action_domain: compiled.action_domain().clone(),
-                surface: compiled.definitions().to_vec(),
-                schema_mode: compiled.mode(),
-                request_metadata: completion.request_metadata,
-                assistant_message_index: completion.assistant_message_index,
-                actions: std::mem::take(&mut self.turn_actions),
-                observations: std::mem::take(&mut self.turn_observations),
-                executions: std::mem::take(&mut self.turn_executions),
-                usage: completion.usage,
-                timing: completion.timing,
-            }));
+        Ok(Observation::WorkspaceObserved(workspace))
     }
 }
 

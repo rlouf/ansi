@@ -37,8 +37,6 @@ pub enum ModelResultErrorCode {
     InvalidGlob,
     /// A regular expression is invalid.
     InvalidRegex,
-    /// A mutation lacks a fresh snapshot.
-    MissingSnapshot,
     /// A generated revision is stale.
     StaleRevision,
     /// An edit target is absent.
@@ -55,6 +53,8 @@ pub enum ModelResultErrorCode {
     SpawnFailed,
     /// A process exceeded its deadline.
     Timeout,
+    /// A process was stopped because the user cancelled the turn.
+    Cancelled,
     /// A response exceeded the per-turn call bound.
     CallLimit,
 }
@@ -72,7 +72,6 @@ impl ModelResultErrorCode {
             Self::InvalidUtf8 => "invalid_utf8",
             Self::InvalidGlob => "invalid_glob",
             Self::InvalidRegex => "invalid_regex",
-            Self::MissingSnapshot => "missing_snapshot",
             Self::StaleRevision => "stale_revision",
             Self::EditTargetNotFound => "edit_target_not_found",
             Self::AmbiguousEditTarget => "ambiguous_edit_target",
@@ -81,6 +80,7 @@ impl ModelResultErrorCode {
             Self::Io => "io",
             Self::SpawnFailed => "spawn_failed",
             Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
             Self::CallLimit => "call_limit",
         }
     }

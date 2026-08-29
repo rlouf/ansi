@@ -1,8 +1,4 @@
 //! Runs a profile-selected conversation-first coding loop.
-//!
-//! The conversation owns each large payload exactly once. The trace is an
-//! append-only journal of message indexes, prefix digests, and small metadata;
-//! it never snapshots the cumulative transcript.
 
 mod environment;
 mod execution;
@@ -26,13 +22,12 @@ use serde::{Deserialize, Serialize};
 use crate::capability::{CapabilityErrorCode, CapabilityInvocation, CapabilityOutcome};
 use crate::effect::{EffectEvent, EffectId, EffectOutcome, EffectTarget, RetryPolicy};
 use crate::provider::conversation::{
-    AssistantMessage, Conversation, ConversationCursor, ConversationError, ConversationMessage,
-    ToolCall, ToolResultMessage, UserMessage,
+    AssistantMessage, Conversation, ConversationError, ConversationMessage, ToolCall,
+    ToolResultMessage, UserMessage,
 };
 use crate::provider::model::{
-    CancellationToken, ConversationModel, ConversationModelOutput, ModelError, ModelEvent,
-    ModelEventSink, ModelRequestMetadata, ModelRequestMode, ModelTiming, ModelToolDefinition,
-    ModelUsage,
+    CancellationToken, ConversationModel, ModelError, ModelEvent, ModelEventSink, ModelOutput,
+    ModelRequestMode, ModelToolDefinition,
 };
 use crate::semantic::action::Action;
 use crate::semantic::domain::{ActionDomain, derive_action_domain};
@@ -42,8 +37,7 @@ use crate::skill::{
     SkillActivation, SkillCatalogSnapshot, SkillManifest, SkillResourceRead, read_skill_resource,
 };
 use crate::surface::compiler::{
-    BaselineSchemaCompiler, CompiledSurface, SchemaConstraintMode, SurfaceCompileError,
-    ToolSurfaceCompiler,
+    BaselineSchemaCompiler, SchemaConstraintMode, SurfaceCompileError, ToolSurfaceCompiler,
 };
 use crate::surface::lowering::{
     AuthorizedInvocation, authorize_invocation, lower_invocation, render_observation,
@@ -53,9 +47,11 @@ use crate::surface::profile::ModelProfile;
 use crate::world::filesystem::{FilesystemProvider, FilesystemWorld};
 use crate::world::{World, WorldError};
 
-use super::context::ContextTransform;
+use super::context::{
+    ContextTransform, Prompt, PromptBuilder, PromptError, PromptProjection, PromptTransform,
+};
 use super::session::{SessionEvent, SessionJournal, SessionProjection};
-use super::trajectory::{ActionExecutionTrace, ModelAttempt, ModelFailure, Trajectory, TurnTrace};
+use super::trajectory::{ActionExecution, ModelAttempt, ModelFailure, ModelResponse, Trajectory};
 
 const TEXT_CALL_ID_PREFIX: &str = "presentation_text_";
 
@@ -74,9 +70,7 @@ pub struct CodingAgent<M, T = FilesystemWorld> {
     workspace_root: PathBuf,
     session: SessionJournal,
     recovery: RecoveryConfig,
-    turn_actions: Vec<Action>,
-    turn_observations: Vec<crate::semantic::observation::Observation>,
-    turn_executions: Vec<ActionExecutionTrace>,
+    prompt_transform: PromptTransform,
 }
 
 impl<M> CodingAgent<M, FilesystemWorld>
@@ -193,15 +187,11 @@ where
                 conversation,
                 KnowledgeState::new(),
                 Vec::new(),
-                Trajectory::new(),
-                Vec::new(),
                 0,
                 state,
             )),
             recovery: RecoveryConfig::default(),
-            turn_actions: Vec::new(),
-            turn_observations: Vec::new(),
-            turn_executions: Vec::new(),
+            prompt_transform: PromptTransform::None,
         };
         agent
             .session
@@ -229,61 +219,12 @@ where
         self.compiler = Arc::new(compiler);
         self
     }
-    fn compile_with_skills(&self, compiled: CompiledSurface) -> CompiledSurface {
-        if self.skill_catalog.effective.is_empty() {
-            return compiled;
-        }
-        let mut definitions = compiled.definitions().to_vec();
-        let mut names = Vec::new();
-        for manifest in &self.skill_catalog.effective {
-            names.push(manifest.name.clone());
-        }
-        let mut description =
-            String::from("Activate a relevant skill before following it. Available skills:\n");
-        for manifest in &self.skill_catalog.effective {
-            description.push_str("- ");
-            description.push_str(&manifest.name);
-            description.push_str(": ");
-            description.push_str(&manifest.description);
-            description.push('\n');
-        }
-        definitions.push(ModelToolDefinition::new(
-            "activate_skill",
-            description,
-            serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string", "enum": names}
-                },
-                "required": ["name"],
-                "additionalProperties": false
-            }),
-        ));
-        let active = self.selected_active_skills();
-        if !active.is_empty() {
-            let mut names = Vec::new();
-            for manifest in &active {
-                names.push(manifest.name.clone());
-            }
-            definitions.push(ModelToolDefinition::new(
-                "read_skill_resource",
-                "Read one UTF-8 resource from an active skill package.",
-                serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "skill": {"type": "string", "enum": names},
-                        "path": {"type": "string", "minLength": 1}
-                    },
-                    "required": ["skill", "path"],
-                    "additionalProperties": false
-                }),
-            ));
-        }
-        CompiledSurface::new(
-            compiled.mode(),
-            definitions,
-            compiled.action_domain().clone(),
-        )
+
+    /// Selects the deterministic context policy applied before model dispatch.
+    #[must_use]
+    pub const fn with_prompt_transform(mut self, transform: PromptTransform) -> Self {
+        self.prompt_transform = transform;
+        self
     }
 
     fn selected_active_skills(&self) -> Vec<&SkillManifest> {
@@ -296,51 +237,22 @@ where
         active
     }
 
-    fn compiled_system_prompt(&self) -> String {
-        let active = self.selected_active_skills();
-        if active.is_empty() {
-            return self.system_prompt.clone();
-        }
-        let mut prompt = self.system_prompt.clone();
-        prompt.push_str("\n\n<activated_skills>\n");
-        for manifest in active {
-            prompt.push_str("  <skill_content name=\"");
-            prompt.push_str(&escape_xml(&manifest.name));
-            prompt.push_str("\" location=\"");
-            prompt.push_str(&escape_xml(&manifest.discovered_path.display().to_string()));
-            prompt.push_str("\">\n");
-            prompt.push_str(&manifest.body);
-            if !manifest.body.ends_with('\n') {
-                prompt.push('\n');
-            }
-            prompt.push_str("    <skill_resources>\n");
-            for resource in &manifest.resources {
-                prompt.push_str("      <file>");
-                prompt.push_str(&escape_xml(&resource.display().to_string()));
-                prompt.push_str("</file>\n");
-            }
-            prompt.push_str("    </skill_resources>\n");
-            prompt.push_str(
-                "    Relative paths are resolved from the skill directory.\n  </skill_content>\n",
-            );
-        }
-        for resource in self.session.projection().skill_resource_reads() {
-            if self.skill_catalog.get(&resource.skill).is_none() {
-                continue;
-            }
-            prompt.push_str("  <skill_resource_content skill=\"");
-            prompt.push_str(&escape_xml(&resource.skill));
-            prompt.push_str("\" path=\"");
-            prompt.push_str(&escape_xml(&resource.path.display().to_string()));
-            prompt.push_str("\">\n");
-            prompt.push_str(&resource.contents);
-            if !resource.contents.ends_with('\n') {
-                prompt.push('\n');
-            }
-            prompt.push_str("  </skill_resource_content>\n");
-        }
-        prompt.push_str("</activated_skills>");
-        prompt
+    fn project_prompt(
+        &self,
+        knowledge: &KnowledgeState,
+    ) -> Result<(PromptProjection, ActionDomain, SchemaConstraintMode), CodingAgentError> {
+        let action_domain = derive_action_domain(knowledge);
+        let compiled = self.compiler.compile(&self.surface, &action_domain)?;
+        let builder = PromptBuilder::new(
+            &self.system_prompt,
+            &self.skill_catalog,
+            self.session.projection().active_skills(),
+            self.session.projection().skill_resource_reads(),
+            self.prompt_transform,
+        )
+        .with_action_executions(self.session.projection().executions());
+        let projection = builder.build(self.model_conversation(), compiled.definitions())?;
+        Ok((projection, action_domain, compiled.mode()))
     }
 
     pub(super) fn execute_skill_call(&mut self, call: &ToolCall) -> Option<ModelVisibleResult> {
@@ -461,17 +373,20 @@ where
                 actual: self.state(),
             });
         }
-        self.turn_actions.clear();
-        self.turn_observations.clear();
-        self.turn_executions.clear();
-        self.refresh_knowledge()?;
+        let ambient = self.observe_knowledge()?;
+        let mut knowledge = self.knowledge().clone();
+        knowledge.apply(&ambient);
+        let (projection, action_domain, schema_mode) = self.project_prompt(&knowledge)?;
         let turn = self.session.projection().turns().saturating_add(1);
         self.session
+            .record_infallible(SessionEvent::KnowledgeObserved(ambient));
+        self.session
             .record_infallible(SessionEvent::TurnStarted(turn));
-        let before = self.model_conversation().cursor();
-        let action_domain = self.action_domain();
-        let compiled = self.compiler.compile(&self.surface, &action_domain)?;
-        let compiled = self.compile_with_skills(compiled);
+        let PromptProjection { prompt, transform } = projection;
+        if let Some(transform) = transform {
+            self.session
+                .record(SessionEvent::ContextTransformed(transform))?;
+        }
         let skill_catalog_digest = if self.skill_catalog.effective.is_empty() {
             None
         } else {
@@ -481,41 +396,24 @@ where
         for manifest in self.selected_active_skills() {
             active_skill_digests.push(manifest.digest.clone());
         }
-        let system_prompt = self.compiled_system_prompt();
         let attempts = self.recovery.model_attempts_per_turn();
         let request_mode = if sink.wants_model_streaming() {
             ModelRequestMode::Streaming
         } else {
             ModelRequestMode::Complete
         };
-        let (number, attempt_id, request_metadata, usage, timing, tool_call_count) = loop {
-            let number = self
-                .session
-                .projection()
-                .trace()
-                .iter()
-                .rev()
-                .take_while(|event| match event {
-                    CodingTraceEvent::ModelAttemptFailed { turn: seen, .. } => *seen == turn,
-                    _ => false,
-                })
-                .count()
-                + 1;
+        let mut number = 0;
+        let (attempt_id, tool_call_count) = loop {
+            number += 1;
             let started = Instant::now();
-            let request = self.model.prepare_request(
-                &system_prompt,
-                self.session.projection().model_conversation(),
-                compiled.definitions(),
-                request_mode,
-            );
+            let request = self.model.prepare_request(&prompt, request_mode);
             let generated = match request {
                 Ok(request) => {
-                    let metadata = request.metadata().clone();
                     let attempt = ModelAttempt::new(
                         turn,
                         number,
-                        compiled.action_domain().clone(),
-                        compiled.mode(),
+                        action_domain.clone(),
+                        schema_mode,
                         skill_catalog_digest.clone(),
                         active_skill_digests.clone(),
                         request,
@@ -531,7 +429,7 @@ where
                     let mut model_sink = AgentModelEventSink { sink };
                     self.model
                         .generate_blocking(&attempt.request, &mut model_sink, cancellation)
-                        .map(|output| (output, metadata, attempt_id.clone()))
+                        .map(|output| (output, attempt_id.clone()))
                         .map_err(|error| (error, Some(attempt_id)))
                 }
                 Err(error) => Err((error, None)),
@@ -542,8 +440,8 @@ where
                 elapsed_millis,
             });
             match generated {
-                Ok((output, request_metadata, attempt_id)) => {
-                    let ConversationModelOutput {
+                Ok((output, attempt_id)) => {
+                    let ModelOutput {
                         mut message,
                         usage,
                         timing,
@@ -566,19 +464,16 @@ where
                         }
                     }
                     let tool_call_count = message.tool_calls().len();
-                    let validation = self.session.record(SessionEvent::MessageAppended(
-                        ConversationMessage::Assistant(message),
-                    ));
+                    let response = ModelResponse {
+                        attempt_id: attempt_id.clone(),
+                        message,
+                        usage,
+                        timing,
+                    };
+                    let validation = self.session.record(SessionEvent::ModelResponded(response));
                     match validation {
                         Ok(()) => {
-                            break (
-                                number,
-                                attempt_id,
-                                request_metadata,
-                                usage,
-                                timing,
-                                tool_call_count,
-                            );
+                            break (attempt_id, tool_call_count);
                         }
                         Err(error) => {
                             let model_error = ModelError::InvalidResponse {
@@ -586,18 +481,10 @@ where
                                     "assistant message violated conversation protocol: {error}"
                                 ),
                             };
-                            self.session
-                                .record_infallible(SessionEvent::ModelAttemptFailed(
-                                    ModelFailure {
-                                        attempt_id,
-                                        error: model_error.to_string(),
-                                    },
-                                ));
                             if let Some(failure) = self.record_model_failure(
-                                turn,
+                                Some(attempt_id),
                                 number,
                                 attempts,
-                                before.clone(),
                                 model_error.clone(),
                             ) {
                                 return Err(failure);
@@ -610,20 +497,9 @@ where
                     }
                 }
                 Err((error, attempt_id)) => {
-                    if let Some(attempt_id) = attempt_id {
-                        self.session
-                            .record_infallible(SessionEvent::ModelAttemptFailed(ModelFailure {
-                                attempt_id,
-                                error: error.to_string(),
-                            }));
-                    }
-                    if let Some(failure) = self.record_model_failure(
-                        turn,
-                        number,
-                        attempts,
-                        before.clone(),
-                        error.clone(),
-                    ) {
+                    if let Some(failure) =
+                        self.record_model_failure(attempt_id, number, attempts, error.clone())
+                    {
                         return Err(failure);
                     }
                     sink.emit(CodingAgentEvent::ModelRetry {
@@ -636,32 +512,7 @@ where
 
         let assistant_message_index = self.conversation().messages().len() - 1;
         let terminal = tool_call_count == 0;
-        self.session.record_infallible(SessionEvent::TraceAppended(
-            CodingTraceEvent::AssistantAppended {
-                turn,
-                attempt: number,
-                before: before.clone(),
-                after: self.conversation().cursor(),
-                message_index: assistant_message_index,
-                tool_call_count,
-                terminal,
-                usage: usage.clone(),
-                timing: timing.clone(),
-            },
-        ));
         if terminal {
-            self.record_turn(
-                turn,
-                before,
-                compiled,
-                TurnCompletion {
-                    attempt_id,
-                    request_metadata,
-                    assistant_message_index,
-                    usage,
-                    timing,
-                },
-            );
             self.session
                 .record_infallible(SessionEvent::StateChanged(AgentState::AwaitingUser));
             return Ok(CodingStepOutcome::Finished {
@@ -698,37 +549,13 @@ where
                 )
             };
             let is_error = execution.is_error();
-            let error_code = execution.error_code();
             tool_errors += usize::from(is_error);
             let result =
                 ToolResultMessage::new(call.id(), call.name(), execution.into_content(), is_error);
-            let result_message_index = self.conversation().messages().len();
             self.session.record(SessionEvent::MessageAppended(
                 ConversationMessage::ToolResult(result),
             ))?;
-            self.session.record_infallible(SessionEvent::TraceAppended(
-                CodingTraceEvent::ToolResultAppended {
-                    turn,
-                    assistant_message_index,
-                    call_index,
-                    result_message_index,
-                    is_error,
-                    error_code,
-                },
-            ));
         }
-        self.record_turn(
-            turn,
-            before,
-            compiled,
-            TurnCompletion {
-                attempt_id,
-                request_metadata,
-                assistant_message_index,
-                usage,
-                timing,
-            },
-        );
         Ok(CodingStepOutcome::Continue {
             tool_results: tool_call_count,
             tool_errors,
@@ -839,7 +666,8 @@ where
                 sink,
             )?;
         }
-        let observation = match self.tools.execute_action(action) {
+        let cancellation = sink.cancellation_token();
+        let observation = match self.tools.execute_action(action, &cancellation) {
             Ok(observation) => observation,
             Err(error) => {
                 if let Some((id, _retry_policy)) = effect {
@@ -969,58 +797,38 @@ where
             });
         }
         sink.emit(CodingAgentEvent::ActionStarted(action.clone()));
-        let observation =
-            self.tools
-                .execute_action(action)
-                .map_err(|error| CodingAgentError::Observation {
-                    code: ModelResultErrorCode::Io,
-                    message: error.to_string(),
-                })?;
+        let cancellation = sink.cancellation_token();
+        let observation = self
+            .tools
+            .execute_action(action, &cancellation)
+            .map_err(|error| CodingAgentError::Observation {
+                code: ModelResultErrorCode::Io,
+                message: error.to_string(),
+            })?;
         sink.emit(CodingAgentEvent::Observation(observation.clone()));
         Ok(observation)
     }
 
-    /// Builds the exact next provider request prefix without mutating agent state.
+    /// Builds the exact next provider-neutral prompt without mutating agent state.
     ///
-    /// The returned messages precede the next user input. The preview performs
-    /// a fresh workspace observation so its action domain and compiled tools
-    /// match what generation would use at that moment.
+    /// The preview performs a fresh workspace observation so its action domain
+    /// and prompt match what generation would use at that moment.
     ///
     /// # Errors
     ///
     /// Returns an observation error when the world cannot be inspected, or a
-    /// compilation error when the selected compiler rejects the next surface.
-    pub fn preview_model_request(&mut self) -> Result<ModelRequestPreview, CodingAgentError> {
-        let workspace =
-            self.tools
-                .observe_world()
-                .map_err(|error| CodingAgentError::Observation {
-                    code: ModelResultErrorCode::Io,
-                    message: error.to_string(),
-                })?;
+    /// prompt or compilation error when the next prompt cannot be built.
+    pub fn preview_prompt(&mut self) -> Result<PromptPreview, CodingAgentError> {
+        let ambient = self.observe_knowledge()?;
         let mut knowledge = self.knowledge().clone();
-        knowledge.apply(&Observation::WorkspaceObserved(workspace));
-        let action_domain = derive_action_domain(&knowledge);
-        let compiled = self.compiler.compile(&self.surface, &action_domain)?;
-        let compiled = self.compile_with_skills(compiled);
-        let system_prompt = self.compiled_system_prompt();
-        let messages = self.model_conversation().messages().to_vec();
-        let message_chars =
-            serde_json::to_string(&messages).map_or(0, |serialized| serialized.chars().count());
-        let tool_chars = serde_json::to_string(compiled.definitions())
-            .map_or(0, |serialized| serialized.chars().count());
-        let characters = system_prompt
-            .chars()
-            .count()
-            .saturating_add(message_chars)
-            .saturating_add(tool_chars);
-        Ok(ModelRequestPreview {
-            system_prompt,
-            messages,
-            tools: compiled.definitions().to_vec(),
+        knowledge.apply(&ambient);
+        let (projection, action_domain, schema_mode) = self.project_prompt(&knowledge)?;
+        let estimated_input_tokens = projection.prompt.estimated_tokens();
+        Ok(PromptPreview {
+            prompt: projection.prompt,
             action_domain,
-            schema_mode: compiled.mode(),
-            estimated_input_tokens: characters.div_ceil(4),
+            schema_mode,
+            estimated_input_tokens,
         })
     }
 
@@ -1085,16 +893,10 @@ where
         derive_action_domain(self.knowledge())
     }
 
-    /// Returns the payload-free execution journal.
+    /// Derives exact semantic domains, actions, and observations by turn.
     #[must_use]
-    pub fn trace(&self) -> &[CodingTraceEvent] {
-        self.session.projection().trace()
-    }
-
-    /// Returns exact semantic domains, actions, and observations by turn.
-    #[must_use]
-    pub const fn trajectory(&self) -> &Trajectory {
-        self.session.projection().trajectory()
+    pub fn trajectory(&self) -> Trajectory {
+        Trajectory::from_events(self.session.events())
     }
 
     /// Returns exact model attempts in provider-dispatch order.
@@ -1107,6 +909,18 @@ where
     #[must_use]
     pub fn model_failures(&self) -> &[ModelFailure] {
         self.session.projection().failures()
+    }
+
+    /// Returns accepted model responses in session order.
+    #[must_use]
+    pub fn model_responses(&self) -> &[ModelResponse] {
+        self.session.projection().responses()
+    }
+
+    /// Returns lowered model actions in execution order.
+    #[must_use]
+    pub fn action_executions(&self) -> &[ActionExecution] {
+        self.session.projection().executions()
     }
 
     /// Returns durable external-effect lifecycle facts.
@@ -1179,9 +993,6 @@ where
         for event in events {
             self.session.record(event.clone())?;
         }
-        self.turn_actions.clear();
-        self.turn_observations.clear();
-        self.turn_executions.clear();
         Ok(())
     }
 
@@ -1190,6 +1001,13 @@ where
     pub fn system_prompt(&self) -> &str {
         &self.system_prompt
     }
+
+    /// Returns the configured deterministic context policy.
+    #[must_use]
+    pub const fn prompt_transform(&self) -> &PromptTransform {
+        &self.prompt_transform
+    }
+
     /// Returns the process-selected skill catalog.
     #[must_use]
     pub const fn skill_catalog(&self) -> &SkillCatalogSnapshot {
@@ -1234,14 +1052,6 @@ where
             Some(ConversationMessage::User(_) | ConversationMessage::ToolResult(_)) | None => None,
         }
     }
-}
-fn escape_xml(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
 }
 
 fn mentions_skill(message: &str, name: &str) -> bool {

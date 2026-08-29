@@ -194,6 +194,8 @@ fn help_exposes_one_session_surface() {
     assert!(stdout.contains("--continue"));
     assert!(stdout.contains("--name <NAME>"));
     assert!(stdout.contains("--max-steps"));
+    assert!(stdout.contains("--trim-historical-tool-results-over <CHARS>"));
+    assert!(stdout.contains("--max-prompt-tokens <TOKENS>"));
     assert!(stdout.contains("--no-environment-discovery"));
     assert!(stdout.contains("--skills <SELECTOR>"));
     assert!(stdout.contains("--skill-dir <PATH>"));
@@ -1639,8 +1641,10 @@ fn help_exposes_the_packaged_profiles() {
 fn terminal_turn_defaults_to_the_exact_pi_tool_surface() {
     let root = TempDir::new().unwrap();
     let server = FakeServer::new(vec![assistant_stream("Done.")]);
+    let home = TempDir::new().unwrap();
     let output = command()
         .current_dir(root.path())
+        .env("HOME", home.path())
         .args([
             "--ephemeral",
             "Inspect this repository.",
@@ -1692,8 +1696,10 @@ fn dynamic_constraints_narrow_the_provider_tool_surface() {
     )
     .unwrap();
     let server = FakeServer::new(vec![assistant_stream("Done.")]);
+    let home = TempDir::new().unwrap();
     let output = command()
         .current_dir(root.path())
+        .env("HOME", home.path())
         .args([
             "--ephemeral",
             "Inspect this repository.",
@@ -1832,8 +1838,10 @@ fn shell_command_profile_executes_command_text_without_exposing_file_read_or_sea
         assistant_stream("cat input.txt"),
         assistant_stream("Inspected."),
     ]);
+    let home = TempDir::new().unwrap();
     let output = command()
         .current_dir(root.path())
+        .env("HOME", home.path())
         .args([
             "--ephemeral",
             "Inspect input.txt.",
@@ -1929,4 +1937,180 @@ fn zero_steps_are_rejected_before_generation() {
             .unwrap()
             .contains("invalid value '0'")
     );
+}
+
+#[test]
+fn prompt_transform_options_are_mutually_exclusive() {
+    let output = command()
+        .args([
+            "--ephemeral",
+            "Inspect.",
+            "--base-url",
+            "http://127.0.0.1:1/v1",
+            "--model",
+            "test-model",
+            "--trim-historical-tool-results-over",
+            "128",
+            "--max-prompt-tokens",
+            "4096",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("cannot be used with"));
+    assert!(stderr.contains("--trim-historical-tool-results-over"));
+    assert!(stderr.contains("--max-prompt-tokens"));
+}
+
+#[test]
+fn zero_prompt_transform_limits_are_rejected_before_generation() {
+    for option in ["--trim-historical-tool-results-over", "--max-prompt-tokens"] {
+        let output = command()
+            .args([
+                "--ephemeral",
+                "Inspect.",
+                "--base-url",
+                "http://127.0.0.1:1/v1",
+                "--model",
+                "test-model",
+                option,
+                "0",
+            ])
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(2), "option: {option}");
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("invalid value '0'"),
+            "option: {option}"
+        );
+    }
+}
+
+#[test]
+fn structural_trim_option_reaches_the_dispatched_prompt() {
+    let home = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let historical_contents = "historical read contents that must not reach the next prompt";
+    fs::write(root.path().join("input.txt"), historical_contents).unwrap();
+    let server = FakeServer::new(vec![
+        tool_call_stream("", "read", r#"{"path":"input.txt"}"#),
+        assistant_stream("Read completed."),
+    ]);
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .args([
+            "Read input.txt.",
+            "--name",
+            "trimmed",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.finish(2);
+
+    let server = FakeServer::new(vec![assistant_stream("Done.")]);
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .args([
+            "Continue.",
+            "--resume",
+            "trimmed",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+            "--trim-historical-tool-results-over",
+            "16",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = server.finish(1);
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    let result = body["messages"][3]["content"].as_str().unwrap();
+    assert!(!result.contains(historical_contents));
+    assert!(result.contains("read"));
+    assert!(result.contains("recover"));
+    assert_eq!(body["messages"][5]["content"], "Continue.");
+}
+
+#[test]
+fn drop_oldest_option_reaches_the_dispatched_prompt() {
+    let home = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let historical_answer = "x".repeat(120_000);
+    let server = FakeServer::new(vec![assistant_stream(&historical_answer)]);
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .args([
+            "Historical prompt.",
+            "--name",
+            "budgeted",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.finish(1);
+
+    let server = FakeServer::new(vec![assistant_stream("Done.")]);
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .args([
+            "Current prompt.",
+            "--resume",
+            "budgeted",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+            "--max-prompt-tokens",
+            "20000",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = server.finish(1);
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[1]["role"], "user");
+    assert_eq!(messages[1]["content"], "Current prompt.");
 }

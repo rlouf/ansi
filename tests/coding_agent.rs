@@ -1,30 +1,37 @@
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
+use std::path::Path;
 
+use ansi::Harness;
+use ansi::capability::{Capability, CapabilityId, CapabilityOutcome, SessionContext, ToolContract};
 use ansi::effect::{EffectEvent, EffectOutcome, EffectTarget, RetryPolicy};
 use ansi::provider::conversation::{
-    AssistantMessage, ConversationCursor, ConversationMessage, ToolCall,
+    AssistantMessage, Conversation, ConversationCursor, ConversationMessage, ToolCall,
+    ToolResultMessage, UserMessage,
 };
 use ansi::provider::model::{
-    CancellationToken, ConversationModel, ConversationModelOutput, ModelError, ModelEventSink,
-    ModelGeneration, ModelRequest,
+    CancellationToken, ConversationModel, ModelError, ModelEventSink, ModelGeneration, ModelOutput,
+    ModelRequest, ModelRequestMetadata, ModelRequestMode, ModelToolDefinition,
 };
 use ansi::runtime::agent::{
     AgentState, CodingAgent, CodingAgentError, CodingAgentEvent, CodingAgentEventSink,
-    CodingStepOutcome, CodingTraceEvent, RecoveryConfig,
+    CodingStepOutcome, PromptPreview, RecoveryConfig,
 };
+use ansi::runtime::context::{Prompt, PromptError, PromptTransform};
 use ansi::runtime::session::SessionEvent;
 use ansi::semantic::action::Action;
 use ansi::semantic::observation::Observation;
 use ansi::surface::builtin::CLAUDE_TOOL_NAMES;
-use ansi::surface::profile::{ModelProfile, pi};
-use ansi::world::filesystem::FilesystemWorld;
+use ansi::surface::presentation::StructuredTool;
+use ansi::surface::profile::{ModelProfile, claude, pi};
+use ansi::world::filesystem::{FilesystemProvider, FilesystemWorld};
 use ansi::{SchemaConstraintMode, StaticSchemaCompiler};
 use serde_json::json;
 use tempfile::TempDir;
 
 #[derive(Debug, Clone)]
 struct RequestRecord {
+    prompt: Prompt,
     cursor: ConversationCursor,
     tool_names: Vec<String>,
     system_prompt: String,
@@ -33,7 +40,7 @@ struct RequestRecord {
 
 #[derive(Debug)]
 struct ScriptedConversationModel {
-    outputs: VecDeque<Result<ConversationModelOutput, ModelError>>,
+    outputs: VecDeque<Result<ModelOutput, ModelError>>,
     requests: Vec<RequestRecord>,
 }
 
@@ -52,7 +59,7 @@ impl CodingAgentEventSink for RejectStartedEffect {
 }
 
 impl ScriptedConversationModel {
-    fn new(outputs: Vec<Result<ConversationModelOutput, ModelError>>) -> Self {
+    fn new(outputs: Vec<Result<ModelOutput, ModelError>>) -> Self {
         Self {
             outputs: outputs.into(),
             requests: Vec::new(),
@@ -61,6 +68,21 @@ impl ScriptedConversationModel {
 }
 
 impl ConversationModel for ScriptedConversationModel {
+    fn prepare_request(
+        &self,
+        prompt: &Prompt,
+        mode: ModelRequestMode,
+    ) -> Result<ModelRequest, ModelError> {
+        let metadata = ModelRequestMetadata::new("scripted", "test", json!({"mode": mode}));
+        let payload = json!({
+            "system_prompt": prompt.system_prompt(),
+            "conversation": prompt.conversation(),
+            "tools": prompt.tools(),
+            "mode": mode,
+        });
+        Ok(ModelRequest::new(metadata, mode, prompt.clone(), payload))
+    }
+
     fn generate<'a>(
         &'a mut self,
         request: &'a ModelRequest,
@@ -68,20 +90,22 @@ impl ConversationModel for ScriptedConversationModel {
         _cancellation: CancellationToken,
     ) -> ModelGeneration<'a> {
         Box::pin(async move {
+            let prompt = request.prompt();
             self.requests.push(RequestRecord {
-                cursor: request.conversation().cursor(),
-                tool_names: request
+                prompt: prompt.clone(),
+                cursor: prompt.conversation().cursor(),
+                tool_names: prompt
                     .tools()
                     .iter()
                     .map(|definition| definition.name().to_owned())
                     .collect(),
-                system_prompt: request.system_prompt().to_owned(),
-                last_result_is_error: request.conversation().messages().last().and_then(
-                    |message| match message {
+                system_prompt: prompt.system_prompt().to_owned(),
+                last_result_is_error: prompt.conversation().messages().last().and_then(|message| {
+                    match message {
                         ConversationMessage::ToolResult(result) => Some(result.is_error()),
                         ConversationMessage::User(_) | ConversationMessage::Assistant(_) => None,
-                    },
-                ),
+                    }
+                }),
             });
             self.outputs.pop_front().unwrap_or_else(|| {
                 Err(ModelError::InvalidResponse {
@@ -92,8 +116,8 @@ impl ConversationModel for ScriptedConversationModel {
     }
 }
 
-fn output(message: AssistantMessage) -> Result<ConversationModelOutput, ModelError> {
-    Ok(ConversationModelOutput {
+fn output(message: AssistantMessage) -> Result<ModelOutput, ModelError> {
+    Ok(ModelOutput {
         message,
         usage: None,
         timing: None,
@@ -106,7 +130,7 @@ fn call(id: &str, name: &str, arguments: serde_json::Value) -> ToolCall {
 
 fn agent(
     workspace: &TempDir,
-    outputs: Vec<Result<ConversationModelOutput, ModelError>>,
+    outputs: Vec<Result<ModelOutput, ModelError>>,
 ) -> CodingAgent<ScriptedConversationModel> {
     CodingAgent::with_profile(
         ScriptedConversationModel::new(outputs),
@@ -115,6 +139,161 @@ fn agent(
         ModelProfile::claude_code(),
     )
     .unwrap()
+}
+
+const LARGE_CAPABILITY_ID: &str = "test.large_result";
+const LARGE_CAPABILITY_TOOL: &str = "LargeCapability";
+
+struct LargeResultCapability;
+
+impl Capability for LargeResultCapability {
+    fn contract(&self) -> ToolContract {
+        ToolContract::new(
+            CapabilityId::new(LARGE_CAPABILITY_ID),
+            json!({"type": "object", "additionalProperties": false}),
+        )
+    }
+
+    fn execute(
+        &self,
+        _context: &SessionContext,
+        _arguments: serde_json::Value,
+    ) -> CapabilityOutcome {
+        CapabilityOutcome::success(format!("CAPABILITY_SENTINEL_{}", "c".repeat(320)))
+    }
+}
+
+fn compaction_harness() -> Harness {
+    let capability = StructuredTool::new(
+        CapabilityId::new(LARGE_CAPABILITY_ID),
+        ModelToolDefinition::new(
+            LARGE_CAPABILITY_TOOL,
+            "Returns a large deterministic test result.",
+            json!({"type": "object", "additionalProperties": false}),
+        ),
+    );
+    let profile = ModelProfile::new("compaction", "Exercise prompt compaction.")
+        .bind(claude::read())
+        .bind(claude::write())
+        .bind(claude::edit())
+        .bind(claude::grep())
+        .bind(claude::bash())
+        .bind(capability);
+    Harness::builder()
+        .world(FilesystemProvider)
+        .capability(LargeResultCapability)
+        .default_profile(profile)
+        .build()
+        .unwrap()
+}
+
+fn tool_result<'a>(conversation: &'a Conversation, tool_call_id: &str) -> &'a ToolResultMessage {
+    for message in conversation.messages() {
+        match message {
+            ConversationMessage::ToolResult(result) if result.tool_call_id() == tool_call_id => {
+                return result;
+            }
+            ConversationMessage::User(_)
+            | ConversationMessage::Assistant(_)
+            | ConversationMessage::ToolResult(_) => {}
+        }
+    }
+    panic!("missing result for {tool_call_id}");
+}
+
+fn assert_trim_stub(result: &ToolResultMessage, semantic_action: &str) {
+    let content = result.content().to_ascii_lowercase();
+    assert!(content.contains("trim"));
+    assert!(content.contains(&semantic_action.to_ascii_lowercase()));
+    assert!(content.contains("recover") || content.contains("rerun"));
+}
+
+#[test]
+fn prompt_preserves_exact_system_conversation_and_tool_order() {
+    let conversation = Conversation::new("Inspect the workspace.").unwrap();
+    let tools = vec![
+        ModelToolDefinition::new(
+            "second",
+            "Second tool.",
+            json!({"type": "object", "properties": {}}),
+        ),
+        ModelToolDefinition::new(
+            "first",
+            "First tool.",
+            json!({"type": "object", "properties": {}}),
+        ),
+    ];
+
+    let prompt = Prompt::new("Exact system text.", conversation.clone(), tools.clone());
+
+    assert_eq!(prompt.system_prompt(), "Exact system text.");
+    assert_eq!(prompt.conversation(), &conversation);
+    assert_eq!(prompt.tools(), tools.as_slice());
+    assert_eq!(prompt.tools()[0].name(), "second");
+    assert_eq!(prompt.tools()[1].name(), "first");
+}
+
+#[test]
+fn oversized_read_results_truncate_on_a_character_boundary() {
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(workspace.path().join("wide.txt"), "\u{e9}".repeat(60_000)).unwrap();
+    let mut agent = agent(
+        &workspace,
+        vec![
+            output(AssistantMessage::new(
+                "Reading a wide file.",
+                vec![call("wide_read", "Read", json!({"file_path": "wide.txt"}))],
+            )),
+            output(AssistantMessage::text("Done.")),
+        ],
+    );
+
+    let CodingStepOutcome::Continue { tool_errors, .. } = agent.step().unwrap() else {
+        panic!("the read should continue the turn");
+    };
+
+    assert_eq!(tool_errors, 0);
+    let result = tool_result(agent.conversation(), "wide_read");
+    assert!(result.content().ends_with("[Output truncated]."));
+    assert!(result.content().len() < 100_100);
+}
+
+#[test]
+fn preview_prompt_is_pure_and_matches_the_next_dispatched_prompt() {
+    let workspace = TempDir::new().unwrap();
+    let mut agent = agent(
+        &workspace,
+        vec![output(AssistantMessage::text("Complete."))],
+    );
+    let knowledge = agent.knowledge().clone();
+    let conversation = agent.conversation().clone();
+    let model_conversation = agent.model_conversation().clone();
+    let events = agent.session_events().to_vec();
+    let state = agent.state();
+    let active_skills = agent.active_skills().to_vec();
+    let resource_reads = agent.skill_resource_reads().to_vec();
+
+    let preview: PromptPreview = agent.preview_prompt().unwrap();
+
+    assert_eq!(agent.knowledge(), &knowledge);
+    assert_eq!(agent.conversation(), &conversation);
+    assert_eq!(agent.model_conversation(), &model_conversation);
+    assert_eq!(agent.session_events(), events.as_slice());
+    assert_eq!(agent.state(), state);
+    assert_eq!(agent.active_skills(), active_skills.as_slice());
+    assert_eq!(agent.skill_resource_reads(), resource_reads.as_slice());
+    assert_eq!(preview.prompt().conversation(), &model_conversation);
+    assert!(preview.estimated_input_tokens() > 0);
+
+    agent.step().unwrap();
+
+    assert_eq!(preview.prompt(), &agent.model().requests[0].prompt);
+    assert_eq!(preview.prompt(), agent.model_attempts()[0].request.prompt());
+    assert_eq!(
+        preview.action_domain(),
+        &agent.model_attempts()[0].action_domain
+    );
+    assert_eq!(preview.schema_mode(), agent.model_attempts()[0].schema_mode);
 }
 
 #[test]
@@ -153,6 +332,60 @@ fn terminal_response_accepts_a_follow_up_in_the_same_conversation() {
 }
 
 #[test]
+fn successful_generation_records_one_attempt_and_one_response_fact() {
+    let workspace = TempDir::new().unwrap();
+    let mut agent = agent(
+        &workspace,
+        vec![output(AssistantMessage::text("Complete."))],
+    );
+
+    assert_eq!(
+        agent.step().unwrap(),
+        CodingStepOutcome::Finished { message_index: 1 }
+    );
+    let [attempt] = agent.model_attempts() else {
+        panic!("one successful dispatch should prepare one attempt");
+    };
+    let [response] = agent.model_responses() else {
+        panic!("one successful dispatch should record one accepted response");
+    };
+    assert_eq!(&response.attempt_id, attempt.id());
+    assert_eq!(response.message.content(), "Complete.");
+    assert_eq!(response.usage, None);
+    assert_eq!(response.timing, None);
+    assert_eq!(agent.conversation().messages().len(), 2);
+
+    let mut response_events = 0;
+    for event in agent.session_events() {
+        if let SessionEvent::ModelResponded(recorded) = event {
+            response_events += 1;
+            assert_eq!(recorded, response);
+        }
+    }
+    assert_eq!(response_events, 1);
+}
+
+#[test]
+fn normalized_session_has_no_trace_or_turn_shadow_events() {
+    let workspace = TempDir::new().unwrap();
+    let mut agent = agent(
+        &workspace,
+        vec![output(AssistantMessage::text("Complete."))],
+    );
+
+    agent.step().unwrap();
+
+    let events = serde_json::to_string(agent.session_events()).unwrap();
+    assert!(!events.contains("trace_appended"));
+    assert!(!events.contains("turn_recorded"));
+    for event in agent.session_events() {
+        if let SessionEvent::MessageAppended(ConversationMessage::Assistant(_message)) = event {
+            panic!("accepted assistant responses must be owned by ModelResponded");
+        }
+    }
+}
+
+#[test]
 fn context_compaction_preserves_history_and_changes_only_model_input() {
     let workspace = TempDir::new().unwrap();
     let mut agent = agent(
@@ -180,9 +413,9 @@ fn context_compaction_preserves_history_and_changes_only_model_input() {
 
     agent.submit_user("Continue.").unwrap();
     agent.step().unwrap();
-    let request = &agent.model_attempts()[1].request;
-    assert_eq!(request.conversation().messages().len(), 2);
-    let ConversationMessage::User(summary) = &request.conversation().messages()[0] else {
+    let prompt = agent.model_attempts()[1].request.prompt();
+    assert_eq!(prompt.conversation().messages().len(), 2);
+    let ConversationMessage::User(summary) = &prompt.conversation().messages()[0] else {
         panic!("compacted request should start with the summary");
     };
     assert_eq!(summary.content(), "Earlier: the first answer was accepted.");
@@ -197,6 +430,602 @@ fn context_compaction_preserves_history_and_changes_only_model_input() {
     assert_eq!(replayed.context_transforms(), agent.context_transforms());
 }
 
+#[test]
+fn structural_trim_changes_only_eligible_historical_read_and_search_results() {
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(
+        workspace.path().join("large.txt"),
+        format!("READ_SENTINEL_{}\n", "r".repeat(320)),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.path().join("search.txt"),
+        format!("needle SEARCH_SENTINEL_{}\n", "s".repeat(320)),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.path().join("edit.txt"),
+        format!("before EDIT_SENTINEL_{}\n", "e".repeat(320)),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.path().join("current.txt"),
+        format!("CURRENT_SENTINEL_{}\n", "n".repeat(320)),
+    )
+    .unwrap();
+    let first = AssistantMessage::new(
+        "Inspecting historical inputs.",
+        vec![
+            call("old_read", "Read", json!({"file_path": "large.txt"})),
+            call(
+                "old_search",
+                "Grep",
+                json!({
+                    "pattern": "needle",
+                    "path": "search.txt",
+                    "output_mode": "content"
+                }),
+            ),
+            call(
+                "old_write",
+                "Write",
+                json!({"file_path": "created.txt", "content": "written"}),
+            ),
+            call(
+                "old_bash",
+                "Bash",
+                json!({"command": format!("printf BASH_SENTINEL_{}", "b".repeat(320))}),
+            ),
+            call("old_capability", LARGE_CAPABILITY_TOOL, json!({})),
+            call("old_unknown", "Unknown", json!({})),
+            call("old_edit_read", "Read", json!({"file_path": "edit.txt"})),
+        ],
+    );
+    let outputs = vec![
+        output(first),
+        output(AssistantMessage::new(
+            "Editing.",
+            vec![call(
+                "old_edit",
+                "Edit",
+                json!({
+                    "file_path": "edit.txt",
+                    "old_string": "before",
+                    "new_string": "after"
+                }),
+            )],
+        )),
+        output(AssistantMessage::text("Historical exchange complete.")),
+        output(AssistantMessage::new(
+            "Reading the current exchange.",
+            vec![call(
+                "current_read",
+                "Read",
+                json!({"file_path": "current.txt"}),
+            )],
+        )),
+        output(AssistantMessage::text("Current exchange complete.")),
+    ];
+    let harness = compaction_harness();
+    let session = harness.session(workspace.path(), None).unwrap();
+    let mut agent = session
+        .into_agent(
+            ScriptedConversationModel::new(outputs),
+            "Exercise structural compaction.",
+        )
+        .unwrap();
+
+    for _step in 0..2 {
+        let CodingStepOutcome::Continue { .. } = agent.step().unwrap() else {
+            panic!("historical action turns should continue");
+        };
+    }
+    let CodingStepOutcome::Finished { .. } = agent.step().unwrap() else {
+        panic!("the historical exchange should finish");
+    };
+    agent.submit_user("Start the protected exchange.").unwrap();
+    let CodingStepOutcome::Continue { .. } = agent.step().unwrap() else {
+        panic!("the current read should continue");
+    };
+    assert!(agent.context_transforms().is_empty());
+
+    let canonical_before = agent.conversation().clone();
+    let model_before = agent.model_conversation().clone();
+    let event_cursor = agent.session_event_cursor();
+    let mut agent = agent.with_prompt_transform(PromptTransform::StructuralTrim {
+        max_content_chars: 80,
+    });
+    let preview = agent.preview_prompt().unwrap();
+    let repeated = agent.preview_prompt().unwrap();
+
+    assert_eq!(preview, repeated);
+    assert_eq!(agent.session_event_cursor(), event_cursor);
+    assert!(agent.context_transforms().is_empty());
+    assert_eq!(agent.conversation(), &canonical_before);
+    assert_eq!(agent.model_conversation(), &model_before);
+    let projected = preview.prompt().conversation();
+    assert_eq!(projected.pending_tool_results(), 0);
+    let Some(ConversationMessage::User(_user)) = projected.messages().first() else {
+        panic!("a transformed conversation should still begin with a user message");
+    };
+
+    for (tool_call_id, semantic_action) in [
+        ("old_read", "read"),
+        ("old_search", "search"),
+        ("old_edit_read", "read"),
+    ] {
+        let original = tool_result(&canonical_before, tool_call_id);
+        let trimmed = tool_result(projected, tool_call_id);
+        assert!(
+            original.content().chars().count() > 80,
+            "{tool_call_id} should exceed the structural-trim threshold: {:?}",
+            original.content()
+        );
+        assert_ne!(trimmed.content(), original.content());
+        assert_eq!(trimmed.tool_call_id(), original.tool_call_id());
+        assert_eq!(trimmed.tool_name(), original.tool_name());
+        assert_eq!(trimmed.is_error(), original.is_error());
+        assert_trim_stub(trimmed, semantic_action);
+    }
+    for tool_call_id in [
+        "old_write",
+        "old_bash",
+        "old_capability",
+        "old_unknown",
+        "old_edit",
+        "current_read",
+    ] {
+        assert_eq!(
+            tool_result(projected, tool_call_id),
+            tool_result(&canonical_before, tool_call_id)
+        );
+    }
+    assert!(tool_result(&canonical_before, "old_bash").content().len() > 80);
+    assert!(
+        tool_result(&canonical_before, "old_capability")
+            .content()
+            .len()
+            > 80
+    );
+    assert!(tool_result(&canonical_before, "old_unknown").is_error());
+    assert!(
+        tool_result(&canonical_before, "current_read")
+            .content()
+            .len()
+            > 80
+    );
+
+    let CodingStepOutcome::Finished { .. } = agent.step().unwrap() else {
+        panic!("the transformed turn should finish");
+    };
+    let [transform] = agent.context_transforms() else {
+        panic!("the changed prompt should record one context transform");
+    };
+    assert_eq!(transform.source(), &model_before);
+    assert_eq!(transform.replacement(), projected);
+    assert_eq!(transform.producer(), "PromptStructuralTrim");
+    assert_eq!(transform.version(), "v1");
+    assert_eq!(transform.parameters(), &json!({"max_content_chars": 80}));
+    assert_eq!(
+        agent.model_attempts().last().unwrap().request.prompt(),
+        preview.prompt()
+    );
+    assert_eq!(
+        &agent.conversation().messages()[..canonical_before.messages().len()],
+        canonical_before.messages()
+    );
+    let mut transform_position = None;
+    let mut attempt_position = None;
+    for (position, event) in agent.session_events()[event_cursor..].iter().enumerate() {
+        if let SessionEvent::ContextTransformed(recorded) = event {
+            transform_position = Some(position);
+            assert_eq!(recorded, transform);
+        }
+        if let SessionEvent::ModelAttemptPrepared(attempt) = event {
+            attempt_position = Some(position);
+            assert_eq!(attempt.request.prompt(), preview.prompt());
+        }
+    }
+    let Some(transform_position) = transform_position else {
+        panic!("the automatic transform event should be present");
+    };
+    let Some(attempt_position) = attempt_position else {
+        panic!("the prepared attempt event should be present");
+    };
+    assert!(transform_position < attempt_position);
+
+    let events = agent.session_events().to_vec();
+    let session = harness.session(workspace.path(), None).unwrap();
+    let mut replayed = session
+        .into_agent(
+            ScriptedConversationModel::new(Vec::new()),
+            "Exercise structural compaction.",
+        )
+        .unwrap()
+        .with_prompt_transform(PromptTransform::StructuralTrim {
+            max_content_chars: 80,
+        });
+    replayed.apply_session_events(&events).unwrap();
+    assert_eq!(replayed.conversation(), agent.conversation());
+    assert_eq!(replayed.model_conversation(), agent.model_conversation());
+    agent
+        .submit_user("Compare the replayed next prompt.")
+        .unwrap();
+    replayed
+        .submit_user("Compare the replayed next prompt.")
+        .unwrap();
+    assert_eq!(
+        replayed.preview_prompt().unwrap().prompt(),
+        agent.preview_prompt().unwrap().prompt()
+    );
+}
+
+#[test]
+fn drop_oldest_removes_complete_exchanges_in_order_and_records_the_exact_policy() {
+    let workspace = TempDir::new().unwrap();
+    let first_assistant = format!("FIRST_ASSISTANT_{}", "a".repeat(480));
+    let second_user = format!("SECOND_USER_{}", "u".repeat(480));
+    let second_assistant = format!("SECOND_ASSISTANT_{}", "z".repeat(480));
+    let latest_user = "LATEST_USER_PROTECTED";
+    let mut agent = agent(
+        &workspace,
+        vec![
+            output(AssistantMessage::text(first_assistant.as_str())),
+            output(AssistantMessage::text(second_assistant.as_str())),
+            output(AssistantMessage::text("Latest answer.")),
+        ],
+    );
+
+    let CodingStepOutcome::Finished { .. } = agent.step().unwrap() else {
+        panic!("the first exchange should finish");
+    };
+    agent.submit_user(&second_user).unwrap();
+    let CodingStepOutcome::Finished { .. } = agent.step().unwrap() else {
+        panic!("the second exchange should finish");
+    };
+    agent.submit_user(latest_user).unwrap();
+
+    let full_preview = agent.preview_prompt().unwrap();
+    let mut expected = Conversation::new(second_user.as_str()).unwrap();
+    expected
+        .push_assistant(AssistantMessage::text(second_assistant.as_str()))
+        .unwrap();
+    expected.push_user(UserMessage::new(latest_user)).unwrap();
+    let expected_prompt = Prompt::new(
+        full_preview.prompt().system_prompt(),
+        expected.clone(),
+        full_preview.prompt().tools().to_vec(),
+    );
+    let max_tokens = expected_prompt.estimated_tokens();
+    assert!(max_tokens < full_preview.estimated_input_tokens());
+    let canonical_before = agent.conversation().clone();
+    let model_before = agent.model_conversation().clone();
+    let event_cursor = agent.session_event_cursor();
+    let mut agent = agent.with_prompt_transform(PromptTransform::DropOldest { max_tokens });
+
+    let preview = agent.preview_prompt().unwrap();
+
+    assert_eq!(preview.prompt().conversation(), &expected);
+    assert_eq!(preview.estimated_input_tokens(), max_tokens);
+    assert_eq!(agent.session_event_cursor(), event_cursor);
+    assert!(agent.context_transforms().is_empty());
+    assert_eq!(agent.conversation(), &canonical_before);
+    assert_eq!(agent.model_conversation(), &model_before);
+    assert_eq!(preview.prompt().conversation().pending_tool_results(), 0);
+    let Some(ConversationMessage::User(user)) = preview.prompt().conversation().messages().first()
+    else {
+        panic!("drop-oldest must retain a complete user-led exchange");
+    };
+    assert_eq!(user.content(), second_user.as_str());
+    let Some(ConversationMessage::User(user)) = preview.prompt().conversation().messages().last()
+    else {
+        panic!("drop-oldest must retain the latest user exchange");
+    };
+    assert_eq!(user.content(), latest_user);
+
+    let CodingStepOutcome::Finished { .. } = agent.step().unwrap() else {
+        panic!("the transformed latest exchange should finish");
+    };
+    let [transform] = agent.context_transforms() else {
+        panic!("dropping an exchange should record one transform");
+    };
+    assert_eq!(transform.source(), &model_before);
+    assert_eq!(transform.replacement(), &expected);
+    assert_eq!(transform.producer(), "PromptDropOldest");
+    assert_eq!(transform.version(), "v1");
+    assert_eq!(
+        transform.parameters(),
+        &json!({
+            "max_tokens": max_tokens,
+            "estimated_tokens_before": full_preview.estimated_input_tokens(),
+            "estimated_tokens_after": max_tokens,
+        })
+    );
+    assert_eq!(
+        agent.model_attempts().last().unwrap().request.prompt(),
+        preview.prompt()
+    );
+    assert_eq!(
+        &agent.conversation().messages()[..canonical_before.messages().len()],
+        canonical_before.messages()
+    );
+    let mut transform_position = None;
+    let mut attempt_position = None;
+    for (position, event) in agent.session_events()[event_cursor..].iter().enumerate() {
+        if let SessionEvent::ContextTransformed(recorded) = event {
+            transform_position = Some(position);
+            assert_eq!(recorded, transform);
+        }
+        if let SessionEvent::ModelAttemptPrepared(attempt) = event {
+            attempt_position = Some(position);
+            assert_eq!(attempt.request.prompt(), preview.prompt());
+        }
+    }
+    let Some(transform_position) = transform_position else {
+        panic!("the drop transform event should be present");
+    };
+    let Some(attempt_position) = attempt_position else {
+        panic!("the drop attempt event should be present");
+    };
+    assert!(transform_position < attempt_position);
+}
+
+#[test]
+fn structural_trim_replaces_completed_rounds_of_the_only_exchange() {
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(
+        workspace.path().join("first.txt"),
+        format!("FIRST_SENTINEL_{}\n", "f".repeat(320)),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.path().join("second.txt"),
+        format!("SECOND_SENTINEL_{}\n", "s".repeat(320)),
+    )
+    .unwrap();
+    let mut agent = agent(
+        &workspace,
+        vec![
+            output(AssistantMessage::new(
+                "Reading the first file.",
+                vec![call(
+                    "first_read",
+                    "Read",
+                    json!({"file_path": "first.txt"}),
+                )],
+            )),
+            output(AssistantMessage::new(
+                "Reading the second file.",
+                vec![call(
+                    "second_read",
+                    "Read",
+                    json!({"file_path": "second.txt"}),
+                )],
+            )),
+            output(AssistantMessage::text("Done.")),
+        ],
+    )
+    .with_prompt_transform(PromptTransform::StructuralTrim {
+        max_content_chars: 80,
+    });
+
+    for _round in 0..2 {
+        let CodingStepOutcome::Continue { .. } = agent.step().unwrap() else {
+            panic!("each read should continue the turn");
+        };
+    }
+    assert!(
+        agent.context_transforms().is_empty(),
+        "the in-flight round must not be trimmed"
+    );
+
+    let preview = agent.preview_prompt().unwrap();
+
+    let conversation = preview.prompt().conversation();
+    assert_trim_stub(tool_result(conversation, "first_read"), "read");
+    assert!(
+        tool_result(conversation, "second_read")
+            .content()
+            .contains("SECOND_SENTINEL")
+    );
+    let Some(ConversationMessage::User(user)) = conversation.messages().first() else {
+        panic!("the task message must remain first");
+    };
+    assert_eq!(user.content(), "Fix the workspace.");
+
+    let CodingStepOutcome::Finished { .. } = agent.step().unwrap() else {
+        panic!("the final answer should finish the turn");
+    };
+    let [transform] = agent.context_transforms() else {
+        panic!("trimming the completed round should record one transform");
+    };
+    assert_eq!(transform.producer(), "PromptStructuralTrim");
+    assert_trim_stub(
+        tool_result(agent.model_conversation(), "first_read"),
+        "read",
+    );
+    assert!(
+        tool_result(agent.conversation(), "first_read")
+            .content()
+            .contains("FIRST_SENTINEL")
+    );
+}
+
+#[test]
+fn drop_oldest_removes_completed_rounds_of_the_only_exchange_and_protects_the_in_flight_round() {
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(
+        workspace.path().join("first.txt"),
+        format!("FIRST_SENTINEL_{}\n", "f".repeat(320)),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.path().join("second.txt"),
+        format!("SECOND_SENTINEL_{}\n", "s".repeat(320)),
+    )
+    .unwrap();
+    let mut agent = agent(
+        &workspace,
+        vec![
+            output(AssistantMessage::new(
+                "Reading the first file.",
+                vec![call(
+                    "first_read",
+                    "Read",
+                    json!({"file_path": "first.txt"}),
+                )],
+            )),
+            output(AssistantMessage::new(
+                "Reading the second file.",
+                vec![call(
+                    "second_read",
+                    "Read",
+                    json!({"file_path": "second.txt"}),
+                )],
+            )),
+            output(AssistantMessage::text("Done.")),
+        ],
+    );
+    for _round in 0..2 {
+        let CodingStepOutcome::Continue { .. } = agent.step().unwrap() else {
+            panic!("each read should continue the turn");
+        };
+    }
+    let full = agent.preview_prompt().unwrap();
+    let messages = full.prompt().conversation().messages();
+    let mut expected_messages = vec![messages[0].clone()];
+    expected_messages.extend_from_slice(&messages[3..]);
+    let expected = Conversation::from_messages(expected_messages).unwrap();
+    let expected_prompt = Prompt::new(
+        full.prompt().system_prompt(),
+        expected.clone(),
+        full.prompt().tools().to_vec(),
+    );
+    let max_tokens = expected_prompt.estimated_tokens();
+    assert!(max_tokens < full.estimated_input_tokens());
+
+    let mut tight = agent.with_prompt_transform(PromptTransform::DropOldest {
+        max_tokens: max_tokens - 1,
+    });
+    let error = tight.preview_prompt().unwrap_err();
+    let CodingAgentError::Prompt(PromptError::BudgetTooSmall {
+        required_tokens, ..
+    }) = error
+    else {
+        panic!("the in-flight round must be protected: {error:?}");
+    };
+    assert_eq!(required_tokens, max_tokens);
+
+    let mut agent = tight.with_prompt_transform(PromptTransform::DropOldest { max_tokens });
+    let preview = agent.preview_prompt().unwrap();
+    assert_eq!(preview.prompt().conversation(), &expected);
+    assert!(
+        tool_result(preview.prompt().conversation(), "second_read")
+            .content()
+            .contains("SECOND_SENTINEL")
+    );
+
+    let CodingStepOutcome::Finished { .. } = agent.step().unwrap() else {
+        panic!("the final answer should finish the turn");
+    };
+    let [transform] = agent.context_transforms() else {
+        panic!("dropping the completed round should record one transform");
+    };
+    assert_eq!(transform.producer(), "PromptDropOldest");
+    assert_eq!(transform.replacement(), &expected);
+    assert_eq!(agent.conversation().messages()[..5], messages[..5]);
+}
+
+#[test]
+fn drop_oldest_that_already_fits_emits_no_identity_transform() {
+    let workspace = TempDir::new().unwrap();
+    let mut agent = agent(
+        &workspace,
+        vec![output(AssistantMessage::text("Complete."))],
+    );
+    let full = agent.preview_prompt().unwrap();
+    let max_tokens = full.estimated_input_tokens();
+    let mut agent = agent.with_prompt_transform(PromptTransform::DropOldest { max_tokens });
+
+    let preview = agent.preview_prompt().unwrap();
+
+    assert_eq!(preview.prompt(), full.prompt());
+    assert!(agent.context_transforms().is_empty());
+    agent.step().unwrap();
+    assert!(agent.context_transforms().is_empty());
+}
+
+#[test]
+fn structural_trim_with_no_oversized_historical_result_emits_no_identity_transform() {
+    let workspace = TempDir::new().unwrap();
+    let mut agent = agent(
+        &workspace,
+        vec![output(AssistantMessage::text("Complete."))],
+    )
+    .with_prompt_transform(PromptTransform::StructuralTrim {
+        max_content_chars: 80,
+    });
+    let full = agent.preview_prompt().unwrap();
+
+    assert!(agent.context_transforms().is_empty());
+    agent.step().unwrap();
+
+    assert!(agent.context_transforms().is_empty());
+    assert_eq!(agent.model_attempts()[0].request.prompt(), full.prompt());
+}
+
+#[test]
+fn impossible_prompt_budget_is_typed_and_leaves_the_session_unchanged() {
+    let workspace = TempDir::new().unwrap();
+    let mut agent = agent(&workspace, vec![output(AssistantMessage::text("Unused."))])
+        .with_prompt_transform(PromptTransform::DropOldest { max_tokens: 1 });
+    let knowledge = agent.knowledge().clone();
+    let conversation = agent.conversation().clone();
+    let model_conversation = agent.model_conversation().clone();
+    let events = agent.session_events().to_vec();
+    let state = agent.state();
+
+    let error = agent.preview_prompt().unwrap_err();
+    let CodingAgentError::Prompt(PromptError::BudgetTooSmall {
+        max_tokens: 1,
+        required_tokens,
+    }) = error
+    else {
+        panic!("an impossible preview budget should return the typed prompt error");
+    };
+    assert!(required_tokens > 1);
+    assert_eq!(agent.knowledge(), &knowledge);
+    assert_eq!(agent.conversation(), &conversation);
+    assert_eq!(agent.model_conversation(), &model_conversation);
+    assert_eq!(agent.session_events(), events.as_slice());
+    assert_eq!(agent.state(), state);
+    assert!(agent.context_transforms().is_empty());
+    assert!(agent.model_attempts().is_empty());
+    assert!(agent.model_failures().is_empty());
+    assert!(agent.model_responses().is_empty());
+    assert!(agent.model().requests.is_empty());
+
+    let error = agent.step().unwrap_err();
+    let CodingAgentError::Prompt(PromptError::BudgetTooSmall {
+        max_tokens: 1,
+        required_tokens: step_required_tokens,
+    }) = error
+    else {
+        panic!("an impossible dispatched budget should return the typed prompt error");
+    };
+    assert_eq!(step_required_tokens, required_tokens);
+    assert_eq!(agent.knowledge(), &knowledge);
+    assert_eq!(agent.conversation(), &conversation);
+    assert_eq!(agent.model_conversation(), &model_conversation);
+    assert_eq!(agent.session_events(), events.as_slice());
+    assert_eq!(agent.state(), state);
+    assert!(agent.context_transforms().is_empty());
+    assert!(agent.model_attempts().is_empty());
+    assert!(agent.model_failures().is_empty());
+    assert!(agent.model_responses().is_empty());
+    assert!(agent.model().requests.is_empty());
+}
+
 fn known_file(
     agent: &CodingAgent<ScriptedConversationModel>,
     path: &str,
@@ -205,7 +1034,7 @@ fn known_file(
         .knowledge()
         .files()
         .values()
-        .find(|file| file.path() == std::path::Path::new(path))
+        .find(|file| file.path() == Path::new(path))
         .map(|file| file.reference())
         .unwrap()
 }
@@ -283,7 +1112,16 @@ fn bash_observation_rescans_files_created_during_the_call() {
         std::fs::read_to_string(workspace.path().join("made.txt")).unwrap(),
         "created"
     );
-    let turn = &agent.trajectory().turns()[0];
+    let [execution] = agent.action_executions() else {
+        panic!("one lowered call should record one action execution");
+    };
+    assert_eq!(&execution.attempt_id, agent.model_attempts()[0].id());
+    assert_eq!(execution.tool_call_id, "bash_1");
+    let Action::Bash(_) = &execution.action else {
+        panic!("the execution should retain the lowered bash action");
+    };
+    let trajectory = agent.trajectory();
+    let turn = &trajectory.turns()[0];
     assert!(matches!(turn.actions.as_slice(), [Action::Bash(_)]));
     assert!(
         turn.observations
@@ -318,6 +1156,7 @@ fn bash_observation_rescans_files_created_during_the_call() {
     assert_eq!(id, started_id);
     assert_eq!(id, completed_id);
     assert_eq!(observations.len(), 2);
+    assert_eq!(&execution.observations, observations);
 
     let mut interrupted = Vec::new();
     for event in agent.session_events() {
@@ -343,6 +1182,12 @@ fn bash_observation_rescans_files_created_during_the_call() {
             ansi::runtime::session::SessionEvent::ModelAttemptFailed(failure) => {
                 let _ = failure;
             }
+            ansi::runtime::session::SessionEvent::ModelResponded(response) => {
+                let _ = response;
+            }
+            ansi::runtime::session::SessionEvent::ActionExecuted(execution) => {
+                let _ = execution;
+            }
             ansi::runtime::session::SessionEvent::ContextTransformed(transform) => {
                 let _ = transform;
             }
@@ -351,12 +1196,6 @@ fn bash_observation_rescans_files_created_during_the_call() {
             }
             ansi::runtime::session::SessionEvent::KnowledgeObserved(observation) => {
                 let _ = observation;
-            }
-            ansi::runtime::session::SessionEvent::TraceAppended(trace) => {
-                let _ = trace;
-            }
-            ansi::runtime::session::SessionEvent::TurnRecorded(turn) => {
-                let _ = turn;
             }
             ansi::runtime::session::SessionEvent::UserActionRecorded(action) => {
                 let _ = action;
@@ -506,8 +1345,9 @@ fn new_agent_uses_the_pi_profile_by_default() {
         agent.model().requests[0].tool_names,
         ["read", "bash", "edit", "write"].map(String::from)
     );
+    let trajectory = agent.trajectory();
     assert_eq!(
-        agent.trajectory().turns()[0].schema_mode,
+        trajectory.turns()[0].schema_mode,
         SchemaConstraintMode::Baseline
     );
 }
@@ -525,7 +1365,8 @@ fn compiler_receives_and_records_the_exact_turn_surface() {
 
     agent.step().unwrap();
 
-    let turn = &agent.trajectory().turns()[0];
+    let trajectory = agent.trajectory();
+    let turn = &trajectory.turns()[0];
     assert_eq!(turn.schema_mode, SchemaConstraintMode::Static);
     assert_eq!(turn.action_domain, agent.action_domain());
     assert_eq!(turn.surface, agent.tool_definitions());
@@ -704,22 +1545,19 @@ fn transient_model_failures_retry_the_exact_unchanged_prefix() {
         agent.model().requests[2].cursor
     );
     assert_eq!(agent.conversation().messages().len(), 2);
-    assert!(matches!(
-        &agent.trace()[0],
-        CodingTraceEvent::ModelAttemptFailed {
-            attempt: 1,
-            retryable: true,
-            ..
-        }
-    ));
-    assert!(matches!(
-        &agent.trace()[1],
-        CodingTraceEvent::ModelAttemptFailed {
-            attempt: 2,
-            retryable: true,
-            ..
-        }
-    ));
+    let [first_attempt, second_attempt, successful_attempt] = agent.model_attempts() else {
+        panic!("two retries and one success should prepare three attempts");
+    };
+    assert_eq!(first_attempt.number, 1);
+    assert_eq!(second_attempt.number, 2);
+    assert_eq!(successful_attempt.number, 3);
+    let [first_failure, second_failure] = agent.model_failures() else {
+        panic!("the two rejected attempts should each record one failure");
+    };
+    assert_eq!(&first_failure.attempt_id, first_attempt.id());
+    assert_eq!(&second_failure.attempt_id, second_attempt.id());
+    assert!(first_failure.retryable);
+    assert!(second_failure.retryable);
 }
 
 #[test]
@@ -733,16 +1571,27 @@ fn permanent_model_failures_stop_without_mutating_the_conversation() {
     let mut agent = agent(&workspace, vec![Err(failure.clone())]);
     let initial = agent.conversation().cursor();
 
-    assert_eq!(agent.step(), Err(CodingAgentError::Model(failure)));
+    assert_eq!(agent.step(), Err(CodingAgentError::Model(failure.clone())));
     assert_eq!(agent.conversation().cursor(), initial);
     assert_eq!(agent.model().requests.len(), 1);
-    assert!(matches!(
-        &agent.trace()[0],
-        CodingTraceEvent::ModelAttemptFailed {
-            retryable: false,
-            ..
+    let [attempt] = agent.model_attempts() else {
+        panic!("the failed dispatch should retain its prepared attempt");
+    };
+    let [recorded] = agent.model_failures() else {
+        panic!("one failed prepared attempt should record one failure");
+    };
+    assert_eq!(&recorded.attempt_id, attempt.id());
+    assert!(!recorded.retryable);
+    assert_eq!(recorded.error, failure.to_string());
+
+    let mut failure_events = 0;
+    for event in agent.session_events() {
+        if let SessionEvent::ModelAttemptFailed(event_failure) = event {
+            failure_events += 1;
+            assert_eq!(event_failure, recorded);
         }
-    ));
+    }
+    assert_eq!(failure_events, 1);
 }
 
 #[test]
@@ -770,14 +1619,9 @@ fn transient_model_retries_are_bounded_and_typed() {
 }
 
 #[test]
-fn trace_uses_cursors_and_indexes_without_copying_message_payloads() {
-    const SENTINEL: &str = "UNIQUE_LARGE_TOOL_PAYLOAD_7d50af9b";
+fn replayed_projection_matches_live_facts_and_derived_trajectory() {
     let workspace = TempDir::new().unwrap();
-    std::fs::write(
-        workspace.path().join("payload.txt"),
-        format!("prefix\n{SENTINEL}\nsuffix\n"),
-    )
-    .unwrap();
+    std::fs::write(workspace.path().join("payload.txt"), "payload\n").unwrap();
     let mut agent = agent(
         &workspace,
         vec![
@@ -793,28 +1637,34 @@ fn trace_uses_cursors_and_indexes_without_copying_message_payloads() {
         ],
     );
 
-    assert!(matches!(
-        agent.step().unwrap(),
-        CodingStepOutcome::Continue { .. }
-    ));
-    let conversation_json = serde_json::to_string(agent.conversation()).unwrap();
-    let trace_json = serde_json::to_string(agent.trace()).unwrap();
-    assert_eq!(conversation_json.matches(SENTINEL).count(), 1);
-    assert!(!trace_json.contains(SENTINEL));
-    let first_cursor = &agent.model().requests[0].cursor;
-    assert_eq!(first_cursor.message_count(), 1);
-    assert!(matches!(
-        &agent.trace()[0],
-        CodingTraceEvent::AssistantAppended { before, after, .. }
-            if before.message_count() == 1
-                && after.message_count() == 2
-                && before.chain_digest() != after.chain_digest()
-    ));
+    let continued = agent.step().unwrap();
+    let CodingStepOutcome::Continue {
+        tool_results: 1,
+        tool_errors: 0,
+    } = continued
+    else {
+        panic!("the read turn should produce one successful result");
+    };
+    let finished = agent.step().unwrap();
+    let CodingStepOutcome::Finished { message_index: 3 } = finished else {
+        panic!("the terminal response should finish the replay fixture");
+    };
+    let live_trajectory = agent.trajectory();
+    assert_eq!(live_trajectory.turns().len(), 2);
 
-    assert!(matches!(
-        agent.step().unwrap(),
-        CodingStepOutcome::Finished { .. }
-    ));
+    let mut replayed = crate::agent(&workspace, Vec::new());
+    replayed
+        .apply_session_events(agent.session_events())
+        .unwrap();
+
+    assert_eq!(replayed.conversation(), agent.conversation());
+    assert_eq!(replayed.model_conversation(), agent.model_conversation());
+    assert_eq!(replayed.knowledge(), agent.knowledge());
+    assert_eq!(replayed.model_attempts(), agent.model_attempts());
+    assert_eq!(replayed.model_failures(), agent.model_failures());
+    assert_eq!(replayed.model_responses(), agent.model_responses());
+    assert_eq!(replayed.action_executions(), agent.action_executions());
+    assert_eq!(replayed.trajectory(), live_trajectory);
 }
 
 #[test]

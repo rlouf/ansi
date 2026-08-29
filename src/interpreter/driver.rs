@@ -526,11 +526,12 @@ where
             InterpreterCommand::Show(number) => self.show(number, emit)?,
             InterpreterCommand::Output(number) => self.output(number, emit)?,
             InterpreterCommand::Context => {
-                let preview = self.agent.preview_model_request()?;
+                let preview = self.agent.preview_prompt()?;
+                let prompt = preview.prompt();
                 let inspection = InterpreterInspection::Context(Box::new(ContextInspection {
-                    system_prompt: preview.system_prompt().to_owned(),
-                    messages: preview.messages().to_vec(),
-                    tools: preview.tools().to_vec(),
+                    system_prompt: prompt.system_prompt().to_owned(),
+                    messages: prompt.conversation().messages().to_vec(),
+                    tools: prompt.tools().to_vec(),
                     action_domain: preview.action_domain().clone(),
                     schema_mode: preview.schema_mode(),
                     estimated_input_tokens: preview.estimated_input_tokens(),

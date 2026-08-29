@@ -28,14 +28,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::effect::EffectEvent;
-use crate::provider::conversation::ConversationMessage;
-use crate::provider::model::{ModelRequestMetadata, ModelTiming, ModelToolDefinition, ModelUsage};
+use crate::provider::conversation::{Conversation, ConversationCursor, ConversationMessage};
+use crate::provider::model::{
+    ModelRequest, ModelRequestMetadata, ModelRequestMode, ModelTiming, ModelToolDefinition,
+    ModelUsage,
+};
 use crate::runtime::agent::{AgentState, UserActionTrace, UserShellInvocation};
-use crate::runtime::context::ContextTransform;
+use crate::runtime::context::{ContextTransform, ContextTransformId};
 use crate::runtime::session::SessionEvent;
-use crate::runtime::trajectory::{ModelAttempt, ModelAttemptId, TurnTrace};
+use crate::runtime::trajectory::{
+    ActionExecution, ModelAttempt, ModelAttemptId, ModelFailure, ModelResponse,
+};
 use crate::semantic::domain::ActionDomain;
-use crate::semantic::refs::WorkspaceRevision;
+use crate::skill::SkillDigest;
 use crate::store::content::{
     ContentStore, Derivation, ObjectId, StoreError, StoreTransaction, StoredObject,
 };
@@ -47,18 +52,24 @@ use crate::session::transcript::{
     SessionInput, SessionTranscript, TranscriptEntry, TranscriptEventId,
 };
 
-const FORMAT_VERSION: &str = "4";
+const FORMAT_VERSION: &str = "5";
 const FORMAT_SETTING: &str = "ansi.session_store.version";
 const WORKSPACE_NAMESPACE_DOMAIN: &str = "ansi 2026-08 session workspace namespace";
 
 const ROOT_KIND: &str = "ansi.session_root";
-const ROOT_SCHEMA: &str = "ansi.session_root.v4";
+const ROOT_SCHEMA: &str = "ansi.session_root.v5";
 const EVENT_KIND: &str = "ansi.session_event";
 const EVENT_SCHEMA: &str = "ansi.session_event.v1";
 const METADATA_KIND: &str = "ansi.session_metadata";
 const METADATA_SCHEMA: &str = "ansi.session_metadata.v1";
 const JOURNAL_EVENT_KIND: &str = "ansi.agent_session_event";
-const JOURNAL_EVENT_SCHEMA: &str = "ansi.agent_session_event.v2";
+const JOURNAL_EVENT_SCHEMA: &str = "ansi.agent_session_event.v3";
+
+const CONVERSATION_PREFIX_SCHEMA: &str = "ansi.conversation_prefix.v2";
+const MODEL_REQUEST_SCHEMA: &str = "ansi.model_request.v3";
+const MODEL_ATTEMPT_SCHEMA: &str = "ansi.model_attempt.v2";
+const ACTION_EXECUTION_SCHEMA: &str = "ansi.action_execution.v2";
+const CONTEXT_TRANSFORM_SCHEMA: &str = "ansi.context_transform.v2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StoreVerificationReport {
@@ -178,16 +189,45 @@ struct EventManifest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct ConversationPrefixManifest {
+    cursor: ConversationCursor,
+    messages: Vec<ObjectId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ModelRequestManifest {
+    metadata: ModelRequestMetadata,
+    mode: ModelRequestMode,
+    system_prompt: ObjectId,
+    conversation: ObjectId,
+    tools: Vec<ObjectId>,
+    payload: serde_json::Value,
+    payload_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ModelAttemptManifest {
+    id: ModelAttemptId,
+    turn: usize,
+    number: usize,
+    action_domain: ObjectId,
+    schema_mode: SchemaConstraintMode,
+    skill_catalog_digest: Option<SkillDigest>,
+    active_skill_digests: Vec<SkillDigest>,
+    request: ObjectId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 enum JournalEventManifest {
     ModelAttemptPrepared(ObjectId),
     ModelAttemptFailed(ObjectId),
+    ModelResponded(ModelResponseManifest),
+    ActionExecuted(ObjectId),
     EffectRecorded(ObjectId),
     ContextTransformed(ObjectId),
     MessageAppended(ObjectId),
     KnowledgeObserved(ObjectId),
-    TraceAppended(ObjectId),
-    TurnRecorded(ObjectId),
     UserActionRecorded(ObjectId),
     TurnStarted(usize),
     SkillCatalogObserved(ObjectId),
@@ -197,28 +237,29 @@ enum JournalEventManifest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct TurnManifest {
-    turn: usize,
+struct ModelResponseManifest {
     attempt_id: ModelAttemptId,
-    conversation: crate::provider::conversation::ConversationCursor,
-    workspace_revision: Option<WorkspaceRevision>,
-    action_domain: ObjectId,
-    surface: Vec<ObjectId>,
-    schema_mode: SchemaConstraintMode,
-    request_metadata: ModelRequestMetadata,
-    assistant_message_index: usize,
-    actions: Vec<ObjectId>,
-    observations: Vec<ObjectId>,
-    executions: Vec<ObjectId>,
+    message: ObjectId,
     usage: Option<ModelUsage>,
     timing: Option<ModelTiming>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ExecutionManifest {
+struct ActionExecutionManifest {
+    attempt_id: ModelAttemptId,
     tool_call_id: String,
     action: ObjectId,
     observations: Vec<ObjectId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ContextTransformManifest {
+    id: ContextTransformId,
+    producer: String,
+    version: String,
+    parameters: serde_json::Value,
+    source: ObjectId,
+    replacement: ObjectId,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,22 +277,31 @@ enum UserActionManifest {
     },
 }
 
-struct TurnArtifacts {
-    trace: TurnTrace,
-    id: ObjectId,
-    executions: Vec<ExecutionArtifacts>,
+struct ModelResponseArtifacts {
+    attempt_id: ModelAttemptId,
+    message: ObjectId,
+    usage: Option<ModelUsage>,
+    timing: Option<ModelTiming>,
 }
 
 struct ExecutionArtifacts {
+    attempt_id: ModelAttemptId,
     tool_call_id: String,
     action: ObjectId,
     observations: Vec<ObjectId>,
 }
 
+#[derive(Clone)]
+struct ToolCallArtifacts {
+    id: ObjectId,
+    position: usize,
+}
+
 struct JournalEventArtifacts {
     id: ObjectId,
     message: Option<ObjectId>,
-    turn: Option<TurnArtifacts>,
+    response: Option<ModelResponseArtifacts>,
+    execution: Option<ExecutionArtifacts>,
     attempt: Option<(ModelAttemptId, ObjectId)>,
     failure: Option<(ModelAttemptId, ObjectId)>,
 }
@@ -523,6 +573,15 @@ impl ContentSessionStore {
             );
         }
         let transaction = self.store.transaction().map_err(session_store_error)?;
+        let stored_events = transaction
+            .index_len(&self.namespace.event_index)
+            .map_err(session_store_error)?;
+        if stored_events != self.event_ids.len() {
+            return Err(session_error(format!(
+                "workspace journal moved concurrently: {stored_events} events are stored but {} were loaded; reopen the session",
+                self.event_ids.len()
+            )));
+        }
         for event in &log.events[persisted_events..] {
             let parent = parent_object_id(event.parent, &event_ids, &self.root)?;
             let input = put_typed(
@@ -551,6 +610,7 @@ impl ContentSessionStore {
             links.extend(outputs.iter().cloned());
             let mut journal = Vec::new();
             let mut attempts = BTreeMap::new();
+            let mut tool_calls = BTreeMap::new();
             for event in &event.agent_events {
                 let artifacts = put_journal_event(&transaction, event)?;
                 if let Some((attempt_id, object_id)) = &artifacts.attempt {
@@ -564,14 +624,46 @@ impl ContentSessionStore {
                 }
                 if let Some(message) = &artifacts.message {
                     conversation.push(message.clone());
+                    if let SessionEvent::MessageAppended(ConversationMessage::ToolResult(result)) =
+                        event
+                    {
+                        let Some(call) = tool_calls.get(result.tool_call_id()) else {
+                            return Err(session_error(format!(
+                                "tool result references unknown tool call {}",
+                                result.tool_call_id()
+                            )));
+                        };
+                        put_tool_result_provenance(&transaction, message, call)?;
+                    }
                 }
-                if let Some(turn) = &artifacts.turn {
-                    let Some(attempt) = attempts.get(&turn.trace.attempt_id) else {
+                if let Some(response) = &artifacts.response {
+                    let Some(attempt) = attempts.get(&response.attempt_id) else {
                         return Err(session_error(
-                            "completed turn has no prepared model attempt",
+                            "model response has no prepared model attempt",
                         ));
                     };
-                    put_model_response_provenance(&transaction, &conversation, turn, attempt)?;
+                    let calls = put_model_response_provenance(&transaction, response, attempt)?;
+                    for (call_id, call) in calls {
+                        if tool_calls.insert(call_id.clone(), call).is_some() {
+                            return Err(session_error(format!(
+                                "model response repeats tool call {call_id}"
+                            )));
+                        }
+                    }
+                }
+                if let Some(execution) = &artifacts.execution {
+                    let Some(attempt) = attempts.get(&execution.attempt_id) else {
+                        return Err(session_error(
+                            "action execution has no prepared model attempt",
+                        ));
+                    };
+                    let Some(call) = tool_calls.get(&execution.tool_call_id) else {
+                        return Err(session_error(format!(
+                            "action execution references unknown tool call {}",
+                            execution.tool_call_id
+                        )));
+                    };
+                    put_action_execution_provenance(&transaction, execution, attempt, call)?;
                 }
                 links.push(artifacts.id.clone());
                 journal.push(artifacts.id);
@@ -719,6 +811,12 @@ impl ContentSessionStore {
             SessionEvent::ModelAttemptFailed(_failure) => {
                 return Err(session_error("event is not a runtime checkpoint"));
             }
+            SessionEvent::ModelResponded(_response) => {
+                return Err(session_error("event is not a runtime checkpoint"));
+            }
+            SessionEvent::ActionExecuted(_execution) => {
+                return Err(session_error("event is not a runtime checkpoint"));
+            }
             SessionEvent::ContextTransformed(_transform) => {
                 return Err(session_error("event is not a runtime checkpoint"));
             }
@@ -726,12 +824,6 @@ impl ContentSessionStore {
                 return Err(session_error("event is not a runtime checkpoint"));
             }
             SessionEvent::KnowledgeObserved(_observation) => {
-                return Err(session_error("event is not a runtime checkpoint"));
-            }
-            SessionEvent::TraceAppended(_trace) => {
-                return Err(session_error("event is not a runtime checkpoint"));
-            }
-            SessionEvent::TurnRecorded(_turn) => {
                 return Err(session_error("event is not a runtime checkpoint"));
             }
             SessionEvent::UserActionRecorded(_action) => {
@@ -832,7 +924,7 @@ mod tests {
     use super::{ContentStore, put_context_transform};
 
     #[test]
-    fn context_transform_links_every_source_and_replacement_message() {
+    fn explicit_context_transform_uses_one_id_manifest_and_one_deduplicated_derivation() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("context.sqlite");
         let mut source = Conversation::new("original task").unwrap();
@@ -841,20 +933,73 @@ mod tests {
             .unwrap();
         source.push_user(UserMessage::new("follow up")).unwrap();
         let replacement = Conversation::new("compacted summary").unwrap();
-        let transform = ContextTransform::new("test", "v1", source, replacement);
+        let transform = ContextTransform::new("test-summary", "v1", source, replacement);
         let mut store = ContentStore::open(&path).unwrap();
         let transaction = store.transaction().unwrap();
         let id = put_context_transform(&transaction, &transform).unwrap();
+        let repeated = put_context_transform(&transaction, &transform).unwrap();
+        assert_eq!(repeated, id);
         transaction.commit().unwrap();
 
         let object = store.get_object(&id).unwrap().unwrap();
         assert_eq!(object.kind(), "ansi.context_transform");
+        assert_eq!(object.schema(), "ansi.context_transform.v2");
         assert_eq!(object.links().len(), 2);
+        let manifest = object.decode_cbor::<serde_json::Value>().unwrap();
+        let fields = manifest.as_object().unwrap();
+        assert_eq!(fields.len(), 6);
+        assert_eq!(
+            manifest.get("id").and_then(serde_json::Value::as_str),
+            Some(transform.id().as_str())
+        );
+        assert_eq!(
+            manifest.get("producer").and_then(serde_json::Value::as_str),
+            Some("test-summary")
+        );
+        assert_eq!(
+            manifest.get("version").and_then(serde_json::Value::as_str),
+            Some("v1")
+        );
+        assert_eq!(manifest.get("parameters"), Some(&serde_json::json!({})));
+        assert_eq!(
+            manifest.get("source").and_then(serde_json::Value::as_str),
+            Some(object.links()[0].as_str())
+        );
+        assert_eq!(
+            manifest
+                .get("replacement")
+                .and_then(serde_json::Value::as_str),
+            Some(object.links()[1].as_str())
+        );
         let source = store.get_object(&object.links()[0]).unwrap().unwrap();
         let replacement = store.get_object(&object.links()[1]).unwrap().unwrap();
         assert_eq!(source.kind(), "ansi.conversation_prefix");
+        assert_eq!(source.schema(), "ansi.conversation_prefix.v2");
         assert_eq!(source.links().len(), 3);
         assert_eq!(replacement.kind(), "ansi.conversation_prefix");
+        assert_eq!(replacement.schema(), "ansi.conversation_prefix.v2");
         assert_eq!(replacement.links().len(), 1);
+        let report = store.verify().unwrap();
+        assert_eq!(report.derivations, 1);
+        drop(store);
+
+        let connection = rusqlite::Connection::open(path).unwrap();
+        let derivation = connection
+            .query_row(
+                "SELECT derivation_json FROM derivations WHERE producer = 'test-summary:v1'",
+                [],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .unwrap();
+        let derivation: serde_json::Value = serde_json::from_slice(&derivation).unwrap();
+        assert_eq!(
+            derivation.get("inputs"),
+            Some(&serde_json::json!([object.links()[0].as_str()]))
+        );
+        assert_eq!(
+            derivation.get("output").and_then(serde_json::Value::as_str),
+            Some(object.links()[1].as_str())
+        );
+        assert_eq!(derivation.get("params"), Some(&serde_json::json!({})));
     }
 }
