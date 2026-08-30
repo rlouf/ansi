@@ -7,7 +7,7 @@ use crate::provider::model::ConversationModel;
 use crate::runtime::agent::{AgentEnvironment, CodingAgent};
 use crate::runtime::session::SessionEvent;
 use crate::semantic::action::{Action, WriteTarget};
-use crate::semantic::observation::{CommandFinished, Observation};
+use crate::semantic::observation::{CommandFinished, CommandTermination, Observation};
 use crate::semantic::refs::FileRef;
 
 use crate::session::output::{CommandOutcome, CommandResult, RecordedOutput};
@@ -71,9 +71,7 @@ pub(super) fn render_observation(
     paths: &FilePaths,
 ) -> Option<RecordedOutput> {
     match observation {
-        Observation::FileWritten(write) => Some(RecordedOutput::FileEdited(PathBuf::from(
-            display_file(write.file, paths),
-        ))),
+        Observation::FileWritten(write) => Some(RecordedOutput::FileEdited(write.path.clone())),
         Observation::EditApplied(edit) => Some(RecordedOutput::FileEdited(PathBuf::from(
             display_file(edit.file, paths),
         ))),
@@ -95,14 +93,11 @@ pub(super) fn render_observation(
 }
 
 pub(crate) fn compact_command_result(command: &CommandFinished) -> CommandResult {
-    let outcome = if command.timed_out {
-        CommandOutcome::TimedOut
-    } else {
-        match command.exit_code {
-            Some(0) => CommandOutcome::Succeeded,
-            Some(_code) => CommandOutcome::Failed,
-            None => CommandOutcome::Signalled,
-        }
+    let (outcome, exit_code) = match command.termination {
+        CommandTermination::Exited { code: 0 } => (CommandOutcome::Succeeded, Some(0)),
+        CommandTermination::Exited { code } => (CommandOutcome::Failed, Some(code)),
+        CommandTermination::Signaled { signal: _signal } => (CommandOutcome::Signalled, None),
+        CommandTermination::TimedOut => (CommandOutcome::TimedOut, None),
     };
     let stdout = command_output_lines(&command.stdout);
     let stderr = command_output_lines(&command.stderr);
@@ -135,7 +130,7 @@ pub(crate) fn compact_command_result(command: &CommandFinished) -> CommandResult
     };
     CommandResult {
         outcome,
-        exit_code: command.exit_code,
+        exit_code,
         duration_millis: command.duration_millis,
         captured_lines,
         capture_truncated: command.stdout_truncated || command.stderr_truncated,

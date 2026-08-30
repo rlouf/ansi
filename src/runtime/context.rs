@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::error::Error;
 use std::fmt;
+use std::ops::Range;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -59,16 +61,49 @@ impl Prompt {
     /// Estimates serialized input size using four characters per token.
     #[must_use]
     pub fn estimated_tokens(&self) -> usize {
-        let message_chars = serde_json::to_string(self.conversation.messages())
-            .map_or(0, |serialized| serialized.chars().count());
+        PromptSizeEstimate::new(self).total_tokens()
+    }
+}
+
+struct PromptSizeEstimate {
+    fixed_chars: usize,
+    message_chars: Vec<usize>,
+    total_message_chars: usize,
+}
+
+impl PromptSizeEstimate {
+    fn new(prompt: &Prompt) -> Self {
         let tool_chars =
-            serde_json::to_string(&self.tools).map_or(0, |serialized| serialized.chars().count());
-        self.system_prompt
+            serde_json::to_string(&prompt.tools).map_or(0, |serialized| serialized.chars().count());
+        let fixed_chars = prompt
+            .system_prompt
             .chars()
             .count()
-            .saturating_add(message_chars)
-            .saturating_add(tool_chars)
-            .div_ceil(4)
+            .saturating_add(tool_chars);
+        let mut message_chars = Vec::with_capacity(prompt.conversation.messages().len());
+        let mut total_message_chars = 0usize;
+        for message in prompt.conversation.messages() {
+            let chars =
+                serde_json::to_string(message).map_or(0, |serialized| serialized.chars().count());
+            total_message_chars = total_message_chars.saturating_add(chars);
+            message_chars.push(chars);
+        }
+        Self {
+            fixed_chars,
+            message_chars,
+            total_message_chars,
+        }
+    }
+
+    fn total_tokens(&self) -> usize {
+        self.tokens_for(self.message_chars.len(), self.total_message_chars)
+    }
+
+    fn tokens_for(&self, message_count: usize, message_chars: usize) -> usize {
+        let array_chars = message_chars
+            .saturating_add(message_count.saturating_sub(1))
+            .saturating_add(2);
+        self.fixed_chars.saturating_add(array_chars).div_ceil(4)
     }
 }
 
@@ -120,14 +155,15 @@ impl Error for PromptError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PromptProjection {
-    pub(crate) prompt: Prompt,
+    pub(crate) prompt: Arc<Prompt>,
     pub(crate) transform: Option<ContextTransform>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StructuralTrimAction {
+pub(crate) enum StructuralTrimAction {
     Read,
     Search,
+    Other,
 }
 
 impl StructuralTrimAction {
@@ -135,6 +171,7 @@ impl StructuralTrimAction {
         match self {
             Self::Read => "read",
             Self::Search => "search",
+            Self::Other => "other",
         }
     }
 }
@@ -147,14 +184,20 @@ pub(crate) struct StructuralTrimState {
 impl StructuralTrimState {
     pub(crate) fn record(&mut self, execution: &ActionExecution) {
         let action = match &execution.action {
-            Action::Read(_read) => Some(StructuralTrimAction::Read),
-            Action::Search(_search) => Some(StructuralTrimAction::Search),
-            Action::Write(_) | Action::Edit(_) | Action::Glob(_) | Action::Bash(_) => None,
+            Action::Read(_read) => StructuralTrimAction::Read,
+            Action::Search(_search) => StructuralTrimAction::Search,
+            Action::Write(_) | Action::Edit(_) | Action::Glob(_) | Action::Bash(_) => {
+                StructuralTrimAction::Other
+            }
         };
-        let Some(action) = action else {
+        self.record_persisted(&execution.tool_call_id, action);
+    }
+
+    pub(crate) fn record_persisted(&mut self, tool_call_id: &str, action: StructuralTrimAction) {
+        if action == StructuralTrimAction::Other {
             return;
-        };
-        let Entry::Vacant(entry) = self.actions.entry(execution.tool_call_id.clone()) else {
+        }
+        let Entry::Vacant(entry) = self.actions.entry(tool_call_id.to_owned()) else {
             return;
         };
         entry.insert(action);
@@ -211,7 +254,7 @@ impl<'a> PromptBuilder<'a> {
         let mut tools = definitions.to_vec();
         self.add_skill_tools(&mut tools);
         let system_prompt = self.build_system_prompt();
-        let source_prompt = Prompt::new(system_prompt, conversation.clone(), tools);
+        let source_prompt = Arc::new(Prompt::new(system_prompt, conversation.clone(), tools));
         match self.transform {
             PromptTransform::None => Ok(PromptProjection {
                 prompt: source_prompt,
@@ -228,7 +271,7 @@ impl<'a> PromptBuilder<'a> {
 
     fn structural_trim(
         &self,
-        source_prompt: Prompt,
+        source_prompt: Arc<Prompt>,
         max_content_chars: usize,
     ) -> Result<PromptProjection, PromptError> {
         let messages = source_prompt.conversation().messages();
@@ -273,67 +316,75 @@ impl<'a> PromptBuilder<'a> {
             replacement.clone(),
         );
         Ok(PromptProjection {
-            prompt: Prompt::new(
-                source_prompt.system_prompt,
+            prompt: Arc::new(Prompt::new(
+                source_prompt.system_prompt().to_owned(),
                 replacement,
-                source_prompt.tools,
-            ),
+                source_prompt.tools().to_vec(),
+            )),
             transform: Some(transform),
         })
     }
 
     fn drop_oldest(
-        source_prompt: Prompt,
+        source_prompt: Arc<Prompt>,
         max_tokens: usize,
     ) -> Result<PromptProjection, PromptError> {
-        let source_estimated_tokens = source_prompt.estimated_tokens();
+        let estimate = PromptSizeEstimate::new(&source_prompt);
+        let source_estimated_tokens = estimate.total_tokens();
         if source_estimated_tokens <= max_tokens {
             return Ok(PromptProjection {
                 prompt: source_prompt,
                 transform: None,
             });
         }
-        let source = source_prompt.conversation().clone();
-        let mut replacement = source.clone();
-        loop {
-            let Some(retained) = without_oldest_unit(replacement.messages()) else {
-                return Err(PromptError::BudgetTooSmall {
-                    max_tokens,
-                    required_tokens: Prompt::new(
-                        source_prompt.system_prompt,
-                        replacement,
-                        source_prompt.tools,
-                    )
-                    .estimated_tokens(),
-                });
-            };
-            replacement = Conversation::from_messages(retained).expect(
-                "dropping complete exchanges or rounds must preserve conversation protocol",
-            );
-            let replacement_prompt = Prompt::new(
-                source_prompt.system_prompt.clone(),
-                replacement.clone(),
-                source_prompt.tools.clone(),
-            );
-            let replacement_estimated_tokens = replacement_prompt.estimated_tokens();
+
+        let messages = source_prompt.conversation().messages();
+        let removable_units = removable_units(messages);
+        let mut retained_count = messages.len();
+        let mut retained_message_chars = estimate.total_message_chars;
+        let mut replacement_estimated_tokens = source_estimated_tokens;
+        let mut cut = None;
+        for (unit_index, unit) in removable_units.iter().enumerate() {
+            for message_index in unit.clone() {
+                retained_count = retained_count.saturating_sub(1);
+                retained_message_chars =
+                    retained_message_chars.saturating_sub(estimate.message_chars[message_index]);
+            }
+            replacement_estimated_tokens =
+                estimate.tokens_for(retained_count, retained_message_chars);
             if replacement_estimated_tokens <= max_tokens {
-                let transform = ContextTransform::with_parameters(
-                    "PromptDropOldest",
-                    "v1",
-                    serde_json::json!({
-                        "max_tokens": max_tokens,
-                        "estimated_tokens_before": source_estimated_tokens,
-                        "estimated_tokens_after": replacement_estimated_tokens,
-                    }),
-                    source,
-                    replacement,
-                );
-                return Ok(PromptProjection {
-                    prompt: replacement_prompt,
-                    transform: Some(transform),
-                });
+                cut = Some(unit_index.saturating_add(1));
+                break;
             }
         }
+
+        let Some(cut) = cut else {
+            return Err(PromptError::BudgetTooSmall {
+                max_tokens,
+                required_tokens: replacement_estimated_tokens,
+            });
+        };
+        let retained = retained_messages(messages, &removable_units[..cut]);
+        let replacement = Conversation::from_messages(retained)
+            .expect("dropping complete exchanges or rounds must preserve conversation protocol");
+        let system_prompt = source_prompt.system_prompt().to_owned();
+        let source = source_prompt.conversation().clone();
+        let tools = source_prompt.tools().to_vec();
+        let transform = ContextTransform::with_parameters(
+            "PromptDropOldest",
+            "v1",
+            serde_json::json!({
+                "max_tokens": max_tokens,
+                "estimated_tokens_before": source_estimated_tokens,
+                "estimated_tokens_after": replacement_estimated_tokens,
+            }),
+            source,
+            replacement.clone(),
+        );
+        Ok(PromptProjection {
+            prompt: Arc::new(Prompt::new(system_prompt, replacement, tools)),
+            transform: Some(transform),
+        })
     }
 
     fn trimmed_action_name(&self, tool_call_id: &str) -> Option<&'static str> {
@@ -382,7 +433,7 @@ impl<'a> PromptBuilder<'a> {
             return;
         }
         let mut names = Vec::new();
-        for manifest in active {
+        for manifest in &active {
             names.push(manifest.name.clone());
         }
         definitions.push(ModelToolDefinition::new(
@@ -407,7 +458,7 @@ impl<'a> PromptBuilder<'a> {
         }
         let mut prompt = self.system_prompt.to_owned();
         prompt.push_str("\n\n<activated_skills>\n");
-        for manifest in active {
+        for manifest in &active {
             prompt.push_str("  <skill_content name=\"");
             prompt.push_str(&escape_xml(&manifest.name));
             prompt.push_str("\" location=\"");
@@ -429,7 +480,9 @@ impl<'a> PromptBuilder<'a> {
             );
         }
         for resource in self.skill_resource_reads {
-            if self.skill_catalog.get(&resource.skill).is_none() {
+            if !active.iter().any(|manifest| {
+                manifest.name == resource.skill && manifest.digest == resource.manifest_digest
+            }) {
                 continue;
             }
             prompt.push_str("  <skill_resource_content skill=\"");
@@ -467,29 +520,54 @@ fn protected_start(messages: &[ConversationMessage]) -> usize {
         .unwrap_or(latest_user)
 }
 
-/// Removes the oldest unit that can go without breaking the protocol: a whole
-/// earlier exchange, or, once only the latest exchange remains, its oldest
-/// completed round. The in-flight round and the user message always stay.
-fn without_oldest_unit(messages: &[ConversationMessage]) -> Option<Vec<ConversationMessage>> {
-    let next_exchange = messages
-        .iter()
-        .skip(1)
-        .position(|message| matches!(message, ConversationMessage::User(_)));
-    if let Some(offset) = next_exchange {
-        return Some(messages[offset + 1..].to_vec());
+fn removable_units(messages: &[ConversationMessage]) -> Vec<Range<usize>> {
+    let mut units = Vec::new();
+    let mut exchange_start = 0;
+    for (index, message) in messages.iter().enumerate().skip(1) {
+        match message {
+            ConversationMessage::User(_) => {
+                units.push(exchange_start..index);
+                exchange_start = index;
+            }
+            ConversationMessage::Assistant(_) | ConversationMessage::ToolResult(_) => {}
+        }
     }
-    let is_round_start =
-        |message: &ConversationMessage| matches!(message, ConversationMessage::Assistant(_));
-    let first_round = messages.iter().position(is_round_start)?;
-    let next_round = messages
-        .iter()
-        .skip(first_round + 1)
-        .position(is_round_start)?
-        + first_round
-        + 1;
-    let mut retained = messages[..first_round].to_vec();
-    retained.extend_from_slice(&messages[next_round..]);
-    Some(retained)
+
+    let mut round_start = None;
+    for (index, message) in messages.iter().enumerate().skip(exchange_start) {
+        match message {
+            ConversationMessage::Assistant(_) => {
+                if let Some(start) = round_start {
+                    units.push(start..index);
+                }
+                round_start = Some(index);
+            }
+            ConversationMessage::User(_) | ConversationMessage::ToolResult(_) => {}
+        }
+    }
+    units
+}
+
+fn retained_messages(
+    messages: &[ConversationMessage],
+    removed_units: &[Range<usize>],
+) -> Vec<ConversationMessage> {
+    let mut removed = vec![false; messages.len()];
+    let mut removed_count = 0;
+    for unit in removed_units {
+        for index in unit.clone() {
+            removed[index] = true;
+            removed_count += 1;
+        }
+    }
+    let mut retained = Vec::with_capacity(messages.len().saturating_sub(removed_count));
+    for (index, message) in messages.iter().enumerate() {
+        if removed[index] {
+            continue;
+        }
+        retained.push(message.clone());
+    }
+    retained
 }
 
 fn escape_xml(value: &str) -> String {

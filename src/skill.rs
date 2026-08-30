@@ -243,6 +243,8 @@ pub struct SkillActivation {
 pub struct SkillResourceRead {
     /// Stores the active skill name.
     pub skill: String,
+    /// Binds the resource to the immutable manifest that authorized its read.
+    pub manifest_digest: SkillDigest,
     /// Stores the normalized relative path.
     pub path: PathBuf,
     /// Stores the exact UTF-8 contents.
@@ -838,6 +840,7 @@ pub fn read_skill_resource(
     hasher.update(&bytes);
     Ok(SkillResourceRead {
         skill: manifest.name.clone(),
+        manifest_digest: manifest.digest.clone(),
         path: normalized,
         contents,
         digest: SkillDigest(format!("skillres:{}", hasher.finalize().to_hex())),

@@ -58,33 +58,8 @@ impl ReplInput {
 pub enum MagicCommand {
     /// Displays command help.
     Help(Option<MagicCommandName>),
-    /// Displays input history.
-    History,
-    /// Displays a numbered turn.
-    Show(u64),
-    /// Displays complete captured command output for a numbered turn.
-    Output(u64),
-    /// Requests a session fork from a numbered turn.
-    Fork(u64),
-    /// Lists known sessions.
-    Sessions,
-    /// Switches to a session selected by name or identifier.
-    Switch(String),
-    /// Displays the current model context.
-    Context,
-    /// Displays discovered, active, shadowed, and invalid skills.
-    Skills,
-    /// Displays the latest request or the latest attempt for one turn.
-    Request(Option<u64>),
-    /// Compares the latest requests for two turns.
-    RequestDiff {
-        /// Selects the earlier turn.
-        before: u64,
-        /// Selects the later turn.
-        after: u64,
-    },
-    /// Displays the current workspace diff.
-    Diff,
+    /// Submits a UI-independent command to the interpreter.
+    Interpreter(InterpreterCommand),
     /// Requests that the REPL detach or quit.
     Quit,
 }
@@ -93,19 +68,7 @@ impl MagicCommand {
     fn into_action(self) -> LineAction {
         match self {
             Self::Help(topic) => LineAction::ShowHelp(magic_command_help(topic)),
-            Self::History => submit_command(InterpreterCommand::History),
-            Self::Show(turn) => submit_command(InterpreterCommand::Show(turn)),
-            Self::Output(turn) => submit_command(InterpreterCommand::Output(turn)),
-            Self::Fork(turn) => submit_command(InterpreterCommand::Fork(turn)),
-            Self::Sessions => submit_command(InterpreterCommand::Sessions),
-            Self::Switch(session) => submit_command(InterpreterCommand::Switch(session)),
-            Self::Context => submit_command(InterpreterCommand::Context),
-            Self::Skills => submit_command(InterpreterCommand::Skills),
-            Self::Request(turn) => submit_command(InterpreterCommand::Request(turn)),
-            Self::RequestDiff { before, after } => {
-                submit_command(InterpreterCommand::RequestDiff { before, after })
-            }
-            Self::Diff => submit_command(InterpreterCommand::Diff),
+            Self::Interpreter(command) => submit_command(command),
             Self::Quit => LineAction::Quit,
         }
     }
@@ -152,6 +115,7 @@ impl Error for ParseReplInputError {}
 /// # Examples
 ///
 /// ```
+/// use ansi::interpreter::InterpreterCommand;
 /// use ansi::ui::line::{MagicCommand, ReplInput, UserShellCommand, parse_input};
 /// use ansi::runtime::agent::UserShellInvocation;
 ///
@@ -163,7 +127,9 @@ impl Error for ParseReplInputError {}
 /// );
 /// assert_eq!(
 ///     parse_input("/fork 12")?,
-///     Some(ReplInput::Magic(MagicCommand::Fork(12)))
+///     Some(ReplInput::Magic(MagicCommand::Interpreter(
+///         InterpreterCommand::Fork(12)
+///     )))
 /// );
 /// # Ok::<(), ansi::ui::line::ParseReplInputError>(())
 /// ```
@@ -217,17 +183,17 @@ fn parse_magic(command: &str) -> Result<Option<MagicCommand>, ParseReplInputErro
 
     let command = match command {
         MagicCommandName::Help => help_argument(&arguments),
-        MagicCommandName::History => no_arguments(name, &arguments, MagicCommand::History),
-        MagicCommandName::Show => turn_argument(name, &arguments, MagicCommand::Show),
-        MagicCommandName::Output => turn_argument(name, &arguments, MagicCommand::Output),
-        MagicCommandName::Context => no_arguments(name, &arguments, MagicCommand::Context),
-        MagicCommandName::Skills => no_arguments(name, &arguments, MagicCommand::Skills),
+        MagicCommandName::History => no_arguments(name, &arguments, InterpreterCommand::History),
+        MagicCommandName::Show => turn_argument(name, &arguments, InterpreterCommand::Show),
+        MagicCommandName::Output => turn_argument(name, &arguments, InterpreterCommand::Output),
+        MagicCommandName::Context => no_arguments(name, &arguments, InterpreterCommand::Context),
+        MagicCommandName::Skills => no_arguments(name, &arguments, InterpreterCommand::Skills),
         MagicCommandName::Request => request_arguments(&arguments),
-        MagicCommandName::Diff => no_arguments(name, &arguments, MagicCommand::Diff),
-        MagicCommandName::Fork => turn_argument(name, &arguments, MagicCommand::Fork),
-        MagicCommandName::Sessions => no_arguments(name, &arguments, MagicCommand::Sessions),
+        MagicCommandName::Diff => no_arguments(name, &arguments, InterpreterCommand::Diff),
+        MagicCommandName::Fork => turn_argument(name, &arguments, InterpreterCommand::Fork),
+        MagicCommandName::Sessions => no_arguments(name, &arguments, InterpreterCommand::Sessions),
         MagicCommandName::Switch => session_argument(name, &arguments),
-        MagicCommandName::Quit => no_arguments(name, &arguments, MagicCommand::Quit),
+        MagicCommandName::Quit => quit_arguments(name, &arguments),
     }?;
     Ok(Some(command))
 }
@@ -252,7 +218,7 @@ fn help_argument(arguments: &[&str]) -> Result<MagicCommand, ParseReplInputError
 
 fn request_arguments(arguments: &[&str]) -> Result<MagicCommand, ParseReplInputError> {
     if arguments.is_empty() {
-        return Ok(MagicCommand::Request(None));
+        return Ok(MagicCommand::Interpreter(InterpreterCommand::Request(None)));
     }
     if let [turn] = arguments {
         let Ok(turn) = turn.parse::<u64>() else {
@@ -260,7 +226,9 @@ fn request_arguments(arguments: &[&str]) -> Result<MagicCommand, ParseReplInputE
                 "invalid turn number `{turn}` for `/request`"
             )));
         };
-        return Ok(MagicCommand::Request(Some(turn)));
+        return Ok(MagicCommand::Interpreter(InterpreterCommand::Request(
+            Some(turn),
+        )));
     }
     if let ["diff", before, after] = arguments {
         let Ok(before) = before.parse::<u64>() else {
@@ -273,7 +241,10 @@ fn request_arguments(arguments: &[&str]) -> Result<MagicCommand, ParseReplInputE
                 "invalid turn number `{after}` for `/request diff`"
             )));
         };
-        return Ok(MagicCommand::RequestDiff { before, after });
+        return Ok(MagicCommand::Interpreter(InterpreterCommand::RequestDiff {
+            before,
+            after,
+        }));
     }
     Err(ParseReplInputError::new(
         "`/request` accepts no arguments, one turn, or `diff BEFORE AFTER`",
@@ -283,10 +254,19 @@ fn request_arguments(arguments: &[&str]) -> Result<MagicCommand, ParseReplInputE
 fn no_arguments(
     name: &str,
     arguments: &[&str],
-    command: MagicCommand,
+    command: InterpreterCommand,
 ) -> Result<MagicCommand, ParseReplInputError> {
     if arguments.is_empty() {
-        return Ok(command);
+        return Ok(MagicCommand::Interpreter(command));
+    }
+    Err(ParseReplInputError::new(format!(
+        "`/{name}` does not accept arguments"
+    )))
+}
+
+fn quit_arguments(name: &str, arguments: &[&str]) -> Result<MagicCommand, ParseReplInputError> {
+    if arguments.is_empty() {
+        return Ok(MagicCommand::Quit);
     }
     Err(ParseReplInputError::new(format!(
         "`/{name}` does not accept arguments"
@@ -296,7 +276,7 @@ fn no_arguments(
 fn turn_argument(
     name: &str,
     arguments: &[&str],
-    command: fn(u64) -> MagicCommand,
+    command: fn(u64) -> InterpreterCommand,
 ) -> Result<MagicCommand, ParseReplInputError> {
     let [turn] = arguments else {
         return Err(ParseReplInputError::new(format!(
@@ -308,7 +288,7 @@ fn turn_argument(
             "invalid turn number `{turn}` for `/{name}`"
         )));
     };
-    Ok(command(turn))
+    Ok(MagicCommand::Interpreter(command(turn)))
 }
 
 fn session_argument(name: &str, arguments: &[&str]) -> Result<MagicCommand, ParseReplInputError> {
@@ -317,5 +297,7 @@ fn session_argument(name: &str, arguments: &[&str]) -> Result<MagicCommand, Pars
             "`/{name}` requires one session name or ID"
         )));
     };
-    Ok(MagicCommand::Switch((*session).to_owned()))
+    Ok(MagicCommand::Interpreter(InterpreterCommand::Switch(
+        (*session).to_owned(),
+    )))
 }

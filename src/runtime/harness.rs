@@ -27,7 +27,7 @@ use crate::skill::{
 use crate::surface::presentation::{ModelSurface, SurfaceError};
 use crate::surface::profile::ModelProfile;
 use crate::world::filesystem::FilesystemProvider;
-use crate::world::{World, WorldError, WorldProvider};
+use crate::world::{WorkspaceRefresh, World, WorldError, WorldExecution, WorldProvider};
 
 /// Reports an invalid composition, selection, or session setup.
 #[derive(Debug)]
@@ -349,14 +349,17 @@ impl HarnessBuilder {
             }
         }
 
-        let mut provider_tools = Vec::with_capacity(self.providers.len());
-        for provider in &self.providers {
+        let mut providers = Vec::with_capacity(self.providers.len());
+        for provider in self.providers {
             let mut owned = Vec::new();
             for contract in provider.contracts() {
                 register_contract(&contract, &mut registered_tools)?;
                 owned.push(contract.id().clone());
             }
-            provider_tools.push(owned);
+            providers.push(ProviderRegistration {
+                provider,
+                tools: owned,
+            });
         }
 
         let mut profiles = BTreeMap::new();
@@ -405,8 +408,7 @@ impl HarnessBuilder {
         let world_provider = world_providers.pop();
         Ok(Harness {
             world_provider,
-            providers: self.providers,
-            provider_tools,
+            providers,
             profiles,
             default_profile,
             environment_discovery: self.environment_discovery,
@@ -441,11 +443,15 @@ struct CompiledProfile {
     surface: ModelSurface,
 }
 
+struct ProviderRegistration {
+    provider: Box<dyn CapabilityProvider>,
+    tools: Vec<CapabilityId>,
+}
+
 /// A validated, reusable runtime composed from static providers and profiles.
 pub struct Harness {
     world_provider: Option<Box<dyn WorldProvider>>,
-    providers: Vec<Box<dyn CapabilityProvider>>,
-    provider_tools: Vec<Vec<CapabilityId>>,
+    providers: Vec<ProviderRegistration>,
     profiles: BTreeMap<String, CompiledProfile>,
     default_profile: Option<String>,
     environment_discovery: bool,
@@ -575,15 +581,14 @@ impl Harness {
             None => Box::new(EmptyWorld),
         };
         let mut executors = Vec::with_capacity(self.providers.len());
-        for provider in &self.providers {
+        let mut routes = BTreeMap::new();
+        for ProviderRegistration { provider, tools } in &self.providers {
+            let provider_index = executors.len();
             executors.push(
                 provider
                     .start(&context)
                     .map_err(HarnessError::SessionSetup)?,
             );
-        }
-        let mut routes = BTreeMap::new();
-        for (provider_index, tools) in self.provider_tools.iter().enumerate() {
             for tool in tools {
                 routes.insert(tool.clone(), provider_index);
             }
@@ -740,7 +745,7 @@ impl AgentEnvironment for SessionEnvironment {
         &mut self,
         action: Action,
         cancellation: &CancellationToken,
-    ) -> Result<Observation, WorldError> {
+    ) -> Result<WorldExecution, WorldError> {
         self.world.execute(action, cancellation)
     }
 
@@ -792,13 +797,15 @@ impl World for EmptyWorld {
         &mut self,
         action: Action,
         _cancellation: &CancellationToken,
-    ) -> Result<Observation, WorldError> {
-        Ok(Observation::ActionRejected(ActionRejected {
-            action,
-            reason: RejectionReason::Unsupported,
-            message: "this ansi runtime has no semantic world".to_owned(),
-            current_revision: None,
-            workspace_revision: WorkspaceRevision::new("empty"),
-        }))
+    ) -> Result<WorldExecution, WorldError> {
+        Ok(WorldExecution {
+            primary: Observation::ActionRejected(ActionRejected {
+                action,
+                reason: RejectionReason::Unsupported,
+                message: "this ansi runtime has no semantic world".to_owned(),
+                current_revision: None,
+            }),
+            refresh: WorkspaceRefresh::NotRequired,
+        })
     }
 }

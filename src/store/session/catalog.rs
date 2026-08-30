@@ -1,5 +1,7 @@
 use super::*;
 
+use std::collections::BTreeSet;
+
 pub(crate) fn list_sessions(
     path: &Path,
     workspace_root: &Path,
@@ -16,7 +18,7 @@ pub(crate) fn list_sessions(
     let Some(root) = root else {
         return Ok(Vec::new());
     };
-    let root = load_root(&store, root)?;
+    let root = load_root(&store, root, &namespace)?;
     let heads = load_heads(&store, &namespace)?;
     let metadata = load_metadata(&store, &namespace)?.entries;
     build_session_summaries(&store, &namespace, &root, &heads, &metadata)
@@ -32,20 +34,7 @@ pub(crate) fn inspect_session(
             "session {session} does not exist in this workspace"
         )));
     }
-    let (store, mut log) = ContentSessionStore::open_named(path, workspace_root, session)?;
-    let lineage = log.lineage(log.active_head());
-    let mut journals = store.load_lineage_events(log.active_head())?;
-    if lineage.len() != journals.len() {
-        return Err(session_error(
-            "session lineage and persisted journals disagree",
-        ));
-    }
-    for (position, id) in lineage.iter().enumerate() {
-        let Some(entry) = log.catalog.get_mut(id) else {
-            return Err(session_error("session lineage entry is missing"));
-        };
-        entry.agent_events = std::mem::take(&mut journals[position]);
-    }
+    let (store, log) = ContentSessionStore::open_named(path, workspace_root, session)?;
     let summaries = store.summaries(&log)?;
     let Some(summary) = summaries.into_iter().find(|summary| summary.id == session) else {
         return Err(session_error(format!(
@@ -57,6 +46,7 @@ pub(crate) fn inspect_session(
         summary,
         log,
         checkpoints,
+        store,
     })
 }
 
@@ -72,16 +62,27 @@ pub(crate) fn verify_store(path: &Path) -> Result<StoreVerificationReport, Sessi
     let content = store.verify().map_err(session_store_error)?;
     let roots = store.settings(".root").map_err(session_store_error)?;
     let mut workspaces = Vec::new();
-    for (_setting, root) in &roots {
+    for (setting, root) in &roots {
         let root = root.parse().map_err(session_store_error)?;
-        let root = get_typed::<serde_json::Value>(&store, &root, ROOT_KIND, ROOT_SCHEMA)?;
-        let Some(workspace) = root
-            .get("workspace_root")
-            .and_then(serde_json::Value::as_str)
-        else {
-            return Err(session_error("session root has no workspace path"));
-        };
-        workspaces.push(PathBuf::from(workspace));
+        let (manifest, links) =
+            get_typed_with_links::<SessionRootManifest>(&store, &root, ROOT_KIND, ROOT_SCHEMA)?;
+        verify_object_links(&root, &links, &[])?;
+        let SessionRootManifest {
+            version,
+            workspace_root,
+        } = manifest;
+        if version != ROOT_MANIFEST_VERSION {
+            return Err(session_error(format!(
+                "unsupported session workspace version {version}; expected {ROOT_MANIFEST_VERSION}"
+            )));
+        }
+        let namespace = SessionNamespace::new(&workspace_root);
+        if namespace.root_setting != setting.as_str() {
+            return Err(session_error(format!(
+                "workspace root setting {setting} does not match its stored path"
+            )));
+        }
+        workspaces.push(workspace_root);
     }
     drop(store);
 
@@ -95,7 +96,9 @@ pub(crate) fn verify_store(path: &Path) -> Result<StoreVerificationReport, Sessi
         let Some(root) = root else {
             return Err(session_error("session workspace root is missing"));
         };
-        let root = load_root(&store, root)?;
+        let root = load_root(&store, root, &namespace)?;
+        let event_high_water = load_event_high_water(&store, &namespace)?;
+        verify_event_index(&store, &namespace.event_index, event_high_water)?;
         let heads = load_heads(&store, &namespace)?;
         let active = store
             .setting(&namespace.active_branch_setting)
@@ -104,7 +107,15 @@ pub(crate) fn verify_store(path: &Path) -> Result<StoreVerificationReport, Sessi
         if !heads.is_empty() && !heads.contains_key(&active) {
             return Err(session_error("active session branch does not exist"));
         }
-        load_metadata(&store, &namespace)?;
+        let metadata = load_metadata(&store, &namespace)?;
+        for session in metadata.entries.keys() {
+            if !heads.contains_key(session) {
+                return Err(session_error(format!(
+                    "session metadata exists without branch {session}"
+                )));
+            }
+        }
+        verify_writer_state(&store, &namespace, &root, &heads, event_high_water)?;
         verify_event_lineages(&store, &namespace.event_index, &heads, &root)?;
         sessions = sessions.saturating_add(heads.len());
     }
@@ -131,21 +142,25 @@ pub(crate) fn rebuild_store(path: &Path) -> Result<StoreRebuildReport, SessionEr
     let mut rebuilt = Vec::new();
     for (setting, root) in roots {
         let root = root.parse().map_err(session_store_error)?;
-        let value = get_typed::<serde_json::Value>(&store, &root, ROOT_KIND, ROOT_SCHEMA)?;
-        let Some(workspace) = value
-            .get("workspace_root")
-            .and_then(serde_json::Value::as_str)
-        else {
-            return Err(session_error("session root has no workspace path"));
-        };
-        let namespace = SessionNamespace::new(Path::new(workspace));
+        let manifest = get_typed::<SessionRootManifest>(&store, &root, ROOT_KIND, ROOT_SCHEMA)?;
+        let SessionRootManifest {
+            version,
+            workspace_root,
+        } = manifest;
+        if version != ROOT_MANIFEST_VERSION {
+            return Err(session_error(format!(
+                "unsupported session workspace version {version}; expected {ROOT_MANIFEST_VERSION}"
+            )));
+        }
+        let namespace = SessionNamespace::new(&workspace_root);
         if namespace.root_setting != setting {
             return Err(session_error(format!(
                 "workspace root setting {setting} does not match its stored path"
             )));
         }
+        let event_high_water = load_event_high_water(&store, &namespace)?;
         let heads = load_heads(&store, &namespace)?;
-        let ids = rebuild_event_index(&store, &heads)?;
+        let ids = rebuild_event_index(&store, &heads, &root, event_high_water)?;
         rebuilt.push((namespace.event_index, ids));
     }
     let transaction = store.transaction().map_err(session_store_error)?;
@@ -166,44 +181,237 @@ pub(crate) fn rebuild_store(path: &Path) -> Result<StoreRebuildReport, SessionEr
 pub(super) fn rebuild_event_index(
     store: &ContentStore,
     heads: &BTreeMap<String, ObjectId>,
-) -> Result<Vec<ObjectId>, SessionError> {
+    root: &ObjectId,
+    event_high_water: usize,
+) -> Result<Vec<(usize, ObjectId)>, SessionError> {
     let mut events = BTreeMap::new();
     let mut pending = Vec::new();
     for head in heads.values() {
+        if head == root {
+            continue;
+        }
         pending.push(head.clone());
     }
     while let Some(id) = pending.pop() {
         if events.contains_key(&id) {
             continue;
         }
-        let manifest = get_typed::<EventManifest>(store, &id, EVENT_KIND, EVENT_SCHEMA)?;
-        if let Some(parent) = &manifest.parent {
+        let manifest = get_event_manifest(store, &id)?;
+        let position = event_position(manifest.id)?;
+        if position >= event_high_water {
+            return Err(session_error(format!(
+                "session event {} exceeds the workspace event high-water {event_high_water}",
+                manifest.id.0
+            )));
+        }
+        if let Some(parent) = &manifest.parent
+            && parent != root
+        {
             pending.push(parent.clone());
         }
-        events.insert(id, manifest.parent);
+        events.insert(id, manifest);
     }
 
-    let mut ordered = Vec::new();
-    while !events.is_empty() {
-        let mut ready = Vec::new();
-        for (id, parent) in &events {
-            let ready_parent = match parent {
-                Some(parent) => ordered.contains(parent),
-                None => true,
+    let mut indexed = BTreeMap::new();
+    for (object_id, manifest) in &events {
+        if let Some(previous) = indexed.insert(manifest.id, object_id.clone()) {
+            return Err(session_error(format!(
+                "session events {previous} and {object_id} declare the same identifier {}",
+                manifest.id.0
+            )));
+        }
+        if let Some(parent) = &manifest.parent {
+            if parent == root {
+                continue;
+            }
+            let Some(parent_manifest) = events.get(parent) else {
+                return Err(session_error(format!(
+                    "session event {} references an unknown parent {parent}",
+                    manifest.id.0
+                )));
             };
-            if ready_parent {
-                ready.push(id.clone());
+            if parent_manifest.id.0 >= manifest.id.0 {
+                return Err(session_error("session event parent is not an ancestor"));
             }
         }
-        if ready.is_empty() {
-            return Err(session_error("session event graph contains a cycle"));
-        }
-        for id in ready {
-            events.remove(&id);
-            ordered.push(id);
-        }
     }
-    Ok(ordered)
+
+    let mut entries = Vec::new();
+    for (id, object_id) in indexed {
+        entries.push((event_position(id)?, object_id));
+    }
+    Ok(entries)
+}
+
+fn verify_event_index(
+    store: &ContentStore,
+    namespace: &str,
+    event_high_water: usize,
+) -> Result<(), SessionError> {
+    let mut after = None;
+    loop {
+        let entries = store
+            .index_entries_after(namespace, after, 256)
+            .map_err(session_store_error)?;
+        if entries.is_empty() {
+            break;
+        }
+        for (position, object_id) in &entries {
+            let (manifest, links) =
+                get_typed_with_links::<EventManifest>(store, object_id, EVENT_KIND, EVENT_SCHEMA)?;
+            let mut expected_links = Vec::new();
+            if let Some(parent) = &manifest.parent {
+                expected_links.push(parent.clone());
+            }
+            expected_links.push(manifest.input.clone());
+            expected_links.extend(manifest.output.iter().cloned());
+            expected_links.extend(manifest.journal.iter().cloned());
+            verify_object_links(object_id, &links, &expected_links)?;
+            let expected = event_position(manifest.id)?;
+            if expected != *position {
+                return Err(session_error(format!(
+                    "session event {} is indexed at position {position}, expected {expected}",
+                    manifest.id.0
+                )));
+            }
+            if *position >= event_high_water {
+                return Err(session_error(format!(
+                    "session event {} exceeds the workspace event high-water {event_high_water}",
+                    manifest.id.0
+                )));
+            }
+        }
+        after = entries.last().map(|(position, _id)| *position);
+    }
+    Ok(())
+}
+
+fn verify_writer_state(
+    store: &ContentStore,
+    namespace: &SessionNamespace,
+    root: &ObjectId,
+    heads: &BTreeMap<String, ObjectId>,
+    event_high_water: usize,
+) -> Result<(), SessionError> {
+    let writer_refs = store
+        .refs(&namespace.writer_prefix)
+        .map_err(session_store_error)?;
+    let mut writers = BTreeMap::new();
+    for (name, object_id) in writer_refs {
+        let Some(session) = name.strip_prefix(&namespace.writer_prefix) else {
+            return Err(session_error("session writer ref has an invalid namespace"));
+        };
+        if session.is_empty() || session.contains('/') {
+            return Err(session_error("session writer ref has an invalid session"));
+        }
+        let (lease, links) = get_typed_with_links::<SessionWriterLeaseManifest>(
+            store,
+            &object_id,
+            WRITER_LEASE_KIND,
+            WRITER_LEASE_SCHEMA,
+        )?;
+        verify_object_links(&object_id, &links, std::slice::from_ref(&lease.base_head))?;
+        lease.owner.validate()?;
+        if lease.session != session {
+            return Err(session_error(
+                "session writer lease ref does not match its manifest",
+            ));
+        }
+        let branch_head = heads.get(session);
+        let expected_head = lease.branch_exists.then_some(&lease.base_head);
+        if branch_head != expected_head {
+            return Err(session_error(
+                "session writer lease base head does not match the branch",
+            ));
+        }
+        if !lease.branch_exists && lease.base_head != *root {
+            return Err(session_error(
+                "branchless session writer lease does not start at the workspace root",
+            ));
+        }
+        if let Some(event) = lease.reserved_event {
+            let position = event_position(event)?;
+            if position >= event_high_water {
+                return Err(session_error(
+                    "session writer reservation exceeds the workspace event high-water",
+                ));
+            }
+            let occupied = store
+                .index_object_at(&namespace.event_index, position)
+                .map_err(session_store_error)?;
+            if occupied.is_some() {
+                return Err(session_error(
+                    "session writer reservation is already occupied by a persisted event",
+                ));
+            }
+        }
+        writers.insert(session.to_owned(), (lease, object_id));
+    }
+
+    let checkpoint_refs = store
+        .refs(&namespace.checkpoint_prefix)
+        .map_err(session_store_error)?;
+    let mut checkpoint_sessions = BTreeSet::new();
+    for (name, object_id) in checkpoint_refs {
+        let Some(suffix) = name.strip_prefix(&namespace.checkpoint_prefix) else {
+            return Err(session_error(
+                "runtime checkpoint ref has an invalid namespace",
+            ));
+        };
+        let mut components = suffix.split('/');
+        let (Some(session), Some(owner), Some("active"), None) = (
+            components.next(),
+            components.next(),
+            components.next(),
+            components.next(),
+        ) else {
+            return Err(session_error("runtime checkpoint ref is malformed"));
+        };
+        let Some((lease, _lease_object)) = writers.get(session) else {
+            return Err(session_error(
+                "runtime checkpoint exists without a session writer lease",
+            ));
+        };
+        if owner != lease.owner.as_str() {
+            return Err(session_error(
+                "runtime checkpoint owner does not match the session writer lease",
+            ));
+        }
+        if !checkpoint_sessions.insert(session.to_owned()) {
+            return Err(session_error(
+                "multiple runtime checkpoints require manual repair",
+            ));
+        }
+        let (checkpoint, links) = get_typed_with_links::<RuntimeCheckpointManifest>(
+            store,
+            &object_id,
+            RUNTIME_CHECKPOINT_KIND,
+            RUNTIME_CHECKPOINT_SCHEMA,
+        )?;
+        checkpoint.owner.validate()?;
+        if checkpoint.owner != lease.owner || checkpoint.branch_head != lease.base_head {
+            return Err(session_error(
+                "runtime checkpoint does not match its session writer lease",
+            ));
+        }
+        if lease.reserved_event.is_none() {
+            return Err(session_error(
+                "runtime checkpoint writer did not reserve a transcript event",
+            ));
+        }
+        let mut expected_links = vec![checkpoint.branch_head.clone()];
+        expected_links.extend(checkpoint.journal.iter().cloned());
+        verify_object_links(&object_id, &links, &expected_links)?;
+        verify_runtime_checkpoint_replay(
+            store,
+            &namespace.event_index,
+            &checkpoint.branch_head,
+            root,
+            checkpoint.base_cursor,
+            &checkpoint.journal,
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn rename_session(
@@ -274,6 +482,13 @@ pub(crate) fn delete_session(
     let mut store = ContentStore::open(path).map_err(session_store_error)?;
     validate_store_version(&store)?;
     let namespace = SessionNamespace::new(workspace_root);
+    let writer_ref = format!("{}{session}", namespace.writer_prefix);
+    let writer = store.ref_target(&writer_ref).map_err(session_store_error)?;
+    if writer.is_some() {
+        return Err(session_error(format!(
+            "session {session} has an active writer and cannot be deleted"
+        )));
+    }
     let mut heads = load_heads(&store, &namespace)?;
     let Some(head) = heads.remove(session) else {
         return Err(session_error(format!(
@@ -298,14 +513,24 @@ pub(crate) fn delete_session(
     let Some(root) = root else {
         return Err(session_error("session workspace root is missing"));
     };
-    let root = load_root(&store, root)?;
+    let root = load_root(&store, root, &namespace)?;
     let last_event = if head == root {
         None
     } else {
         let event = indexed_event_id(&store, &namespace.event_index, &head)?;
         session_event_position(event)
     };
-    let reachable = rebuild_event_index(&store, &heads)?;
+    let active = store
+        .setting(&namespace.active_branch_setting)
+        .map_err(session_store_error)?;
+    let active_session = active.as_deref().unwrap_or("main");
+    let replacement = if active_session == session {
+        let summaries =
+            build_session_summaries(&store, &namespace, &root, &heads, &metadata_catalog.entries)?;
+        summaries.first().map(|summary| summary.id.clone())
+    } else {
+        None
+    };
     let mut expected_heads = heads.clone();
     expected_heads.insert(session.to_owned(), head.clone());
     let transaction = store.transaction().map_err(session_store_error)?;
@@ -332,6 +557,22 @@ pub(crate) fn delete_session(
             "session {session} has runtime checkpoints and cannot be deleted"
         )));
     }
+    let current_writer = transaction
+        .ref_target(&writer_ref)
+        .map_err(session_store_error)?;
+    if current_writer.is_some() {
+        return Err(session_error(format!(
+            "session {session} has an active writer and cannot be deleted"
+        )));
+    }
+    let current_active = transaction
+        .setting(&namespace.active_branch_setting)
+        .map_err(session_store_error)?;
+    if current_active != active {
+        return Err(session_error(
+            "active session changed while deletion was being prepared",
+        ));
+    }
     transaction
         .delete_ref(&format!("{}{session}", namespace.branch_prefix), &head)
         .map_err(session_store_error)?;
@@ -343,12 +584,16 @@ pub(crate) fn delete_session(
             )
             .map_err(session_store_error)?;
     }
-    transaction
-        .delete_setting(&namespace.active_branch_setting, session)
-        .map_err(session_store_error)?;
-    transaction
-        .replace_index(&namespace.event_index, &reachable)
-        .map_err(session_store_error)?;
+    if active_session == session {
+        match replacement {
+            Some(replacement) => transaction
+                .set_setting(&namespace.active_branch_setting, &replacement)
+                .map_err(session_store_error)?,
+            None => transaction
+                .delete_setting(&namespace.active_branch_setting, session)
+                .map_err(session_store_error)?,
+        }
+    }
     transaction.commit().map_err(session_store_error)?;
     Ok(SessionDeletion {
         id: session.to_owned(),
@@ -432,6 +677,9 @@ pub(super) fn load_heads(
         let Some(name) = name.strip_prefix(&namespace.branch_prefix) else {
             return Err(session_error("session ref has an invalid namespace"));
         };
+        if name.is_empty() || name.contains('/') {
+            return Err(session_error("session ref has an invalid branch name"));
+        }
         heads.insert(name.to_owned(), id);
     }
     Ok(heads)
@@ -462,7 +710,9 @@ pub(super) fn load_metadata(
                 "session metadata ref has an invalid namespace",
             ));
         };
-        let manifest = get_typed::<SessionMetadata>(store, &id, METADATA_KIND, METADATA_SCHEMA)?;
+        let (manifest, links) =
+            get_typed_with_links::<SessionMetadata>(store, &id, METADATA_KIND, METADATA_SCHEMA)?;
+        verify_object_links(&id, &links, &[])?;
         if manifest.session_id != session {
             return Err(session_error(format!(
                 "session metadata {id} belongs to {}, expected {session}",
@@ -665,21 +915,19 @@ pub(super) fn initialize_scope(
     namespace: &SessionNamespace,
 ) -> Result<ObjectId, SessionError> {
     let transaction = store.transaction().map_err(session_store_error)?;
-    let root = put_typed(
-        &transaction,
-        ROOT_KIND,
-        ROOT_SCHEMA,
-        &json!({
-            "version": 4,
-            "workspace_root": namespace.workspace_root,
-        }),
-        Vec::new(),
-    )?;
+    let manifest = SessionRootManifest {
+        version: ROOT_MANIFEST_VERSION,
+        workspace_root: namespace.workspace_root.clone(),
+    };
+    let root = put_typed(&transaction, ROOT_KIND, ROOT_SCHEMA, &manifest, Vec::new())?;
     transaction
         .set_setting(FORMAT_SETTING, FORMAT_VERSION)
         .map_err(session_store_error)?;
     transaction
         .set_setting(&namespace.root_setting, root.as_str())
+        .map_err(session_store_error)?;
+    transaction
+        .set_setting(&namespace.event_high_water, "0")
         .map_err(session_store_error)?;
     transaction.commit().map_err(session_store_error)?;
     Ok(root)

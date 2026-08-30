@@ -46,6 +46,7 @@ impl OpenAiChatCompletionsModel {
         system_prompt: &str,
         conversation: &Conversation,
         tools: &[ModelToolDefinition],
+        mode: ModelRequestMode,
     ) -> Result<serde_json::Value, ModelError> {
         if !conversation.is_ready_for_model() {
             return Err(ModelError::InvalidResponse {
@@ -86,7 +87,10 @@ impl OpenAiChatCompletionsModel {
             "tools": tools,
             "tool_choice": "auto",
             "n": 1,
-            "stream": false,
+            "stream": match mode {
+                ModelRequestMode::Complete => false,
+                ModelRequestMode::Streaming => true,
+            },
         });
         if let Some(effort) = self.config.reasoning_effort {
             request
@@ -97,20 +101,6 @@ impl OpenAiChatCompletionsModel {
                     serde_json::Value::String(effort.as_str().to_owned()),
                 );
         }
-        Ok(request)
-    }
-
-    fn streaming_request(
-        &self,
-        system_prompt: &str,
-        conversation: &Conversation,
-        tools: &[ModelToolDefinition],
-    ) -> Result<serde_json::Value, ModelError> {
-        let mut request = self.request(system_prompt, conversation, tools)?;
-        request
-            .as_object_mut()
-            .expect("the request root must remain an object")
-            .insert("stream".to_owned(), serde_json::Value::Bool(true));
         Ok(request)
     }
 
@@ -154,8 +144,14 @@ impl OpenAiChatCompletionsModel {
                 message: openai_error_message(&response_body),
             });
         }
-        let response: OpenAiChatResponse =
+        let document: serde_json::Value =
             serde_json::from_str(&response_body).map_err(|error| {
+                ModelError::MalformedResponse {
+                    message: error.to_string(),
+                }
+            })?;
+        let response: OpenAiChatResponse =
+            serde_json::from_value(document.clone()).map_err(|error| {
                 ModelError::MalformedResponse {
                     message: error.to_string(),
                 }
@@ -168,6 +164,11 @@ impl OpenAiChatCompletionsModel {
             timing: Some(ModelTiming {
                 wall_time_millis: millis,
             }),
+            provider_response: Some(ProviderResponseArtifact::new(
+                "openai-chat-completions",
+                document,
+                request_id,
+            )),
         })
     }
 
@@ -222,6 +223,9 @@ impl OpenAiChatCompletionsModel {
             .limit(self.config.response_body_limit)
             .reader();
         let mut output = read_openai_stream(BufReader::new(reader), sink, cancellation)?;
+        if let Some(artifact) = &mut output.provider_response {
+            artifact.set_request_id(request_id);
+        }
         let millis = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         output.timing = Some(ModelTiming {
             wall_time_millis: millis,
@@ -242,7 +246,7 @@ impl fmt::Debug for OpenAiChatCompletionsModel {
 impl ConversationModel for OpenAiChatCompletionsModel {
     fn prepare_request(
         &self,
-        prompt: &Prompt,
+        prompt: Arc<Prompt>,
         mode: ModelRequestMode,
     ) -> Result<ModelRequest, ModelError> {
         let metadata = ModelRequestMetadata::new(
@@ -258,19 +262,13 @@ impl ConversationModel for OpenAiChatCompletionsModel {
                 "tool_choice": "auto",
             }),
         );
-        let payload = match mode {
-            ModelRequestMode::Complete => self.request(
-                prompt.system_prompt(),
-                prompt.conversation(),
-                prompt.tools(),
-            )?,
-            ModelRequestMode::Streaming => self.streaming_request(
-                prompt.system_prompt(),
-                prompt.conversation(),
-                prompt.tools(),
-            )?,
-        };
-        Ok(ModelRequest::new(metadata, mode, prompt.clone(), payload))
+        let payload = self.request(
+            prompt.system_prompt(),
+            prompt.conversation(),
+            prompt.tools(),
+            mode,
+        )?;
+        Ok(ModelRequest::new(metadata, mode, prompt, payload))
     }
 
     fn generate<'a>(
@@ -380,6 +378,7 @@ struct OpenAiStreamAccumulator {
     calls: Vec<OpenAiToolCallAccumulator>,
     finish_reason: Option<String>,
     usage: Option<OpenAiUsage>,
+    documents: Vec<serde_json::Value>,
 }
 
 #[derive(Default)]
@@ -461,10 +460,16 @@ fn apply_openai_stream_event(
     if data == "[DONE]" {
         return Ok(());
     }
-    let chunk: OpenAiChatChunk =
+    let document: serde_json::Value =
         serde_json::from_str(data).map_err(|error| ModelError::MalformedResponse {
             message: error.to_string(),
         })?;
+    let chunk: OpenAiChatChunk = serde_json::from_value(document.clone()).map_err(|error| {
+        ModelError::MalformedResponse {
+            message: error.to_string(),
+        }
+    })?;
+    accumulator.documents.push(document);
     if let Some(usage) = chunk.usage {
         accumulator.usage = Some(usage);
     }
@@ -580,6 +585,11 @@ fn finish_openai_stream(accumulator: OpenAiStreamAccumulator) -> Result<ModelOut
         message,
         usage,
         timing: None,
+        provider_response: Some(ProviderResponseArtifact::new(
+            "openai-chat-completions",
+            serde_json::Value::Array(accumulator.documents),
+            None,
+        )),
     })
 }
 
@@ -780,13 +790,25 @@ mod tests {
             .with_reasoning_effort(ReasoningEffort::High);
         let model = OpenAiChatCompletionsModel::new(config);
         let conversation = Conversation::new("hello").unwrap();
-        let prompt = Prompt::new("", conversation, Vec::new());
+        let prompt = Arc::new(Prompt::new("", conversation, Vec::new()));
         let complete = model
-            .prepare_request(&prompt, ModelRequestMode::Complete)
+            .prepare_request(Arc::clone(&prompt), ModelRequestMode::Complete)
             .unwrap();
         let streaming = model
-            .prepare_request(&prompt, ModelRequestMode::Streaming)
+            .prepare_request(Arc::clone(&prompt), ModelRequestMode::Streaming)
             .unwrap();
+        assert!(std::ptr::eq(prompt.as_ref(), complete.prompt()));
+        assert!(std::ptr::eq(prompt.as_ref(), streaming.prompt()));
+        assert_eq!(complete.mode(), ModelRequestMode::Complete);
+        assert_eq!(streaming.mode(), ModelRequestMode::Streaming);
+        assert_eq!(complete.payload()["stream"], false);
+        assert_eq!(streaming.payload()["stream"], true);
+        let mut expected_streaming = complete.payload().clone();
+        expected_streaming
+            .as_object_mut()
+            .unwrap()
+            .insert("stream".to_owned(), serde_json::Value::Bool(true));
+        assert_eq!(streaming.payload(), &expected_streaming);
         let complete = complete.metadata();
         let streaming = streaming.metadata();
 
@@ -824,7 +846,12 @@ mod tests {
         )];
 
         let request = model
-            .request("You are a coding agent.", &conversation, &tools)
+            .request(
+                "You are a coding agent.",
+                &conversation,
+                &tools,
+                ModelRequestMode::Complete,
+            )
             .unwrap();
 
         assert_eq!(request["tool_choice"], "auto");
@@ -846,7 +873,9 @@ mod tests {
         let model = OpenAiChatCompletionsModel::new(config);
         let conversation = Conversation::new("inspect").unwrap();
 
-        let request = model.request("", &conversation, &[]).unwrap();
+        let request = model
+            .request("", &conversation, &[], ModelRequestMode::Complete)
+            .unwrap();
 
         assert_eq!(request["reasoning_effort"], "high");
     }
@@ -887,6 +916,83 @@ mod tests {
     }
 
     #[test]
+    fn complete_response_preserves_the_provider_document_and_request_id() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let document = serde_json::json!({
+            "id": "chatcmpl-1",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "Done."},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 2}
+        });
+        let expected = document.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _address) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4_096];
+            loop {
+                let count = stream.read(&mut chunk).unwrap();
+                request.extend_from_slice(&chunk[..count]);
+                let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let header = std::str::from_utf8(&request[..header_end]).unwrap();
+                let content_length = header
+                    .split("\r\n")
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        if !name.eq_ignore_ascii_case("content-length") {
+                            return None;
+                        }
+                        value.trim().parse::<usize>().ok()
+                    })
+                    .unwrap();
+                if request.len() >= header_end + 4 + content_length {
+                    break;
+                }
+            }
+            let body = document.to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Request-Id: request-openai-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let config = OpenAiChatCompletionsConfig::new(endpoint, "model").unwrap();
+        let mut model = OpenAiChatCompletionsModel::new(config);
+        let prompt = Arc::new(Prompt::new(
+            "",
+            Conversation::new("hello").unwrap(),
+            Vec::new(),
+        ));
+        let request = model
+            .prepare_request(prompt, ModelRequestMode::Complete)
+            .unwrap();
+
+        let output = model
+            .generate_blocking(
+                &request,
+                &mut RecordingModelEvents::default(),
+                CancellationToken::new(),
+            )
+            .unwrap();
+
+        server.join().unwrap();
+        let artifact = output
+            .provider_response
+            .expect("provider response should be retained");
+        assert_eq!(artifact.provider(), "openai-chat-completions");
+        assert_eq!(artifact.request_id(), Some("request-openai-1"));
+        assert_eq!(artifact.document(), &expected);
+    }
+
+    #[test]
     fn stream_emits_text_deltas_and_reconstructs_the_message() {
         let stream = concat!(
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"finish_reason\":null}]}\n\n",
@@ -899,6 +1005,16 @@ mod tests {
             read_openai_stream(stream.as_bytes(), &mut events, &CancellationToken::new()).unwrap();
 
         assert_eq!(output.message, AssistantMessage::text("Hello"));
+        let artifact = output
+            .provider_response
+            .as_ref()
+            .expect("stream documents should be retained");
+        assert_eq!(artifact.provider(), "openai-chat-completions");
+        assert_eq!(artifact.request_id(), None);
+        let events_document = artifact.document().as_array().unwrap();
+        assert_eq!(events_document.len(), 2);
+        assert_eq!(events_document[0]["choices"][0]["delta"]["content"], "Hel");
+        assert_eq!(events_document[1]["choices"][0]["delta"]["content"], "lo");
         assert_eq!(
             events.events,
             vec![
@@ -995,9 +1111,13 @@ mod tests {
             .unwrap()
             .with_timeout(Duration::from_millis(300));
         let mut model = OpenAiChatCompletionsModel::new(config);
-        let prompt = Prompt::new("", Conversation::new("hello").unwrap(), Vec::new());
+        let prompt = Arc::new(Prompt::new(
+            "",
+            Conversation::new("hello").unwrap(),
+            Vec::new(),
+        ));
         let request = model
-            .prepare_request(&prompt, ModelRequestMode::Streaming)
+            .prepare_request(prompt, ModelRequestMode::Streaming)
             .unwrap();
 
         let output = model
@@ -1040,9 +1160,13 @@ mod tests {
             .unwrap()
             .with_timeout(Duration::from_millis(200));
         let mut model = OpenAiChatCompletionsModel::new(config);
-        let prompt = Prompt::new("", Conversation::new("hello").unwrap(), Vec::new());
+        let prompt = Arc::new(Prompt::new(
+            "",
+            Conversation::new("hello").unwrap(),
+            Vec::new(),
+        ));
         let request = model
-            .prepare_request(&prompt, ModelRequestMode::Streaming)
+            .prepare_request(prompt, ModelRequestMode::Streaming)
             .unwrap();
 
         let error = model

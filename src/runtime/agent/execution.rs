@@ -9,30 +9,36 @@ where
 {
     pub(super) fn record_model_failure(
         &mut self,
-        attempt_id: Option<crate::runtime::trajectory::ModelAttemptId>,
+        attempt_id: crate::runtime::trajectory::ModelAttemptId,
+        output: Option<ModelOutputRecord>,
         attempt: usize,
         maximum_attempts: usize,
         error: ModelError,
-    ) -> Option<CodingAgentError> {
+        sink: &mut dyn CodingAgentEventSink,
+    ) -> Result<Option<CodingAgentError>, CodingAgentError> {
         let retryable = model_error_is_retryable(&error);
-        if let Some(attempt_id) = attempt_id {
-            self.session
-                .record_infallible(SessionEvent::ModelAttemptFailed(ModelFailure {
-                    attempt_id,
-                    retryable,
-                    error: error.to_string(),
-                }));
+        let output_id = output.as_ref().map(|output| output.id().clone());
+        let mut events = Vec::new();
+        if let Some(output) = output {
+            events.push(SessionEvent::ModelOutputReceived(output));
         }
+        events.push(SessionEvent::ModelAttemptFailed(ModelFailure {
+            attempt_id,
+            output_id,
+            retryable,
+            error: error.to_string(),
+        }));
+        self.commit_checkpointed(events, sink)?;
         if !retryable {
-            return Some(CodingAgentError::Model(error));
+            return Ok(Some(CodingAgentError::Model(error)));
         }
         if attempt >= maximum_attempts {
-            return Some(CodingAgentError::ModelRetriesExhausted {
+            return Ok(Some(CodingAgentError::ModelRetriesExhausted {
                 attempts: attempt,
                 last_error: error,
-            });
+            }));
         }
-        None
+        Ok(None)
     }
 
     pub(super) fn execute_presented_call(
@@ -43,9 +49,9 @@ where
         assistant_message_index: usize,
         action_domain: &ActionDomain,
         sink: &mut dyn CodingAgentEventSink,
-    ) -> ModelVisibleResult {
+    ) -> Result<bool, CodingAgentError> {
         if let Some(result) = self.execute_skill_call(call) {
-            return result;
+            return self.record_presented_result(call, result, Vec::new(), None, sink);
         }
         let decoded = if call.id().starts_with(TEXT_CALL_ID_PREFIX) {
             let text = match &self.conversation().messages()[assistant_message_index] {
@@ -67,184 +73,215 @@ where
                 let lowered = match lowered {
                     Ok(lowered) => lowered,
                     Err(error) => {
-                        return ModelVisibleResult::error(
+                        let result = ModelVisibleResult::error(
                             ModelResultErrorCode::InvalidArguments,
                             error.to_string(),
                         );
+                        return self.record_presented_result(call, result, Vec::new(), None, sink);
                     }
                 };
                 match authorize_invocation(lowered, action_domain, self.knowledge()) {
-                    Ok(AuthorizedInvocation::Semantic(permit)) => {
-                        let action = permit.into_action();
-                        let refresh_after = match &action {
-                            Action::Write(_) | Action::Edit(_) | Action::Bash(_) => true,
-                            Action::Read(_) | Action::Glob(_) | Action::Search(_) => false,
-                        };
-                        sink.emit(CodingAgentEvent::ActionStarted(action.clone()));
-                        let effect = effect_for_action(attempt_id, call, call_index, &action);
-                        if let Some((id, retry_policy)) = &effect {
-                            let planned = SessionEvent::EffectRecorded(EffectEvent::Planned {
-                                id: id.clone(),
-                                target: EffectTarget::Action(action.clone()),
-                                retry_policy: retry_policy.clone(),
-                            });
-                            if let Err(error) = self.checkpoint_effect(planned, sink) {
-                                return error;
-                            }
-                            let started = SessionEvent::EffectRecorded(EffectEvent::Started {
-                                id: id.clone(),
-                            });
-                            if let Err(error) = self.checkpoint_effect(started, sink) {
-                                return error;
-                            }
-                        }
-                        let cancellation = sink.cancellation_token();
-                        let observation = match self
-                            .tools
-                            .execute_action(action.clone(), &cancellation)
-                        {
-                            Ok(observation) => observation,
-                            Err(error) => {
-                                let error = error.to_string();
-                                self.record_action_execution(attempt_id, call, action, Vec::new());
-                                if let Some((id, _retry_policy)) = &effect {
-                                    let failed =
-                                        SessionEvent::EffectRecorded(EffectEvent::Failed {
-                                            id: id.clone(),
-                                            error: error.clone(),
-                                        });
-                                    if let Err(checkpoint) = self.checkpoint_effect(failed, sink) {
-                                        return checkpoint;
-                                    }
-                                }
-                                sink.emit(CodingAgentEvent::ExecutionFailed {
-                                    error: error.clone(),
-                                });
-                                return ModelVisibleResult::error(ModelResultErrorCode::Io, error);
-                            }
-                        };
-                        self.session
-                            .record_infallible(SessionEvent::KnowledgeObserved(
-                                observation.clone(),
-                            ));
-                        sink.emit(CodingAgentEvent::Observation(observation.clone()));
-                        let mut execution_observations = vec![observation.clone()];
-                        if refresh_after && let Ok(workspace) = self.tools.observe_world() {
-                            let ambient =
-                                crate::semantic::observation::Observation::WorkspaceObserved(
-                                    workspace,
-                                );
-                            self.session
-                                .record_infallible(SessionEvent::KnowledgeObserved(
-                                    ambient.clone(),
-                                ));
-                            execution_observations.push(ambient);
-                        }
-                        self.record_action_execution(
+                    Ok(AuthorizedInvocation::Semantic(permit)) => self
+                        .execute_semantic_presented_call(
+                            permit.into_action(),
                             attempt_id,
                             call,
-                            action,
-                            execution_observations.clone(),
+                            call_index,
+                            sink,
+                        ),
+                    Ok(AuthorizedInvocation::Capability(invocation)) => self
+                        .execute_capability_presented_call(
+                            invocation,
+                            binding_index,
+                            attempt_id,
+                            call,
+                            call_index,
+                            sink,
+                        ),
+                    Err(error) => {
+                        let result = ModelVisibleResult::error(
+                            ModelResultErrorCode::InvalidArguments,
+                            error.to_string(),
                         );
-                        if let Some((id, _retry_policy)) = effect {
-                            let completed = SessionEvent::EffectRecorded(EffectEvent::Completed {
-                                id,
-                                outcome: EffectOutcome::Observations(
-                                    execution_observations.clone(),
-                                ),
-                            });
-                            if let Err(error) = self.checkpoint_effect(completed, sink) {
-                                return error;
-                            }
-                        }
-                        render_observation(&observation, self.knowledge())
+                        self.record_presented_result(call, result, Vec::new(), None, sink)
                     }
-                    Ok(AuthorizedInvocation::Capability(invocation)) => {
-                        sink.emit(CodingAgentEvent::CapabilityStarted(invocation.clone()));
-                        let id = EffectId::for_model_tool_call(attempt_id, call.id(), call_index);
-                        let retry_policy = self.tools.capability_retry_policy(&invocation);
-                        let planned = SessionEvent::EffectRecorded(EffectEvent::Planned {
-                            id: id.clone(),
-                            target: EffectTarget::Capability(invocation.clone()),
-                            retry_policy,
-                        });
-                        if let Err(error) = self.checkpoint_effect(planned, sink) {
-                            return error;
-                        }
-                        let started =
-                            SessionEvent::EffectRecorded(EffectEvent::Started { id: id.clone() });
-                        if let Err(error) = self.checkpoint_effect(started, sink) {
-                            return error;
-                        }
-                        let outcome = self.tools.execute_capability(invocation);
-                        let error = outcome.error_code();
-                        let terminal = if outcome.is_error() {
-                            EffectEvent::Failed {
-                                id,
-                                error: outcome.content().to_owned(),
-                            }
-                        } else {
-                            EffectEvent::Completed {
-                                id,
-                                outcome: EffectOutcome::Capability(outcome.clone()),
-                            }
-                        };
-                        if let Err(error) =
-                            self.checkpoint_effect(SessionEvent::EffectRecorded(terminal), sink)
-                        {
-                            return error;
-                        }
-                        sink.emit(CodingAgentEvent::CapabilityFinished { error });
-                        self.surface.encode_result(binding_index, outcome)
-                    }
-                    Err(error) => ModelVisibleResult::error(
-                        ModelResultErrorCode::InvalidArguments,
-                        error.to_string(),
-                    ),
                 }
             }
-            Ok(None) => ModelVisibleResult::error(
-                ModelResultErrorCode::UnknownTool,
-                format!(
-                    "unsupported tool {}; profile {} does not expose it",
-                    call.name(),
-                    self.profile.identity().as_str()
-                ),
-            ),
+            Ok(None) => {
+                let result = ModelVisibleResult::error(
+                    ModelResultErrorCode::UnknownTool,
+                    format!(
+                        "unsupported tool {}; profile {} does not expose it",
+                        call.name(),
+                        self.profile.identity().as_str()
+                    ),
+                );
+                self.record_presented_result(call, result, Vec::new(), None, sink)
+            }
             Err(error) => {
-                ModelVisibleResult::error(ModelResultErrorCode::InvalidArguments, error.to_string())
+                let result = ModelVisibleResult::error(
+                    ModelResultErrorCode::InvalidArguments,
+                    error.to_string(),
+                );
+                self.record_presented_result(call, result, Vec::new(), None, sink)
             }
         }
     }
 
-    fn record_action_execution(
+    fn execute_semantic_presented_call(
         &mut self,
+        action: Action,
         attempt_id: &crate::runtime::trajectory::ModelAttemptId,
         call: &ToolCall,
-        action: Action,
-        observations: Vec<Observation>,
-    ) {
-        self.session
-            .record_infallible(SessionEvent::ActionExecuted(ActionExecution {
-                attempt_id: attempt_id.clone(),
-                tool_call_id: call.id().to_owned(),
-                action,
-                observations,
+        call_index: usize,
+        sink: &mut dyn CodingAgentEventSink,
+    ) -> Result<bool, CodingAgentError> {
+        let effect = effect_for_action(attempt_id, call, call_index, &action);
+        if let Some((id, retry_policy)) = &effect {
+            let events = vec![
+                SessionEvent::EffectRecorded(EffectEvent::Planned {
+                    id: id.clone(),
+                    target: EffectTarget::Action(action.clone()),
+                    retry_policy: retry_policy.clone(),
+                }),
+                SessionEvent::EffectRecorded(EffectEvent::Started { id: id.clone() }),
+            ];
+            self.commit_checkpointed(events, sink)?;
+        }
+        sink.emit(CodingAgentEvent::ActionStarted(action.clone()));
+        let cancellation = sink.cancellation_token();
+        let execution = match self.tools.execute_action(action.clone(), &cancellation) {
+            Ok(execution) => execution,
+            Err(error) => {
+                let error = error.to_string();
+                let effect_id = effect.map(|(id, _retry_policy)| id);
+                if let Some(id) = &effect_id {
+                    self.commit_effect_outcome(
+                        vec![SessionEvent::EffectRecorded(EffectEvent::Failed {
+                            id: id.clone(),
+                            error: error.clone(),
+                        })],
+                        id.clone(),
+                        sink,
+                    )?;
+                }
+                sink.emit(CodingAgentEvent::ExecutionFailed {
+                    error: error.clone(),
+                });
+                return Err(CodingAgentError::Observation {
+                    code: ModelResultErrorCode::Io,
+                    message: error,
+                });
+            }
+        };
+        let observation = execution.primary;
+        let mut events = vec![SessionEvent::KnowledgeObserved(observation.clone())];
+        let mut projected_knowledge = self.knowledge().clone();
+        projected_knowledge.apply(&observation);
+        let mut observations = vec![observation.clone()];
+        let refresh_error = match execution.refresh {
+            WorkspaceRefresh::NotRequired => None,
+            WorkspaceRefresh::Observed(workspace) => {
+                let ambient = Observation::WorkspaceObserved(workspace);
+                projected_knowledge.apply(&ambient);
+                events.push(SessionEvent::KnowledgeObserved(ambient.clone()));
+                observations.push(ambient);
+                None
+            }
+            WorkspaceRefresh::Failed(error) => Some(error.to_string()),
+        };
+        events.push(SessionEvent::ActionExecuted(ActionExecution {
+            attempt_id: attempt_id.clone(),
+            tool_call_id: call.id().to_owned(),
+            action,
+            observations: observations.clone(),
+            refresh_error: refresh_error.clone(),
+        }));
+        let effect_id = effect.map(|(id, _retry_policy)| id);
+        if let Some(id) = &effect_id {
+            events.push(SessionEvent::EffectRecorded(EffectEvent::Completed {
+                id: id.clone(),
+                outcome: EffectOutcome::Observations(observations.clone()),
             }));
+        }
+        let mut result = render_observation(&observation, &projected_knowledge);
+        if let Some(error) = &refresh_error {
+            result = result.append_notice(&format!(
+                "The action completed, but workspace refresh failed: {error}"
+            ));
+        }
+        let is_error = self.record_presented_result(call, result, events, effect_id, sink)?;
+        for observation in observations {
+            sink.emit(CodingAgentEvent::Observation(observation));
+        }
+        Ok(is_error)
     }
 
-    fn checkpoint_effect(
+    fn execute_capability_presented_call(
         &mut self,
-        event: SessionEvent,
+        invocation: CapabilityInvocation,
+        binding_index: usize,
+        attempt_id: &crate::runtime::trajectory::ModelAttemptId,
+        call: &ToolCall,
+        call_index: usize,
         sink: &mut dyn CodingAgentEventSink,
-    ) -> Result<(), ModelVisibleResult> {
-        self.session.record_infallible(event.clone());
-        sink.checkpoint(&event).map_err(|message| {
-            ModelVisibleResult::error(
-                ModelResultErrorCode::Io,
-                format!("could not durably record external effect: {message}"),
-            )
-        })
+    ) -> Result<bool, CodingAgentError> {
+        let id = EffectId::for_model_tool_call(attempt_id, call.id(), call_index);
+        let retry_policy = self.tools.capability_retry_policy(&invocation);
+        let events = vec![
+            SessionEvent::EffectRecorded(EffectEvent::Planned {
+                id: id.clone(),
+                target: EffectTarget::Capability(invocation.clone()),
+                retry_policy,
+            }),
+            SessionEvent::EffectRecorded(EffectEvent::Started { id: id.clone() }),
+        ];
+        self.commit_checkpointed(events, sink)?;
+        sink.emit(CodingAgentEvent::CapabilityStarted(invocation.clone()));
+        let outcome = self.tools.execute_capability(invocation);
+        let error = outcome.error_code();
+        let terminal = if outcome.is_error() {
+            EffectEvent::Failed {
+                id: id.clone(),
+                error: outcome.content().to_owned(),
+            }
+        } else {
+            EffectEvent::Completed {
+                id: id.clone(),
+                outcome: EffectOutcome::Capability(outcome.clone()),
+            }
+        };
+        let result = self.surface.encode_result(binding_index, outcome);
+        let is_error = self.record_presented_result(
+            call,
+            result,
+            vec![SessionEvent::EffectRecorded(terminal)],
+            Some(id),
+            sink,
+        )?;
+        sink.emit(CodingAgentEvent::CapabilityFinished { error });
+        Ok(is_error)
+    }
+
+    pub(super) fn record_presented_result(
+        &mut self,
+        call: &ToolCall,
+        result: ModelVisibleResult,
+        mut events: Vec<SessionEvent>,
+        effect_id: Option<EffectId>,
+        sink: &mut dyn CodingAgentEventSink,
+    ) -> Result<bool, CodingAgentError> {
+        let is_error = result.is_error();
+        let result =
+            ToolResultMessage::new(call.id(), call.name(), result.into_content(), is_error);
+        events.push(SessionEvent::MessageAppended(
+            ConversationMessage::ToolResult(result),
+        ));
+        match effect_id {
+            Some(effect_id) => self.commit_effect_outcome(events, effect_id, sink)?,
+            None => self.session.record_batch(events)?,
+        }
+        Ok(is_error)
     }
 
     pub(super) fn observe_knowledge(&mut self) -> Result<Observation, CodingAgentError> {

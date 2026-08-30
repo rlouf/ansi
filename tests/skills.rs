@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use ansi::Harness;
 use ansi::provider::conversation::{AssistantMessage, ConversationMessage, ToolCall};
@@ -10,6 +11,7 @@ use ansi::provider::model::{
 };
 use ansi::runtime::agent::{CodingStepOutcome, PromptPreview};
 use ansi::runtime::context::Prompt;
+use ansi::runtime::session::SessionEvent;
 use ansi::skill::{SkillDiscoveryPolicy, SkillSelector, discover_skills, read_skill_resource};
 use ansi::surface::profile::ModelProfile;
 use ansi::world::filesystem::FilesystemProvider;
@@ -32,7 +34,7 @@ impl RecordingModel {
 impl ConversationModel for RecordingModel {
     fn prepare_request(
         &self,
-        prompt: &Prompt,
+        prompt: Arc<Prompt>,
         mode: ModelRequestMode,
     ) -> Result<ModelRequest, ModelError> {
         let metadata =
@@ -43,7 +45,7 @@ impl ConversationModel for RecordingModel {
             "tools": prompt.tools(),
             "mode": mode,
         });
-        Ok(ModelRequest::new(metadata, mode, prompt.clone(), payload))
+        Ok(ModelRequest::new(metadata, mode, prompt, payload))
     }
 
     fn generate<'a>(
@@ -63,6 +65,7 @@ impl ConversationModel for RecordingModel {
                 message,
                 usage: None,
                 timing: None,
+                provider_response: None,
             })
         })
     }
@@ -369,6 +372,65 @@ fn resource_reads_are_contained_and_protected_in_later_requests() {
     assert!(read_skill_resource(&manifest, Path::new("../outside.md")).is_err());
 }
 
+#[test]
+fn repeated_resource_reads_replace_current_projection_without_reordering_it() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let skills = temporary.path().join("skills");
+    write_skill(&skills);
+    fs::write(skills.join("review/references/other.md"), "OTHER\n").expect("other resource");
+    let session = harness(&skills)
+        .session_with_skills(temporary.path(), None, SkillSelector::All, Vec::new())
+        .expect("session");
+    let resource_call = |id: &str, path: &str| {
+        AssistantMessage::new(
+            "read",
+            vec![call(
+                id,
+                "read_skill_resource",
+                serde_json::json!({"skill": "review", "path": path}),
+            )],
+        )
+    };
+    let outputs = vec![
+        AssistantMessage::new(
+            "activate",
+            vec![call(
+                "activate",
+                "activate_skill",
+                serde_json::json!({"name": "review"}),
+            )],
+        ),
+        resource_call("guide-1", "references/guide.md"),
+        resource_call("other", "references/other.md"),
+        resource_call("guide-2", "references/guide.md"),
+        AssistantMessage::text("done"),
+    ];
+    let mut agent = session
+        .into_agent(RecordingModel::new(outputs), "inspect")
+        .expect("agent");
+
+    agent.step().expect("activation");
+    agent.step().expect("first guide read");
+    agent.step().expect("other read");
+    fs::write(
+        skills.join("review/references/guide.md"),
+        "UPDATED RESOURCE\n",
+    )
+    .expect("updated resource");
+    agent.step().expect("second guide read");
+
+    let reads = agent.skill_resource_reads();
+    assert_eq!(reads.len(), 2);
+    assert_eq!(reads[0].path, Path::new("references/guide.md"));
+    assert_eq!(reads[0].contents, "UPDATED RESOURCE\n");
+    assert_eq!(reads[1].path, Path::new("references/other.md"));
+    assert_eq!(reads[0].manifest_digest, agent.active_skills()[0].digest);
+    agent.step().expect("terminal response");
+    let prompt = agent.model().requests.last().unwrap().prompt();
+    assert!(appears_once(prompt.system_prompt(), "UPDATED RESOURCE"));
+    assert!(!prompt.system_prompt().contains("RESOURCE CONTENT"));
+}
+
 #[cfg(unix)]
 #[test]
 fn resource_symlink_cannot_escape_the_skill_root() {
@@ -428,6 +490,44 @@ fn replay_keeps_the_activated_manifest_after_disk_changes() {
             .contains("SECRET REVIEW BODY")
     );
     assert!(!preview.prompt().system_prompt().contains("NEW BODY"));
+}
+
+#[test]
+fn prompt_excludes_resources_read_under_a_different_manifest() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let skills = temporary.path().join("skills");
+    write_skill(&skills);
+    let original = discover_skills(
+        temporary.path(),
+        &SkillDiscoveryPolicy::explicit(vec![skills.clone()]),
+        &SkillSelector::All,
+    )
+    .expect("original catalog");
+    let stale = read_skill_resource(&original.effective[0], Path::new("references/guide.md"))
+        .expect("original resource");
+    fs::write(
+        skills.join("review/SKILL.md"),
+        "---\nname: review\ndescription: Changed\n---\nNEW BODY\n",
+    )
+    .expect("changed manifest");
+    let session = harness(&skills)
+        .session_with_skills(temporary.path(), None, SkillSelector::All, Vec::new())
+        .expect("session");
+    let mut agent =
+        session.into_interactive_agent(RecordingModel::new(vec![AssistantMessage::text("done")]));
+    agent.submit_user("$review inspect").expect("submission");
+    agent
+        .apply_session_events(&[SessionEvent::SkillResourceRead(stale)])
+        .expect("stale resource fact");
+
+    let preview = agent.preview_prompt().expect("preview");
+    assert!(preview.prompt().system_prompt().contains("NEW BODY"));
+    assert!(
+        !preview
+            .prompt()
+            .system_prompt()
+            .contains("RESOURCE CONTENT")
+    );
 }
 
 #[test]

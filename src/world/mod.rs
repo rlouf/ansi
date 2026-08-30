@@ -50,7 +50,27 @@ pub trait World: Send {
         &mut self,
         action: Action,
         cancellation: &CancellationToken,
-    ) -> Result<Observation, WorldError>;
+    ) -> Result<WorldExecution, WorldError>;
+}
+
+/// Reports a known primary action outcome and its post-action refresh status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorldExecution {
+    /// Stores the typed terminal outcome of the action.
+    pub primary: Observation,
+    /// Distinguishes unnecessary refreshes from observed and failed refreshes.
+    pub refresh: WorkspaceRefresh,
+}
+
+/// Reports whether authoritative ambient state was required and obtained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceRefresh {
+    /// The primary operation cannot have changed ambient workspace state.
+    NotRequired,
+    /// The world observed authoritative ambient state after the primary outcome.
+    Observed(WorkspaceObserved),
+    /// The primary outcome is known but authoritative refresh was unavailable.
+    Failed(WorldError),
 }
 
 /// Fatal inability to observe or interact with the world at all.

@@ -1,7 +1,8 @@
 use crate::interpreter::{
-    CommandOutputInspection, ContextInspection, InterpreterInspection, InterpreterSessionSummary,
-    SkillInspection, TurnInspection, TurnSummary,
+    CommandOutputInspection, InterpreterInspection, InterpreterSessionSummary, SkillInspection,
+    TurnInspection, TurnSummary,
 };
+use crate::runtime::agent::PromptPreview;
 use crate::runtime::trajectory::ModelAttempt;
 use crate::session::output::RecordedOutput;
 use crate::skill::{SkillDiagnosticSeverity, SkillScope};
@@ -84,17 +85,18 @@ fn render_command_output(output: &CommandOutputInspection) -> String {
     rendered
 }
 
-fn render_context(context: &ContextInspection) -> String {
-    let messages = pretty_json(&context.messages);
-    let tools = pretty_json(&context.tools);
+fn render_context(context: &PromptPreview) -> String {
+    let prompt = context.prompt();
+    let messages = pretty_json(prompt.conversation().messages());
+    let tools = pretty_json(prompt.tools());
     format!(
         "next model request prefix (before the next user input)\n\nschema mode: {:?}\nestimated input tokens: ~{}\n\nsystem prompt:\n{}\n\nmessages:\n{}\n\ntool definitions:\n{}\n\naction domain:\n{:#?}",
-        context.schema_mode,
-        context.estimated_input_tokens,
-        context.system_prompt,
+        context.schema_mode(),
+        context.estimated_input_tokens(),
+        prompt.system_prompt(),
         messages,
         tools,
-        context.action_domain,
+        context.action_domain(),
     )
 }
 

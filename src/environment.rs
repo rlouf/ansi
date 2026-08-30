@@ -269,8 +269,12 @@ mod tests {
         make_executable(&installed.path().join("jq"));
         make_executable(&installed.path().join("rg"));
         let search_path = env::join_paths([workspace.path(), installed.path()]).expect("PATH");
+        let workspace = workspace
+            .path()
+            .canonicalize()
+            .expect("canonical workspace");
 
-        let environment = ExecutionEnvironment::discover_on_path(workspace.path(), &search_path);
+        let environment = ExecutionEnvironment::discover_on_path(&workspace, &search_path);
         let commands = environment
             .cli_tools()
             .iter()
@@ -280,7 +284,11 @@ mod tests {
         assert_eq!(commands, ["rg", "jq"]);
         assert_eq!(
             environment.cli_tools()[0].executable(),
-            installed.path().join("rg")
+            installed
+                .path()
+                .join("rg")
+                .canonicalize()
+                .expect("canonical installed rg")
         );
     }
 

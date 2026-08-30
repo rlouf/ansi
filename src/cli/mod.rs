@@ -38,9 +38,9 @@ use serde_json::{Value, json};
 
 use crate::interpreter::projection::session_command_observations;
 use crate::interpreter::{
-    ActivityKind, CommandOutcome, Interpreter, InterpreterActivity, InterpreterBackend,
-    InterpreterError, InterpreterEvent, InterpreterInspection, InterpreterOutcome,
-    InterpreterRequest, RecordedOutput, StepBudget,
+    ActivityKind, CommandOutcome, Interpreter, InterpreterActivity, InterpreterError,
+    InterpreterEvent, InterpreterInspection, InterpreterOutcome, InterpreterRequest,
+    RecordedOutput, StepBudget,
 };
 use crate::provider::codex::{ChatGptCodexConfig, ChatGptCodexModel, CodexAuthError};
 use crate::provider::model::{

@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::provider::model::ConversationModel;
 use crate::runtime::agent::{AgentEnvironment, CodingAgent};
-use crate::runtime::session::SessionEvent;
+use crate::runtime::session::{RuntimeCheckpoint, SessionEvent};
 use crate::session::SessionError;
 use crate::session::output::RecordedOutput;
 use crate::session::transcript::{SessionInput, SessionTranscript, TranscriptEventId};
@@ -47,6 +47,7 @@ where
     store: Option<ContentSessionStore>,
     pending_store: Option<PathBuf>,
     pending_name: Option<String>,
+    reserved_event: Option<TranscriptEventId>,
 }
 
 impl<M, T> SessionCoordinator<M, T>
@@ -61,6 +62,7 @@ where
             store: None,
             pending_store: None,
             pending_name: None,
+            reserved_event: None,
         }
     }
 
@@ -80,6 +82,7 @@ where
         self.store = None;
         self.pending_store = Some(path);
         self.pending_name = name;
+        self.reserved_event = None;
     }
 
     pub(super) fn open_store(
@@ -111,17 +114,35 @@ where
                 ContentSessionStore::open_named(&path, agent.workspace_root(), &session)?
             }
         };
+        let recovered = store.recover_abandoned_write(&transcript.active_branch)?;
         if transcript.active_head().is_some() {
             restore_persisted_agent(agent, &store, transcript.active_head())?;
         }
         transcript.clear_catalog_agent_events();
-        let cursor = agent.session_event_cursor();
-        let checkpoints = store.checkpoints(&transcript.active_branch)?;
-        agent.apply_session_events(&checkpoints)?;
-        agent.recover_interrupted_effects();
-        let recovered = agent.session_events_since(cursor)?;
-        if !recovered.is_empty() {
-            transcript.append(SessionInput::Recovery, Vec::new(), recovered, None);
+        if let Some(recovered) = recovered {
+            if recovered.session != transcript.active_branch {
+                return Err(session_error(
+                    "recovered session does not match the selected branch",
+                ));
+            }
+            let cursor = agent.session_event_cursor();
+            if recovered.base_cursor != cursor {
+                return Err(session_error(
+                    "runtime checkpoint cursor does not match the persisted session",
+                ));
+            }
+            agent.apply_session_events(&recovered.events)?;
+            agent.recover_interrupted_turn()?;
+            let events = agent.session_events_since(cursor)?;
+            transcript.append_reserved(
+                recovered.event_id,
+                recovered.input,
+                vec![RecordedOutput::Status(
+                    "recovered an interrupted session operation".to_owned(),
+                )],
+                events,
+                recovered.turn,
+            );
             store.persist(&transcript)?;
             transcript.commit_pending();
             agent.release_session_events(agent.session_event_cursor())?;
@@ -130,6 +151,7 @@ where
         self.store = Some(store);
         self.pending_store = None;
         self.pending_name = None;
+        self.reserved_event = None;
         Ok(())
     }
 
@@ -160,11 +182,53 @@ where
         Ok(())
     }
 
-    pub(super) fn checkpoint(&mut self, event: &SessionEvent) -> Result<(), InterpreterError> {
+    pub(super) fn checkpoint(
+        &mut self,
+        checkpoint: &RuntimeCheckpoint,
+    ) -> Result<(), InterpreterError> {
         let Some(store) = self.store.as_mut() else {
             return Ok(());
         };
-        Ok(store.checkpoint(&self.transcript.active_branch, event)?)
+        Ok(store.checkpoint(&self.transcript.active_branch, checkpoint)?)
+    }
+
+    pub(super) fn begin_write(
+        &mut self,
+        agent: &CodingAgent<M, T>,
+        input: &SessionInput,
+        recording: SessionRecording,
+    ) -> Result<(), InterpreterError> {
+        self.attach_pending(agent)?;
+        let turn = match recording {
+            SessionRecording::Numbered => Some(self.transcript.next_turn()),
+            SessionRecording::Transient => None,
+        };
+        let Some(store) = self.store.as_mut() else {
+            return Ok(());
+        };
+        let reservation =
+            store.begin_write(&self.transcript.active_branch, Some(input.clone()), turn)?;
+        self.transcript.persisted_event_count = reservation.event_high_water;
+        let Some(event) = reservation.event else {
+            return Err(session_error(
+                "recorded session write did not reserve a transcript event",
+            ));
+        };
+        self.reserved_event = Some(event);
+        Ok(())
+    }
+
+    pub(super) fn checkpoint_current(
+        &mut self,
+        agent: &CodingAgent<M, T>,
+    ) -> Result<(), InterpreterError> {
+        let events = agent.session_events().to_vec();
+        let base_cursor = agent
+            .session_event_cursor()
+            .checked_sub(events.len())
+            .ok_or_else(|| session_error("session journal base cursor is invalid"))?;
+        let checkpoint = RuntimeCheckpoint::new(base_cursor, events);
+        self.checkpoint(&checkpoint)
     }
 
     pub(super) fn record(
@@ -181,7 +245,15 @@ where
             SessionRecording::Transient => None,
         };
         let events = agent.session_events_since(cursor)?;
-        self.transcript.append(input, output, events, turn);
+        match self.reserved_event.take() {
+            Some(event) => {
+                self.transcript
+                    .append_reserved(event, input, output, events, turn);
+            }
+            None => {
+                self.transcript.append(input, output, events, turn);
+            }
+        }
         self.persist_and_release(agent)
     }
 
@@ -194,6 +266,10 @@ where
             return Ok(None);
         };
         let name = self.next_fork_name(number);
+        if let Some(store) = self.store.as_mut() {
+            let reservation = store.begin_write(&name, None, None)?;
+            self.transcript.persisted_event_count = reservation.event_high_water;
+        }
         let mut replacement = self.new_agent()?;
         self.restore_agent(&mut replacement, Some(head))?;
         *agent = replacement;
@@ -220,6 +296,10 @@ where
         };
         if session == self.transcript.active_branch {
             return Ok(SessionSwitch::Unchanged(self.display_name().to_owned()));
+        }
+        if let Some(store) = self.store.as_mut() {
+            let reservation = store.begin_write(&session, None, None)?;
+            self.transcript.persisted_event_count = reservation.event_high_water;
         }
         self.load_branch_transcript(session.clone())?;
         let Some(head) = self.transcript.branches.get(&session).copied() else {
@@ -419,11 +499,12 @@ where
     M: ConversationModel,
     T: AgentEnvironment,
 {
+    store.validate_projection_lineage(head)?;
     agent.release_session_events(agent.session_event_cursor())?;
-    for events in store.load_lineage_events(head)? {
-        agent.apply_persisted_session_events(&events)?;
-    }
-    Ok(())
+    store.replay_projection_lineage(head, |facts| {
+        agent.apply_persisted_projection_facts(facts)?;
+        Ok(())
+    })
 }
 
 fn fresh_session_name() -> String {

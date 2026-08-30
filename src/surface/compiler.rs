@@ -163,9 +163,9 @@ impl ToolSurfaceCompiler for StaticSchemaCompiler {
 
 /// Knowledge-derived dynamic-domain compiler.
 ///
-/// It removes unavailable built-ins and specializes path-bearing schemas to
-/// the files legal for the exact turn. Executor-side authorization remains the
-/// final authority if a provider does not enforce the narrowed schema.
+/// It specializes path-bearing schemas to the files legal for the exact turn.
+/// Executor-side authorization remains the final authority if a provider does
+/// not enforce the narrowed schema.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DynamicSchemaCompiler;
 
@@ -203,14 +203,9 @@ impl ToolSurfaceCompiler for DynamicSchemaCompiler {
             let compiled = match target {
                 Some(FS_READ) => specialize_required_path(definition, &readable)?,
                 Some(FS_EDIT) => specialize_required_path(definition, &editable)?,
-                Some(FS_WRITE) if !domain.create_available() => {
-                    specialize_required_path(definition, &editable)?
+                Some(FS_WRITE | FS_GLOB | FS_SEARCH | PROCESS_BASH) | None => {
+                    Some(definition.clone())
                 }
-                Some(FS_WRITE) => Some(definition.clone()),
-                Some(FS_GLOB) if !domain.glob_available() => None,
-                Some(FS_SEARCH) if !domain.search_available() => None,
-                Some(PROCESS_BASH) if !domain.bash_available() => None,
-                Some(FS_GLOB | FS_SEARCH | PROCESS_BASH) | None => Some(definition.clone()),
                 Some(_custom) => Some(definition.clone()),
             };
             if let Some(compiled) = compiled {

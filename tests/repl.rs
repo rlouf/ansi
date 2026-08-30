@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use ansi::interpreter::InterpreterCommand;
 use ansi::runtime::agent::UserShellInvocation;
 use ansi::ui::line::{
     ActivityKind, CommandOutcome, CommandResult, InterruptContext, MagicCommand, MagicCommandName,
@@ -39,27 +40,54 @@ fn parses_text_shell_and_magic_commands() {
             "/help request",
             MagicCommand::Help(Some(MagicCommandName::Request)),
         ),
-        ("/history", MagicCommand::History),
-        ("/show 12", MagicCommand::Show(12)),
-        ("/output 12", MagicCommand::Output(12)),
-        ("/fork 12", MagicCommand::Fork(12)),
-        ("/sessions", MagicCommand::Sessions),
+        (
+            "/history",
+            MagicCommand::Interpreter(InterpreterCommand::History),
+        ),
+        (
+            "/show 12",
+            MagicCommand::Interpreter(InterpreterCommand::Show(12)),
+        ),
+        (
+            "/output 12",
+            MagicCommand::Interpreter(InterpreterCommand::Output(12)),
+        ),
+        (
+            "/fork 12",
+            MagicCommand::Interpreter(InterpreterCommand::Fork(12)),
+        ),
+        (
+            "/sessions",
+            MagicCommand::Interpreter(InterpreterCommand::Sessions),
+        ),
         (
             "/switch experiment",
-            MagicCommand::Switch("experiment".into()),
+            MagicCommand::Interpreter(InterpreterCommand::Switch("experiment".into())),
         ),
-        ("/context", MagicCommand::Context),
-        ("/skills", MagicCommand::Skills),
-        ("/request", MagicCommand::Request(None)),
-        ("/request 4", MagicCommand::Request(Some(4))),
+        (
+            "/context",
+            MagicCommand::Interpreter(InterpreterCommand::Context),
+        ),
+        (
+            "/skills",
+            MagicCommand::Interpreter(InterpreterCommand::Skills),
+        ),
+        (
+            "/request",
+            MagicCommand::Interpreter(InterpreterCommand::Request(None)),
+        ),
+        (
+            "/request 4",
+            MagicCommand::Interpreter(InterpreterCommand::Request(Some(4))),
+        ),
         (
             "/request diff 2 4",
-            MagicCommand::RequestDiff {
+            MagicCommand::Interpreter(InterpreterCommand::RequestDiff {
                 before: 2,
                 after: 4,
-            },
+            }),
         ),
-        ("/diff", MagicCommand::Diff),
+        ("/diff", MagicCommand::Interpreter(InterpreterCommand::Diff)),
         ("/quit", MagicCommand::Quit),
     ];
     for (input, expected) in cases {

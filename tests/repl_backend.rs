@@ -7,16 +7,17 @@ use std::time::Duration;
 
 use ansi::Harness;
 use ansi::interpreter::{
-    Interpreter, InterpreterBackend, InterpreterCommand, InterpreterInspection, InterpreterOutcome,
-    InterpreterRequest, RecordedOutput, StepBudget,
+    Interpreter, InterpreterCommand, InterpreterInspection, InterpreterOutcome, InterpreterRequest,
+    RecordedOutput, StepBudget,
 };
 use ansi::provider::conversation::{AssistantMessage, ConversationMessage, ToolCall};
 use ansi::provider::model::{
     CancellationToken, ConversationModel, ModelError, ModelEvent, ModelEventSink, ModelGeneration,
-    ModelOutput, ModelRequest, ModelRequestMode,
+    ModelOutput, ModelRequest, ModelRequestMetadata, ModelRequestMode, ProviderResponseArtifact,
 };
 use ansi::runtime::agent::{AgentState, UserShellInvocation};
 use ansi::runtime::context::{Prompt, PromptTransform};
+use ansi::semantic::observation::CommandTermination;
 use ansi::ui::line::{ActivityKind, CommandOutcome, ReplActivity, ReplOutput, UserShellCommand};
 use base64::Engine as _;
 use rusqlite::Connection;
@@ -37,6 +38,7 @@ impl ScriptedModel {
                 message,
                 usage: None,
                 timing: None,
+                provider_response: None,
             });
         }
         Self {
@@ -67,6 +69,15 @@ impl ScriptedModel {
         model
     }
 
+    fn with_provider_response(
+        message: AssistantMessage,
+        provider_response: ProviderResponseArtifact,
+    ) -> Self {
+        let mut model = Self::new(vec![message]);
+        model.output.front_mut().unwrap().provider_response = Some(provider_response);
+        model
+    }
+
     fn delayed(message: AssistantMessage, delay: Duration) -> Self {
         let mut model = Self::new(vec![message]);
         model.delay = delay;
@@ -87,6 +98,22 @@ impl ScriptedModel {
 }
 
 impl ConversationModel for ScriptedModel {
+    fn prepare_request(
+        &self,
+        prompt: Arc<Prompt>,
+        mode: ModelRequestMode,
+    ) -> Result<ModelRequest, ModelError> {
+        let metadata =
+            ModelRequestMetadata::new("scripted", "test", serde_json::json!({"mode": mode}));
+        let payload = serde_json::json!({
+            "system_prompt": prompt.system_prompt(),
+            "conversation": prompt.conversation(),
+            "tools": prompt.tools(),
+            "mode": mode,
+        });
+        Ok(ModelRequest::new(metadata, mode, prompt, payload))
+    }
+
     fn generate<'a>(
         &'a mut self,
         request: &'a ModelRequest,
@@ -117,7 +144,7 @@ struct RejectingRequestModel;
 impl ConversationModel for RejectingRequestModel {
     fn prepare_request(
         &self,
-        _prompt: &Prompt,
+        _prompt: Arc<Prompt>,
         _mode: ModelRequestMode,
     ) -> Result<ModelRequest, ModelError> {
         Err(ModelError::InvalidResponse {
@@ -603,7 +630,10 @@ fn failed_output_is_compact_but_remains_available_for_inspection() {
     assert!(command_output.stdout.contains("out1"));
     assert!(command_output.stderr.contains("err1"));
     assert_eq!(command_output.command, command);
-    assert_eq!(command_output.exit_code, Some(2));
+    assert_eq!(
+        command_output.termination,
+        CommandTermination::Exited { code: 2 }
+    );
 }
 
 #[test]
@@ -753,15 +783,25 @@ fn context_renders_the_next_prompt() {
     else {
         panic!("the next prompt should remain structured inspection data");
     };
-    assert_eq!(context.system_prompt, prompt.system_prompt());
-    assert_eq!(context.messages, prompt.conversation().messages());
-    assert_eq!(context.tools, prompt.tools());
-    assert_eq!(&context.action_domain, preview.action_domain());
-    assert_eq!(context.schema_mode, preview.schema_mode());
+    assert_eq!(context.prompt().system_prompt(), prompt.system_prompt());
     assert_eq!(
-        context.estimated_input_tokens,
+        context.prompt().conversation().messages(),
+        prompt.conversation().messages()
+    );
+    assert_eq!(context.prompt().tools(), prompt.tools());
+    assert_eq!(context.action_domain(), preview.action_domain());
+    assert_eq!(context.schema_mode(), preview.schema_mode());
+    assert_eq!(
+        context.estimated_input_tokens(),
         preview.estimated_input_tokens()
     );
+    let serialized = serde_json::to_value(InterpreterInspection::Context(context.clone())).unwrap();
+    assert_eq!(serialized["data"]["system_prompt"], prompt.system_prompt());
+    assert_eq!(serialized["data"]["messages"], serde_json::json!([]));
+    assert!(serialized["data"].get("prompt").is_none());
+    assert!(serialized["data"].get("conversation").is_none());
+    let round_trip: InterpreterInspection = serde_json::from_value(serialized).unwrap();
+    assert_eq!(round_trip, InterpreterInspection::Context(context.clone()));
     assert!(!prompt.system_prompt().is_empty());
     assert!(prompt.conversation().messages().is_empty());
     assert!(!prompt.tools().is_empty());
@@ -1319,19 +1359,23 @@ fn sqlite_session_store_records_the_request_attempt_response_graph() {
     let journal_events = object_kind_count(&connection, "ansi.agent_session_event");
     let session_events = connection
         .query_row(
-            "SELECT COUNT(*) FROM objects WHERE kind = 'ansi.session_event' AND schema = 'ansi.session_event.v1'",
+            "SELECT COUNT(*) FROM objects WHERE kind = 'ansi.session_event' AND schema = 'ansi.session_event.v2'",
             [],
             |row| row.get::<_, i64>(0),
         )
         .unwrap();
-    let responses = connection
+    let acceptances = connection
         .query_row(
-            "SELECT COUNT(*) FROM derivations WHERE producer = 'ModelResponse:v1'",
+            "SELECT COUNT(*) FROM derivations WHERE producer = 'AssistantAcceptance:v1'",
             [],
             |row| row.get::<_, i64>(0),
         )
         .unwrap();
     assert_eq!(domains, 1);
+    assert_eq!(
+        object_schema_count(&connection, "ansi.action_domain", "ansi.action_domain.v2"),
+        1
+    );
     assert_eq!(tools, expected_tools);
     assert_eq!(requests, 2);
     assert_eq!(
@@ -1340,7 +1384,7 @@ fn sqlite_session_store_records_the_request_attempt_response_graph() {
     );
     assert_eq!(attempts, 2);
     assert_eq!(
-        object_schema_count(&connection, "ansi.model_attempt", "ansi.model_attempt.v2"),
+        object_schema_count(&connection, "ansi.model_attempt", "ansi.model_attempt.v3"),
         2
     );
     assert_eq!(
@@ -1376,16 +1420,40 @@ fn sqlite_session_store_records_the_request_attempt_response_graph() {
         object_links_to_kind_count(&connection, "ansi.model_attempt", "ansi.action_domain"),
         2
     );
-    assert_eq!(responses, 2);
-    assert_eq!(derivation_input_count(&connection, "ModelResponse:v1"), 2);
+    assert_eq!(object_kind_count(&connection, "ansi.model_output"), 2);
     assert_eq!(
-        derivation_inputs_from_kind_count(&connection, "ModelResponse:v1", "ansi.model_attempt"),
+        object_schema_count(&connection, "ansi.model_output", "ansi.model_output.v1"),
+        2
+    );
+    assert_eq!(acceptances, 2);
+    assert_eq!(
+        derivation_input_count(&connection, "ProviderGeneration:v1"),
+        2
+    );
+    assert_eq!(
+        derivation_inputs_from_kind_count(
+            &connection,
+            "ProviderGeneration:v1",
+            "ansi.model_attempt"
+        ),
+        2
+    );
+    assert_eq!(
+        derivation_outputs_of_kind_count(&connection, "ProviderGeneration:v1", "ansi.model_output"),
+        2
+    );
+    assert_eq!(
+        derivation_inputs_from_kind_count(
+            &connection,
+            "AssistantAcceptance:v1",
+            "ansi.model_output"
+        ),
         2
     );
     assert_eq!(
         derivation_outputs_of_kind_count(
             &connection,
-            "ModelResponse:v1",
+            "AssistantAcceptance:v1",
             "ansi.conversation_message"
         ),
         2
@@ -1462,6 +1530,68 @@ fn sqlite_session_store_records_the_request_attempt_response_graph() {
         let actual = inspected_request(&mut resumed, turn);
         assert_eq!(&actual, expected);
     }
+}
+
+#[test]
+fn sqlite_session_store_links_exact_provider_outputs_and_response_documents() {
+    let root = TempDir::new().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let store = root.path().join("state/sessions.sqlite");
+    let artifact = ProviderResponseArtifact::new(
+        "scripted",
+        serde_json::json!({"id": "response-1", "answer": "exact"}),
+        Some("request-1".to_owned()),
+    );
+    let initial = agent(
+        &workspace,
+        ScriptedModel::with_provider_response(AssistantMessage::text("exact"), artifact),
+    );
+    let mut backend = Interpreter::new(initial, StepBudget::Unlimited)
+        .with_session_store(&store)
+        .unwrap();
+    backend
+        .submit(
+            InterpreterRequest::Text("preserve it".to_owned()),
+            &mut |_event| {},
+        )
+        .unwrap();
+    drop(backend);
+
+    let connection = Connection::open(&store).unwrap();
+    assert_eq!(object_kind_count(&connection, "ansi.model_output"), 1);
+    assert_eq!(object_kind_count(&connection, "ansi.provider_response"), 1);
+    assert_eq!(
+        object_links_to_kind_count(&connection, "ansi.model_output", "ansi.model_attempt"),
+        1
+    );
+    assert_eq!(
+        object_links_to_kind_count(&connection, "ansi.model_output", "ansi.provider_response"),
+        1
+    );
+    let provider_responses = object_manifests(&connection, "ansi.provider_response");
+    let [(provider_response, links)] = provider_responses.as_slice() else {
+        panic!("one provider response should be stored");
+    };
+    assert!(links.is_empty());
+    assert_eq!(
+        provider_response
+            .get("provider")
+            .and_then(serde_json::Value::as_str),
+        Some("scripted")
+    );
+    assert_eq!(
+        provider_response
+            .get("request_id")
+            .and_then(serde_json::Value::as_str),
+        Some("request-1")
+    );
+    drop(connection);
+
+    let resumed = agent(&workspace, ScriptedModel::new(Vec::new()));
+    Interpreter::new(resumed, StepBudget::Unlimited)
+        .with_session_store(&store)
+        .unwrap();
 }
 
 #[test]
@@ -1659,7 +1789,7 @@ fn sqlite_session_store_records_attempt_failure_derivations() {
     assert_eq!(object_kind_count(&connection, "ansi.model_attempt"), 3);
     assert_eq!(object_kind_count(&connection, "ansi.model_failure"), 3);
     assert_eq!(
-        object_schema_count(&connection, "ansi.model_attempt", "ansi.model_attempt.v2"),
+        object_schema_count(&connection, "ansi.model_attempt", "ansi.model_attempt.v3"),
         3
     );
     assert_eq!(object_link_count(&connection, "ansi.model_attempt"), 6);
@@ -1683,7 +1813,7 @@ fn sqlite_session_store_records_attempt_failure_derivations() {
     );
     assert_eq!(attempts_with_exactly_one_model_outcome(&connection), 3);
     assert_eq!(
-        derivation_producer_count(&connection, "ModelResponse:v1"),
+        derivation_producer_count(&connection, "AssistantAcceptance:v1"),
         0
     );
     assert_eq!(object_kind_count(&connection, "ansi.model_invocation"), 0);
@@ -1762,7 +1892,7 @@ fn sqlite_session_store_rejects_the_previous_format() {
     assert!(
         error
             .to_string()
-            .contains("unsupported SQLite session-store version 4; expected 5")
+            .contains("unsupported SQLite session-store version 4; expected 6")
     );
 }
 
@@ -1800,9 +1930,9 @@ fn sqlite_session_store_records_exact_action_provenance() {
     let connection = Connection::open(store).unwrap();
     assert_exact_derivation_edges(
         &connection,
-        "ModelResponse:v1",
+        "AssistantAcceptance:v1",
         "ansi.conversation_message",
-        "ansi.model_attempt",
+        "ansi.model_output",
         2,
     );
     assert_exact_derivation_edges(
@@ -1901,10 +2031,9 @@ fn stale_session_writer_cannot_advance_a_branch() {
         &workspace,
         ScriptedModel::new(vec![AssistantMessage::text("first")]),
     );
-    let second = agent(
-        &workspace,
-        ScriptedModel::new(vec![AssistantMessage::text("second")]),
-    );
+    let (second_model, second_requests) =
+        ScriptedModel::capturing(vec![AssistantMessage::text("second")]);
+    let second = agent(&workspace, second_model);
     let mut first = Interpreter::new(first, StepBudget::Unlimited)
         .with_session_store(&store)
         .unwrap();
@@ -1914,27 +2043,19 @@ fn stale_session_writer_cannot_advance_a_branch() {
     first
         .submit(InterpreterRequest::Text("one".to_owned()), &mut |_event| {})
         .unwrap();
+    let second_cursor = second.agent().session_event_cursor();
     let error = second
         .submit(InterpreterRequest::Text("two".to_owned()), &mut |_event| {})
         .unwrap_err();
     assert!(error.to_string().contains("moved concurrently"));
-    assert!(!second.agent().session_events().is_empty());
-    let mut output = Vec::new();
-    second
-        .submit(
-            InterpreterRequest::Command(InterpreterCommand::Request(Some(1))),
-            &mut |event| output.push(event),
-        )
-        .unwrap();
-    let [ReplOutput::Inspection(InterpreterInspection::Request(request))] = output.as_slice()
-    else {
-        panic!("the unpersisted failed turn should retain its request");
-    };
-    let ConversationMessage::User(prompt) = &request.request.prompt().conversation().messages()[0]
-    else {
-        panic!("the failed request should retain its user prompt");
-    };
-    assert_eq!(prompt.content(), "two");
+    assert!(
+        second
+            .agent()
+            .session_events_since(second_cursor)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(second_requests.lock().unwrap().is_empty());
     drop(first);
     drop(second);
 
@@ -1950,7 +2071,7 @@ fn stale_session_writer_cannot_advance_a_branch() {
 }
 
 #[test]
-fn concurrent_workspace_writers_are_detected_inside_the_persist_transaction() {
+fn distinct_session_writers_reserve_independent_event_ids_before_dispatch() {
     let root = TempDir::new().unwrap();
     let workspace = root.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
@@ -1976,14 +2097,12 @@ fn concurrent_workspace_writers_are_detected_inside_the_persist_transaction() {
         .submit(InterpreterRequest::Text("two".to_owned()), &mut |_event| {})
         .unwrap();
 
-    let error = first
+    first
         .submit(
             InterpreterRequest::Text("three".to_owned()),
             &mut |_event| {},
         )
-        .unwrap_err();
-
-    assert!(error.to_string().contains("moved concurrently"), "{error}");
+        .unwrap();
     drop(first);
     drop(second);
     let connection = Connection::open(store).unwrap();
@@ -1994,7 +2113,7 @@ fn concurrent_workspace_writers_are_detected_inside_the_persist_transaction() {
             |row| row.get::<_, i64>(0),
         )
         .unwrap();
-    assert_eq!(events, 2);
+    assert_eq!(events, 3);
 }
 
 #[test]
@@ -2182,7 +2301,7 @@ fn attempts_with_exactly_one_model_outcome(connection: &Connection) -> i64 {
                  JOIN derivation_inputs
                    ON derivation_inputs.derivation_id = derivations.id
                  JOIN objects ON objects.id = derivation_inputs.input_id
-                 WHERE derivations.producer IN ('ModelResponse:v1', 'ModelFailure:v1')
+                 WHERE derivations.producer IN ('ProviderGeneration:v1', 'ModelFailure:v1')
                    AND objects.kind = 'ansi.model_attempt'
                  GROUP BY derivation_inputs.input_id
                  HAVING COUNT(*) = 1

@@ -138,16 +138,78 @@ pub enum UserActionTrace {
 /// Describes the exact provider-neutral prompt for the next model turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptPreview {
-    pub(super) prompt: Prompt,
+    pub(super) prompt: Arc<Prompt>,
     pub(super) action_domain: ActionDomain,
     pub(super) schema_mode: SchemaConstraintMode,
-    pub(super) estimated_input_tokens: usize,
+}
+
+impl Serialize for PromptPreview {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct WirePromptPreview<'a> {
+            system_prompt: &'a str,
+            messages: &'a [ConversationMessage],
+            tools: &'a [ModelToolDefinition],
+            action_domain: &'a ActionDomain,
+            schema_mode: SchemaConstraintMode,
+            estimated_input_tokens: usize,
+        }
+
+        WirePromptPreview {
+            system_prompt: self.prompt.system_prompt(),
+            messages: self.prompt.conversation().messages(),
+            tools: self.prompt.tools(),
+            action_domain: &self.action_domain,
+            schema_mode: self.schema_mode,
+            estimated_input_tokens: self.prompt.estimated_tokens(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PromptPreview {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct WirePromptPreview {
+            system_prompt: String,
+            messages: Vec<ConversationMessage>,
+            tools: Vec<ModelToolDefinition>,
+            action_domain: ActionDomain,
+            schema_mode: SchemaConstraintMode,
+            estimated_input_tokens: usize,
+        }
+
+        let WirePromptPreview {
+            system_prompt,
+            messages,
+            tools,
+            action_domain,
+            schema_mode,
+            estimated_input_tokens: _estimated_input_tokens,
+        } = WirePromptPreview::deserialize(deserializer)?;
+        let conversation = if messages.is_empty() {
+            Conversation::empty()
+        } else {
+            Conversation::from_messages(messages).map_err(serde::de::Error::custom)?
+        };
+        Ok(Self {
+            prompt: Arc::new(Prompt::new(system_prompt, conversation, tools)),
+            action_domain,
+            schema_mode,
+        })
+    }
 }
 
 impl PromptPreview {
     /// Returns the exact provider-neutral prompt.
     #[must_use]
-    pub const fn prompt(&self) -> &Prompt {
+    pub fn prompt(&self) -> &Prompt {
         &self.prompt
     }
 
@@ -165,8 +227,8 @@ impl PromptPreview {
 
     /// Returns a four-characters-per-token estimate for the serialized request.
     #[must_use]
-    pub const fn estimated_input_tokens(&self) -> usize {
-        self.estimated_input_tokens
+    pub fn estimated_input_tokens(&self) -> usize {
+        self.prompt.estimated_tokens()
     }
 }
 
@@ -227,8 +289,11 @@ pub trait CodingAgentEventSink {
         false
     }
 
-    /// Commits one crash-recovery fact before execution continues.
-    fn checkpoint(&mut self, _event: &crate::runtime::session::SessionEvent) -> Result<(), String> {
+    /// Commits one complete candidate journal prefix before execution continues.
+    fn checkpoint(
+        &mut self,
+        _checkpoint: &crate::runtime::session::RuntimeCheckpoint,
+    ) -> Result<(), String> {
         Ok(())
     }
 }
@@ -283,6 +348,13 @@ pub enum CodingAgentError {
         /// Stores bounded persistence diagnostics.
         message: String,
     },
+    /// Reports that an external effect happened but its outcome was not durably recorded.
+    EffectOutcomeUncertain {
+        /// Identifies the effect whose terminal outcome remains uncertain.
+        effect_id: EffectId,
+        /// Stores the durable checkpoint failure diagnostic.
+        message: String,
+    },
     /// Reports a method call that is invalid in the current interactive state.
     InvalidState {
         /// Stores the state required by the attempted operation.
@@ -320,6 +392,11 @@ impl fmt::Display for CodingAgentError {
             Self::Checkpoint { message } => {
                 write!(formatter, "durable execution checkpoint failed: {message}")
             }
+            Self::EffectOutcomeUncertain { effect_id, message } => write!(
+                formatter,
+                "effect {} completed but its outcome checkpoint failed: {message}",
+                effect_id.as_str()
+            ),
             Self::InvalidState { expected, actual } => write!(
                 formatter,
                 "agent state is {actual:?}; operation requires {expected:?}"
@@ -344,6 +421,10 @@ impl Error for CodingAgentError {
             Self::Compilation(error) => Some(error),
             Self::Prompt(error) => Some(error),
             Self::Checkpoint { message: _message } => None,
+            Self::EffectOutcomeUncertain {
+                effect_id: _effect_id,
+                message: _message,
+            } => None,
             Self::InvalidState {
                 expected: _expected,
                 actual: _actual,

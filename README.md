@@ -221,13 +221,23 @@ be combined with `--session-store`, `--resume`, `--continue`, or `--name`.
 
 The store uses an append-only orchestration journal with atomic branch-head
 pointers. Journal events link independently content-addressed messages, action
-domains, tool definitions, actions, observations, and outputs. Each exact model
-request links its system prompt, conversation prefix, and ordered tool
-definitions. A numbered model attempt links that request and its action domain;
-the resulting response or failure is recorded as a derivation from the attempt.
-Context replacements link their source and replacement conversation prefixes
-through an exact producer-owned derivation. The canonical conversation is never
-rewritten.
+domains, tool definitions, actions, observations, and provider outputs. Each
+exact model request links its system prompt, conversation prefix, and ordered
+tool definitions. A model attempt links that request and its action domain; a
+successful provider call records its output before ansi records whether and how
+that output was accepted as the assistant response. Transport failures and
+rejected provider outputs remain linked to the same attempt. Context
+replacements link their source and replacement conversation prefixes through an
+exact producer-owned derivation. The canonical conversation is never rewritten.
+
+Before model dispatch or an external effect, a persistent session acquires an
+exclusive writer lease and records a cumulative recovery checkpoint. A crashed
+turn is recovered against the exact branch head it started from; effects whose
+completion cannot be proven become ambiguous and are not run again
+automatically. Normal resume streams the compact facts needed to rebuild live
+state, while `/request`, `/output`, and event inspection hydrate exact historical
+objects only when requested.
+
 The store accepts only the current journal format; it contains conversation and
 capability history and should be protected like other local development state.
 On Unix, ansi restricts the default `$HOME/.ansi` directory to the current user.
@@ -364,9 +374,13 @@ ModelRequest <---- provider adapter + request mode
   |
   v
 ModelAttempt <---- profile + current action domain
-  | success                  | failure
-  v                          v
-ModelResponse             ModelFailure
+  | provider output                 | transport failure
+  v                                 v
+ModelOutput -- rejected --------> ModelFailure
+  |
+  | accepted / projected
+  v
+ModelResponse
   |
   v
 model-visible tool call
@@ -514,12 +528,21 @@ harness.
 ## Filesystem safety
 
 File operations reject parent traversal, paths outside the canonical root, and
-symbolic links in path components. Overwrites and exact edits name the file
-revision the model observed; the executor rehashes the file immediately before
-atomic replacement and rejects the action as stale when the content moved.
-Bash invalidates cached workspace observations, captures bounded stdout/stderr
-concurrently, enforces a deadline, and kills the process group on timeout or
-cancellation.
+symbolic links in path components. On Unix, semantic file tools retain workspace
+directory descriptors, traverse and open without following symbolic links, and
+perform replacement or no-clobber creation relative to the retained parent
+descriptor. This keeps a concurrent directory rename or replacement from
+redirecting a tool outside the workspace it opened. Windows currently uses the
+same path validation without an equivalent adversarial reparse-point guarantee.
+
+Overwrites and exact edits name the file revision the model observed; the
+executor rehashes the file immediately before atomic replacement and rejects the
+action as stale when the content moved. Workspace discovery honors contained
+`.gitignore` and `.ignore` files, includes hidden files, and does not consult
+parent, global, or `.git/info/exclude` rules. Bash invalidates cached workspace
+observations, captures bounded stdout/stderr concurrently, enforces a deadline,
+and kills the process group on timeout or cancellation. On Unix, pipe draining
+also has a fixed post-termination deadline even if a descendant retains a pipe.
 
 This is not a security sandbox. Bash has the operating-system authority of the
 `ansi` process; use an OS or container boundary for untrusted models or

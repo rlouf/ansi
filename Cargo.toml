@@ -7,6 +7,8 @@ license = "Apache-2.0"
 [dependencies]
 base64 = "0.22"
 blake3 = "1.8.6"
+cap-fs-ext = "4"
+cap-std = "4"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 ciborium = "0.2.2"
 clap = { version = "4", features = ["derive", "env", "string"] }
@@ -16,7 +18,7 @@ fs2 = "0.4"
 futures-lite = "2.6.1"
 globset = "0.4"
 ignore = "0.4"
-nix = { version = "0.30", features = ["process", "signal"] }
+nix = { version = "0.30", features = ["fs", "poll", "process", "signal"] }
 nu-ansi-term = "0.50"
 regex = "1"
 reedline = "0.49"

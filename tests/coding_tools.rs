@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
@@ -9,19 +10,28 @@ use ansi::semantic::action::{
     Action, Bash, Edit, Glob, Read, Replacement, Search, SearchOutput, Write, WriteTarget,
 };
 use ansi::semantic::knowledge::KnowledgeState;
-use ansi::semantic::observation::{Observation, RejectionReason};
+use ansi::semantic::observation::{CommandTermination, Observation, RejectionReason};
 use ansi::semantic::refs::{FileRef, Revision};
 use ansi::surface::builtin::{
     CLAUDE_TOOL_NAMES, PI_TOOL_NAMES, claude_definitions, pi_definitions,
 };
 use ansi::surface::presentation::ToolPresentation;
 use ansi::surface::profile::{claude, pi};
-use ansi::world::World;
 use ansi::world::filesystem::FilesystemWorld;
+use ansi::world::{WorkspaceRefresh, World};
 use tempfile::TempDir;
 
 fn observe(world: &mut FilesystemWorld, knowledge: &mut KnowledgeState) {
     knowledge.apply(&Observation::WorkspaceObserved(world.observe().unwrap()));
+}
+
+fn observed_paths(world: &mut FilesystemWorld) -> BTreeSet<PathBuf> {
+    let workspace = world.observe().unwrap();
+    let mut paths = BTreeSet::new();
+    for file in workspace.files {
+        paths.insert(file.path);
+    }
+    paths
 }
 
 fn file(knowledge: &KnowledgeState, path: &str) -> FileRef {
@@ -38,9 +48,12 @@ fn execute(
     knowledge: &mut KnowledgeState,
     action: Action,
 ) -> Observation {
-    let observation = world.execute(action, &CancellationToken::new()).unwrap();
-    knowledge.apply(&observation);
-    observation
+    let execution = world.execute(action, &CancellationToken::new()).unwrap();
+    knowledge.apply(&execution.primary);
+    if let WorkspaceRefresh::Observed(workspace) = execution.refresh {
+        knowledge.apply(&Observation::WorkspaceObserved(workspace));
+    }
+    execution.primary
 }
 
 fn read(world: &mut FilesystemWorld, knowledge: &mut KnowledgeState, path: &str) -> FileRef {
@@ -160,6 +173,45 @@ fn semantic_edit_and_overwrite_preserve_existing_permissions() {
 }
 
 #[test]
+fn workspace_observation_honors_root_ignore_files() {
+    let workspace = TempDir::new().unwrap();
+    fs::write(workspace.path().join(".gitignore"), "*.tmp\n").unwrap();
+    fs::write(workspace.path().join(".ignore"), "*.bak\n").unwrap();
+    fs::write(workspace.path().join("ignored.tmp"), "ignored\n").unwrap();
+    fs::write(workspace.path().join("ignored.bak"), "ignored\n").unwrap();
+    fs::write(workspace.path().join("visible.txt"), "visible\n").unwrap();
+    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+
+    let paths = observed_paths(&mut world);
+
+    assert!(paths.contains(Path::new("visible.txt")));
+    assert!(!paths.contains(Path::new("ignored.tmp")));
+    assert!(!paths.contains(Path::new("ignored.bak")));
+}
+
+#[test]
+fn workspace_observation_honors_nested_ignore_negations() {
+    let workspace = TempDir::new().unwrap();
+    fs::write(workspace.path().join(".gitignore"), "*.tmp\n").unwrap();
+    fs::write(workspace.path().join(".ignore"), "*.bak\n").unwrap();
+    fs::create_dir(workspace.path().join("nested")).unwrap();
+    fs::write(workspace.path().join("nested/.gitignore"), "!keep.tmp\n").unwrap();
+    fs::write(workspace.path().join("nested/.ignore"), "!keep.bak\n").unwrap();
+    fs::write(workspace.path().join("nested/keep.tmp"), "kept\n").unwrap();
+    fs::write(workspace.path().join("nested/drop.tmp"), "ignored\n").unwrap();
+    fs::write(workspace.path().join("nested/keep.bak"), "kept\n").unwrap();
+    fs::write(workspace.path().join("nested/drop.bak"), "ignored\n").unwrap();
+    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+
+    let paths = observed_paths(&mut world);
+
+    assert!(paths.contains(Path::new("nested/keep.tmp")));
+    assert!(paths.contains(Path::new("nested/keep.bak")));
+    assert!(!paths.contains(Path::new("nested/drop.tmp")));
+    assert!(!paths.contains(Path::new("nested/drop.bak")));
+}
+
+#[test]
 fn oversized_files_remain_glob_addressable_but_reject_content_actions() {
     let workspace = TempDir::new().unwrap();
     let path = workspace.path().join("large.bin");
@@ -182,7 +234,7 @@ fn oversized_files_remain_glob_addressable_but_reject_content_actions() {
     let Observation::FilesFound(globbed) = globbed else {
         panic!("expected files-found observation, got {globbed:?}")
     };
-    assert_eq!(globbed.files, vec![large]);
+    assert_eq!(globbed.files[0].file, large);
 
     let rejected_read = execute(
         &mut world,
@@ -506,6 +558,148 @@ fn search_is_scoped_typed_and_bounded() {
 }
 
 #[test]
+fn search_rejects_zero_or_excessive_bounds() {
+    let workspace = TempDir::new().unwrap();
+    fs::write(workspace.path().join("input.txt"), "needle\n").unwrap();
+    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut knowledge = KnowledgeState::new();
+    observe(&mut world, &mut knowledge);
+    let search = |world: &mut FilesystemWorld,
+                  knowledge: &mut KnowledgeState,
+                  head_limit: Option<usize>,
+                  before: usize,
+                  after: usize| {
+        execute(
+            world,
+            knowledge,
+            Action::Search(Search {
+                pattern: "needle".to_owned(),
+                path: None,
+                glob: None,
+                output: SearchOutput::Content,
+                before,
+                after,
+                case_insensitive: false,
+                file_type: None,
+                head_limit,
+                offset: 0,
+                multiline: false,
+            }),
+        )
+    };
+
+    assert_eq!(
+        rejection(search(&mut world, &mut knowledge, Some(0), 0, 0)),
+        RejectionReason::InvalidArguments
+    );
+    assert_eq!(
+        rejection(search(&mut world, &mut knowledge, Some(10_001), 0, 0)),
+        RejectionReason::InvalidArguments
+    );
+    assert_eq!(
+        rejection(search(&mut world, &mut knowledge, None, 101, 0)),
+        RejectionReason::InvalidArguments
+    );
+    assert_eq!(
+        rejection(search(&mut world, &mut knowledge, None, 100, 101)),
+        RejectionReason::InvalidArguments
+    );
+}
+
+#[test]
+fn search_bounds_utf8_excerpts_and_the_complete_captured_result() {
+    let workspace = TempDir::new().unwrap();
+    let line = format!("needle{}\n", "é".repeat(20_000));
+    fs::write(workspace.path().join("large.txt"), line.repeat(100)).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut knowledge = KnowledgeState::new();
+    observe(&mut world, &mut knowledge);
+
+    let result = execute(
+        &mut world,
+        &mut knowledge,
+        Action::Search(Search {
+            pattern: "needle".to_owned(),
+            path: None,
+            glob: None,
+            output: SearchOutput::Content,
+            before: 0,
+            after: 0,
+            case_insensitive: false,
+            file_type: None,
+            head_limit: Some(10_000),
+            offset: 0,
+            multiline: false,
+        }),
+    );
+    let Observation::SearchCompleted(search) = result else {
+        panic!("expected search observation");
+    };
+    assert!(search.truncated);
+    assert!(search.matches.len() < 100);
+    assert!(
+        search
+            .matches
+            .iter()
+            .all(|matched| matched.excerpt.len() <= 20_000)
+    );
+    let mut encoded = Vec::new();
+    ciborium::into_writer(&search, &mut encoded).unwrap();
+    assert!(encoded.len() <= 1_048_576);
+}
+
+#[test]
+fn discovery_observations_upsert_new_files_without_an_ambient_scan() {
+    let workspace = TempDir::new().unwrap();
+    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut knowledge = KnowledgeState::new();
+    observe(&mut world, &mut knowledge);
+    let workspace_revision = knowledge.workspace_revision().cloned();
+    fs::write(workspace.path().join("discovered.rs"), "needle\nneedle\n").unwrap();
+
+    let glob = execute(
+        &mut world,
+        &mut knowledge,
+        Action::Glob(Glob {
+            pattern: "*.rs".to_owned(),
+            path: None,
+        }),
+    );
+    let Observation::FilesFound(found) = glob else {
+        panic!("expected glob observation");
+    };
+    assert_eq!(found.files.len(), 1);
+    assert_eq!(found.files[0].path, Path::new("discovered.rs"));
+    assert_eq!(knowledge.workspace_revision(), workspace_revision.as_ref());
+    assert_eq!(file(&knowledge, "discovered.rs"), found.files[0].file);
+
+    let search = execute(
+        &mut world,
+        &mut knowledge,
+        Action::Search(Search {
+            pattern: "needle".to_owned(),
+            path: None,
+            glob: None,
+            output: SearchOutput::Content,
+            before: 0,
+            after: 0,
+            case_insensitive: false,
+            file_type: None,
+            head_limit: None,
+            offset: 0,
+            multiline: false,
+        }),
+    );
+    let Observation::SearchCompleted(search) = search else {
+        panic!("expected search observation");
+    };
+    assert_eq!(search.matches.len(), 2);
+    assert_eq!(search.files.len(), 1);
+    assert_eq!(search.files[0].file, found.files[0].file);
+    assert_eq!(knowledge.workspace_revision(), workspace_revision.as_ref());
+}
+
+#[test]
 fn multiline_search_reports_matches_past_the_last_line_without_panicking() {
     let workspace = TempDir::new().unwrap();
     fs::write(workspace.path().join("empty.py"), "").unwrap();
@@ -562,7 +756,7 @@ fn bash_stops_when_cancellation_is_requested() {
     });
 
     let started = Instant::now();
-    let observation = world
+    let execution = world
         .execute(
             Action::Bash(Bash {
                 command: "sleep 5".into(),
@@ -572,7 +766,11 @@ fn bash_stops_when_cancellation_is_requested() {
         )
         .unwrap();
     canceller.join().unwrap();
+    let observation = execution.primary;
     knowledge.apply(&observation);
+    let WorkspaceRefresh::Observed(_observed) = execution.refresh else {
+        panic!("cancelled spawned bash should refresh the workspace");
+    };
 
     assert_eq!(rejection(observation), RejectionReason::Cancelled);
     assert!(started.elapsed() < Duration::from_secs(2));
@@ -638,7 +836,7 @@ fn bash_returns_typed_nonzero_and_timeout_results_and_invalidates_reads() {
     let Observation::CommandFinished(command) = command else {
         panic!("expected command observation")
     };
-    assert_eq!(command.exit_code, Some(7));
+    assert_eq!(command.termination, CommandTermination::Exited { code: 7 });
     assert_eq!(command.stdout, "out");
     assert_eq!(command.stderr, "err");
 
@@ -667,6 +865,57 @@ fn bash_returns_typed_nonzero_and_timeout_results_and_invalidates_reads() {
     let Observation::CommandFinished(timeout) = timeout else {
         panic!("expected timeout observation")
     };
-    assert!(timeout.timed_out);
+    assert_eq!(timeout.termination, CommandTermination::TimedOut);
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_closes_captured_pipes_after_a_fixed_post_exit_grace() {
+    let workspace = TempDir::new().unwrap();
+    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut knowledge = KnowledgeState::new();
+    observe(&mut world, &mut knowledge);
+
+    let started = Instant::now();
+    let result = execute(
+        &mut world,
+        &mut knowledge,
+        Action::Bash(Bash {
+            command: "sleep 1 &".to_owned(),
+            timeout_millis: Some(5_000),
+        }),
+    );
+
+    let Observation::CommandFinished(command) = result else {
+        panic!("expected command observation");
+    };
+    assert_eq!(command.termination, CommandTermination::Exited { code: 0 });
+    assert!(started.elapsed() < Duration::from_millis(800));
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_reports_signal_termination() {
+    let workspace = TempDir::new().unwrap();
+    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut knowledge = KnowledgeState::new();
+    observe(&mut world, &mut knowledge);
+
+    let result = execute(
+        &mut world,
+        &mut knowledge,
+        Action::Bash(Bash {
+            command: "kill -TERM $$".to_owned(),
+            timeout_millis: Some(5_000),
+        }),
+    );
+
+    let Observation::CommandFinished(command) = result else {
+        panic!("expected command observation");
+    };
+    assert_eq!(
+        command.termination,
+        CommandTermination::Signaled { signal: Some(15) }
+    );
 }

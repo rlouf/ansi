@@ -13,6 +13,9 @@ use crate::capability::{
 use crate::provider::conversation::ToolCall;
 use crate::provider::model::ModelToolDefinition;
 
+pub(crate) const MAX_MODEL_VISIBLE_RESULT_BYTES: usize = 100_000;
+const MODEL_VISIBLE_TRUNCATION_MARKER: &str = "\n[Model-visible result truncated].";
+
 /// Stable model-visible category for a recoverable call result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -103,6 +106,7 @@ impl ModelVisibleResult {
             is_error: false,
             error_code: None,
         }
+        .limit_content()
     }
 
     /// Creates a recoverable result with a stable error code.
@@ -113,6 +117,7 @@ impl ModelVisibleResult {
             is_error: true,
             error_code: Some(code),
         }
+        .limit_content()
     }
 
     /// Returns the exact text appended to the conversation.
@@ -139,6 +144,26 @@ impl ModelVisibleResult {
         self.content
     }
 
+    pub(crate) fn append_notice(mut self, notice: &str) -> Self {
+        let separator = if self.content.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        let suffix_bytes = separator.len().saturating_add(notice.len());
+        if self.content.len().saturating_add(suffix_bytes) > MAX_MODEL_VISIBLE_RESULT_BYTES {
+            let retained = MAX_MODEL_VISIBLE_RESULT_BYTES
+                .saturating_sub(suffix_bytes)
+                .saturating_sub(MODEL_VISIBLE_TRUNCATION_MARKER.len());
+            self.content
+                .truncate(self.content.floor_char_boundary(retained));
+            self.content.push_str(MODEL_VISIBLE_TRUNCATION_MARKER);
+        }
+        self.content.push_str(separator);
+        self.content.push_str(notice);
+        self.limit_content()
+    }
+
     pub(crate) fn from_outcome(outcome: CapabilityOutcome) -> Self {
         let (content, is_error, error_code) = outcome.into_parts();
         if let Some(code) = error_code.filter(|_code| is_error) {
@@ -154,6 +179,19 @@ impl ModelVisibleResult {
             is_error,
             error_code: None,
         }
+        .limit_content()
+    }
+
+    fn limit_content(mut self) -> Self {
+        if self.content.len() <= MAX_MODEL_VISIBLE_RESULT_BYTES {
+            return self;
+        }
+        let retained =
+            MAX_MODEL_VISIBLE_RESULT_BYTES.saturating_sub(MODEL_VISIBLE_TRUNCATION_MARKER.len());
+        self.content
+            .truncate(self.content.floor_char_boundary(retained));
+        self.content.push_str(MODEL_VISIBLE_TRUNCATION_MARKER);
+        self
     }
 }
 

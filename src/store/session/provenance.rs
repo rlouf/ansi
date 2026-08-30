@@ -40,7 +40,7 @@ pub(super) fn put_model_attempt(
     let action_domain = put_typed(
         transaction,
         "ansi.action_domain",
-        "ansi.action_domain.v1",
+        ACTION_DOMAIN_SCHEMA,
         &attempt.action_domain,
         Vec::new(),
     )?;
@@ -121,8 +121,17 @@ pub(super) fn get_model_attempt(
     store: &ContentStore,
     id: &ObjectId,
 ) -> Result<ModelAttempt, SessionError> {
-    let manifest =
-        get_typed::<ModelAttemptManifest>(store, id, "ansi.model_attempt", MODEL_ATTEMPT_SCHEMA)?;
+    let (manifest, links) = get_typed_with_links::<ModelAttemptManifest>(
+        store,
+        id,
+        "ansi.model_attempt",
+        MODEL_ATTEMPT_SCHEMA,
+    )?;
+    verify_object_links(
+        id,
+        &links,
+        &[manifest.request.clone(), manifest.action_domain.clone()],
+    )?;
     let action_domain = get_action_domain(store, &manifest.action_domain)?;
     let request = get_model_request(store, &manifest.request)?;
     let attempt = ModelAttempt::new(
@@ -143,16 +152,26 @@ pub(super) fn get_model_attempt(
 }
 
 fn get_model_request(store: &ContentStore, id: &ObjectId) -> Result<ModelRequest, SessionError> {
-    let manifest =
-        get_typed::<ModelRequestManifest>(store, id, "ansi.model_request", MODEL_REQUEST_SCHEMA)?;
-    let system_prompt = get_typed::<String>(
+    let (manifest, links) = get_typed_with_links::<ModelRequestManifest>(
+        store,
+        id,
+        "ansi.model_request",
+        MODEL_REQUEST_SCHEMA,
+    )?;
+    let mut expected_links = vec![
+        manifest.system_prompt.clone(),
+        manifest.conversation.clone(),
+    ];
+    expected_links.extend(manifest.tools.iter().cloned());
+    verify_object_links(id, &links, &expected_links)?;
+    let system_prompt = get_unlinked_typed::<String>(
         store,
         &manifest.system_prompt,
         "ansi.system_prompt",
         "ansi.system_prompt.v1",
     )?;
     let conversation = get_conversation_prefix(store, &manifest.conversation)?;
-    let tools = get_values::<ModelToolDefinition>(
+    let tools = get_unlinked_values::<ModelToolDefinition>(
         store,
         &manifest.tools,
         "ansi.model_tool_definition",
@@ -168,17 +187,18 @@ fn get_model_request(store: &ContentStore, id: &ObjectId) -> Result<ModelRequest
     Ok(request)
 }
 
-fn get_conversation_prefix(
+pub(super) fn get_conversation_prefix(
     store: &ContentStore,
     id: &ObjectId,
 ) -> Result<Conversation, SessionError> {
-    let manifest = get_typed::<ConversationPrefixManifest>(
+    let (manifest, links) = get_typed_with_links::<ConversationPrefixManifest>(
         store,
         id,
         "ansi.conversation_prefix",
         CONVERSATION_PREFIX_SCHEMA,
     )?;
-    let messages = get_values::<ConversationMessage>(
+    verify_object_links(id, &links, &manifest.messages)?;
+    let messages = get_unlinked_values::<ConversationMessage>(
         store,
         &manifest.messages,
         "ansi.conversation_message",
@@ -198,11 +218,16 @@ pub(super) fn get_context_transform(
     store: &ContentStore,
     id: &ObjectId,
 ) -> Result<ContextTransform, SessionError> {
-    let manifest = get_typed::<ContextTransformManifest>(
+    let (manifest, links) = get_typed_with_links::<ContextTransformManifest>(
         store,
         id,
         "ansi.context_transform",
         CONTEXT_TRANSFORM_SCHEMA,
+    )?;
+    verify_object_links(
+        id,
+        &links,
+        &[manifest.source.clone(), manifest.replacement.clone()],
     )?;
     let transform = ContextTransform::with_parameters(
         manifest.producer,
@@ -234,13 +259,14 @@ pub(super) fn put_action_execution(
         transaction,
         &execution.observations,
         "ansi.observation",
-        "ansi.observation.v1",
+        OBSERVATION_SCHEMA,
     )?;
     let manifest = ActionExecutionManifest {
         attempt_id: execution.attempt_id.clone(),
         tool_call_id: execution.tool_call_id.clone(),
         action: action.clone(),
         observations: observations.clone(),
+        refresh_error: execution.refresh_error.clone(),
     };
     let mut links = vec![action.clone()];
     links.extend(observations.iter().cloned());
@@ -264,22 +290,26 @@ pub(super) fn get_action_execution(
     store: &ContentStore,
     id: &ObjectId,
 ) -> Result<ActionExecution, SessionError> {
-    let manifest = get_typed::<ActionExecutionManifest>(
+    let (manifest, links) = get_typed_with_links::<ActionExecutionManifest>(
         store,
         id,
         "ansi.action_execution",
         ACTION_EXECUTION_SCHEMA,
     )?;
+    let mut expected_links = vec![manifest.action.clone()];
+    expected_links.extend(manifest.observations.iter().cloned());
+    verify_object_links(id, &links, &expected_links)?;
     Ok(ActionExecution {
         attempt_id: manifest.attempt_id,
         tool_call_id: manifest.tool_call_id,
-        action: get_typed(store, &manifest.action, "ansi.action", "ansi.action.v1")?,
-        observations: get_values(
+        action: get_unlinked_typed(store, &manifest.action, "ansi.action", "ansi.action.v1")?,
+        observations: get_unlinked_values(
             store,
             &manifest.observations,
             "ansi.observation",
-            "ansi.observation.v1",
+            OBSERVATION_SCHEMA,
         )?,
+        refresh_error: manifest.refresh_error,
     })
 }
 
@@ -306,7 +336,7 @@ pub(super) fn put_user_actions(
                     transaction,
                     observations,
                     "ansi.observation",
-                    "ansi.observation.v1",
+                    OBSERVATION_SCHEMA,
                 )?;
                 let mut links = vec![action.clone()];
                 links.extend(observations.iter().cloned());
@@ -329,7 +359,7 @@ pub(super) fn put_user_actions(
                     transaction,
                     observations,
                     "ansi.observation",
-                    "ansi.observation.v1",
+                    OBSERVATION_SCHEMA,
                 )?;
                 (
                     UserActionManifest::UserShell {
@@ -359,7 +389,7 @@ pub(super) fn get_user_actions(
 ) -> Result<Vec<UserActionTrace>, SessionError> {
     let mut actions = Vec::new();
     for id in ids {
-        let manifest = get_typed::<UserActionManifest>(
+        let (manifest, links) = get_typed_with_links::<UserActionManifest>(
             store,
             id,
             "ansi.user_action_trace",
@@ -370,36 +400,78 @@ pub(super) fn get_user_actions(
                 action,
                 observations,
                 context_message_index,
-            } => UserActionTrace::Semantic {
-                action: get_typed(store, &action, "ansi.action", "ansi.action.v1")?,
-                observations: get_values(
-                    store,
-                    &observations,
-                    "ansi.observation",
-                    "ansi.observation.v1",
-                )?,
-                context_message_index,
-            },
+            } => {
+                let mut expected_links = vec![action.clone()];
+                expected_links.extend(observations.iter().cloned());
+                verify_object_links(id, &links, &expected_links)?;
+                UserActionTrace::Semantic {
+                    action: get_unlinked_typed(store, &action, "ansi.action", "ansi.action.v1")?,
+                    observations: get_unlinked_values(
+                        store,
+                        &observations,
+                        "ansi.observation",
+                        OBSERVATION_SCHEMA,
+                    )?,
+                    context_message_index,
+                }
+            }
             UserActionManifest::UserShell {
                 invocation,
                 shell,
                 exit_code,
                 observations,
-            } => UserActionTrace::UserShell {
-                invocation,
-                shell,
-                exit_code,
-                observations: get_values(
-                    store,
-                    &observations,
-                    "ansi.observation",
-                    "ansi.observation.v1",
-                )?,
-            },
+            } => {
+                verify_object_links(id, &links, &observations)?;
+                UserActionTrace::UserShell {
+                    invocation,
+                    shell,
+                    exit_code,
+                    observations: get_unlinked_values(
+                        store,
+                        &observations,
+                        "ansi.observation",
+                        OBSERVATION_SCHEMA,
+                    )?,
+                }
+            }
         };
         actions.push(action);
     }
     Ok(actions)
+}
+
+pub(super) fn put_model_output_provenance(
+    transaction: &StoreTransaction<'_>,
+    output: &ModelOutputArtifacts,
+    attempt: &ObjectId,
+) -> Result<(), SessionError> {
+    let attempt_manifest = get_typed_from_transaction::<ModelAttemptManifest>(
+        transaction,
+        attempt,
+        "ansi.model_attempt",
+        MODEL_ATTEMPT_SCHEMA,
+    )?;
+    let output_manifest = get_typed_from_transaction::<ModelOutputManifest>(
+        transaction,
+        &output.object,
+        "ansi.model_output",
+        MODEL_OUTPUT_SCHEMA,
+    )?;
+    if attempt_manifest.id != output.attempt_id
+        || output_manifest.id != output.id
+        || output_manifest.attempt_id != output.attempt_id
+    {
+        return Err(session_error(
+            "model output does not match its prepared attempt",
+        ));
+    }
+    put_derivation(
+        transaction,
+        "ProviderGeneration:v1",
+        output.object.clone(),
+        vec![attempt.clone()],
+        &json!({}),
+    )
 }
 
 pub(super) fn put_model_response_provenance(
@@ -418,15 +490,24 @@ pub(super) fn put_model_response_provenance(
             "model response does not match its prepared attempt",
         ));
     }
+    let output_manifest = get_typed_from_transaction::<ModelOutputManifest>(
+        transaction,
+        &response.output,
+        "ansi.model_output",
+        MODEL_OUTPUT_SCHEMA,
+    )?;
+    if output_manifest.id != response.output_id || output_manifest.attempt_id != response.attempt_id
+    {
+        return Err(session_error(
+            "model response does not match its provider output",
+        ));
+    }
     put_derivation(
         transaction,
-        "ModelResponse:v1",
+        "AssistantAcceptance:v1",
         response.message.clone(),
-        vec![attempt.clone()],
-        &json!({
-            "usage": response.usage,
-            "timing": response.timing,
-        }),
+        vec![response.output.clone()],
+        &json!({"projection": response.projection}),
     )?;
     put_tool_call_provenance(transaction, &response.message)
 }
@@ -435,12 +516,13 @@ pub(super) fn put_model_failure_provenance(
     transaction: &StoreTransaction<'_>,
     failure: &ObjectId,
     attempt: &ObjectId,
+    output: Option<&ObjectId>,
 ) -> Result<(), SessionError> {
     let failure_value = get_typed_from_transaction::<ModelFailure>(
         transaction,
         failure,
         "ansi.model_failure",
-        "ansi.model_failure.v1",
+        MODEL_FAILURE_SCHEMA,
     )?;
     let attempt_manifest = get_typed_from_transaction::<ModelAttemptManifest>(
         transaction,
@@ -453,11 +535,41 @@ pub(super) fn put_model_failure_provenance(
             "model failure does not match its prepared attempt",
         ));
     }
+    let mut inputs = vec![attempt.clone()];
+    match (&failure_value.output_id, output) {
+        (Some(output_id), Some(output)) => {
+            let output_manifest = get_typed_from_transaction::<ModelOutputManifest>(
+                transaction,
+                output,
+                "ansi.model_output",
+                MODEL_OUTPUT_SCHEMA,
+            )?;
+            if &output_manifest.id != output_id
+                || output_manifest.attempt_id != failure_value.attempt_id
+            {
+                return Err(session_error(
+                    "model failure does not match its provider output",
+                ));
+            }
+            inputs.push(output.clone());
+        }
+        (None, None) => {}
+        (Some(_output_id), None) => {
+            return Err(session_error(
+                "model failure provider output link is inconsistent",
+            ));
+        }
+        (None, Some(_output)) => {
+            return Err(session_error(
+                "model failure provider output link is inconsistent",
+            ));
+        }
+    }
     put_derivation(
         transaction,
         "ModelFailure:v1",
         failure.clone(),
-        vec![attempt.clone()],
+        inputs,
         &json!({}),
     )
 }

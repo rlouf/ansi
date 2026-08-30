@@ -48,14 +48,14 @@ pub struct FileRead {
 pub struct FileWritten {
     /// File that now exists.
     pub file: FileRef,
+    /// Current display path of the resulting file.
+    pub path: PathBuf,
     /// Previous revision when an existing file was overwritten.
     pub previous_revision: Option<Revision>,
     /// Revision of the resulting contents.
     pub revision: Revision,
     /// Complete resulting contents, retained as a fresh snapshot.
     pub contents: Arc<str>,
-    /// Workspace revision after the write.
-    pub workspace_revision: WorkspaceRevision,
 }
 
 /// Result of resolving a glob against the current workspace.
@@ -64,9 +64,9 @@ pub struct FilesFound {
     /// Glob pattern supplied by the action.
     pub pattern: String,
     /// Known files matched by the glob.
-    pub files: Vec<FileRef>,
-    /// Workspace revision against which the glob ran.
-    pub workspace_revision: WorkspaceRevision,
+    pub files: Vec<ObservedFile>,
+    /// Whether additional matching files were omitted by the result bound.
+    pub truncated: bool,
 }
 
 /// One search match in a known file.
@@ -87,12 +87,12 @@ pub struct SearchCompleted {
     pub query: String,
     /// Semantic output form requested by the action.
     pub output: SearchOutput,
+    /// Current metadata for every file referenced by `matches`.
+    pub files: Vec<ObservedFile>,
     /// Matches returned by the world.
     pub matches: Vec<SearchMatch>,
     /// Whether additional matching entries were omitted by the result bound.
     pub truncated: bool,
-    /// Workspace revision against which the search ran.
-    pub workspace_revision: WorkspaceRevision,
 }
 
 /// Result of one successfully applied edit.
@@ -106,8 +106,6 @@ pub struct EditApplied {
     pub revision: Revision,
     /// Complete resulting contents, retained as a fresh snapshot.
     pub contents: Arc<str>,
-    /// Workspace revision after the edit.
-    pub workspace_revision: WorkspaceRevision,
 }
 
 /// Result of one general command.
@@ -115,10 +113,8 @@ pub struct EditApplied {
 pub struct CommandFinished {
     /// Command that ran.
     pub command: String,
-    /// Process exit code when available.
-    pub exit_code: Option<i32>,
-    /// Whether the process exceeded its configured deadline.
-    pub timed_out: bool,
+    /// Exact terminal state established for the process.
+    pub termination: CommandTermination,
     /// Wall-clock execution time measured by the semantic world.
     pub duration_millis: u64,
     /// Bounded standard output.
@@ -129,8 +125,24 @@ pub struct CommandFinished {
     pub stderr: String,
     /// Whether standard error exceeded its capture bound.
     pub stderr_truncated: bool,
-    /// Workspace revision observed after the command.
-    pub workspace_revision: WorkspaceRevision,
+}
+
+/// Classifies how a command process terminated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CommandTermination {
+    /// The process exited normally with this status code.
+    Exited {
+        /// Stores the platform exit status.
+        code: i32,
+    },
+    /// The process terminated because of a signal when known by the platform.
+    Signaled {
+        /// Stores the Unix signal number when the platform exposes it.
+        signal: Option<i32>,
+    },
+    /// The world killed the process after its configured deadline.
+    TimedOut,
 }
 
 /// Revalidation failure for an action compiled against old state.
@@ -142,8 +154,6 @@ pub struct StaleAction {
     pub expected_revision: Option<Revision>,
     /// Revision found by the executor, when applicable.
     pub actual_revision: Option<Revision>,
-    /// Current workspace revision at rejection time.
-    pub workspace_revision: WorkspaceRevision,
 }
 
 /// Stable model-independent reason an otherwise well-formed action was rejected.
@@ -201,8 +211,6 @@ pub struct ActionRejected {
     pub message: String,
     /// Current relevant file revision when available.
     pub current_revision: Option<Revision>,
-    /// Current workspace revision at rejection time.
-    pub workspace_revision: WorkspaceRevision,
 }
 
 /// Authoritative world output applied to knowledge after execution or observation.

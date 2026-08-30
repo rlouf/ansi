@@ -93,13 +93,17 @@ pub(crate) struct SearchArguments {
     pub(crate) path: Option<String>,
     pub(crate) glob: Option<String>,
     pub(crate) output_mode: Option<SearchOutput>,
+    #[schemars(range(max = 100))]
     pub(crate) before: Option<usize>,
+    #[schemars(range(max = 100))]
     pub(crate) after: Option<usize>,
+    #[schemars(range(max = 100))]
     pub(crate) context: Option<usize>,
     #[serde(rename = "line_numbers")]
     pub(crate) _line_numbers: Option<bool>,
     pub(crate) case_insensitive: Option<bool>,
     pub(crate) file_type: Option<String>,
+    #[schemars(range(min = 1, max = 10_000))]
     pub(crate) head_limit: Option<usize>,
     pub(crate) offset: Option<usize>,
     pub(crate) multiline: Option<bool>,

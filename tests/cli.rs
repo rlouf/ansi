@@ -28,6 +28,10 @@ struct FakeServer {
 
 impl FakeServer {
     fn new(responses: Vec<String>) -> Self {
+        Self::delayed(responses, Duration::ZERO)
+    }
+
+    fn delayed(responses: Vec<String>, delay: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         let (sender, requests) = mpsc::channel();
@@ -37,6 +41,7 @@ impl FakeServer {
                 sender
                     .send(read_request(&mut stream))
                     .expect("the test should retain its request receiver");
+                thread::sleep(delay);
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -49,6 +54,12 @@ impl FakeServer {
             requests,
             thread: Some(thread),
         }
+    }
+
+    fn wait_for_request(&self) -> RecordedRequest {
+        self.requests
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the agent should send its request")
     }
 
     fn endpoint(&self) -> &str {
@@ -357,6 +368,20 @@ fn command_names_can_be_literal_prompts_and_admin_commands_reject_run_options() 
             .unwrap()
             .contains("interpreter options")
     );
+
+    for option in ["--trim-historical-tool-results-over", "--max-prompt-tokens"] {
+        let output = command()
+            .args([option, "128", "sessions"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "option: {option}");
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("interpreter options"),
+            "option: {option}"
+        );
+    }
 }
 
 #[test]
@@ -579,6 +604,73 @@ fn store_verify_detects_and_rebuild_repairs_event_indexes() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn a_second_process_cannot_write_the_same_session_while_a_model_call_is_in_flight() {
+    let home = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let store = home.path().join("sessions.sqlite");
+    let initial = FakeServer::new(vec![assistant_stream("seeded")]);
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .arg("seed")
+        .arg("--session-store")
+        .arg(&store)
+        .args(["--base-url", initial.endpoint(), "--model", "test-model"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    initial.finish(1);
+
+    let blocked = FakeServer::delayed(vec![assistant_stream("finished")], Duration::from_secs(2));
+    let writer = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .arg("hold the writer")
+        .arg("--continue")
+        .arg("--session-store")
+        .arg(&store)
+        .args(["--base-url", blocked.endpoint(), "--model", "test-model"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _request = blocked.wait_for_request();
+
+    let contender = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .arg("contend")
+        .arg("--continue")
+        .arg("--session-store")
+        .arg(&store)
+        .args([
+            "--base-url",
+            "http://127.0.0.1:1/v1",
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!contender.status.success());
+    let stderr = String::from_utf8_lossy(&contender.stderr);
+    assert!(
+        stderr.contains("already in use by another writer"),
+        "{stderr}"
+    );
+
+    let output = writer.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    blocked.finish(0);
 }
 
 #[test]

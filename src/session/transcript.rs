@@ -1,6 +1,6 @@
 //! Records the branchable interactive log independently of terminal handling.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -170,6 +170,27 @@ impl SessionTranscript {
         id
     }
 
+    pub(crate) fn append_reserved(
+        &mut self,
+        id: TranscriptEventId,
+        input: SessionInput,
+        output: Vec<RecordedOutput>,
+        agent_events: Vec<SessionEvent>,
+        turn: Option<u64>,
+    ) -> TranscriptEventId {
+        let parent = self.active_head();
+        self.pending.push(TranscriptEntry {
+            id,
+            parent,
+            turn,
+            input,
+            output,
+            agent_events,
+        });
+        self.branches.insert(self.active_branch.clone(), Some(id));
+        id
+    }
+
     pub(crate) fn pending(&self) -> &[TranscriptEntry] {
         &self.pending
     }
@@ -177,15 +198,17 @@ impl SessionTranscript {
     pub(crate) fn commit_pending(&mut self) {
         let pending = std::mem::take(&mut self.pending);
         for mut event in pending {
-            let next = self
-                .persisted_event_count
-                .checked_add(1)
-                .expect("session event count must fit in u64");
-            assert_eq!(
-                event.id.0, next,
-                "committed event ids must follow the persisted high-water mark"
-            );
-            self.persisted_event_count = next;
+            if event.id.0 > self.persisted_event_count {
+                let next = self
+                    .persisted_event_count
+                    .checked_add(1)
+                    .expect("session event count must fit in u64");
+                assert_eq!(
+                    event.id.0, next,
+                    "unreserved event ids must follow the persisted high-water mark"
+                );
+                self.persisted_event_count = next;
+            }
             event.agent_events.clear();
             let replaced = self.catalog.insert(event.id, event);
             assert!(replaced.is_none(), "pending event id must be new");
@@ -230,18 +253,25 @@ impl SessionTranscript {
             self.validate_event(event)?;
         }
         let mut previous = self.persisted_event_count;
+        let mut pending_ids = BTreeSet::new();
         for event in &self.pending {
-            if event.id.0 == 0 || self.catalog.contains_key(&event.id) {
+            if event.id.0 == 0
+                || self.catalog.contains_key(&event.id)
+                || !pending_ids.insert(event.id)
+            {
                 return Err(session_error("pending session event id is invalid"));
             }
-            if Some(event.id.0) != previous.checked_add(1) {
+            if event.id.0 > self.persisted_event_count
+                && Some(event.id.0) != previous.checked_add(1)
+            {
                 return Err(session_error(
                     "pending session event identifiers are not contiguous",
                 ));
             }
             self.validate_event(event)?;
-            previous = event.id.0;
+            previous = previous.max(event.id.0);
         }
+        let journal_end = previous;
         for (name, head) in &self.branches {
             if name.trim().is_empty() {
                 return Err(session_error("session branch name cannot be empty"));
@@ -249,12 +279,6 @@ impl SessionTranscript {
             let Some(head) = head else {
                 continue;
             };
-            let pending = u64::try_from(self.pending.len())
-                .expect("pending session event count must fit in u64");
-            let journal_end = self
-                .persisted_event_count
-                .checked_add(pending)
-                .expect("session event count must fit in u64");
             if head.0 == 0 || head.0 > journal_end {
                 return Err(session_error("session branch head is invalid"));
             }

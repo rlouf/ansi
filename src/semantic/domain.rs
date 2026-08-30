@@ -39,10 +39,6 @@ pub struct ActionDomain {
     readable_files: BTreeSet<FileRef>,
     file_labels: BTreeMap<FileRef, PathBuf>,
     editable_files: BTreeMap<FileRef, EditableFile>,
-    search_available: bool,
-    glob_available: bool,
-    create_available: bool,
-    bash_available: bool,
 }
 
 /// Carries one canonical action authorized against current knowledge.
@@ -94,30 +90,6 @@ impl ActionDomain {
         &self.editable_files
     }
 
-    /// Returns whether semantic search is available.
-    #[must_use]
-    pub const fn search_available(&self) -> bool {
-        self.search_available
-    }
-
-    /// Returns whether file creation is available.
-    #[must_use]
-    pub const fn create_available(&self) -> bool {
-        self.create_available
-    }
-
-    /// Returns whether glob discovery is available.
-    #[must_use]
-    pub const fn glob_available(&self) -> bool {
-        self.glob_available
-    }
-
-    /// Returns whether general Bash fallback is available.
-    #[must_use]
-    pub const fn bash_available(&self) -> bool {
-        self.bash_available
-    }
-
     /// Checks one lowered action against this exact domain.
     pub fn validate(&self, action: &Action) -> Result<(), AuthorizationError> {
         match action {
@@ -132,9 +104,6 @@ impl ActionDomain {
             }
             Action::Write(write) => match &write.target {
                 WriteTarget::Create { path } => {
-                    if !self.create_available {
-                        return Err(AuthorizationError::UnavailableAction { action: "write" });
-                    }
                     if path.as_os_str().is_empty() || path.is_absolute() {
                         return Err(AuthorizationError::InvalidCreatePath);
                     }
@@ -157,18 +126,14 @@ impl ActionDomain {
                 }
             },
             Action::Glob(glob) => {
-                if !self.glob_available {
-                    Err(AuthorizationError::UnavailableAction { action: "glob" })
-                } else if glob.pattern.is_empty() {
+                if glob.pattern.is_empty() {
                     Err(AuthorizationError::EmptyGlobPattern)
                 } else {
                     Ok(())
                 }
             }
             Action::Search(search) => {
-                if !self.search_available {
-                    Err(AuthorizationError::UnavailableAction { action: "search" })
-                } else if search.pattern.is_empty() {
+                if search.pattern.is_empty() {
                     Err(AuthorizationError::EmptySearchQuery)
                 } else {
                     Ok(())
@@ -198,9 +163,7 @@ impl ActionDomain {
                 Ok(())
             }
             Action::Bash(bash) => {
-                if !self.bash_available {
-                    Err(AuthorizationError::UnavailableAction { action: "bash" })
-                } else if bash.command.trim().is_empty() {
+                if bash.command.trim().is_empty() {
                     Err(AuthorizationError::EmptyCommand)
                 } else {
                     Ok(())
@@ -217,11 +180,11 @@ impl ActionDomain {
     /// revision-stale, or refers to edit text absent from the pinned snapshot.
     pub fn authorize(
         &self,
-        action: &Action,
+        action: Action,
         knowledge: &KnowledgeState,
     ) -> Result<ActionPermit, AuthorizationError> {
-        self.validate(action)?;
-        match action {
+        self.validate(&action)?;
+        match &action {
             Action::Edit(edit) => {
                 let Some(snapshot) = knowledge.fresh_snapshot(edit.file) else {
                     return Err(AuthorizationError::UneditableFile { file: edit.file });
@@ -235,13 +198,26 @@ impl ActionDomain {
                     }
                 }
             }
+            Action::Write(write) => match &write.target {
+                WriteTarget::Create { path: _path } => {}
+                WriteTarget::Overwrite {
+                    file,
+                    base_revision,
+                } => {
+                    let Some(snapshot) = knowledge.fresh_snapshot(*file) else {
+                        return Err(AuthorizationError::UneditableFile { file: *file });
+                    };
+                    if snapshot.revision() != base_revision {
+                        return Err(AuthorizationError::UneditableFile { file: *file });
+                    }
+                }
+            },
             Action::Read(_read) => {}
-            Action::Write(_write) => {}
             Action::Glob(_glob) => {}
             Action::Search(_search) => {}
             Action::Bash(_bash) => {}
         }
-        Ok(ActionPermit(action.clone()))
+        Ok(ActionPermit(action))
     }
 }
 
@@ -280,21 +256,12 @@ pub fn derive_action_domain(state: &KnowledgeState) -> ActionDomain {
         readable_files,
         file_labels,
         editable_files,
-        search_available: true,
-        glob_available: true,
-        create_available: true,
-        bash_available: true,
     }
 }
 
 /// Reports why a lowered action is outside a knowledge-derived domain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthorizationError {
-    /// The action kind is absent from this domain.
-    UnavailableAction {
-        /// Stable semantic action name.
-        action: &'static str,
-    },
     /// A read selected a file not present in the current workspace.
     UnreadableFile {
         /// Rejected file reference.
@@ -335,7 +302,6 @@ pub enum AuthorizationError {
 impl fmt::Display for AuthorizationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnavailableAction { action } => write!(formatter, "{action} is unavailable"),
             Self::UnreadableFile { file } => write!(formatter, "{file} is not readable"),
             Self::UneditableFile { file } => {
                 write!(formatter, "{file} has no fresh read snapshot")

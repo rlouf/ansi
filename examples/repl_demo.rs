@@ -3,6 +3,7 @@
 use std::env;
 use std::io;
 
+use ansi::interpreter::InterpreterCommand;
 use ansi::ui::line::{
     CommandOutcome, CommandResult, MagicCommand, OutputStyle, ReplEvent, ReplInput, ReplOutput,
     ReplRenderer, ReplSession, TerminalRepl, magic_command_help,
@@ -65,71 +66,81 @@ impl MockHost {
                 output.render(&ReplOutput::Notice(magic_command_help(topic)))?;
                 Ok(HostAction::Continue)
             }
-            MagicCommand::History => {
+            MagicCommand::Interpreter(command) => self.interpreter(command, output),
+            MagicCommand::Quit => Ok(HostAction::Quit),
+        }
+    }
+
+    fn interpreter(
+        &mut self,
+        command: InterpreterCommand,
+        output: &mut ReplRenderer<io::Stdout>,
+    ) -> io::Result<HostAction> {
+        match command {
+            InterpreterCommand::History => {
                 output.render(&ReplOutput::Notice(
                     "reedline keeps input history for this demo process".into(),
                 ))?;
                 Ok(HostAction::Continue)
             }
-            MagicCommand::Show(turn) => {
+            InterpreterCommand::Show(turn) => {
                 output.render(&ReplOutput::Notice(format!(
                     "mock host would show turn {turn}"
                 )))?;
                 Ok(HostAction::Continue)
             }
-            MagicCommand::Output(turn) => {
+            InterpreterCommand::Output(turn) => {
                 output.render(&ReplOutput::Notice(format!(
                     "mock host would show complete command output for turn {turn}"
                 )))?;
                 Ok(HostAction::Continue)
             }
-            MagicCommand::Fork(turn) => {
+            InterpreterCommand::Fork(turn) => {
                 output.render(&ReplOutput::Notice(format!(
                     "mock host would fork from turn {turn}"
                 )))?;
                 Ok(HostAction::Continue)
             }
-            MagicCommand::Sessions => {
+            InterpreterCommand::Sessions => {
                 output.render(&ReplOutput::Notice("main (current)".into()))?;
                 Ok(HostAction::Continue)
             }
-            MagicCommand::Switch(session) => {
+            InterpreterCommand::Switch(session) => {
                 output.render(&ReplOutput::Notice(format!(
                     "mock host would switch to `{session}`"
                 )))?;
                 Ok(HostAction::Continue)
             }
-            MagicCommand::Context => {
+            InterpreterCommand::Context => {
                 output.render(&ReplOutput::Notice(
                     "mock context: no model is connected".into(),
                 ))?;
                 Ok(HostAction::Continue)
             }
-            MagicCommand::Skills => {
+            InterpreterCommand::Skills => {
                 output.render(&ReplOutput::Notice(
                     "mock host has no configured skills".into(),
                 ))?;
                 Ok(HostAction::Continue)
             }
-            MagicCommand::Request(turn) => {
+            InterpreterCommand::Request(turn) => {
                 output.render(&ReplOutput::Notice(format!(
                     "mock request inspection for {turn:?}: no model is connected"
                 )))?;
                 Ok(HostAction::Continue)
             }
-            MagicCommand::RequestDiff { before, after } => {
+            InterpreterCommand::RequestDiff { before, after } => {
                 output.render(&ReplOutput::Notice(format!(
                     "mock request diff for turns {before} and {after}: no model is connected"
                 )))?;
                 Ok(HostAction::Continue)
             }
-            MagicCommand::Diff => {
+            InterpreterCommand::Diff => {
                 output.render(&ReplOutput::Notice(
                     "mock diff: no files were changed".into(),
                 ))?;
                 Ok(HostAction::Continue)
             }
-            MagicCommand::Quit => Ok(HostAction::Quit),
         }
     }
 }

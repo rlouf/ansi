@@ -1,10 +1,13 @@
 //! Exact semantic turn records used for inspection and evaluation.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 
 use crate::provider::conversation::{AssistantMessage, ConversationCursor};
 use crate::provider::model::{
-    ModelRequest, ModelRequestMetadata, ModelTiming, ModelToolDefinition, ModelUsage,
+    ModelOutput, ModelRequest, ModelRequestMetadata, ModelTiming, ModelToolDefinition, ModelUsage,
+    ProviderResponseArtifact,
 };
 use crate::semantic::action::Action;
 use crate::semantic::domain::ActionDomain;
@@ -15,7 +18,8 @@ use crate::surface::compiler::SchemaConstraintMode;
 
 use super::session::SessionEvent;
 
-const MODEL_ATTEMPT_ID_DOMAIN: &str = "ansi 2026-08 model attempt";
+const MODEL_ATTEMPT_ID_DOMAIN: &str = "ansi 2026-08 model attempt v2";
+const MODEL_OUTPUT_ID_DOMAIN: &str = "ansi 2026-08 model output";
 
 /// Identifies one exact prepared model attempt.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -62,21 +66,15 @@ impl ModelAttempt {
         active_skill_digests: Vec<SkillDigest>,
         request: ModelRequest,
     ) -> Self {
+        let identity = identity_bytes(&(
+            &request,
+            &action_domain,
+            schema_mode,
+            &skill_catalog_digest,
+            &active_skill_digests,
+        ));
         let mut hasher = blake3::Hasher::new_derive_key(MODEL_ATTEMPT_ID_DOMAIN);
-        hasher.update(&turn.to_le_bytes());
-        hasher.update(&number.to_le_bytes());
-        hasher.update(
-            request
-                .prompt()
-                .conversation()
-                .cursor()
-                .chain_digest()
-                .as_bytes(),
-        );
-        if let Some(revision) = action_domain.workspace_revision() {
-            hasher.update(revision.as_str().as_bytes());
-        }
-        hasher.update(request.payload_hash().as_bytes());
+        hasher.update(&identity);
         let id = ModelAttemptId(format!("attempt:{}", hasher.finalize().to_hex()));
         Self {
             id,
@@ -97,15 +95,99 @@ impl ModelAttempt {
     }
 }
 
+/// Identifies one exact provider output before runtime acceptance.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ModelOutputId(String);
+
+impl ModelOutputId {
+    /// Returns the domain-separated provider-output identifier.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Records one exact provider output before runtime acceptance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelOutputRecord {
+    id: ModelOutputId,
+    /// Identifies the request content that produced this output.
+    pub attempt_id: ModelAttemptId,
+    /// Stores the provider-normalized assistant message without runtime projection.
+    pub message: AssistantMessage,
+    /// Stores provider usage metadata when available.
+    pub usage: Option<ModelUsage>,
+    /// Stores provider timing metadata when available.
+    pub timing: Option<ModelTiming>,
+    /// Stores the parsed successful provider response when available.
+    pub provider_response: Option<ProviderResponseArtifact>,
+}
+
+impl ModelOutputRecord {
+    /// Creates a stable provider-output record from one completed generation.
+    #[must_use]
+    pub fn new(attempt_id: ModelAttemptId, output: ModelOutput) -> Self {
+        let ModelOutput {
+            message,
+            usage,
+            timing,
+            provider_response,
+        } = output;
+        let identity =
+            identity_bytes(&(&attempt_id, &message, &usage, &timing, &provider_response));
+        let mut hasher = blake3::Hasher::new_derive_key(MODEL_OUTPUT_ID_DOMAIN);
+        hasher.update(&identity);
+        let id = ModelOutputId(format!("output:{}", hasher.finalize().to_hex()));
+        Self {
+            id,
+            attempt_id,
+            message,
+            usage,
+            timing,
+            provider_response,
+        }
+    }
+
+    /// Returns the stable identity of this exact provider output.
+    #[must_use]
+    pub const fn id(&self) -> &ModelOutputId {
+        &self.id
+    }
+}
+
+fn identity_bytes(value: &impl Serialize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(value, &mut bytes).expect("runtime content identity must serialize");
+    bytes
+}
+
 /// Records a model attempt that did not produce an accepted response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelFailure {
     /// Identifies the failed attempt.
     pub attempt_id: ModelAttemptId,
+    /// Identifies provider output rejected after successful generation.
+    pub output_id: Option<ModelOutputId>,
     /// Indicates whether retrying the unchanged request is safe.
     pub retryable: bool,
     /// Stores bounded provider or protocol diagnostics.
     pub error: String,
+}
+
+/// Describes how runtime acceptance changed one provider output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResponseProjection {
+    /// Accepts the provider message without changing it.
+    Identity,
+    /// Converts provider text into one synthetic call from a text binding.
+    TextBinding {
+        /// Identifies the selected binding in the exact model surface.
+        binding_index: usize,
+        /// Stores the synthetic accepted tool name.
+        synthetic_tool_name: String,
+    },
 }
 
 /// Records one accepted response from an exact model attempt.
@@ -113,12 +195,12 @@ pub struct ModelFailure {
 pub struct ModelResponse {
     /// Identifies the attempt that produced this response.
     pub attempt_id: ModelAttemptId,
+    /// Identifies the exact provider output accepted by runtime.
+    pub output_id: ModelOutputId,
     /// Stores the normalized assistant message accepted into the conversation.
     pub message: AssistantMessage,
-    /// Stores provider usage metadata when available.
-    pub usage: Option<ModelUsage>,
-    /// Stores provider timing metadata when available.
-    pub timing: Option<ModelTiming>,
+    /// Stores the runtime projection from provider output to accepted message.
+    pub projection: ResponseProjection,
 }
 
 /// Records one lowered action and the observations produced by its execution.
@@ -132,6 +214,8 @@ pub struct ActionExecution {
     pub action: Action,
     /// Stores the authoritative observations produced by the action.
     pub observations: Vec<Observation>,
+    /// Stores a post-action ambient refresh failure separately from the primary outcome.
+    pub refresh_error: Option<String>,
 }
 
 /// Represents one model turn derived from authoritative session facts.
@@ -185,11 +269,11 @@ impl Trajectory {
     }
 
     pub(crate) fn from_events(events: &[SessionEvent]) -> Self {
-        let mut attempts = Vec::new();
-        let mut responses = Vec::new();
-        let mut executions = Vec::new();
-        let mut response_message_indexes = Vec::new();
-        let mut turn_start_observations = std::collections::BTreeMap::new();
+        let mut attempts = BTreeMap::new();
+        let mut outputs = BTreeMap::new();
+        let mut accepted = Vec::new();
+        let mut executions = BTreeMap::<ModelAttemptId, Vec<&ActionExecution>>::new();
+        let mut turn_start_observations = BTreeMap::new();
         let mut latest_observation = None;
         let mut conversation_messages = None;
         for event in events {
@@ -199,16 +283,25 @@ impl Trajectory {
                         conversation_messages =
                             Some(attempt.request.prompt().conversation().messages().len());
                     }
-                    attempts.push(attempt);
+                    attempts.insert(attempt.id().clone(), attempt);
+                }
+                SessionEvent::ModelOutputReceived(output) => {
+                    outputs.insert(output.id().clone(), output);
                 }
                 SessionEvent::ModelAttemptFailed(_failure) => {}
                 SessionEvent::ModelResponded(response) => {
                     let message_index = conversation_messages.unwrap_or(0);
-                    response_message_indexes.push(message_index);
                     conversation_messages = Some(message_index.saturating_add(1));
-                    responses.push(response);
+                    if let Some(attempt) = attempts.get(&response.attempt_id) {
+                        accepted.push((*attempt, response, message_index));
+                    }
                 }
-                SessionEvent::ActionExecuted(execution) => executions.push(execution),
+                SessionEvent::ActionExecuted(execution) => {
+                    executions
+                        .entry(execution.attempt_id.clone())
+                        .or_default()
+                        .push(execution);
+                }
                 SessionEvent::EffectRecorded(_effect) => {}
                 SessionEvent::ContextTransformed(transform) => {
                     if conversation_messages.is_none() {
@@ -236,18 +329,8 @@ impl Trajectory {
         }
 
         let mut trajectory = Self::new();
-        for (response_index, response) in responses.into_iter().enumerate() {
-            let mut attempt = None;
-            for candidate in &attempts {
-                if candidate.id() == &response.attempt_id {
-                    attempt = Some(candidate);
-                    break;
-                }
-            }
-            let Some(attempt) = attempt else {
-                continue;
-            };
-            let Some(assistant_message_index) = response_message_indexes.get(response_index) else {
+        for (attempt, response, assistant_message_index) in accepted {
+            let Some(output) = outputs.get(&response.output_id) else {
                 continue;
             };
             let mut actions = Vec::new();
@@ -255,13 +338,19 @@ impl Trajectory {
             if let Some(observation) = turn_start_observations.get(&attempt.turn) {
                 observations.push(observation.clone());
             }
-            for execution in &executions {
-                if execution.attempt_id != response.attempt_id {
-                    continue;
-                }
-                actions.push(execution.action.clone());
-                for observation in &execution.observations {
-                    observations.push(observation.clone());
+            let mut accepted_calls = BTreeSet::new();
+            for call in response.message.tool_calls() {
+                accepted_calls.insert(call.id());
+            }
+            if let Some(executions) = executions.get(&response.attempt_id) {
+                for execution in executions {
+                    if !accepted_calls.contains(execution.tool_call_id.as_str()) {
+                        continue;
+                    }
+                    actions.push(execution.action.clone());
+                    for observation in &execution.observations {
+                        observations.push(observation.clone());
+                    }
                 }
             }
             trajectory.turns.push(ModelTurn {
@@ -273,11 +362,11 @@ impl Trajectory {
                 surface: attempt.request.prompt().tools().to_vec(),
                 schema_mode: attempt.schema_mode,
                 request_metadata: attempt.request.metadata().clone(),
-                assistant_message_index: *assistant_message_index,
+                assistant_message_index,
                 actions,
                 observations,
-                usage: response.usage.clone(),
-                timing: response.timing.clone(),
+                usage: output.usage.clone(),
+                timing: output.timing.clone(),
             });
         }
         trajectory

@@ -1,13 +1,10 @@
 use serde::{Deserialize, Serialize};
 
-use crate::provider::conversation::ConversationMessage;
-use crate::provider::model::ModelToolDefinition;
+use crate::runtime::agent::PromptPreview;
 use crate::runtime::trajectory::ModelAttempt;
-use crate::semantic::domain::ActionDomain;
 use crate::semantic::observation::CommandFinished;
 use crate::session::output::{CommandResult, RecordedOutput};
 use crate::skill::{SkillCatalogSnapshot, SkillManifest};
-use crate::surface::compiler::SchemaConstraintMode;
 
 /// Summarizes one submitted turn for history navigation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -36,23 +33,6 @@ pub struct CommandOutputInspection {
     pub turn: u64,
     /// Stores captured commands in execution order.
     pub commands: Vec<CommandFinished>,
-}
-
-/// Describes the provider-neutral prefix prepared for the next model request.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ContextInspection {
-    /// Stores the complete system prompt.
-    pub system_prompt: String,
-    /// Stores provider-neutral messages in request order.
-    pub messages: Vec<ConversationMessage>,
-    /// Stores exact model-visible tool definitions.
-    pub tools: Vec<ModelToolDefinition>,
-    /// Stores the knowledge-derived action domain.
-    pub action_domain: ActionDomain,
-    /// Stores the selected schema constraint mode.
-    pub schema_mode: SchemaConstraintMode,
-    /// Stores the approximate input-token count.
-    pub estimated_input_tokens: usize,
 }
 
 /// Describes the process-local skill catalog and active manifests.
@@ -88,7 +68,7 @@ pub enum InterpreterInspection {
     /// Preserves full captured command output for one selected turn.
     CommandOutput(Box<CommandOutputInspection>),
     /// Describes the prefix for the next model request.
-    Context(Box<ContextInspection>),
+    Context(Box<PromptPreview>),
     /// Describes the skill catalog and active manifests.
     Skills(Box<SkillInspection>),
     /// Preserves one exact dispatched model request.

@@ -1,10 +1,13 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use ansi::semantic::action::{Action, Edit, Read, Replacement};
+use ansi::semantic::action::{
+    Action, Bash, Edit, Glob, Read, Replacement, Search, SearchOutput, Write, WriteTarget,
+};
 use ansi::semantic::domain::{AuthorizationError, derive_action_domain};
 use ansi::semantic::knowledge::KnowledgeState;
 use ansi::semantic::observation::{
-    FileRead, Observation, ObservedFile, StaleAction, WorkspaceObserved,
+    FileRead, FileWritten, FilesFound, Observation, ObservedFile, SearchCompleted, StaleAction,
+    WorkspaceObserved,
 };
 use ansi::semantic::refs::{FileId, FileRef, Revision, WorkspaceRevision};
 
@@ -32,6 +35,60 @@ fn observed(workspace_revision: &str, files: &[(FileRef, &str, &str)]) -> Observ
             .collect(),
         workspace_revision: workspace(workspace_revision),
     })
+}
+
+#[test]
+fn derived_domains_have_no_unconditional_action_availability_state() {
+    let domain = derive_action_domain(&KnowledgeState::new());
+    let value = serde_json::to_value(&domain).unwrap();
+    for field in [
+        "search_available",
+        "glob_available",
+        "create_available",
+        "bash_available",
+    ] {
+        assert!(value.get(field).is_none(), "domain retained {field}");
+    }
+    assert_eq!(
+        domain.validate(&Action::Search(Search {
+            pattern: String::new(),
+            path: None,
+            glob: None,
+            output: SearchOutput::Content,
+            before: 0,
+            after: 0,
+            case_insensitive: false,
+            file_type: None,
+            head_limit: None,
+            offset: 0,
+            multiline: false,
+        })),
+        Err(AuthorizationError::EmptySearchQuery)
+    );
+    assert_eq!(
+        domain.validate(&Action::Glob(Glob {
+            pattern: String::new(),
+            path: None,
+        })),
+        Err(AuthorizationError::EmptyGlobPattern)
+    );
+    assert_eq!(
+        domain.validate(&Action::Bash(Bash {
+            command: String::new(),
+            timeout_millis: None,
+        })),
+        Err(AuthorizationError::EmptyCommand)
+    );
+    assert!(
+        domain
+            .validate(&Action::Write(Write {
+                target: WriteTarget::Create {
+                    path: PathBuf::from("new.txt"),
+                },
+                content: String::new(),
+            }))
+            .is_ok()
+    );
 }
 
 #[test]
@@ -70,7 +127,7 @@ fn read_snapshot_unlocks_only_a_revision_bound_exact_edit() {
         }],
         replace_all: false,
     });
-    assert!(after_read.authorize(&valid, &state).is_ok());
+    assert!(after_read.authorize(valid, &state).is_ok());
 
     let invented_search = Action::Edit(Edit {
         file: source,
@@ -82,7 +139,7 @@ fn read_snapshot_unlocks_only_a_revision_bound_exact_edit() {
         replace_all: false,
     });
     assert_eq!(
-        after_read.authorize(&invented_search, &state),
+        after_read.authorize(invented_search, &state),
         Err(AuthorizationError::EditSearchNotInSnapshot)
     );
 }
@@ -125,13 +182,48 @@ fn external_revision_evicts_the_stale_snapshot_and_revokes_editability() {
         replace_all: false,
     });
     assert_eq!(
-        pinned.authorize(&stale_edit, &state),
+        pinned.authorize(stale_edit, &state),
         Err(AuthorizationError::UneditableFile { file: source })
     );
     assert!(
         !derive_action_domain(&state)
             .editable_files()
             .contains_key(&source)
+    );
+}
+
+#[test]
+fn external_revision_revokes_a_pinned_overwrite() {
+    let source = file(1);
+    let mut state = KnowledgeState::new();
+    state.apply(&observed(
+        "workspace-1",
+        &[(source, "src/retry.py", "file-1")],
+    ));
+    state.apply(&Observation::FileRead(FileRead {
+        file: source,
+        revision: revision("file-1"),
+        offset: 1,
+        limit: 2_000,
+        contents: "old contents".into(),
+    }));
+    let pinned = derive_action_domain(&state);
+
+    state.apply(&observed(
+        "workspace-2",
+        &[(source, "src/retry.py", "file-2")],
+    ));
+    let stale_overwrite = Action::Write(Write {
+        target: WriteTarget::Overwrite {
+            file: source,
+            base_revision: revision("file-1"),
+        },
+        content: "new contents".to_owned(),
+    });
+
+    assert_eq!(
+        pinned.authorize(stale_overwrite, &state),
+        Err(AuthorizationError::UneditableFile { file: source })
     );
 }
 
@@ -163,11 +255,63 @@ fn stale_action_updates_current_revision_and_evicts_the_old_snapshot() {
         action: edit,
         expected_revision: Some(revision("file-1")),
         actual_revision: Some(revision("file-2")),
-        workspace_revision: workspace("workspace-2"),
     }));
 
     assert_eq!(state.current_revision(source), Some(&revision("file-2")));
     assert!(state.fresh_snapshot(source).is_none());
+    assert_eq!(state.workspace_revision(), Some(&workspace("workspace-1")));
+}
+
+#[test]
+fn primary_observations_update_files_without_advancing_the_workspace_revision() {
+    let existing = file(1);
+    let created = file(2);
+    let found = file(3);
+    let searched = file(4);
+    let mut state = KnowledgeState::new();
+    state.apply(&observed(
+        "workspace-1",
+        &[(existing, "existing.txt", "existing-1")],
+    ));
+
+    state.apply(&Observation::FileWritten(FileWritten {
+        file: created,
+        path: PathBuf::from("created.txt"),
+        previous_revision: None,
+        revision: revision("created-1"),
+        contents: "created".into(),
+    }));
+    state.apply(&Observation::FilesFound(FilesFound {
+        pattern: "*.rs".to_owned(),
+        files: vec![ObservedFile {
+            file: found,
+            path: PathBuf::from("found.rs"),
+            revision: revision("found-1"),
+        }],
+        truncated: false,
+    }));
+    state.apply(&Observation::SearchCompleted(SearchCompleted {
+        query: "needle".to_owned(),
+        output: SearchOutput::FilesWithMatches,
+        files: vec![ObservedFile {
+            file: searched,
+            path: PathBuf::from("searched.rs"),
+            revision: revision("searched-1"),
+        }],
+        matches: Vec::new(),
+        truncated: false,
+    }));
+
+    assert_eq!(state.workspace_revision(), Some(&workspace("workspace-1")));
+    for path in ["existing.txt", "created.txt", "found.rs", "searched.rs"] {
+        assert!(
+            state
+                .files()
+                .values()
+                .any(|known| known.is_present() && known.path() == Path::new(path))
+        );
+    }
+    assert_eq!(state.fresh_snapshot(created).unwrap().contents(), "created");
 }
 
 #[test]

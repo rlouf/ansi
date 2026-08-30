@@ -3,11 +3,11 @@ use ansi::capability::builtin::FS_READ;
 use ansi::capability::{Capability, CapabilityId, CapabilityOutcome, SessionContext, ToolContract};
 use ansi::provider::conversation::{AssistantMessage, ToolCall};
 use ansi::provider::model::{
-    CancellationToken, ConversationModel, ModelEventSink, ModelGeneration, ModelOutput,
-    ModelRequest, ModelToolDefinition,
+    CancellationToken, ConversationModel, ModelError, ModelEventSink, ModelGeneration, ModelOutput,
+    ModelRequest, ModelRequestMetadata, ModelRequestMode, ModelToolDefinition,
 };
 use ansi::runtime::agent::CodingStepOutcome;
-use ansi::runtime::context::PromptTransform;
+use ansi::runtime::context::{Prompt, PromptTransform};
 use ansi::runtime::harness::HarnessError;
 use ansi::surface::presentation::StructuredTool;
 use ansi::surface::profile::{ModelProfile, pi};
@@ -82,6 +82,29 @@ impl Capability for CountingCapability {
     }
 }
 
+struct NamedCountingCapability {
+    id: &'static str,
+    executions: Arc<AtomicUsize>,
+}
+
+impl Capability for NamedCountingCapability {
+    fn contract(&self) -> ToolContract {
+        ToolContract::new(
+            CapabilityId::new(self.id),
+            serde_json::json!({"type": "object"}),
+        )
+    }
+
+    fn execute(
+        &self,
+        _context: &SessionContext,
+        _arguments: serde_json::Value,
+    ) -> CapabilityOutcome {
+        self.executions.fetch_add(1, Ordering::SeqCst);
+        CapabilityOutcome::success("counted")
+    }
+}
+
 struct ShadowRead;
 
 impl Capability for ShadowRead {
@@ -117,6 +140,22 @@ fn world_and_capability_contracts_share_one_validated_registry() {
 struct SingleCallModel;
 
 impl ConversationModel for SingleCallModel {
+    fn prepare_request(
+        &self,
+        prompt: Arc<Prompt>,
+        mode: ModelRequestMode,
+    ) -> Result<ModelRequest, ModelError> {
+        let metadata =
+            ModelRequestMetadata::new("single-call", "test", serde_json::json!({"mode": mode}));
+        let payload = serde_json::json!({
+            "system_prompt": prompt.system_prompt(),
+            "conversation": prompt.conversation(),
+            "tools": prompt.tools(),
+            "mode": mode,
+        });
+        Ok(ModelRequest::new(metadata, mode, prompt, payload))
+    }
+
     fn generate<'a>(
         &'a mut self,
         _request: &'a ModelRequest,
@@ -128,6 +167,7 @@ impl ConversationModel for SingleCallModel {
                 message: AssistantMessage::new("", vec![ToolCall::new("call_1", "count", "{}")]),
                 usage: None,
                 timing: None,
+                provider_response: None,
             })
         })
     }
@@ -169,6 +209,45 @@ fn capability_owns_its_contract_and_execution() {
         }
     );
     assert_eq!(executions.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn capability_routes_remain_attached_to_their_provider() {
+    let first = Arc::new(AtomicUsize::new(0));
+    let second = Arc::new(AtomicUsize::new(0));
+    let binding = StructuredTool::new(
+        CapabilityId::new("test.second"),
+        ModelToolDefinition::new(
+            "count",
+            "Count one invocation.",
+            serde_json::json!({"type": "object"}),
+        ),
+    );
+    let harness = Harness::builder()
+        .capability(NamedCountingCapability {
+            id: "test.first",
+            executions: Arc::clone(&first),
+        })
+        .capability(NamedCountingCapability {
+            id: "test.second",
+            executions: Arc::clone(&second),
+        })
+        .profile(ModelProfile::new("counter", "Use count.").bind(binding))
+        .build()
+        .unwrap();
+    let workspace = TempDir::new().unwrap();
+    let session = harness.session(workspace.path(), None).unwrap();
+
+    let mut agent = session.into_agent(SingleCallModel, "Count once.").unwrap();
+    assert_eq!(
+        agent.step().unwrap(),
+        CodingStepOutcome::Continue {
+            tool_results: 1,
+            tool_errors: 0,
+        }
+    );
+    assert_eq!(first.load(Ordering::SeqCst), 0);
+    assert_eq!(second.load(Ordering::SeqCst), 1);
 }
 
 #[test]

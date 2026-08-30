@@ -22,9 +22,9 @@ use super::host::{DetachedHost, HostError, InterpreterHost};
 use super::projection::*;
 use super::session::{SessionCoordinator, SessionRecording, SessionStoreSelection, SessionSwitch};
 use super::{
-    CommandOutputInspection, ContextInspection, InterpreterCommand, InterpreterEvent,
-    InterpreterInspection, InterpreterOutcome, InterpreterRequest, ShellInput as UserShellCommand,
-    SkillInspection, TurnInspection, TurnSummary,
+    CommandOutputInspection, InterpreterCommand, InterpreterEvent, InterpreterInspection,
+    InterpreterOutcome, InterpreterRequest, ShellInput as UserShellCommand, SkillInspection,
+    TurnInspection, TurnSummary,
 };
 use crate::session::output::RecordedOutput;
 use crate::session::transcript::SessionInput;
@@ -110,24 +110,6 @@ impl From<HostError> for InterpreterError {
             message: error.to_string(),
         }
     }
-}
-
-/// Handles parsed input without depending on a terminal implementation.
-pub trait InterpreterBackend {
-    /// Processes one input and emits structured output in display order.
-    ///
-    /// # Errors
-    ///
-    /// Returns a backend error when model generation or capability execution
-    /// cannot safely continue.
-    fn submit(
-        &mut self,
-        input: InterpreterRequest,
-        emit: &mut dyn FnMut(InterpreterEvent),
-    ) -> Result<InterpreterOutcome, InterpreterError>;
-
-    /// Requests cooperative cancellation of the active model generation.
-    fn cancel(&mut self);
 }
 
 /// Runs the terminal workflow against one stateful [`CodingAgent<M, T>`].
@@ -278,10 +260,12 @@ where
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
         self.cancellation.store(false, Ordering::SeqCst);
+        let input = SessionInput::Text(text.clone());
+        self.sessions
+            .begin_write(&self.agent, &input, SessionRecording::Numbered)?;
         let cursor = self.agent.session_event_cursor();
         self.agent.abandon_turn()?;
         self.agent.submit_user(&text)?;
-        self.sessions.attach_pending(&self.agent)?;
         let mut output = Vec::new();
         let maximum_steps = self.step_budget.maximum();
         let mut steps = 0_usize;
@@ -291,7 +275,7 @@ where
                 self.sessions.record(
                     &mut self.agent,
                     cursor,
-                    SessionInput::Text(text),
+                    input,
                     output,
                     SessionRecording::Numbered,
                 )?;
@@ -321,7 +305,7 @@ where
                     self.sessions.record(
                         &mut self.agent,
                         cursor,
-                        SessionInput::Text(text),
+                        input,
                         output,
                         SessionRecording::Numbered,
                     )?;
@@ -368,7 +352,7 @@ where
                     self.sessions.record(
                         &mut self.agent,
                         cursor,
-                        SessionInput::Text(text),
+                        input,
                         output,
                         SessionRecording::Numbered,
                     )?;
@@ -395,8 +379,10 @@ where
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
         self.cancellation.store(false, Ordering::SeqCst);
+        let input = SessionInput::Shell(UserShellCommand::Captured(command.clone()));
+        self.sessions
+            .begin_write(&self.agent, &input, SessionRecording::Numbered)?;
         let cursor = self.agent.session_event_cursor();
-        self.sessions.attach_pending(&self.agent)?;
         let mut output = Vec::new();
         let paths = known_paths(&self.agent);
         let action = Action::Bash(Bash {
@@ -422,7 +408,7 @@ where
         self.sessions.record(
             &mut self.agent,
             cursor,
-            SessionInput::Shell(UserShellCommand::Captured(command)),
+            input,
             output,
             SessionRecording::Numbered,
         )?;
@@ -434,6 +420,9 @@ where
         invocation: UserShellInvocation,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
+        let input = SessionInput::Shell(UserShellCommand::Inherited(invocation.clone()));
+        self.sessions
+            .begin_write(&self.agent, &input, SessionRecording::Numbered)?;
         let cursor = self.agent.session_event_cursor();
         let shell = self.host.shell_program();
         let display = match &invocation {
@@ -442,6 +431,7 @@ where
         };
         let mut output = Vec::new();
         emit_recorded(RecordedOutput::ShellCommand(display), emit, &mut output);
+        self.sessions.checkpoint_current(&self.agent)?;
         let status = self
             .host
             .run_shell(&invocation, self.agent.workspace_root())?;
@@ -453,7 +443,7 @@ where
         self.sessions.record(
             &mut self.agent,
             cursor,
-            SessionInput::Shell(UserShellCommand::Inherited(invocation)),
+            input,
             output,
             SessionRecording::Numbered,
         )?;
@@ -464,6 +454,9 @@ where
         &mut self,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
+        let input = SessionInput::Diff;
+        self.sessions
+            .begin_write(&self.agent, &input, SessionRecording::Transient)?;
         let cursor = self.agent.session_event_cursor();
         let mut output = Vec::new();
         if self.host.can_show_workspace_diff() {
@@ -479,7 +472,7 @@ where
             self.sessions.record(
                 &mut self.agent,
                 cursor,
-                SessionInput::Diff,
+                input,
                 output,
                 SessionRecording::Transient,
             )?;
@@ -500,7 +493,7 @@ where
             paths,
             emit,
             &mut output,
-            |_event| Ok(()),
+            |checkpoint| self.sessions.checkpoint(checkpoint),
             move |agent, sink| agent.execute_transient_action(action, sink),
         );
         result?;
@@ -508,7 +501,7 @@ where
         self.sessions.record(
             &mut self.agent,
             cursor,
-            SessionInput::Diff,
+            input,
             output,
             SessionRecording::Transient,
         )?;
@@ -529,15 +522,7 @@ where
             InterpreterCommand::Output(number) => self.output(number, emit)?,
             InterpreterCommand::Context => {
                 let preview = self.agent.preview_prompt()?;
-                let prompt = preview.prompt();
-                let inspection = InterpreterInspection::Context(Box::new(ContextInspection {
-                    system_prompt: prompt.system_prompt().to_owned(),
-                    messages: prompt.conversation().messages().to_vec(),
-                    tools: prompt.tools().to_vec(),
-                    action_domain: preview.action_domain().clone(),
-                    schema_mode: preview.schema_mode(),
-                    estimated_input_tokens: preview.estimated_input_tokens(),
-                }));
+                let inspection = InterpreterInspection::Context(Box::new(preview));
                 self.emit_inspection(inspection, emit)?;
             }
             InterpreterCommand::Skills => {
@@ -778,12 +763,18 @@ fn last_model_attempt(events: &[SessionEvent]) -> Option<ModelAttempt> {
     None
 }
 
-impl<M, T> InterpreterBackend for Interpreter<M, T>
+impl<M, T> Interpreter<M, T>
 where
     M: ConversationModel,
     T: AgentEnvironment,
 {
-    fn submit(
+    /// Processes one input and emits structured output in display order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an interpreter error when model generation or capability
+    /// execution cannot safely continue.
+    pub fn submit(
         &mut self,
         input: InterpreterRequest,
         emit: &mut dyn FnMut(InterpreterEvent),
@@ -795,7 +786,8 @@ where
         }
     }
 
-    fn cancel(&mut self) {
+    /// Requests cooperative cancellation of the active model generation.
+    pub fn cancel(&mut self) {
         self.cancellation.store(true, Ordering::SeqCst);
     }
 }

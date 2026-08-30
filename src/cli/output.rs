@@ -119,15 +119,16 @@ impl CliOutput {
     }
 }
 
-pub(super) fn submit_interpreter_request<B>(
-    backend: &mut B,
+pub(super) fn submit_interpreter_request<M, T>(
+    backend: &mut Interpreter<M, T>,
     request: InterpreterRequest,
     turn: Option<u64>,
     fallback_turn: u64,
     output: &mut CliOutput,
 ) -> Result<Result<InterpreterOutcome, InterpreterError>, CliError>
 where
-    B: InterpreterBackend,
+    M: ConversationModel,
+    T: crate::runtime::agent::AgentEnvironment,
 {
     let mode = presentation_mode(&request);
     output

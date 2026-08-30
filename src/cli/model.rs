@@ -1,5 +1,7 @@
 use super::*;
 
+use std::sync::Arc;
+
 #[derive(Debug, Args)]
 pub(super) struct ModelArgs {
     #[arg(
@@ -90,7 +92,7 @@ pub(super) enum CliModel {
 impl ConversationModel for CliModel {
     fn prepare_request(
         &self,
-        prompt: &Prompt,
+        prompt: Arc<Prompt>,
         mode: ModelRequestMode,
     ) -> Result<ModelRequest, ModelError> {
         match self {
@@ -117,7 +119,7 @@ pub(super) struct AgentLaunch {
     config: CliModelConfig,
     constraints: SchemaConstraintMode,
     profile: Option<String>,
-    prompt_transform: PromptTransform,
+    prompt_transform: Option<PromptTransform>,
 }
 
 pub(super) type CliAgent = CodingAgent<CliModel, SessionEnvironment>;
@@ -186,13 +188,13 @@ impl ModelArgs {
             }
         };
         let prompt_transform = match (trim_historical_tool_results_over, max_prompt_tokens) {
-            (Some(max_content_chars), None) => PromptTransform::StructuralTrim {
+            (Some(max_content_chars), None) => Some(PromptTransform::StructuralTrim {
                 max_content_chars: max_content_chars.get(),
-            },
-            (None, Some(max_tokens)) => PromptTransform::DropOldest {
+            }),
+            (None, Some(max_tokens)) => Some(PromptTransform::DropOldest {
                 max_tokens: max_tokens.get(),
-            },
-            (None, None) => PromptTransform::None,
+            }),
+            (None, None) => None,
             (Some(_max_content_chars), Some(_max_tokens)) => {
                 unreachable!("clap rejects conflicting prompt transform options")
             }
@@ -230,7 +232,10 @@ impl AgentLaunch {
     }
 
     fn configure_agent(&self, agent: CliAgent) -> CliAgent {
-        let agent = agent.with_prompt_transform(self.prompt_transform);
+        let agent = match self.prompt_transform {
+            Some(prompt_transform) => agent.with_prompt_transform(prompt_transform),
+            None => agent,
+        };
         match self.constraints {
             SchemaConstraintMode::Baseline => agent.with_compiler(BaselineSchemaCompiler::new()),
             SchemaConstraintMode::Static => agent.with_compiler(StaticSchemaCompiler::new()),
@@ -241,5 +246,45 @@ impl AgentLaunch {
     pub(super) fn interactive_agent(&self, session: HarnessSession) -> CliAgent {
         let agent = session.into_interactive_agent(self.model());
         self.configure_agent(agent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::surface::profile::ModelProfile;
+    use crate::world::filesystem::FilesystemProvider;
+    use tempfile::TempDir;
+
+    #[test]
+    fn absent_cli_transform_preserves_the_harness_transform() {
+        let transform = PromptTransform::StructuralTrim {
+            max_content_chars: 256,
+        };
+        let harness = Harness::builder()
+            .world(FilesystemProvider)
+            .default_profile(ModelProfile::pi())
+            .prompt_transform(transform)
+            .build()
+            .unwrap();
+        let workspace = TempDir::new().unwrap();
+        let session = harness.session(workspace.path(), None).unwrap();
+        let launch = ModelArgs {
+            provider: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: None,
+            constraints: None,
+            profile: None,
+            trim_historical_tool_results_over: None,
+            max_prompt_tokens: None,
+            bearer_token_env: None,
+        }
+        .resolve()
+        .unwrap();
+
+        let agent = launch.interactive_agent(session);
+
+        assert_eq!(agent.prompt_transform(), &transform);
     }
 }

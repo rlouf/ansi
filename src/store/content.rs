@@ -5,6 +5,11 @@ use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 
+#[cfg(test)]
+use std::cell::RefCell;
+#[cfg(test)]
+use std::collections::BTreeMap;
+
 use base64::Engine as _;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
@@ -14,6 +19,34 @@ use serde_json::Value;
 const OBJECT_DOMAIN: &str = "ansi 2026-08 cas object";
 const DERIVATION_DOMAIN: &str = "ansi 2026-08 cas derivation";
 const ADDRESS_PREFIX: &str = "b3:";
+
+#[cfg(test)]
+thread_local! {
+    static OBJECT_READS_BY_KIND: RefCell<BTreeMap<String, usize>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_object_read_metrics() {
+    OBJECT_READS_BY_KIND.with(|reads| reads.borrow_mut().clear());
+}
+
+#[cfg(test)]
+pub(crate) fn object_reads_for_kind(kind: &str) -> usize {
+    OBJECT_READS_BY_KIND.with(|reads| reads.borrow().get(kind).copied().unwrap_or_default())
+}
+
+#[cfg(test)]
+fn record_object_read(object: Option<&StoredObject>) {
+    let Some(object) = object else {
+        return;
+    };
+    OBJECT_READS_BY_KIND.with(|reads| {
+        let mut reads = reads.borrow_mut();
+        let count = reads.entry(object.kind().to_owned()).or_default();
+        *count = count.saturating_add(1);
+    });
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StoreError {
@@ -189,7 +222,6 @@ impl StoredObject {
         &self.schema
     }
 
-    #[cfg(test)]
     pub(crate) fn links(&self) -> &[ObjectId] {
         &self.links
     }
@@ -328,7 +360,10 @@ impl ContentStore {
     }
 
     pub(crate) fn get_object(&self, id: &ObjectId) -> Result<Option<StoredObject>, StoreError> {
-        read_object(&self.connection, id)
+        let object = read_object(&self.connection, id)?;
+        #[cfg(test)]
+        record_object_read(object.as_ref());
+        Ok(object)
     }
 
     pub(crate) fn ref_target(&self, name: &str) -> Result<Option<ObjectId>, StoreError> {
@@ -489,17 +524,24 @@ impl ContentStore {
             ))
         })?;
         let mut namespace = String::new();
-        let mut expected = 0_i64;
+        let mut previous = None;
         let mut count = 0_usize;
         for row in rows {
             let (seen_namespace, position, id) = row?;
             if seen_namespace != namespace {
                 namespace = seen_namespace;
-                expected = 0;
+                previous = None;
             }
-            if position != expected {
+            if position < 0 {
                 return Err(StoreError::Corrupt(format!(
-                    "index {namespace} has position {position}, expected {expected}"
+                    "index {namespace} has negative position {position}"
+                )));
+            }
+            if let Some(previous) = previous
+                && position <= previous
+            {
+                return Err(StoreError::Corrupt(format!(
+                    "index {namespace} positions are not strictly increasing"
                 )));
             }
             let id = id.parse::<ObjectId>()?;
@@ -508,7 +550,7 @@ impl ContentStore {
                     "index {namespace} points to missing object {id}"
                 )));
             }
-            expected = expected.saturating_add(1);
+            previous = Some(position);
             count = count.saturating_add(1);
         }
         Ok(count)
@@ -530,10 +572,6 @@ impl ContentStore {
         Ok(refs)
     }
 
-    pub(crate) fn index_len(&self, namespace: &str) -> Result<usize, StoreError> {
-        read_index_len(&self.connection, namespace)
-    }
-
     pub(crate) fn index_object_at(
         &self,
         namespace: &str,
@@ -542,27 +580,59 @@ impl ContentStore {
         read_index_object_at(&self.connection, namespace, position)
     }
 
-    pub(crate) fn index_position_of(
+    #[cfg(test)]
+    pub(crate) fn index_entries(
         &self,
         namespace: &str,
-        id: &ObjectId,
-    ) -> Result<Option<usize>, StoreError> {
-        let position = self
-            .connection
-            .query_row(
-                "SELECT position FROM object_indexes
-                 WHERE namespace = ?1 AND object_id = ?2
-                 ORDER BY position LIMIT 1",
-                params![namespace, id.as_str()],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?;
-        match position {
-            Some(position) => usize::try_from(position).map(Some).map_err(|error| {
+    ) -> Result<Vec<(usize, ObjectId)>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT position, object_id FROM object_indexes
+             WHERE namespace = ?1 ORDER BY position",
+        )?;
+        let rows = statement.query_map(params![namespace], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (position, id) = row?;
+            let position = usize::try_from(position).map_err(|error| {
                 StoreError::Corrupt(format!("index position is negative: {error}"))
-            }),
-            None => Ok(None),
+            })?;
+            entries.push((position, id.parse()?));
         }
+        Ok(entries)
+    }
+
+    pub(crate) fn index_entries_after(
+        &self,
+        namespace: &str,
+        after: Option<usize>,
+        limit: usize,
+    ) -> Result<Vec<(usize, ObjectId)>, StoreError> {
+        let after = match after {
+            Some(after) => i64::try_from(after).map_err(|error| {
+                StoreError::Corrupt(format!("index position is too large: {error}"))
+            })?,
+            None => -1,
+        };
+        let limit = i64::try_from(limit)
+            .map_err(|error| StoreError::Corrupt(format!("index page is too large: {error}")))?;
+        let mut statement = self.connection.prepare(
+            "SELECT position, object_id FROM object_indexes
+             WHERE namespace = ?1 AND position > ?2 ORDER BY position LIMIT ?3",
+        )?;
+        let rows = statement.query_map(params![namespace, after, limit], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (position, id) = row?;
+            let position = usize::try_from(position).map_err(|error| {
+                StoreError::Corrupt(format!("index position is negative: {error}"))
+            })?;
+            entries.push((position, id.parse()?));
+        }
+        Ok(entries)
     }
 
     pub(crate) fn setting(&self, key: &str) -> Result<Option<String>, StoreError> {
@@ -593,6 +663,10 @@ pub(crate) struct StoreTransaction<'store> {
 }
 
 impl StoreTransaction<'_> {
+    pub(crate) fn ref_target(&self, name: &str) -> Result<Option<ObjectId>, StoreError> {
+        read_ref(&self.transaction, name)
+    }
+
     pub(crate) fn refs(&self, prefix: &str) -> Result<Vec<(String, ObjectId)>, StoreError> {
         let mut statement = self.transaction.prepare(
             "SELECT name, object_id FROM refs WHERE name LIKE ?1 ESCAPE '\\' ORDER BY name",
@@ -699,16 +773,23 @@ impl StoreTransaction<'_> {
         Ok(())
     }
 
-    pub(crate) fn index_len(&self, namespace: &str) -> Result<usize, StoreError> {
-        read_index_len(&self.transaction, namespace)
-    }
-
     pub(crate) fn index_object_at(
         &self,
         namespace: &str,
         position: usize,
     ) -> Result<Option<ObjectId>, StoreError> {
         read_index_object_at(&self.transaction, namespace, position)
+    }
+
+    pub(crate) fn setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        self.transaction
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
     }
 
     pub(crate) fn append_index(
@@ -729,24 +810,15 @@ impl StoreTransaction<'_> {
     pub(crate) fn replace_index(
         &self,
         namespace: &str,
-        ids: &[ObjectId],
+        entries: &[(usize, ObjectId)],
     ) -> Result<(), StoreError> {
         self.transaction.execute(
             "DELETE FROM object_indexes WHERE namespace = ?1",
             params![namespace],
         )?;
-        for (position, id) in ids.iter().enumerate() {
-            self.append_index(namespace, position, id)?;
+        for (position, id) in entries {
+            self.append_index(namespace, *position, id)?;
         }
-        Ok(())
-    }
-
-    pub(crate) fn delete_refs(&self, prefix: &str) -> Result<(), StoreError> {
-        let pattern = format!("{}%", escape_like(prefix));
-        self.transaction.execute(
-            "DELETE FROM refs WHERE name LIKE ?1 ESCAPE '\\'",
-            params![pattern],
-        )?;
         Ok(())
     }
 
@@ -829,16 +901,6 @@ fn initialize_schema(connection: &Connection) -> Result<(), StoreError> {
          ) STRICT;",
     )?;
     Ok(())
-}
-
-fn read_index_len(connection: &Connection, namespace: &str) -> Result<usize, StoreError> {
-    let count = connection.query_row(
-        "SELECT COUNT(*) FROM object_indexes WHERE namespace = ?1",
-        params![namespace],
-        |row| row.get::<_, i64>(0),
-    )?;
-    usize::try_from(count)
-        .map_err(|error| StoreError::Corrupt(format!("index length is negative: {error}")))
 }
 
 fn read_index_object_at(
@@ -1200,7 +1262,10 @@ mod tests {
         transaction.append_index("example", 1, &second).unwrap();
         transaction.commit().unwrap();
 
-        assert_eq!(store.index_len("example").unwrap(), 2);
+        assert_eq!(
+            store.index_entries("example").unwrap(),
+            vec![(0, first.clone()), (1, second.clone())]
+        );
         assert_eq!(
             store.index_object_at("example", 0).unwrap(),
             Some(first.clone())
@@ -1210,10 +1275,35 @@ mod tests {
             Some(second.clone())
         );
         assert_eq!(store.index_object_at("example", 2).unwrap(), None);
-        assert_eq!(store.index_position_of("example", &first).unwrap(), Some(0));
-        assert_eq!(
-            store.index_position_of("example", &second).unwrap(),
-            Some(1)
-        );
+    }
+
+    #[test]
+    fn verification_accepts_sparse_object_indexes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = ContentStore::open(&root.path().join("store.sqlite")).unwrap();
+        let first = StoredObject::new_cbor(
+            "example",
+            "ansi.example.v1",
+            &json!({"text": "first"}),
+            Vec::new(),
+        )
+        .unwrap();
+        let third = StoredObject::new_cbor(
+            "example",
+            "ansi.example.v1",
+            &json!({"text": "third"}),
+            Vec::new(),
+        )
+        .unwrap();
+        let transaction = store.transaction().unwrap();
+        let first = transaction.put_object(&first).unwrap();
+        let third = transaction.put_object(&third).unwrap();
+        transaction.append_index("example", 0, &first).unwrap();
+        transaction.append_index("example", 2, &third).unwrap();
+        transaction.commit().unwrap();
+
+        let report = store.verify().unwrap();
+
+        assert_eq!(report.index_entries, 2);
     }
 }

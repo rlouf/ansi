@@ -13,8 +13,78 @@ use crate::semantic::action::{
 };
 use crate::semantic::domain::{ActionDomain, ActionPermit, AuthorizationError};
 use crate::semantic::knowledge::KnowledgeState;
-use crate::semantic::observation::{Observation, RejectionReason};
-use crate::surface::presentation::{ModelResultErrorCode, ModelVisibleResult, PresentationError};
+use crate::semantic::observation::{CommandTermination, Observation, RejectionReason};
+use crate::surface::presentation::{
+    MAX_MODEL_VISIBLE_RESULT_BYTES, ModelResultErrorCode, ModelVisibleResult, PresentationError,
+};
+
+const MODEL_VISIBLE_TRUNCATION_MARKER: &str = "\n[Model-visible result truncated].";
+
+struct BoundedText {
+    value: String,
+    limit: usize,
+    truncated: bool,
+}
+
+impl BoundedText {
+    fn new(limit: usize) -> Self {
+        Self {
+            value: String::new(),
+            limit,
+            truncated: false,
+        }
+    }
+
+    fn push_str(&mut self, value: &str) {
+        let remaining = self.limit.saturating_sub(self.value.len());
+        if value.len() <= remaining {
+            self.value.push_str(value);
+            return;
+        }
+        self.value
+            .push_str(&value[..value.floor_char_boundary(remaining)]);
+        self.truncated = true;
+    }
+
+    fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    fn finish_with_suffix(self, suffix: &str) -> String {
+        self.finish_with_suffix_and_marker(suffix, MODEL_VISIBLE_TRUNCATION_MARKER)
+    }
+
+    fn finish_with_suffix_and_marker(mut self, suffix: &str, truncation_marker: &str) -> String {
+        let marker = if self.truncated {
+            truncation_marker
+        } else {
+            ""
+        };
+        if self
+            .value
+            .len()
+            .saturating_add(suffix.len())
+            .saturating_add(marker.len())
+            > self.limit
+        {
+            self.truncated = true;
+        }
+        let marker = if self.truncated {
+            truncation_marker
+        } else {
+            ""
+        };
+        let retained = self
+            .limit
+            .saturating_sub(suffix.len())
+            .saturating_sub(marker.len());
+        self.value
+            .truncate(self.value.floor_char_boundary(retained));
+        self.value.push_str(suffix);
+        self.value.push_str(marker);
+        self.value
+    }
+}
 
 /// Either one semantic built-in action or a remaining custom capability invocation.
 #[derive(Debug)]
@@ -38,7 +108,7 @@ pub(crate) fn authorize_invocation(
 ) -> Result<AuthorizedInvocation, AuthorizationError> {
     match invocation {
         LoweredInvocation::Semantic(action) => domain
-            .authorize(&action, knowledge)
+            .authorize(action, knowledge)
             .map(AuthorizedInvocation::Semantic),
         LoweredInvocation::Capability(invocation) => {
             Ok(AuthorizedInvocation::Capability(invocation))
@@ -172,38 +242,45 @@ pub(crate) fn render_observation(
             workspace.workspace_revision
         )),
         Observation::FileRead(read) => {
-            let mut rendered = String::new();
-            let lines = read.contents.lines().collect::<Vec<_>>();
-            let start = read.offset.saturating_sub(1).min(lines.len());
-            let end = start.saturating_add(read.limit).min(lines.len());
-            if lines.is_empty() {
+            let line_count = read.contents.lines().count();
+            let start = read.offset.saturating_sub(1).min(line_count);
+            let end = start.saturating_add(read.limit).min(line_count);
+            let mut rendered = BoundedText::new(MAX_MODEL_VISIBLE_RESULT_BYTES);
+            if line_count == 0 {
                 rendered.push_str("(empty file)");
-            } else if start == lines.len() {
+            } else if start == line_count {
                 rendered.push_str(&format!(
                     "Offset {} is beyond the end of the file ({} lines).",
-                    read.offset,
-                    lines.len()
+                    read.offset, line_count
                 ));
             } else {
-                for (index, line) in lines[start..end].iter().enumerate() {
-                    rendered.push_str(&format!("{:>6}\t{}\n", start + index + 1, line));
-                    if rendered.len() >= 100_000 {
-                        rendered.truncate(rendered.floor_char_boundary(100_000));
-                        rendered.push_str("\n[Output truncated].");
+                for (index, line) in read
+                    .contents
+                    .lines()
+                    .skip(start)
+                    .take(read.limit)
+                    .enumerate()
+                {
+                    rendered.push_str(&format!("{:>6}\t", start + index + 1));
+                    rendered.push_str(line);
+                    rendered.push_str("\n");
+                    if rendered.is_truncated() {
                         break;
                     }
                 }
-                if end < lines.len() {
+                if end < line_count {
                     rendered.push_str(&format!(
                         "\n[Showing lines {}-{} of {}. Continue with offset={}].",
                         start + 1,
                         end,
-                        lines.len(),
+                        line_count,
                         end + 1
                     ));
                 }
             }
-            ModelVisibleResult::success(rendered)
+            ModelVisibleResult::success(
+                rendered.finish_with_suffix_and_marker("", "\n[Output truncated]."),
+            )
         }
         Observation::FileWritten(write) => ModelVisibleResult::success(format!(
             "Wrote {} at revision {}.",
@@ -211,43 +288,59 @@ pub(crate) fn render_observation(
             write.revision
         )),
         Observation::FilesFound(found) => {
-            if found.files.is_empty() {
-                ModelVisibleResult::success("No files found.")
+            let suffix = if found.truncated {
+                "\n[Results truncated; narrow the glob.]"
             } else {
-                ModelVisibleResult::success(
-                    found
-                        .files
-                        .iter()
-                        .map(|file| display_file(knowledge, *file))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                )
+                ""
+            };
+            if found.files.is_empty() {
+                ModelVisibleResult::success(format!("No files found.{suffix}"))
+            } else {
+                let mut rendered = BoundedText::new(MAX_MODEL_VISIBLE_RESULT_BYTES);
+                for (index, file) in found.files.iter().enumerate() {
+                    if index != 0 {
+                        rendered.push_str("\n");
+                    }
+                    rendered.push_str(&display_file(knowledge, file.file));
+                }
+                ModelVisibleResult::success(rendered.finish_with_suffix(suffix))
             }
         }
         Observation::SearchCompleted(search) => {
-            if search.matches.is_empty() {
-                ModelVisibleResult::success("No matches found.")
+            let suffix = if search.truncated {
+                "\n[Results truncated; narrow the search or use offset]."
             } else {
-                let mut rendered = search
-                    .matches
-                    .iter()
-                    .map(|matched| {
-                        let path = display_file(knowledge, matched.file);
-                        match search.output {
-                            SearchOutput::FilesWithMatches => path,
-                            SearchOutput::Count => format!("{path}:{}", matched.excerpt),
-                            SearchOutput::Content => matched.line.map_or_else(
-                                || format!("{path}:{}", matched.excerpt),
-                                |line| format!("{path}:{line}:{}", matched.excerpt),
-                            ),
+                ""
+            };
+            if search.matches.is_empty() {
+                ModelVisibleResult::success(format!("No matches found.{suffix}"))
+            } else {
+                let mut rendered = BoundedText::new(MAX_MODEL_VISIBLE_RESULT_BYTES);
+                for (index, matched) in search.matches.iter().enumerate() {
+                    if index != 0 {
+                        rendered.push_str("\n");
+                    }
+                    let path = display_file(knowledge, matched.file);
+                    rendered.push_str(&path);
+                    match search.output {
+                        SearchOutput::FilesWithMatches => {}
+                        SearchOutput::Count => {
+                            rendered.push_str(":");
+                            rendered.push_str(&matched.excerpt);
                         }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if search.truncated {
-                    rendered.push_str("\n[Results truncated; narrow the search or use offset].");
+                        SearchOutput::Content => {
+                            if let Some(line) = matched.line {
+                                rendered.push_str(&format!(":{line}"));
+                            }
+                            rendered.push_str(":");
+                            rendered.push_str(&matched.excerpt);
+                        }
+                    }
+                    if rendered.is_truncated() {
+                        break;
+                    }
                 }
-                ModelVisibleResult::success(rendered)
+                ModelVisibleResult::success(rendered.finish_with_suffix(suffix))
             }
         }
         Observation::EditApplied(edit) => ModelVisibleResult::success(format!(
@@ -256,22 +349,48 @@ pub(crate) fn render_observation(
             edit.revision
         )),
         Observation::CommandFinished(command) => {
-            let mut rendered = command.stdout.clone();
+            let timeout = match command.termination {
+                CommandTermination::Exited { .. } | CommandTermination::Signaled { .. } => false,
+                CommandTermination::TimedOut => true,
+            };
+            let prefix_bytes = if timeout {
+                "Error [timeout]: ".len()
+            } else {
+                0
+            };
+            let mut rendered =
+                BoundedText::new(MAX_MODEL_VISIBLE_RESULT_BYTES.saturating_sub(prefix_bytes));
+            rendered.push_str(&command.stdout);
             if !command.stderr.is_empty() {
-                if !rendered.is_empty() && !rendered.ends_with('\n') {
-                    rendered.push('\n');
+                if !command.stdout.is_empty() && !command.stdout.ends_with('\n') {
+                    rendered.push_str("\n");
                 }
                 rendered.push_str("[stderr]\n");
                 rendered.push_str(&command.stderr);
             }
-            if !rendered.is_empty() && !rendered.ends_with('\n') {
-                rendered.push('\n');
+            let mut suffix = String::new();
+            if command.stdout_truncated {
+                suffix.push_str("\n[stdout truncated]");
             }
-            let exit = command
-                .exit_code
-                .map_or_else(|| "signal".to_owned(), |code| code.to_string());
-            rendered.push_str(&format!("[exit {exit}]"));
-            ModelVisibleResult::success(rendered)
+            if command.stderr_truncated {
+                suffix.push_str("\n[stderr truncated]");
+            }
+            match command.termination {
+                CommandTermination::Exited { code } => {
+                    suffix.push_str(&format!("\n[exit {code}]"));
+                }
+                CommandTermination::Signaled { signal } => match signal {
+                    Some(signal) => suffix.push_str(&format!("\n[signal {signal}]")),
+                    None => suffix.push_str("\n[signal]"),
+                },
+                CommandTermination::TimedOut => suffix.push_str("\n[timed out]"),
+            }
+            let rendered = rendered.finish_with_suffix(&suffix);
+            if timeout {
+                ModelVisibleResult::error(ModelResultErrorCode::Timeout, rendered)
+            } else {
+                ModelVisibleResult::success(rendered)
+            }
         }
         Observation::StaleAction(stale) => ModelVisibleResult::error(
             ModelResultErrorCode::StaleRevision,

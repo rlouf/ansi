@@ -126,7 +126,7 @@ pub struct Search {
     pub case_insensitive: bool,
     /// Optional language/file-type filter.
     pub file_type: Option<String>,
-    /// Optional maximum number of returned entries; zero means all.
+    /// Optional maximum number of returned entries.
     pub head_limit: Option<usize>,
     /// Entry offset for pagination.
     pub offset: usize,

@@ -17,7 +17,7 @@ pub trait AgentEnvironment: Send {
         &mut self,
         action: Action,
         cancellation: &crate::provider::model::CancellationToken,
-    ) -> Result<crate::semantic::observation::Observation, WorldError>;
+    ) -> Result<crate::world::WorldExecution, WorldError>;
 
     /// Executes one custom capability invocation.
     fn execute_capability(&mut self, invocation: CapabilityInvocation) -> CapabilityOutcome {
@@ -51,7 +51,7 @@ impl AgentEnvironment for FilesystemWorld {
         &mut self,
         action: Action,
         cancellation: &crate::provider::model::CancellationToken,
-    ) -> Result<crate::semantic::observation::Observation, WorldError> {
+    ) -> Result<crate::world::WorldExecution, WorldError> {
         World::execute(self, action, cancellation)
     }
 }

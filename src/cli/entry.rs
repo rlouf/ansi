@@ -125,6 +125,8 @@ fn has_explicit_run_options(matches: &clap::ArgMatches) -> bool {
         "reasoning_effort",
         "constraints",
         "profile",
+        "trim_historical_tool_results_over",
+        "max_prompt_tokens",
         "bearer_token_env",
         "skills",
         "skill_dirs",

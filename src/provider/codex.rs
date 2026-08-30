@@ -7,6 +7,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -19,7 +20,7 @@ use crate::provider::conversation::{
 use crate::provider::model::{
     CancellationToken, ConversationModel, ModelConfigError, ModelError, ModelEvent, ModelEventSink,
     ModelGeneration, ModelOutput, ModelRequest, ModelRequestMetadata, ModelRequestMode,
-    ModelTiming, ModelToolDefinition, ModelUsage, ReasoningEffort,
+    ModelTiming, ModelToolDefinition, ModelUsage, ProviderResponseArtifact, ReasoningEffort,
 };
 use crate::runtime::context::Prompt;
 
@@ -516,6 +517,9 @@ impl ChatGptCodexModel {
             .limit(self.config.response_body_limit)
             .reader();
         let mut output = read_responses_stream(BufReader::new(reader), sink, cancellation)?;
+        if let Some(artifact) = &mut output.provider_response {
+            artifact.set_request_id(request_id);
+        }
         output.timing = Some(ModelTiming {
             wall_time_millis: elapsed_millis(started),
         });
@@ -536,8 +540,8 @@ impl fmt::Debug for ChatGptCodexModel {
 impl ConversationModel for ChatGptCodexModel {
     fn prepare_request(
         &self,
-        prompt: &Prompt,
-        mode: ModelRequestMode,
+        prompt: Arc<Prompt>,
+        _preferred_mode: ModelRequestMode,
     ) -> Result<ModelRequest, ModelError> {
         let metadata = ModelRequestMetadata::new(
             "openai-codex-responses",
@@ -560,7 +564,12 @@ impl ConversationModel for ChatGptCodexModel {
             prompt.conversation(),
             prompt.tools(),
         )?;
-        Ok(ModelRequest::new(metadata, mode, prompt.clone(), payload))
+        Ok(ModelRequest::new(
+            metadata,
+            ModelRequestMode::Streaming,
+            prompt,
+            payload,
+        ))
     }
 
     fn generate<'a>(
@@ -583,6 +592,7 @@ struct ResponsesAccumulator {
     output_items: Vec<serde_json::Value>,
     completed_output: Option<Vec<serde_json::Value>>,
     usage: Option<ModelUsage>,
+    documents: Vec<serde_json::Value>,
     completed: bool,
 }
 
@@ -638,6 +648,7 @@ fn apply_responses_event(
         serde_json::from_str(data).map_err(|error| ModelError::MalformedResponse {
             message: error.to_string(),
         })?;
+    accumulator.documents.push(event.clone());
     let kind = event
         .get("type")
         .and_then(serde_json::Value::as_str)
@@ -692,6 +703,11 @@ fn finish_responses_stream(accumulator: ResponsesAccumulator) -> Result<ModelOut
         message,
         usage: accumulator.usage,
         timing: None,
+        provider_response: Some(ProviderResponseArtifact::new(
+            "openai-codex-responses",
+            serde_json::Value::Array(accumulator.documents),
+            None,
+        )),
     })
 }
 
@@ -1190,6 +1206,15 @@ mod tests {
 
         assert_eq!(output.message.content(), "Hello.");
         assert_eq!(output.usage.unwrap().input_tokens, 12);
+        let artifact = output
+            .provider_response
+            .as_ref()
+            .expect("response events should be retained");
+        assert_eq!(artifact.provider(), "openai-codex-responses");
+        assert_eq!(artifact.request_id(), None);
+        let events_document = artifact.document().as_array().unwrap();
+        assert_eq!(events_document.len(), 4);
+        assert_eq!(events_document[3], completed);
         assert_eq!(
             events.0,
             vec![ModelEvent::AssistantTextDelta(String::from("Hello."))]
@@ -1264,7 +1289,7 @@ mod tests {
             });
             let body = format!("data: {completed}\n\ndata: [DONE]\n\n");
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Request-Id: request-codex-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             stream.write_all(response.as_bytes()).unwrap();
@@ -1275,12 +1300,13 @@ mod tests {
         let conversation = Conversation::new("hello").unwrap();
         let tool =
             ModelToolDefinition::new("read", "Read a file", serde_json::json!({"type": "object"}));
-        let prompt = Prompt::new("system", conversation, vec![tool]);
+        let prompt = Arc::new(Prompt::new("system", conversation, vec![tool]));
 
         let mut events = RecordingEvents::default();
         let request = model
-            .prepare_request(&prompt, ModelRequestMode::Complete)
+            .prepare_request(prompt, ModelRequestMode::Complete)
             .unwrap();
+        assert_eq!(request.mode(), ModelRequestMode::Streaming);
         let output = model
             .generate_blocking(&request, &mut events, CancellationToken::new())
             .unwrap();
@@ -1289,6 +1315,11 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(body).unwrap();
 
         assert_eq!(output.message.content(), "Ready.");
+        let artifact = output
+            .provider_response
+            .as_ref()
+            .expect("provider response should be retained");
+        assert_eq!(artifact.request_id(), Some("request-codex-1"));
         assert!(headers.starts_with("POST /codex/responses HTTP/1.1"));
         assert!(headers.to_ascii_lowercase().contains("originator: ansi"));
         assert!(

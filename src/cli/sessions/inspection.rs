@@ -6,8 +6,8 @@ pub(super) fn render_session_inspection(
     args: &SessionShowArgs,
     json_output: bool,
 ) -> Result<(), CliError> {
-    let view = inspection_view(snapshot, args)?;
     if json_output {
+        let view = inspection_view(snapshot, args)?;
         println!(
             "{}",
             encode_cli_json(&json!({
@@ -49,15 +49,16 @@ fn inspection_session_value(workspace_root: &std::path::Path, summary: &SessionS
 
 fn inspection_view(snapshot: &SessionSnapshot, args: &SessionShowArgs) -> Result<Value, CliError> {
     if args.events {
-        return Ok(events_view(snapshot, args.after, args.limit));
+        return events_view(snapshot, args.after, args.limit);
     }
     let selected = selected_turn(snapshot, args)?;
     if args.output {
         let Some(entry) = selected else {
             return Err(usage_error("--output requires a selected turn"));
         };
+        let entry = hydrated_entry(snapshot, entry)?;
         let mut commands = Vec::new();
-        for command in session_command_observations(entry) {
+        for command in session_command_observations(&entry) {
             commands.push(command_value(command));
         }
         return Ok(json!({
@@ -71,13 +72,14 @@ fn inspection_view(snapshot: &SessionSnapshot, args: &SessionShowArgs) -> Result
         let attempt = selected_attempt(snapshot, selected)?;
         return Ok(json!({
             "kind": "request",
-            "attempt": attempt_value(attempt),
+            "attempt": attempt_value(&attempt),
         }));
     }
     if let Some(entry) = selected {
+        let entry = hydrated_entry(snapshot, entry)?;
         return Ok(json!({
             "kind": "turn",
-            "turn": turn_value(entry, true),
+            "turn": turn_value(&entry, true),
         }));
     }
     let mut turns = Vec::new();
@@ -113,12 +115,15 @@ fn selected_turn<'a>(
     Ok(None)
 }
 
-fn selected_attempt<'a>(
-    snapshot: &'a SessionSnapshot,
-    selected: Option<&'a TranscriptEntry>,
-) -> Result<&'a ModelAttempt, CliError> {
+fn selected_attempt(
+    snapshot: &SessionSnapshot,
+    selected: Option<&TranscriptEntry>,
+) -> Result<ModelAttempt, CliError> {
     if let Some(entry) = selected {
-        for event in entry.agent_events.iter().rev() {
+        let events = snapshot
+            .entry_events(entry.id)
+            .map_err(session_backend_error)?;
+        for event in events.into_iter().rev() {
             if let SessionEvent::ModelAttemptPrepared(attempt) = event {
                 return Ok(attempt);
             }
@@ -128,13 +133,27 @@ fn selected_attempt<'a>(
     }
     let events = snapshot.log.active_events();
     for entry in events.into_iter().rev() {
-        for event in entry.agent_events.iter().rev() {
+        let events = snapshot
+            .entry_events(entry.id)
+            .map_err(session_backend_error)?;
+        for event in events.into_iter().rev() {
             if let SessionEvent::ModelAttemptPrepared(attempt) = event {
                 return Ok(attempt);
             }
         }
     }
     Err(usage_error("session has no committed model request"))
+}
+
+fn hydrated_entry(
+    snapshot: &SessionSnapshot,
+    entry: &TranscriptEntry,
+) -> Result<TranscriptEntry, CliError> {
+    let mut entry = entry.clone();
+    entry.agent_events = snapshot
+        .entry_events(entry.id)
+        .map_err(session_backend_error)?;
+    Ok(entry)
 }
 
 fn turn_value(entry: &TranscriptEntry, complete: bool) -> Value {
@@ -234,13 +253,12 @@ fn command_value(command: &crate::semantic::observation::CommandFinished) -> Val
         "outcome": command_outcome_name(
             crate::interpreter::projection::compact_command_result(command).outcome
         ),
-        "exit_code": command.exit_code,
+        "termination": command.termination,
         "stdout": command.stdout,
         "stdout_truncated": command.stdout_truncated,
         "stderr": command.stderr,
         "stderr_truncated": command.stderr_truncated,
         "duration_millis": command.duration_millis,
-        "timed_out": command.timed_out,
     })
 }
 
@@ -273,6 +291,9 @@ fn session_event_value(event: &SessionEvent) -> Value {
     match event {
         SessionEvent::ModelAttemptPrepared(attempt) => {
             json!({"kind": "model_attempt_prepared", "attempt": attempt_value(attempt)})
+        }
+        SessionEvent::ModelOutputReceived(output) => {
+            json!({"kind": "model_output_received", "output": output})
         }
         SessionEvent::ModelAttemptFailed(failure) => {
             json!({"kind": "model_attempt_failed", "failure": failure})
@@ -316,7 +337,7 @@ fn events_view(
     snapshot: &SessionSnapshot,
     after: Option<u64>,
     limit: Option<NonZeroUsize>,
-) -> Value {
+) -> Result<Value, CliError> {
     let after = after.unwrap_or_default();
     let mut events = Vec::new();
     for entry in snapshot.log.active_events() {
@@ -332,8 +353,11 @@ fn events_view(
         for output in &entry.output {
             outputs.push(recorded_output_value(output));
         }
+        let agent_events = snapshot
+            .entry_events(entry.id)
+            .map_err(session_backend_error)?;
         let mut journal = Vec::new();
-        for event in &entry.agent_events {
+        for event in &agent_events {
             journal.push(session_event_value(event));
         }
         events.push(json!({
@@ -354,12 +378,12 @@ fn events_view(
     for checkpoint in &snapshot.checkpoints {
         checkpoints.push(session_event_value(checkpoint));
     }
-    json!({
+    Ok(json!({
         "kind": "events",
         "events": events,
         "checkpoints": checkpoints,
         "next_after": next_after,
-    })
+    }))
 }
 
 fn event_number(event: Option<crate::session::transcript::TranscriptEventId>) -> Option<u64> {
@@ -378,11 +402,12 @@ fn render_inspection_human(
         let Some(entry) = selected else {
             return Err(usage_error("--output requires a selected turn"));
         };
-        return render_commands_human(entry);
+        let entry = hydrated_entry(snapshot, entry)?;
+        return render_commands_human(&entry);
     }
     if args.request {
         let attempt = selected_attempt(snapshot, selected)?;
-        let inspection = InterpreterInspection::Request(Box::new(attempt.clone()));
+        let inspection = InterpreterInspection::Request(Box::new(attempt));
         let rendered = crate::ui::line::inspection::render_inspection(&inspection);
         println!("{rendered}");
         return Ok(());
@@ -438,6 +463,9 @@ fn render_events_human(
         {
             break;
         }
+        let _agent_events = snapshot
+            .entry_events(entry.id)
+            .map_err(session_backend_error)?;
         match entry.turn {
             Some(turn) => println!(
                 "event {}  turn {turn}  {}",
@@ -457,6 +485,7 @@ fn render_events_human(
 const fn session_event_kind(event: &SessionEvent) -> &'static str {
     match event {
         SessionEvent::ModelAttemptPrepared(_attempt) => "model_attempt_prepared",
+        SessionEvent::ModelOutputReceived(_output) => "model_output_received",
         SessionEvent::ModelAttemptFailed(_failure) => "model_attempt_failed",
         SessionEvent::ModelResponded(_response) => "model_responded",
         SessionEvent::ActionExecuted(_execution) => "action_executed",

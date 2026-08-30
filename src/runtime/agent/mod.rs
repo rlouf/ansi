@@ -26,8 +26,8 @@ use crate::provider::conversation::{
     ToolResultMessage, UserMessage,
 };
 use crate::provider::model::{
-    CancellationToken, ConversationModel, ModelError, ModelEvent, ModelEventSink, ModelOutput,
-    ModelRequestMode, ModelToolDefinition,
+    CancellationToken, ConversationModel, ModelError, ModelEvent, ModelEventSink, ModelRequestMode,
+    ModelToolDefinition,
 };
 use crate::semantic::action::Action;
 use crate::semantic::domain::{ActionDomain, derive_action_domain};
@@ -45,13 +45,18 @@ use crate::surface::lowering::{
 use crate::surface::presentation::{ModelResultErrorCode, ModelSurface, ModelVisibleResult};
 use crate::surface::profile::ModelProfile;
 use crate::world::filesystem::{FilesystemProvider, FilesystemWorld};
-use crate::world::{World, WorldError};
+use crate::world::{WorkspaceRefresh, World, WorldError};
 
 use super::context::{
     ContextTransform, Prompt, PromptBuilder, PromptError, PromptProjection, PromptTransform,
 };
-use super::session::{SessionEvent, SessionJournal, SessionProjection};
-use super::trajectory::{ActionExecution, ModelAttempt, ModelFailure, ModelResponse, Trajectory};
+use super::session::{
+    PersistedProjectionFact, RuntimeCheckpoint, SessionEvent, SessionJournal, SessionProjection,
+};
+use super::trajectory::{
+    ActionExecution, ModelAttempt, ModelFailure, ModelOutputRecord, ModelResponse,
+    ResponseProjection, Trajectory,
+};
 
 const TEXT_CALL_ID_PREFIX: &str = "presentation_text_";
 
@@ -397,43 +402,39 @@ where
             active_skill_digests.push(manifest.digest.clone());
         }
         let attempts = self.recovery.model_attempts_per_turn();
-        let request_mode = if sink.wants_model_streaming() {
+        let preferred_mode = if sink.wants_model_streaming() {
             ModelRequestMode::Streaming
         } else {
             ModelRequestMode::Complete
         };
+        let request = self
+            .model
+            .prepare_request(Arc::clone(&prompt), preferred_mode)
+            .map_err(CodingAgentError::Model)?;
         let mut number = 0;
         let (attempt_id, tool_call_count) = loop {
             number += 1;
             let started = Instant::now();
-            let request = self.model.prepare_request(&prompt, request_mode);
-            let generated = match request {
-                Ok(request) => {
-                    let attempt = ModelAttempt::new(
-                        turn,
-                        number,
-                        action_domain.clone(),
-                        schema_mode,
-                        skill_catalog_digest.clone(),
-                        active_skill_digests.clone(),
-                        request,
-                    );
-                    let attempt_id = attempt.id().clone();
-                    let event = SessionEvent::ModelAttemptPrepared(attempt.clone());
-                    self.session.record_infallible(event.clone());
-                    if let Err(message) = sink.checkpoint(&event) {
-                        return Err(CodingAgentError::Checkpoint { message });
-                    }
-                    sink.emit(CodingAgentEvent::ModelStarted { attempt: number });
-                    let cancellation = sink.cancellation_token();
-                    let mut model_sink = AgentModelEventSink { sink };
-                    self.model
-                        .generate_blocking(&attempt.request, &mut model_sink, cancellation)
-                        .map(|output| (output, attempt_id.clone()))
-                        .map_err(|error| (error, Some(attempt_id)))
-                }
-                Err(error) => Err((error, None)),
-            };
+            let attempt = ModelAttempt::new(
+                turn,
+                number,
+                action_domain.clone(),
+                schema_mode,
+                skill_catalog_digest.clone(),
+                active_skill_digests.clone(),
+                request.clone(),
+            );
+            let attempt_id = attempt.id().clone();
+            let event = SessionEvent::ModelAttemptPrepared(attempt.clone());
+            self.commit_checkpointed(vec![event], sink)?;
+            sink.emit(CodingAgentEvent::ModelStarted { attempt: number });
+            let cancellation = sink.cancellation_token();
+            let mut model_sink = AgentModelEventSink { sink };
+            let generated = self
+                .model
+                .generate_blocking(&attempt.request, &mut model_sink, cancellation)
+                .map(|output| (output, attempt_id.clone()))
+                .map_err(|error| (error, attempt_id));
             let elapsed_millis = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
             sink.emit(CodingAgentEvent::ModelFinished {
                 attempt: number,
@@ -441,38 +442,46 @@ where
             });
             match generated {
                 Ok((output, attempt_id)) => {
-                    let ModelOutput {
-                        mut message,
-                        usage,
-                        timing,
-                    } = output;
+                    let output = ModelOutputRecord::new(attempt_id.clone(), output);
+                    let output_id = output.id().clone();
+                    let mut message = output.message.clone();
+                    let mut projection = ResponseProjection::Identity;
                     if !message.has_tool_calls() {
                         let content = message.content().to_owned();
                         if let Ok(Some(binding_index)) = self.surface.text_binding(&content) {
                             let name = self
                                 .surface
                                 .synthetic_name(binding_index)
-                                .unwrap_or("presented_command");
+                                .unwrap_or("presented_command")
+                                .to_owned();
                             message = AssistantMessage::new(
                                 &content,
                                 vec![ToolCall::new(
                                     format!("{TEXT_CALL_ID_PREFIX}{turn}_{number}"),
-                                    name,
+                                    &name,
                                     serde_json::json!({"command": content}).to_string(),
                                 )],
                             );
+                            projection = ResponseProjection::TextBinding {
+                                binding_index,
+                                synthetic_tool_name: name,
+                            };
                         }
                     }
                     let tool_call_count = message.tool_calls().len();
                     let response = ModelResponse {
                         attempt_id: attempt_id.clone(),
+                        output_id,
                         message,
-                        usage,
-                        timing,
+                        projection,
                     };
-                    let validation = self.session.record(SessionEvent::ModelResponded(response));
+                    let validation = self.session.prepare_checkpoint(vec![
+                        SessionEvent::ModelOutputReceived(output.clone()),
+                        SessionEvent::ModelResponded(response),
+                    ]);
                     match validation {
-                        Ok(()) => {
+                        Ok(checkpoint) => {
+                            self.commit_prepared_checkpoint(checkpoint, sink)?;
                             break (attempt_id, tool_call_count);
                         }
                         Err(error) => {
@@ -482,11 +491,13 @@ where
                                 ),
                             };
                             if let Some(failure) = self.record_model_failure(
-                                Some(attempt_id),
+                                attempt_id,
+                                Some(output),
                                 number,
                                 attempts,
                                 model_error.clone(),
-                            ) {
+                                sink,
+                            )? {
                                 return Err(failure);
                             }
                             sink.emit(CodingAgentEvent::ModelRetry {
@@ -497,9 +508,14 @@ where
                     }
                 }
                 Err((error, attempt_id)) => {
-                    if let Some(failure) =
-                        self.record_model_failure(attempt_id, number, attempts, error.clone())
-                    {
+                    if let Some(failure) = self.record_model_failure(
+                        attempt_id,
+                        None,
+                        number,
+                        attempts,
+                        error.clone(),
+                        sink,
+                    )? {
                         return Err(failure);
                     }
                     sink.emit(CodingAgentEvent::ModelRetry {
@@ -530,14 +546,15 @@ where
                     ));
                 }
             };
-            let execution = if call_index >= self.recovery.tool_calls_per_turn() {
-                ModelVisibleResult::error(
+            let is_error = if call_index >= self.recovery.tool_calls_per_turn() {
+                let result = ModelVisibleResult::error(
                     ModelResultErrorCode::CallLimit,
                     format!(
                         "only {} tool calls may execute in one assistant turn",
                         self.recovery.tool_calls_per_turn()
                     ),
-                )
+                );
+                self.record_presented_result(&call, result, Vec::new(), None, sink)?
             } else {
                 self.execute_presented_call(
                     &call,
@@ -546,15 +563,9 @@ where
                     assistant_message_index,
                     &action_domain,
                     sink,
-                )
+                )?
             };
-            let is_error = execution.is_error();
             tool_errors += usize::from(is_error);
-            let result =
-                ToolResultMessage::new(call.id(), call.name(), execution.into_content(), is_error);
-            self.session.record(SessionEvent::MessageAppended(
-                ConversationMessage::ToolResult(result),
-            ))?;
         }
         Ok(CodingStepOutcome::Continue {
             tool_results: tool_call_count,
@@ -644,34 +655,35 @@ where
                 actual: self.state(),
             });
         }
-        sink.emit(CodingAgentEvent::ActionStarted(action.clone()));
         let executed_action = action.clone();
         let effect = action_retry_policy(&action)
             .map(|retry_policy| (EffectId::user_action(self.session.cursor()), retry_policy));
         if let Some((id, retry_policy)) = &effect {
-            self.checkpoint_session_event(
-                SessionEvent::EffectRecorded(EffectEvent::Planned {
-                    id: id.clone(),
-                    target: EffectTarget::Action(action.clone()),
-                    retry_policy: retry_policy.clone(),
-                }),
-                sink,
-            )?;
-            self.checkpoint_session_event(
-                SessionEvent::EffectRecorded(EffectEvent::Started { id: id.clone() }),
+            self.commit_checkpointed(
+                vec![
+                    SessionEvent::EffectRecorded(EffectEvent::Planned {
+                        id: id.clone(),
+                        target: EffectTarget::Action(action.clone()),
+                        retry_policy: retry_policy.clone(),
+                    }),
+                    SessionEvent::EffectRecorded(EffectEvent::Started { id: id.clone() }),
+                ],
                 sink,
             )?;
         }
+        sink.emit(CodingAgentEvent::ActionStarted(action.clone()));
+        let effect_id = effect.as_ref().map(|(id, _retry_policy)| id.clone());
         let cancellation = sink.cancellation_token();
-        let observation = match self.tools.execute_action(action, &cancellation) {
-            Ok(observation) => observation,
+        let execution = match self.tools.execute_action(action, &cancellation) {
+            Ok(execution) => execution,
             Err(error) => {
-                if let Some((id, _retry_policy)) = effect {
-                    self.checkpoint_session_event(
-                        SessionEvent::EffectRecorded(EffectEvent::Failed {
-                            id,
+                if let Some(id) = effect_id {
+                    self.commit_effect_outcome(
+                        vec![SessionEvent::EffectRecorded(EffectEvent::Failed {
+                            id: id.clone(),
                             error: error.to_string(),
-                        }),
+                        })],
+                        id,
                         sink,
                     )?;
                 }
@@ -681,69 +693,89 @@ where
                 });
             }
         };
-        self.session
-            .record_infallible(SessionEvent::KnowledgeObserved(observation.clone()));
-        sink.emit(CodingAgentEvent::Observation(observation.clone()));
+        let observation = execution.primary;
+        let mut projected_knowledge = self.knowledge().clone();
+        projected_knowledge.apply(&observation);
         let mut observations = vec![observation.clone()];
-        let refresh = match &observation {
-            crate::semantic::observation::Observation::FileWritten(_)
-            | crate::semantic::observation::Observation::EditApplied(_)
-            | crate::semantic::observation::Observation::CommandFinished(_) => true,
-            crate::semantic::observation::Observation::WorkspaceObserved(_)
-            | crate::semantic::observation::Observation::FileRead(_)
-            | crate::semantic::observation::Observation::FilesFound(_)
-            | crate::semantic::observation::Observation::SearchCompleted(_)
-            | crate::semantic::observation::Observation::StaleAction(_)
-            | crate::semantic::observation::Observation::ActionRejected(_) => false,
+        let mut events = vec![SessionEvent::KnowledgeObserved(observation.clone())];
+        let refresh_error = match execution.refresh {
+            WorkspaceRefresh::NotRequired => None,
+            WorkspaceRefresh::Observed(workspace) => {
+                let ambient = Observation::WorkspaceObserved(workspace);
+                projected_knowledge.apply(&ambient);
+                events.push(SessionEvent::KnowledgeObserved(ambient.clone()));
+                observations.push(ambient);
+                None
+            }
+            WorkspaceRefresh::Failed(error) => Some(error.to_string()),
         };
-        if refresh {
-            let workspace =
-                self.tools
-                    .observe_world()
-                    .map_err(|error| CodingAgentError::Observation {
-                        code: ModelResultErrorCode::Io,
-                        message: error.to_string(),
-                    })?;
-            let ambient = crate::semantic::observation::Observation::WorkspaceObserved(workspace);
-            self.session
-                .record_infallible(SessionEvent::KnowledgeObserved(ambient.clone()));
-            sink.emit(CodingAgentEvent::Observation(ambient.clone()));
-            observations.push(ambient);
+        if let Some(id) = &effect_id {
+            events.push(SessionEvent::EffectRecorded(EffectEvent::Completed {
+                id: id.clone(),
+                outcome: EffectOutcome::Observations(observations.clone()),
+            }));
         }
-        if let Some((id, _retry_policy)) = effect {
-            self.checkpoint_session_event(
-                SessionEvent::EffectRecorded(EffectEvent::Completed {
-                    id,
-                    outcome: EffectOutcome::Observations(observations.clone()),
-                }),
-                sink,
-            )?;
-        }
-        let context = render_user_action_context(&executed_action, &observation, self.knowledge());
-        let context_message_index = self.conversation().messages().len();
-        self.session
-            .record(SessionEvent::MessageAppended(ConversationMessage::User(
-                UserMessage::new(context),
-            )))?;
-        self.session
-            .record_infallible(SessionEvent::UserActionRecorded(
-                UserActionTrace::Semantic {
-                    action: executed_action,
-                    observations,
-                    context_message_index,
-                },
+        let mut context =
+            render_user_action_context(&executed_action, &observation, &projected_knowledge);
+        if let Some(error) = refresh_error {
+            context.push_str(&format!(
+                "\nThe action completed, but workspace refresh failed: {error}"
             ));
+        }
+        let context_message_index = self.conversation().messages().len();
+        events.push(SessionEvent::MessageAppended(ConversationMessage::User(
+            UserMessage::new(context),
+        )));
+        events.push(SessionEvent::UserActionRecorded(
+            UserActionTrace::Semantic {
+                action: executed_action,
+                observations: observations.clone(),
+                context_message_index,
+            },
+        ));
+        match effect_id {
+            Some(effect_id) => {
+                self.commit_effect_outcome(events, effect_id, sink)?;
+            }
+            None => self.session.record_batch(events)?,
+        }
+        for observation in observations {
+            sink.emit(CodingAgentEvent::Observation(observation));
+        }
         Ok(observation)
     }
 
-    fn checkpoint_session_event(
+    fn commit_checkpointed(
         &mut self,
-        event: SessionEvent,
+        events: Vec<SessionEvent>,
         sink: &mut dyn CodingAgentEventSink,
     ) -> Result<(), CodingAgentError> {
-        self.session.record_infallible(event.clone());
-        sink.checkpoint(&event)
-            .map_err(|message| CodingAgentError::Checkpoint { message })
+        let checkpoint = self.session.prepare_checkpoint(events)?;
+        self.commit_prepared_checkpoint(checkpoint, sink)
+    }
+
+    fn commit_prepared_checkpoint(
+        &mut self,
+        checkpoint: RuntimeCheckpoint,
+        sink: &mut dyn CodingAgentEventSink,
+    ) -> Result<(), CodingAgentError> {
+        sink.checkpoint(&checkpoint)
+            .map_err(|message| CodingAgentError::Checkpoint { message })?;
+        self.session.apply_checkpoint(checkpoint);
+        Ok(())
+    }
+
+    fn commit_effect_outcome(
+        &mut self,
+        events: Vec<SessionEvent>,
+        effect_id: EffectId,
+        sink: &mut dyn CodingAgentEventSink,
+    ) -> Result<(), CodingAgentError> {
+        let checkpoint = self.session.prepare_checkpoint(events)?;
+        sink.checkpoint(&checkpoint)
+            .map_err(|message| CodingAgentError::EffectOutcomeUncertain { effect_id, message })?;
+        self.session.apply_checkpoint(checkpoint);
+        Ok(())
     }
 
     pub(crate) fn record_user_shell(
@@ -794,14 +826,24 @@ where
         }
         sink.emit(CodingAgentEvent::ActionStarted(action.clone()));
         let cancellation = sink.cancellation_token();
-        let observation = self
+        let execution = self
             .tools
             .execute_action(action, &cancellation)
             .map_err(|error| CodingAgentError::Observation {
                 code: ModelResultErrorCode::Io,
                 message: error.to_string(),
             })?;
+        let observation = execution.primary;
         sink.emit(CodingAgentEvent::Observation(observation.clone()));
+        match execution.refresh {
+            WorkspaceRefresh::NotRequired => {}
+            WorkspaceRefresh::Observed(workspace) => sink.emit(CodingAgentEvent::Observation(
+                Observation::WorkspaceObserved(workspace),
+            )),
+            WorkspaceRefresh::Failed(error) => sink.emit(CodingAgentEvent::ExecutionFailed {
+                error: format!("action completed, but workspace refresh failed: {error}"),
+            }),
+        }
         Ok(observation)
     }
 
@@ -819,12 +861,10 @@ where
         let mut knowledge = self.knowledge().clone();
         knowledge.apply(&ambient);
         let (projection, action_domain, schema_mode) = self.project_prompt(&knowledge)?;
-        let estimated_input_tokens = projection.prompt.estimated_tokens();
         Ok(PromptPreview {
             prompt: projection.prompt,
             action_domain,
             schema_mode,
-            estimated_input_tokens,
         })
     }
 
@@ -836,13 +876,13 @@ where
 
     /// Returns the append-only provider-neutral transcript.
     #[must_use]
-    pub const fn conversation(&self) -> &Conversation {
+    pub fn conversation(&self) -> &Conversation {
         self.session.projection().conversation()
     }
 
     /// Returns the possibly transformed conversation used for model requests.
     #[must_use]
-    pub const fn model_conversation(&self) -> &Conversation {
+    pub fn model_conversation(&self) -> &Conversation {
         self.session.projection().model_conversation()
     }
 
@@ -905,6 +945,12 @@ where
         self.session.projection().attempts()
     }
 
+    /// Returns retained exact provider outputs in receipt order.
+    #[must_use]
+    pub fn model_outputs(&self) -> &[ModelOutputRecord] {
+        self.session.projection().outputs()
+    }
+
     /// Returns retained model attempts that did not yield accepted responses.
     #[must_use]
     pub fn model_failures(&self) -> &[ModelFailure] {
@@ -935,13 +981,43 @@ where
         self.session.projection().context_transforms()
     }
 
-    /// Marks recovered started effects as ambiguous without retrying them.
-    pub fn recover_interrupted_effects(&mut self) {
+    /// Settles every incomplete fact from an interrupted model turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conversation error if the recovered facts cannot extend the
+    /// replayed session.
+    pub fn recover_interrupted_turn(&mut self) -> Result<(), CodingAgentError> {
+        let attempts = self.session.projection().interrupted_attempts();
         let interrupted = self.session.projection().interrupted_effects();
-        for id in interrupted {
-            self.session
-                .record_infallible(SessionEvent::EffectRecorded(EffectEvent::Ambiguous { id }));
+        let pending_calls = self.session.projection().pending_calls();
+        let mut events = Vec::new();
+        for (attempt_id, output_id) in attempts {
+            events.push(SessionEvent::ModelAttemptFailed(ModelFailure {
+                attempt_id,
+                output_id,
+                retryable: false,
+                error: "model attempt was interrupted before an outcome was recorded".to_owned(),
+            }));
         }
+        for id in interrupted {
+            events.push(SessionEvent::EffectRecorded(EffectEvent::Ambiguous { id }));
+        }
+        for (id, name) in pending_calls {
+            let result = ToolResultMessage::error(
+                id,
+                name,
+                "execution was interrupted; the external outcome is unknown",
+            );
+            events.push(SessionEvent::MessageAppended(
+                ConversationMessage::ToolResult(result),
+            ));
+        }
+        if self.state() == AgentState::Running {
+            events.push(SessionEvent::StateChanged(AgentState::AwaitingUser));
+        }
+        self.session.record_batch(events)?;
+        Ok(())
     }
 
     /// Returns retained explicit user actions recorded outside model generation.
@@ -1013,9 +1089,7 @@ where
         &mut self,
         events: &[SessionEvent],
     ) -> Result<(), CodingAgentError> {
-        for event in events {
-            self.session.record(event.clone())?;
-        }
+        self.session.record_batch(events.to_vec())?;
         Ok(())
     }
 
@@ -1040,6 +1114,19 @@ where
             });
         }
         self.session.apply_persisted(events)?;
+        Ok(())
+    }
+
+    pub(crate) fn apply_persisted_projection_facts(
+        &mut self,
+        facts: &[PersistedProjectionFact],
+    ) -> Result<(), CodingAgentError> {
+        if !self.session.events().is_empty() {
+            return Err(CodingAgentError::JournalCursorMismatch {
+                message: "persisted facts require an empty retained journal tail".to_owned(),
+            });
+        }
+        self.session.apply_persisted_facts(facts)?;
         Ok(())
     }
 

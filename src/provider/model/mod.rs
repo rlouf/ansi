@@ -345,6 +345,65 @@ pub struct ModelOutput {
     pub usage: Option<ModelUsage>,
     /// Stores provider timing when available.
     pub timing: Option<ModelTiming>,
+    /// Stores the successful provider response document when available.
+    pub provider_response: Option<ProviderResponseArtifact>,
+}
+
+/// Preserves one parsed successful provider response and request identity.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderResponseArtifact {
+    provider: String,
+    document: serde_json::Value,
+    request_id: Option<String>,
+}
+
+impl ProviderResponseArtifact {
+    /// Creates an exact semantic response artifact.
+    #[must_use]
+    pub fn new(
+        provider: impl Into<String>,
+        document: serde_json::Value,
+        request_id: Option<String>,
+    ) -> Self {
+        Self {
+            provider: provider.into(),
+            document,
+            request_id,
+        }
+    }
+
+    /// Returns the stable provider adapter identity.
+    #[must_use]
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    /// Returns the parsed successful response document.
+    #[must_use]
+    pub const fn document(&self) -> &serde_json::Value {
+        &self.document
+    }
+
+    /// Returns the provider request identifier when one was supplied.
+    #[must_use]
+    pub fn request_id(&self) -> Option<&str> {
+        self.request_id.as_deref()
+    }
+
+    pub(crate) fn set_request_id(&mut self, request_id: Option<String>) {
+        self.request_id = request_id;
+    }
+}
+
+impl fmt::Debug for ProviderResponseArtifact {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProviderResponseArtifact")
+            .field("provider", &self.provider)
+            .field("document", &"[REDACTED]")
+            .field("request_id", &self.request_id)
+            .finish()
+    }
 }
 
 /// Identifies how one provider request is delivered.
@@ -372,7 +431,7 @@ const PROVIDER_PAYLOAD_DOMAIN: &str = "ansi 2026-08 provider request payload";
 pub struct ModelRequest {
     metadata: ModelRequestMetadata,
     mode: ModelRequestMode,
-    prompt: Prompt,
+    prompt: Arc<Prompt>,
     payload: serde_json::Value,
     payload_hash: String,
 }
@@ -383,14 +442,14 @@ impl ModelRequest {
     pub fn new(
         metadata: ModelRequestMetadata,
         mode: ModelRequestMode,
-        prompt: Prompt,
+        prompt: impl Into<Arc<Prompt>>,
         payload: serde_json::Value,
     ) -> Self {
         let payload_hash = provider_payload_hash(&payload);
         Self {
             metadata,
             mode,
-            prompt,
+            prompt: prompt.into(),
             payload,
             payload_hash,
         }
@@ -410,7 +469,7 @@ impl ModelRequest {
 
     /// Returns the exact provider-neutral prompt supplied to the adapter.
     #[must_use]
-    pub const fn prompt(&self) -> &Prompt {
+    pub fn prompt(&self) -> &Prompt {
         &self.prompt
     }
 
@@ -538,25 +597,18 @@ impl ModelEventSink for DiscardModelEvents {
 pub trait ConversationModel: Send {
     /// Prepares one exact provider request without dispatching it.
     ///
+    /// `preferred_mode` describes the caller's preferred delivery. The returned
+    /// request records the delivery mode the provider will actually use.
+    ///
     /// # Errors
     ///
     /// Returns a model error when the settled conversation cannot be encoded
     /// for this provider.
     fn prepare_request(
         &self,
-        prompt: &Prompt,
-        mode: ModelRequestMode,
-    ) -> Result<ModelRequest, ModelError> {
-        let metadata =
-            ModelRequestMetadata::new("custom", "unknown", serde_json::json!({"mode": mode}));
-        let payload = serde_json::json!({
-            "system_prompt": prompt.system_prompt(),
-            "conversation": prompt.conversation(),
-            "tools": prompt.tools(),
-            "mode": mode,
-        });
-        Ok(ModelRequest::new(metadata, mode, prompt.clone(), payload))
-    }
+        prompt: Arc<Prompt>,
+        preferred_mode: ModelRequestMode,
+    ) -> Result<ModelRequest, ModelError>;
 
     /// Asynchronously produces one assistant message and optional text deltas.
     ///

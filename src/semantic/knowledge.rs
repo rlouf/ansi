@@ -92,17 +92,18 @@ impl KnowledgeState {
             Observation::FileRead(read) => self.apply_file_read(read),
             Observation::FileWritten(write) => self.apply_write(write),
             Observation::FilesFound(files) => {
-                self.workspace_revision = Some(files.workspace_revision.clone());
+                for file in &files.files {
+                    self.upsert_file(file);
+                }
             }
             Observation::SearchCompleted(search) => {
-                self.workspace_revision = Some(search.workspace_revision.clone());
+                for file in &search.files {
+                    self.upsert_file(file);
+                }
             }
             Observation::EditApplied(edit) => self.apply_edit(edit),
-            Observation::CommandFinished(command) => {
-                self.workspace_revision = Some(command.workspace_revision.clone());
-            }
+            Observation::CommandFinished(_command) => {}
             Observation::StaleAction(stale) => {
-                self.workspace_revision = Some(stale.workspace_revision.clone());
                 match (stale_action_file(&stale.action), &stale.actual_revision) {
                     (Some(file), Some(actual)) => {
                         self.update_current_revision(file, actual.clone());
@@ -113,7 +114,6 @@ impl KnowledgeState {
                 }
             }
             Observation::ActionRejected(rejected) => {
-                self.workspace_revision = Some(rejected.workspace_revision.clone());
                 match (
                     stale_action_file(&rejected.action),
                     &rejected.current_revision,
@@ -219,10 +219,17 @@ impl KnowledgeState {
                 contents: edit.contents.clone(),
             },
         );
-        self.workspace_revision = Some(edit.workspace_revision.clone());
     }
 
     fn apply_write(&mut self, write: &FileWritten) {
+        self.files.insert(
+            write.file.id(),
+            KnownFile {
+                reference: write.file,
+                path: write.path.clone(),
+                present: true,
+            },
+        );
         self.current_revisions
             .insert(write.file.id(), write.revision.clone());
         self.snapshots.insert(
@@ -233,7 +240,6 @@ impl KnowledgeState {
                 contents: write.contents.clone(),
             },
         );
-        self.workspace_revision = Some(write.workspace_revision.clone());
     }
 
     fn update_current_revision(&mut self, file: FileRef, revision: Revision) {

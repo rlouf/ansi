@@ -9,7 +9,7 @@ use crate::provider::model::{CancellationToken, ConversationModel};
 use crate::runtime::agent::{
     AgentEnvironment, CodingAgent, CodingAgentError, CodingAgentEvent, CodingAgentEventSink,
 };
-use crate::runtime::session::SessionEvent;
+use crate::runtime::session::RuntimeCheckpoint;
 use crate::semantic::observation::Observation;
 
 use super::driver::{InterpreterError, emit_recorded};
@@ -233,7 +233,7 @@ struct ChannelAgentEvents {
 enum AgentMessage {
     Event(CodingAgentEvent),
     Checkpoint {
-        event: Box<SessionEvent>,
+        checkpoint: Box<RuntimeCheckpoint>,
         acknowledgement: mpsc::SyncSender<Result<(), String>>,
     },
 }
@@ -251,11 +251,11 @@ impl CodingAgentEventSink for ChannelAgentEvents {
         true
     }
 
-    fn checkpoint(&mut self, event: &SessionEvent) -> Result<(), String> {
+    fn checkpoint(&mut self, checkpoint: &RuntimeCheckpoint) -> Result<(), String> {
         let (sender, receiver) = mpsc::sync_channel(0);
         self.sender
             .send(AgentMessage::Checkpoint {
-                event: Box::new(event.clone()),
+                checkpoint: Box::new(checkpoint.clone()),
                 acknowledgement: sender,
             })
             .map_err(|error| error.to_string())?;
@@ -275,7 +275,7 @@ pub(super) fn run_with_agent_events<M, T, R>(
     paths: FilePaths,
     emit: &mut dyn FnMut(InterpreterEvent),
     output: &mut Vec<RecordedOutput>,
-    mut checkpoint: impl FnMut(&SessionEvent) -> Result<(), InterpreterError>,
+    mut checkpoint: impl FnMut(&RuntimeCheckpoint) -> Result<(), InterpreterError>,
     operation: impl FnOnce(
         &mut CodingAgent<M, T>,
         &mut dyn CodingAgentEventSink,
@@ -301,10 +301,10 @@ where
             match receiver.recv_timeout(Duration::from_millis(100)) {
                 Ok(AgentMessage::Event(event)) => events.handle(event),
                 Ok(AgentMessage::Checkpoint {
-                    event,
+                    checkpoint: candidate,
                     acknowledgement,
                 }) => {
-                    let result = checkpoint(&event).map_err(|error| error.to_string());
+                    let result = checkpoint(&candidate).map_err(|error| error.to_string());
                     let _result = acknowledgement.send(result);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => events.tick(),

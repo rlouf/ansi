@@ -311,6 +311,11 @@ pub enum ConversationError {
         /// Stores the transform source digest.
         actual: String,
     },
+    /// Reports an event that violates durable replay causality.
+    CausalityViolation {
+        /// Stores a bounded transition diagnostic.
+        message: String,
+    },
 }
 
 impl fmt::Display for ConversationError {
@@ -344,6 +349,12 @@ impl fmt::Display for ConversationError {
                 formatter,
                 "context transform source {actual} does not match projected context {expected}"
             ),
+            Self::CausalityViolation { message } => {
+                write!(
+                    formatter,
+                    "session event violates replay causality: {message}"
+                )
+            }
         }
     }
 }

@@ -8,6 +8,8 @@ pub const CLAUDE_TOOL_NAMES: [&str; 6] = ["Read", "Write", "Edit", "Glob", "Grep
 pub const PI_TOOL_NAMES: [&str; 4] = ["read", "bash", "edit", "write"];
 
 const MAX_READ_LINES: usize = 10_000;
+const MAX_SEARCH_RESULTS: usize = 10_000;
+const MAX_SEARCH_CONTEXT_LINES: usize = 100;
 const MAX_BASH_TIMEOUT_MILLIS: u64 = 600_000;
 
 /// Returns the six Claude Code-compatible provider definitions.
@@ -57,10 +59,13 @@ pub fn claude_definitions() -> Vec<ModelToolDefinition> {
                 "type": "object", "properties": {
                     "pattern": {"type": "string"}, "path": {"type": "string"}, "glob": {"type": "string"},
                     "output_mode": {"type": "string", "enum": ["content", "files_with_matches", "count"], "default": "files_with_matches"},
-                    "-B": {"type": "integer", "minimum": 0}, "-A": {"type": "integer", "minimum": 0},
-                    "-C": {"type": "integer", "minimum": 0}, "context": {"type": "integer", "minimum": 0},
+                    "-B": {"type": "integer", "minimum": 0, "maximum": MAX_SEARCH_CONTEXT_LINES},
+                    "-A": {"type": "integer", "minimum": 0, "maximum": MAX_SEARCH_CONTEXT_LINES},
+                    "-C": {"type": "integer", "minimum": 0, "maximum": MAX_SEARCH_CONTEXT_LINES},
+                    "context": {"type": "integer", "minimum": 0, "maximum": MAX_SEARCH_CONTEXT_LINES},
                     "-n": {"type": "boolean"}, "-i": {"type": "boolean"}, "type": {"type": "string"},
-                    "head_limit": {"type": "integer", "minimum": 0}, "offset": {"type": "integer", "minimum": 0},
+                    "head_limit": {"type": "integer", "minimum": 1, "maximum": MAX_SEARCH_RESULTS},
+                    "offset": {"type": "integer", "minimum": 0},
                     "multiline": {"type": "boolean"}
                 }, "required": ["pattern"], "additionalProperties": false
             }),
