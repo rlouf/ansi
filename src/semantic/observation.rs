@@ -1,6 +1,7 @@
 //! Typed observations emitted by semantic worlds.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -39,7 +40,7 @@ pub struct FileRead {
     /// Maximum number of lines requested by the action.
     pub limit: usize,
     /// Complete contents used to derive edit candidates.
-    pub contents: String,
+    pub contents: Arc<str>,
 }
 
 /// Result of creating or overwriting one complete file.
@@ -52,7 +53,7 @@ pub struct FileWritten {
     /// Revision of the resulting contents.
     pub revision: Revision,
     /// Complete resulting contents, retained as a fresh snapshot.
-    pub contents: String,
+    pub contents: Arc<str>,
     /// Workspace revision after the write.
     pub workspace_revision: WorkspaceRevision,
 }
@@ -104,7 +105,7 @@ pub struct EditApplied {
     /// Revision after the edit.
     pub revision: Revision,
     /// Complete resulting contents, retained as a fresh snapshot.
-    pub contents: String,
+    pub contents: Arc<str>,
     /// Workspace revision after the edit.
     pub workspace_revision: WorkspaceRevision,
 }
@@ -226,4 +227,43 @@ pub enum Observation {
     StaleAction(StaleAction),
     /// Reports a recoverable semantic action rejection.
     ActionRejected(ActionRejected),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Serialize)]
+    struct StringFileRead {
+        file: FileRef,
+        revision: Revision,
+        offset: usize,
+        limit: usize,
+        contents: String,
+    }
+
+    #[test]
+    fn shared_file_contents_preserve_the_serialized_representation() {
+        let file = FileRef::new(crate::semantic::refs::FileId::new(1));
+        let shared = FileRead {
+            file,
+            revision: Revision::new("revision"),
+            offset: 1,
+            limit: 2_000,
+            contents: Arc::from("contents"),
+        };
+        let owned = StringFileRead {
+            file,
+            revision: Revision::new("revision"),
+            offset: 1,
+            limit: 2_000,
+            contents: String::from("contents"),
+        };
+        let mut shared_bytes = Vec::new();
+        ciborium::into_writer(&shared, &mut shared_bytes).unwrap();
+        let mut owned_bytes = Vec::new();
+        ciborium::into_writer(&owned, &mut owned_bytes).unwrap();
+
+        assert_eq!(shared_bytes, owned_bytes);
+    }
 }

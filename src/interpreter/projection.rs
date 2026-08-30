@@ -185,8 +185,12 @@ pub(super) fn trailing_meaningful_lines(lines: &[String], limit: usize) -> Vec<S
 }
 
 pub(crate) fn session_command_observations(entry: &TranscriptEntry) -> Vec<&CommandFinished> {
+    command_observations(&entry.agent_events)
+}
+
+pub(super) fn command_observations(events: &[SessionEvent]) -> Vec<&CommandFinished> {
     let mut commands = Vec::new();
-    for event in &entry.agent_events {
+    for event in events {
         let SessionEvent::KnowledgeObserved(observation) = event else {
             continue;
         };

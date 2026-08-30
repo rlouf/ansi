@@ -1,5 +1,7 @@
 //! Durable orchestration events and deterministic session projections.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::effect::{EffectEvent, EffectId};
@@ -9,7 +11,7 @@ use crate::semantic::observation::Observation;
 use crate::skill::{SkillActivation, SkillCatalogSnapshot, SkillManifest, SkillResourceRead};
 
 use super::agent::{AgentState, UserActionTrace};
-use super::context::ContextTransform;
+use super::context::{ContextTransform, StructuralTrimState};
 use super::trajectory::{ActionExecution, ModelAttempt, ModelFailure, ModelResponse};
 
 /// One durable fact in agent-session order.
@@ -65,9 +67,16 @@ pub struct SessionProjection {
     executions: Vec<ActionExecution>,
     effect_events: Vec<EffectEvent>,
     context_transforms: Vec<ContextTransform>,
-    skill_catalogs: Vec<SkillCatalogSnapshot>,
     active_skills: Vec<SkillManifest>,
     skill_resource_reads: Vec<SkillResourceRead>,
+    structural_trim: StructuralTrimState,
+    started_effects: BTreeSet<EffectId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjectionRetention {
+    Retained,
+    Released,
 }
 
 impl SessionProjection {
@@ -93,9 +102,10 @@ impl SessionProjection {
             executions: Vec::new(),
             effect_events: Vec::new(),
             context_transforms: Vec::new(),
-            skill_catalogs: Vec::new(),
             active_skills: Vec::new(),
             skill_resource_reads: Vec::new(),
+            structural_trim: StructuralTrimState::default(),
+            started_effects: BTreeSet::new(),
         }
     }
 
@@ -120,11 +130,20 @@ impl SessionProjection {
     /// Returns a conversation protocol error if a message cannot extend the
     /// current transcript.
     pub fn apply(&mut self, event: &SessionEvent) -> Result<(), ConversationError> {
+        self.apply_with_retention(event, ProjectionRetention::Retained)
+    }
+
+    fn apply_released(&mut self, event: &SessionEvent) -> Result<(), ConversationError> {
+        self.apply_with_retention(event, ProjectionRetention::Released)
+    }
+
+    fn apply_with_retention(
+        &mut self,
+        event: &SessionEvent,
+        retention: ProjectionRetention,
+    ) -> Result<(), ConversationError> {
         match event {
-            SessionEvent::SkillCatalogObserved(catalog) => {
-                self.skill_catalogs.push(catalog.clone());
-                Ok(())
-            }
+            SessionEvent::SkillCatalogObserved(_catalog) => Ok(()),
             SessionEvent::SkillActivated(activation) => {
                 let mut active = false;
                 for manifest in &self.active_skills {
@@ -143,29 +162,36 @@ impl SessionProjection {
                 Ok(())
             }
             SessionEvent::ModelAttemptPrepared(attempt) => {
-                self.attempts.push(attempt.clone());
+                if retention == ProjectionRetention::Retained {
+                    self.attempts.push(attempt.clone());
+                }
                 Ok(())
             }
             SessionEvent::ModelAttemptFailed(failure) => {
-                self.failures.push(failure.clone());
+                if retention == ProjectionRetention::Retained {
+                    self.failures.push(failure.clone());
+                }
                 Ok(())
             }
             SessionEvent::ModelResponded(response) => {
-                let mut conversation = self.conversation.clone();
-                let mut model_conversation = self.model_conversation.clone();
-                conversation.push_assistant(response.message.clone())?;
-                model_conversation.push_assistant(response.message.clone())?;
-                self.conversation = conversation;
-                self.model_conversation = model_conversation;
-                self.responses.push(response.clone());
+                self.append_message(&ConversationMessage::Assistant(response.message.clone()))?;
+                if retention == ProjectionRetention::Retained {
+                    self.responses.push(response.clone());
+                }
                 Ok(())
             }
             SessionEvent::ActionExecuted(execution) => {
-                self.executions.push(execution.clone());
+                self.structural_trim.record(execution);
+                if retention == ProjectionRetention::Retained {
+                    self.executions.push(execution.clone());
+                }
                 Ok(())
             }
             SessionEvent::EffectRecorded(event) => {
-                self.effect_events.push(event.clone());
+                self.apply_effect(event);
+                if retention == ProjectionRetention::Retained {
+                    self.effect_events.push(event.clone());
+                }
                 Ok(())
             }
             SessionEvent::ContextTransformed(transform) => {
@@ -178,16 +204,13 @@ impl SessionProjection {
                     });
                 }
                 self.model_conversation = transform.replacement().clone();
-                self.context_transforms.push(transform.clone());
+                if retention == ProjectionRetention::Retained {
+                    self.context_transforms.push(transform.clone());
+                }
                 Ok(())
             }
             SessionEvent::MessageAppended(message) => {
-                let mut conversation = self.conversation.clone();
-                let mut model_conversation = self.model_conversation.clone();
-                append_message(&mut conversation, message)?;
-                append_message(&mut model_conversation, message)?;
-                self.conversation = conversation;
-                self.model_conversation = model_conversation;
+                self.append_message(message)?;
                 Ok(())
             }
             SessionEvent::KnowledgeObserved(observation) => {
@@ -195,7 +218,9 @@ impl SessionProjection {
                 Ok(())
             }
             SessionEvent::UserActionRecorded(action) => {
-                self.user_actions.push(action.clone());
+                if retention == ProjectionRetention::Retained {
+                    self.user_actions.push(action.clone());
+                }
                 Ok(())
             }
             SessionEvent::TurnStarted(turn) => {
@@ -207,6 +232,41 @@ impl SessionProjection {
                 Ok(())
             }
         }
+    }
+
+    fn apply_effect(&mut self, event: &EffectEvent) {
+        match event {
+            EffectEvent::Planned {
+                id,
+                target: _target,
+                retry_policy: _retry_policy,
+            } => {
+                self.started_effects.remove(id);
+            }
+            EffectEvent::Started { id } => {
+                self.started_effects.insert(id.clone());
+            }
+            EffectEvent::Completed {
+                id,
+                outcome: _outcome,
+            } => {
+                self.started_effects.remove(id);
+            }
+            EffectEvent::Failed { id, error: _error } => {
+                self.started_effects.remove(id);
+            }
+            EffectEvent::Ambiguous { id } => {
+                self.started_effects.remove(id);
+            }
+        }
+    }
+
+    fn append_message(&mut self, message: &ConversationMessage) -> Result<(), ConversationError> {
+        self.conversation.validate_push(message)?;
+        self.model_conversation.validate_push(message)?;
+        self.conversation.append_validated(message.clone());
+        self.model_conversation.append_validated(message.clone());
+        Ok(())
     }
 
     /// Returns the projected provider-neutral conversation.
@@ -227,7 +287,7 @@ impl SessionProjection {
         &self.knowledge
     }
 
-    /// Returns the projected explicit user actions.
+    /// Returns retained projected explicit user actions.
     #[must_use]
     pub fn user_actions(&self) -> &[UserActionTrace] {
         &self.user_actions
@@ -245,46 +305,40 @@ impl SessionProjection {
         self.state
     }
 
-    /// Returns exact model attempts in preparation order.
+    /// Returns retained exact model attempts in preparation order.
     #[must_use]
     pub fn attempts(&self) -> &[ModelAttempt] {
         &self.attempts
     }
 
-    /// Returns model attempts that did not yield accepted responses.
+    /// Returns retained model attempts that did not yield accepted responses.
     #[must_use]
     pub fn failures(&self) -> &[ModelFailure] {
         &self.failures
     }
 
-    /// Returns accepted model responses in session order.
+    /// Returns retained accepted model responses in session order.
     #[must_use]
     pub fn responses(&self) -> &[ModelResponse] {
         &self.responses
     }
 
-    /// Returns lowered model actions in execution order.
+    /// Returns retained lowered model actions in execution order.
     #[must_use]
     pub fn executions(&self) -> &[ActionExecution] {
         &self.executions
     }
 
-    /// Returns durable external-effect facts in lifecycle order.
+    /// Returns retained durable external-effect facts in lifecycle order.
     #[must_use]
     pub fn effect_events(&self) -> &[EffectEvent] {
         &self.effect_events
     }
 
-    /// Returns model-context replacements in application order.
+    /// Returns retained model-context replacements in application order.
     #[must_use]
     pub fn context_transforms(&self) -> &[ContextTransform] {
         &self.context_transforms
-    }
-
-    /// Returns observed catalogs in durable session order.
-    #[must_use]
-    pub fn skill_catalogs(&self) -> &[SkillCatalogSnapshot] {
-        &self.skill_catalogs
     }
 
     /// Returns immutable active manifests in activation order.
@@ -299,72 +353,76 @@ impl SessionProjection {
         &self.skill_resource_reads
     }
 
-    /// Returns the latest observed skill catalog.
-    #[must_use]
-    pub fn latest_skill_catalog(&self) -> Option<&SkillCatalogSnapshot> {
-        self.skill_catalogs.last()
+    pub(crate) const fn structural_trim_state(&self) -> &StructuralTrimState {
+        &self.structural_trim
     }
+
     /// Returns effects that started without a terminal fact.
     #[must_use]
     pub fn interrupted_effects(&self) -> Vec<EffectId> {
-        let mut started = std::collections::BTreeMap::new();
-        for event in &self.effect_events {
-            match event {
-                EffectEvent::Planned {
-                    id,
-                    target: _target,
-                    retry_policy: _retry_policy,
-                } => {
-                    started.insert(id.clone(), false);
-                }
-                EffectEvent::Started { id } => {
-                    started.insert(id.clone(), true);
-                }
-                EffectEvent::Completed {
-                    id,
-                    outcome: _outcome,
-                } => {
-                    started.insert(id.clone(), false);
-                }
-                EffectEvent::Failed { id, error: _error } => {
-                    started.insert(id.clone(), false);
-                }
-                EffectEvent::Ambiguous { id } => {
-                    started.insert(id.clone(), false);
-                }
-            }
-        }
-        let mut interrupted = Vec::new();
-        for (id, is_started) in started {
-            if is_started {
-                interrupted.push(id);
-            }
+        let mut interrupted = Vec::with_capacity(self.started_effects.len());
+        for id in &self.started_effects {
+            interrupted.push(id.clone());
         }
         interrupted
     }
+
+    fn release(&mut self, events: &[SessionEvent]) {
+        let mut attempts = 0;
+        let mut failures = 0;
+        let mut responses = 0;
+        let mut executions = 0;
+        let mut effect_events = 0;
+        let mut context_transforms = 0;
+        let mut user_actions = 0;
+        for event in events {
+            match event {
+                SessionEvent::ModelAttemptPrepared(_attempt) => attempts += 1,
+                SessionEvent::ModelAttemptFailed(_failure) => failures += 1,
+                SessionEvent::ModelResponded(_response) => responses += 1,
+                SessionEvent::ActionExecuted(_execution) => executions += 1,
+                SessionEvent::EffectRecorded(_event) => effect_events += 1,
+                SessionEvent::ContextTransformed(_transform) => context_transforms += 1,
+                SessionEvent::UserActionRecorded(_action) => user_actions += 1,
+                SessionEvent::MessageAppended(_message) => {}
+                SessionEvent::KnowledgeObserved(_observation) => {}
+                SessionEvent::TurnStarted(_turn) => {}
+                SessionEvent::StateChanged(_state) => {}
+                SessionEvent::SkillCatalogObserved(_catalog) => {}
+                SessionEvent::SkillActivated(_activation) => {}
+                SessionEvent::SkillResourceRead(_resource) => {}
+            }
+        }
+        discard_prefix(&mut self.attempts, attempts);
+        discard_prefix(&mut self.failures, failures);
+        discard_prefix(&mut self.responses, responses);
+        discard_prefix(&mut self.executions, executions);
+        discard_prefix(&mut self.effect_events, effect_events);
+        discard_prefix(&mut self.context_transforms, context_transforms);
+        discard_prefix(&mut self.user_actions, user_actions);
+    }
 }
 
-fn append_message(
-    conversation: &mut Conversation,
-    message: &ConversationMessage,
-) -> Result<(), ConversationError> {
-    match message {
-        ConversationMessage::User(message) => conversation.push_user(message.clone()),
-        ConversationMessage::Assistant(message) => conversation.push_assistant(message.clone()),
-        ConversationMessage::ToolResult(message) => conversation.push_tool_result(message.clone()),
-    }
+fn discard_prefix<T>(values: &mut Vec<T>, count: usize) {
+    assert!(
+        count <= values.len(),
+        "released event facts must be retained in projection order"
+    );
+    values.drain(..count);
 }
 
 /// An event journal with a replaceable projection cache.
 pub(crate) struct SessionJournal {
-    events: Vec<SessionEvent>,
+    base: usize,
+    tail: Vec<SessionEvent>,
     projection: SessionProjection,
 }
 
 impl SessionJournal {
     pub(crate) fn new(projection: SessionProjection) -> Self {
         Self {
-            events: Vec::new(),
+            base: 0,
+            tail: Vec::new(),
             projection,
         }
     }
@@ -374,12 +432,51 @@ impl SessionJournal {
     }
 
     pub(crate) fn events(&self) -> &[SessionEvent] {
-        &self.events
+        &self.tail
+    }
+
+    pub(crate) fn cursor(&self) -> usize {
+        self.base
+            .checked_add(self.tail.len())
+            .expect("session-event cursor must fit in usize")
+    }
+
+    pub(crate) fn events_since(&self, cursor: usize) -> Option<&[SessionEvent]> {
+        let offset = cursor.checked_sub(self.base)?;
+        self.tail.get(offset..)
+    }
+
+    pub(crate) fn release(&mut self, up_to: usize) -> bool {
+        let Some(count) = up_to.checked_sub(self.base) else {
+            return false;
+        };
+        if count > self.tail.len() {
+            return false;
+        }
+        self.projection.release(&self.tail[..count]);
+        self.tail.drain(..count);
+        self.base = up_to;
+        true
+    }
+
+    pub(crate) fn apply_persisted(
+        &mut self,
+        events: &[SessionEvent],
+    ) -> Result<(), ConversationError> {
+        debug_assert!(self.tail.is_empty());
+        for event in events {
+            self.projection.apply_released(event)?;
+            self.base = self
+                .base
+                .checked_add(1)
+                .expect("session-event cursor must fit in usize");
+        }
+        Ok(())
     }
 
     pub(crate) fn record(&mut self, event: SessionEvent) -> Result<(), ConversationError> {
         self.projection.apply(&event)?;
-        self.events.push(event);
+        self.tail.push(event);
         Ok(())
     }
 
@@ -392,7 +489,10 @@ impl SessionJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::conversation::UserMessage;
+    use crate::provider::conversation::{
+        AssistantMessage, ToolCall, ToolResultMessage, UserMessage,
+    };
+    use crate::runtime::context::ContextTransform;
 
     #[test]
     fn replay_is_a_pure_deterministic_projection() {
@@ -416,5 +516,55 @@ mod tests {
         assert_eq!(first.conversation().messages().len(), 1);
         assert_eq!(first.turns(), 1);
         assert_eq!(first.state(), AgentState::AwaitingUser);
+    }
+
+    #[test]
+    fn transformed_context_rejection_does_not_advance_canonical_conversation() {
+        let conversation = Conversation::new("original task").expect("conversation");
+        let mut projection = SessionProjection::from_parts(
+            conversation,
+            KnowledgeState::new(),
+            Vec::new(),
+            0,
+            AgentState::AwaitingUser,
+        );
+        let mut replacement = Conversation::new("compacted task").expect("replacement");
+        replacement
+            .push_assistant(AssistantMessage::new(
+                "",
+                vec![ToolCall::new("model-only", "read", "{}")],
+            ))
+            .expect("assistant call");
+        replacement
+            .push_tool_result(ToolResultMessage::success("model-only", "read", "contents"))
+            .expect("tool result");
+        let transform = ContextTransform::new(
+            "test-compaction",
+            "v1",
+            projection.model_conversation().clone(),
+            replacement,
+        );
+        projection
+            .apply(&SessionEvent::ContextTransformed(transform))
+            .expect("transform");
+
+        let message = AssistantMessage::new("", vec![ToolCall::new("model-only", "read", "{}")]);
+        let mut canonical_candidate = projection.conversation().clone();
+        canonical_candidate
+            .push_assistant(message.clone())
+            .expect("canonical history accepts the call");
+        let canonical_before = projection.conversation().clone();
+        let model_before = projection.model_conversation().clone();
+
+        assert_eq!(
+            projection.apply(&SessionEvent::MessageAppended(
+                ConversationMessage::Assistant(message)
+            )),
+            Err(ConversationError::DuplicateToolCallId {
+                id: String::from("model-only"),
+            })
+        );
+        assert_eq!(projection.conversation(), &canonical_before);
+        assert_eq!(projection.model_conversation(), &model_before);
     }
 }

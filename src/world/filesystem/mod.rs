@@ -10,10 +10,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, Metadata, Permissions};
 use std::io::{self, Write as _};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use globset::{Glob as CompiledGlob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
@@ -22,7 +24,7 @@ use nix::sys::signal::{Signal, killpg};
 #[cfg(unix)]
 use nix::unistd::Pid;
 use regex::{Regex, RegexBuilder};
-use tempfile::NamedTempFile;
+use tempfile::Builder;
 use wait_timeout::ChildExt;
 
 use crate::capability::{ProviderSetupError, SessionContext, ToolContract};
@@ -86,6 +88,15 @@ struct FileFingerprint {
     modified: Option<SystemTime>,
 }
 
+impl FileFingerprint {
+    fn capture(metadata: &Metadata) -> Self {
+        Self {
+            length: metadata.len(),
+            modified: metadata.modified().ok(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ObservedRevision {
     fingerprint: FileFingerprint,
@@ -123,7 +134,6 @@ pub struct FilesystemWorld {
     file_references: BTreeMap<PathBuf, FileRef>,
     next_file_id: u64,
     revision_reads: usize,
-    workspace_epoch: u64,
 }
 
 /// Provides tool contracts that lower to canonical filesystem and process actions.
@@ -177,7 +187,6 @@ impl FilesystemWorld {
             file_references: BTreeMap::new(),
             next_file_id: 1,
             revision_reads: 0,
-            workspace_epoch: 0,
         })
     }
 
@@ -203,27 +212,27 @@ impl FilesystemWorld {
         let mut paths = self.walk_files(Path::new(""))?;
         paths.sort();
         let mut hasher = blake3::Hasher::new();
-        hasher.update(&self.workspace_epoch.to_le_bytes());
         let mut files = Vec::with_capacity(paths.len());
         let mut present = BTreeSet::new();
         for relative in paths {
             let absolute = self.root.join(&relative);
             let metadata =
                 fs::metadata(&absolute).map_err(|error| self.io_failure(&absolute, error))?;
-            let fingerprint = FileFingerprint {
-                length: metadata.len(),
-                modified: metadata.modified().ok(),
-            };
+            let fingerprint = FileFingerprint::capture(&metadata);
             let observed = self.observed_revisions.get(&relative).cloned();
-            let revision = match observed {
-                Some(observed) => {
-                    if observed.fingerprint == fingerprint {
-                        observed.revision
-                    } else {
-                        self.read_revision(&absolute)?
+            let revision = if fingerprint.length > MAX_FILE_BYTES {
+                oversized_revision(&fingerprint)
+            } else {
+                match observed {
+                    Some(observed) => {
+                        if observed.fingerprint == fingerprint {
+                            observed.revision
+                        } else {
+                            self.read_revision(&absolute)?
+                        }
                     }
+                    None => self.read_revision(&absolute)?,
                 }
-                None => self.read_revision(&absolute)?,
             };
             self.observed_revisions.insert(
                 relative.clone(),
@@ -257,13 +266,12 @@ impl FilesystemWorld {
 
     fn read_revision(&mut self, path: &Path) -> Result<Revision, ActionFailure> {
         self.revision_reads = self.revision_reads.saturating_add(1);
-        let bytes = fs::read(path).map_err(|error| self.io_failure(path, error))?;
-        Ok(Revision::new(blake3::hash(&bytes).to_hex().to_string()))
+        let revision = content_revision(path).map_err(|error| self.io_failure(path, error))?;
+        Ok(Revision::new(revision.to_hex().to_string()))
     }
 
     fn invalidate_observations(&mut self) {
         self.observed_revisions.clear();
-        self.workspace_epoch = self.workspace_epoch.saturating_add(1);
     }
 
     fn read(
@@ -321,7 +329,7 @@ impl FilesystemWorld {
             revision: Revision::new(revision.to_hex().to_string()),
             offset,
             limit,
-            contents: content.to_owned(),
+            contents: content.to_owned().into(),
         });
         Ok(OperationResult::new(observation))
     }
@@ -388,7 +396,7 @@ impl FilesystemWorld {
             previous_revision: expected_revision
                 .map(|revision| Revision::new(revision.to_hex().to_string())),
             revision: Revision::new(revision.to_hex().to_string()),
-            contents: content,
+            contents: content.into(),
             workspace_revision: workspace.workspace_revision.clone(),
         });
         Ok(OperationResult::new(observation))
@@ -515,7 +523,7 @@ impl FilesystemWorld {
             file,
             previous_revision: Revision::new(expected.to_hex().to_string()),
             revision: Revision::new(revision.to_hex().to_string()),
-            contents: replacement,
+            contents: replacement.into(),
             workspace_revision: workspace.workspace_revision.clone(),
         });
         Ok(OperationResult::new(observation))
@@ -910,8 +918,9 @@ impl FilesystemWorld {
         expected: blake3::Hash,
     ) -> Result<(), ActionFailure> {
         let absolute = self.root.join(relative);
-        let bytes = fs::read(&absolute).map_err(|error| self.io_failure(&absolute, error))?;
-        if blake3::hash(&bytes) != expected {
+        let revision =
+            content_revision(&absolute).map_err(|error| self.io_failure(&absolute, error))?;
+        if revision != expected {
             self.observed_revisions.remove(relative);
             return Err(ActionFailure::new(
                 RejectionReason::StaleRevision,
@@ -966,8 +975,14 @@ impl FilesystemWorld {
         self.ensure_no_symlinks(relative, create_new)?;
         let absolute = self.root.join(relative);
         let parent = absolute.parent().unwrap_or(&self.root);
-        let mut temporary =
-            NamedTempFile::new_in(parent).map_err(|error| self.io_failure(parent, error))?;
+        let mut builder = Builder::new();
+        #[cfg(unix)]
+        if permissions.is_none() {
+            builder.permissions(Permissions::from_mode(0o666));
+        }
+        let mut temporary = builder
+            .tempfile_in(parent)
+            .map_err(|error| self.io_failure(parent, error))?;
         temporary
             .write_all(content)
             .and_then(|()| temporary.flush())
@@ -980,7 +995,7 @@ impl FilesystemWorld {
                 .map_err(|error| self.io_failure(&absolute, error))?;
         }
         if let Some(expected) = expected_revision {
-            let current = match fs::read(&absolute) {
+            let current = match content_revision(&absolute) {
                 Ok(current) => current,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     self.observed_revisions.remove(relative);
@@ -994,7 +1009,7 @@ impl FilesystemWorld {
                 }
                 Err(error) => return Err(self.io_failure(&absolute, error)),
             };
-            if blake3::hash(&current) != expected {
+            if current != expected {
                 self.observed_revisions.remove(relative);
                 return Err(ActionFailure::new(
                     RejectionReason::StaleRevision,
@@ -1182,9 +1197,48 @@ impl FilesystemWorld {
             .file_references
             .iter()
             .find_map(|(path, reference)| (*reference == file).then_some(path))?;
-        let bytes = fs::read(self.root.join(path)).ok()?;
-        Some(Revision::new(blake3::hash(&bytes).to_hex().to_string()))
+        let path = self.root.join(path);
+        let metadata = fs::metadata(&path).ok()?;
+        let fingerprint = FileFingerprint::capture(&metadata);
+        if fingerprint.length > MAX_FILE_BYTES {
+            return Some(oversized_revision(&fingerprint));
+        }
+        let revision = content_revision(&path).ok()?;
+        Some(Revision::new(revision.to_hex().to_string()))
     }
+}
+
+fn content_revision(path: &Path) -> io::Result<blake3::Hash> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(&mut file)?;
+    Ok(hasher.finalize())
+}
+
+fn oversized_revision(fingerprint: &FileFingerprint) -> Revision {
+    let FileFingerprint { length, modified } = fingerprint;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ansi.filesystem.oversized-revision.v1\0");
+    hasher.update(&length.to_le_bytes());
+    match modified {
+        Some(modified) => match modified.duration_since(UNIX_EPOCH) {
+            Ok(duration) => {
+                hasher.update(&[1]);
+                hasher.update(&duration.as_secs().to_le_bytes());
+                hasher.update(&duration.subsec_nanos().to_le_bytes());
+            }
+            Err(error) => {
+                let duration = error.duration();
+                hasher.update(&[2]);
+                hasher.update(&duration.as_secs().to_le_bytes());
+                hasher.update(&duration.subsec_nanos().to_le_bytes());
+            }
+        },
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+    Revision::new(hasher.finalize().to_hex().to_string())
 }
 
 fn supplied_hash(revision: &Revision) -> Result<blake3::Hash, ActionFailure> {
@@ -1373,7 +1427,7 @@ fn io_error_code(error: &io::Error) -> RejectionReason {
 mod tests {
     use std::fs;
 
-    use super::FilesystemWorld;
+    use super::{FilesystemWorld, MAX_FILE_BYTES};
 
     #[test]
     fn ambient_observation_hashes_only_new_or_changed_files() {
@@ -1390,5 +1444,42 @@ mod tests {
         fs::write(root.path().join("one.txt"), "one changed").unwrap();
         world.observe_workspace().unwrap();
         assert_eq!(world.revision_reads, 3);
+    }
+
+    #[test]
+    fn ambient_observation_does_not_read_oversized_files() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("large.bin");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_FILE_BYTES + 1).unwrap();
+        let mut world = FilesystemWorld::new(root.path()).unwrap();
+
+        let first = world.observe_workspace().unwrap();
+        assert_eq!(world.revision_reads, 0);
+        assert_eq!(first.files.len(), 1);
+        let first_revision = first.files[0].revision.clone();
+
+        file.set_len(MAX_FILE_BYTES + 2).unwrap();
+        let second = world.observe_workspace().unwrap();
+        assert_eq!(world.revision_reads, 0);
+        assert_ne!(second.files[0].revision, first_revision);
+    }
+
+    #[test]
+    fn workspace_revision_is_derived_from_observed_contents() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("value.txt");
+        fs::write(&path, "one").unwrap();
+        let mut world = FilesystemWorld::new(root.path()).unwrap();
+
+        let initial = world.observe_workspace().unwrap().workspace_revision;
+        world.invalidate_observations();
+        let unchanged = world.observe_workspace().unwrap().workspace_revision;
+        assert_eq!(unchanged, initial);
+
+        world.invalidate_observations();
+        fs::write(path, "two").unwrap();
+        let changed = world.observe_workspace().unwrap().workspace_revision;
+        assert_ne!(changed, initial);
     }
 }

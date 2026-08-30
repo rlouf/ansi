@@ -1,95 +1,119 @@
 use super::*;
 
+use std::collections::BTreeSet;
+
+enum JournalHydration {
+    Full,
+    Omit,
+}
+
 pub(super) fn load_root(store: &ContentStore, root: String) -> Result<ObjectId, SessionError> {
     let root = root.parse().map_err(session_store_error)?;
     let _: serde_json::Value = get_typed(store, &root, ROOT_KIND, ROOT_SCHEMA)?;
     Ok(root)
 }
 
-pub(super) fn load_events(
+pub(super) fn get_event_manifest(
     store: &ContentStore,
-    ids: &[ObjectId],
-    load: SessionLoad,
-) -> Result<(Vec<TranscriptEntry>, Vec<Vec<ObjectId>>), SessionError> {
-    match load {
-        SessionLoad::Full => {}
-        SessionLoad::Catalog => return load_event_catalog(ids),
-    }
-    let mut events = Vec::new();
-    let mut conversations = Vec::new();
-    for (index, id) in ids.iter().enumerate() {
-        let Some(object) = store.get_object(id).map_err(session_store_error)? else {
-            return Err(session_error(format!("object {id} is missing")));
-        };
-        if object.kind() != EVENT_KIND {
-            return Err(session_error(format!(
-                "object {id} has kind {}, expected {EVENT_KIND}",
-                object.kind()
-            )));
-        }
-        if object.schema() != EVENT_SCHEMA {
-            return Err(session_error(format!(
-                "object {id} has schema {}, expected {EVENT_SCHEMA}",
-                object.schema()
-            )));
-        }
-        let manifest = object
-            .decode_cbor::<EventManifest>()
-            .map_err(session_store_error)?;
-        let (agent_events, messages) = get_journal_events(store, &manifest.journal)?;
-        let parent_object = manifest.parent;
-        let turn = manifest.turn;
-        let input_id = manifest.input;
-        let output_ids = manifest.output;
-        let parent = match &parent_object {
-            Some(parent) => Some(event_id_for_object(&ids[..index], parent)?),
-            None => None,
-        };
-        let input = get_typed::<SessionInput>(
-            store,
-            &input_id,
-            "ansi.session_input",
-            "ansi.session_input.v1",
-        )?;
-        let mut output = Vec::new();
-        for output_id in &output_ids {
-            output.push(get_typed::<RecordedOutput>(
-                store,
-                output_id,
-                "ansi.repl_output",
-                "ansi.repl_output.v1",
-            )?);
-        }
-        let mut conversation = parent_conversation(parent, &conversations)?;
-        conversation.extend(messages);
-        let event_number = u64::try_from(index.saturating_add(1))
-            .map_err(|error| session_error(format!("too many session events: {error}")))?;
-        events.push(TranscriptEntry {
-            id: TranscriptEventId(event_number),
-            parent,
-            turn,
-            input,
-            output,
-            agent_events,
-        });
-        conversations.push(conversation);
-    }
-    Ok((events, conversations))
+    id: &ObjectId,
+) -> Result<EventManifest, SessionError> {
+    get_typed(store, id, EVENT_KIND, EVENT_SCHEMA)
 }
 
-pub(super) fn load_event_catalog(
-    ids: &[ObjectId],
-) -> Result<(Vec<TranscriptEntry>, Vec<Vec<ObjectId>>), SessionError> {
-    let mut conversations = Vec::new();
-    for _id in ids {
-        conversations.push(Vec::new());
+pub(super) fn load_event_lineage(
+    store: &ContentStore,
+    index: &str,
+    head: &ObjectId,
+    root: &ObjectId,
+) -> Result<BTreeMap<TranscriptEventId, TranscriptEntry>, SessionError> {
+    let mut events = BTreeMap::new();
+    let mut current = head.clone();
+    while &current != root {
+        let position = indexed_event_position(store, index, &current)?;
+        let manifest = get_event_manifest(store, &current)?;
+        let parent = match &manifest.parent {
+            Some(parent) => Some(indexed_parent_event_id(store, index, parent, position)?),
+            None => None,
+        };
+        let id = event_id_from_position(position)?;
+        let entry = load_event_values(store, id, parent, &manifest, JournalHydration::Omit)?;
+        if events.insert(id, entry).is_some() {
+            return Err(session_error("session event lineage contains a cycle"));
+        }
+        let Some(parent) = manifest.parent else {
+            break;
+        };
+        current = parent;
     }
-    Ok((Vec::new(), conversations))
+    Ok(events)
+}
+
+pub(super) fn load_event_lineage_journals(
+    store: &ContentStore,
+    index: &str,
+    head: &ObjectId,
+    root: &ObjectId,
+) -> Result<Vec<Vec<SessionEvent>>, SessionError> {
+    let mut journals = Vec::new();
+    let mut current = head.clone();
+    while &current != root {
+        let position = indexed_event_position(store, index, &current)?;
+        let manifest = get_event_manifest(store, &current)?;
+        let EventManifest {
+            parent,
+            turn: _turn,
+            input: _input,
+            output: _output,
+            journal,
+        } = manifest;
+        journals.push(get_journal_events(store, &journal)?);
+        let Some(parent) = parent else {
+            break;
+        };
+        indexed_parent_event_id(store, index, &parent, position)?;
+        current = parent;
+    }
+    journals.reverse();
+    Ok(journals)
+}
+
+pub(super) fn verify_event_lineages(
+    store: &ContentStore,
+    index: &str,
+    heads: &BTreeMap<String, ObjectId>,
+    root: &ObjectId,
+) -> Result<(), SessionError> {
+    let mut verified = BTreeSet::new();
+    for head in heads.values() {
+        let mut current = head.clone();
+        while &current != root {
+            if verified.contains(&current) {
+                break;
+            }
+            let position = indexed_event_position(store, index, &current)?;
+            let manifest = get_event_manifest(store, &current)?;
+            let parent = match &manifest.parent {
+                Some(parent) => Some(indexed_parent_event_id(store, index, parent, position)?),
+                None => None,
+            };
+            let id = event_id_from_position(position)?;
+            load_event_values(store, id, parent, &manifest, JournalHydration::Full)?;
+            verified.insert(current);
+            let Some(parent) = manifest.parent else {
+                break;
+            };
+            current = parent;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn parent_object_id(
+    transaction: &StoreTransaction<'_>,
+    namespace: &str,
     parent: Option<TranscriptEventId>,
-    ids: &[ObjectId],
+    persisted: usize,
+    pending: &[ObjectId],
     root: &ObjectId,
 ) -> Result<ObjectId, SessionError> {
     let Some(parent) = parent else {
@@ -101,45 +125,124 @@ pub(super) fn parent_object_id(
     let Some(index) = index else {
         return Err(session_error("session parent identifier is invalid"));
     };
-    let Some(id) = ids.get(index) else {
+    if index < persisted {
+        let id = transaction
+            .index_object_at(namespace, index)
+            .map_err(session_store_error)?;
+        let Some(id) = id else {
+            return Err(session_error("session parent object is missing"));
+        };
+        return Ok(id);
+    }
+    let index = index.saturating_sub(persisted);
+    let Some(id) = pending.get(index) else {
         return Err(session_error("session parent object is missing"));
     };
     Ok(id.clone())
 }
 
-pub(super) fn parent_conversation(
-    parent: Option<TranscriptEventId>,
-    conversations: &[Vec<ObjectId>],
-) -> Result<Vec<ObjectId>, SessionError> {
-    let Some(parent) = parent else {
-        return Ok(Vec::new());
-    };
-    let index = usize::try_from(parent.0)
-        .ok()
-        .and_then(|value| value.checked_sub(1));
-    let Some(index) = index else {
-        return Err(session_error("session parent identifier is invalid"));
-    };
-    let Some(conversation) = conversations.get(index) else {
-        return Err(session_error("session parent conversation is missing"));
-    };
-    Ok(conversation.clone())
-}
-
-pub(super) fn event_id_for_object(
-    ids: &[ObjectId],
+pub(super) fn indexed_event_id(
+    store: &ContentStore,
+    namespace: &str,
     target: &ObjectId,
 ) -> Result<TranscriptEventId, SessionError> {
-    for (index, id) in ids.iter().enumerate() {
-        if id == target {
-            let id = u64::try_from(index.saturating_add(1))
-                .map_err(|error| session_error(format!("too many session events: {error}")))?;
-            return Ok(TranscriptEventId(id));
-        }
+    let position = indexed_event_position(store, namespace, target)?;
+    event_id_from_position(position)
+}
+
+pub(super) fn indexed_event_object(
+    store: &ContentStore,
+    namespace: &str,
+    event: TranscriptEventId,
+) -> Result<ObjectId, SessionError> {
+    let position = event_position(event)?;
+    let id = store
+        .index_object_at(namespace, position)
+        .map_err(session_store_error)?;
+    let Some(id) = id else {
+        return Err(session_error(format!(
+            "session event {} is not persisted",
+            event.0
+        )));
+    };
+    Ok(id)
+}
+
+fn indexed_event_position(
+    store: &ContentStore,
+    namespace: &str,
+    target: &ObjectId,
+) -> Result<usize, SessionError> {
+    let position = store
+        .index_position_of(namespace, target)
+        .map_err(session_store_error)?;
+    let Some(position) = position else {
+        return Err(session_error(format!(
+            "session ref points at unknown event {target}"
+        )));
+    };
+    Ok(position)
+}
+
+fn indexed_parent_event_id(
+    store: &ContentStore,
+    namespace: &str,
+    target: &ObjectId,
+    child_position: usize,
+) -> Result<TranscriptEventId, SessionError> {
+    let position = indexed_event_position(store, namespace, target)?;
+    if position >= child_position {
+        return Err(session_error("session event parent is not an ancestor"));
     }
-    Err(session_error(format!(
-        "session ref points at unknown event {target}"
-    )))
+    event_id_from_position(position)
+}
+
+fn event_id_from_position(position: usize) -> Result<TranscriptEventId, SessionError> {
+    let id = u64::try_from(position.saturating_add(1))
+        .map_err(|error| session_error(format!("too many session events: {error}")))?;
+    Ok(TranscriptEventId(id))
+}
+
+fn event_position(event: TranscriptEventId) -> Result<usize, SessionError> {
+    let position = usize::try_from(event.0)
+        .ok()
+        .and_then(|position| position.checked_sub(1));
+    let Some(position) = position else {
+        return Err(session_error("session event identifier is invalid"));
+    };
+    Ok(position)
+}
+
+fn load_event_values(
+    store: &ContentStore,
+    id: TranscriptEventId,
+    parent: Option<TranscriptEventId>,
+    manifest: &EventManifest,
+    hydration: JournalHydration,
+) -> Result<TranscriptEntry, SessionError> {
+    let EventManifest {
+        parent: _parent,
+        turn,
+        input,
+        output,
+        journal,
+    } = manifest;
+    let agent_events = match hydration {
+        JournalHydration::Full => get_journal_events(store, journal)?,
+        JournalHydration::Omit => Vec::new(),
+    };
+    let input =
+        get_typed::<SessionInput>(store, input, "ansi.session_input", "ansi.session_input.v1")?;
+    let output =
+        get_values::<RecordedOutput>(store, output, "ansi.repl_output", "ansi.repl_output.v1")?;
+    Ok(TranscriptEntry {
+        id,
+        parent,
+        turn: *turn,
+        input,
+        output,
+        agent_events,
+    })
 }
 
 pub(super) fn put_journal_event(
@@ -315,9 +418,8 @@ pub(super) fn put_journal_event(
 pub(super) fn get_journal_events(
     store: &ContentStore,
     ids: &[ObjectId],
-) -> Result<(Vec<SessionEvent>, Vec<ObjectId>), SessionError> {
+) -> Result<Vec<SessionEvent>, SessionError> {
     let mut events = Vec::new();
-    let mut messages = Vec::new();
     for id in ids {
         let manifest =
             get_typed::<JournalEventManifest>(store, id, JOURNAL_EVENT_KIND, JOURNAL_EVENT_SCHEMA)?;
@@ -346,7 +448,6 @@ pub(super) fn get_journal_events(
                             "model response object is not an assistant message",
                         ));
                     };
-                    messages.push(response.message);
                     SessionEvent::ModelResponded(ModelResponse {
                         attempt_id: response.attempt_id,
                         message,
@@ -370,7 +471,6 @@ pub(super) fn get_journal_events(
                         "ansi.conversation_message",
                         "ansi.conversation_message.v1",
                     )?;
-                    messages.push(message);
                     SessionEvent::MessageAppended(value)
                 }
                 JournalEventManifest::KnowledgeObserved(observation) => {
@@ -417,5 +517,5 @@ pub(super) fn get_journal_events(
             };
         events.push(event);
     }
-    Ok((events, messages))
+    Ok(events)
 }

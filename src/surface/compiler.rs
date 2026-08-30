@@ -307,7 +307,7 @@ mod tests {
             revision,
             offset: 1,
             limit: 2_000,
-            contents: "fn main() {}\n".to_owned(),
+            contents: "fn main() {}\n".into(),
         }));
         let after_read = DynamicSchemaCompiler::new()
             .compile(&surface, &derive_action_domain(&knowledge))

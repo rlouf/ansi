@@ -1,4 +1,6 @@
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -65,6 +67,149 @@ fn rejection(observation: Observation) -> RejectionReason {
         panic!("expected action rejection, got {observation:?}")
     };
     rejected.reason
+}
+
+#[cfg(unix)]
+#[test]
+fn semantic_write_uses_default_file_creation_permissions() {
+    let workspace = TempDir::new().unwrap();
+    let control = workspace.path().join("control.txt");
+    fs::File::create(&control).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut knowledge = KnowledgeState::new();
+    observe(&mut world, &mut knowledge);
+
+    let written = execute(
+        &mut world,
+        &mut knowledge,
+        Action::Write(Write {
+            target: WriteTarget::Create {
+                path: PathBuf::from("created.txt"),
+            },
+            content: "created\n".into(),
+        }),
+    );
+
+    let Observation::FileWritten(_written) = written else {
+        panic!("expected file-written observation, got {written:?}")
+    };
+    let control_mode = fs::metadata(control).unwrap().permissions().mode() & 0o777;
+    let created_mode = fs::metadata(workspace.path().join("created.txt"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(created_mode, control_mode);
+}
+
+#[cfg(unix)]
+#[test]
+fn semantic_edit_and_overwrite_preserve_existing_permissions() {
+    let workspace = TempDir::new().unwrap();
+    let path = workspace.path().join("script.sh");
+    fs::write(&path, "echo before\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut knowledge = KnowledgeState::new();
+    observe(&mut world, &mut knowledge);
+    let script = read(&mut world, &mut knowledge, "script.sh");
+    let script_revision = revision(&knowledge, script);
+
+    let edited = execute(
+        &mut world,
+        &mut knowledge,
+        Action::Edit(Edit {
+            file: script,
+            base_revision: script_revision,
+            replacements: vec![Replacement {
+                search: "before".into(),
+                replacement: "after".into(),
+            }],
+            replace_all: false,
+        }),
+    );
+
+    let Observation::EditApplied(_edit) = edited else {
+        panic!("expected edit-applied observation, got {edited:?}")
+    };
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    let script_revision = revision(&knowledge, script);
+    let overwritten = execute(
+        &mut world,
+        &mut knowledge,
+        Action::Write(Write {
+            target: WriteTarget::Overwrite {
+                file: script,
+                base_revision: script_revision,
+            },
+            content: "echo overwritten\n".into(),
+        }),
+    );
+
+    let Observation::FileWritten(_written) = overwritten else {
+        panic!("expected file-written observation, got {overwritten:?}")
+    };
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+}
+
+#[test]
+fn oversized_files_remain_glob_addressable_but_reject_content_actions() {
+    let workspace = TempDir::new().unwrap();
+    let path = workspace.path().join("large.bin");
+    let large = fs::File::create(&path).unwrap();
+    large.set_len(17 * 1_024 * 1_024).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut knowledge = KnowledgeState::new();
+    observe(&mut world, &mut knowledge);
+    let large = file(&knowledge, "large.bin");
+    let large_revision = revision(&knowledge, large);
+
+    let globbed = execute(
+        &mut world,
+        &mut knowledge,
+        Action::Glob(Glob {
+            pattern: "*.bin".into(),
+            path: None,
+        }),
+    );
+    let Observation::FilesFound(globbed) = globbed else {
+        panic!("expected files-found observation, got {globbed:?}")
+    };
+    assert_eq!(globbed.files, vec![large]);
+
+    let rejected_read = execute(
+        &mut world,
+        &mut knowledge,
+        Action::Read(Read {
+            file: large,
+            offset: None,
+            limit: None,
+        }),
+    );
+    assert_eq!(rejection(rejected_read), RejectionReason::InputTooLarge);
+    assert_eq!(knowledge.current_revision(large), Some(&large_revision));
+
+    let rejected_edit = execute(
+        &mut world,
+        &mut knowledge,
+        Action::Edit(Edit {
+            file: large,
+            base_revision: large_revision,
+            replacements: vec![Replacement {
+                search: "before".into(),
+                replacement: "after".into(),
+            }],
+            replace_all: false,
+        }),
+    );
+    assert_eq!(rejection(rejected_edit), RejectionReason::InputTooLarge);
 }
 
 #[test]

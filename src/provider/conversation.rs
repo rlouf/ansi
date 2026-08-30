@@ -425,13 +425,9 @@ impl Conversation {
     ///
     /// Returns an error for blank text or an interrupted tool-result sequence.
     pub fn push_user(&mut self, message: UserMessage) -> Result<(), ConversationError> {
-        if message.content.trim().is_empty() {
-            return Err(ConversationError::EmptyUserMessage);
-        }
-        if !self.pending_calls.is_empty() {
-            return Err(ConversationError::PendingToolResults);
-        }
-        self.append(ConversationMessage::User(message));
+        let message = ConversationMessage::User(message);
+        self.validate_push(&message)?;
+        self.append_validated(message);
         Ok(())
     }
 
@@ -442,6 +438,50 @@ impl Conversation {
     /// Returns an error for an empty turn, missing or repeated call identities,
     /// or an interrupted tool-result sequence.
     pub fn push_assistant(&mut self, message: AssistantMessage) -> Result<(), ConversationError> {
+        let message = ConversationMessage::Assistant(message);
+        self.validate_push(&message)?;
+        self.append_validated(message);
+        Ok(())
+    }
+
+    /// Appends one result for a currently pending tool call.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the identifier is unknown or its name does not
+    /// match the assistant call.
+    pub fn push_tool_result(
+        &mut self,
+        message: ToolResultMessage,
+    ) -> Result<(), ConversationError> {
+        let message = ConversationMessage::ToolResult(message);
+        self.validate_push(&message)?;
+        self.append_validated(message);
+        Ok(())
+    }
+
+    pub(crate) fn validate_push(
+        &self,
+        message: &ConversationMessage,
+    ) -> Result<(), ConversationError> {
+        match message {
+            ConversationMessage::User(message) => self.validate_user(message),
+            ConversationMessage::Assistant(message) => self.validate_assistant(message),
+            ConversationMessage::ToolResult(message) => self.validate_tool_result(message),
+        }
+    }
+
+    fn validate_user(&self, message: &UserMessage) -> Result<(), ConversationError> {
+        if message.content.trim().is_empty() {
+            return Err(ConversationError::EmptyUserMessage);
+        }
+        if !self.pending_calls.is_empty() {
+            return Err(ConversationError::PendingToolResults);
+        }
+        Ok(())
+    }
+
+    fn validate_assistant(&self, message: &AssistantMessage) -> Result<(), ConversationError> {
         if self.messages.is_empty() {
             return Err(ConversationError::MustStartWithUser);
         }
@@ -457,49 +497,48 @@ impl Conversation {
             if call.id.trim().is_empty() || call.name.trim().is_empty() {
                 return Err(ConversationError::EmptyToolIdentity);
             }
-            if self.used_call_ids.contains(&call.id) || !new_ids.insert(call.id.clone()) {
+            if self.used_call_ids.contains(&call.id) || !new_ids.insert(call.id.as_str()) {
                 return Err(ConversationError::DuplicateToolCallId {
                     id: call.id.clone(),
                 });
             }
         }
-
-        for call in &message.tool_calls {
-            self.pending_calls
-                .insert(call.id.clone(), call.name.clone());
-            self.used_call_ids.insert(call.id.clone());
-        }
-        self.append(ConversationMessage::Assistant(message));
         Ok(())
     }
 
-    /// Appends one result for a currently pending tool call.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the identifier is unknown or its name does not
-    /// match the assistant call.
-    pub fn push_tool_result(
-        &mut self,
-        message: ToolResultMessage,
-    ) -> Result<(), ConversationError> {
+    fn validate_tool_result(&self, message: &ToolResultMessage) -> Result<(), ConversationError> {
         if self.pending_calls.is_empty() {
             return Err(ConversationError::UnexpectedToolResult);
         }
         let Some(expected_name) = self.pending_calls.get(&message.tool_call_id) else {
             return Err(ConversationError::UnknownToolCallId {
-                id: message.tool_call_id,
+                id: message.tool_call_id.clone(),
             });
         };
         if expected_name != &message.tool_name {
             return Err(ConversationError::ToolNameMismatch {
                 expected: expected_name.clone(),
-                actual: message.tool_name,
+                actual: message.tool_name.clone(),
             });
         }
-        self.pending_calls.remove(&message.tool_call_id);
-        self.append(ConversationMessage::ToolResult(message));
         Ok(())
+    }
+
+    pub(crate) fn append_validated(&mut self, message: ConversationMessage) {
+        match &message {
+            ConversationMessage::User(_message) => {}
+            ConversationMessage::Assistant(message) => {
+                for call in &message.tool_calls {
+                    self.pending_calls
+                        .insert(call.id.clone(), call.name.clone());
+                    self.used_call_ids.insert(call.id.clone());
+                }
+            }
+            ConversationMessage::ToolResult(message) => {
+                self.pending_calls.remove(&message.tool_call_id);
+            }
+        }
+        self.append(message);
     }
 
     /// Returns every message in append order.

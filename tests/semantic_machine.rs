@@ -52,7 +52,7 @@ fn read_snapshot_unlocks_only_a_revision_bound_exact_edit() {
         revision: revision("file-1"),
         offset: 1,
         limit: 2_000,
-        contents: "def retry():\n    return False\n".to_owned(),
+        contents: "def retry():\n    return False\n".into(),
     }));
     let after_read = derive_action_domain(&state);
     let edit_domain = after_read.editable_files().get(&source).unwrap();
@@ -88,7 +88,7 @@ fn read_snapshot_unlocks_only_a_revision_bound_exact_edit() {
 }
 
 #[test]
-fn external_revision_preserves_history_but_revokes_editability() {
+fn external_revision_evicts_the_stale_snapshot_and_revokes_editability() {
     let source = file(1);
     let mut state = KnowledgeState::new();
     state.apply(&observed(
@@ -100,21 +100,34 @@ fn external_revision_preserves_history_but_revokes_editability() {
         revision: revision("file-1"),
         offset: 1,
         limit: 2_000,
-        contents: "old contents".to_owned(),
+        contents: "old contents".into(),
     }));
     assert!(
         derive_action_domain(&state)
             .editable_files()
             .contains_key(&source)
     );
+    let pinned = derive_action_domain(&state);
 
     state.apply(&observed(
         "workspace-2",
         &[(source, "src/retry.py", "file-2")],
     ));
     assert_eq!(state.current_revision(source), Some(&revision("file-2")));
-    assert!(state.snapshot(source, &revision("file-1")).is_some());
     assert!(state.fresh_snapshot(source).is_none());
+    let stale_edit = Action::Edit(Edit {
+        file: source,
+        base_revision: revision("file-1"),
+        replacements: vec![Replacement {
+            search: "old".to_owned(),
+            replacement: "new".to_owned(),
+        }],
+        replace_all: false,
+    });
+    assert_eq!(
+        pinned.authorize(&stale_edit, &state),
+        Err(AuthorizationError::UneditableFile { file: source })
+    );
     assert!(
         !derive_action_domain(&state)
             .editable_files()
@@ -123,7 +136,7 @@ fn external_revision_preserves_history_but_revokes_editability() {
 }
 
 #[test]
-fn stale_action_updates_current_revision_without_erasing_the_old_snapshot() {
+fn stale_action_updates_current_revision_and_evicts_the_old_snapshot() {
     let source = file(1);
     let mut state = KnowledgeState::new();
     state.apply(&observed(
@@ -135,7 +148,7 @@ fn stale_action_updates_current_revision_without_erasing_the_old_snapshot() {
         revision: revision("file-1"),
         offset: 1,
         limit: 2_000,
-        contents: "old contents".to_owned(),
+        contents: "old contents".into(),
     }));
     let edit = Action::Edit(Edit {
         file: source,
@@ -154,7 +167,6 @@ fn stale_action_updates_current_revision_without_erasing_the_old_snapshot() {
     }));
 
     assert_eq!(state.current_revision(source), Some(&revision("file-2")));
-    assert!(state.snapshot(source, &revision("file-1")).is_some());
     assert!(state.fresh_snapshot(source).is_none());
 }
 

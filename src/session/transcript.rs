@@ -71,8 +71,9 @@ pub(crate) struct TranscriptEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SessionTranscript {
-    pub(crate) events: Vec<TranscriptEntry>,
-    pub(crate) event_offset: usize,
+    pub(crate) catalog: BTreeMap<TranscriptEventId, TranscriptEntry>,
+    pub(crate) pending: Vec<TranscriptEntry>,
+    pub(crate) persisted_event_count: u64,
     pub(crate) branches: BTreeMap<String, Option<TranscriptEventId>>,
     pub(crate) active_branch: String,
 }
@@ -80,8 +81,9 @@ pub(crate) struct SessionTranscript {
 impl SessionTranscript {
     pub(crate) fn new() -> Self {
         Self {
-            events: Vec::new(),
-            event_offset: 0,
+            catalog: BTreeMap::new(),
+            pending: Vec::new(),
+            persisted_event_count: 0,
             branches: BTreeMap::from([("main".to_owned(), None)]),
             active_branch: "main".to_owned(),
         }
@@ -91,12 +93,17 @@ impl SessionTranscript {
         self.branches.get(&self.active_branch).copied().flatten()
     }
 
+    #[allow(clippy::manual_find)]
     pub(crate) fn event(&self, id: TranscriptEventId) -> Option<&TranscriptEntry> {
-        let index = usize::try_from(id.0)
-            .ok()?
-            .checked_sub(1)?
-            .checked_sub(self.event_offset)?;
-        self.events.get(index)
+        if let Some(event) = self.catalog.get(&id) {
+            return Some(event);
+        }
+        for event in &self.pending {
+            if event.id == id {
+                return Some(event);
+            }
+        }
+        None
     }
 
     pub(crate) fn lineage(&self, head: Option<TranscriptEventId>) -> Vec<TranscriptEventId> {
@@ -148,14 +155,10 @@ impl SessionTranscript {
         output: Vec<RecordedOutput>,
         agent_events: Vec<SessionEvent>,
         turn: Option<u64>,
-    ) {
+    ) -> TranscriptEventId {
         let parent = self.active_head();
-        let id = self
-            .event_offset
-            .saturating_add(self.events.len())
-            .saturating_add(1) as u64;
-        let id = TranscriptEventId(id);
-        self.events.push(TranscriptEntry {
+        let id = self.next_event_id();
+        self.pending.push(TranscriptEntry {
             id,
             parent,
             turn,
@@ -164,6 +167,46 @@ impl SessionTranscript {
             agent_events,
         });
         self.branches.insert(self.active_branch.clone(), Some(id));
+        id
+    }
+
+    pub(crate) fn pending(&self) -> &[TranscriptEntry] {
+        &self.pending
+    }
+
+    pub(crate) fn commit_pending(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        for mut event in pending {
+            let next = self
+                .persisted_event_count
+                .checked_add(1)
+                .expect("session event count must fit in u64");
+            assert_eq!(
+                event.id.0, next,
+                "committed event ids must follow the persisted high-water mark"
+            );
+            self.persisted_event_count = next;
+            event.agent_events.clear();
+            let replaced = self.catalog.insert(event.id, event);
+            assert!(replaced.is_none(), "pending event id must be new");
+        }
+    }
+
+    pub(crate) fn clear_catalog_agent_events(&mut self) {
+        for event in self.catalog.values_mut() {
+            event.agent_events.clear();
+        }
+    }
+
+    fn next_event_id(&self) -> TranscriptEventId {
+        let pending =
+            u64::try_from(self.pending.len()).expect("pending session event count must fit in u64");
+        TranscriptEventId(
+            self.persisted_event_count
+                .checked_add(pending)
+                .and_then(|latest| latest.checked_add(1))
+                .expect("session event identifier must fit in u64"),
+        )
     }
 
     pub(crate) fn event_at_active_turn(&self, turn: u64) -> Option<TranscriptEventId> {
@@ -180,31 +223,24 @@ impl SessionTranscript {
         {
             return Err(session_error("session log has no valid active branch"));
         }
-        for (index, event) in self.events.iter().enumerate() {
-            let expected_id = self.event_offset.saturating_add(index).saturating_add(1) as u64;
-            let expected_id = TranscriptEventId(expected_id);
-            if event.id != expected_id {
+        for (id, event) in &self.catalog {
+            if id != &event.id || id.0 == 0 || id.0 > self.persisted_event_count {
+                return Err(session_error("session catalog has an invalid event id"));
+            }
+            self.validate_event(event)?;
+        }
+        let mut previous = self.persisted_event_count;
+        for event in &self.pending {
+            if event.id.0 == 0 || self.catalog.contains_key(&event.id) {
+                return Err(session_error("pending session event id is invalid"));
+            }
+            if Some(event.id.0) != previous.checked_add(1) {
                 return Err(session_error(
-                    "session event identifiers are not contiguous",
+                    "pending session event identifiers are not contiguous",
                 ));
             }
-            if let Some(parent) = event.parent {
-                if parent >= event.id {
-                    return Err(session_error("session event parent is not an ancestor"));
-                }
-                let is_catalog_event = match usize::try_from(parent.0) {
-                    Ok(position) => position <= self.event_offset,
-                    Err(_error) => false,
-                };
-                if !is_catalog_event && self.event(parent).is_none() {
-                    return Err(session_error("session event parent does not exist"));
-                }
-            }
-            if let Some(turn) = event.turn
-                && turn != self.next_turn_at(event.parent)
-            {
-                return Err(session_error("session event turn number is inconsistent"));
-            }
+            self.validate_event(event)?;
+            previous = event.id.0;
         }
         for (name, head) in &self.branches {
             if name.trim().is_empty() {
@@ -213,13 +249,32 @@ impl SessionTranscript {
             let Some(head) = head else {
                 continue;
             };
-            let is_catalog_event = match usize::try_from(head.0) {
-                Ok(position) => position <= self.event_offset,
-                Err(_error) => false,
-            };
-            if !is_catalog_event && self.event(*head).is_none() {
-                return Err(session_error("session branch head does not exist"));
+            let pending = u64::try_from(self.pending.len())
+                .expect("pending session event count must fit in u64");
+            let journal_end = self
+                .persisted_event_count
+                .checked_add(pending)
+                .expect("session event count must fit in u64");
+            if head.0 == 0 || head.0 > journal_end {
+                return Err(session_error("session branch head is invalid"));
             }
+        }
+        Ok(())
+    }
+
+    fn validate_event(&self, event: &TranscriptEntry) -> Result<(), SessionError> {
+        if let Some(parent) = event.parent {
+            if parent >= event.id {
+                return Err(session_error("session event parent is not an ancestor"));
+            }
+            if self.event(parent).is_none() {
+                return Err(session_error("session event parent does not exist"));
+            }
+        }
+        if let Some(turn) = event.turn
+            && turn != self.next_turn_at(event.parent)
+        {
+            return Err(session_error("session event turn number is inconsistent"));
         }
         Ok(())
     }
@@ -227,4 +282,96 @@ impl SessionTranscript {
 
 fn session_error(message: impl Into<String>) -> SessionError {
     SessionError::new(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_entry(id: u64, parent: Option<u64>, turn: u64, text: &str) -> TranscriptEntry {
+        TranscriptEntry {
+            id: TranscriptEventId(id),
+            parent: parent.map(TranscriptEventId),
+            turn: Some(turn),
+            input: SessionInput::Text(text.to_owned()),
+            output: Vec::new(),
+            agent_events: vec![SessionEvent::TurnStarted(turn as usize)],
+        }
+    }
+
+    #[test]
+    fn sparse_catalog_lineage_uses_absolute_event_ids() {
+        let first = text_entry(1, None, 1, "first");
+        let third = text_entry(3, Some(1), 2, "fork");
+        let transcript = SessionTranscript {
+            catalog: BTreeMap::from([(first.id, first), (third.id, third)]),
+            pending: Vec::new(),
+            persisted_event_count: 3,
+            branches: BTreeMap::from([
+                ("main".to_owned(), Some(TranscriptEventId(2))),
+                ("fork".to_owned(), Some(TranscriptEventId(3))),
+            ]),
+            active_branch: "fork".to_owned(),
+        };
+
+        transcript.validate().expect("sparse active lineage");
+        assert!(transcript.event(TranscriptEventId(2)).is_none());
+        assert_eq!(
+            transcript.lineage(transcript.active_head()),
+            vec![TranscriptEventId(1), TranscriptEventId(3)]
+        );
+        assert_eq!(transcript.next_turn(), 3);
+    }
+
+    #[test]
+    fn committed_pending_events_move_into_the_sparse_catalog() {
+        let first = text_entry(1, None, 1, "first");
+        let mut transcript = SessionTranscript {
+            catalog: BTreeMap::from([(first.id, first)]),
+            pending: Vec::new(),
+            persisted_event_count: 3,
+            branches: BTreeMap::from([
+                ("main".to_owned(), Some(TranscriptEventId(1))),
+                ("other".to_owned(), Some(TranscriptEventId(3))),
+            ]),
+            active_branch: "main".to_owned(),
+        };
+
+        let id = transcript.append(
+            SessionInput::Text("next".to_owned()),
+            Vec::new(),
+            vec![SessionEvent::TurnStarted(2)],
+            Some(2),
+        );
+
+        assert_eq!(id, TranscriptEventId(4));
+        assert_eq!(transcript.pending().len(), 1);
+        transcript.commit_pending();
+        assert!(transcript.pending().is_empty());
+        assert!(transcript.event(id).unwrap().agent_events.is_empty());
+        transcript.validate().expect("committed transcript");
+    }
+
+    #[test]
+    fn append_uses_the_persisted_index_high_water_mark() {
+        let first = text_entry(1, None, 1, "first");
+        let third = text_entry(3, Some(1), 2, "fork");
+        let mut transcript = SessionTranscript {
+            catalog: BTreeMap::from([(first.id, first), (third.id, third)]),
+            pending: Vec::new(),
+            persisted_event_count: 10,
+            branches: BTreeMap::from([("fork".to_owned(), Some(TranscriptEventId(3)))]),
+            active_branch: "fork".to_owned(),
+        };
+
+        let id = transcript.append(
+            SessionInput::Text("after orphaned events".to_owned()),
+            Vec::new(),
+            Vec::new(),
+            Some(3),
+        );
+
+        assert_eq!(id, TranscriptEventId(11));
+        transcript.validate().expect("high-water transcript");
+    }
 }

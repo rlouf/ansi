@@ -11,6 +11,8 @@ use crate::provider::model::ConversationModel;
 use crate::runtime::agent::{
     AgentEnvironment, CodingAgent, CodingAgentError, CodingStepOutcome, UserShellInvocation,
 };
+use crate::runtime::session::SessionEvent;
+use crate::runtime::trajectory::ModelAttempt;
 use crate::semantic::action::{Action, Bash};
 use crate::semantic::observation::Observation;
 use crate::session::SessionError;
@@ -287,7 +289,7 @@ where
             if maximum_steps == Some(steps) {
                 self.agent.abandon_turn()?;
                 self.sessions.record(
-                    &self.agent,
+                    &mut self.agent,
                     cursor,
                     SessionInput::Text(text),
                     output,
@@ -317,7 +319,7 @@ where
                     self.render_deferred(deferred, emit, &mut output);
                     self.agent.abandon_turn()?;
                     self.sessions.record(
-                        &self.agent,
+                        &mut self.agent,
                         cursor,
                         SessionInput::Text(text),
                         output,
@@ -364,7 +366,7 @@ where
                         }
                     }
                     self.sessions.record(
-                        &self.agent,
+                        &mut self.agent,
                         cursor,
                         SessionInput::Text(text),
                         output,
@@ -418,7 +420,7 @@ where
         result?;
         self.render_deferred(deferred, emit, &mut output);
         self.sessions.record(
-            &self.agent,
+            &mut self.agent,
             cursor,
             SessionInput::Shell(UserShellCommand::Captured(command)),
             output,
@@ -449,7 +451,7 @@ where
             emit_recorded(RecordedOutput::Status(status), emit, &mut output);
         }
         self.sessions.record(
-            &self.agent,
+            &mut self.agent,
             cursor,
             SessionInput::Shell(UserShellCommand::Inherited(invocation)),
             output,
@@ -475,7 +477,7 @@ where
                 emit_recorded(RecordedOutput::Status(status), emit, &mut output);
             }
             self.sessions.record(
-                &self.agent,
+                &mut self.agent,
                 cursor,
                 SessionInput::Diff,
                 output,
@@ -504,7 +506,7 @@ where
         result?;
         self.render_deferred(deferred, emit, &mut output);
         self.sessions.record(
-            &self.agent,
+            &mut self.agent,
             cursor,
             SessionInput::Diff,
             output,
@@ -565,19 +567,7 @@ where
         turn: Option<u64>,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<(), InterpreterError> {
-        let attempt = match turn {
-            Some(turn) => {
-                let mut selected = None;
-                for attempt in self.agent.model_attempts().iter().rev() {
-                    if attempt.turn == turn as usize {
-                        selected = Some(attempt);
-                        break;
-                    }
-                }
-                selected
-            }
-            None => self.agent.model_attempts().last(),
-        };
+        let attempt = self.request_attempt(turn)?;
         let Some(attempt) = attempt else {
             let message = match turn {
                 Some(turn) => format!("turn {turn} has no model request"),
@@ -586,10 +576,7 @@ where
             emit(InterpreterEvent::Error(message));
             return Ok(());
         };
-        self.emit_inspection(
-            InterpreterInspection::Request(Box::new(attempt.clone())),
-            emit,
-        )?;
+        self.emit_inspection(InterpreterInspection::Request(Box::new(attempt)), emit)?;
         Ok(())
     }
 
@@ -599,16 +586,8 @@ where
         after: u64,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<(), InterpreterError> {
-        let mut before_attempt = None;
-        let mut after_attempt = None;
-        for attempt in self.agent.model_attempts().iter().rev() {
-            if before_attempt.is_none() && attempt.turn == before as usize {
-                before_attempt = Some(attempt);
-            }
-            if after_attempt.is_none() && attempt.turn == after as usize {
-                after_attempt = Some(attempt);
-            }
-        }
+        let before_attempt = self.request_attempt(Some(before))?;
+        let after_attempt = self.request_attempt(Some(after))?;
         let Some(before_attempt) = before_attempt else {
             emit(InterpreterEvent::Error(format!(
                 "turn {before} has no model request"
@@ -623,12 +602,31 @@ where
         };
         self.emit_inspection(
             InterpreterInspection::RequestDiff {
-                before: Box::new(before_attempt.clone()),
-                after: Box::new(after_attempt.clone()),
+                before: Box::new(before_attempt),
+                after: Box::new(after_attempt),
             },
             emit,
         )?;
         Ok(())
+    }
+
+    fn request_attempt(&self, turn: Option<u64>) -> Result<Option<ModelAttempt>, InterpreterError> {
+        if let Some(turn) = turn {
+            let Some(id) = self.sessions.transcript().event_at_active_turn(turn) else {
+                return Ok(None);
+            };
+            let events = self.sessions.entry_events(id)?;
+            return Ok(last_model_attempt(&events));
+        }
+        let transcript = self.sessions.transcript();
+        let mut lineage = transcript.lineage(transcript.active_head());
+        while let Some(id) = lineage.pop() {
+            let events = self.sessions.entry_events(id)?;
+            if let Some(attempt) = last_model_attempt(&events) {
+                return Ok(Some(attempt));
+            }
+        }
+        Ok(None)
     }
 
     fn history(&self) -> Vec<TurnSummary> {
@@ -687,14 +685,9 @@ where
             )));
             return Ok(());
         };
-        let Some(event) = self.sessions.transcript().event(id) else {
-            emit(InterpreterEvent::Error(format!(
-                "turn {number} does not exist"
-            )));
-            return Ok(());
-        };
+        let events = self.sessions.entry_events(id)?;
         let mut commands = Vec::new();
-        for command in session_command_observations(event) {
+        for command in command_observations(&events) {
             commands.push(command.clone());
         }
         self.emit_inspection(
@@ -773,6 +766,16 @@ where
             }
         }
     }
+}
+
+fn last_model_attempt(events: &[SessionEvent]) -> Option<ModelAttempt> {
+    for event in events.iter().rev() {
+        let SessionEvent::ModelAttemptPrepared(attempt) = event else {
+            continue;
+        };
+        return Some(attempt.clone());
+    }
+    None
 }
 
 impl<M, T> InterpreterBackend for Interpreter<M, T>

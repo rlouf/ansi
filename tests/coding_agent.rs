@@ -4,7 +4,7 @@ use std::path::Path;
 
 use ansi::Harness;
 use ansi::capability::{Capability, CapabilityId, CapabilityOutcome, SessionContext, ToolContract};
-use ansi::effect::{EffectEvent, EffectOutcome, EffectTarget, RetryPolicy};
+use ansi::effect::{EffectEvent, EffectId, EffectOutcome, EffectTarget, RetryPolicy};
 use ansi::provider::conversation::{
     AssistantMessage, Conversation, ConversationCursor, ConversationMessage, ToolCall,
     ToolResultMessage, UserMessage,
@@ -19,7 +19,7 @@ use ansi::runtime::agent::{
 };
 use ansi::runtime::context::{Prompt, PromptError, PromptTransform};
 use ansi::runtime::session::SessionEvent;
-use ansi::semantic::action::Action;
+use ansi::semantic::action::{Action, Bash, Read};
 use ansi::semantic::observation::Observation;
 use ansi::surface::builtin::CLAUDE_TOOL_NAMES;
 use ansi::surface::presentation::StructuredTool;
@@ -46,6 +46,8 @@ struct ScriptedConversationModel {
 
 struct RejectStartedEffect;
 
+struct IgnoreEvents;
+
 impl CodingAgentEventSink for RejectStartedEffect {
     fn emit(&mut self, _event: CodingAgentEvent) {}
 
@@ -56,6 +58,10 @@ impl CodingAgentEventSink for RejectStartedEffect {
         }
         Ok(())
     }
+}
+
+impl CodingAgentEventSink for IgnoreEvents {
+    fn emit(&mut self, _event: CodingAgentEvent) {}
 }
 
 impl ScriptedConversationModel {
@@ -1062,11 +1068,7 @@ fn typed_read_observation_unlocks_edit_and_ambient_change_revokes_it() {
     let file = known_file(&agent, "input.txt");
     let old_revision = agent.knowledge().current_revision(file).unwrap().clone();
     assert_eq!(
-        agent
-            .knowledge()
-            .snapshot(file, &old_revision)
-            .unwrap()
-            .contents(),
+        agent.knowledge().fresh_snapshot(file).unwrap().contents(),
         "first\n"
     );
     assert!(agent.action_domain().editable_files().contains_key(&file));
@@ -1080,7 +1082,6 @@ fn typed_read_observation_unlocks_edit_and_ambient_change_revokes_it() {
         agent.knowledge().current_revision(file),
         Some(&old_revision)
     );
-    assert!(agent.knowledge().snapshot(file, &old_revision).is_some());
     assert!(agent.knowledge().fresh_snapshot(file).is_none());
 }
 
@@ -1665,6 +1666,294 @@ fn replayed_projection_matches_live_facts_and_derived_trajectory() {
     assert_eq!(replayed.model_responses(), agent.model_responses());
     assert_eq!(replayed.action_executions(), agent.action_executions());
     assert_eq!(replayed.trajectory(), live_trajectory);
+}
+
+#[test]
+fn released_session_events_keep_absolute_cursors() {
+    let workspace = TempDir::new().unwrap();
+    let mut agent = agent(&workspace, Vec::new());
+    let released_cursor = agent.session_event_cursor();
+    let retained_event = SessionEvent::StateChanged(AgentState::AwaitingUser);
+    agent
+        .apply_session_events(std::slice::from_ref(&retained_event))
+        .unwrap();
+    let end_cursor = agent.session_event_cursor();
+
+    agent.release_session_events(released_cursor).unwrap();
+
+    assert_eq!(agent.session_event_cursor(), end_cursor);
+    assert_eq!(
+        agent.session_events(),
+        std::slice::from_ref(&retained_event)
+    );
+    assert_eq!(
+        agent.session_events_since(released_cursor).unwrap(),
+        vec![retained_event]
+    );
+    assert!(matches!(
+        agent.session_events_since(released_cursor - 1),
+        Err(CodingAgentError::JournalCursorMismatch { .. })
+    ));
+    assert!(matches!(
+        agent.session_events_since(end_cursor + 1),
+        Err(CodingAgentError::JournalCursorMismatch { .. })
+    ));
+    assert!(matches!(
+        agent.release_session_events(released_cursor - 1),
+        Err(CodingAgentError::JournalCursorMismatch { .. })
+    ));
+    assert!(matches!(
+        agent.release_session_events(end_cursor + 1),
+        Err(CodingAgentError::JournalCursorMismatch { .. })
+    ));
+}
+
+#[test]
+fn persisted_session_events_advance_projection_without_retaining_payloads() {
+    let workspace = TempDir::new().unwrap();
+    let mut agent = agent(&workspace, Vec::new());
+    let bootstrap_cursor = agent.session_event_cursor();
+    assert!(matches!(
+        agent.apply_persisted_session_events(&[SessionEvent::TurnStarted(99)]),
+        Err(CodingAgentError::JournalCursorMismatch { .. })
+    ));
+    assert_eq!(agent.session_event_cursor(), bootstrap_cursor);
+    assert_eq!(agent.state(), AgentState::Running);
+    agent.release_session_events(bootstrap_cursor).unwrap();
+    let persisted = [
+        SessionEvent::StateChanged(AgentState::AwaitingUser),
+        SessionEvent::TurnStarted(7),
+    ];
+
+    agent.apply_persisted_session_events(&persisted).unwrap();
+
+    assert_eq!(agent.state(), AgentState::AwaitingUser);
+    assert!(agent.session_events().is_empty());
+    assert_eq!(
+        agent.session_event_cursor(),
+        bootstrap_cursor + persisted.len()
+    );
+    assert_eq!(
+        agent
+            .session_events_since(agent.session_event_cursor())
+            .unwrap(),
+        Vec::new()
+    );
+    assert!(matches!(
+        agent.session_events_since(bootstrap_cursor),
+        Err(CodingAgentError::JournalCursorMismatch { .. })
+    ));
+}
+
+#[test]
+fn released_projection_discards_heavy_facts_but_retains_prompt_trim_state() {
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(
+        workspace.path().join("large.txt"),
+        format!("LARGE_HISTORY_{}\n", "x".repeat(200_000)),
+    )
+    .unwrap();
+    let mut agent = agent(
+        &workspace,
+        vec![
+            Err(ModelError::Transport {
+                message: "retry the historical read".into(),
+            }),
+            output(AssistantMessage::new(
+                "Reading.",
+                vec![call(
+                    "historical_read",
+                    "Read",
+                    json!({"file_path": "large.txt"}),
+                )],
+            )),
+            output(AssistantMessage::text("Historical read complete.")),
+            output(AssistantMessage::text("Continued.")),
+        ],
+    )
+    .with_prompt_transform(PromptTransform::StructuralTrim {
+        max_content_chars: 80,
+    });
+
+    let CodingStepOutcome::Continue { .. } = agent.step().unwrap() else {
+        panic!("the read should continue the first exchange")
+    };
+    let first_exchange_cursor = agent.session_event_cursor();
+    let CodingStepOutcome::Finished { .. } = agent.step().unwrap() else {
+        panic!("the second response should finish the first exchange")
+    };
+    assert_eq!(agent.model_failures().len(), 1);
+    let retained_attempt = agent.model_attempts().last().unwrap().clone();
+    let retained_response = agent.model_responses().last().unwrap().clone();
+
+    agent.release_session_events(first_exchange_cursor).unwrap();
+
+    assert_eq!(
+        agent.model_attempts(),
+        std::slice::from_ref(&retained_attempt)
+    );
+    assert_eq!(
+        agent.model_responses(),
+        std::slice::from_ref(&retained_response)
+    );
+    assert!(agent.model_failures().is_empty());
+    assert!(agent.action_executions().is_empty());
+    assert!(agent.effect_events().is_empty());
+    assert!(agent.context_transforms().is_empty());
+    assert!(agent.user_actions().is_empty());
+
+    agent.submit_user("Use the historical evidence.").unwrap();
+    let preview = agent.preview_prompt().unwrap();
+    assert_trim_stub(
+        tool_result(preview.prompt().conversation(), "historical_read"),
+        "read",
+    );
+    let CodingStepOutcome::Finished { .. } = agent.step().unwrap() else {
+        panic!("the continued exchange should finish")
+    };
+    assert_eq!(agent.context_transforms().len(), 1);
+
+    let file = known_file(&agent, "large.txt");
+    let mut sink = IgnoreEvents;
+    agent
+        .execute_user_action(
+            Action::Read(Read {
+                file,
+                offset: None,
+                limit: None,
+            }),
+            &mut sink,
+        )
+        .unwrap();
+    assert_eq!(agent.user_actions().len(), 1);
+    let retained_bytes = retained_history_bytes(&agent);
+    assert!(retained_bytes > 400_000);
+    let end_cursor = agent.session_event_cursor();
+
+    agent.release_session_events(end_cursor).unwrap();
+
+    assert!(agent.session_events().is_empty());
+    assert!(agent.model_attempts().is_empty());
+    assert!(agent.model_failures().is_empty());
+    assert!(agent.model_responses().is_empty());
+    assert!(agent.action_executions().is_empty());
+    assert!(agent.effect_events().is_empty());
+    assert!(agent.context_transforms().is_empty());
+    assert!(agent.user_actions().is_empty());
+    assert!(retained_history_bytes(&agent) < 128);
+}
+
+#[test]
+fn persisted_replay_compacts_projection_and_preserves_structural_trim() {
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(
+        workspace.path().join("large.txt"),
+        format!("PERSISTED_HISTORY_{}\n", "p".repeat(200_000)),
+    )
+    .unwrap();
+    let mut source = agent(
+        &workspace,
+        vec![
+            output(AssistantMessage::new(
+                "Reading.",
+                vec![call(
+                    "persisted_read",
+                    "Read",
+                    json!({"file_path": "large.txt"}),
+                )],
+            )),
+            output(AssistantMessage::text("Done.")),
+        ],
+    );
+    source.step().unwrap();
+    source.step().unwrap();
+    let persisted = source.session_events().to_vec();
+
+    let mut replayed = agent(&workspace, Vec::new());
+    let bootstrap_cursor = replayed.session_event_cursor();
+    replayed.release_session_events(bootstrap_cursor).unwrap();
+    replayed.apply_persisted_session_events(&persisted).unwrap();
+
+    assert_eq!(replayed.conversation(), source.conversation());
+    assert_eq!(replayed.model_conversation(), source.model_conversation());
+    assert_eq!(replayed.knowledge(), source.knowledge());
+    assert!(replayed.session_events().is_empty());
+    assert!(replayed.model_attempts().is_empty());
+    assert!(replayed.model_failures().is_empty());
+    assert!(replayed.model_responses().is_empty());
+    assert!(replayed.action_executions().is_empty());
+    assert!(replayed.effect_events().is_empty());
+    assert!(replayed.context_transforms().is_empty());
+    assert!(replayed.user_actions().is_empty());
+
+    let mut source = source.with_prompt_transform(PromptTransform::StructuralTrim {
+        max_content_chars: 80,
+    });
+    let mut replayed = replayed.with_prompt_transform(PromptTransform::StructuralTrim {
+        max_content_chars: 80,
+    });
+    source.submit_user("Use the persisted evidence.").unwrap();
+    replayed.submit_user("Use the persisted evidence.").unwrap();
+    let source_prompt = source.preview_prompt().unwrap();
+    let replayed_prompt = replayed.preview_prompt().unwrap();
+    assert_eq!(replayed_prompt.prompt(), source_prompt.prompt());
+    assert_trim_stub(
+        tool_result(replayed_prompt.prompt().conversation(), "persisted_read"),
+        "read",
+    );
+}
+
+#[test]
+fn released_and_persisted_effects_retain_interrupted_state_only() {
+    let workspace = TempDir::new().unwrap();
+    let mut agent = agent(&workspace, Vec::new());
+    let bootstrap_cursor = agent.session_event_cursor();
+    agent.release_session_events(bootstrap_cursor).unwrap();
+    let id = EffectId::user_action(42);
+    let persisted = [
+        SessionEvent::EffectRecorded(EffectEvent::Planned {
+            id: id.clone(),
+            target: EffectTarget::Action(Action::Bash(Bash {
+                command: "true".into(),
+                timeout_millis: None,
+            })),
+            retry_policy: RetryPolicy::Unsafe,
+        }),
+        SessionEvent::EffectRecorded(EffectEvent::Started { id: id.clone() }),
+    ];
+
+    agent.apply_persisted_session_events(&persisted).unwrap();
+
+    assert!(agent.effect_events().is_empty());
+    agent.recover_interrupted_effects();
+    let [EffectEvent::Ambiguous { id: ambiguous }] = agent.effect_events() else {
+        panic!("the released started effect should recover as one retained ambiguity")
+    };
+    assert_eq!(ambiguous, &id);
+    let cursor = agent.session_event_cursor();
+    agent.release_session_events(cursor).unwrap();
+    assert!(agent.effect_events().is_empty());
+    agent.recover_interrupted_effects();
+    assert!(agent.effect_events().is_empty());
+}
+
+fn retained_history_bytes(agent: &CodingAgent<ScriptedConversationModel>) -> usize {
+    let mut encoded = Vec::new();
+    ciborium::into_writer(
+        &(
+            agent.session_events(),
+            agent.model_attempts(),
+            agent.model_failures(),
+            agent.model_responses(),
+            agent.action_executions(),
+            agent.effect_events(),
+            agent.context_transforms(),
+            agent.user_actions(),
+        ),
+        &mut encoded,
+    )
+    .unwrap();
+    encoded.len()
 }
 
 #[test]

@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -25,6 +26,7 @@ struct ScriptedModel {
     output: VecDeque<ModelOutput>,
     streamed_delta: Option<String>,
     delay: Duration,
+    captured_requests: Option<Arc<Mutex<Vec<ModelRequest>>>>,
 }
 
 impl ScriptedModel {
@@ -41,7 +43,15 @@ impl ScriptedModel {
             output,
             streamed_delta: None,
             delay: Duration::ZERO,
+            captured_requests: None,
         }
+    }
+
+    fn capturing(messages: Vec<AssistantMessage>) -> (Self, Arc<Mutex<Vec<ModelRequest>>>) {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let mut model = Self::new(messages);
+        model.captured_requests = Some(Arc::clone(&captured));
+        (model, captured)
     }
 
     fn streaming(message: AssistantMessage) -> Self {
@@ -79,13 +89,19 @@ impl ScriptedModel {
 impl ConversationModel for ScriptedModel {
     fn generate<'a>(
         &'a mut self,
-        _request: &'a ModelRequest,
+        request: &'a ModelRequest,
         events: &'a mut dyn ModelEventSink,
         cancellation: CancellationToken,
     ) -> ModelGeneration<'a> {
         Box::pin(async move {
             if cancellation.is_cancelled() {
                 return Err(ModelError::Cancelled);
+            }
+            if let Some(captured) = &self.captured_requests {
+                captured
+                    .lock()
+                    .expect("captured request lock")
+                    .push(request.clone());
             }
             let output = self.next()?;
             if let Some(delta) = &self.streamed_delta {
@@ -131,6 +147,24 @@ fn backend(
     let session = harness.session(root.path(), None).unwrap();
     let agent = session.into_interactive_agent(model);
     Interpreter::new(agent, StepBudget::Unlimited)
+}
+
+fn inspected_request(
+    backend: &mut Interpreter<ScriptedModel, ansi::SessionEnvironment>,
+    turn: u64,
+) -> ModelRequest {
+    let mut output = Vec::new();
+    backend
+        .submit(
+            InterpreterRequest::Command(InterpreterCommand::Request(Some(turn))),
+            &mut |event| output.push(event),
+        )
+        .expect("request inspection");
+    let [ReplOutput::Inspection(InterpreterInspection::Request(attempt))] = output.as_slice()
+    else {
+        panic!("turn {turn} should have one inspected model request");
+    };
+    attempt.request.clone()
 }
 
 fn agent<M: ConversationModel>(
@@ -204,6 +238,7 @@ fn backend_preserves_the_agent_across_user_prompts() {
         ]
     );
     assert_eq!(backend.agent().conversation().messages().len(), 4);
+    assert!(!backend.agent().session_events().is_empty());
 }
 
 #[test]
@@ -810,6 +845,124 @@ fn request_commands_inspect_and_compare_dispatched_payloads() {
 }
 
 #[test]
+fn persisted_turn_releases_runtime_events_but_remains_inspectable() {
+    let root = TempDir::new().unwrap();
+    let store = root.path().join("state/released-events.sqlite");
+    let initial = agent(
+        root.path(),
+        ScriptedModel::new(vec![
+            AssistantMessage::new(
+                "",
+                vec![ToolCall::new(
+                    "command",
+                    "bash",
+                    r#"{"command":"printf persisted"}"#,
+                )],
+            ),
+            AssistantMessage::text("done"),
+        ]),
+    );
+    let mut backend = Interpreter::new(initial, StepBudget::Unlimited)
+        .with_session_store(&store)
+        .unwrap();
+
+    backend
+        .submit(
+            InterpreterRequest::Text("run it".to_owned()),
+            &mut |_event| {},
+        )
+        .unwrap();
+
+    assert!(backend.agent().session_events().is_empty());
+    let mut output = Vec::new();
+    backend
+        .submit(
+            InterpreterRequest::Command(InterpreterCommand::Request(Some(1))),
+            &mut |event| output.push(event),
+        )
+        .unwrap();
+    backend
+        .submit(
+            InterpreterRequest::Command(InterpreterCommand::Output(1)),
+            &mut |event| output.push(event),
+        )
+        .unwrap();
+
+    let [
+        ReplOutput::Inspection(InterpreterInspection::Request(request)),
+        ReplOutput::Inspection(InterpreterInspection::CommandOutput(commands)),
+    ] = output.as_slice()
+    else {
+        panic!("persisted request and command output should remain inspectable");
+    };
+    assert_eq!(request.turn, 2);
+    assert_eq!(commands.turn, 1);
+    assert_eq!(commands.commands.len(), 1);
+    assert_eq!(commands.commands[0].stdout, "persisted");
+}
+
+#[test]
+fn persisted_turns_keep_only_store_backed_event_history() {
+    const TURNS: usize = 12;
+
+    let root = TempDir::new().unwrap();
+    std::fs::write(root.path().join("large.txt"), "x".repeat(200_000)).unwrap();
+    let store = root.path().join("state/bounded-events.sqlite");
+    let mut messages = Vec::new();
+    for turn in 1..=TURNS {
+        messages.push(AssistantMessage::new(
+            "",
+            vec![ToolCall::new(
+                format!("large-read-{turn}"),
+                "bash",
+                r#"{"command":"cat large.txt"}"#,
+            )],
+        ));
+        messages.push(AssistantMessage::text(format!("done {turn}")));
+    }
+    let initial = agent(root.path(), ScriptedModel::new(messages));
+    let mut backend = Interpreter::new(initial, StepBudget::Unlimited)
+        .with_session_store(&store)
+        .unwrap();
+
+    for turn in 1..=TURNS {
+        backend
+            .submit(
+                InterpreterRequest::Text(format!("turn {turn}")),
+                &mut |_event| {},
+            )
+            .unwrap();
+        assert!(backend.agent().session_events().is_empty());
+    }
+
+    let mut output = Vec::new();
+    backend
+        .submit(
+            InterpreterRequest::Command(InterpreterCommand::Request(Some(1))),
+            &mut |event| output.push(event),
+        )
+        .unwrap();
+    backend
+        .submit(
+            InterpreterRequest::Command(InterpreterCommand::Output(1)),
+            &mut |event| output.push(event),
+        )
+        .unwrap();
+
+    let [
+        ReplOutput::Inspection(InterpreterInspection::Request(request)),
+        ReplOutput::Inspection(InterpreterInspection::CommandOutput(commands)),
+    ] = output.as_slice()
+    else {
+        panic!("released historical payloads should load from the store");
+    };
+    assert_eq!(request.turn, 2);
+    assert_eq!(commands.turn, 1);
+    assert_eq!(commands.commands.len(), 1);
+    assert!(commands.commands[0].stdout.starts_with("xxxx"));
+}
+
+#[test]
 fn fork_and_switch_restore_named_conversation_branches() {
     let root = TempDir::new().unwrap();
     let initial = agent(
@@ -906,6 +1059,18 @@ fn explicit_session_store_restores_history_and_conversation() {
 
     assert_eq!(backend.next_turn(), 2);
     assert_eq!(backend.agent().conversation().messages().len(), 2);
+    assert!(backend.agent().session_events().is_empty());
+    let mut request = Vec::new();
+    backend
+        .submit(
+            InterpreterRequest::Command(InterpreterCommand::Request(Some(1))),
+            &mut |event| request.push(event),
+        )
+        .unwrap();
+    assert!(matches!(
+        request.as_slice(),
+        [ReplOutput::Inspection(InterpreterInspection::Request(_))]
+    ));
     let mut output = Vec::new();
     backend
         .submit(
@@ -1123,13 +1288,11 @@ fn sqlite_session_store_records_the_request_attempt_response_graph() {
     let workspace = root.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
     let store = root.path().join("state/sessions.sqlite");
-    let initial = agent(
-        &workspace,
-        ScriptedModel::new(vec![
-            AssistantMessage::text("first"),
-            AssistantMessage::text("second"),
-        ]),
-    );
+    let (model, captured_requests) = ScriptedModel::capturing(vec![
+        AssistantMessage::text("first"),
+        AssistantMessage::text("second"),
+    ]);
+    let initial = agent(&workspace, model);
     let mut backend = Interpreter::new(initial, StepBudget::Unlimited)
         .with_session_store(&store)
         .unwrap();
@@ -1140,9 +1303,11 @@ fn sqlite_session_store_records_the_request_attempt_response_graph() {
         .submit(InterpreterRequest::Text("two".to_owned()), &mut |_event| {})
         .unwrap();
     let expected_tools = i64::try_from(backend.agent().tool_definitions().len()).unwrap();
-    let mut expected_requests = Vec::new();
-    for attempt in backend.agent().model_attempts() {
-        expected_requests.push(attempt.request.clone());
+    let expected_requests = captured_requests.lock().unwrap().clone();
+    assert_eq!(expected_requests.len(), 2);
+    for (index, expected) in expected_requests.iter().enumerate() {
+        let turn = u64::try_from(index).unwrap() + 1;
+        assert_eq!(inspected_request(&mut backend, turn), *expected);
     }
     drop(backend);
 
@@ -1289,18 +1454,13 @@ fn sqlite_session_store_records_the_request_attempt_response_graph() {
 
     drop(connection);
     let resumed = agent(&workspace, ScriptedModel::new(Vec::new()));
-    let resumed = Interpreter::new(resumed, StepBudget::Unlimited)
+    let mut resumed = Interpreter::new(resumed, StepBudget::Unlimited)
         .with_session_store(&store)
         .unwrap();
-    assert_eq!(
-        resumed.agent().model_attempts().len(),
-        expected_requests.len()
-    );
     for (index, expected) in expected_requests.iter().enumerate() {
-        let actual = &resumed.agent().model_attempts()[index].request;
-        assert_eq!(actual.prompt(), expected.prompt());
-        assert_eq!(actual.payload(), expected.payload());
-        assert_eq!(actual.payload_hash(), expected.payload_hash());
+        let turn = u64::try_from(index).unwrap() + 1;
+        let actual = inspected_request(&mut resumed, turn);
+        assert_eq!(&actual, expected);
     }
 }
 
@@ -1348,33 +1508,23 @@ fn automatic_context_transform_is_linked_before_its_request_and_survives_rebuild
         )
         .unwrap();
 
-    let [recorded] = backend.agent().context_transforms() else {
-        panic!("the oversized earlier exchange should produce one transform");
-    };
-    assert_eq!(recorded.producer(), "PromptDropOldest");
-    assert_eq!(recorded.version(), "v1");
-    assert_eq!(
-        recorded.parameters().get("max_tokens"),
-        Some(&serde_json::json!(MAX_TOKENS))
-    );
-    let source_tokens = recorded
-        .parameters()
-        .get("estimated_tokens_before")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap();
-    let replacement_tokens = recorded
-        .parameters()
-        .get("estimated_tokens_after")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap();
-    assert!(source_tokens > u64::try_from(MAX_TOKENS).unwrap());
-    assert!(replacement_tokens <= u64::try_from(MAX_TOKENS).unwrap());
-    let transform_id = recorded.id().as_str().to_owned();
+    assert!(backend.agent().context_transforms().is_empty());
     let canonical = backend.agent().conversation().clone();
     let model_conversation = backend.agent().model_conversation().clone();
     assert_eq!(canonical.messages().len(), 4);
     assert_eq!(model_conversation.messages().len(), 2);
-    let prompt = backend.agent().model_attempts()[1].request.prompt();
+    let mut output = Vec::new();
+    backend
+        .submit(
+            InterpreterRequest::Command(InterpreterCommand::Request(Some(2))),
+            &mut |event| output.push(event),
+        )
+        .unwrap();
+    let [ReplOutput::Inspection(InterpreterInspection::Request(request))] = output.as_slice()
+    else {
+        panic!("the transformed request should load from its transcript turn");
+    };
+    let prompt = request.request.prompt();
     let [ConversationMessage::User(current)] = prompt.conversation().messages() else {
         panic!("drop-oldest should preserve exactly the current exchange at dispatch");
     };
@@ -1411,10 +1561,10 @@ fn automatic_context_transform_is_linked_before_its_request_and_survives_rebuild
         panic!("context transform manifest should be an object");
     };
     assert_eq!(fields.len(), 6);
-    assert_eq!(
-        manifest.get("id").and_then(serde_json::Value::as_str),
-        Some(transform_id.as_str())
-    );
+    let Some(transform_id) = manifest.get("id").and_then(serde_json::Value::as_str) else {
+        panic!("context transform manifest should retain its id");
+    };
+    assert!(transform_id.starts_with("ctx:"));
     assert_eq!(
         manifest.get("producer").and_then(serde_json::Value::as_str),
         Some("PromptDropOldest")
@@ -1431,6 +1581,16 @@ fn automatic_context_transform_is_linked_before_its_request_and_survives_rebuild
         parameters.get("max_tokens"),
         Some(&serde_json::json!(MAX_TOKENS))
     );
+    let source_tokens = parameters
+        .get("estimated_tokens_before")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap();
+    let replacement_tokens = parameters
+        .get("estimated_tokens_after")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap();
+    assert!(source_tokens > u64::try_from(MAX_TOKENS).unwrap());
+    assert!(replacement_tokens <= u64::try_from(MAX_TOKENS).unwrap());
     let source = manifest
         .get("source")
         .and_then(serde_json::Value::as_str)
@@ -1466,7 +1626,7 @@ fn automatic_context_transform_is_linked_before_its_request_and_survives_rebuild
         .unwrap();
     assert_eq!(resumed.agent().conversation(), &canonical);
     assert_eq!(resumed.agent().model_conversation(), &model_conversation);
-    assert_eq!(resumed.agent().context_transforms().len(), 1);
+    assert!(resumed.agent().context_transforms().is_empty());
 }
 
 #[test]
@@ -1758,6 +1918,23 @@ fn stale_session_writer_cannot_advance_a_branch() {
         .submit(InterpreterRequest::Text("two".to_owned()), &mut |_event| {})
         .unwrap_err();
     assert!(error.to_string().contains("moved concurrently"));
+    assert!(!second.agent().session_events().is_empty());
+    let mut output = Vec::new();
+    second
+        .submit(
+            InterpreterRequest::Command(InterpreterCommand::Request(Some(1))),
+            &mut |event| output.push(event),
+        )
+        .unwrap();
+    let [ReplOutput::Inspection(InterpreterInspection::Request(request))] = output.as_slice()
+    else {
+        panic!("the unpersisted failed turn should retain its request");
+    };
+    let ConversationMessage::User(prompt) = &request.request.prompt().conversation().messages()[0]
+    else {
+        panic!("the failed request should retain its user prompt");
+    };
+    assert_eq!(prompt.content(), "two");
     drop(first);
     drop(second);
 

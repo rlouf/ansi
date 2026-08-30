@@ -250,7 +250,7 @@ where
             self.session.projection().skill_resource_reads(),
             self.prompt_transform,
         )
-        .with_action_executions(self.session.projection().executions());
+        .with_structural_trim_state(self.session.projection().structural_trim_state());
         let projection = builder.build(self.model_conversation(), compiled.definitions())?;
         Ok((projection, action_domain, compiled.mode()))
     }
@@ -646,12 +646,8 @@ where
         }
         sink.emit(CodingAgentEvent::ActionStarted(action.clone()));
         let executed_action = action.clone();
-        let effect = action_retry_policy(&action).map(|retry_policy| {
-            (
-                EffectId::user_action(self.session.events().len()),
-                retry_policy,
-            )
-        });
+        let effect = action_retry_policy(&action)
+            .map(|retry_policy| (EffectId::user_action(self.session.cursor()), retry_policy));
         if let Some((id, retry_policy)) = &effect {
             self.checkpoint_session_event(
                 SessionEvent::EffectRecorded(EffectEvent::Planned {
@@ -893,43 +889,47 @@ where
         derive_action_domain(self.knowledge())
     }
 
-    /// Derives exact semantic domains, actions, and observations by turn.
+    /// Derives semantic domains, actions, and observations from retained events.
+    ///
+    /// Ephemeral sessions retain their complete stream. After an explicit
+    /// release, persisted callers must inspect released history through their
+    /// durable session store.
     #[must_use]
     pub fn trajectory(&self) -> Trajectory {
         Trajectory::from_events(self.session.events())
     }
 
-    /// Returns exact model attempts in provider-dispatch order.
+    /// Returns retained exact model attempts in provider-dispatch order.
     #[must_use]
     pub fn model_attempts(&self) -> &[ModelAttempt] {
         self.session.projection().attempts()
     }
 
-    /// Returns model attempts that did not yield accepted responses.
+    /// Returns retained model attempts that did not yield accepted responses.
     #[must_use]
     pub fn model_failures(&self) -> &[ModelFailure] {
         self.session.projection().failures()
     }
 
-    /// Returns accepted model responses in session order.
+    /// Returns retained accepted model responses in session order.
     #[must_use]
     pub fn model_responses(&self) -> &[ModelResponse] {
         self.session.projection().responses()
     }
 
-    /// Returns lowered model actions in execution order.
+    /// Returns retained lowered model actions in execution order.
     #[must_use]
     pub fn action_executions(&self) -> &[ActionExecution] {
         self.session.projection().executions()
     }
 
-    /// Returns durable external-effect lifecycle facts.
+    /// Returns retained durable external-effect lifecycle facts.
     #[must_use]
     pub fn effect_events(&self) -> &[EffectEvent] {
         self.session.projection().effect_events()
     }
 
-    /// Returns context transformations in application order.
+    /// Returns retained context transformations in application order.
     #[must_use]
     pub fn context_transforms(&self) -> &[ContextTransform] {
         self.session.projection().context_transforms()
@@ -944,40 +944,63 @@ where
         }
     }
 
-    /// Returns explicit user actions recorded outside model generation.
+    /// Returns retained explicit user actions recorded outside model generation.
     #[must_use]
     pub fn user_actions(&self) -> &[UserActionTrace] {
         self.session.projection().user_actions()
     }
 
-    /// Returns orchestration events appended in this session.
+    /// Returns the retained tail of orchestration events.
+    ///
+    /// Ephemeral callers that never invoke [`Self::release_session_events`]
+    /// observe the complete session stream.
     #[must_use]
     pub fn session_events(&self) -> &[SessionEvent] {
         self.session.events()
     }
 
-    /// Returns a compact position in the orchestration journal.
+    /// Returns the absolute end position of the orchestration journal.
     #[must_use]
     pub fn session_event_cursor(&self) -> usize {
-        self.session.events().len()
+        self.session.cursor()
     }
 
-    /// Returns events appended after a journal position.
+    /// Returns retained events appended after an absolute journal position.
     ///
     /// # Errors
     ///
-    /// Returns [`CodingAgentError::JournalCursorMismatch`] when the position is
-    /// not a prefix of the current journal.
+    /// Returns [`CodingAgentError::JournalCursorMismatch`] when the position
+    /// precedes the retained tail or lies beyond the journal end.
     pub fn session_events_since(
         &self,
         cursor: usize,
     ) -> Result<Vec<SessionEvent>, CodingAgentError> {
-        let Some(events) = self.session.events().get(cursor..) else {
+        let Some(events) = self.session.events_since(cursor) else {
             return Err(CodingAgentError::JournalCursorMismatch {
-                message: "session-event cursor is not a journal prefix".to_owned(),
+                message: "session-event cursor is outside the retained journal tail".to_owned(),
             });
         };
         Ok(events.to_vec())
+    }
+
+    /// Releases a retained event prefix after its durable commit succeeds.
+    ///
+    /// Current conversation, knowledge, state, effect recovery, prompt
+    /// behavior, and the absolute journal cursor remain unchanged. Exact
+    /// projected history is retained only for the remaining event tail and is
+    /// no longer returned by the history accessors or [`Self::trajectory`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodingAgentError::JournalCursorMismatch`] when `up_to`
+    /// precedes the retained tail or lies beyond the journal end.
+    pub fn release_session_events(&mut self, up_to: usize) -> Result<(), CodingAgentError> {
+        if !self.session.release(up_to) {
+            return Err(CodingAgentError::JournalCursorMismatch {
+                message: "release cursor is outside the retained journal tail".to_owned(),
+            });
+        }
+        Ok(())
     }
 
     /// Replays durable orchestration events into this session.
@@ -993,6 +1016,30 @@ where
         for event in events {
             self.session.record(event.clone())?;
         }
+        Ok(())
+    }
+
+    /// Applies already-persisted events without retaining their payloads.
+    ///
+    /// The persisted events advance the projection and absolute cursor. This
+    /// path is intended for ordered lineage replay before new events are
+    /// recorded in the retained tail.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodingAgentError::JournalCursorMismatch`] while the retained
+    /// tail is nonempty, or a conversation error if the persisted lineage
+    /// violates provider-neutral message ordering.
+    pub fn apply_persisted_session_events(
+        &mut self,
+        events: &[SessionEvent],
+    ) -> Result<(), CodingAgentError> {
+        if !self.session.events().is_empty() {
+            return Err(CodingAgentError::JournalCursorMismatch {
+                message: "persisted events require an empty retained journal tail".to_owned(),
+            });
+        }
+        self.session.apply_persisted(events)?;
         Ok(())
     }
 

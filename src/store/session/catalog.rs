@@ -17,12 +17,9 @@ pub(crate) fn list_sessions(
         return Ok(Vec::new());
     };
     let root = load_root(&store, root)?;
-    let event_ids = store
-        .index(&namespace.event_index)
-        .map_err(session_store_error)?;
     let heads = load_heads(&store, &namespace)?;
     let metadata = load_metadata(&store, &namespace)?.entries;
-    build_session_summaries(&store, &namespace, &root, &event_ids, &heads, &metadata)
+    build_session_summaries(&store, &namespace, &root, &heads, &metadata)
 }
 
 pub(crate) fn inspect_session(
@@ -35,7 +32,20 @@ pub(crate) fn inspect_session(
             "session {session} does not exist in this workspace"
         )));
     }
-    let (store, log) = ContentSessionStore::open_named(path, workspace_root, session)?;
+    let (store, mut log) = ContentSessionStore::open_named(path, workspace_root, session)?;
+    let lineage = log.lineage(log.active_head());
+    let mut journals = store.load_lineage_events(log.active_head())?;
+    if lineage.len() != journals.len() {
+        return Err(session_error(
+            "session lineage and persisted journals disagree",
+        ));
+    }
+    for (position, id) in lineage.iter().enumerate() {
+        let Some(entry) = log.catalog.get_mut(id) else {
+            return Err(session_error("session lineage entry is missing"));
+        };
+        entry.agent_events = std::mem::take(&mut journals[position]);
+    }
     let summaries = store.summaries(&log)?;
     let Some(summary) = summaries.into_iter().find(|summary| summary.id == session) else {
         return Err(session_error(format!(
@@ -77,22 +87,26 @@ pub(crate) fn verify_store(path: &Path) -> Result<StoreVerificationReport, Sessi
 
     let mut sessions = 0_usize;
     for workspace in &workspaces {
-        let (store, log) = ContentSessionStore::open(path, workspace)?;
-        log.validate()?;
-        sessions = sessions.saturating_add(store.heads.len());
-        for entry in &log.events {
-            for event in &entry.agent_events {
-                let SessionEvent::ModelAttemptPrepared(attempt) = event else {
-                    continue;
-                };
-                if !attempt.request.has_valid_payload_hash() {
-                    return Err(session_error(format!(
-                        "model attempt {} has an invalid provider payload hash",
-                        attempt.id().as_str()
-                    )));
-                }
-            }
+        let store = ContentStore::open(path).map_err(session_store_error)?;
+        let namespace = SessionNamespace::new(workspace);
+        let root = store
+            .setting(&namespace.root_setting)
+            .map_err(session_store_error)?;
+        let Some(root) = root else {
+            return Err(session_error("session workspace root is missing"));
+        };
+        let root = load_root(&store, root)?;
+        let heads = load_heads(&store, &namespace)?;
+        let active = store
+            .setting(&namespace.active_branch_setting)
+            .map_err(session_store_error)?
+            .unwrap_or_else(|| "main".to_owned());
+        if !heads.is_empty() && !heads.contains_key(&active) {
+            return Err(session_error("active session branch does not exist"));
         }
+        load_metadata(&store, &namespace)?;
+        verify_event_lineages(&store, &namespace.event_index, &heads, &root)?;
+        sessions = sessions.saturating_add(heads.len());
     }
     Ok(StoreVerificationReport {
         objects: content.objects,
@@ -278,9 +292,6 @@ pub(crate) fn delete_session(
     let metadata_catalog = load_metadata(&store, &namespace)?;
     let metadata = metadata_catalog.entries.get(session);
     let name = metadata.and_then(|metadata| metadata.name.clone());
-    let event_ids = store
-        .index(&namespace.event_index)
-        .map_err(session_store_error)?;
     let root = store
         .setting(&namespace.root_setting)
         .map_err(session_store_error)?;
@@ -291,7 +302,7 @@ pub(crate) fn delete_session(
     let last_event = if head == root {
         None
     } else {
-        let event = event_id_for_object(&event_ids, &head)?;
+        let event = indexed_event_id(&store, &namespace.event_index, &head)?;
         session_event_position(event)
     };
     let reachable = rebuild_event_index(&store, &heads)?;
@@ -489,39 +500,40 @@ pub(super) fn ensure_unique_session_name(
     Ok(())
 }
 
-pub(super) fn update_session_metadata(
-    metadata: &mut BTreeMap<String, SessionMetadata>,
+pub(super) fn updated_session_metadata(
+    metadata: Option<&SessionMetadata>,
     session: &str,
     events: &[TranscriptEntry],
-) {
+) -> SessionMetadata {
     let now = Utc::now().timestamp_millis();
-    let metadata = metadata
-        .entry(session.to_owned())
-        .or_insert(SessionMetadata {
+    let mut metadata = match metadata {
+        Some(metadata) => metadata.clone(),
+        None => SessionMetadata {
             session_id: session.to_owned(),
             name: None,
             preview: None,
             created_at_millis: now,
             updated_at_millis: now,
-        });
+        },
+    };
     metadata.updated_at_millis = now;
     if metadata.preview.is_some() {
-        return;
+        return metadata;
     }
     for event in events {
         let preview = session_preview(&event.input);
         if preview.is_some() {
             metadata.preview = preview;
-            return;
+            return metadata;
         }
     }
+    metadata
 }
 
 pub(super) fn build_session_summaries(
     store: &ContentStore,
     namespace: &SessionNamespace,
     root: &ObjectId,
-    event_ids: &[ObjectId],
     heads: &BTreeMap<String, ObjectId>,
     metadata: &BTreeMap<String, SessionMetadata>,
 ) -> Result<Vec<SessionSummary>, SessionError> {
@@ -530,7 +542,7 @@ pub(super) fn build_session_summaries(
         let last_event = if head == root {
             None
         } else {
-            let event = event_id_for_object(event_ids, head)?;
+            let event = indexed_event_id(store, &namespace.event_index, head)?;
             session_event_position(event)
         };
         let metadata = metadata.get(id);

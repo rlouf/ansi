@@ -1,7 +1,8 @@
 //! Authoritative accumulated knowledge derived only from typed observations.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +11,7 @@ use crate::semantic::observation::{
 };
 use crate::semantic::refs::{FileId, FileRef, Revision, WorkspaceRevision};
 
-/// Current and historical metadata known about one file identity.
+/// Current metadata known about one file identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnownFile {
     reference: FileRef,
@@ -38,12 +39,12 @@ impl KnownFile {
     }
 }
 
-/// Complete contents known for one immutable file revision.
+/// Complete contents known for one current file revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileSnapshot {
     file: FileRef,
     revision: Revision,
-    contents: String,
+    contents: Arc<str>,
 }
 
 impl FileSnapshot {
@@ -68,13 +69,12 @@ impl FileSnapshot {
 
 /// Authoritative runtime state accumulated from world observations.
 ///
-/// Historical snapshots remain available after the workspace advances, but
-/// freshness is always evaluated against current revisions.
+/// A snapshot remains available only while its revision is current.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnowledgeState {
     files: HashMap<FileId, KnownFile>,
     current_revisions: HashMap<FileId, Revision>,
-    snapshots: HashMap<FileId, BTreeMap<Revision, FileSnapshot>>,
+    snapshots: HashMap<FileId, FileSnapshot>,
     workspace_revision: Option<WorkspaceRevision>,
 }
 
@@ -103,19 +103,27 @@ impl KnowledgeState {
             }
             Observation::StaleAction(stale) => {
                 self.workspace_revision = Some(stale.workspace_revision.clone());
-                if let (Some(file), Some(actual)) =
-                    (stale_action_file(&stale.action), &stale.actual_revision)
-                {
-                    self.current_revisions.insert(file.id(), actual.clone());
+                match (stale_action_file(&stale.action), &stale.actual_revision) {
+                    (Some(file), Some(actual)) => {
+                        self.update_current_revision(file, actual.clone());
+                    }
+                    (Some(file), None) => self.remove_current_revision(file),
+                    (None, Some(_actual)) => {}
+                    (None, None) => {}
                 }
             }
             Observation::ActionRejected(rejected) => {
                 self.workspace_revision = Some(rejected.workspace_revision.clone());
-                if let (Some(file), Some(current)) = (
+                match (
                     stale_action_file(&rejected.action),
                     &rejected.current_revision,
                 ) {
-                    self.current_revisions.insert(file.id(), current.clone());
+                    (Some(file), Some(current)) => {
+                        self.update_current_revision(file, current.clone());
+                    }
+                    (Some(file), None) => self.remove_current_revision(file),
+                    (None, Some(_current)) => {}
+                    (None, None) => {}
                 }
             }
         }
@@ -139,12 +147,6 @@ impl KnowledgeState {
         self.current_revisions.get(&file.id())
     }
 
-    /// Returns one historical snapshot by exact revision.
-    #[must_use]
-    pub fn snapshot(&self, file: FileRef, revision: &Revision) -> Option<&FileSnapshot> {
-        self.snapshots.get(&file.id())?.get(revision)
-    }
-
     /// Returns the snapshot that is both read and still current.
     #[must_use]
     pub fn fresh_snapshot(&self, file: FileRef) -> Option<&FileSnapshot> {
@@ -153,7 +155,11 @@ impl KnowledgeState {
             return None;
         }
         let revision = self.current_revisions.get(&file.id())?;
-        self.snapshot(file, revision)
+        let snapshot = self.snapshots.get(&file.id())?;
+        if snapshot.revision() != revision {
+            return None;
+        }
+        Some(snapshot)
     }
 
     fn apply_workspace(&mut self, observed: &WorkspaceObserved) {
@@ -167,6 +173,12 @@ impl KnowledgeState {
         }
         self.current_revisions
             .retain(|file, _revision| present_files.contains(file));
+        self.snapshots.retain(|file, snapshot| {
+            let Some(revision) = self.current_revisions.get(file) else {
+                return false;
+            };
+            snapshot.revision() == revision
+        });
 
         self.workspace_revision = Some(observed.workspace_revision.clone());
     }
@@ -180,15 +192,14 @@ impl KnowledgeState {
                 present: true,
             },
         );
-        self.current_revisions
-            .insert(observed.file.id(), observed.revision.clone());
+        self.update_current_revision(observed.file, observed.revision.clone());
     }
 
     fn apply_file_read(&mut self, read: &FileRead) {
         self.current_revisions
             .insert(read.file.id(), read.revision.clone());
-        self.snapshots.entry(read.file.id()).or_default().insert(
-            read.revision.clone(),
+        self.snapshots.insert(
+            read.file.id(),
             FileSnapshot {
                 file: read.file,
                 revision: read.revision.clone(),
@@ -200,8 +211,8 @@ impl KnowledgeState {
     fn apply_edit(&mut self, edit: &EditApplied) {
         self.current_revisions
             .insert(edit.file.id(), edit.revision.clone());
-        self.snapshots.entry(edit.file.id()).or_default().insert(
-            edit.revision.clone(),
+        self.snapshots.insert(
+            edit.file.id(),
             FileSnapshot {
                 file: edit.file,
                 revision: edit.revision.clone(),
@@ -214,8 +225,8 @@ impl KnowledgeState {
     fn apply_write(&mut self, write: &FileWritten) {
         self.current_revisions
             .insert(write.file.id(), write.revision.clone());
-        self.snapshots.entry(write.file.id()).or_default().insert(
-            write.revision.clone(),
+        self.snapshots.insert(
+            write.file.id(),
             FileSnapshot {
                 file: write.file,
                 revision: write.revision.clone(),
@@ -223,6 +234,22 @@ impl KnowledgeState {
             },
         );
         self.workspace_revision = Some(write.workspace_revision.clone());
+    }
+
+    fn update_current_revision(&mut self, file: FileRef, revision: Revision) {
+        self.current_revisions.insert(file.id(), revision.clone());
+        let retain = match self.snapshots.get(&file.id()) {
+            Some(snapshot) => snapshot.revision() == &revision,
+            None => true,
+        };
+        if !retain {
+            self.snapshots.remove(&file.id());
+        }
+    }
+
+    fn remove_current_revision(&mut self, file: FileRef) {
+        self.current_revisions.remove(&file.id());
+        self.snapshots.remove(&file.id());
     }
 }
 

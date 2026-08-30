@@ -1,5 +1,7 @@
 //! Builds exact model prompts and records model-visible context replacements.
 
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::error::Error;
 use std::fmt;
 
@@ -122,12 +124,56 @@ pub(crate) struct PromptProjection {
     pub(crate) transform: Option<ContextTransform>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StructuralTrimAction {
+    Read,
+    Search,
+}
+
+impl StructuralTrimAction {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Search => "search",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StructuralTrimState {
+    actions: BTreeMap<String, StructuralTrimAction>,
+}
+
+impl StructuralTrimState {
+    pub(crate) fn record(&mut self, execution: &ActionExecution) {
+        let action = match &execution.action {
+            Action::Read(_read) => Some(StructuralTrimAction::Read),
+            Action::Search(_search) => Some(StructuralTrimAction::Search),
+            Action::Write(_) | Action::Edit(_) | Action::Glob(_) | Action::Bash(_) => None,
+        };
+        let Some(action) = action else {
+            return;
+        };
+        let Entry::Vacant(entry) = self.actions.entry(execution.tool_call_id.clone()) else {
+            return;
+        };
+        entry.insert(action);
+    }
+
+    fn action_name(&self, tool_call_id: &str) -> Option<&'static str> {
+        match self.actions.get(tool_call_id) {
+            Some(action) => Some(action.name()),
+            None => None,
+        }
+    }
+}
+
 pub(crate) struct PromptBuilder<'a> {
     system_prompt: &'a str,
     skill_catalog: &'a SkillCatalogSnapshot,
     active_skills: &'a [SkillManifest],
     skill_resource_reads: &'a [SkillResourceRead],
-    action_executions: &'a [ActionExecution],
+    structural_trim: Option<&'a StructuralTrimState>,
     transform: PromptTransform,
 }
 
@@ -144,16 +190,16 @@ impl<'a> PromptBuilder<'a> {
             skill_catalog,
             active_skills,
             skill_resource_reads,
-            action_executions: &[],
+            structural_trim: None,
             transform,
         }
     }
 
-    pub(crate) const fn with_action_executions(
+    pub(crate) const fn with_structural_trim_state(
         mut self,
-        action_executions: &'a [ActionExecution],
+        structural_trim: &'a StructuralTrimState,
     ) -> Self {
-        self.action_executions = action_executions;
+        self.structural_trim = Some(structural_trim);
         self
     }
 
@@ -291,17 +337,7 @@ impl<'a> PromptBuilder<'a> {
     }
 
     fn trimmed_action_name(&self, tool_call_id: &str) -> Option<&'static str> {
-        for execution in self.action_executions {
-            if execution.tool_call_id != tool_call_id {
-                continue;
-            }
-            return match &execution.action {
-                Action::Read(_read) => Some("read"),
-                Action::Search(_search) => Some("search"),
-                Action::Write(_) | Action::Edit(_) | Action::Glob(_) | Action::Bash(_) => None,
-            };
-        }
-        None
+        self.structural_trim?.action_name(tool_call_id)
     }
 
     fn selected_active_skills(&self) -> Vec<&SkillManifest> {

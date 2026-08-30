@@ -223,9 +223,12 @@ impl ActionDomain {
         self.validate(action)?;
         match action {
             Action::Edit(edit) => {
-                let Some(snapshot) = knowledge.snapshot(edit.file, &edit.base_revision) else {
+                let Some(snapshot) = knowledge.fresh_snapshot(edit.file) else {
                     return Err(AuthorizationError::UneditableFile { file: edit.file });
                 };
+                if snapshot.revision() != &edit.base_revision {
+                    return Err(AuthorizationError::UneditableFile { file: edit.file });
+                }
                 for replacement in &edit.replacements {
                     if !snapshot.contents().contains(&replacement.search) {
                         return Err(AuthorizationError::EditSearchNotInSnapshot);

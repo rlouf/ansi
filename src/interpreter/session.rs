@@ -112,8 +112,9 @@ where
             }
         };
         if transcript.active_head().is_some() {
-            restore_agent(agent, &transcript, transcript.active_head())?;
+            restore_persisted_agent(agent, &store, transcript.active_head())?;
         }
+        transcript.clear_catalog_agent_events();
         let cursor = agent.session_event_cursor();
         let checkpoints = store.checkpoints(&transcript.active_branch)?;
         agent.apply_session_events(&checkpoints)?;
@@ -122,6 +123,8 @@ where
         if !recovered.is_empty() {
             transcript.append(SessionInput::Recovery, Vec::new(), recovered, None);
             store.persist(&transcript)?;
+            transcript.commit_pending();
+            agent.release_session_events(agent.session_event_cursor())?;
         }
         self.transcript = transcript;
         self.store = Some(store);
@@ -166,7 +169,7 @@ where
 
     pub(super) fn record(
         &mut self,
-        agent: &CodingAgent<M, T>,
+        agent: &mut CodingAgent<M, T>,
         cursor: usize,
         input: SessionInput,
         output: Vec<RecordedOutput>,
@@ -179,7 +182,7 @@ where
         };
         let events = agent.session_events_since(cursor)?;
         self.transcript.append(input, output, events, turn);
-        self.persist()
+        self.persist_and_release(agent)
     }
 
     pub(super) fn fork(
@@ -192,11 +195,11 @@ where
         };
         let name = self.next_fork_name(number);
         let mut replacement = self.new_agent()?;
-        restore_agent(&mut replacement, &self.transcript, Some(head))?;
+        self.restore_agent(&mut replacement, Some(head))?;
         *agent = replacement;
         self.transcript.branches.insert(name.clone(), Some(head));
         self.transcript.active_branch = name.clone();
-        self.persist()?;
+        self.persist_and_release(agent)?;
         Ok(Some(name))
     }
 
@@ -218,18 +221,19 @@ where
         if session == self.transcript.active_branch {
             return Ok(SessionSwitch::Unchanged(self.display_name().to_owned()));
         }
-        self.load_full_transcript(session.clone())?;
+        self.load_branch_transcript(session.clone())?;
         let Some(head) = self.transcript.branches.get(&session).copied() else {
             return Ok(SessionSwitch::Rejected(format!(
                 "session {session} does not exist"
             )));
         };
         let mut replacement = self.new_agent()?;
-        restore_agent(&mut replacement, &self.transcript, head)?;
+        self.restore_agent(&mut replacement, head)?;
+        self.transcript.clear_catalog_agent_events();
         *agent = replacement;
         self.transcript.active_branch = session.clone();
         let display_name = self.display_name().to_owned();
-        self.persist()?;
+        self.persist_and_release(agent)?;
         Ok(SessionSwitch::Changed {
             id: session,
             display_name,
@@ -265,6 +269,22 @@ where
 
     pub(super) fn transcript(&self) -> &SessionTranscript {
         &self.transcript
+    }
+
+    pub(super) fn entry_events(
+        &self,
+        id: TranscriptEventId,
+    ) -> Result<Vec<SessionEvent>, InterpreterError> {
+        let Some(entry) = self.transcript.event(id) else {
+            return Err(session_error("session lineage references a missing event"));
+        };
+        if !entry.agent_events.is_empty() {
+            return Ok(entry.agent_events.clone());
+        }
+        let Some(store) = self.store.as_ref() else {
+            return Ok(Vec::new());
+        };
+        Ok(store.load_entry_events(id)?)
     }
 
     pub(super) fn next_turn(&self) -> u64 {
@@ -304,15 +324,35 @@ where
         Ok(SessionResolution::Found(summary.id.clone()))
     }
 
-    fn load_full_transcript(&mut self, active_branch: String) -> Result<(), InterpreterError> {
+    fn load_branch_transcript(&mut self, active_branch: String) -> Result<(), InterpreterError> {
         let Some(store) = self.store.as_mut() else {
             return Ok(());
         };
-        if store.fully_loaded() {
+        let head = self
+            .transcript
+            .branches
+            .get(&active_branch)
+            .copied()
+            .flatten();
+        let Some(head) = head else {
+            return Ok(());
+        };
+        if self.transcript.event(head).is_some() {
             return Ok(());
         }
-        self.transcript = store.load_full_log(active_branch)?;
+        self.transcript = store.load_branch_log(active_branch)?;
         Ok(())
+    }
+
+    fn restore_agent(
+        &self,
+        agent: &mut CodingAgent<M, T>,
+        head: Option<TranscriptEventId>,
+    ) -> Result<(), InterpreterError> {
+        let Some(store) = self.store.as_ref() else {
+            return restore_ephemeral_agent(agent, &self.transcript, head);
+        };
+        restore_persisted_agent(agent, store, head)
     }
 
     fn new_agent(&mut self) -> Result<CodingAgent<M, T>, InterpreterError> {
@@ -337,15 +377,21 @@ where
         }
     }
 
-    fn persist(&mut self) -> Result<(), InterpreterError> {
+    fn persist_and_release(
+        &mut self,
+        agent: &mut CodingAgent<M, T>,
+    ) -> Result<(), InterpreterError> {
         let Some(store) = self.store.as_mut() else {
             return Ok(());
         };
-        Ok(store.persist(&self.transcript)?)
+        store.persist(&self.transcript)?;
+        self.transcript.commit_pending();
+        agent.release_session_events(agent.session_event_cursor())?;
+        Ok(())
     }
 }
 
-pub(super) fn restore_agent<M, T>(
+fn restore_ephemeral_agent<M, T>(
     agent: &mut CodingAgent<M, T>,
     transcript: &SessionTranscript,
     head: Option<TranscriptEventId>,
@@ -360,6 +406,22 @@ where
             return Err(session_error("session lineage references a missing event"));
         };
         agent.apply_session_events(&event.agent_events)?;
+    }
+    Ok(())
+}
+
+fn restore_persisted_agent<M, T>(
+    agent: &mut CodingAgent<M, T>,
+    store: &ContentSessionStore,
+    head: Option<TranscriptEventId>,
+) -> Result<(), InterpreterError>
+where
+    M: ConversationModel,
+    T: AgentEnvironment,
+{
+    agent.release_session_events(agent.session_event_cursor())?;
+    for events in store.load_lineage_events(head)? {
+        agent.apply_persisted_session_events(&events)?;
     }
     Ok(())
 }
