@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::identity::IdentityHasher;
+use ansi_substrate::Domain;
+
+use crate::effect::derive_hex;
 use crate::provider::conversation::{AssistantMessage, ConversationCursor};
 use crate::provider::model::{
     ModelOutput, ModelRequest, ModelRequestMetadata, ModelTiming, ModelToolDefinition, ModelUsage,
@@ -18,9 +20,6 @@ use crate::skill::SkillDigest;
 use crate::surface::compiler::SchemaConstraintMode;
 
 use super::journal::SessionEvent;
-
-const MODEL_ATTEMPT_ID_DOMAIN: &str = "ansi 2026-08 model attempt v2";
-const MODEL_OUTPUT_ID_DOMAIN: &str = "ansi 2026-08 model output";
 
 /// Identifies one exact prepared model attempt.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -67,15 +66,18 @@ impl ModelAttempt {
         active_skill_digests: Vec<SkillDigest>,
         request: ModelRequest,
     ) -> Self {
-        let mut hasher = IdentityHasher::new(MODEL_ATTEMPT_ID_DOMAIN);
-        hasher.canonical(&(
+        let identity = serde_json::to_value((
             &request,
             &action_domain,
             schema_mode,
             &skill_catalog_digest,
             &active_skill_digests,
+        ))
+        .expect("attempt identity inputs serialize");
+        let id = ModelAttemptId(format!(
+            "attempt:{}",
+            derive_hex(Domain::ModelAttempt, &identity)
         ));
-        let id = ModelAttemptId(format!("attempt:{}", hasher.finish_hex()));
         Self {
             id,
             step,
@@ -134,9 +136,13 @@ impl ModelOutputRecord {
             timing,
             provider_response,
         } = output;
-        let mut hasher = IdentityHasher::new(MODEL_OUTPUT_ID_DOMAIN);
-        hasher.canonical(&(&attempt_id, &message, &usage, &timing, &provider_response));
-        let id = ModelOutputId(format!("output:{}", hasher.finish_hex()));
+        let identity =
+            serde_json::to_value((&attempt_id, &message, &usage, &timing, &provider_response))
+                .expect("output identity inputs serialize");
+        let id = ModelOutputId(format!(
+            "output:{}",
+            derive_hex(Domain::ModelOutput, &identity)
+        ));
         Self {
             id,
             attempt_id,

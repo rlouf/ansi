@@ -171,7 +171,8 @@ fn get_model_request(store: &ContentStore, id: &ObjectId) -> Result<ModelRequest
     let tools =
         get_unlinked_values::<ModelToolDefinition>(store, &manifest.tools, MODEL_TOOL_DEFINITION)?;
     let prompt = Prompt::new(system_prompt, conversation, tools);
-    let request = ModelRequest::new(manifest.metadata, manifest.mode, prompt, manifest.payload);
+    let request = ModelRequest::new(manifest.metadata, manifest.mode, prompt, manifest.payload)
+        .map_err(|error| SessionError::corrupt(format!("stored model request: {error}")))?;
     if request.payload_hash() != manifest.payload_hash {
         return Err(SessionError::corrupt(format!(
             "model request {id} has an invalid payload hash"

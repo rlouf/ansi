@@ -9,13 +9,13 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::identity::IdentityHasher;
+use ansi_substrate::Domain;
+
+use crate::effect::derive_hex;
 use crate::provider::conversation::{Conversation, ConversationMessage, ToolResultMessage};
 use crate::provider::model::{ModelToolDefinition, Prompt, PromptSizeEstimate};
 use crate::semantic::action::Action;
 use crate::skill::{SkillCatalogSnapshot, SkillManifest, SkillResourceRead};
-
-const CONTEXT_TRANSFORM_ID_DOMAIN: &str = "ansi 2026-08 context transform";
 
 /// Selects the deterministic transformation applied while building a prompt.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -539,14 +539,17 @@ impl ContextTransform {
     ) -> Self {
         let producer = producer.into();
         let version = version.into();
-        let mut hasher = IdentityHasher::new(CONTEXT_TRANSFORM_ID_DOMAIN);
-        hasher
-            .text(&producer)
-            .text(&version)
-            .canonical(&parameters)
-            .text(source.cursor().chain_digest())
-            .text(replacement.cursor().chain_digest());
-        let id = ContextTransformId(format!("ctx:{}", hasher.finish_hex()));
+        let identity = serde_json::json!({
+            "producer": producer,
+            "version": version,
+            "parameters": parameters,
+            "source": source.cursor().chain_digest(),
+            "replacement": replacement.cursor().chain_digest(),
+        });
+        let id = ContextTransformId(format!(
+            "ctx:{}",
+            derive_hex(Domain::ContextTransform, &identity)
+        ));
         Self {
             id,
             producer,

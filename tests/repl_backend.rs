@@ -25,7 +25,6 @@ use ansi::semantic::observation::CommandTermination;
 use ansi::ui::line::{
     ActivityKind, CommandOutcome, InterpreterActivity, InterpreterEvent, ShellInput,
 };
-use base64::Engine as _;
 use rusqlite::Connection;
 use tempfile::TempDir;
 
@@ -1433,7 +1432,8 @@ fn sqlite_session_store_links_exact_provider_outputs_and_response_documents() {
         "scripted",
         serde_json::json!({"id": "response-1", "answer": "exact"}),
         Some("request-1".to_owned()),
-    );
+    )
+    .unwrap();
     let initial = agent(
         &workspace,
         ScriptedModel::with_provider_response(AssistantMessage::text("exact"), artifact),
@@ -1625,10 +1625,15 @@ fn automatic_context_transform_is_linked_before_its_request_and_survives_rebuild
         panic!("one automatic replacement should have one exact derivation");
     };
     assert_eq!(
-        derivation.get("output").and_then(serde_json::Value::as_str),
+        derivation
+            .get("output_id")
+            .and_then(serde_json::Value::as_str),
         Some(replacement)
     );
-    assert_eq!(derivation.get("inputs"), Some(&serde_json::json!([source])));
+    assert_eq!(
+        derivation.get("input_ids"),
+        Some(&serde_json::json!([source]))
+    );
     assert_eq!(derivation.get("params"), Some(parameters));
     let second_turn_journal = session_journal_kinds(&connection, 1);
     let transform_position = event_kind_position(&second_turn_journal, "context_transformed");
@@ -1786,7 +1791,7 @@ fn sqlite_session_store_rejects_the_previous_format() {
     assert!(
         error
             .to_string()
-            .contains("unsupported SQLite session-store version 4; expected 8")
+            .contains("unsupported SQLite session-store version 4; expected 9")
     );
 }
 
@@ -2260,17 +2265,13 @@ fn decode_stored_object(object: &[u8]) -> (serde_json::Value, Vec<String>) {
         };
         object_links.push(link.to_owned());
     }
-    let Some(content) = object
-        .get("data")
-        .and_then(|data| data.get("content"))
-        .and_then(serde_json::Value::as_str)
-    else {
-        panic!("stored object should contain canonical CBOR data");
+    let Some(data) = object.get("data").and_then(serde_json::Value::as_object) else {
+        panic!("stored object should carry map-shaped data");
     };
-    let content = base64::engine::general_purpose::STANDARD
-        .decode(content)
-        .unwrap();
-    let manifest = ciborium::from_reader(content.as_slice()).unwrap();
+    let manifest = match (data.len(), data.get("$value")) {
+        (1, Some(scalar)) => scalar.clone(),
+        (_, _) => serde_json::Value::Object(data.clone()),
+    };
     (manifest, object_links)
 }
 

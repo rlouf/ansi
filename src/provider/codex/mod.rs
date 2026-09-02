@@ -332,12 +332,7 @@ impl ConversationModel for ChatGptCodexModel {
             prompt.conversation(),
             prompt.tools(),
         )?;
-        Ok(ModelRequest::new(
-            metadata,
-            ModelRequestMode::Streaming,
-            prompt,
-            payload,
-        ))
+        ModelRequest::new(metadata, ModelRequestMode::Streaming, prompt, payload)
     }
 
     fn generate(
@@ -398,6 +393,7 @@ fn is_unauthorized(error: &ModelError) -> bool {
         | ModelError::MalformedResponse { message: _ }
         | ModelError::InvalidResponse { message: _ }
         | ModelError::Configuration { message: _ }
+        | ModelError::NonCanonicalDocument { message: _ }
         | ModelError::Cancelled => false,
     }
 }
@@ -482,7 +478,7 @@ fn finish_responses_stream(accumulator: ResponsesAccumulator) -> Result<ModelOut
             PROVIDER_ID,
             serde_json::Value::Array(accumulator.documents),
             None,
-        )),
+        )?),
     })
 }
 

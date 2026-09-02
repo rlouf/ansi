@@ -156,7 +156,7 @@ impl ConversationModel for ScriptedModel {
             "tools": prompt.tools(),
             "mode": mode,
         });
-        Ok(ModelRequest::new(metadata, mode, prompt, payload))
+        ModelRequest::new(metadata, mode, prompt, payload)
     }
 
     fn generate(

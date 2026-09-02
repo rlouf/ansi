@@ -7,8 +7,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::capability::CancellationToken;
-use crate::identity::IdentityHasher;
 use crate::provider::conversation::{AssistantMessage, Conversation};
+use ansi_substrate::{Domain, canonical_json, derive_value};
 
 #[cfg(feature = "http")]
 pub mod openai;
@@ -147,6 +147,12 @@ pub enum ModelError {
     },
     /// Reports cooperative cancellation requested by the caller.
     Cancelled,
+    /// Reports a request or response document with a number outside the
+    /// canonical range, which cannot be content-addressed and is never retried.
+    NonCanonicalDocument {
+        /// Names the document and the offending number.
+        message: String,
+    },
     /// Reports a local misconfiguration that no retry can fix.
     ///
     /// Missing credentials, an unusable endpoint, or an invalid option belong
@@ -183,6 +189,9 @@ impl fmt::Display for ModelError {
             }
             Self::Cancelled => formatter.write_str("model generation was cancelled"),
             Self::Configuration { message } => formatter.write_str(message),
+            Self::NonCanonicalDocument { message } => {
+                write!(formatter, "document cannot be content-addressed: {message}")
+            }
         }
     }
 }
@@ -213,6 +222,7 @@ impl ModelError {
             Self::ResponseTooLarge { limit: _ } => false,
             Self::Cancelled => false,
             Self::Configuration { message: _ } => false,
+            Self::NonCanonicalDocument { message: _ } => false,
         }
     }
 }
@@ -386,17 +396,29 @@ pub struct ProviderResponseArtifact {
 
 impl ProviderResponseArtifact {
     /// Creates an exact semantic response artifact.
-    #[must_use]
+    ///
+    /// The document becomes part of the output's content identity, so it is
+    /// checked once here against the canonical number range; a provider that
+    /// returns an integer wider than 64 bits is rejected with a clear error
+    /// instead of failing deep inside the journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::NonCanonicalDocument`] when the document carries
+    /// a number outside the canonical integer or finite binary64 range.
     pub fn new(
         provider: impl Into<String>,
         document: serde_json::Value,
         request_id: Option<String>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, ModelError> {
+        canonical_json(&document).map_err(|error| ModelError::NonCanonicalDocument {
+            message: format!("provider response: {error}"),
+        })?;
+        Ok(Self {
             provider: provider.into(),
             document,
             request_id,
-        }
+        })
     }
 
     /// Returns the stable provider adapter identity.
@@ -452,8 +474,6 @@ pub struct ModelRequestMetadata {
     options: serde_json::Value,
 }
 
-const PROVIDER_PAYLOAD_DOMAIN: &str = "ansi 2026-08 provider request payload";
-
 /// Holds one exact model request prepared before dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelRequest {
@@ -466,21 +486,26 @@ pub struct ModelRequest {
 
 impl ModelRequest {
     /// Creates a request from its provider-neutral inputs and exact wire payload.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::NonCanonicalDocument`] when the payload carries a
+    /// number outside the canonical range, since the payload hash is part of
+    /// the attempt's identity.
     pub fn new(
         metadata: ModelRequestMetadata,
         mode: ModelRequestMode,
         prompt: impl Into<Arc<Prompt>>,
         payload: serde_json::Value,
-    ) -> Self {
-        let payload_hash = provider_payload_hash(&payload);
-        Self {
+    ) -> Result<Self, ModelError> {
+        let payload_hash = provider_payload_hash(&payload)?;
+        Ok(Self {
             metadata,
             mode,
             prompt: prompt.into(),
             payload,
             payload_hash,
-        }
+        })
     }
 
     /// Returns provider and model metadata for this request.
@@ -516,14 +541,17 @@ impl ModelRequest {
     /// Returns whether the stored payload hash matches the exact JSON payload.
     #[must_use]
     pub fn has_valid_payload_hash(&self) -> bool {
-        self.payload_hash == provider_payload_hash(&self.payload)
+        provider_payload_hash(&self.payload).is_ok_and(|hash| hash == self.payload_hash)
     }
 }
 
-fn provider_payload_hash(payload: &serde_json::Value) -> String {
-    let mut hasher = IdentityHasher::new(PROVIDER_PAYLOAD_DOMAIN);
-    hasher.canonical(payload);
-    format!("b3:{}", hasher.finish_hex())
+fn provider_payload_hash(payload: &serde_json::Value) -> Result<String, ModelError> {
+    let hash = derive_value(Domain::ProviderPayload, payload).map_err(|error| {
+        ModelError::NonCanonicalDocument {
+            message: format!("request payload: {error}"),
+        }
+    })?;
+    Ok(hash.to_string())
 }
 
 impl ModelRequestMetadata {
@@ -646,13 +674,15 @@ mod tests {
             ModelRequestMode::Complete,
             Arc::clone(&prompt),
             serde_json::Value::Object(forward),
-        );
+        )
+        .unwrap();
         let backward = ModelRequest::new(
             ModelRequestMetadata::default(),
             ModelRequestMode::Complete,
             prompt,
             serde_json::Value::Object(backward),
-        );
+        )
+        .unwrap();
 
         assert_eq!(forward.payload_hash(), backward.payload_hash());
         assert!(forward.has_valid_payload_hash());

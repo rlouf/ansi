@@ -7,7 +7,9 @@ use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::identity::IdentityHasher;
+use ansi_substrate::{Domain, derive};
+
+use crate::effect::derive_hex;
 use serde::{Deserialize, Serialize};
 
 const MAX_DEPTH: usize = 8;
@@ -600,8 +602,7 @@ fn parse_manifest(
         );
     }
     let resources = resources(&canonical_root, diagnostics);
-    let mut hasher = IdentityHasher::new("ansi 2026-08 skill manifest v1");
-    hasher.bytes(&bytes);
+    let digest = derive(Domain::SkillManifest, &bytes);
     let mut metadata = BTreeMap::new();
     for (key, value) in value.metadata {
         if let Ok(value) = serde_json::to_value(value) {
@@ -622,7 +623,7 @@ fn parse_manifest(
         canonical_root,
         scope,
         resources,
-        digest: SkillDigest(format!("skill:{}", hasher.finish_hex())),
+        digest: SkillDigest(format!("skill:{}", digest.to_hex())),
     })
 }
 
@@ -775,15 +776,16 @@ fn catalog(
     shadowed: Vec<ShadowedSkill>,
     diagnostics: Vec<SkillDiagnostic>,
 ) -> SkillCatalogSnapshot {
-    let mut hasher = IdentityHasher::new("ansi 2026-08 skill catalog v1");
+    let mut entries = Vec::new();
     for manifest in &effective {
-        hasher.text(&manifest.name).text(manifest.digest.as_str());
+        entries.push(serde_json::json!([manifest.name, manifest.digest.as_str()]));
     }
+    let digest = derive_hex(Domain::SkillCatalog, &serde_json::Value::Array(entries));
     SkillCatalogSnapshot {
         effective,
         shadowed,
         diagnostics,
-        digest: SkillDigest(format!("skillcat:{}", hasher.finish_hex())),
+        digest: SkillDigest(format!("skillcat:{digest}")),
     }
 }
 
@@ -835,14 +837,13 @@ pub fn read_skill_resource(
     let bytes = fs::read(&path).map_err(|error| SkillError::Resource(error.to_string()))?;
     let contents = String::from_utf8(bytes.clone())
         .map_err(|error| SkillError::Resource(format!("skill resource is not UTF-8: {error}")))?;
-    let mut hasher = IdentityHasher::new("ansi 2026-08 skill resource v1");
-    hasher.bytes(&bytes);
+    let digest = derive(Domain::SkillResource, &bytes);
     Ok(SkillResourceRead {
         skill: manifest.name.clone(),
         manifest_digest: manifest.digest.clone(),
         path: normalized,
         contents,
-        digest: SkillDigest(format!("skillres:{}", hasher.finish_hex())),
+        digest: SkillDigest(format!("skillres:{}", digest.to_hex())),
     })
 }
 

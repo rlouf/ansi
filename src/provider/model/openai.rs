@@ -216,7 +216,7 @@ impl OpenAiChatCompletionsModel {
                 PROVIDER_ID,
                 document,
                 request_id,
-            )),
+            )?),
         })
     }
 
@@ -273,7 +273,7 @@ impl ConversationModel for OpenAiChatCompletionsModel {
             prompt.tools(),
             mode,
         )?;
-        Ok(ModelRequest::new(metadata, mode, prompt, payload))
+        ModelRequest::new(metadata, mode, prompt, payload)
     }
 
     fn generate(
@@ -565,7 +565,7 @@ fn finish_openai_stream(accumulator: OpenAiStreamAccumulator) -> Result<ModelOut
             PROVIDER_ID,
             serde_json::Value::Array(accumulator.documents),
             None,
-        )),
+        )?),
     })
 }
 

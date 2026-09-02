@@ -140,7 +140,8 @@ fn model_round() -> (ModelAttempt, ModelOutputRecord, ModelResponse) {
         ModelRequestMode::Complete,
         prompt,
         serde_json::json!({"wire": "payload"}),
-    );
+    )
+    .unwrap();
     let attempt = ModelAttempt::new(
         1,
         1,
@@ -156,11 +157,14 @@ fn model_round() -> (ModelAttempt, ModelOutputRecord, ModelResponse) {
             message: AssistantMessage::text("done"),
             usage: None,
             timing: None,
-            provider_response: Some(ProviderResponseArtifact::new(
-                "test",
-                serde_json::json!({"heavy": "provider document"}),
-                Some("request-1".to_owned()),
-            )),
+            provider_response: Some(
+                ProviderResponseArtifact::new(
+                    "test",
+                    serde_json::json!({"heavy": "provider document"}),
+                    Some("request-1".to_owned()),
+                )
+                .unwrap(),
+            ),
         },
     );
     let response = ModelResponse {
@@ -198,7 +202,7 @@ fn new_workspace_uses_the_v6_root_and_zero_event_high_water() {
 
     let manifest = store.store.get_object(&store.root).unwrap().unwrap();
     assert_eq!(manifest.schema(), "ansi.session_root.v6");
-    let manifest = manifest.decode_cbor::<serde_json::Value>().unwrap();
+    let manifest = manifest.decode::<serde_json::Value>().unwrap();
     assert_eq!(manifest.get("version"), Some(&serde_json::json!(6)));
     assert_eq!(store.store.user_version().unwrap(), FORMAT_USER_VERSION);
     let connection = rusqlite::Connection::open(path).unwrap();
@@ -235,7 +239,7 @@ fn listing_an_older_store_reports_the_version_without_creating_tables() {
             .unwrap_err(),
     ] {
         let message = error.to_string();
-        assert!(message.contains("version 6; expected 8"), "{message}");
+        assert!(message.contains("version 6; expected 9"), "{message}");
         assert!(message.contains("--session-store"), "{message}");
     }
     let connection = rusqlite::Connection::open(&path).unwrap();
@@ -257,7 +261,7 @@ fn header_version_alone_rejects_a_foreign_store() {
     drop(connection);
 
     let error = list_sessions(&path, &workspace).unwrap_err();
-    assert!(error.to_string().contains("version 3; expected 8"));
+    assert!(error.to_string().contains("version 3; expected 9"));
 }
 
 #[test]
@@ -2000,7 +2004,7 @@ fn explicit_context_transform_uses_one_id_manifest_and_one_deduplicated_derivati
     assert_eq!(object.kind(), "ansi.context_transform");
     assert_eq!(object.schema(), "ansi.context_transform.v2");
     assert_eq!(object.links().len(), 2);
-    let manifest = object.decode_cbor::<serde_json::Value>().unwrap();
+    let manifest = object.decode::<serde_json::Value>().unwrap();
     let fields = manifest.as_object().unwrap();
     assert_eq!(fields.len(), 6);
     assert_eq!(
@@ -2048,44 +2052,14 @@ fn explicit_context_transform_uses_one_id_manifest_and_one_deduplicated_derivati
         .unwrap();
     let derivation: serde_json::Value = serde_json::from_slice(&derivation).unwrap();
     assert_eq!(
-        derivation.get("inputs"),
+        derivation.get("input_ids"),
         Some(&serde_json::json!([object.links()[0].as_str()]))
     );
     assert_eq!(
-        derivation.get("output").and_then(serde_json::Value::as_str),
+        derivation
+            .get("output_id")
+            .and_then(serde_json::Value::as_str),
         Some(object.links()[1].as_str())
     );
     assert_eq!(derivation.get("params"), Some(&serde_json::json!({})));
-}
-
-#[test]
-fn event_manifest_vector_round_trips_through_the_schema_types() {
-    let vectors: serde_json::Value =
-        serde_json::from_str(include_str!("../../../spec/vectors/cas-v1.json")).unwrap();
-    let mut checked = 0_usize;
-    for vector in vectors["objects"].as_array().unwrap() {
-        if vector["kind"] != EVENT.kind {
-            continue;
-        }
-        let manifest: super::schema::EventManifest =
-            serde_json::from_value(vector["value"].clone()).unwrap();
-        let mut links = Vec::new();
-        for link in vector["links"].as_array().unwrap() {
-            links.push(link.as_str().unwrap().parse().unwrap());
-        }
-        assert_eq!(manifest.links(), links);
-        let object = crate::store::content::StoredObject::new_cbor(
-            EVENT.kind,
-            EVENT.schema,
-            &manifest,
-            links,
-        )
-        .unwrap();
-        assert_eq!(
-            object.id().unwrap().as_str(),
-            vector["id"].as_str().unwrap()
-        );
-        checked = checked.saturating_add(1);
-    }
-    assert_eq!(checked, 1);
 }

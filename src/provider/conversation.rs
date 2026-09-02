@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
-use crate::identity::IdentityHasher;
+use ansi_substrate::{Domain, canonical_json, derive};
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// One user-authored turn in a coding conversation.
@@ -365,7 +365,7 @@ pub struct Conversation {
     #[serde(skip)]
     used_call_ids: BTreeSet<String>,
     #[serde(skip)]
-    chain_digest: blake3::Hash,
+    chain_digest: ansi_substrate::Hash,
 }
 
 impl Conversation {
@@ -595,14 +595,19 @@ impl<'de> Deserialize<'de> for Conversation {
     }
 }
 
-const CONVERSATION_DIGEST_DOMAIN: &str = "ansi 2026-09 conversation chain";
-
-fn empty_conversation_digest() -> blake3::Hash {
-    IdentityHasher::new(CONVERSATION_DIGEST_DOMAIN).finish()
+fn empty_conversation_digest() -> ansi_substrate::Hash {
+    derive(Domain::ConversationChain, &[])
 }
 
-fn next_conversation_digest(previous: blake3::Hash, message: &ConversationMessage) -> blake3::Hash {
-    let mut hasher = IdentityHasher::new(CONVERSATION_DIGEST_DOMAIN);
-    hasher.bytes(previous.as_bytes()).canonical(message);
-    hasher.finish()
+/// Chains the previous digest and the canonical message; the fixed-width
+/// digest prefix keeps the concatenation unambiguous without delimiters.
+fn next_conversation_digest(
+    previous: ansi_substrate::Hash,
+    message: &ConversationMessage,
+) -> ansi_substrate::Hash {
+    let message = serde_json::to_value(message).expect("conversation messages serialize");
+    let message = canonical_json(&message).expect("conversation messages are canonical JSON");
+    let mut bytes = previous.as_bytes().to_vec();
+    bytes.extend_from_slice(&message);
+    derive(Domain::ConversationChain, &bytes)
 }

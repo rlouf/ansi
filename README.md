@@ -671,8 +671,9 @@ src/runtime/           agent loop, journal and projections, harness, context
 src/provider/          conversation protocol, Codex and OpenAI adapters
 src/capability/        extension capability API and cancellation
 src/effect.rs          durable effect identities and retry contracts
-src/identity.rs        canonical encoding behind every content identity
 src/store/             content-addressed objects and session journals
+crates/substrate/      substrate-v0: canonical JSON and BLAKE3 addressing shared with zeta
+spec/                  the substrate specification and its conformance vectors
 ```
 
 ## Development
@@ -682,10 +683,10 @@ every command below on Linux and macOS, plus a build on the minimum version.
 
 ```bash
 cargo fmt --all -- --check
-cargo test --all-targets --locked
-cargo test --doc --locked
-cargo clippy --all-targets --locked -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+cargo test --workspace --all-targets --locked
+cargo test --workspace --doc --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 ```
 
 ## License

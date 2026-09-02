@@ -1,0 +1,14 @@
+[package]
+name = "ansi-substrate"
+description = "Content-addressed values and blob storage shared by ansi and zeta (substrate-v0)."
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

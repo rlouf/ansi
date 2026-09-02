@@ -42,9 +42,9 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal
       - name: Run tests
-        run: cargo +stable test --all-targets --locked
+        run: cargo +stable test --workspace --all-targets --locked
       - name: Run doctests
-        run: cargo +stable test --doc --locked
+        run: cargo +stable test --workspace --doc --locked
 
   features:
     name: Feature subsets
@@ -74,7 +74,7 @@ jobs:
       - name: Install the minimum supported Rust
         run: rustup toolchain install 1.91 --profile minimal
       - name: Build with the minimum supported Rust
-        run: cargo +1.91 check --all-targets --locked
+        run: cargo +1.91 check --workspace --all-targets --locked
 
   docs:
     name: Docs
@@ -90,7 +90,7 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal
       - name: Build documentation
-        run: cargo +stable doc --no-deps --locked
+        run: cargo +stable doc --workspace --no-deps --locked
 
   clippy:
     name: Clippy
@@ -104,7 +104,7 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --component clippy
       - name: Run Clippy
-        run: cargo +stable clippy --all-targets --all-features --locked -- -D warnings
+        run: cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   dependencies:
     name: Dependencies

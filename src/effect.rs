@@ -3,11 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::capability::ToolInvocation;
-use crate::identity::IdentityHasher;
 use crate::semantic::action::Action;
 use crate::semantic::observation::Observation;
-
-const EFFECT_ID_DOMAIN: &str = "ansi 2026-08 external effect";
+use ansi_substrate::{Domain, derive_value};
 
 /// Classifies whether an interrupted external effect can be attempted again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,20 +26,19 @@ impl EffectId {
     /// Derives an effect identity from its model attempt and tool-call position.
     #[must_use]
     pub fn for_model_tool_call(attempt_id: &str, tool_call_id: &str, call_index: usize) -> Self {
-        let mut hasher = IdentityHasher::new(EFFECT_ID_DOMAIN);
-        hasher
-            .text(attempt_id)
-            .text(tool_call_id)
-            .bytes(&call_index.to_le_bytes());
-        Self(format!("eff:{}", hasher.finish_hex()))
+        let identity = serde_json::json!({
+            "attempt": attempt_id,
+            "call": tool_call_id,
+            "index": call_index,
+        });
+        Self(format!("eff:{}", derive_hex(Domain::Effect, &identity)))
     }
 
     /// Derives an identity for one explicitly submitted user action.
     #[must_use]
     pub fn user_action(sequence: usize) -> Self {
-        let mut hasher = IdentityHasher::new(EFFECT_ID_DOMAIN);
-        hasher.text("user-action").bytes(&sequence.to_le_bytes());
-        Self(format!("eff:{}", hasher.finish_hex()))
+        let identity = serde_json::json!({"user_action": sequence});
+        Self(format!("eff:{}", derive_hex(Domain::Effect, &identity)))
     }
 
     /// Returns the domain-separated effect identifier.
@@ -129,4 +126,16 @@ impl EffectEvent {
             Self::Ambiguous { id } => id,
         }
     }
+}
+
+/// Mints the bare hexadecimal identity of a JSON value under one domain.
+///
+/// # Panics
+///
+/// Panics only for a value carrying a number outside the canonical range,
+/// which identity inputs never do.
+pub(crate) fn derive_hex(domain: Domain, value: &serde_json::Value) -> String {
+    derive_value(domain, value)
+        .expect("identity inputs are canonical JSON")
+        .to_hex()
 }

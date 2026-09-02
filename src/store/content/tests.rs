@@ -4,9 +4,7 @@ use std::collections::BTreeMap;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use super::{
-    ContentStore, Derivation, DerivationId, ObjectId, StoreError, StoredObject, canonical_bytes,
-};
+use super::{ContentStore, Derivation, DerivationId, ObjectId, StoreError, StoredObject};
 
 thread_local! {
     static OBJECT_READS_BY_KIND: RefCell<BTreeMap<String, usize>> =
@@ -78,11 +76,13 @@ fn read_derivation(
     let Some(bytes) = bytes else {
         return Ok(None);
     };
-    let derivation = serde_json::from_slice::<Derivation>(&bytes).map_err(|error| {
-        StoreError::Corrupt(format!(
-            "derivation {id} is not valid canonical JSON: {error}"
-        ))
-    })?;
+    let derivation =
+        serde_json::from_slice::<ansi_substrate::Derivation>(&bytes).map_err(|error| {
+            StoreError::Corrupt(format!(
+                "derivation {id} is not valid canonical JSON: {error}"
+            ))
+        })?;
+    let derivation = Derivation::from_substrate(derivation)?;
     let actual = derivation.id()?;
     if actual != *id {
         return Err(StoreError::Corrupt(format!(
@@ -92,6 +92,7 @@ fn read_derivation(
     Ok(Some(derivation))
 }
 
+#[allow(dead_code)]
 fn parse_ids(values: &Value) -> Vec<ObjectId> {
     let mut ids = Vec::new();
     for value in values.as_array().unwrap() {
@@ -101,66 +102,59 @@ fn parse_ids(values: &Value) -> Vec<ObjectId> {
 }
 
 #[test]
-fn canonical_vectors_pin_every_hashed_artifact() {
-    let vectors: Value =
-        serde_json::from_str(include_str!("../../../spec/vectors/cas-v1.json")).unwrap();
-    let objects = vectors["objects"].as_array().unwrap();
-    let derivations = vectors["derivations"].as_array().unwrap();
-    assert!(objects.len() >= 4);
-    assert!(derivations.len() >= 2);
-    for vector in objects {
-        let description = vector["description"].as_str().unwrap();
-        let object = StoredObject::new_cbor(
-            vector["kind"].as_str().unwrap(),
-            vector["schema"].as_str().unwrap(),
-            &vector["value"],
-            parse_ids(&vector["links"]),
-        )
-        .unwrap();
-        assert_eq!(
-            object.id().unwrap().as_str(),
-            vector["id"].as_str().unwrap(),
-            "{description}"
-        );
-        if let Some(content) = vector.get("content") {
-            assert_eq!(&object.data["content"], content, "{description}");
-        }
-        if let Some(canonical) = vector.get("canonical") {
-            let canonical = canonical.as_str().unwrap();
-            assert_eq!(
-                String::from_utf8(canonical_bytes(&object).unwrap()).unwrap(),
-                canonical,
-                "{description}"
-            );
-        }
-    }
-    for vector in derivations {
-        let derivation = Derivation::new(
-            vector["producer"].as_str().unwrap(),
-            vector["output"].as_str().unwrap().parse().unwrap(),
-            parse_ids(&vector["inputs"]),
-            &vector["params"],
-        )
-        .unwrap();
-        assert_eq!(
-            derivation.id().unwrap().as_str(),
-            vector["id"].as_str().unwrap(),
-            "{}",
-            vector["producer"]
-        );
-    }
+fn stored_objects_are_addressed_exactly_like_substrate_objects() {
+    let object = StoredObject::new_json(
+        "ansi.example",
+        "ansi.example.v1",
+        &json!({"z": 2, "a": 1}),
+        Vec::new(),
+    )
+    .unwrap();
+    let Value::Object(data) = json!({"a": 1, "z": 2}) else {
+        panic!("payload is an object");
+    };
+    let substrate = ansi_substrate::Object {
+        kind: "ansi.example".to_owned(),
+        schema: "ansi.example.v1".to_owned(),
+        data,
+        links: Vec::new(),
+    };
+
+    assert_eq!(
+        object.id().unwrap().as_str(),
+        substrate.content_address().unwrap().to_string()
+    );
+    assert_eq!(
+        object.canonical_bytes().unwrap(),
+        substrate.canonical_bytes().unwrap()
+    );
+    assert_eq!(
+        String::from_utf8(object.canonical_bytes().unwrap()).unwrap(),
+        r#"{"data":{"a":1,"z":2},"kind":"ansi.example","links":[],"schema":"ansi.example.v1"}"#
+    );
+}
+
+#[test]
+fn scalar_payloads_sit_alone_under_the_reserved_key() {
+    let object = StoredObject::new_json("ansi.text", "ansi.text.v1", &"hello", Vec::new()).unwrap();
+
+    assert_eq!(
+        String::from_utf8(object.canonical_bytes().unwrap()).unwrap(),
+        r#"{"data":{"$value":"hello"},"kind":"ansi.text","links":[],"schema":"ansi.text.v1"}"#
+    );
+    assert_eq!(object.decode::<String>().unwrap(), "hello");
 }
 
 #[test]
 fn canonical_object_identity_is_order_invariant_and_domain_separated() {
-    let left = StoredObject::new_cbor(
+    let left = StoredObject::new_json(
         "example",
         "ansi.example.v1",
         &json!({"z": 2, "a": 1}),
         Vec::new(),
     )
     .unwrap();
-    let right = StoredObject::new_cbor(
+    let right = StoredObject::new_json(
         "example",
         "ansi.example.v1",
         &json!({"a": 1, "z": 2}),
@@ -182,26 +176,13 @@ fn canonical_object_identity_is_order_invariant_and_domain_separated() {
 }
 
 #[test]
-fn canonical_cbor_orders_map_keys_by_encoded_length() {
-    let object = StoredObject::new_cbor(
-        "example",
-        "ansi.example.v1",
-        &json!({"aa": 1, "z": 2}),
-        Vec::new(),
-    )
-    .unwrap();
-
-    assert_eq!(object.data["content"], "omF6AmJhYQE=");
-}
-
-#[test]
 fn verification_rejects_dangling_links() {
     let root = tempfile::tempdir().unwrap();
     let mut store = ContentStore::open(&root.path().join("store.sqlite")).unwrap();
     let missing = "b3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         .parse()
         .unwrap();
-    let object = StoredObject::new_cbor(
+    let object = StoredObject::new_json(
         "example",
         "ansi.example.v1",
         &json!({"text": "hello"}),
@@ -220,7 +201,7 @@ fn verification_rejects_dangling_links() {
 fn store_deduplicates_objects_and_moves_refs_conditionally() {
     let root = tempfile::tempdir().unwrap();
     let mut store = ContentStore::open(&root.path().join("store.sqlite")).unwrap();
-    let object = StoredObject::new_cbor(
+    let object = StoredObject::new_json(
         "example",
         "ansi.example.v1",
         &json!({"text": "hello"}),
@@ -237,7 +218,7 @@ fn store_deduplicates_objects_and_moves_refs_conditionally() {
     assert_eq!(store.ref_target("session/main").unwrap(), Some(id.clone()));
 
     let transaction = store.transaction().unwrap();
-    let transient = StoredObject::new_cbor(
+    let transient = StoredObject::new_json(
         "transient",
         "ansi.example.v1",
         &json!({"text": "rollback"}),
@@ -267,14 +248,14 @@ fn store_deduplicates_objects_and_moves_refs_conditionally() {
 fn store_reads_targeted_index_entries_and_positions() {
     let root = tempfile::tempdir().unwrap();
     let mut store = ContentStore::open(&root.path().join("store.sqlite")).unwrap();
-    let first = StoredObject::new_cbor(
+    let first = StoredObject::new_json(
         "example",
         "ansi.example.v1",
         &json!({"text": "first"}),
         Vec::new(),
     )
     .unwrap();
-    let second = StoredObject::new_cbor(
+    let second = StoredObject::new_json(
         "example",
         "ansi.example.v1",
         &json!({"text": "second"}),
@@ -307,14 +288,14 @@ fn store_reads_targeted_index_entries_and_positions() {
 fn verification_accepts_sparse_object_indexes() {
     let root = tempfile::tempdir().unwrap();
     let mut store = ContentStore::open(&root.path().join("store.sqlite")).unwrap();
-    let first = StoredObject::new_cbor(
+    let first = StoredObject::new_json(
         "example",
         "ansi.example.v1",
         &json!({"text": "first"}),
         Vec::new(),
     )
     .unwrap();
-    let third = StoredObject::new_cbor(
+    let third = StoredObject::new_json(
         "example",
         "ansi.example.v1",
         &json!({"text": "third"}),
@@ -398,9 +379,9 @@ fn prune_sweeps_objects_and_derivations_unreachable_from_the_roots() {
     let root = tempfile::tempdir().unwrap();
     let mut store = ContentStore::open(&root.path().join("store.sqlite")).unwrap();
     let leaf =
-        StoredObject::new_cbor("example", "ansi.example.v1", &json!("leaf"), Vec::new()).unwrap();
+        StoredObject::new_json("example", "ansi.example.v1", &json!("leaf"), Vec::new()).unwrap();
     let leaf_id = leaf.id().unwrap();
-    let parent = StoredObject::new_cbor(
+    let parent = StoredObject::new_json(
         "example",
         "ansi.example.v1",
         &json!("parent"),
@@ -408,7 +389,7 @@ fn prune_sweeps_objects_and_derivations_unreachable_from_the_roots() {
     )
     .unwrap();
     let parent_id = parent.id().unwrap();
-    let orphan = StoredObject::new_cbor(
+    let orphan = StoredObject::new_json(
         "example",
         "ansi.example.v1",
         &json!("orphan"),
@@ -425,7 +406,7 @@ fn prune_sweeps_objects_and_derivations_unreachable_from_the_roots() {
         &json!({}),
     )
     .unwrap();
-    let setting_root = StoredObject::new_cbor(
+    let setting_root = StoredObject::new_json(
         "example",
         "ansi.example.v1",
         &json!("workspace"),

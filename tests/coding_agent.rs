@@ -2092,7 +2092,8 @@ fn model_attempt_identity_covers_request_domain_schema_and_skills() {
         original.request.mode(),
         original.request.prompt().clone(),
         json!({"different": true}),
-    );
+    )
+    .unwrap();
     let request_attempt = ModelAttempt::new(
         original.step,
         original.number,
@@ -3149,20 +3150,16 @@ fn interrupted_multi_call_recovery_preserves_settled_results_and_settles_only_pe
 }
 
 fn retained_history_bytes(agent: &CodingAgent<ScriptedModel>) -> usize {
-    let mut encoded = Vec::new();
-    ciborium::into_writer(
-        &(
-            agent.session_events(),
-            agent.model_attempts(),
-            agent.model_failures(),
-            agent.model_responses(),
-            agent.action_executions(),
-            agent.effect_events(),
-            agent.context_transforms(),
-            agent.user_actions(),
-        ),
-        &mut encoded,
-    )
+    let encoded = serde_json::to_vec(&(
+        agent.session_events(),
+        agent.model_attempts(),
+        agent.model_failures(),
+        agent.model_responses(),
+        agent.action_executions(),
+        agent.effect_events(),
+        agent.context_transforms(),
+        agent.user_actions(),
+    ))
     .unwrap();
     encoded.len()
 }

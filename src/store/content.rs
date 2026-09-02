@@ -10,18 +10,15 @@ use std::ops::Deref;
 use std::path::Path;
 use std::str::FromStr;
 
-use crate::identity::canonical_cbor;
-use base64::Engine as _;
+use ansi_substrate::Hash;
+
+const SCALAR_PAYLOAD_KEY: &str = "$value";
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
-
-const OBJECT_DOMAIN: &str = "ansi 2026-08 cas object";
-const DERIVATION_DOMAIN: &str = "ansi 2026-08 cas derivation";
-const ADDRESS_PREFIX: &str = "b3:";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StoreError {
@@ -157,36 +154,30 @@ impl<'de> Deserialize<'de> for DerivationId {
 }
 
 fn validate_address(text: &str) -> Result<(), StoreError> {
-    let Some(digest) = text.strip_prefix(ADDRESS_PREFIX) else {
-        return Err(StoreError::Corrupt(format!(
-            "address {text:?} has no {ADDRESS_PREFIX:?} prefix"
-        )));
-    };
-    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(StoreError::Corrupt(format!(
-            "address {text:?} is not 64 lowercase hexadecimal digits"
-        )));
-    }
-    if digest.bytes().any(|byte| byte.is_ascii_uppercase()) {
-        return Err(StoreError::Corrupt(format!(
-            "address {text:?} contains uppercase hexadecimal digits"
-        )));
-    }
-    Ok(())
+    text.parse::<Hash>()
+        .map(|_hash| ())
+        .map_err(|error| StoreError::Corrupt(format!("address {text:?}: {error}")))
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// One immutable value in the store, addressed exactly as `substrate-v0` says.
+///
+/// An object-shaped payload is the object data itself. Any other payload,
+/// such as a system prompt string or a unit enum variant, sits alone under a
+/// `$value` key so it still fits the substrate's map-shaped data. No ansi
+/// type serializes to an object whose only field is `$value`, so decoding is
+/// unambiguous.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StoredObject {
     kind: String,
     schema: String,
-    data: Value,
+    data: serde_json::Map<String, Value>,
     links: Vec<ObjectId>,
 }
 
 impl StoredObject {
     pub(crate) fn id(&self) -> Result<ObjectId, StoreError> {
-        let bytes = canonical_bytes(self)?;
-        Ok(ObjectId(derive_address(OBJECT_DOMAIN, &bytes)))
+        let address = self.substrate().content_address().map_err(encode_error)?;
+        Ok(ObjectId(address.to_string()))
     }
 
     pub(crate) fn kind(&self) -> &str {
@@ -201,53 +192,74 @@ impl StoredObject {
         &self.links
     }
 
-    pub(crate) fn new_cbor<T: Serialize>(
+    pub(crate) fn new_json<T: Serialize>(
         kind: impl Into<String>,
         schema: impl Into<String>,
-        data: &T,
+        value: &T,
         links: Vec<ObjectId>,
     ) -> Result<Self, StoreError> {
-        let bytes = canonical_cbor(data).map_err(encode_error)?;
+        let data = match serde_json::to_value(value).map_err(encode_error)? {
+            Value::Object(data) => data,
+            other => {
+                let mut data = serde_json::Map::new();
+                data.insert(SCALAR_PAYLOAD_KEY.to_owned(), other);
+                data
+            }
+        };
         Ok(Self {
             kind: kind.into(),
             schema: schema.into(),
-            data: serde_json::json!({
-                "encoding": "canonical-cbor",
-                "content": base64::engine::general_purpose::STANDARD.encode(bytes),
-            }),
+            data,
             links,
         })
     }
 
-    pub(crate) fn decode_cbor<T: DeserializeOwned>(&self) -> Result<T, StoreError> {
-        let Value::Object(data) = &self.data else {
-            return Err(StoreError::Corrupt(
-                "CBOR object data is not a map".to_owned(),
-            ));
+    pub(crate) fn decode<T: DeserializeOwned>(&self) -> Result<T, StoreError> {
+        let payload = match (self.data.len(), self.data.get(SCALAR_PAYLOAD_KEY)) {
+            (1, Some(scalar)) => scalar.clone(),
+            (_, _) => Value::Object(self.data.clone()),
         };
-        if data.get("encoding").and_then(Value::as_str) != Some("canonical-cbor") {
-            return Err(StoreError::Corrupt(
-                "CBOR object has an unsupported encoding".to_owned(),
-            ));
+        serde_json::from_value(payload).map_err(encode_error)
+    }
+
+    pub(crate) fn canonical_bytes(&self) -> Result<Vec<u8>, StoreError> {
+        self.substrate().canonical_bytes().map_err(encode_error)
+    }
+
+    fn substrate(&self) -> ansi_substrate::Object {
+        let mut links = Vec::with_capacity(self.links.len());
+        for link in &self.links {
+            links.push(link.as_str().to_owned());
         }
-        let Some(content) = data.get("content").and_then(Value::as_str) else {
-            return Err(StoreError::Corrupt(
-                "CBOR object has no encoded content".to_owned(),
-            ));
-        };
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(content)
-            .map_err(encode_error)?;
-        ciborium::from_reader(bytes.as_slice()).map_err(encode_error)
+        ansi_substrate::Object {
+            kind: self.kind.clone(),
+            schema: self.schema.clone(),
+            data: self.data.clone(),
+            links,
+        }
+    }
+
+    fn from_substrate(object: ansi_substrate::Object) -> Result<Self, StoreError> {
+        let mut links = Vec::with_capacity(object.links.len());
+        for link in object.links {
+            links.push(link.parse::<ObjectId>()?);
+        }
+        Ok(Self {
+            kind: object.kind,
+            schema: object.schema,
+            data: object.data,
+            links,
+        })
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// One provenance edge, addressed exactly as `substrate-v0` says.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Derivation {
     producer: String,
     output: ObjectId,
     inputs: Vec<ObjectId>,
-    params: Value,
+    params: serde_json::Map<String, Value>,
 }
 
 impl Derivation {
@@ -257,7 +269,11 @@ impl Derivation {
         inputs: Vec<ObjectId>,
         params: &T,
     ) -> Result<Self, StoreError> {
-        let params = serde_json::to_value(params).map_err(encode_error)?;
+        let Value::Object(params) = serde_json::to_value(params).map_err(encode_error)? else {
+            return Err(StoreError::Encode(
+                "derivation parameters must be a JSON object".to_owned(),
+            ));
+        };
         Ok(Self {
             producer: producer.into(),
             output,
@@ -267,8 +283,38 @@ impl Derivation {
     }
 
     pub(crate) fn id(&self) -> Result<DerivationId, StoreError> {
-        let bytes = canonical_bytes(self)?;
-        Ok(DerivationId(derive_address(DERIVATION_DOMAIN, &bytes)))
+        let address = self.substrate().content_address().map_err(encode_error)?;
+        Ok(DerivationId(address.to_string()))
+    }
+
+    fn canonical_bytes(&self) -> Result<Vec<u8>, StoreError> {
+        self.substrate().canonical_bytes().map_err(encode_error)
+    }
+
+    fn substrate(&self) -> ansi_substrate::Derivation {
+        let mut input_ids = Vec::with_capacity(self.inputs.len());
+        for input in &self.inputs {
+            input_ids.push(input.as_str().to_owned());
+        }
+        ansi_substrate::Derivation {
+            producer: self.producer.clone(),
+            output_id: self.output.as_str().to_owned(),
+            input_ids,
+            params: self.params.clone(),
+        }
+    }
+
+    fn from_substrate(derivation: ansi_substrate::Derivation) -> Result<Self, StoreError> {
+        let mut inputs = Vec::with_capacity(derivation.input_ids.len());
+        for input in derivation.input_ids {
+            inputs.push(input.parse::<ObjectId>()?);
+        }
+        Ok(Self {
+            producer: derivation.producer,
+            output: derivation.output_id.parse::<ObjectId>()?,
+            inputs,
+            params: derivation.params,
+        })
     }
 }
 
@@ -455,10 +501,12 @@ impl ContentStore {
         for row in rows {
             let (id, kind, schema, bytes) = row?;
             let id = id.parse::<ObjectId>()?;
-            let object = serde_json::from_slice::<StoredObject>(&bytes).map_err(|error| {
-                StoreError::Corrupt(format!("object {id} is not valid JSON: {error}"))
-            })?;
-            let canonical = canonical_bytes(&object)?;
+            let object =
+                serde_json::from_slice::<ansi_substrate::Object>(&bytes).map_err(|error| {
+                    StoreError::Corrupt(format!("object {id} is not valid JSON: {error}"))
+                })?;
+            let object = StoredObject::from_substrate(object)?;
+            let canonical = object.canonical_bytes()?;
             if bytes != canonical {
                 return Err(StoreError::Corrupt(format!(
                     "object {id} is not canonically encoded"
@@ -502,10 +550,12 @@ impl ContentStore {
         for row in rows {
             let (id, producer, output, bytes) = row?;
             let id = id.parse::<DerivationId>()?;
-            let derivation = serde_json::from_slice::<Derivation>(&bytes).map_err(|error| {
-                StoreError::Corrupt(format!("derivation {id} is not valid JSON: {error}"))
-            })?;
-            if bytes != canonical_bytes(&derivation)? || derivation.id()? != id {
+            let derivation =
+                serde_json::from_slice::<ansi_substrate::Derivation>(&bytes).map_err(|error| {
+                    StoreError::Corrupt(format!("derivation {id} is not valid JSON: {error}"))
+                })?;
+            let derivation = Derivation::from_substrate(derivation)?;
+            if bytes != derivation.canonical_bytes()? || derivation.id()? != id {
                 return Err(StoreError::Corrupt(format!(
                     "derivation {id} is not canonically addressed"
                 )));
@@ -695,7 +745,7 @@ impl StoreTransaction<'_> {
 
     pub(crate) fn put_object(&self, object: &StoredObject) -> Result<ObjectId, StoreError> {
         let id = object.id()?;
-        let bytes = canonical_bytes(object)?;
+        let bytes = object.canonical_bytes()?;
         self.transaction.execute(
             "INSERT INTO objects (id, kind, schema, object_json) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(id) DO NOTHING",
@@ -713,7 +763,7 @@ impl StoreTransaction<'_> {
         derivation: &Derivation,
     ) -> Result<DerivationId, StoreError> {
         let id = derivation.id()?;
-        let bytes = canonical_bytes(derivation)?;
+        let bytes = derivation.canonical_bytes()?;
         self.transaction.execute(
             "INSERT INTO derivations (id, producer, output_id, derivation_json)
              VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO NOTHING",
@@ -980,9 +1030,10 @@ fn read_object(connection: &Connection, id: &ObjectId) -> Result<Option<StoredOb
     let Some(bytes) = bytes else {
         return Ok(None);
     };
-    let object = serde_json::from_slice::<StoredObject>(&bytes).map_err(|error| {
+    let object = serde_json::from_slice::<ansi_substrate::Object>(&bytes).map_err(|error| {
         StoreError::Corrupt(format!("object {id} is not valid canonical JSON: {error}"))
     })?;
+    let object = StoredObject::from_substrate(object)?;
     let actual = object.id()?;
     if actual != *id {
         return Err(StoreError::Corrupt(format!(
@@ -1164,65 +1215,6 @@ fn verify_object_targets(
         count = count.saturating_add(1);
     }
     Ok(count)
-}
-
-fn canonical_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
-    let value = serde_json::to_value(value).map_err(encode_error)?;
-    let mut bytes = Vec::new();
-    write_value(&value, &mut bytes)?;
-    Ok(bytes)
-}
-
-fn write_value(value: &Value, bytes: &mut Vec<u8>) -> Result<(), StoreError> {
-    match value {
-        Value::Null => bytes.extend_from_slice(b"null"),
-        Value::Bool(true) => bytes.extend_from_slice(b"true"),
-        Value::Bool(false) => bytes.extend_from_slice(b"false"),
-        Value::Number(number) => bytes.extend_from_slice(number.to_string().as_bytes()),
-        Value::String(text) => {
-            let text = serde_json::to_string(text).map_err(encode_error)?;
-            bytes.extend_from_slice(text.as_bytes());
-        }
-        Value::Array(values) => {
-            bytes.push(b'[');
-            let mut first = true;
-            for value in values {
-                if !first {
-                    bytes.push(b',');
-                }
-                first = false;
-                write_value(value, bytes)?;
-            }
-            bytes.push(b']');
-        }
-        Value::Object(values) => {
-            bytes.push(b'{');
-            let mut keys = Vec::with_capacity(values.len());
-            for key in values.keys() {
-                keys.push(key);
-            }
-            keys.sort();
-            let mut first = true;
-            for key in keys {
-                if !first {
-                    bytes.push(b',');
-                }
-                first = false;
-                let encoded_key = serde_json::to_string(key).map_err(encode_error)?;
-                bytes.extend_from_slice(encoded_key.as_bytes());
-                bytes.push(b':');
-                write_value(&values[key], bytes)?;
-            }
-            bytes.push(b'}');
-        }
-    }
-    Ok(())
-}
-
-fn derive_address(domain: &str, bytes: &[u8]) -> String {
-    let mut hasher = blake3::Hasher::new_derive_key(domain);
-    hasher.update(bytes);
-    format!("{ADDRESS_PREFIX}{}", hasher.finalize().to_hex())
 }
 
 fn encode_error(error: impl fmt::Display) -> StoreError {

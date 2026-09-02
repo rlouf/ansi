@@ -258,10 +258,8 @@ mod tests {
             limit: 2_000,
             contents: String::from("contents"),
         };
-        let mut shared_bytes = Vec::new();
-        ciborium::into_writer(&shared, &mut shared_bytes).unwrap();
-        let mut owned_bytes = Vec::new();
-        ciborium::into_writer(&owned, &mut owned_bytes).unwrap();
+        let shared_bytes = serde_json::to_vec(&shared).unwrap();
+        let owned_bytes = serde_json::to_vec(&owned).unwrap();
 
         assert_eq!(shared_bytes, owned_bytes);
     }

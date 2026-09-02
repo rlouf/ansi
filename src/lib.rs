@@ -30,7 +30,7 @@
 //!         mode: ModelRequestMode,
 //!     ) -> Result<ModelRequest, ModelError> {
 //!         let metadata = ModelRequestMetadata::new("scripted", "test", serde_json::json!({}));
-//!         Ok(ModelRequest::new(metadata, mode, prompt, serde_json::json!({})))
+//!         ModelRequest::new(metadata, mode, prompt, serde_json::json!({}))
 //!     }
 //!
 //!     fn generate(
@@ -70,7 +70,6 @@ pub mod capability;
 mod cli;
 pub mod effect;
 pub mod environment;
-mod identity;
 pub mod interpreter;
 pub mod provider;
 pub mod runtime;

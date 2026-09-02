@@ -1,4 +1,4 @@
-//! Reads and writes typed CBOR objects, checking kind and schema on decode.
+//! Reads and writes typed JSON objects, checking kind and schema on decode.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -41,7 +41,7 @@ pub(super) fn put_typed<T: Serialize>(
     value: &T,
     links: Vec<ObjectId>,
 ) -> Result<ObjectId, SessionError> {
-    let object = StoredObject::new_cbor(object_type.kind, object_type.schema, value, links)
+    let object = StoredObject::new_json(object_type.kind, object_type.schema, value, links)
         .map_err(session_store_error)?;
     transaction.put_object(&object).map_err(session_store_error)
 }
@@ -125,7 +125,7 @@ pub(super) fn decode_expected<T: DeserializeOwned>(
             object_type.schema,
         )));
     }
-    object.decode_cbor().map_err(session_store_error)
+    object.decode().map_err(session_store_error)
 }
 
 pub(super) fn put_derivation<T: Serialize>(

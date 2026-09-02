@@ -1,3 +1,7 @@
+//! Every stored object is a `substrate-v0` object. An object-shaped payload
+//! is the object data itself; a scalar payload sits alone under `$value`.
+//! The kinds and schemas below name what each payload is.
+//!
 //! Owns every persisted shape of the session journal: object kinds and
 //! schemas, manifest layouts, derivation producers, and ref names.
 //!
@@ -66,7 +70,6 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::identity::IdentityHasher;
 use crate::provider::conversation::ConversationCursor;
 use crate::provider::model::{ModelRequestMetadata, ModelRequestMode, ModelTiming, ModelUsage};
 use crate::runtime::agent::{AgentState, UserShellInvocation};
@@ -76,19 +79,18 @@ use crate::skill::SkillDigest;
 use crate::store::content::ObjectId;
 use crate::surface::compiler::SchemaConstraintMode;
 use crate::transcript::{SessionInput, TranscriptEventId};
+use ansi_substrate::{Domain, derive};
 
 use super::lease::LeaseId;
 
 /// The journal format this binary reads and writes.
-pub(super) const FORMAT_VERSION: &str = "8";
+pub(super) const FORMAT_VERSION: &str = "9";
 /// The same format number stamped into `PRAGMA user_version`.
 pub(super) const FORMAT_USER_VERSION: i64 = 7;
 pub(super) const FORMAT_SETTING: &str = "ansi.session_store.version";
 pub(super) const ROOT_SETTING_SUFFIX: &str = ".root";
 pub(super) const ROOT_MANIFEST_VERSION: u64 = 6;
 pub(super) const DEFAULT_BRANCH: &str = "main";
-
-const WORKSPACE_NAMESPACE_DOMAIN: &str = "ansi 2026-08 session workspace namespace";
 
 /// Pairs the object kind with the schema revision of its payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,9 +196,11 @@ impl SessionNamespace {
     /// is deliberate. The encoding is lossless, so non-UTF-8 paths cannot
     /// collide.
     pub(super) fn new(workspace_root: &Path) -> Self {
-        let mut hasher = IdentityHasher::new(WORKSPACE_NAMESPACE_DOMAIN);
-        hasher.bytes(workspace_root.as_os_str().as_encoded_bytes());
-        let identity = hasher.finish_hex();
+        let identity = derive(
+            Domain::Workspace,
+            workspace_root.as_os_str().as_encoded_bytes(),
+        )
+        .to_hex();
         let prefix = format!("ansi.workspace.{identity}");
         Self {
             workspace_root: workspace_root.to_path_buf(),

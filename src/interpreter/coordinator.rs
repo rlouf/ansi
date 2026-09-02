@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::identity::IdentityHasher;
 use crate::provider::model::ConversationModel;
 use crate::runtime::agent::CodingAgent;
 use crate::runtime::journal::{RuntimeCheckpoint, SessionEvent};
@@ -18,6 +17,7 @@ use crate::store::journal::{ContentSessionStore, resolve_session};
 use crate::transcript::SessionError;
 use crate::transcript::output::RecordedOutput;
 use crate::transcript::{SessionInput, SessionTranscript, TranscriptEventId};
+use ansi_substrate::{Domain, derive};
 
 use super::{InterpreterError, InterpreterSessionSummary};
 
@@ -569,9 +569,7 @@ fn fresh_session_name() -> String {
     };
     let nonce = SESSION_NONCE.fetch_add(1, Ordering::Relaxed);
     let identity = format!("{nanos}:{}:{nonce}", std::process::id());
-    let mut hasher = IdentityHasher::new("ansi 2026-09 fresh session name");
-    hasher.text(&identity);
-    let address = hasher.finish_hex();
+    let address = derive(Domain::SessionName, identity.as_bytes()).to_hex();
     format!("session-{}", &address[..16])
 }
 

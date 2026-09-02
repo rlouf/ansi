@@ -5,6 +5,18 @@ layers, the invariants each layer keeps, and the decisions that are expensive
 to revisit. The README explains what ansi does for a user; this explains how
 the crate is shaped and why.
 
+## Layout
+
+The repository is a workspace. The `ansi` package is the root; specification
+crates live under `crates/` and their conformance vectors under `spec/`.
+
+```text
+Cargo.toml           ansi, the root package, plus the workspace
+src/                 the runtime, store, interpreter, UI, and CLI
+crates/substrate/    ansi-substrate, implementing spec/substrate-v0.md
+spec/                substrate-v0.md and its vectors
+```
+
 ## Vocabulary
 
 | Word | Means | Never means |
@@ -39,15 +51,17 @@ ui ──────┼──▶ interpreter ──▶ transcript
              │        │        │         │
              └────────┴────┬───┴─────────┘
                            ▼
-                 semantic  capability  environment  identity
+                 semantic  capability  environment  substrate
 ```
 
 - `semantic`: `Action`, `Observation`, `KnowledgeState`, `ActionDomain`,
   `FileRef`, `Revision`, `WorkspacePath`. Closed vocabulary; no I/O.
 - `capability`: `ToolId`, `ToolContract`, the `Capability` extension trait,
   `SessionContext`, `CancellationToken`.
-- `identity`: the one canonical encoder (CBOR, RFC 8949 key order) and the
-  domain-separated BLAKE3 hasher behind every content identity.
+- `crates/substrate`: the `substrate-v0` specification shared with zeta:
+  canonical JSON, domain-separated BLAKE3 addresses, objects, derivations,
+  refs, and a blob store. Every ansi identity is minted through it under an
+  ansi-specific `Domain`; the appendix of `spec/substrate-v0.md` lists them.
 - `world`: the `World` trait and the filesystem implementation, split into the
   cap-std sandbox (`dir`), revision cache (`revision`), search, edit, and
   process supervision. The world owns tool contracts and retry policy.
@@ -94,6 +108,10 @@ ui ──────┼──▶ interpreter ──▶ transcript
   is not portable between stores.
 - Provider state stays in the conversation digest because it shapes the next
   wire request.
+- Identities are canonical JSON under a substrate domain, never CBOR and never
+  serializer-order dependent. Stored objects are substrate objects; object payloads
+  are the data itself and scalar payloads sit under `$value`. Their addresses
+  are what `zeta traces` expects.
 - A format bump is a new store. The version check names the file and the way
   out; nothing migrates.
 

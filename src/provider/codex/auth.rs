@@ -304,7 +304,8 @@ fn refresh_error(error: ModelError) -> CodexAuthError {
         ModelError::Transport { message }
         | ModelError::MalformedResponse { message }
         | ModelError::InvalidResponse { message }
-        | ModelError::Configuration { message } => CodexAuthError::Refresh { message },
+        | ModelError::Configuration { message }
+        | ModelError::NonCanonicalDocument { message } => CodexAuthError::Refresh { message },
     }
 }
 

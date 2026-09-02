@@ -706,8 +706,7 @@ fn search_bounds_utf8_excerpts_and_the_complete_captured_result() {
             .iter()
             .all(|matched| matched.excerpt.len() <= 20_000)
     );
-    let mut encoded = Vec::new();
-    ciborium::into_writer(&search, &mut encoded).unwrap();
+    let encoded = serde_json::to_vec(&search).unwrap();
     assert!(encoded.len() <= 1_048_576);
 }
 

@@ -13,10 +13,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::identity::IdentityHasher;
 use crate::runtime::journal::{RuntimeCheckpoint, SessionEvent};
 use crate::store::content::{ContentStore, ObjectId, StoreTransaction};
 use crate::transcript::{SessionError, SessionInput, TranscriptEventId};
+use ansi_substrate::{Domain, derive};
 
 use super::codec::{get_typed, get_typed_from_transaction, put_typed, session_store_error};
 use super::events::{JournalEncoder, Provenance, get_journal_events};
@@ -27,8 +27,6 @@ use super::schema::{
 use super::{
     ContentSessionStore, RecoveredSessionWrite, SessionWriteReservation, parse_event_high_water,
 };
-
-const LEASE_ID_DOMAIN: &str = "ansi 2026-08 session writer lease";
 
 static LEASE_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -44,9 +42,7 @@ impl LeaseId {
         };
         let nonce = LEASE_NONCE.fetch_add(1, AtomicOrdering::Relaxed);
         let identity = format!("{nanos}:{}:{nonce}", std::process::id());
-        let mut hasher = IdentityHasher::new(LEASE_ID_DOMAIN);
-        hasher.text(&identity);
-        Self(hasher.finish_hex())
+        Self(derive(Domain::WriterLease, identity.as_bytes()).to_hex())
     }
 
     pub(super) fn as_str(&self) -> &str {
@@ -153,11 +149,14 @@ pub(super) fn acquire_session_lock(
     session: &str,
 ) -> Result<SessionLock, SessionError> {
     let directory = lock_directory(store_path)?;
-    let mut hasher = IdentityHasher::new(LEASE_ID_DOMAIN);
-    hasher
-        .bytes(namespace.workspace_root.as_os_str().as_encoded_bytes())
-        .text(session);
-    let name = hasher.finish_hex();
+    let mut identity = namespace
+        .workspace_root
+        .as_os_str()
+        .as_encoded_bytes()
+        .to_vec();
+    identity.push(0);
+    identity.extend_from_slice(session.as_bytes());
+    let name = derive(Domain::WriterLease, &identity).to_hex();
     let path = directory.join(format!("{name}.lock"));
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
