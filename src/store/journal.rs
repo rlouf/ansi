@@ -15,10 +15,12 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use self::catalog::prune_store;
-pub(crate) use self::catalog::{
-    delete_session, inspect_session, list_sessions, rebuild_store, rename_session, resolve_session,
-    short_session_id, validate_session_name, verify_store,
+#[cfg(feature = "terminal")]
+pub(crate) use self::catalog::inspect_session;
+pub(crate) use self::catalog::resolve_session;
+pub use self::catalog::{
+    delete_session, list_sessions, prune_store, rebuild_store, rename_session, short_session_id,
+    validate_session_name, verify_store,
 };
 
 use std::collections::BTreeMap;
@@ -50,29 +52,43 @@ use crate::transcript::{
     SessionError, SessionInput, SessionTranscript, TranscriptEntry, TranscriptEventId,
 };
 
+/// Counts what one verification checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StoreVerificationReport {
-    pub(crate) objects: usize,
-    pub(crate) derivations: usize,
-    pub(crate) refs: usize,
-    pub(crate) index_entries: usize,
-    pub(crate) workspaces: usize,
-    pub(crate) sessions: usize,
+pub struct StoreVerificationReport {
+    /// Objects whose hashes and links were checked.
+    pub objects: usize,
+    /// Derivations whose inputs and outputs resolve.
+    pub derivations: usize,
+    /// Refs that point at existing objects.
+    pub refs: usize,
+    /// Event index rows that match their objects.
+    pub index_entries: usize,
+    /// Workspaces whose lineages replayed.
+    pub workspaces: usize,
+    /// Sessions whose projections replayed.
+    pub sessions: usize,
 }
 
+/// Counts what one index rebuild recomputed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StoreRebuildReport {
-    pub(crate) workspaces: usize,
-    pub(crate) index_entries: usize,
+pub struct StoreRebuildReport {
+    /// Workspaces whose indexes were rebuilt.
+    pub workspaces: usize,
+    /// Event index rows written.
+    pub index_entries: usize,
 }
 
 /// Counts what one prune removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StorePruneReport {
-    pub(crate) workspaces: usize,
-    pub(crate) index_entries: usize,
-    pub(crate) objects: usize,
-    pub(crate) derivations: usize,
+pub struct StorePruneReport {
+    /// Workspaces whose indexes were pruned.
+    pub workspaces: usize,
+    /// Event index rows dropped.
+    pub index_entries: usize,
+    /// Objects deleted.
+    pub objects: usize,
+    /// Derivations deleted.
+    pub derivations: usize,
 }
 
 pub(crate) struct ContentSessionStore {
@@ -117,17 +133,26 @@ impl MetadataView {
     }
 }
 
+/// Describes one stored session for listings and selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SessionSummary {
-    pub(crate) id: String,
-    pub(crate) name: Option<String>,
-    pub(crate) preview: Option<String>,
-    pub(crate) updated_at_millis: Option<i64>,
-    pub(crate) last_event: Option<usize>,
-    pub(crate) created_at_millis: Option<i64>,
-    pub(crate) checkpoint_count: usize,
+pub struct SessionSummary {
+    /// Stores the stable session identifier.
+    pub id: String,
+    /// Stores the workspace-local name, if assigned.
+    pub name: Option<String>,
+    /// Stores the first submitted prompt, if any.
+    pub preview: Option<String>,
+    /// Stores the last update as Unix milliseconds.
+    pub updated_at_millis: Option<i64>,
+    /// Stores the last transcript event number.
+    pub last_event: Option<usize>,
+    /// Stores the creation time as Unix milliseconds.
+    pub created_at_millis: Option<i64>,
+    /// Stores the number of recovery checkpoints still pending.
+    pub checkpoint_count: usize,
 }
 
+#[cfg(feature = "terminal")]
 pub(crate) struct SessionSnapshot {
     pub(crate) summary: SessionSummary,
     pub(crate) log: SessionTranscript,
@@ -135,6 +160,7 @@ pub(crate) struct SessionSnapshot {
     store: ContentSessionStore,
 }
 
+#[cfg(feature = "terminal")]
 impl SessionSnapshot {
     pub(crate) fn entry_events(
         &self,
@@ -144,11 +170,15 @@ impl SessionSnapshot {
     }
 }
 
+/// Reports what deleting a session changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SessionDeletion {
-    pub(crate) id: String,
-    pub(crate) name: Option<String>,
-    pub(crate) last_event: Option<usize>,
+pub struct SessionDeletion {
+    /// Stores id.
+    pub id: String,
+    /// Stores name.
+    pub name: Option<String>,
+    /// Stores last event.
+    pub last_event: Option<usize>,
 }
 
 pub(crate) struct RecoveredSessionWrite {

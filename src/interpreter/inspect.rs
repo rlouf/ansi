@@ -47,7 +47,10 @@ where
         history
     }
 
-    pub(crate) fn last_turn(&self) -> Option<u64> {
+    /// Returns the number of the most recent numbered turn.
+    #[must_use]
+    #[cfg(feature = "terminal")]
+    pub fn last_turn(&self) -> Option<u64> {
         let mut last = None;
         for entry in self.transcript.active_events() {
             if let Some(turn) = entry.turn {

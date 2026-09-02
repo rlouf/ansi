@@ -77,6 +77,11 @@ impl ProviderState {
 
 impl ToolCall {
     /// Creates a tool call while preserving the provider's argument document.
+    ///
+    /// The id must be unique across the whole conversation, not only within
+    /// one message: the journal keys accepted calls by id, and a repeated id
+    /// is rejected as a protocol violation. Real providers guarantee this;
+    /// scripted models must too.
     #[must_use]
     pub fn new(
         id: impl Into<String>,

@@ -1,13 +1,15 @@
 use ansi::interpreter::ActionSummary;
 use std::path::PathBuf;
 
-use ansi::interpreter::InterpreterCommand;
+use ansi::interpreter::{
+    InterpreterCommand, InterpreterInspection, InterpreterRequest, RecordedOutput, TurnInspection,
+};
 use ansi::runtime::agent::UserShellInvocation;
 use ansi::ui::line::{
     ActivityKind, CommandOutcome, CommandResult, InterpreterActivity, InterpreterEvent,
-    InterruptContext, MagicCommand, MagicCommandName, OutputStyle, ReplEvent, ReplInput,
-    ReplRenderer, ShellInput, interrupt_event, magic_command_completions, magic_command_help,
-    parse_event, parse_input,
+    InterruptContext, LineAction, MagicCommand, MagicCommandName, OutputStyle, ReplEvent,
+    ReplInput, ReplRenderer, ShellInput, interrupt_event, magic_command_completions,
+    magic_command_help, parse_event, parse_input, render_inspection,
 };
 use unicode_width::UnicodeWidthStr as _;
 
@@ -115,6 +117,49 @@ fn unknown_slash_and_percent_prefixed_input_remains_model_text() {
             Some(ReplInput::Text(input.to_owned()))
         );
     }
+}
+
+#[test]
+fn lone_unknown_slash_word_is_flagged_before_being_sent() {
+    assert_eq!(
+        parse_input("/nosuch").unwrap(),
+        Some(ReplInput::UnknownCommand("/nosuch".into()))
+    );
+    assert_eq!(
+        parse_input("/nosuch ").unwrap(),
+        Some(ReplInput::UnknownCommand("/nosuch ".into()))
+    );
+    assert_eq!(
+        ReplInput::UnknownCommand("/nosuch".into()).into_action(),
+        LineAction::NoticeAndSubmit {
+            notice: "unknown command /nosuch sent as prompt; /help lists commands".into(),
+            request: InterpreterRequest::Text("/nosuch".into()),
+        }
+    );
+}
+
+#[test]
+fn replayed_turn_joins_streamed_deltas() {
+    let turn = TurnInspection {
+        turn: 1,
+        input: "Inspect".into(),
+        output: vec![
+            RecordedOutput::ActionStarted(ActionSummary::Read {
+                path: "README.md".into(),
+            }),
+            RecordedOutput::AssistantDelta("The workspace has ".into()),
+            RecordedOutput::AssistantDelta("main.rs and README.md.\n".into()),
+            RecordedOutput::AssistantDelta("Done.".into()),
+            RecordedOutput::Status("✓ 1 step".into()),
+        ],
+    };
+
+    let rendered = render_inspection(&InterpreterInspection::Turn(Box::new(turn)));
+
+    assert_eq!(
+        rendered,
+        "1 │ Inspect\nreading README.md\nThe workspace has main.rs and README.md.\nDone.\n✓ 1 step"
+    );
 }
 
 #[test]

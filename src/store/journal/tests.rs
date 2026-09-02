@@ -235,7 +235,7 @@ fn listing_an_older_store_reports_the_version_without_creating_tables() {
             .unwrap_err(),
     ] {
         let message = error.to_string();
-        assert!(message.contains("version 6; expected 7"), "{message}");
+        assert!(message.contains("version 6; expected 8"), "{message}");
         assert!(message.contains("--session-store"), "{message}");
     }
     let connection = rusqlite::Connection::open(&path).unwrap();
@@ -257,7 +257,7 @@ fn header_version_alone_rejects_a_foreign_store() {
     drop(connection);
 
     let error = list_sessions(&path, &workspace).unwrap_err();
-    assert!(error.to_string().contains("version 3; expected 7"));
+    assert!(error.to_string().contains("version 3; expected 8"));
 }
 
 #[test]
@@ -689,7 +689,7 @@ fn verification_rejects_event_manifest_links_that_disagree_with_the_payload() {
 }
 
 #[test]
-fn verification_rejects_duplicate_runtime_turns_in_one_transcript_event() {
+fn verification_accepts_several_model_steps_in_one_turn() {
     let (_root, path, workspace) = scratch();
     let (mut store, mut log) = ContentSessionStore::open(&path, &workspace).unwrap();
     log.append(
@@ -706,8 +706,49 @@ fn verification_rejects_duplicate_runtime_turns_in_one_transcript_event() {
     persist_transcript(&mut store, &mut log);
     drop(store);
 
+    verify_store(&path).expect("a tool loop of several steps is one turn");
+}
+
+#[test]
+fn verification_rejects_a_step_that_skips_ahead() {
+    let (_root, path, workspace) = scratch();
+    let (mut store, mut log) = ContentSessionStore::open(&path, &workspace).unwrap();
+    log.append(
+        SessionInput::Text("one".to_owned()),
+        Vec::new(),
+        vec![
+            user_message("one"),
+            SessionEvent::StateChanged(AgentState::Running),
+            SessionEvent::StepStarted(1),
+            SessionEvent::StepStarted(3),
+        ],
+        Some(1),
+    );
+    persist_transcript(&mut store, &mut log);
+    drop(store);
+
     let error = verify_store(&path).unwrap_err();
-    assert!(error.to_string().contains("runtime journal"));
+    assert!(
+        error.to_string().contains("does not follow step"),
+        "{error}"
+    );
+}
+
+#[test]
+fn verification_rejects_steps_in_unnumbered_entries() {
+    let (_root, path, workspace) = scratch();
+    let (mut store, mut log) = ContentSessionStore::open(&path, &workspace).unwrap();
+    log.append(
+        SessionInput::Diff,
+        Vec::new(),
+        vec![SessionEvent::StepStarted(1)],
+        None,
+    );
+    persist_transcript(&mut store, &mut log);
+    drop(store);
+
+    let error = verify_store(&path).unwrap_err();
+    assert!(error.to_string().contains("unnumbered"), "{error}");
 }
 
 #[test]

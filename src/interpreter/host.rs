@@ -101,7 +101,28 @@ pub trait InterpreterHost {
     -> Result<bool, HostError>;
 }
 
-pub(crate) struct DetachedHost;
+/// Refuses every terminal attachment, for interpreters that run without a user.
+///
+/// [`Interpreter::new`] installs this host, so headless use needs no host at
+/// all: `!` shells and attached diffs are refused with an explanatory error,
+/// `/diff` falls back to a captured `git diff`, and inspections are emitted as
+/// events.
+///
+/// # Examples
+///
+/// ```
+/// use std::path::Path;
+///
+/// use ansi::interpreter::{DetachedHost, InterpreterHost};
+///
+/// let mut host = DetachedHost;
+/// assert!(!host.can_show_workspace_diff());
+/// assert!(host.show_workspace_diff(Path::new(".")).is_err());
+/// ```
+///
+/// [`Interpreter::new`]: super::Interpreter::new
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DetachedHost;
 
 impl InterpreterHost for DetachedHost {
     fn shell_program(&self) -> PathBuf {

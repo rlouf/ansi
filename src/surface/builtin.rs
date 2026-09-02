@@ -18,7 +18,7 @@ pub fn claude_definitions() -> Vec<ModelToolDefinition> {
     vec![
         definition(
             "Read",
-            "Read a UTF-8 file with line numbers. Read a file before overwriting or editing it.",
+            "Read a UTF-8 file with line numbers. Read a file before overwriting or editing it. Example: {\"file_path\": \"src/main.rs\"}.",
             serde_json::json!({
                 "type": "object", "properties": {
                     "file_path": {"type": "string"}, "offset": {"type": "integer", "minimum": 1},
@@ -28,7 +28,7 @@ pub fn claude_definitions() -> Vec<ModelToolDefinition> {
         ),
         definition(
             "Write",
-            "Create a file or overwrite a file previously read in this conversation.",
+            "Create a file or overwrite a file previously read in this conversation. Example: {\"file_path\": \"notes.md\", \"content\": \"# Notes\\n\"}.",
             serde_json::json!({
                 "type": "object", "properties": {"file_path": {"type": "string"}, "content": {"type": "string"}},
                 "required": ["file_path", "content"], "additionalProperties": false
@@ -36,7 +36,7 @@ pub fn claude_definitions() -> Vec<ModelToolDefinition> {
         ),
         definition(
             "Edit",
-            "Replace an exact string in a file previously read. The search must be unique unless replace_all is true.",
+            "Replace an exact string in a file previously read. old_string must occur exactly once unless replace_all is true; include enough surrounding lines to make it unique. Example: {\"file_path\": \"src/main.rs\", \"old_string\": \"let x = 1;\", \"new_string\": \"let x = 2;\"}.",
             serde_json::json!({
                 "type": "object", "properties": {
                     "file_path": {"type": "string"}, "old_string": {"type": "string", "minLength": 1},
@@ -46,7 +46,7 @@ pub fn claude_definitions() -> Vec<ModelToolDefinition> {
         ),
         definition(
             "Glob",
-            "Find files by glob pattern, returning at most 100 paths.",
+            "Find files by glob pattern, returning at most 100 paths. Example: {\"pattern\": \"src/**/*.rs\"}.",
             serde_json::json!({
                 "type": "object", "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}},
                 "required": ["pattern"], "additionalProperties": false
@@ -54,7 +54,7 @@ pub fn claude_definitions() -> Vec<ModelToolDefinition> {
         ),
         definition(
             "Grep",
-            "Find regular-expression matches in UTF-8 files.",
+            "Find regular-expression matches in UTF-8 files. Example: {\"pattern\": \"fn main\", \"glob\": \"*.rs\"}.",
             serde_json::json!({
                 "type": "object", "properties": {
                     "pattern": {"type": "string"}, "path": {"type": "string"}, "glob": {"type": "string"},
@@ -90,7 +90,7 @@ pub fn pi_definitions() -> Vec<ModelToolDefinition> {
     vec![
         definition(
             "read",
-            "Read a UTF-8 file with line numbers.",
+            "Read a UTF-8 file with line numbers. Read a file before editing or overwriting it. Example: {\"path\": \"src/main.rs\"}.",
             serde_json::json!({
                 "type": "object", "properties": {
                     "path": {"type": "string"}, "offset": {"type": "integer", "minimum": 1},
@@ -100,7 +100,7 @@ pub fn pi_definitions() -> Vec<ModelToolDefinition> {
         ),
         definition(
             "bash",
-            "Execute a Bash command in the workspace.",
+            "Execute a Bash command in the workspace with bounded output. Example: {\"command\": \"cargo test\"}.",
             serde_json::json!({
                 "type": "object", "properties": {
                     "command": {"type": "string", "minLength": 1},
@@ -110,7 +110,7 @@ pub fn pi_definitions() -> Vec<ModelToolDefinition> {
         ),
         definition(
             "edit",
-            "Edit one file with one or more exact replacements.",
+            "Edit one file with one or more exact replacements applied atomically. Each oldText must occur exactly once; include surrounding lines to disambiguate. Example: {\"path\": \"src/main.rs\", \"edits\": [{\"oldText\": \"let x = 1;\", \"newText\": \"let x = 2;\"}]}.",
             serde_json::json!({
                 "type": "object", "properties": {
                     "path": {"type": "string"},
@@ -124,7 +124,7 @@ pub fn pi_definitions() -> Vec<ModelToolDefinition> {
         ),
         definition(
             "write",
-            "Create a file or overwrite a file previously read.",
+            "Create a file or overwrite a file previously read. Example: {\"path\": \"notes.md\", \"content\": \"# Notes\\n\"}.",
             serde_json::json!({
                 "type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
                 "required": ["path", "content"], "additionalProperties": false

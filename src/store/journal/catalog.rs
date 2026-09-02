@@ -25,10 +25,11 @@ use super::schema::{
     ROOT_SETTING_SUFFIX, RUNTIME_CHECKPOINT, RuntimeCheckpointManifest, SessionMetadata,
     SessionNamespace, SessionRootManifest, SessionWriterLeaseManifest, WRITER_LEASE,
 };
+#[cfg(feature = "terminal")]
+use super::{ContentSessionStore, SessionLoad, SessionSelection, SessionSnapshot};
 use super::{
-    ContentSessionStore, SessionDeletion, SessionLoad, SessionSelection, SessionSnapshot,
-    SessionSummary, StoreAccess, StorePruneReport, StoreRebuildReport, StoreVerificationReport,
-    load_event_high_water,
+    SessionDeletion, SessionSummary, StoreAccess, StorePruneReport, StoreRebuildReport,
+    StoreVerificationReport, load_event_high_water,
 };
 
 pub(super) struct SessionMetadataCatalog {
@@ -36,7 +37,8 @@ pub(super) struct SessionMetadataCatalog {
     pub(super) heads: BTreeMap<String, ObjectId>,
 }
 
-pub(crate) fn list_sessions(
+/// Lists the sessions recorded for one workspace, most recently updated first.
+pub fn list_sessions(
     path: &Path,
     workspace_root: &Path,
 ) -> Result<Vec<SessionSummary>, SessionError> {
@@ -62,6 +64,7 @@ pub(crate) fn list_sessions(
     build_session_summaries(&snapshot, &namespace, &root, &heads, &metadata)
 }
 
+#[cfg(feature = "terminal")]
 pub(crate) fn inspect_session(
     path: &Path,
     workspace_root: &Path,
@@ -160,7 +163,8 @@ fn load_workspaces(store: &ContentStore) -> Result<Vec<PathBuf>, SessionError> {
     Ok(workspaces)
 }
 
-pub(crate) fn verify_store(path: &Path) -> Result<StoreVerificationReport, SessionError> {
+/// Checks every hash, link, derivation, index, and session projection in a store.
+pub fn verify_store(path: &Path) -> Result<StoreVerificationReport, SessionError> {
     let store = open_existing(path, StoreAccess::ReadOnly)?;
     let snapshot = store.snapshot().map_err(session_store_error)?;
     let content = snapshot.verify().map_err(session_store_error)?;
@@ -214,7 +218,8 @@ fn verify_workspace(
     Ok(heads.len())
 }
 
-pub(crate) fn rebuild_store(path: &Path) -> Result<StoreRebuildReport, SessionError> {
+/// Recomputes the disposable event indexes from the canonical session graphs.
+pub fn rebuild_store(path: &Path) -> Result<StoreRebuildReport, SessionError> {
     let mut store = open_existing(path, StoreAccess::ReadWrite)?;
     let rebuilt = {
         let snapshot = store.snapshot().map_err(session_store_error)?;
@@ -239,9 +244,9 @@ pub(crate) fn rebuild_store(path: &Path) -> Result<StoreRebuildReport, SessionEr
 /// then objects and derivations nothing references, then file slack.
 ///
 /// Roots are refs, workspace root settings, and the surviving index rows;
-/// [`ContentStore::prune`] recomputes them inside its own transaction so a
+/// `ContentStore::prune` recomputes them inside its own transaction so a
 /// concurrent append cannot lose objects between marking and sweeping.
-pub(crate) fn prune_store(path: &Path) -> Result<StorePruneReport, SessionError> {
+pub fn prune_store(path: &Path) -> Result<StorePruneReport, SessionError> {
     let mut store = open_existing(path, StoreAccess::ReadWrite)?;
     let rebuilt = {
         let snapshot = store.snapshot().map_err(session_store_error)?;
@@ -471,7 +476,8 @@ fn verify_runtime_checkpoint(
     )
 }
 
-pub(crate) fn rename_session(
+/// Assigns a workspace-local name to a session.
+pub fn rename_session(
     path: &Path,
     workspace_root: &Path,
     session: &str,
@@ -624,7 +630,8 @@ fn reject_in_flight_write(
     Ok(())
 }
 
-pub(crate) fn delete_session(
+/// Removes a session's branch heads and metadata; its objects stay until a prune.
+pub fn delete_session(
     path: &Path,
     workspace_root: &Path,
     session: &str,
@@ -682,7 +689,8 @@ pub(crate) fn delete_session(
     })
 }
 
-pub(crate) fn validate_session_name(name: &str) -> Result<(), SessionError> {
+/// Checks the rules a session name must satisfy.
+pub fn validate_session_name(name: &str) -> Result<(), SessionError> {
     if name.trim().is_empty() {
         return Err(SessionError::invalid("session name cannot be empty"));
     }
@@ -733,7 +741,8 @@ pub(crate) fn resolve_session<'a>(
     }
 }
 
-pub(crate) fn short_session_id(id: &str) -> String {
+/// Returns the abbreviated form of a session id used in listings.
+pub fn short_session_id(id: &str) -> String {
     let id = id.strip_prefix("session-").unwrap_or(id);
     let mut short = String::new();
     let mut count = 0_usize;

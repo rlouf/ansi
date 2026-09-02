@@ -282,7 +282,7 @@ fn harness_can_disable_environment_discovery() {
 
     assert_eq!(
         bash.description(),
-        "Execute a Bash command in the workspace."
+        "Execute a Bash command in the workspace with bounded output. Example: {\"command\": \"cargo test\"}."
     );
 }
 

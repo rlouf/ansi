@@ -19,7 +19,7 @@ use super::store::StoreArgs;
     version,
     about = "A terminal coding agent for interactive and one-shot work",
     long_about = "ANSI is a terminal coding agent for interactive and one-shot work.\n\nRun it without a prompt to start an interactive session, or provide a prompt for one submission. Administrative commands inspect sessions, skills, and the durable store without starting the agent.",
-    after_long_help = "Examples:\n  ansi\n  ansi 'Explain this repository'\n  ansi --continue\n  ansi sessions list\n  ansi skills list\n\nRun `ansi <COMMAND> --help` for command-specific workflows.",
+    after_long_help = "Examples:\n  ansi\n  ansi 'Explain this repository'\n  ansi --continue\n  ansi sessions list\n  ansi skills list\n\nEnvironment:\n  PARALLEL_API_KEY  Enables the search_web and fetch_url tools; without it they return a configuration error\n  XDG_STATE_HOME    Holds interactive input history at $XDG_STATE_HOME/ansi/history [default: ~/.local/state]\n\nRun `ansi <COMMAND> --help` for command-specific workflows.",
     override_usage = "ansi [OPTIONS]\n       ansi [OPTIONS] 'PROMPT'\n       ansi <COMMAND> [OPTIONS]",
     subcommand_precedence_over_arg = true
 )]

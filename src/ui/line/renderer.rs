@@ -113,6 +113,14 @@ impl<W: Write> ReplRenderer<W> {
     /// Returns an I/O error if the underlying writer fails.
     pub fn render(&mut self, output: &InterpreterEvent) -> io::Result<()> {
         let durable = match output {
+            InterpreterEvent::TurnStarted { turn: _, input: _ }
+            | InterpreterEvent::ActionFinished(_)
+            | InterpreterEvent::TurnFinished {
+                turn: _,
+                outcome: _,
+                steps: _,
+                elapsed_millis: _,
+            } => return Ok(()),
             InterpreterEvent::Activity(activity) => return self.render_activity(*activity),
             InterpreterEvent::ActivityFinished(activity) => return self.finish_activity(*activity),
             InterpreterEvent::AssistantDelta(text) => DurableOutput::Delta(text),

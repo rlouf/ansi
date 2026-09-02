@@ -125,7 +125,7 @@ pub(crate) fn post_json(
     let response = request
         .send_json(payload)
         .map_err(|error| ModelError::Transport {
-            message: error.to_string(),
+            message: format!("{endpoint}: {error}"),
         })?;
     let (parts, mut body) = response.into_parts();
     let status = parts.status.as_u16();

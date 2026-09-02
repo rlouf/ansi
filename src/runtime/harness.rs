@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::capability::CancellationToken;
+#[cfg(feature = "http")]
 use crate::capability::parallel::ParallelProvider;
 use crate::capability::{
     Capability, CapabilityErrorCode, CapabilityExecutor, CapabilityOutcome, CapabilityProvider,
@@ -129,7 +130,7 @@ impl fmt::Display for HarnessError {
             Self::NoProfiles => formatter.write_str("ansi has no model profiles"),
             Self::ProfileRequired { available } => write!(
                 formatter,
-                "--profile is required; compiled profiles are {}",
+                "no default profile; select one of {} with SessionOptions::profile or register a default",
                 available.join(", ")
             ),
             Self::UnknownProfile {
@@ -354,7 +355,7 @@ impl HarnessBuilder {
         self
     }
 
-    /// Registers a profile and selects it when the CLI omits `--profile`.
+    /// Registers a profile and makes it the default for sessions that select none.
     #[must_use]
     pub fn default_profile(mut self, profile: ModelProfile) -> Self {
         self.default_profile = Some(profile.identity().as_str().to_owned());
@@ -480,6 +481,20 @@ impl HarnessBuilder {
     }
 }
 
+/// Adds the packaged web tools to a profile when the HTTP stack is compiled in.
+fn packaged_profile(profile: ModelProfile) -> ModelProfile {
+    #[cfg(feature = "http")]
+    {
+        profile
+            .bind(crate::surface::profile::web::search())
+            .bind(crate::surface::profile::web::fetch())
+    }
+    #[cfg(not(feature = "http"))]
+    {
+        profile
+    }
+}
+
 fn register_contract(
     contract: &ToolContract,
     registered: &mut BTreeSet<ToolId>,
@@ -538,24 +553,13 @@ impl HarnessBuilder {
     /// Starts from the packaged runtime so callers can adjust it before building.
     #[must_use]
     pub fn builtin() -> Self {
-        Harness::builder()
-            .world(FilesystemProvider)
-            .provider(ParallelProvider::from_environment())
-            .default_profile(
-                ModelProfile::pi()
-                    .bind(crate::surface::profile::web::search())
-                    .bind(crate::surface::profile::web::fetch()),
-            )
-            .profile(
-                ModelProfile::claude_code()
-                    .bind(crate::surface::profile::web::search())
-                    .bind(crate::surface::profile::web::fetch()),
-            )
-            .profile(
-                ModelProfile::shell_command()
-                    .bind(crate::surface::profile::web::search())
-                    .bind(crate::surface::profile::web::fetch()),
-            )
+        let builder = Harness::builder().world(FilesystemProvider);
+        #[cfg(feature = "http")]
+        let builder = builder.provider(ParallelProvider::from_environment());
+        builder
+            .default_profile(packaged_profile(ModelProfile::pi()))
+            .profile(packaged_profile(ModelProfile::claude_code()))
+            .profile(packaged_profile(ModelProfile::shell_command()))
     }
 }
 
@@ -565,12 +569,13 @@ impl Harness {
         self.profiles.keys().map(String::as_str)
     }
 
-    /// Returns the profile selected when `--profile` is omitted, if configured.
+    /// Returns the profile used by sessions that select none, if configured.
     #[must_use]
     pub fn default_profile(&self) -> Option<&str> {
         self.default_profile.as_deref()
     }
 
+    #[cfg(feature = "terminal")]
     pub(crate) fn profile_selectors(&self) -> impl Iterator<Item = &str> {
         self.profiles.keys().map(String::as_str)
     }

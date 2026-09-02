@@ -97,8 +97,16 @@ fn durable_output(output: &[InterpreterEvent]) -> Vec<InterpreterEvent> {
     let mut durable = Vec::new();
     for event in output {
         match event {
-            InterpreterEvent::Activity(_activity)
-            | InterpreterEvent::ActivityFinished(_activity) => {}
+            InterpreterEvent::Activity(_)
+            | InterpreterEvent::ActivityFinished(_)
+            | InterpreterEvent::TurnStarted { turn: _, input: _ }
+            | InterpreterEvent::ActionFinished(_)
+            | InterpreterEvent::TurnFinished {
+                turn: _,
+                outcome: _,
+                steps: _,
+                elapsed_millis: _,
+            } => {}
             InterpreterEvent::AssistantText(_)
             | InterpreterEvent::AssistantDelta(_)
             | InterpreterEvent::ShellCommand(_)
@@ -1778,7 +1786,7 @@ fn sqlite_session_store_rejects_the_previous_format() {
     assert!(
         error
             .to_string()
-            .contains("unsupported SQLite session-store version 4; expected 7")
+            .contains("unsupported SQLite session-store version 4; expected 8")
     );
 }
 
@@ -2318,6 +2326,51 @@ fn event_kind_position(kinds: &[String], expected: &str) -> usize {
         }
     }
     panic!("agent journal has no {expected} event");
+}
+
+#[test]
+fn store_verify_accepts_turns_with_several_model_steps() {
+    let root = TempDir::new().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let store = root.path().join("state/sessions.sqlite");
+    let model = ScriptedModel::from_messages(vec![
+        AssistantMessage::new(
+            "",
+            vec![ToolCall::new(
+                "call_1",
+                "bash",
+                serde_json::json!({"command": "true"}).to_string(),
+            )],
+        ),
+        AssistantMessage::text("done"),
+        AssistantMessage::text("still fine"),
+    ]);
+    let initial = agent(&workspace, model);
+    let mut backend = Interpreter::new(initial, StepBudget::Unlimited)
+        .with_session_store(&store)
+        .unwrap();
+    backend
+        .submit(
+            InterpreterRequest::Text("run it".to_owned()),
+            &mut |_event| {},
+        )
+        .unwrap();
+    backend
+        .submit(
+            InterpreterRequest::Shell(ShellInput::Captured("true".to_owned())),
+            &mut |_event| {},
+        )
+        .unwrap();
+    backend
+        .submit(
+            InterpreterRequest::Text("again".to_owned()),
+            &mut |_event| {},
+        )
+        .unwrap();
+    drop(backend);
+
+    assert_store_command(&workspace, &store, "verify");
 }
 
 fn assert_store_command(workspace: &std::path::Path, store: &std::path::Path, command: &str) {

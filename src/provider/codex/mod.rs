@@ -377,8 +377,10 @@ fn auth_error(error: CodexAuthError) -> ModelError {
         | CodexAuthError::InvalidLogin {
             path: _,
             message: _,
-        }
-        | CodexAuthError::Refresh { message: _ } => ModelError::Transport {
+        } => ModelError::Configuration {
+            message: error.to_string(),
+        },
+        CodexAuthError::Refresh { message: _ } => ModelError::Transport {
             message: error.to_string(),
         },
     }
@@ -395,6 +397,7 @@ fn is_unauthorized(error: &ModelError) -> bool {
         | ModelError::ResponseTooLarge { limit: _ }
         | ModelError::MalformedResponse { message: _ }
         | ModelError::InvalidResponse { message: _ }
+        | ModelError::Configuration { message: _ }
         | ModelError::Cancelled => false,
     }
 }

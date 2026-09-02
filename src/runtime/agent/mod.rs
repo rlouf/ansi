@@ -367,6 +367,7 @@ where
             });
         }
         let ambient = self.observe_knowledge()?;
+        sink.emit(CodingAgentEvent::Observation(ambient.clone()));
         let mut knowledge = self.knowledge().clone();
         knowledge.apply(&ambient);
         let (projection, action_domain, schema_mode) = self.project_prompt(&knowledge)?;

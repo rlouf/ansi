@@ -14,42 +14,47 @@ mod terminal;
 
 pub use crate::interpreter::{
     ActivityKind, CommandOutcome, CommandResult, InterpreterActivity, InterpreterEvent, ShellInput,
-    UserShellInvocation,
+    TurnOutcome, UserShellInvocation,
 };
 pub use command::{MagicCommandName, magic_command_completions, magic_command_help};
 pub use host::TerminalHost;
 pub use input::{LineAction, MagicCommand, ParseReplInputError, ReplInput, parse_input};
 pub use inspection::render_inspection;
 pub use renderer::{OutputStyle, ReplRenderer};
-pub use summary::{HumanTurnPresenter, PresentationMode, TurnCompletion};
+pub use summary::{DetailHint, HumanTurnPresenter, PresentationMode};
 pub use terminal::TerminalRepl;
 
-/// Holds the host-controlled session label and next turn number.
+/// Holds the host-controlled header, context branch, and next turn number.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReplSession {
     header: String,
-    session_name: String,
+    context: Option<String>,
     next_turn: u64,
 }
 
 impl ReplSession {
     /// Creates prompt state supplied by the enclosing runtime.
     ///
-    /// The displayed header is `<header> · <session_name>`.
+    /// The header shows the workspace and model alone until the interface
+    /// selects a context branch with [`ReplSession::set_context`]; a branch
+    /// label in the position of a Git branch would mislead outside Git, so
+    /// it appears only once more than one branch exists.
     ///
     /// # Examples
     ///
     /// ```
     /// use ansi::ui::line::ReplSession;
     ///
-    /// let session = ReplSession::new("~/src/harness · codex", "main", 12);
-    /// assert_eq!(session.display_header(), "~/src/harness · codex · main");
+    /// let mut session = ReplSession::new("~/src/harness · codex", 12);
+    /// assert_eq!(session.display_header(), "~/src/harness · codex");
     /// assert_eq!(session.next_turn(), 12);
+    /// session.set_context("fork-1");
+    /// assert_eq!(session.display_header(), "~/src/harness · codex · context fork-1");
     /// ```
-    pub fn new(header: impl Into<String>, session_name: impl Into<String>, next_turn: u64) -> Self {
+    pub fn new(header: impl Into<String>, next_turn: u64) -> Self {
         Self {
             header: header.into(),
-            session_name: session_name.into(),
+            context: None,
             next_turn,
         }
     }
@@ -57,10 +62,10 @@ impl ReplSession {
     /// Returns the complete session header shown above the prompt.
     #[must_use]
     pub fn display_header(&self) -> String {
-        if self.session_name.is_empty() {
+        let Some(context) = &self.context else {
             return self.header.clone();
-        }
-        format!("{} · {}", self.header, self.session_name)
+        };
+        format!("{} · context {context}", self.header)
     }
 
     /// Returns the turn number assigned to the next text or shell submission.
@@ -74,9 +79,9 @@ impl ReplSession {
         self.next_turn = next_turn;
     }
 
-    /// Updates the current session name after a host-side switch or fork.
-    pub fn set_session_name(&mut self, session_name: impl Into<String>) {
-        self.session_name = session_name.into();
+    /// Labels the header with the context branch after a fork or switch.
+    pub fn set_context(&mut self, context: impl Into<String>) {
+        self.context = Some(context.into());
     }
 }
 

@@ -8,9 +8,10 @@ repos:
         pass_filenames: false
       - id: cargo-test
         name: cargo test
-        entry: cargo test
+        entry: cargo test --all-targets
         language: system
         pass_filenames: false
+        stages: [pre-push]
       - id: cargo-clippy
         name: cargo clippy
         entry: cargo clippy --all-targets --all-features -- -D warnings

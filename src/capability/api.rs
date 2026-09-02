@@ -221,7 +221,10 @@ impl SessionContext {
         root: impl AsRef<Path>,
         enabled: bool,
     ) -> Result<Self, ProviderSetupError> {
-        let workspace_root = fs::canonicalize(root).map_err(ProviderSetupError::from)?;
+        let root = root.as_ref();
+        let workspace_root = fs::canonicalize(root).map_err(|error| {
+            ProviderSetupError::new(format!("workspace {} is unusable: {error}", root.display()))
+        })?;
         if !fs::metadata(&workspace_root)
             .map_err(ProviderSetupError::from)?
             .is_dir()

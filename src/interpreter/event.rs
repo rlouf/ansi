@@ -107,9 +107,32 @@ pub struct InterpreterActivity {
     pub elapsed_millis: u64,
 }
 
+/// Says how one numbered turn ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    /// The interpreter finished the request.
+    Succeeded,
+    /// The interpreter returned an error.
+    Failed,
+    /// The user cancelled the request.
+    Cancelled,
+}
+
 /// Represents structured output emitted by the interpreter.
+///
+/// Durable variants mirror [`RecordedOutput`] and enter the transcript. The
+/// turn and action boundaries are transient, like activity updates: they let
+/// a consumer reconstruct a run without changing what is stored.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum InterpreterEvent {
+    /// Opens one numbered submission with the text the user sent.
+    TurnStarted {
+        /// Stores the one-based turn number.
+        turn: u64,
+        /// Stores the user-facing submitted input.
+        input: String,
+    },
     /// Renders a complete assistant message.
     AssistantText(String),
     /// Appends a streamed fragment of an assistant message.
@@ -118,12 +141,28 @@ pub enum InterpreterEvent {
     ShellCommand(String),
     /// Renders the action the agent started.
     ActionStarted(ActionSummary),
+    /// Reports that the last started non-shell action observed its result.
+    ///
+    /// A rejected or failed action reports [`InterpreterEvent::Error`]
+    /// instead, and a shell command reports [`InterpreterEvent::CommandResult`].
+    ActionFinished(ActionSummary),
     /// Renders one compact completed-command outcome.
     CommandResult(CommandResult),
     /// Updates transient model or action activity without entering history.
     Activity(InterpreterActivity),
     /// Clears one transient activity and exposes its final timing to monitors.
     ActivityFinished(InterpreterActivity),
+    /// Closes one numbered submission with its outcome and cost.
+    TurnFinished {
+        /// Stores the one-based turn number.
+        turn: u64,
+        /// Says how the turn ended.
+        outcome: TurnOutcome,
+        /// Counts the model/tool steps the turn used.
+        steps: usize,
+        /// Stores wall-clock time from submission to completion.
+        elapsed_millis: u64,
+    },
     /// Renders a compact file-edit notification.
     FileEdited(std::path::PathBuf),
     /// Renders a low-emphasis runtime status.

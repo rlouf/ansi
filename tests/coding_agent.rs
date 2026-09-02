@@ -2290,6 +2290,19 @@ fn permanent_model_failures_stop_without_mutating_the_conversation() {
     assert_eq!(failure_events, 1);
 }
 
+/// Everything but the ambient workspace observation, which every step emits
+/// before it decides whether a model request can be made.
+fn attempt_events(events: &[CodingAgentEvent]) -> Vec<&CodingAgentEvent> {
+    let mut attempt_events = Vec::new();
+    for event in events {
+        if let CodingAgentEvent::Observation(_) = event {
+            continue;
+        }
+        attempt_events.push(event);
+    }
+    attempt_events
+}
+
 #[test]
 fn request_preparation_failure_emits_no_attempt_activity_or_checkpoint() {
     let workspace = TempDir::new().unwrap();
@@ -2308,7 +2321,7 @@ fn request_preparation_failure_emits_no_attempt_activity_or_checkpoint() {
         agent.step_with_events(&mut sink),
         Err(CodingAgentError::Model(failure))
     );
-    assert!(sink.events.is_empty());
+    assert!(attempt_events(&sink.events).is_empty());
     assert!(sink.checkpoints.is_empty());
     assert!(agent.model_attempts().is_empty());
     assert!(agent.model_failures().is_empty());
@@ -2329,7 +2342,7 @@ fn rejected_attempt_checkpoint_does_not_mutate_the_local_journal_or_start_dispat
             "attempt checkpoint unavailable".to_owned()
         )))
     );
-    assert!(sink.events.is_empty());
+    assert!(attempt_events(&sink.events).is_empty());
     assert!(agent.model_attempts().is_empty());
     assert!(agent.model().requests.is_empty());
 }

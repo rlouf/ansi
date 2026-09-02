@@ -46,6 +46,22 @@ jobs:
       - name: Run doctests
         run: cargo +stable test --doc --locked
 
+  features:
+    name: Feature subsets
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Check the headless library
+        run: cargo +stable check --lib --no-default-features --locked
+      - name: Check the library with only the HTTP adapters
+        run: cargo +stable check --lib --no-default-features --features http --locked
+
   msrv:
     name: Minimum Rust version
     runs-on: ubuntu-latest

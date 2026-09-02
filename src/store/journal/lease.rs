@@ -693,6 +693,7 @@ impl ContentSessionStore {
         Ok(())
     }
 
+    #[cfg(feature = "terminal")]
     /// Returns the checkpointed event tail of a session, if a write left one.
     pub(crate) fn checkpoints(&self, session: &str) -> Result<Vec<SessionEvent>, SessionError> {
         let prefix = self.namespace.session_checkpoint_prefix(session);

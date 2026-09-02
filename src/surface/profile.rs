@@ -5,7 +5,6 @@ use std::path::Path;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::capability::ToolId;
-use crate::capability::parallel::{WEB_FETCH, WEB_SEARCH, fetch_contract, search_contract};
 use crate::provider::model::ModelToolDefinition;
 use crate::surface::builtin::{claude_definitions, pi_definitions};
 use crate::surface::presentation::{
@@ -249,9 +248,11 @@ pub mod shell {
     }
 }
 
+#[cfg(feature = "http")]
 /// Packaged web-tool presentation bindings.
 pub mod web {
     use super::*;
+    use crate::capability::parallel::{WEB_FETCH, WEB_SEARCH, fetch_contract, search_contract};
 
     /// Presents canonical web search as `search_web`.
     pub fn search() -> StructuredTool {

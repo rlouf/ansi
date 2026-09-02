@@ -33,7 +33,11 @@ impl fmt::Display for FileId {
 }
 
 /// Model-selectable reference to a file known by the runtime.
+///
+/// Serializes as the bare identity so it can key JSON maps such as the
+/// action domain; the struct exists only to keep the type distinct.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct FileRef {
     id: FileId,
 }

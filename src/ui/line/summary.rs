@@ -9,6 +9,7 @@ use std::time::Instant;
 use super::renderer::format_duration;
 use super::{
     ActivityKind, CommandOutcome, InterpreterActivity, InterpreterEvent, OutputStyle, ReplRenderer,
+    TurnOutcome,
 };
 
 const MAX_TRANSIENT_ACTIVITY_ROWS: usize = 5;
@@ -22,15 +23,34 @@ pub enum PresentationMode {
     Detailed,
 }
 
-/// Reports how a submission ended so the summary can say so.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TurnCompletion {
-    /// The interpreter finished the request.
-    Succeeded,
-    /// The interpreter returned an error.
-    Failed,
-    /// The user cancelled the request.
-    Cancelled,
+/// Says where the closing summary sends the user for the full trace.
+///
+/// The right pointer depends on how the interface was launched: `/show` only
+/// exists inside the REPL, a one-shot run against a stored session can be
+/// replayed with `ansi sessions show`, and an ephemeral run keeps nothing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DetailHint {
+    /// Names the `/show TURN` command available at the interactive prompt.
+    ReplShow,
+    /// Names `ansi sessions show SESSION --turn TURN` for a stored session.
+    SessionsShow {
+        /// Stores the shell-quoted session name or short identifier.
+        session: String,
+    },
+    /// Omits the pointer because the turn cannot be replayed afterwards.
+    Omitted,
+}
+
+impl DetailHint {
+    fn rendered(&self, turn: u64) -> Option<String> {
+        match self {
+            Self::ReplShow => Some(format!("/show {turn} for details")),
+            Self::SessionsShow { session } => Some(format!(
+                "ansi sessions show {session} --turn {turn} for details"
+            )),
+            Self::Omitted => None,
+        }
+    }
 }
 
 /// Renders interpreter events for a person, compacting agent turns.
@@ -39,13 +59,13 @@ pub enum TurnCompletion {
 ///
 /// ```
 /// use ansi::ui::line::{
-///     HumanTurnPresenter, InterpreterEvent, OutputStyle, PresentationMode, TurnCompletion,
+///     HumanTurnPresenter, InterpreterEvent, OutputStyle, PresentationMode, TurnOutcome,
 /// };
 ///
 /// let mut presenter = HumanTurnPresenter::new(Vec::new(), 1, OutputStyle::Plain);
 /// presenter.begin_submission(12, PresentationMode::CompactAgentTurn)?;
 /// presenter.render(&InterpreterEvent::AssistantText("Done.".into()))?;
-/// presenter.finish_turn(TurnCompletion::Succeeded)?;
+/// presenter.finish_turn(TurnOutcome::Succeeded)?;
 /// let output = String::from_utf8(presenter.into_inner()?).unwrap();
 /// assert!(output.contains("Done."));
 /// assert!(output.contains("/show 12 for details"));
@@ -55,16 +75,43 @@ pub struct HumanTurnPresenter<W> {
     renderer: ReplRenderer<W>,
     mode: PresentationMode,
     digest: Option<TurnDigest>,
+    hint: DetailHint,
 }
 
 impl<W: Write> HumanTurnPresenter<W> {
-    /// Creates a presenter that starts in detailed mode at `turn`.
+    /// Creates a presenter that starts in detailed mode at `turn` and points
+    /// summaries at `/show`.
     pub fn new(writer: W, turn: u64, style: OutputStyle) -> Self {
         Self {
             renderer: ReplRenderer::new(writer, turn, style),
             mode: PresentationMode::Detailed,
             digest: None,
+            hint: DetailHint::ReplShow,
         }
+    }
+
+    /// Selects where the closing summary sends the user for details.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ansi::ui::line::{
+    ///     DetailHint, HumanTurnPresenter, InterpreterEvent, OutputStyle, PresentationMode,
+    ///     TurnOutcome,
+    /// };
+    ///
+    /// let mut presenter = HumanTurnPresenter::new(Vec::new(), 1, OutputStyle::Plain)
+    ///     .with_detail_hint(DetailHint::Omitted);
+    /// presenter.begin_submission(1, PresentationMode::CompactAgentTurn)?;
+    /// presenter.finish_turn(TurnOutcome::Succeeded)?;
+    /// let output = String::from_utf8(presenter.into_inner()?).unwrap();
+    /// assert!(!output.contains("for details"));
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    #[must_use]
+    pub fn with_detail_hint(mut self, hint: DetailHint) -> Self {
+        self.hint = hint;
+        self
     }
 
     /// Starts rendering one submission under its turn number.
@@ -99,7 +146,7 @@ impl<W: Write> HumanTurnPresenter<W> {
     /// # Errors
     ///
     /// Returns an I/O error if the underlying writer fails.
-    pub fn finish_turn(&mut self, completion: TurnCompletion) -> io::Result<()> {
+    pub fn finish_turn(&mut self, completion: TurnOutcome) -> io::Result<()> {
         match self.mode {
             PresentationMode::Detailed => self.renderer.flush(),
             PresentationMode::CompactAgentTurn => {
@@ -112,7 +159,7 @@ impl<W: Write> HumanTurnPresenter<W> {
                     .elapsed()
                     .as_millis()
                     .min(u128::from(u64::MAX)) as u64;
-                let summary = digest.summary(completion, elapsed_millis);
+                let summary = digest.summary(completion, elapsed_millis, &self.hint);
                 self.renderer.render(&InterpreterEvent::Status(summary))?;
                 self.renderer.flush()
             }
@@ -142,6 +189,14 @@ impl<W: Write> HumanTurnPresenter<W> {
             return self.renderer.render(output);
         };
         match output {
+            InterpreterEvent::TurnStarted { turn: _, input: _ }
+            | InterpreterEvent::ActionFinished(_)
+            | InterpreterEvent::TurnFinished {
+                turn: _,
+                outcome: _,
+                steps: _,
+                elapsed_millis: _,
+            } => Ok(()),
             InterpreterEvent::AssistantText(_text) => {
                 digest.activities.clear();
                 self.renderer.render(output)
@@ -273,7 +328,7 @@ impl TurnDigest {
         }
     }
 
-    fn summary(&self, completion: TurnCompletion, elapsed_millis: u64) -> String {
+    fn summary(&self, completion: TurnOutcome, elapsed_millis: u64, hint: &DetailHint) -> String {
         let mut segments = Vec::new();
         if self.model_steps != 0 {
             segments.push(counted(self.model_steps, "step", "steps"));
@@ -303,11 +358,13 @@ impl TurnDigest {
         }
         segments.push(format_duration(elapsed_millis));
         let marker = match completion {
-            TurnCompletion::Succeeded => "✓ ",
-            TurnCompletion::Failed => "✗ ",
-            TurnCompletion::Cancelled => "○ cancelled after ",
+            TurnOutcome::Succeeded => "✓ ",
+            TurnOutcome::Failed => "✗ ",
+            TurnOutcome::Cancelled => "○ cancelled after ",
         };
-        segments.push(format!("/show {} for details", self.turn));
+        if let Some(hint) = hint.rendered(self.turn) {
+            segments.push(hint);
+        }
         format!("{marker}{}", segments.join(" · "))
     }
 }
@@ -674,7 +731,7 @@ mod tests {
         for event in &events {
             presenter.render(event).unwrap();
         }
-        presenter.finish_turn(TurnCompletion::Succeeded).unwrap();
+        presenter.finish_turn(TurnOutcome::Succeeded).unwrap();
 
         let output = String::from_utf8(presenter.into_inner().unwrap()).unwrap();
         assert!(output.contains("Fixed it."));
@@ -840,7 +897,7 @@ mod tests {
                 CommandOutcome::Failed,
             )))
             .unwrap();
-        presenter.finish_turn(TurnCompletion::Failed).unwrap();
+        presenter.finish_turn(TurnOutcome::Failed).unwrap();
 
         let output = String::from_utf8(presenter.into_inner().unwrap()).unwrap();
         assert!(output.contains("$ cargo test"));
@@ -943,7 +1000,7 @@ mod tests {
                 CommandOutcome::Succeeded,
             )))
             .unwrap();
-        presenter.finish_turn(TurnCompletion::Succeeded).unwrap();
+        presenter.finish_turn(TurnOutcome::Succeeded).unwrap();
 
         let output = String::from_utf8(presenter.into_inner().unwrap()).unwrap();
         assert!(output.contains("$ cargo test"));
@@ -958,8 +1015,39 @@ mod tests {
         digest.model_attempts = 4;
 
         assert_eq!(
-            digest.summary(TurnCompletion::Cancelled, 11_000),
+            digest.summary(TurnOutcome::Cancelled, 11_000, &DetailHint::ReplShow),
             "○ cancelled after 4 steps · 11s · /show 12 for details"
+        );
+    }
+
+    #[test]
+    fn one_shot_summary_names_the_sessions_show_command() {
+        let mut digest = TurnDigest::new(1);
+        digest.model_steps = 3;
+        digest.model_attempts = 3;
+        digest.commands_run = 1;
+
+        assert_eq!(
+            digest.summary(
+                TurnOutcome::Succeeded,
+                19,
+                &DetailHint::SessionsShow {
+                    session: String::from("auth-fix"),
+                },
+            ),
+            "✓ 3 steps · 1 command passed · 19ms · ansi sessions show auth-fix --turn 1 for details"
+        );
+    }
+
+    #[test]
+    fn ephemeral_summary_omits_the_detail_hint() {
+        let mut digest = TurnDigest::new(1);
+        digest.model_steps = 1;
+        digest.model_attempts = 1;
+
+        assert_eq!(
+            digest.summary(TurnOutcome::Succeeded, 19, &DetailHint::Omitted),
+            "✓ 1 step · 19ms"
         );
     }
 }

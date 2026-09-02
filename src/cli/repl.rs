@@ -12,13 +12,12 @@ use clap::Args;
 
 use crate::interpreter::{
     Interpreter, InterpreterError, InterpreterEvent, InterpreterOutcome, InterpreterRequest,
-    StepBudget,
+    StepBudget, TurnOutcome,
 };
 use crate::runtime::harness::{Harness, SessionOptions};
 use crate::store::journal::short_session_id;
 use crate::ui::line::{
-    LineAction, PresentationMode, ReplEvent, ReplSession, TerminalHost, TerminalRepl,
-    TurnCompletion,
+    DetailHint, LineAction, PresentationMode, ReplEvent, ReplSession, TerminalHost, TerminalRepl,
 };
 
 use super::args::{SharedArgs, SkillDiscoveryArgs};
@@ -32,7 +31,8 @@ pub(super) struct CliSessionArgs {
     #[arg(
         value_name = "PROMPT",
         help_heading = "Arguments",
-        help = "Prompt to run; omit for interactive mode"
+        help = "Prompt to run; omit for interactive mode",
+        long_help = "Prompt to run; omit for interactive mode.\n\nA given prompt is sent as is and stdin is never read, so a pipe that stays open cannot block the run. Pass `-` to read the prompt from stdin. Without a prompt, redirected stdin is read in full as one prompt."
     )]
     pub(super) prompt: Option<String>,
     #[command(flatten)]
@@ -152,14 +152,22 @@ pub(super) fn run_session(
     let launch = resolve_launch(args, shared)?;
     let jsonl = launch.jsonl;
     let prompt = launch.prompt.clone();
+    let persistent = launch.session_store.is_some();
     let (mut backend, header, mut notice) = open_interpreter(launch, harness)?;
     let _signal =
         signal_hook::flag::register(signal_hook::consts::SIGINT, backend.cancellation_flag())
             .map_err(|error| CliError::Io {
                 message: format!("could not install cancellation handler: {error}"),
             })?;
-    let mut session = ReplSession::new(header, backend.session_display_name(), backend.next_turn());
-    let mut output = CliOutput::new(session.next_turn(), jsonl);
+    let hint = match (&prompt, persistent) {
+        (None, _persistent) => DetailHint::ReplShow,
+        (Some(_prompt), false) => DetailHint::Omitted,
+        (Some(_prompt), true) => DetailHint::SessionsShow {
+            session: session_query(backend.session_name(), backend.session_display_name()),
+        },
+    };
+    let mut session = ReplSession::new(header, backend.next_turn());
+    let mut output = CliOutput::new(session.next_turn(), jsonl, hint);
     let exit_code = match prompt {
         Some(prompt) => run_one_shot(&mut backend, &mut session, &mut output, prompt, notice)?,
         None => {
@@ -183,6 +191,9 @@ fn resolve_launch(args: CliSessionArgs, shared: SharedArgs) -> Result<SessionLau
     } = args;
     if persistence.ephemeral && shared.session_store.is_some() {
         return Err(usage_error("--ephemeral conflicts with --session-store"));
+    }
+    if let Some(workspace) = &shared.workspace {
+        require_workspace_directory(workspace)?;
     }
     let prompt = one_shot_prompt(prompt)?;
     let (session_store, session_request) = persistence.resolve(shared.session_store)?;
@@ -212,21 +223,61 @@ fn resolve_launch(args: CliSessionArgs, shared: SharedArgs) -> Result<SessionLau
     })
 }
 
+/// Resolves the one-shot prompt from the argument and, only when asked, stdin.
+///
+/// A given prompt never touches stdin: reading a pipe that a caller keeps
+/// open would block forever. Stdin is the prompt only when the argument is
+/// `-` or absent, and then an empty stdin is a usage error rather than an
+/// empty submission.
 fn one_shot_prompt(prompt: Option<String>) -> Result<Option<String>, CliError> {
-    if io::stdin().is_terminal() {
-        return Ok(prompt);
+    match prompt.as_deref() {
+        Some("-") => {}
+        Some(_prompt) => return Ok(prompt),
+        None => {
+            if io::stdin().is_terminal() {
+                return Ok(None);
+            }
+        }
     }
     let mut context = String::new();
     io::stdin().read_to_string(&mut context)?;
-    let Some(instruction) = prompt else {
-        return Ok(Some(context));
-    };
-    if context.is_empty() {
-        return Ok(Some(instruction));
+    if context.trim().is_empty() {
+        return Err(usage_error(match prompt {
+            Some(_dash) => "prompt `-` reads stdin, but stdin is empty",
+            None => "no prompt given and stdin is empty",
+        }));
     }
-    Ok(Some(format!(
-        "{instruction}\n\nInput from stdin:\n{context}"
+    Ok(Some(context))
+}
+
+fn require_workspace_directory(workspace: &std::path::Path) -> Result<(), CliError> {
+    if workspace.is_dir() {
+        return Ok(());
+    }
+    let reason = if workspace.exists() {
+        "is not a directory"
+    } else {
+        "does not exist"
+    };
+    Err(usage_error(format!(
+        "--workspace {} {reason}",
+        workspace.display()
     )))
+}
+
+/// Appends guidance to the one terminal failure a user can act on: reedline
+/// gives up when the cursor-position query goes unanswered, which happens
+/// under pseudo-terminals that are not real terminals.
+fn terminal_input_error(error: io::Error) -> CliError {
+    let message = error.to_string();
+    if !message.contains("cursor position") {
+        return CliError::Io { message };
+    }
+    CliError::Io {
+        message: format!(
+            "{message}; the terminal did not answer a cursor query; run inside a real terminal or use a pipe"
+        ),
+    }
 }
 
 /// Builds the interpreter and attaches it to the selected session.
@@ -327,7 +378,7 @@ fn run_interactive(
 ) -> Result<(), CliError> {
     let mut terminal = TerminalRepl::with_skill_names(&backend.skill_names());
     loop {
-        let event = terminal.read_event(session)?;
+        let event = terminal.read_event(session).map_err(terminal_input_error)?;
         match event {
             ReplEvent::Submitted(submission) => {
                 let turn = submission.turn();
@@ -339,10 +390,14 @@ fn run_interactive(
                             PresentationMode::Detailed,
                         )?;
                         output.render(&InterpreterEvent::Notice(help))?;
-                        output.finish_turn(TurnCompletion::Succeeded)?;
+                        output.finish_turn(TurnOutcome::Succeeded)?;
                         continue;
                     }
                     LineAction::Submit(request) => request,
+                    LineAction::NoticeAndSubmit { notice, request } => {
+                        output.render(&InterpreterEvent::Notice(notice))?;
+                        request
+                    }
                 };
                 let action = submit_interpreter_request(
                     backend,
@@ -353,7 +408,7 @@ fn run_interactive(
                 )?;
                 session.set_next_turn(backend.next_turn());
                 if let Ok(InterpreterOutcome::SessionChanged(_name)) = &action {
-                    session.set_session_name(backend.session_display_name());
+                    session.set_context(backend.session_display_name());
                 }
                 announce_created_session(notice, &action, backend, output);
             }
@@ -399,11 +454,7 @@ fn announce_created_session(
 
 fn render_created_session_guidance(id: &str, display_name: &str) {
     let short_id = short_session_id(id);
-    let query = if display_name == id {
-        shell_words::join([short_id.as_str()])
-    } else {
-        shell_words::join([display_name])
-    };
+    let query = session_query(id, display_name);
     if display_name == id {
         println!("\nSession saved as {short_id}.");
     } else {
@@ -412,4 +463,55 @@ fn render_created_session_guidance(id: &str, display_name: &str) {
     println!(
         "\nNext steps:\n  Resume it:  ansi --resume {query}\n  Inspect it: ansi sessions show {query}"
     );
+}
+
+/// Returns the shell-quoted argument that selects this session on the command line.
+fn session_query(id: &str, display_name: &str) -> String {
+    if display_name == id {
+        let short_id = short_session_id(id);
+        return shell_words::join([short_id.as_str()]);
+    }
+    shell_words::join([display_name])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::{CliError, require_workspace_directory, terminal_input_error};
+
+    #[test]
+    fn cursor_query_failures_explain_the_terminal_requirement() {
+        let error =
+            io::Error::other("The cursor position could not be read within a normal duration");
+
+        let CliError::Io { message } = terminal_input_error(error) else {
+            panic!("terminal failures are I/O errors");
+        };
+
+        assert_eq!(
+            message,
+            "The cursor position could not be read within a normal duration; the terminal did not answer a cursor query; run inside a real terminal or use a pipe"
+        );
+    }
+
+    #[test]
+    fn other_terminal_failures_are_passed_through() {
+        let CliError::Io { message } = terminal_input_error(io::Error::other("broken pipe")) else {
+            panic!("terminal failures are I/O errors");
+        };
+
+        assert_eq!(message, "broken pipe");
+    }
+
+    #[test]
+    fn missing_workspace_is_a_usage_error() {
+        let CliError::Usage { message } =
+            require_workspace_directory(std::path::Path::new("/nope")).unwrap_err()
+        else {
+            panic!("a missing workspace is a usage error");
+        };
+
+        assert_eq!(message, "--workspace /nope does not exist");
+    }
 }

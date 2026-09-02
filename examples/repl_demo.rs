@@ -13,7 +13,7 @@ use ansi::interpreter::{ActionSummary, InterpreterCommand};
 use ansi::ui::line::{
     ActivityKind, CommandOutcome, CommandResult, HumanTurnPresenter, InterpreterActivity,
     InterpreterEvent, MagicCommand, OutputStyle, PresentationMode, ReplEvent, ReplInput,
-    ReplSession, TerminalRepl, TurnCompletion, magic_command_help,
+    ReplSession, TerminalRepl, TurnOutcome, magic_command_help,
 };
 
 type Presenter = HumanTurnPresenter<io::Stdout>;
@@ -25,7 +25,7 @@ struct MockHost;
 impl MockHost {
     fn respond(&mut self, input: ReplInput, output: &mut Presenter) -> io::Result<HostAction> {
         match input {
-            ReplInput::Text(_instruction) => {
+            ReplInput::Text(_instruction) | ReplInput::UnknownCommand(_instruction) => {
                 for event in scripted_agent_turn() {
                     output.render(&event)?;
                     thread::sleep(BEAT);
@@ -165,7 +165,7 @@ enum HostAction {
 fn main() -> io::Result<()> {
     let directory = env::current_dir()?;
     let header = format!("{} · mock", directory.display());
-    let mut session = ReplSession::new(header, "main", 12);
+    let mut session = ReplSession::new(header, 12);
     let mut repl = TerminalRepl::new();
     let output = io::stdout();
     let style = OutputStyle::detect(&output);
@@ -179,12 +179,14 @@ fn main() -> io::Result<()> {
                 let turn = submission.turn();
                 let input = submission.into_input();
                 let mode = match &input {
-                    ReplInput::Text(_instruction) => PresentationMode::CompactAgentTurn,
+                    ReplInput::Text(_) | ReplInput::UnknownCommand(_) => {
+                        PresentationMode::CompactAgentTurn
+                    }
                     ReplInput::Shell(_) | ReplInput::Magic(_) => PresentationMode::Detailed,
                 };
                 output.begin_submission(turn.unwrap_or(session.next_turn()), mode)?;
                 let action = host.respond(input, &mut output)?;
-                output.finish_turn(TurnCompletion::Succeeded)?;
+                output.finish_turn(TurnOutcome::Succeeded)?;
                 if let Some(turn) = turn {
                     session.set_next_turn(turn + 1);
                 }

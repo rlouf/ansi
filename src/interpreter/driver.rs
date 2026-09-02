@@ -6,9 +6,10 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use crate::provider::conversation::ConversationError;
-use crate::provider::model::ConversationModel;
+use crate::provider::model::{ConversationModel, ModelError};
 use crate::runtime::agent::{
     CodingAgent, CodingAgentError, CodingStepOutcome, UserShellInvocation,
 };
@@ -27,10 +28,15 @@ use super::inspect::TranscriptInspector;
 use super::record::{deferred_output, known_paths};
 use super::{
     InterpreterCommand, InterpreterEvent, InterpreterInspection, InterpreterOutcome,
-    InterpreterRequest, ShellInput, SkillInspection,
+    InterpreterRequest, ShellInput, SkillInspection, TurnOutcome,
 };
 
 /// Selects the maximum number of model/tool steps for one user submission.
+///
+/// Reaching a limited budget ends the submission with
+/// [`InterpreterError::StepLimit`]. The turn is still recorded, and the agent
+/// is left awaiting the next user message rather than mid-step, so the next
+/// submission continues the conversation normally.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum StepBudget {
     /// Allows the agent to continue until it finishes or is cancelled.
@@ -74,7 +80,10 @@ impl fmt::Display for InterpreterError {
             Self::Agent(error) => error.fmt(formatter),
             Self::StepLimit { limit } => {
                 let noun = if *limit == 1 { "step" } else { "steps" };
-                write!(formatter, "model step limit reached after {limit} {noun}")
+                write!(
+                    formatter,
+                    "model step limit reached after {limit} {noun} (--max-steps {limit})"
+                )
             }
             Self::Session(error) => error.fmt(formatter),
             Self::UserShell { message } => formatter.write_str(message),
@@ -113,6 +122,30 @@ impl From<HostError> for InterpreterError {
     }
 }
 
+impl InterpreterError {
+    /// Classifies the turn this error ended, separating a user cancellation
+    /// from every other failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ansi::interpreter::{InterpreterError, TurnOutcome};
+    ///
+    /// let error = InterpreterError::StepLimit { limit: 1 };
+    /// assert_eq!(error.turn_outcome(), TurnOutcome::Failed);
+    /// ```
+    #[must_use]
+    pub const fn turn_outcome(&self) -> TurnOutcome {
+        match self {
+            Self::Agent(CodingAgentError::Model(ModelError::Cancelled)) => TurnOutcome::Cancelled,
+            Self::Agent(_)
+            | Self::StepLimit { limit: _ }
+            | Self::Session(_)
+            | Self::UserShell { message: _ } => TurnOutcome::Failed,
+        }
+    }
+}
+
 /// Drives one stateful [`CodingAgent<M>`] from user-interface-independent requests.
 ///
 /// The interpreter owns the numbered transcript, optional persistence, and the
@@ -137,6 +170,12 @@ where
     ///
     /// An unlimited budget lets the agent run until completion or cancellation.
     /// A limited budget bounds model/tool cycles for each user submission.
+    ///
+    /// The interpreter starts with a [`DetachedHost`], so headless use needs
+    /// no host: only an interface that attaches shells, diffs, or a pager to
+    /// a terminal calls [`Interpreter::with_host`].
+    ///
+    /// [`DetachedHost`]: super::DetachedHost
     #[must_use]
     pub fn new(agent: CodingAgent<M>, step_budget: StepBudget) -> Self {
         Self {
@@ -183,7 +222,10 @@ where
         self
     }
 
-    pub(crate) fn with_fresh_named_session_store(
+    /// Attaches a store lazily under a chosen session name; nothing is written
+    /// until the first recorded event.
+    #[must_use]
+    pub fn with_fresh_named_session_store(
         mut self,
         path: impl Into<PathBuf>,
         name: String,
@@ -249,7 +291,9 @@ where
         self.sessions.name()
     }
 
-    pub(crate) fn session_display_name(&self) -> &str {
+    /// Returns the active session's name, or its id when unnamed.
+    #[must_use]
+    pub fn session_display_name(&self) -> &str {
         self.sessions.display_name()
     }
 
@@ -284,13 +328,58 @@ where
         self.cancellation.store(true, Ordering::SeqCst);
     }
 
+    /// Runs one numbered submission between its `TurnStarted` and
+    /// `TurnFinished` events.
+    ///
+    /// `run` reports the model/tool steps it used through its counter so the
+    /// closing event is accurate even when the turn ends in an error.
+    fn numbered_turn(
+        &mut self,
+        input: String,
+        emit: &mut dyn FnMut(InterpreterEvent),
+        run: impl FnOnce(
+            &mut Self,
+            &mut dyn FnMut(InterpreterEvent),
+            &mut usize,
+        ) -> Result<(), InterpreterError>,
+    ) -> Result<InterpreterOutcome, InterpreterError> {
+        let turn = self.sessions.next_turn();
+        let started = Instant::now();
+        emit(InterpreterEvent::TurnStarted { turn, input });
+        let mut steps = 0_usize;
+        let result = run(self, emit, &mut steps);
+        let outcome = match &result {
+            Ok(()) => TurnOutcome::Succeeded,
+            Err(error) => error.turn_outcome(),
+        };
+        emit(InterpreterEvent::TurnFinished {
+            turn,
+            outcome,
+            steps,
+            elapsed_millis: elapsed_millis(started),
+        });
+        result.map(|()| InterpreterOutcome::Continue)
+    }
+
     fn text(
         &mut self,
         text: String,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
-        self.cancellation.store(false, Ordering::SeqCst);
         let input = SessionInput::Text(text.clone());
+        self.numbered_turn(input.display(), emit, move |this, emit, steps| {
+            this.run_text(text, input, emit, steps)
+        })
+    }
+
+    fn run_text(
+        &mut self,
+        text: String,
+        input: SessionInput,
+        emit: &mut dyn FnMut(InterpreterEvent),
+        steps: &mut usize,
+    ) -> Result<(), InterpreterError> {
+        self.cancellation.store(false, Ordering::SeqCst);
         self.sessions
             .begin_write(&self.agent, &input, SessionRecording::Numbered)?;
         let cursor = self.agent.session_event_cursor();
@@ -298,14 +387,13 @@ where
         self.agent.submit_user(&text)?;
         let mut output = Vec::new();
         let maximum_steps = self.step_budget.maximum();
-        let mut steps = 0_usize;
         loop {
-            if maximum_steps == Some(steps) {
+            if maximum_steps == Some(*steps) {
                 self.agent.abandon_turn()?;
                 self.finish_turn(cursor, input, output)?;
-                return Err(InterpreterError::StepLimit { limit: steps });
+                return Err(InterpreterError::StepLimit { limit: *steps });
             }
-            steps = steps.saturating_add(1);
+            *steps = steps.saturating_add(1);
             let AgentRun {
                 result,
                 streamed_text,
@@ -332,7 +420,7 @@ where
                 emit_recorded(reconciled, emit, &mut output);
             }
             self.finish_turn(cursor, input, output)?;
-            return Ok(InterpreterOutcome::Continue);
+            return Ok(());
         }
     }
 
@@ -385,8 +473,19 @@ where
         command: String,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
-        self.cancellation.store(false, Ordering::SeqCst);
         let input = SessionInput::Shell(ShellInput::Captured(command.clone()));
+        self.numbered_turn(input.display(), emit, move |this, emit, _steps| {
+            this.run_captured_shell(command, input, emit)
+        })
+    }
+
+    fn run_captured_shell(
+        &mut self,
+        command: String,
+        input: SessionInput,
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<(), InterpreterError> {
+        self.cancellation.store(false, Ordering::SeqCst);
         self.sessions
             .begin_write(&self.agent, &input, SessionRecording::Numbered)?;
         let cursor = self.agent.session_event_cursor();
@@ -412,8 +511,7 @@ where
         );
         result?;
         self.render_deferred(deferred, emit, &mut output);
-        self.finish_turn(cursor, input, output)?;
-        Ok(InterpreterOutcome::Continue)
+        self.finish_turn(cursor, input, output)
     }
 
     fn inherited_shell(
@@ -422,6 +520,17 @@ where
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
         let input = SessionInput::Shell(ShellInput::Inherited(invocation.clone()));
+        self.numbered_turn(input.display(), emit, move |this, emit, _steps| {
+            this.run_inherited_shell(invocation, input, emit)
+        })
+    }
+
+    fn run_inherited_shell(
+        &mut self,
+        invocation: UserShellInvocation,
+        input: SessionInput,
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<(), InterpreterError> {
         self.sessions
             .begin_write(&self.agent, &input, SessionRecording::Numbered)?;
         let cursor = self.agent.session_event_cursor();
@@ -441,8 +550,7 @@ where
         if let Some(status) = status.failure_message("shell") {
             emit_recorded(RecordedOutput::Status(status), emit, &mut output);
         }
-        self.finish_turn(cursor, input, output)?;
-        Ok(InterpreterOutcome::Continue)
+        self.finish_turn(cursor, input, output)
     }
 
     fn diff(
@@ -460,9 +568,15 @@ where
                 emit,
                 &mut output,
             );
-            let status = self.host.show_workspace_diff(self.agent.workspace_root())?;
-            if let Some(status) = status.failure_message("git diff") {
-                emit_recorded(RecordedOutput::Status(status), emit, &mut output);
+            match self.host.show_workspace_diff(self.agent.workspace_root()) {
+                Ok(status) => {
+                    if let Some(status) = status.failure_message("git diff") {
+                        emit_recorded(RecordedOutput::Status(status), emit, &mut output);
+                    }
+                }
+                Err(error) => {
+                    emit_recorded(RecordedOutput::Error(error.to_string()), emit, &mut output);
+                }
             }
             self.sessions.record(
                 &mut self.agent,
@@ -717,4 +831,8 @@ pub(super) fn emit_recorded(
 ) {
     recorded.push(output.clone());
     emit(output.into());
+}
+
+fn elapsed_millis(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }

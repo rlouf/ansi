@@ -4,13 +4,13 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 
-use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::capability::CancellationToken;
 use crate::identity::IdentityHasher;
 use crate::provider::conversation::{AssistantMessage, Conversation};
 
+#[cfg(feature = "http")]
 pub mod openai;
 
 /// Records provider-reported token usage for one generation.
@@ -76,7 +76,9 @@ impl BearerToken {
         Ok(Self(value))
     }
 
-    pub(crate) fn as_str(&self) -> &str {
+    /// Returns the stable lowercase name used on the command line and in options.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
         &self.0
     }
 }
@@ -94,7 +96,8 @@ impl fmt::Debug for BearerToken {
 /// does not offer. Leaving the setting unset preserves the provider's model
 /// default. The enum deliberately has no serialization so a neutral name can
 /// never leak onto the wire by accident.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "terminal", derive(clap::ValueEnum))]
 pub enum ReasoningEffort {
     /// Requests no reasoning work on models that support it.
     None,
@@ -144,6 +147,14 @@ pub enum ModelError {
     },
     /// Reports cooperative cancellation requested by the caller.
     Cancelled,
+    /// Reports a local misconfiguration that no retry can fix.
+    ///
+    /// Missing credentials, an unusable endpoint, or an invalid option belong
+    /// here so the runtime fails once instead of retrying a certain failure.
+    Configuration {
+        /// Describes the misconfiguration and how to fix it.
+        message: String,
+    },
 }
 
 impl fmt::Display for ModelError {
@@ -171,6 +182,7 @@ impl fmt::Display for ModelError {
                 write!(formatter, "invalid model response: {message}")
             }
             Self::Cancelled => formatter.write_str("model generation was cancelled"),
+            Self::Configuration { message } => formatter.write_str(message),
         }
     }
 }
@@ -200,6 +212,7 @@ impl ModelError {
             }
             Self::ResponseTooLarge { limit: _ } => false,
             Self::Cancelled => false,
+            Self::Configuration { message: _ } => false,
         }
     }
 }
@@ -350,6 +363,19 @@ pub struct ModelOutput {
     pub provider_response: Option<ProviderResponseArtifact>,
 }
 
+impl ModelOutput {
+    /// Creates a plain assistant reply with no usage, timing, or provider artifact.
+    #[must_use]
+    pub fn text(content: impl Into<String>) -> Self {
+        Self {
+            message: AssistantMessage::text(content),
+            usage: None,
+            timing: None,
+            provider_response: None,
+        }
+    }
+}
+
 /// Preserves one parsed successful provider response and request identity.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderResponseArtifact {
@@ -391,6 +417,7 @@ impl ProviderResponseArtifact {
         self.request_id.as_deref()
     }
 
+    #[cfg(feature = "http")]
     pub(crate) fn set_request_id(&mut self, request_id: Option<String>) {
         self.request_id = request_id;
     }
@@ -564,7 +591,9 @@ pub trait ConversationModel: Send {
     /// Prepares one exact provider request without dispatching it.
     ///
     /// `preferred_mode` describes the caller's preferred delivery. The returned
-    /// request records the delivery mode the provider will actually use.
+    /// request records the delivery mode the provider will actually use. The
+    /// request payload is opaque to the runtime: it is hashed, journaled, and
+    /// shown by `/request`, never interpreted, so an adapter may use any shape.
     ///
     /// # Errors
     ///

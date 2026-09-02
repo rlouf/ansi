@@ -77,6 +77,7 @@ impl InterpreterHost for TerminalHost {
         workspace_root: &Path,
     ) -> Result<HostProcessStatus, HostError> {
         self.require_interactive("attached workspace diff requires an interactive terminal")?;
+        require_git_repository(workspace_root)?;
         let mut process = Command::new("git");
         process.args(["diff", "--"]);
         let status = run_inherited_process(process, workspace_root, "start git diff")?;
@@ -137,6 +138,21 @@ fn pages(inspection: &InterpreterInspection) -> bool {
     }
 }
 
+/// Refuses the attached diff outside a repository, where `git diff` would
+/// otherwise print its `--no-index` usage instead of a diff.
+fn require_git_repository(workspace_root: &Path) -> Result<(), HostError> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(workspace_root)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| host_error("start git", error))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(HostError::new("workspace is not a git repository"))
+}
+
 fn configured_shell() -> PathBuf {
     let Some(shell) = env::var_os("SHELL") else {
         return PathBuf::from("/bin/sh");
@@ -173,4 +189,35 @@ fn process_status(status: ExitStatus) -> HostProcessStatus {
 
 fn host_error(operation: &str, error: io::Error) -> HostError {
     HostError::new(format!("could not {operation}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use tempfile::TempDir;
+
+    use super::require_git_repository;
+
+    #[test]
+    fn attached_diff_is_refused_outside_a_git_repository() {
+        let workspace = TempDir::new().unwrap();
+
+        let error = require_git_repository(workspace.path()).unwrap_err();
+
+        assert_eq!(error.to_string(), "workspace is not a git repository");
+    }
+
+    #[test]
+    fn attached_diff_is_allowed_inside_a_git_repository() {
+        let workspace = TempDir::new().unwrap();
+        let status = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(workspace.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        assert!(require_git_repository(workspace.path()).is_ok());
+    }
 }

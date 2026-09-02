@@ -60,11 +60,35 @@ fn render_history(turns: &[TurnSummary]) -> String {
     rendered.trim_end().to_owned()
 }
 
+/// Renders one replayed turn, joining streamed deltas back into the message
+/// the user saw live.
 fn render_turn(turn: &TurnInspection) -> String {
     let mut rendered = format!("{} │ {}", turn.turn, turn.input);
+    let mut streaming = false;
     for output in &turn.output {
-        rendered.push('\n');
-        rendered.push_str(&render_recorded_output(output));
+        match output {
+            RecordedOutput::AssistantDelta(text) => {
+                if !streaming {
+                    rendered.push('\n');
+                    streaming = true;
+                }
+                rendered.push_str(text);
+            }
+            RecordedOutput::AssistantText(_)
+            | RecordedOutput::ShellCommand(_)
+            | RecordedOutput::ActionStarted(_)
+            | RecordedOutput::CommandResult(_)
+            | RecordedOutput::FileEdited(_)
+            | RecordedOutput::Status(_)
+            | RecordedOutput::Notice(_)
+            | RecordedOutput::Error(_) => {
+                streaming = false;
+                if !rendered.ends_with('\n') {
+                    rendered.push('\n');
+                }
+                rendered.push_str(&render_recorded_output(output));
+            }
+        }
     }
     rendered
 }
@@ -123,14 +147,15 @@ fn render_context(context: &PromptPreview) -> String {
     let prompt = context.prompt();
     let messages = pretty_json(prompt.conversation().messages());
     let tools = pretty_json(prompt.tools());
+    let domain = pretty_json(context.action_domain());
     format!(
-        "next model request prefix (before the next user input)\n\nschema mode: {:?}\nestimated input tokens: ~{}\n\nsystem prompt:\n{}\n\nmessages:\n{}\n\ntool definitions:\n{}\n\naction domain:\n{:#?}",
+        "next model request prefix (before the next user input)\n\nschema mode: {:?}\nestimated input tokens: ~{}\n\nsystem prompt:\n{}\n\nmessages:\n{}\n\ntool definitions:\n{}\n\naction domain:\n{}",
         context.schema_mode(),
         context.estimated_input_tokens(),
         prompt.system_prompt(),
         messages,
         tools,
-        context.action_domain(),
+        domain,
     )
 }
 
@@ -196,13 +221,15 @@ fn render_skills(skills: &SkillInspection) -> String {
     rendered
 }
 
+/// Renders one dispatched request; the tool definitions appear only inside
+/// the exact payload, which already carries them verbatim.
 fn render_request(attempt: &ModelAttempt) -> String {
     let messages = pretty_json(attempt.request.prompt().conversation().messages());
-    let tools = pretty_json(attempt.request.prompt().tools());
     let options = pretty_json(attempt.request.metadata().options());
     let payload = pretty_json(attempt.request.payload());
+    let domain = pretty_json(&attempt.action_domain);
     format!(
-        "model request\n\nattempt: {}\nstep: {}\nnumber: {}\nprovider: {}\nmodel: {}\nmode: {:?}\nschema mode: {:?}\npayload hash: {}\n\nsystem prompt:\n{}\n\nmessages:\n{}\n\ntool definitions:\n{}\n\nprovider options:\n{}\n\nexact provider payload:\n{}\n\naction domain:\n{:#?}",
+        "model request\n\nattempt: {}\nstep: {}\nnumber: {}\nprovider: {}\nmodel: {}\nmode: {:?}\nschema mode: {:?}\npayload hash: {}\n\nsystem prompt:\n{}\n\nmessages:\n{}\n\nprovider options:\n{}\n\nexact provider payload:\n{}\n\naction domain:\n{}",
         attempt.id().as_str(),
         attempt.step,
         attempt.number,
@@ -213,10 +240,9 @@ fn render_request(attempt: &ModelAttempt) -> String {
         attempt.request.payload_hash(),
         attempt.request.prompt().system_prompt(),
         messages,
-        tools,
         options,
         payload,
-        attempt.action_domain,
+        domain,
     )
 }
 

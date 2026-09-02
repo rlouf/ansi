@@ -157,7 +157,13 @@ pub(super) fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8,
     } = args;
     let workspace = scoped_path(shared.workspace, scope.workspace, "--workspace")?;
     let session_store = scoped_path(shared.session_store, scope.session_store, "--session-store")?;
+    let explicit_store = session_store.is_some();
     let path = session_store_path(session_store, DirectoryCreation::Preserve)?;
+    if explicit_store && !path.exists() {
+        return Err(CliError::Session {
+            message: format!("session store {} does not exist", path.display()),
+        });
+    }
     let workspace_root = canonical_workspace(workspace.as_deref())?;
     let summaries = list_sessions(&path, &workspace_root).map_err(session_backend_error)?;
     match command {
@@ -201,6 +207,25 @@ fn rename_stored_session(
     name: &str,
     json: bool,
 ) -> Result<(), CliError> {
+    if session.name.as_deref() == Some(name) {
+        if json {
+            println!(
+                "{}",
+                encode_cli_json(&json!({
+                    "schema": "ansi.session_rename.v1",
+                    "id": session.id,
+                    "old_name": session.name,
+                    "name": name,
+                }))?
+            );
+            return Ok(());
+        }
+        println!(
+            "session {} is already named {name}",
+            short_session_id(&session.id)
+        );
+        return Ok(());
+    }
     rename_session(path, workspace_root, &session.id, name).map_err(session_backend_error)?;
     if json {
         println!(

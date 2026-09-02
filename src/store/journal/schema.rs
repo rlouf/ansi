@@ -80,7 +80,7 @@ use crate::transcript::{SessionInput, TranscriptEventId};
 use super::lease::LeaseId;
 
 /// The journal format this binary reads and writes.
-pub(super) const FORMAT_VERSION: &str = "7";
+pub(super) const FORMAT_VERSION: &str = "8";
 /// The same format number stamped into `PRAGMA user_version`.
 pub(super) const FORMAT_USER_VERSION: i64 = 7;
 pub(super) const FORMAT_SETTING: &str = "ansi.session_store.version";

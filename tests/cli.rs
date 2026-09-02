@@ -146,7 +146,32 @@ fn assistant_stream(content: &str) -> String {
     format!("data: {chunk}\n\ndata: [DONE]\n\n")
 }
 
+fn streamed_assistant(fragments: &[&str]) -> String {
+    let mut stream = String::new();
+    for (index, fragment) in fragments.iter().enumerate() {
+        let finish_reason = if index + 1 == fragments.len() {
+            Value::from("stop")
+        } else {
+            Value::Null
+        };
+        let chunk = json!({
+            "choices": [{
+                "index": 0,
+                "delta": {"role": "assistant", "content": fragment},
+                "finish_reason": finish_reason
+            }]
+        });
+        stream.push_str(&format!("data: {chunk}\n\n"));
+    }
+    stream.push_str("data: [DONE]\n\n");
+    stream
+}
+
 fn tool_call_stream(content: &str, name: &str, arguments: &str) -> String {
+    tool_call_stream_with_id("call_1", content, name, arguments)
+}
+
+fn tool_call_stream_with_id(id: &str, content: &str, name: &str, arguments: &str) -> String {
     let chunk = json!({
         "choices": [{
             "index": 0,
@@ -155,7 +180,7 @@ fn tool_call_stream(content: &str, name: &str, arguments: &str) -> String {
                 "content": content,
                 "tool_calls": [{
                     "index": 0,
-                    "id": "call_1",
+                    "id": id,
                     "type": "function",
                     "function": {"name": name, "arguments": arguments}
                 }]
@@ -211,6 +236,9 @@ fn help_exposes_one_session_surface() {
     assert!(stdout.contains("--skills <SELECTOR>"));
     assert!(stdout.contains("--skill-dir <PATH>"));
     assert!(stdout.contains("$HOME/.ansi/sessions.sqlite"));
+    assert!(stdout.contains("PARALLEL_API_KEY"));
+    assert!(stdout.contains("XDG_STATE_HOME"));
+    assert!(stdout.contains("Pass `-` to read the prompt from stdin"));
     assert!(!stdout.contains("--max-turns"));
     assert!(!stdout.contains("--repo"));
     assert!(!stdout.contains("--policy"));
@@ -1055,7 +1083,7 @@ fn sessions_cli_inspects_renames_and_deletes_without_running_a_model() {
     let home = TempDir::new().unwrap();
     let root = TempDir::new().unwrap();
     let caller = TempDir::new().unwrap();
-    let server = FakeServer::new(vec![assistant_stream("Stored answer.")]);
+    let server = FakeServer::new(vec![streamed_assistant(&["Stored ", "answer."])]);
     let output = command()
         .current_dir(root.path())
         .env("HOME", home.path())
@@ -1114,13 +1142,45 @@ fn sessions_cli_inspects_renames_and_deletes_without_running_a_model() {
     assert_eq!(inspection["view"]["kind"], "turn");
     assert_eq!(inspection["view"]["data"]["turn"], 1);
     assert_eq!(inspection["view"]["data"]["input"], "stored prompt");
-    assert!(
-        inspection["view"]["data"]["output"]
-            .to_string()
-            .contains("Stored answer."),
+    assert_eq!(
+        inspection["view"]["data"]["output"],
+        json!([{"AssistantDelta": "Stored "}, {"AssistantDelta": "answer."}]),
         "{inspection}"
     );
     assert_eq!(fs::read(&store).unwrap(), before);
+
+    let output = command()
+        .current_dir(caller.path())
+        .env("HOME", home.path())
+        .arg("-C")
+        .arg(root.path())
+        .args(["sessions", "show", "inspect-me", "--last"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let replay = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        replay.contains("1 │ stored prompt\nStored answer.\n"),
+        "{replay}"
+    );
+
+    let output = command()
+        .current_dir(caller.path())
+        .env("HOME", home.path())
+        .arg("-C")
+        .arg(root.path())
+        .args(["sessions", "show", "inspect-me", "--last", "--request"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let request = String::from_utf8(output.stdout).unwrap();
+    assert!(request.contains("exact provider payload:\n"), "{request}");
+    assert!(!request.contains("tool definitions:"), "{request}");
+    assert!(
+        request.contains("action domain:\n{\n  \"workspace_revision\""),
+        "{request}"
+    );
+    assert!(!request.contains("FileRef {"), "{request}");
 
     let output = command()
         .current_dir(caller.path())
@@ -1137,6 +1197,22 @@ fn sessions_cli_inspects_renames_and_deletes_without_running_a_model() {
         request["view"]["data"]["request"]["metadata"]["model"],
         "test-model"
     );
+
+    let output = command()
+        .current_dir(caller.path())
+        .env("HOME", home.path())
+        .arg("-C")
+        .arg(root.path())
+        .args(["sessions", "rename", "inspect-me", "inspect-me"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.starts_with("session ") && stdout.contains(" is already named inspect-me\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("renamed"));
 
     let output = command()
         .current_dir(caller.path())
@@ -1224,7 +1300,7 @@ fn continue_reports_when_workspace_has_no_sessions() {
     let output = command()
         .current_dir(root.path())
         .env("HOME", home.path())
-        .args(["--continue"])
+        .args(["--continue", "hello"])
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -1540,7 +1616,7 @@ fn piped_payload_does_not_parse_repl_prefixes() {
 }
 
 #[test]
-fn positional_prompt_combines_stdin_as_context() {
+fn positional_prompt_never_reads_stdin() {
     let root = TempDir::new().unwrap();
     let server = FakeServer::new(vec![assistant_stream("Summary.")]);
     let mut child = command()
@@ -1558,14 +1634,11 @@ fn positional_prompt_combines_stdin_as_context() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"build failed\nline 2\n")
-        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"build failed\nline 2\n").unwrap();
 
     let output = child.wait_with_output().unwrap();
+    drop(stdin);
 
     assert!(
         output.status.success(),
@@ -1576,9 +1649,97 @@ fn positional_prompt_combines_stdin_as_context() {
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "Summary.\n");
     let requests = server.finish(1);
     let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(body["messages"][1]["content"], "summarize this log");
+}
+
+#[test]
+fn dash_prompt_reads_stdin_as_the_prompt() {
+    let root = TempDir::new().unwrap();
+    let server = FakeServer::new(vec![assistant_stream("Reviewed.")]);
+    let mut child = command()
+        .current_dir(root.path())
+        .args([
+            "--ephemeral",
+            "-",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"review this diff\n")
+        .unwrap();
+
+    let output = child.wait_with_output().unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "Reviewed.\n");
+    let requests = server.finish(1);
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(body["messages"][1]["content"], "review this diff\n");
+}
+
+#[test]
+fn empty_stdin_without_a_prompt_is_a_usage_error() {
+    let root = TempDir::new().unwrap();
+    let output = command()
+        .current_dir(root.path())
+        .args(["--ephemeral", "--model", "foo"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
     assert_eq!(
-        body["messages"][1]["content"],
-        "summarize this log\n\nInput from stdin:\nbuild failed\nline 2\n"
+        String::from_utf8(output.stderr).unwrap(),
+        "error: no prompt given and stdin is empty\n"
+    );
+}
+
+#[test]
+fn missing_workspace_is_reported_before_the_session_starts() {
+    let output = command()
+        .args(["--workspace", "/nope", "--ephemeral", "hello"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "error: --workspace /nope does not exist\n"
+    );
+}
+
+#[test]
+fn sessions_list_reports_a_missing_explicit_store() {
+    let root = TempDir::new().unwrap();
+    let store = root.path().join("missing/sessions.sqlite");
+    let output = command()
+        .current_dir(root.path())
+        .arg("--session-store")
+        .arg(&store)
+        .args(["sessions", "list"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!("error: session store {} does not exist\n", store.display())
     );
 }
 
@@ -1672,12 +1833,17 @@ fn codex_provider_reuses_cli_login_and_responses_protocol() {
 #[test]
 fn json_mode_emits_structured_events() {
     let root = TempDir::new().unwrap();
-    let server = FakeServer::new(vec![assistant_stream("Hello.")]);
+    fs::write(root.path().join("input.txt"), "context").unwrap();
+    let server = FakeServer::new(vec![
+        tool_call_stream("", "read", r#"{"path":"input.txt"}"#),
+        tool_call_stream_with_id("call_2", "", "bash", r#"{"command":"true"}"#),
+        assistant_stream("Hello."),
+    ]);
     let output = command()
         .current_dir(root.path())
         .args([
             "--ephemeral",
-            "hello",
+            "read input.txt then run true",
             "--base-url",
             server.endpoint(),
             "--model",
@@ -1688,22 +1854,108 @@ fn json_mode_emits_structured_events() {
         .output()
         .unwrap();
 
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stdout = String::from_utf8(output.stdout).unwrap();
-    let mut saw_thinking = false;
-    let mut saw_answer = false;
+    let mut events = Vec::new();
     for line in stdout.lines() {
         let event: Value = serde_json::from_str(line).unwrap();
         assert_eq!(event["schema"], "ansi.runtime_event.v1");
-        if event["event"]["kind"] == "activity" {
-            saw_thinking = true;
-        }
-        if event["event"]["kind"] == "assistant_delta" && event["event"]["text"] == "Hello." {
-            saw_answer = true;
+        events.push(event["event"].clone());
+    }
+    let mut run = Vec::new();
+    for event in &events {
+        match event["kind"].as_str().unwrap() {
+            "activity" | "activity_finished" => {}
+            kind => run.push((kind.to_owned(), event.clone())),
         }
     }
-    assert!(saw_thinking);
-    assert!(saw_answer);
+
+    assert_eq!(
+        run[0].1,
+        json!({"kind": "turn_started", "turn": 1, "input": "read input.txt then run true"})
+    );
+    assert_eq!(
+        run[1].1,
+        json!({"kind": "action_started", "action": {"kind": "read", "path": "input.txt"}})
+    );
+    assert_eq!(
+        run[2].1,
+        json!({"kind": "action_finished", "action": {"kind": "read", "path": "input.txt"}})
+    );
+    assert_eq!(
+        run[3].1,
+        json!({"kind": "shell_command", "command": "true"})
+    );
+    assert_eq!(run[4].0, "command_result");
+    assert_eq!(run[4].1["outcome"], "succeeded");
+    assert_eq!(
+        run[5].1,
+        json!({"kind": "assistant_delta", "text": "Hello."})
+    );
+    let finished = run.last().unwrap();
+    assert_eq!(finished.1["kind"], "turn_finished");
+    assert_eq!(finished.1["turn"], 1);
+    assert_eq!(finished.1["outcome"], "succeeded");
+    assert_eq!(finished.1["steps"], 3);
+    assert!(finished.1["elapsed_millis"].is_u64());
+    assert_eq!(run.len(), 7, "{run:#?}");
+    assert!(events.iter().any(|event| event["kind"] == "activity"));
+    server.finish(3);
+}
+
+#[test]
+fn json_mode_closes_a_failed_turn_after_its_error() {
+    let root = TempDir::new().unwrap();
+    fs::write(root.path().join("Cargo.toml"), "[package]\n").unwrap();
+    let server = FakeServer::new(vec![tool_call_stream(
+        "",
+        "read",
+        r#"{"path":"Cargo.toml"}"#,
+    )]);
+    let output = command()
+        .current_dir(root.path())
+        .args([
+            "--ephemeral",
+            "Read the manifest.",
+            "--base-url",
+            server.endpoint(),
+            "--model",
+            "test-model",
+            "--max-steps",
+            "1",
+            "--jsonl",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut kinds = Vec::new();
+    for line in stdout.lines() {
+        let event: Value = serde_json::from_str(line).unwrap();
+        kinds.push(event["event"].clone());
+    }
+    let error = kinds
+        .iter()
+        .position(|event| event["kind"] == "error")
+        .unwrap();
+    let finished = kinds
+        .iter()
+        .position(|event| event["kind"] == "turn_finished")
+        .unwrap();
+    assert!(error < finished, "{kinds:#?}");
+    assert_eq!(finished + 1, kinds.len());
+    assert_eq!(kinds[finished]["outcome"], "failed");
+    assert_eq!(kinds[finished]["steps"], 1);
+    assert_eq!(
+        kinds[error]["message"],
+        "model step limit reached after 1 step (--max-steps 1)"
+    );
     server.finish(1);
 }
 
@@ -2086,7 +2338,7 @@ fn tool_step_respects_the_explicit_step_limit() {
     assert!(
         String::from_utf8(output.stderr)
             .unwrap()
-            .contains("model step limit reached after 1 step")
+            .contains("model step limit reached after 1 step (--max-steps 1)")
     );
     server.finish(1);
 }

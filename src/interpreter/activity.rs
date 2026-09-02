@@ -27,6 +27,7 @@ struct BackendAgentEvents<'a> {
     deferred: Vec<Observation>,
     streamed_text: String,
     activity: Option<ActiveActivity>,
+    action: Option<ActionSummary>,
 }
 
 struct ActiveActivity {
@@ -48,11 +49,43 @@ impl<'a> BackendAgentEvents<'a> {
             deferred: Vec::new(),
             streamed_text: String::new(),
             activity: None,
+            action: None,
         }
     }
 
     fn emit_output(&mut self, output: RecordedOutput) {
         emit_recorded(output, self.emit, self.output);
+    }
+
+    fn start_action(&mut self, output: RecordedOutput) {
+        self.finish_activity();
+        self.action = match &output {
+            RecordedOutput::ActionStarted(summary) => Some(summary.clone()),
+            RecordedOutput::ShellCommand(_command) => None,
+            RecordedOutput::AssistantText(_)
+            | RecordedOutput::AssistantDelta(_)
+            | RecordedOutput::CommandResult(_)
+            | RecordedOutput::FileEdited(_)
+            | RecordedOutput::Status(_)
+            | RecordedOutput::Notice(_)
+            | RecordedOutput::Error(_) => None,
+        };
+        self.emit_output(output);
+        self.start_activity(ActivityKind::Running);
+    }
+
+    /// Reports the started action as finished once its observation arrived.
+    fn finish_action(&mut self) {
+        self.finish_activity();
+        let Some(summary) = self.action.take() else {
+            return;
+        };
+        self.emit_transient(InterpreterEvent::ActionFinished(summary));
+    }
+
+    fn fail_action(&mut self, error: String) {
+        self.action = None;
+        self.finish_failed_activity(error);
     }
 
     fn emit_transient(&mut self, output: InterpreterEvent) {
@@ -155,6 +188,36 @@ impl<'a> BackendAgentEvents<'a> {
         self.emit_transient(InterpreterEvent::Activity(status));
     }
 
+    /// Learns file labels from every observation so the first read of a file
+    /// is rendered by path rather than by opaque reference.
+    fn learn_paths(&mut self, observation: &Observation) -> ObservationOutput {
+        match observation {
+            Observation::WorkspaceObserved(workspace) => {
+                for file in &workspace.files {
+                    self.paths.insert(file.file, file.path.clone());
+                }
+            }
+            Observation::FilesFound(found) => {
+                for file in &found.files {
+                    self.paths.insert(file.file, file.path.clone());
+                }
+            }
+            Observation::SearchCompleted(search) => {
+                for file in &search.files {
+                    self.paths.insert(file.file, file.path.clone());
+                }
+            }
+            Observation::FileWritten(written) => {
+                self.paths.insert(written.file, written.path.clone());
+            }
+            Observation::FileRead(_)
+            | Observation::EditApplied(_)
+            | Observation::CommandFinished(_)
+            | Observation::ActionRejected(_) => {}
+        }
+        observe(observation)
+    }
+
     fn handle(&mut self, event: CodingAgentEvent) {
         match event {
             CodingAgentEvent::ModelStarted { attempt } => {
@@ -170,39 +233,31 @@ impl<'a> BackendAgentEvents<'a> {
                 self.emit_output(RecordedOutput::AssistantDelta(text));
             }
             CodingAgentEvent::ActionStarted(action) => {
-                self.finish_activity();
                 let output = render_action(&action, &self.paths);
-                self.emit_output(output);
-                self.start_activity(ActivityKind::Running);
+                self.start_action(output);
             }
-            CodingAgentEvent::Observation(observation) => match observe(&observation) {
-                ObservationOutput::Rejected(error) => self.finish_failed_activity(error),
+            CodingAgentEvent::Observation(observation) => match self.learn_paths(&observation) {
+                ObservationOutput::Rejected(error) => self.fail_action(error),
                 ObservationOutput::Deferred => {
-                    self.finish_activity();
+                    self.finish_action();
                     self.deferred.push(observation);
                 }
                 ObservationOutput::Recorded(output) => {
-                    self.finish_activity();
+                    self.finish_action();
                     self.emit_output(output);
                 }
-                ObservationOutput::Silent => self.finish_activity(),
+                ObservationOutput::Silent => self.finish_action(),
             },
             CodingAgentEvent::CapabilityStarted(invocation) => {
-                self.finish_activity();
-                self.emit_output(RecordedOutput::ActionStarted(ActionSummary::Capability {
+                self.start_action(RecordedOutput::ActionStarted(ActionSummary::Capability {
                     tool: invocation.tool_id().as_str().to_owned(),
                 }));
-                self.start_activity(ActivityKind::Running);
             }
             CodingAgentEvent::CapabilityFinished { error } => match error {
-                Some(error) => {
-                    self.finish_failed_activity(format!("capability failed ({error:?})"));
-                }
-                None => self.finish_activity(),
+                Some(error) => self.fail_action(format!("capability failed ({error:?})")),
+                None => self.finish_action(),
             },
-            CodingAgentEvent::ExecutionFailed { error } => {
-                self.finish_failed_activity(error);
-            }
+            CodingAgentEvent::ExecutionFailed { error } => self.fail_action(error),
             CodingAgentEvent::ModelRetry { attempt, error } => {
                 self.finish_activity();
                 self.streamed_text.clear();
@@ -356,35 +411,45 @@ mod tests {
             events.handle(CodingAgentEvent::CapabilityFinished { error: None });
         }
 
-        let finished = emitted.iter().any(|event| match event {
-            InterpreterEvent::ActivityFinished(InterpreterActivity {
-                kind: ActivityKind::Running,
-                elapsed_millis: _elapsed_millis,
-            }) => true,
-            InterpreterEvent::AssistantText(_text) => false,
-            InterpreterEvent::AssistantDelta(_text) => false,
-            InterpreterEvent::ShellCommand(_text) => false,
-            InterpreterEvent::CommandResult(_result) => false,
-            InterpreterEvent::Activity(InterpreterActivity {
-                kind: ActivityKind::Thinking { attempt: _attempt },
-                elapsed_millis: _elapsed_millis,
-            }) => false,
-            InterpreterEvent::Activity(InterpreterActivity {
-                kind: ActivityKind::Running,
-                elapsed_millis: _elapsed_millis,
-            }) => false,
-            InterpreterEvent::ActivityFinished(InterpreterActivity {
-                kind: ActivityKind::Thinking { attempt: _attempt },
-                elapsed_millis: _elapsed_millis,
-            }) => false,
-            InterpreterEvent::FileEdited(_path) => false,
-            InterpreterEvent::Status(_text) => false,
-            InterpreterEvent::ActionStarted(_summary) => false,
-            InterpreterEvent::Inspection(_inspection) => false,
-            InterpreterEvent::Notice(_text) => false,
-            InterpreterEvent::Error(_text) => false,
-        });
+        let mut finished = false;
+        let mut action_finished = None;
+        for event in &emitted {
+            match event {
+                InterpreterEvent::ActivityFinished(InterpreterActivity {
+                    kind: ActivityKind::Running,
+                    elapsed_millis: _elapsed_millis,
+                }) => finished = true,
+                InterpreterEvent::ActionFinished(summary) => {
+                    action_finished = Some(summary.clone())
+                }
+                InterpreterEvent::TurnStarted { turn: _, input: _ }
+                | InterpreterEvent::AssistantText(_)
+                | InterpreterEvent::AssistantDelta(_)
+                | InterpreterEvent::ShellCommand(_)
+                | InterpreterEvent::CommandResult(_)
+                | InterpreterEvent::Activity(_)
+                | InterpreterEvent::ActivityFinished(_)
+                | InterpreterEvent::TurnFinished {
+                    turn: _,
+                    outcome: _,
+                    steps: _,
+                    elapsed_millis: _,
+                }
+                | InterpreterEvent::FileEdited(_)
+                | InterpreterEvent::Status(_)
+                | InterpreterEvent::ActionStarted(_)
+                | InterpreterEvent::Inspection(_)
+                | InterpreterEvent::Notice(_)
+                | InterpreterEvent::Error(_) => {}
+            }
+        }
         assert!(finished);
+        assert_eq!(
+            action_finished,
+            Some(ActionSummary::Capability {
+                tool: String::from("project.lookup_ticket"),
+            })
+        );
         assert_eq!(
             output,
             vec![RecordedOutput::ActionStarted(ActionSummary::Capability {
@@ -418,47 +483,41 @@ mod tests {
                 RecordedOutput::Error(String::from("capability failed (Io)")),
             ]
         );
-        let error = emitted
-            .iter()
-            .position(|event| match event {
-                InterpreterEvent::Error(message) => message == "capability failed (Io)",
-                InterpreterEvent::AssistantText(_text) => false,
-                InterpreterEvent::AssistantDelta(_text) => false,
-                InterpreterEvent::ShellCommand(_text) => false,
-                InterpreterEvent::CommandResult(_result) => false,
-                InterpreterEvent::Activity(_activity) => false,
-                InterpreterEvent::ActivityFinished(_activity) => false,
-                InterpreterEvent::FileEdited(_path) => false,
-                InterpreterEvent::Status(_text) => false,
-                InterpreterEvent::ActionStarted(_summary) => false,
-                InterpreterEvent::Inspection(_inspection) => false,
-                InterpreterEvent::Notice(_text) => false,
-            })
-            .unwrap();
-        let finished = emitted
-            .iter()
-            .position(|event| match event {
+        let mut error = None;
+        let mut finished = None;
+        let mut action_finished = false;
+        for (index, event) in emitted.iter().enumerate() {
+            match event {
+                InterpreterEvent::Error(message) if message == "capability failed (Io)" => {
+                    error = Some(index);
+                }
                 InterpreterEvent::ActivityFinished(InterpreterActivity {
                     kind: ActivityKind::Running,
                     elapsed_millis: _elapsed_millis,
-                }) => true,
-                InterpreterEvent::AssistantText(_text) => false,
-                InterpreterEvent::AssistantDelta(_text) => false,
-                InterpreterEvent::ShellCommand(_text) => false,
-                InterpreterEvent::CommandResult(_result) => false,
-                InterpreterEvent::Activity(_activity) => false,
-                InterpreterEvent::ActivityFinished(InterpreterActivity {
-                    kind: ActivityKind::Thinking { attempt: _attempt },
-                    elapsed_millis: _elapsed_millis,
-                }) => false,
-                InterpreterEvent::FileEdited(_path) => false,
-                InterpreterEvent::Status(_text) => false,
-                InterpreterEvent::ActionStarted(_summary) => false,
-                InterpreterEvent::Inspection(_inspection) => false,
-                InterpreterEvent::Notice(_text) => false,
-                InterpreterEvent::Error(_text) => false,
-            })
-            .unwrap();
-        assert!(error < finished);
+                }) => finished = Some(index),
+                InterpreterEvent::ActionFinished(_summary) => action_finished = true,
+                InterpreterEvent::TurnStarted { turn: _, input: _ }
+                | InterpreterEvent::AssistantText(_)
+                | InterpreterEvent::AssistantDelta(_)
+                | InterpreterEvent::ShellCommand(_)
+                | InterpreterEvent::CommandResult(_)
+                | InterpreterEvent::Activity(_)
+                | InterpreterEvent::ActivityFinished(_)
+                | InterpreterEvent::TurnFinished {
+                    turn: _,
+                    outcome: _,
+                    steps: _,
+                    elapsed_millis: _,
+                }
+                | InterpreterEvent::FileEdited(_)
+                | InterpreterEvent::Status(_)
+                | InterpreterEvent::ActionStarted(_)
+                | InterpreterEvent::Inspection(_)
+                | InterpreterEvent::Notice(_)
+                | InterpreterEvent::Error(_) => {}
+            }
+        }
+        assert!(error.unwrap() < finished.unwrap());
+        assert!(!action_finished);
     }
 }

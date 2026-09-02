@@ -150,6 +150,7 @@ fn verify_event_lineage(
 ) -> Result<(), SessionError> {
     let mut projection = SessionProjection::empty();
     let mut expected_turn = 1_u64;
+    let mut next_step = 1_usize;
     for object_id in lineage {
         let manifest = get_event_manifest(store, object_id)?;
         let id = validate_indexed_event(store, index, object_id, &manifest)?;
@@ -171,35 +172,42 @@ fn verify_event_lineage(
         let events = get_journal_events(store, &manifest.journal)?;
         drop(events);
         let facts = get_persisted_projection_facts(store, &manifest.journal)?;
-        verify_journal_turn(manifest.turn, &facts)?;
+        next_step = verify_journal_steps(manifest.turn, &facts, next_step)?;
         apply_facts(&mut projection, &facts, "invalid session replay")?;
     }
     Ok(())
 }
 
-/// Checks that a transcript turn is announced by exactly one step start.
-fn verify_journal_turn(turn: Option<u64>, facts: &[ProjectionFact]) -> Result<(), SessionError> {
-    let mut starts = Vec::new();
+/// Checks that model steps form one unbroken sequence across the lineage.
+///
+/// A numbered turn may hold any number of steps, including none for a turn
+/// that only ran a user command, but unnumbered entries such as `/diff` or
+/// recovery never start a step. Returns the step the next entry must start.
+fn verify_journal_steps(
+    turn: Option<u64>,
+    facts: &[ProjectionFact],
+    mut next_step: usize,
+) -> Result<usize, SessionError> {
     for fact in facts {
-        if let ProjectionFact::StepStarted(step) = fact {
-            starts.push(*step);
-        }
-    }
-    let journal_turn = match starts.as_slice() {
-        [] => None,
-        [step] => u64::try_from(*step).ok(),
-        [_first, _second, ..] => {
+        let ProjectionFact::StepStarted(step) = fact else {
+            continue;
+        };
+        if turn.is_none() {
             return Err(SessionError::corrupt(
-                "session transcript turn does not match its runtime journal",
+                "an unnumbered transcript entry started a model step",
             ));
         }
-    };
-    if turn != journal_turn {
-        return Err(SessionError::corrupt(
-            "session transcript turn does not match its runtime journal",
-        ));
+        if *step != next_step {
+            return Err(SessionError::corrupt(format!(
+                "model step {step} does not follow step {}",
+                next_step.saturating_sub(1)
+            )));
+        }
+        next_step = next_step
+            .checked_add(1)
+            .ok_or_else(|| SessionError::invalid("model step overflow"))?;
     }
-    Ok(())
+    Ok(next_step)
 }
 
 fn apply_facts(

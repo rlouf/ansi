@@ -15,6 +15,14 @@ use super::command::{MagicCommandName, magic_command_help, spec_named};
 pub enum LineAction {
     /// Submits a request to the interpreter.
     Submit(InterpreterRequest),
+    /// Shows a notice, then submits the request; used when a lone `/word`
+    /// names no command, so a typo is visible before it costs a turn.
+    NoticeAndSubmit {
+        /// Stores the one-line notice shown before the submission.
+        notice: String,
+        /// Stores the request submitted after the notice.
+        request: InterpreterRequest,
+    },
     /// Displays the rendered help text without consulting the interpreter.
     ShowHelp(String),
     /// Leaves the interactive loop.
@@ -26,6 +34,9 @@ pub enum LineAction {
 pub enum ReplInput {
     /// Contains an ordinary natural-language instruction.
     Text(String),
+    /// Contains a lone slash-prefixed word that names no command; it is sent
+    /// to the model as text after a notice.
+    UnknownCommand(String),
     /// Contains a human or captured shell request.
     Shell(ShellInput),
     /// Contains a typed REPL command for the host to handle.
@@ -46,7 +57,7 @@ impl ReplInput {
     #[must_use]
     pub const fn consumes_turn(&self) -> bool {
         match self {
-            Self::Text(_) | Self::Shell(_) => true,
+            Self::Text(_) | Self::UnknownCommand(_) | Self::Shell(_) => true,
             Self::Magic(_) => false,
         }
     }
@@ -56,14 +67,29 @@ impl ReplInput {
     /// # Examples
     ///
     /// ```
+    /// use ansi::interpreter::InterpreterRequest;
     /// use ansi::ui::line::{LineAction, MagicCommand, ReplInput};
     ///
     /// assert_eq!(ReplInput::Magic(MagicCommand::Quit).into_action(), LineAction::Quit);
+    /// assert_eq!(
+    ///     ReplInput::UnknownCommand("/nosuch".into()).into_action(),
+    ///     LineAction::NoticeAndSubmit {
+    ///         notice: "unknown command /nosuch sent as prompt; /help lists commands".into(),
+    ///         request: InterpreterRequest::Text("/nosuch".into()),
+    ///     }
+    /// );
     /// ```
     #[must_use]
     pub fn into_action(self) -> LineAction {
         match self {
             Self::Text(text) => LineAction::Submit(InterpreterRequest::Text(text)),
+            Self::UnknownCommand(text) => LineAction::NoticeAndSubmit {
+                notice: format!(
+                    "unknown command {} sent as prompt; /help lists commands",
+                    text.trim()
+                ),
+                request: InterpreterRequest::Text(text),
+            },
             Self::Shell(shell) => LineAction::Submit(InterpreterRequest::Shell(shell)),
             Self::Magic(command) => command.into_action(),
         }
@@ -118,7 +144,9 @@ impl Error for ParseReplInputError {}
 /// Blank input returns [`None`]. Leading whitespace is preserved for ordinary
 /// text, while shell and slash-command arguments are trimmed. A slash prefix
 /// is host-controlled only when the first token names a registered command;
-/// all other slash-prefixed input remains model text.
+/// all other slash-prefixed input remains model text. A lone `/word` that
+/// names no command is returned as [`ReplInput::UnknownCommand`] so the
+/// interface can warn about the likely typo before sending it.
 ///
 /// # Errors
 ///
@@ -171,13 +199,21 @@ pub fn parse_input(input: &str) -> Result<Option<ReplInput>, ParseReplInputError
         };
         return Ok(Some(ReplInput::Shell(ShellInput::Inherited(invocation))));
     }
-    if let Some(command) = command.strip_prefix('/')
-        && let Some(command) = parse_magic(command)?
-    {
-        return Ok(Some(ReplInput::Magic(command)));
+    if let Some(command) = command.strip_prefix('/') {
+        if let Some(command) = parse_magic(command)? {
+            return Ok(Some(ReplInput::Magic(command)));
+        }
+        if is_lone_word(command) {
+            return Ok(Some(ReplInput::UnknownCommand(input.to_owned())));
+        }
     }
 
     Ok(Some(ReplInput::Text(input.to_owned())))
+}
+
+fn is_lone_word(command: &str) -> bool {
+    let command = command.trim_end();
+    !command.is_empty() && !command.contains(char::is_whitespace)
 }
 
 fn parse_magic(command: &str) -> Result<Option<MagicCommand>, ParseReplInputError> {

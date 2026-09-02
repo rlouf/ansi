@@ -142,8 +142,8 @@ ansi is also Unix-friendly outside a terminal:
 
 ```bash
 ansi "fix the parser tests"
-git diff | ansi "review this"
-ansi "summarize" < build.log
+{ echo "review this"; git diff; } | ansi
+ansi - < build.log
 ansi "explain the architecture" > answer.md
 ansi --jsonl "fix the tests" > events.jsonl
 ```
@@ -151,8 +151,19 @@ ansi --jsonl "fix the tests" > events.jsonl
 When stdout is a terminal, ansi renders the human transcript. When stdout is
 piped, only the final assistant answer is written there; tool activity and
 diagnostics go to stderr. `--jsonl` emits newline-delimited structured runtime
-events instead. Without a positional instruction, redirected stdin is read in
-full as one prompt rather than split into one turn per line.
+events instead: every numbered turn is bracketed by `turn_started` and
+`turn_finished` (outcome, steps, elapsed time), each file or search action by
+`action_started` and `action_finished`, and each shell command by
+`shell_command` and `command_result`, so a run can be reconstructed from the
+stream alone.
+
+The prompt rule is: a positional prompt is sent as is and stdin is never read,
+so a pipe that stays open cannot block the run. Pass `-` to read the prompt from
+stdin, or give no prompt at all, in which case redirected stdin is read in full
+as one prompt rather than split into one turn per line. An empty stdin with no
+prompt is a usage error. In a terminal, a one-shot run against a stored session
+ends with `ansi sessions show SESSION --turn N for details`; with `--ephemeral`
+there is nothing to replay and no hint is printed.
 
 ### Work in the REPL
 
@@ -180,17 +191,20 @@ Like ordinary shell escapes, a one-line `!cd` or `!export` changes only its
 child shell. Open `!` when a sequence needs persistent shell-local state.
 
 `/help` lists the available commands, and `/help COMMAND` explains one command.
-`/history` and `/show` inspect numbered events, `/output N` displays complete
-captured command output for turn `N`, and `/context` prints the complete next
-provider-neutral prompt. `/request` shows the latest exact dispatched request,
-`/request N` selects a turn, and `/request diff A B` compares request
-components. `/diff` inspects the worktree without consuming a turn, and
-`/fork`, `/sessions`, and `/switch` manage
-context branches. Ctrl-C cancels the turn: streamed model output stops and a
-running shell command's process group is killed;
-Ctrl-D or `/quit` exits. Only names in the command catalog are interpreted by
-the harness; other slash-prefixed input, including absolute paths, remains
-ordinary prompt text.
+`/history` lists the numbered turns and `/show N` replays one, `/output N`
+displays complete captured command output for turn `N`, and `/context` prints
+the complete next provider-neutral prompt. `/request` shows the latest exact
+dispatched request, `/request N` selects a turn, and `/request diff A B`
+compares request components. `/diff` inspects the worktree without consuming a
+turn and reports `workspace is not a git repository` outside Git. `/fork`,
+`/sessions`, and `/switch` manage context branches; the header gains a
+`context NAME` label once a fork or switch makes more than one branch relevant.
+Ctrl-C cancels the turn: streamed model output stops and a running shell
+command's process group is killed; Ctrl-D or `/quit` exits. Only names in the
+command catalog are interpreted by the harness; other slash-prefixed input,
+including absolute paths, remains ordinary prompt text. A lone `/word` that
+names no command is still sent, after a one-line
+`unknown command /word sent as prompt; /help lists commands` notice.
 
 `/diff` is still appended to the canonical event graph; it is simply an
 unnumbered inspection event.
@@ -219,6 +233,7 @@ ansi --continue
 ansi --resume auth-fix
 ansi sessions list
 ansi sessions rename auth-fix login-regression
+ansi sessions delete login-regression --yes
 ```
 
 `ansi sessions list` shows recency, names, and the first prompt as a preview
@@ -226,7 +241,20 @@ without entering the REPL. Names are unique within a workspace and do not
 replace the stable session ID. Use `/sessions` and `/switch NAME_OR_ID` for the
 same discovery and selection workflow interactively. `ansi sessions delete
 NAME` removes a session's branch heads and metadata; the objects it referenced
-stay in the store.
+stay in the store. It asks for confirmation in a terminal and requires `--yes`
+everywhere else.
+
+Every `sessions` command accepts `-C PATH` (`--workspace`) to select the
+workspace whose sessions are managed from any directory, and `--json` to emit
+one versioned document instead of text. `ansi sessions show NAME` prints the
+session metadata and its numbered turns; `--turn N` or `--last` replays one
+turn exactly as it was rendered live, `--output` adds the complete captured
+stdout and stderr of that turn, and `--request` prints the last dispatched
+model request (its exact provider payload and the action domain as JSON).
+`--events` pages through the recorded transcript entries instead, one per
+submission including unnumbered `/diff` entries, with `--after EVENT` and
+`--limit N` for pagination; with `--json` each entry carries its rendered
+outputs and journal events.
 
 ```bash
 ansi store verify     # hashes, links, derivations, indexes, projections
@@ -305,9 +333,11 @@ Fixed escaped delimiters and added regression coverage.
 
 Failed commands, rejected actions, cancellations, and runtime errors remain
 visible. `/show N` replays the complete recorded detail, while `/output N`
-displays exact captured stdout and stderr. Raw non-terminal output and
-`--jsonl` retain their detailed event behavior. Human `!` commands inherit the
-terminal and display their own output live.
+displays exact captured stdout and stderr. Outside the REPL the same summary
+points at `ansi sessions show SESSION --turn N` for a stored session and at
+nothing for an ephemeral one. Raw non-terminal output and `--jsonl` retain
+their detailed event behavior. Human `!` commands inherit the terminal and
+display their own output live.
 
 ## Run a bounded, ephemeral task
 
@@ -323,7 +353,8 @@ ansi --ephemeral "Fix the failing parser tests." \
 ```
 
 Model/tool steps are unlimited by default. For bounded automation, pass
-`--max-steps N` to stop a submission after `N` model/tool cycles.
+`--max-steps N` to stop a submission after `N` model/tool cycles; exhausting it
+exits with status 1 and `model step limit reached after N steps (--max-steps N)`.
 
 Long sessions can apply one deterministic prompt policy:
 
@@ -573,6 +604,35 @@ See [`examples/custom_harness.rs`](examples/custom_harness.rs) for a complete
 binary. A custom binary passes its harness to
 `ansi::run_coding_cli_with(custom)`; CLI profile values are derived from that
 harness.
+
+A harness is workspace-independent; a session binds it to one directory and
+the choices that vary per run. Drive the loop yourself when there is no
+terminal:
+
+```rust,no_run
+use ansi::prelude::*;
+# fn run(harness: Harness, model: impl ConversationModel) -> Result<(), Box<dyn std::error::Error>> {
+let session = harness.session(".", SessionOptions::new().profile("pi"))?;
+let mut agent = session.into_agent(model, "Fix the failing parser tests.")?;
+let answer = loop {
+    match agent.step()? {
+        CodingStepOutcome::Finished { message_index } => break message_index,
+        CodingStepOutcome::Continue { .. } => continue,
+    }
+};
+println!("{}", agent.assistant_text(answer).unwrap_or_default());
+println!("{}", serde_json::to_string_pretty(&agent.trajectory())?);
+# Ok(())
+# }
+```
+
+`into_interactive_agent` starts a session that waits for its first user
+message instead; `Interpreter` then adds numbered turns, slash commands, and
+session persistence on top without a terminal, so another UI can consume the
+same requests and events. Everything an embedder needs is re-exported from
+`ansi::prelude`; the crate documentation opens with a complete scripted run.
+Registering a capability without binding it in a profile is accepted silently:
+the capability simply never becomes model-visible.
 
 ## Filesystem safety
 

@@ -10,12 +10,11 @@ use serde_json::{Value, json};
 
 use crate::interpreter::{
     ActivityKind, CommandOutcome, Interpreter, InterpreterActivity, InterpreterError,
-    InterpreterEvent, InterpreterOutcome, InterpreterRequest, RecordedOutput,
+    InterpreterEvent, InterpreterOutcome, InterpreterRequest, RecordedOutput, TurnOutcome,
 };
-use crate::provider::model::{ConversationModel, ModelError};
-use crate::runtime::agent::CodingAgentError;
+use crate::provider::model::ConversationModel;
 use crate::ui::line::{
-    HumanTurnPresenter, OutputStyle, PresentationMode, ReplRenderer, TurnCompletion,
+    DetailHint, HumanTurnPresenter, OutputStyle, PresentationMode, ReplRenderer,
 };
 
 use super::CliError;
@@ -30,14 +29,16 @@ pub(super) enum CliOutput {
 }
 
 impl CliOutput {
-    pub(super) fn new(turn: u64, json: bool) -> Self {
+    pub(super) fn new(turn: u64, json: bool, hint: DetailHint) -> Self {
         if json {
             return Self::Json;
         }
         let stdout = io::stdout();
         if stdout.is_terminal() {
             let style = OutputStyle::detect(&stdout);
-            return Self::Human(HumanTurnPresenter::new(stdout, turn, style));
+            return Self::Human(
+                HumanTurnPresenter::new(stdout, turn, style).with_detail_hint(hint),
+            );
         }
         Self::Raw {
             trace: ReplRenderer::new(io::stderr(), turn, OutputStyle::Plain),
@@ -101,7 +102,7 @@ impl CliOutput {
         }
     }
 
-    pub(super) fn finish_turn(&mut self, completion: TurnCompletion) -> io::Result<()> {
+    pub(super) fn finish_turn(&mut self, completion: TurnOutcome) -> io::Result<()> {
         match self {
             Self::Human(presenter) => presenter.finish_turn(completion),
             Self::Raw {
@@ -140,7 +141,15 @@ fn render_raw(
             assistant.clear();
             trace.render(output)
         }
-        InterpreterEvent::CommandResult(_)
+        InterpreterEvent::TurnStarted { turn: _, input: _ }
+        | InterpreterEvent::ActionFinished(_)
+        | InterpreterEvent::TurnFinished {
+            turn: _,
+            outcome: _,
+            steps: _,
+            elapsed_millis: _,
+        }
+        | InterpreterEvent::CommandResult(_)
         | InterpreterEvent::Activity(_)
         | InterpreterEvent::ActivityFinished(_)
         | InterpreterEvent::Notice(_)
@@ -148,6 +157,12 @@ fn render_raw(
     }
 }
 
+/// Submits one request and renders everything it produces.
+///
+/// The interpreter returns a failed turn's error rather than emitting it, so
+/// the closing `TurnFinished` event is held back until that error has been
+/// rendered; a consumer of the stream then sees the failure before the
+/// outcome that classifies it.
 pub(super) fn submit_interpreter_request<M>(
     backend: &mut Interpreter<M>,
     request: InterpreterRequest,
@@ -161,8 +176,19 @@ where
     let mode = presentation_mode(&request);
     output.begin_submission(turn.unwrap_or(fallback_turn), mode)?;
     let mut render_error = None;
+    let mut finished = None;
     let mut emit = |event| {
         if render_error.is_some() {
+            return;
+        }
+        if let InterpreterEvent::TurnFinished {
+            turn: _turn,
+            outcome: _outcome,
+            steps: _steps,
+            elapsed_millis: _elapsed_millis,
+        } = &event
+        {
+            finished = Some(event);
             return;
         }
         if let Err(error) = output.render(&event) {
@@ -176,7 +202,10 @@ where
     if let Err(error) = &action {
         output.render(&InterpreterEvent::Error(error.to_string()))?;
     }
-    output.finish_turn(turn_completion(&action))?;
+    if let Some(finished) = finished {
+        output.render(&finished)?;
+    }
+    output.finish_turn(turn_outcome(&action))?;
     Ok(action)
 }
 
@@ -188,18 +217,33 @@ fn presentation_mode(request: &InterpreterRequest) -> PresentationMode {
     }
 }
 
-fn turn_completion(action: &Result<InterpreterOutcome, InterpreterError>) -> TurnCompletion {
-    let Err(error) = action else {
-        return TurnCompletion::Succeeded;
-    };
-    if let InterpreterError::Agent(CodingAgentError::Model(ModelError::Cancelled)) = error {
-        return TurnCompletion::Cancelled;
+fn turn_outcome(action: &Result<InterpreterOutcome, InterpreterError>) -> TurnOutcome {
+    match action {
+        Ok(_outcome) => TurnOutcome::Succeeded,
+        Err(error) => error.turn_outcome(),
     }
-    TurnCompletion::Failed
 }
 
 pub(super) fn runtime_output_value(output: &InterpreterEvent) -> Value {
     match output {
+        InterpreterEvent::TurnStarted { turn, input } => {
+            json!({"kind": "turn_started", "turn": turn, "input": input})
+        }
+        InterpreterEvent::ActionFinished(summary) => {
+            json!({"kind": "action_finished", "action": summary})
+        }
+        InterpreterEvent::TurnFinished {
+            turn,
+            outcome,
+            steps,
+            elapsed_millis,
+        } => json!({
+            "kind": "turn_finished",
+            "turn": turn,
+            "outcome": outcome,
+            "steps": steps,
+            "elapsed_millis": elapsed_millis,
+        }),
         InterpreterEvent::AssistantText(text) => json!({"kind": "assistant_text", "text": text}),
         InterpreterEvent::AssistantDelta(text) => json!({"kind": "assistant_delta", "text": text}),
         InterpreterEvent::ShellCommand(command) => {
@@ -260,12 +304,49 @@ const fn command_outcome_name(outcome: CommandOutcome) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{PresentationMode, TurnCompletion, presentation_mode, turn_completion};
+    use serde_json::json;
+
+    use super::{
+        PresentationMode, TurnOutcome, presentation_mode, runtime_output_value, turn_outcome,
+    };
     use crate::interpreter::{
-        InterpreterCommand, InterpreterError, InterpreterOutcome, InterpreterRequest, ShellInput,
+        ActionSummary, InterpreterCommand, InterpreterError, InterpreterEvent, InterpreterOutcome,
+        InterpreterRequest, ShellInput,
     };
     use crate::provider::model::ModelError;
     use crate::runtime::agent::CodingAgentError;
+
+    #[test]
+    fn turn_and_action_boundaries_have_stable_json_kinds() {
+        assert_eq!(
+            runtime_output_value(&InterpreterEvent::TurnStarted {
+                turn: 3,
+                input: String::from("!!cargo test"),
+            }),
+            json!({"kind": "turn_started", "turn": 3, "input": "!!cargo test"})
+        );
+        assert_eq!(
+            runtime_output_value(&InterpreterEvent::ActionFinished(ActionSummary::Read {
+                path: String::from("src/main.rs"),
+            })),
+            json!({"kind": "action_finished", "action": {"kind": "read", "path": "src/main.rs"}})
+        );
+        assert_eq!(
+            runtime_output_value(&InterpreterEvent::TurnFinished {
+                turn: 3,
+                outcome: TurnOutcome::Cancelled,
+                steps: 2,
+                elapsed_millis: 40,
+            }),
+            json!({
+                "kind": "turn_finished",
+                "turn": 3,
+                "outcome": "cancelled",
+                "steps": 2,
+                "elapsed_millis": 40,
+            })
+        );
+    }
 
     #[test]
     fn only_agent_text_uses_compact_presentation() {
@@ -288,18 +369,18 @@ mod tests {
     #[test]
     fn completion_distinguishes_success_failure_and_cancellation() {
         assert_eq!(
-            turn_completion(&Ok(InterpreterOutcome::Continue)),
-            TurnCompletion::Succeeded
+            turn_outcome(&Ok(InterpreterOutcome::Continue)),
+            TurnOutcome::Succeeded
         );
         assert_eq!(
-            turn_completion(&Err(InterpreterError::StepLimit { limit: 1 })),
-            TurnCompletion::Failed
+            turn_outcome(&Err(InterpreterError::StepLimit { limit: 1 })),
+            TurnOutcome::Failed
         );
         assert_eq!(
-            turn_completion(&Err(InterpreterError::Agent(CodingAgentError::Model(
+            turn_outcome(&Err(InterpreterError::Agent(CodingAgentError::Model(
                 ModelError::Cancelled,
             )))),
-            TurnCompletion::Cancelled
+            TurnOutcome::Cancelled
         );
     }
 }

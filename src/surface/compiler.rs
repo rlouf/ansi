@@ -3,7 +3,6 @@
 use std::error::Error;
 use std::fmt;
 
-use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::provider::model::ModelToolDefinition;
@@ -12,7 +11,8 @@ use crate::surface::presentation::ModelSurface;
 use crate::world::contracts::{FS_EDIT, FS_GLOB, FS_READ, FS_SEARCH, FS_WRITE, PROCESS_BASH};
 
 /// Identifies the schema constraint condition used for one model turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "terminal", derive(clap::ValueEnum))]
 #[serde(rename_all = "snake_case")]
 pub enum SchemaConstraintMode {
     /// Supplies the authored tool surface without schema narrowing.
@@ -250,9 +250,13 @@ fn specialize_required_path(
         });
     };
     path_schema.insert("enum".to_owned(), serde_json::json!(legal_paths));
+    let description = format!(
+        "{} Only files already observed in this workspace are offered here; search or list files to make others available.",
+        definition.description()
+    );
     Ok(Some(ModelToolDefinition::new(
         definition.name(),
-        definition.description(),
+        description,
         parameters,
     )))
 }
