@@ -5,19 +5,19 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use ansi::provider::model::CancellationToken;
+use ansi::capability::CancellationToken;
 use ansi::semantic::action::{
     Action, Bash, Edit, Glob, Read, Replacement, Search, SearchOutput, Write, WriteTarget,
 };
 use ansi::semantic::knowledge::KnowledgeState;
 use ansi::semantic::observation::{CommandTermination, Observation, RejectionReason};
-use ansi::semantic::refs::{FileRef, Revision};
+use ansi::semantic::refs::{FileRef, Revision, WorkspacePath};
 use ansi::surface::builtin::{
     CLAUDE_TOOL_NAMES, PI_TOOL_NAMES, claude_definitions, pi_definitions,
 };
 use ansi::surface::presentation::ToolPresentation;
 use ansi::surface::profile::{claude, pi};
-use ansi::world::filesystem::FilesystemWorld;
+use ansi::world::filesystem::{FilesystemWorld, WorldLimits};
 use ansi::world::{WorkspaceRefresh, World};
 use tempfile::TempDir;
 
@@ -88,7 +88,7 @@ fn semantic_write_uses_default_file_creation_permissions() {
     let workspace = TempDir::new().unwrap();
     let control = workspace.path().join("control.txt");
     fs::File::create(&control).unwrap();
-    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path(), WorldLimits::default()).unwrap();
     let mut knowledge = KnowledgeState::new();
     observe(&mut world, &mut knowledge);
 
@@ -97,7 +97,7 @@ fn semantic_write_uses_default_file_creation_permissions() {
         &mut knowledge,
         Action::Write(Write {
             target: WriteTarget::Create {
-                path: PathBuf::from("created.txt"),
+                path: WorkspacePath::new("created.txt").unwrap(),
             },
             content: "created\n".into(),
         }),
@@ -122,7 +122,7 @@ fn semantic_edit_and_overwrite_preserve_existing_permissions() {
     let path = workspace.path().join("script.sh");
     fs::write(&path, "echo before\n").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path(), WorldLimits::default()).unwrap();
     let mut knowledge = KnowledgeState::new();
     observe(&mut world, &mut knowledge);
     let script = read(&mut world, &mut knowledge, "script.sh");
@@ -180,7 +180,7 @@ fn workspace_observation_honors_root_ignore_files() {
     fs::write(workspace.path().join("ignored.tmp"), "ignored\n").unwrap();
     fs::write(workspace.path().join("ignored.bak"), "ignored\n").unwrap();
     fs::write(workspace.path().join("visible.txt"), "visible\n").unwrap();
-    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path(), WorldLimits::default()).unwrap();
 
     let paths = observed_paths(&mut world);
 
@@ -201,7 +201,7 @@ fn workspace_observation_honors_nested_ignore_negations() {
     fs::write(workspace.path().join("nested/drop.tmp"), "ignored\n").unwrap();
     fs::write(workspace.path().join("nested/keep.bak"), "kept\n").unwrap();
     fs::write(workspace.path().join("nested/drop.bak"), "ignored\n").unwrap();
-    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path(), WorldLimits::default()).unwrap();
 
     let paths = observed_paths(&mut world);
 
@@ -217,7 +217,7 @@ fn oversized_files_remain_glob_addressable_but_reject_content_actions() {
     let path = workspace.path().join("large.bin");
     let large = fs::File::create(&path).unwrap();
     large.set_len(17 * 1_024 * 1_024).unwrap();
-    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path(), WorldLimits::default()).unwrap();
     let mut knowledge = KnowledgeState::new();
     observe(&mut world, &mut knowledge);
     let large = file(&knowledge, "large.bin");
@@ -265,10 +265,73 @@ fn oversized_files_remain_glob_addressable_but_reject_content_actions() {
 }
 
 #[test]
+fn rejection_messages_name_workspace_relative_paths() {
+    let workspace = TempDir::new().unwrap();
+    fs::create_dir(workspace.path().join("nested")).unwrap();
+    let path = workspace.path().join("nested/large.bin");
+    let large = fs::File::create(&path).unwrap();
+    large.set_len(17 * 1_024 * 1_024).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path(), WorldLimits::default()).unwrap();
+    let mut knowledge = KnowledgeState::new();
+    observe(&mut world, &mut knowledge);
+    let large = file(&knowledge, "nested/large.bin");
+    let root = workspace.path().canonicalize().unwrap();
+
+    let rejected = execute(
+        &mut world,
+        &mut knowledge,
+        Action::Read(Read {
+            file: large,
+            offset: None,
+            limit: None,
+        }),
+    );
+    let Observation::ActionRejected(rejected) = rejected else {
+        panic!("expected a rejection, got {rejected:?}");
+    };
+    assert_eq!(rejected.reason, RejectionReason::InputTooLarge);
+    assert!(
+        rejected.message.starts_with("nested/large.bin "),
+        "{}",
+        rejected.message
+    );
+    assert!(
+        !rejected.message.contains(root.to_str().unwrap()),
+        "{}",
+        rejected.message
+    );
+
+    fs::remove_file(&path).unwrap();
+    let missing = execute(
+        &mut world,
+        &mut knowledge,
+        Action::Read(Read {
+            file: large,
+            offset: None,
+            limit: None,
+        }),
+    );
+    let Observation::ActionRejected(missing) = missing else {
+        panic!("expected a rejection, got {missing:?}");
+    };
+    assert_eq!(missing.reason, RejectionReason::NotFound);
+    assert!(
+        missing.message.starts_with("nested/large.bin: "),
+        "{}",
+        missing.message
+    );
+    assert!(
+        !missing.message.contains(root.to_str().unwrap()),
+        "{}",
+        missing.message
+    );
+}
+
+#[test]
 fn builtins_emit_typed_observations_that_reduce_into_knowledge() {
     let workspace = TempDir::new().unwrap();
     fs::write(workspace.path().join("input.txt"), "alpha\n").unwrap();
-    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path(), WorldLimits::default()).unwrap();
     let mut knowledge = KnowledgeState::new();
     observe(&mut world, &mut knowledge);
 
@@ -323,7 +386,7 @@ fn builtins_emit_typed_observations_that_reduce_into_knowledge() {
         &mut knowledge,
         Action::Write(Write {
             target: WriteTarget::Create {
-                path: PathBuf::from("new.txt"),
+                path: WorkspacePath::new("new.txt").unwrap(),
             },
             content: "new\n".into(),
         }),
@@ -387,7 +450,7 @@ fn ranged_read_unlocks_revision_bound_batch_edit_and_overwrite() {
     let workspace = TempDir::new().unwrap();
     let path = workspace.path().join("notes.txt");
     fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
-    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path(), WorldLimits::default()).unwrap();
     let mut knowledge = KnowledgeState::new();
     observe(&mut world, &mut knowledge);
     let notes = file(&knowledge, "notes.txt");
@@ -460,7 +523,7 @@ fn mutations_reject_ambiguous_targets_and_stale_revisions() {
     let workspace = TempDir::new().unwrap();
     let path = workspace.path().join("values.txt");
     fs::write(&path, "same\nsame\n").unwrap();
-    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path(), WorldLimits::default()).unwrap();
     let mut knowledge = KnowledgeState::new();
     observe(&mut world, &mut knowledge);
     let values = read(&mut world, &mut knowledge, "values.txt");
@@ -509,7 +572,7 @@ fn paths_cannot_traverse_symlinks_or_a_replaced_root() {
     fs::create_dir(&outside).unwrap();
     fs::write(outside.join("secret.txt"), "secret").unwrap();
     symlink(&outside, workspace.join("escape")).unwrap();
-    let mut world = FilesystemWorld::new(&workspace).unwrap();
+    let mut world = FilesystemWorld::new(&workspace, WorldLimits::default()).unwrap();
     assert!(world.observe().unwrap().files.is_empty());
 
     fs::rename(&workspace, container.path().join("moved")).unwrap();
@@ -528,7 +591,7 @@ fn search_is_scoped_typed_and_bounded() {
         "before\nNEEDLE\nafter\n",
     )
     .unwrap();
-    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path(), WorldLimits::default()).unwrap();
     let mut knowledge = KnowledgeState::new();
     observe(&mut world, &mut knowledge);
 
@@ -537,7 +600,7 @@ fn search_is_scoped_typed_and_bounded() {
         &mut knowledge,
         Action::Search(Search {
             pattern: "needle".into(),
-            path: Some(PathBuf::from("src")),
+            path: Some(WorkspacePath::new("src").unwrap()),
             glob: Some("**/*.rs".into()),
             output: SearchOutput::Content,
             before: 1,
@@ -561,7 +624,7 @@ fn search_is_scoped_typed_and_bounded() {
 fn search_rejects_zero_or_excessive_bounds() {
     let workspace = TempDir::new().unwrap();
     fs::write(workspace.path().join("input.txt"), "needle\n").unwrap();
-    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path(), WorldLimits::default()).unwrap();
     let mut knowledge = KnowledgeState::new();
     observe(&mut world, &mut knowledge);
     let search = |world: &mut FilesystemWorld,
@@ -611,7 +674,7 @@ fn search_bounds_utf8_excerpts_and_the_complete_captured_result() {
     let workspace = TempDir::new().unwrap();
     let line = format!("needle{}\n", "é".repeat(20_000));
     fs::write(workspace.path().join("large.txt"), line.repeat(100)).unwrap();
-    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path(), WorldLimits::default()).unwrap();
     let mut knowledge = KnowledgeState::new();
     observe(&mut world, &mut knowledge);
 
@@ -651,7 +714,7 @@ fn search_bounds_utf8_excerpts_and_the_complete_captured_result() {
 #[test]
 fn discovery_observations_upsert_new_files_without_an_ambient_scan() {
     let workspace = TempDir::new().unwrap();
-    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path(), WorldLimits::default()).unwrap();
     let mut knowledge = KnowledgeState::new();
     observe(&mut world, &mut knowledge);
     let workspace_revision = knowledge.workspace_revision().cloned();
@@ -704,7 +767,7 @@ fn multiline_search_reports_matches_past_the_last_line_without_panicking() {
     let workspace = TempDir::new().unwrap();
     fs::write(workspace.path().join("empty.py"), "").unwrap();
     fs::write(workspace.path().join("one.txt"), "alpha\n").unwrap();
-    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path(), WorldLimits::default()).unwrap();
     let mut knowledge = KnowledgeState::new();
     observe(&mut world, &mut knowledge);
 
@@ -742,10 +805,40 @@ fn multiline_search_reports_matches_past_the_last_line_without_panicking() {
     assert_eq!(end.matches[0].excerpt, "alpha");
 }
 
+#[cfg(unix)]
+fn assert_process_gone(pid: i32) {
+    use nix::errno::Errno;
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let probe = kill(Pid::from_raw(pid), None);
+        if let Err(Errno::ESRCH) = probe {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "process {pid} still exists: {probe:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+fn recorded_pid(workspace: &Path) -> i32 {
+    fs::read_to_string(workspace.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+#[cfg(unix)]
 #[test]
 fn bash_stops_when_cancellation_is_requested() {
     let workspace = TempDir::new().unwrap();
-    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path(), WorldLimits::default()).unwrap();
     let mut knowledge = KnowledgeState::new();
     observe(&mut world, &mut knowledge);
     let cancellation = CancellationToken::new();
@@ -759,8 +852,8 @@ fn bash_stops_when_cancellation_is_requested() {
     let execution = world
         .execute(
             Action::Bash(Bash {
-                command: "sleep 5".into(),
-                timeout_millis: Some(5_000),
+                command: "sleep 30 & echo $! > pid; wait".into(),
+                timeout_millis: Some(30_000),
             }),
             &cancellation,
         )
@@ -773,7 +866,64 @@ fn bash_stops_when_cancellation_is_requested() {
     };
 
     assert_eq!(rejection(observation), RejectionReason::Cancelled);
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_process_gone(recorded_pid(workspace.path()));
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_timeout_kills_the_whole_process_group() {
+    let workspace = TempDir::new().unwrap();
+    let mut world = FilesystemWorld::new(workspace.path(), WorldLimits::default()).unwrap();
+    let mut knowledge = KnowledgeState::new();
+    observe(&mut world, &mut knowledge);
+
+    let started = Instant::now();
+    let result = execute(
+        &mut world,
+        &mut knowledge,
+        Action::Bash(Bash {
+            command: "sleep 30 & echo $! > pid; wait".into(),
+            timeout_millis: Some(150),
+        }),
+    );
+
+    let Observation::CommandFinished(command) = result else {
+        panic!("expected timeout observation, got {result:?}");
+    };
+    assert_eq!(command.termination, CommandTermination::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_process_gone(recorded_pid(workspace.path()));
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_cancellation_is_not_held_open_by_a_grandchild_holding_the_pipes() {
+    let workspace = TempDir::new().unwrap();
+    let mut world = FilesystemWorld::new(workspace.path(), WorldLimits::default()).unwrap();
+    let mut knowledge = KnowledgeState::new();
+    observe(&mut world, &mut knowledge);
+    let cancellation = CancellationToken::new();
+    let trigger = cancellation.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        trigger.cancel();
+    });
+
+    let started = Instant::now();
+    let execution = world
+        .execute(
+            Action::Bash(Bash {
+                command: "sleep 30 & echo hi; wait".into(),
+                timeout_millis: Some(30_000),
+            }),
+            &cancellation,
+        )
+        .unwrap();
+    canceller.join().unwrap();
+
+    assert_eq!(rejection(execution.primary), RejectionReason::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 #[test]
@@ -781,7 +931,7 @@ fn bash_does_not_revoke_revision_bound_edits() {
     let workspace = TempDir::new().unwrap();
     let path = workspace.path().join("notes.txt");
     fs::write(&path, "alpha\nbeta\n").unwrap();
-    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path(), WorldLimits::default()).unwrap();
     let mut knowledge = KnowledgeState::new();
     observe(&mut world, &mut knowledge);
     let notes = read(&mut world, &mut knowledge, "notes.txt");
@@ -819,7 +969,7 @@ fn bash_does_not_revoke_revision_bound_edits() {
 fn bash_returns_typed_nonzero_and_timeout_results_and_invalidates_reads() {
     let workspace = TempDir::new().unwrap();
     fs::write(workspace.path().join("state.txt"), "before\n").unwrap();
-    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path(), WorldLimits::default()).unwrap();
     let mut knowledge = KnowledgeState::new();
     observe(&mut world, &mut knowledge);
     let state = read(&mut world, &mut knowledge, "state.txt");
@@ -873,7 +1023,7 @@ fn bash_returns_typed_nonzero_and_timeout_results_and_invalidates_reads() {
 #[test]
 fn bash_closes_captured_pipes_after_a_fixed_post_exit_grace() {
     let workspace = TempDir::new().unwrap();
-    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path(), WorldLimits::default()).unwrap();
     let mut knowledge = KnowledgeState::new();
     observe(&mut world, &mut knowledge);
 
@@ -882,7 +1032,7 @@ fn bash_closes_captured_pipes_after_a_fixed_post_exit_grace() {
         &mut world,
         &mut knowledge,
         Action::Bash(Bash {
-            command: "sleep 1 &".to_owned(),
+            command: "sleep 3 &".to_owned(),
             timeout_millis: Some(5_000),
         }),
     );
@@ -891,14 +1041,19 @@ fn bash_closes_captured_pipes_after_a_fixed_post_exit_grace() {
         panic!("expected command observation");
     };
     assert_eq!(command.termination, CommandTermination::Exited { code: 0 });
-    assert!(started.elapsed() < Duration::from_millis(800));
+    assert!(
+        command.duration_millis < 2_000,
+        "{}",
+        command.duration_millis
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 #[cfg(unix)]
 #[test]
 fn bash_reports_signal_termination() {
     let workspace = TempDir::new().unwrap();
-    let mut world = FilesystemWorld::new(workspace.path()).unwrap();
+    let mut world = FilesystemWorld::new(workspace.path(), WorldLimits::default()).unwrap();
     let mut knowledge = KnowledgeState::new();
     observe(&mut world, &mut knowledge);
 

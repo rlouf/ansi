@@ -1,4 +1,11 @@
-//! Records the branchable interactive log independently of terminal handling.
+//! Records the numbered, branchable transcript of user submissions.
+//!
+//! Each entry pairs one user input with the durable output it produced and
+//! the runtime events it appended. Persistence stores entries and branch
+//! heads; user interfaces render them. This module owns neither.
+
+mod error;
+pub(crate) mod output;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -6,10 +13,10 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::runtime::agent::UserShellInvocation;
-use crate::runtime::session::SessionEvent;
+use crate::runtime::journal::SessionEvent;
 
-use crate::session::SessionError;
-use crate::session::output::RecordedOutput;
+pub use self::error::{SessionError, SessionErrorKind};
+use self::output::RecordedOutput;
 
 /// Selects the I/O and context policy for a user-authored shell request.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -71,22 +78,72 @@ pub(crate) struct TranscriptEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SessionTranscript {
-    pub(crate) catalog: BTreeMap<TranscriptEventId, TranscriptEntry>,
-    pub(crate) pending: Vec<TranscriptEntry>,
-    pub(crate) persisted_event_count: u64,
-    pub(crate) branches: BTreeMap<String, Option<TranscriptEventId>>,
-    pub(crate) active_branch: String,
+    catalog: BTreeMap<TranscriptEventId, TranscriptEntry>,
+    pending: Vec<TranscriptEntry>,
+    persisted_event_count: u64,
+    branches: BTreeMap<String, Option<TranscriptEventId>>,
+    active_branch: String,
 }
 
 impl SessionTranscript {
     pub(crate) fn new() -> Self {
+        Self::for_branch("main".to_owned())
+    }
+
+    pub(crate) fn for_branch(name: String) -> Self {
         Self {
             catalog: BTreeMap::new(),
             pending: Vec::new(),
             persisted_event_count: 0,
-            branches: BTreeMap::from([("main".to_owned(), None)]),
-            active_branch: "main".to_owned(),
+            branches: BTreeMap::from([(name.clone(), None)]),
+            active_branch: name,
         }
+    }
+
+    pub(crate) fn from_persisted(
+        catalog: BTreeMap<TranscriptEventId, TranscriptEntry>,
+        persisted_event_count: u64,
+        branches: BTreeMap<String, Option<TranscriptEventId>>,
+        active_branch: String,
+    ) -> Self {
+        Self {
+            catalog,
+            pending: Vec::new(),
+            persisted_event_count,
+            branches,
+            active_branch,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catalog(&self) -> &BTreeMap<TranscriptEventId, TranscriptEntry> {
+        &self.catalog
+    }
+
+    pub(crate) fn persisted_event_count(&self) -> u64 {
+        self.persisted_event_count
+    }
+
+    pub(crate) fn set_persisted_event_count(&mut self, count: u64) {
+        self.persisted_event_count = count;
+    }
+
+    pub(crate) fn branches(&self) -> &BTreeMap<String, Option<TranscriptEventId>> {
+        &self.branches
+    }
+
+    pub(crate) fn active_branch(&self) -> &str {
+        &self.active_branch
+    }
+
+    pub(crate) fn select_branch(&mut self, name: String, head: Option<TranscriptEventId>) {
+        self.branches.insert(name.clone(), Some(head).flatten());
+        self.active_branch = name;
+    }
+
+    pub(crate) fn set_active_branch(&mut self, name: &str) {
+        debug_assert!(self.branches.contains_key(name));
+        self.active_branch = name.to_owned();
     }
 
     pub(crate) fn active_head(&self) -> Option<TranscriptEventId> {
@@ -305,7 +362,7 @@ impl SessionTranscript {
 }
 
 fn session_error(message: impl Into<String>) -> SessionError {
-    SessionError::new(message)
+    SessionError::corrupt(message)
 }
 
 #[cfg(test)]
@@ -319,7 +376,7 @@ mod tests {
             turn: Some(turn),
             input: SessionInput::Text(text.to_owned()),
             output: Vec::new(),
-            agent_events: vec![SessionEvent::TurnStarted(turn as usize)],
+            agent_events: vec![SessionEvent::StepStarted(turn as usize)],
         }
     }
 
@@ -364,7 +421,7 @@ mod tests {
         let id = transcript.append(
             SessionInput::Text("next".to_owned()),
             Vec::new(),
-            vec![SessionEvent::TurnStarted(2)],
+            vec![SessionEvent::StepStarted(2)],
             Some(2),
         );
 

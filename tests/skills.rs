@@ -1,75 +1,18 @@
-use std::collections::VecDeque;
+mod common;
+
+use common::{RequestRecord, ScriptedModel, call};
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
 
-use ansi::Harness;
-use ansi::provider::conversation::{AssistantMessage, ConversationMessage, ToolCall};
-use ansi::provider::model::{
-    CancellationToken, ConversationModel, ModelError, ModelEventSink, ModelGeneration, ModelOutput,
-    ModelRequest, ModelRequestMetadata, ModelRequestMode,
-};
+use ansi::provider::conversation::{AssistantMessage, ConversationMessage};
+use ansi::provider::model::Prompt;
 use ansi::runtime::agent::{CodingStepOutcome, PromptPreview};
-use ansi::runtime::context::Prompt;
-use ansi::runtime::session::SessionEvent;
+use ansi::runtime::journal::SessionEvent;
 use ansi::skill::{SkillDiscoveryPolicy, SkillSelector, discover_skills, read_skill_resource};
 use ansi::surface::profile::ModelProfile;
 use ansi::world::filesystem::FilesystemProvider;
+use ansi::{Harness, SessionOptions};
 use tempfile::TempDir;
-
-struct RecordingModel {
-    outputs: VecDeque<AssistantMessage>,
-    requests: Vec<ModelRequest>,
-}
-
-impl RecordingModel {
-    fn new(outputs: Vec<AssistantMessage>) -> Self {
-        Self {
-            outputs: outputs.into(),
-            requests: Vec::new(),
-        }
-    }
-}
-
-impl ConversationModel for RecordingModel {
-    fn prepare_request(
-        &self,
-        prompt: Arc<Prompt>,
-        mode: ModelRequestMode,
-    ) -> Result<ModelRequest, ModelError> {
-        let metadata =
-            ModelRequestMetadata::new("recording", "test", serde_json::json!({"mode": mode}));
-        let payload = serde_json::json!({
-            "system_prompt": prompt.system_prompt(),
-            "conversation": prompt.conversation(),
-            "tools": prompt.tools(),
-            "mode": mode,
-        });
-        Ok(ModelRequest::new(metadata, mode, prompt, payload))
-    }
-
-    fn generate<'a>(
-        &'a mut self,
-        request: &'a ModelRequest,
-        _events: &'a mut dyn ModelEventSink,
-        _cancellation: CancellationToken,
-    ) -> ModelGeneration<'a> {
-        Box::pin(async move {
-            self.requests.push(request.clone());
-            let Some(message) = self.outputs.pop_front() else {
-                return Err(ModelError::InvalidResponse {
-                    message: "script exhausted".to_owned(),
-                });
-            };
-            Ok(ModelOutput {
-                message,
-                usage: None,
-                timing: None,
-                provider_response: None,
-            })
-        })
-    }
-}
 
 fn write_skill(root: &Path) {
     let directory = root.join("review");
@@ -91,15 +34,7 @@ fn harness(skills: &Path) -> Harness {
         .expect("harness")
 }
 
-fn call(id: &str, name: &str, arguments: serde_json::Value) -> ToolCall {
-    ToolCall::new(
-        id,
-        name,
-        serde_json::to_string(&arguments).expect("arguments"),
-    )
-}
-
-fn has_tool(request: &ModelRequest, name: &str) -> bool {
+fn has_tool(request: &RequestRecord, name: &str) -> bool {
     for definition in request.prompt().tools() {
         if definition.name() == name {
             return true;
@@ -128,9 +63,9 @@ fn inactive_skill_exposes_catalog_enum_without_body() {
     write_skill(&skills);
     let harness = harness(&skills);
     let session = harness
-        .session_with_skills(temporary.path(), None, SkillSelector::All, Vec::new())
+        .session(temporary.path(), SessionOptions::new())
         .expect("session");
-    let model = RecordingModel::new(vec![AssistantMessage::text("done")]);
+    let model = ScriptedModel::from_messages(vec![AssistantMessage::text("done")]);
     let mut agent = session.into_agent(model, "inspect").expect("agent");
 
     let CodingStepOutcome::Finished { .. } = agent.step().expect("step") else {
@@ -165,9 +100,9 @@ fn explicit_mention_activates_before_first_request_without_rewriting_user_text()
     write_skill(&skills);
     let harness = harness(&skills);
     let session = harness
-        .session_with_skills(temporary.path(), None, SkillSelector::All, Vec::new())
+        .session(temporary.path(), SessionOptions::new())
         .expect("session");
-    let model = RecordingModel::new(vec![AssistantMessage::text("done")]);
+    let model = ScriptedModel::from_messages(vec![AssistantMessage::text("done")]);
     let mut agent = session.into_interactive_agent(model);
 
     agent
@@ -198,7 +133,7 @@ fn model_activation_changes_the_next_request_without_external_effects() {
     write_skill(&skills);
     let harness = harness(&skills);
     let session = harness
-        .session_with_skills(temporary.path(), None, SkillSelector::All, Vec::new())
+        .session(temporary.path(), SessionOptions::new())
         .expect("session");
     let outputs = vec![
         AssistantMessage::new(
@@ -212,7 +147,7 @@ fn model_activation_changes_the_next_request_without_external_effects() {
         AssistantMessage::text("done"),
     ];
     let mut agent = session
-        .into_agent(RecordingModel::new(outputs), "inspect")
+        .into_agent(ScriptedModel::from_messages(outputs), "inspect")
         .expect("agent");
 
     let CodingStepOutcome::Continue { .. } = agent.step().expect("activation step") else {
@@ -245,11 +180,14 @@ fn none_selector_omits_all_runtime_skill_behavior() {
     write_skill(&skills);
     let harness = harness(&skills);
     let session = harness
-        .session_with_skills(temporary.path(), None, SkillSelector::None, Vec::new())
+        .session(
+            temporary.path(),
+            SessionOptions::new().skills(SkillSelector::None),
+        )
         .expect("session");
     let mut agent = session
         .into_agent(
-            RecordingModel::new(vec![AssistantMessage::text("done")]),
+            ScriptedModel::from_messages(vec![AssistantMessage::text("done")]),
             "inspect",
         )
         .expect("agent");
@@ -272,7 +210,7 @@ fn resource_reads_are_contained_and_protected_in_later_requests() {
     write_skill(&skills);
     let harness = harness(&skills);
     let session = harness
-        .session_with_skills(temporary.path(), None, SkillSelector::All, Vec::new())
+        .session(temporary.path(), SessionOptions::new())
         .expect("session");
     let outputs = vec![
         AssistantMessage::new(
@@ -297,7 +235,7 @@ fn resource_reads_are_contained_and_protected_in_later_requests() {
         AssistantMessage::text("done"),
     ];
     let mut agent = session
-        .into_agent(RecordingModel::new(outputs), "inspect")
+        .into_agent(ScriptedModel::from_messages(outputs), "inspect")
         .expect("agent");
 
     let CodingStepOutcome::Continue { .. } = agent.step().expect("activation step") else {
@@ -379,7 +317,7 @@ fn repeated_resource_reads_replace_current_projection_without_reordering_it() {
     write_skill(&skills);
     fs::write(skills.join("review/references/other.md"), "OTHER\n").expect("other resource");
     let session = harness(&skills)
-        .session_with_skills(temporary.path(), None, SkillSelector::All, Vec::new())
+        .session(temporary.path(), SessionOptions::new())
         .expect("session");
     let resource_call = |id: &str, path: &str| {
         AssistantMessage::new(
@@ -406,7 +344,7 @@ fn repeated_resource_reads_replace_current_projection_without_reordering_it() {
         AssistantMessage::text("done"),
     ];
     let mut agent = session
-        .into_agent(RecordingModel::new(outputs), "inspect")
+        .into_agent(ScriptedModel::from_messages(outputs), "inspect")
         .expect("agent");
 
     agent.step().expect("activation");
@@ -461,10 +399,12 @@ fn replay_keeps_the_activated_manifest_after_disk_changes() {
     write_skill(&skills);
     let harness = harness(&skills);
     let session = harness
-        .session_with_skills(temporary.path(), None, SkillSelector::All, Vec::new())
+        .session(temporary.path(), SessionOptions::new())
         .expect("session");
     let mut original =
-        session.into_interactive_agent(RecordingModel::new(vec![AssistantMessage::text("done")]));
+        session.into_interactive_agent(ScriptedModel::from_messages(vec![AssistantMessage::text(
+            "done",
+        )]));
     original.submit_user("$review inspect").expect("submission");
     original.step().expect("step");
     let events = original.session_events().to_vec();
@@ -475,9 +415,9 @@ fn replay_keeps_the_activated_manifest_after_disk_changes() {
     )
     .expect("changed manifest");
     let session = harness
-        .session_with_skills(temporary.path(), None, SkillSelector::All, Vec::new())
+        .session(temporary.path(), SessionOptions::new())
         .expect("replayed session");
-    let mut replayed = session.into_interactive_agent(RecordingModel::new(Vec::new()));
+    let mut replayed = session.into_interactive_agent(ScriptedModel::from_messages(Vec::new()));
     replayed
         .apply_session_events(&events)
         .expect("replay events");
@@ -511,10 +451,12 @@ fn prompt_excludes_resources_read_under_a_different_manifest() {
     )
     .expect("changed manifest");
     let session = harness(&skills)
-        .session_with_skills(temporary.path(), None, SkillSelector::All, Vec::new())
+        .session(temporary.path(), SessionOptions::new())
         .expect("session");
     let mut agent =
-        session.into_interactive_agent(RecordingModel::new(vec![AssistantMessage::text("done")]));
+        session.into_interactive_agent(ScriptedModel::from_messages(vec![AssistantMessage::text(
+            "done",
+        )]));
     agent.submit_user("$review inspect").expect("submission");
     agent
         .apply_session_events(&[SessionEvent::SkillResourceRead(stale)])

@@ -103,12 +103,7 @@ impl ActionDomain {
                 Ok(())
             }
             Action::Write(write) => match &write.target {
-                WriteTarget::Create { path } => {
-                    if path.as_os_str().is_empty() || path.is_absolute() {
-                        return Err(AuthorizationError::InvalidCreatePath);
-                    }
-                    Ok(())
-                }
+                WriteTarget::Create { path: _path } => Ok(()),
                 WriteTarget::Overwrite {
                     file,
                     base_revision,
@@ -285,8 +280,6 @@ pub enum AuthorizationError {
     EmptyGlobPattern,
     /// A read range used zero for a one-based/bounded field.
     InvalidReadRange,
-    /// A create path was empty or absolute.
-    InvalidCreatePath,
     /// An edit contained no replacements.
     EmptyEditBatch,
     /// An edit search string was empty.
@@ -313,9 +306,6 @@ impl fmt::Display for AuthorizationError {
             Self::EmptySearchQuery => formatter.write_str("search query cannot be empty"),
             Self::EmptyGlobPattern => formatter.write_str("glob pattern cannot be empty"),
             Self::InvalidReadRange => formatter.write_str("read offset and limit must be nonzero"),
-            Self::InvalidCreatePath => {
-                formatter.write_str("create path must be nonempty and workspace-relative")
-            }
             Self::EmptyEditBatch => formatter.write_str("edit requires at least one replacement"),
             Self::EmptyEditSearch => formatter.write_str("edit search cannot be empty"),
             Self::EditSearchNotInSnapshot => {

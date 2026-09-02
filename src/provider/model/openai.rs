@@ -1,14 +1,113 @@
-//! Implements the OpenAI-compatible Chat Completions transport.
+//! Implements the OpenAI-compatible Chat Completions adapter.
 
 use std::collections::BTreeSet;
-use std::io::{self, BufRead, BufReader};
-use std::time::Instant;
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::provider::conversation::{Conversation, ConversationMessage, ToolCall};
+use crate::capability::CancellationToken;
+use crate::provider::conversation::{
+    AssistantMessage, Conversation, ConversationMessage, ToolCall,
+};
+use crate::provider::model::{
+    BearerToken, ConversationModel, ModelConfigError, ModelError, ModelEvent, ModelEventSink,
+    ModelOutput, ModelRequest, ModelRequestMetadata, ModelRequestMode, ModelToolDefinition,
+    ModelUsage, Prompt, ProviderResponseArtifact, ReasoningEffort,
+};
+use crate::provider::transport;
 
-use super::*;
+const PROVIDER_ID: &str = "openai-chat-completions";
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+const DEFAULT_RESPONSE_LIMIT: u64 = 1_048_576;
+
+/// Configures one synchronous OpenAI-compatible Chat Completions adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenAiChatCompletionsConfig {
+    endpoint: String,
+    model: String,
+    bearer_token: Option<BearerToken>,
+    reasoning_effort: Option<ReasoningEffort>,
+    timeout: Duration,
+    response_body_limit: u64,
+}
+
+impl OpenAiChatCompletionsConfig {
+    /// Creates configuration from an API base URL and model identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error when the URL is not HTTP(S) or the model is empty.
+    pub fn new(
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Result<Self, ModelConfigError> {
+        let base_url = base_url.into();
+        let model = model.into();
+        if model.trim().is_empty() {
+            return Err(ModelConfigError::EmptyModel);
+        }
+        let endpoint = transport::endpoint(&base_url, "/chat/completions")?;
+        Ok(Self {
+            endpoint,
+            model,
+            bearer_token: None,
+            reasoning_effort: None,
+            timeout: DEFAULT_TIMEOUT,
+            response_body_limit: DEFAULT_RESPONSE_LIMIT,
+        })
+    }
+
+    /// Adds bearer authentication for servers that require it.
+    #[must_use]
+    pub fn with_bearer_token(mut self, token: BearerToken) -> Self {
+        self.bearer_token = Some(token);
+        self
+    }
+
+    /// Requests an explicit reasoning effort from compatible models.
+    #[must_use]
+    pub const fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
+        self.reasoning_effort = Some(effort);
+        self
+    }
+
+    /// Replaces the deadline for name resolution, connection, upload, the wait
+    /// for response headers, and each pause between response-body reads. A
+    /// generation may run longer than this in total as long as the server
+    /// keeps sending.
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Replaces the maximum accepted response body size in bytes.
+    #[must_use]
+    pub const fn with_response_body_limit(mut self, limit: u64) -> Self {
+        self.response_body_limit = limit;
+        self
+    }
+
+    /// Returns the concrete Chat Completions endpoint.
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Returns the exact model identifier sent to the provider.
+    #[must_use]
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Returns the explicit reasoning effort, if one was selected.
+    #[must_use]
+    pub const fn reasoning_effort(&self) -> Option<ReasoningEffort> {
+        self.reasoning_effort
+    }
+}
 
 /// Calls an OpenAI-compatible Chat Completions endpoint synchronously.
 pub struct OpenAiChatCompletionsModel {
@@ -20,19 +119,8 @@ impl OpenAiChatCompletionsModel {
     /// Creates a reusable HTTP client from validated configuration.
     #[must_use]
     pub fn new(config: OpenAiChatCompletionsConfig) -> Self {
-        let http_config = ureq::config::Config::builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .timeout_resolve(Some(config.timeout))
-            .timeout_connect(Some(config.timeout))
-            .timeout_send_request(Some(config.timeout))
-            .timeout_send_body(Some(config.timeout))
-            .timeout_recv_body(Some(config.timeout))
-            .build();
-        Self {
-            config,
-            agent: ureq::Agent::new_with_config(http_config),
-        }
+        let agent = transport::http_agent(config.timeout);
+        Self { config, agent }
     }
 
     /// Returns the immutable request configuration.
@@ -55,42 +143,23 @@ impl OpenAiChatCompletionsModel {
                 ),
             });
         }
-        let mut messages = Vec::new();
+        let mut messages = Vec::with_capacity(conversation.messages().len() + 1);
         if !system_prompt.is_empty() {
             messages.push(serde_json::json!({
                 "role": "system",
                 "content": system_prompt,
             }));
         }
-        messages.extend(
-            conversation
-                .messages()
-                .iter()
-                .map(openai_conversation_message),
-        );
-        let tools = tools
-            .iter()
-            .map(|tool| {
-                serde_json::json!({
-                    "type": "function",
-                    "function": {
-                        "name": tool.name(),
-                        "description": tool.description(),
-                        "parameters": tool.parameters(),
-                    }
-                })
-            })
-            .collect::<Vec<_>>();
+        for message in conversation.messages() {
+            messages.push(openai_conversation_message(message));
+        }
         let mut request = serde_json::json!({
             "model": self.config.model,
             "messages": messages,
-            "tools": tools,
+            "tools": openai_tools(tools),
             "tool_choice": "auto",
             "n": 1,
-            "stream": match mode {
-                ModelRequestMode::Complete => false,
-                ModelRequestMode::Streaming => true,
-            },
+            "stream": streaming_flag(mode),
         });
         if let Some(effort) = self.config.reasoning_effort {
             request
@@ -98,58 +167,40 @@ impl OpenAiChatCompletionsModel {
                 .expect("the request root must remain an object")
                 .insert(
                     "reasoning_effort".to_owned(),
-                    serde_json::Value::String(effort.as_str().to_owned()),
+                    serde_json::Value::String(openai_reasoning_effort(effort).to_owned()),
                 );
         }
         Ok(request)
     }
 
-    fn send(&self, model_request: &ModelRequest) -> Result<ModelOutput, ModelError> {
+    fn post(
+        &self,
+        request: &ModelRequest,
+        accept: &str,
+    ) -> Result<transport::HttpResponse, ModelError> {
+        let bearer = self
+            .config
+            .bearer_token
+            .as_ref()
+            .map(|token| format!("Bearer {}", token.as_str()));
+        let mut headers = vec![("accept", accept)];
+        if let Some(bearer) = &bearer {
+            headers.push(("authorization", bearer));
+        }
+        transport::post_json(
+            &self.agent,
+            &self.config.endpoint,
+            &headers,
+            request.payload(),
+            self.config.response_body_limit,
+        )
+    }
+
+    fn send(&self, request: &ModelRequest) -> Result<ModelOutput, ModelError> {
         let started = Instant::now();
-        let mut request = self
-            .agent
-            .post(&self.config.endpoint)
-            .header("accept", "application/json");
-        if let Some(token) = &self.config.bearer_token {
-            request = request.header("authorization", format!("Bearer {}", token.as_str()));
-        }
-        let mut response = request
-            .send_json(model_request.payload())
-            .map_err(|error| ModelError::Transport {
-                message: error.to_string(),
-            })?;
-        let status = response.status().as_u16();
-        let request_id = response
-            .headers()
-            .get("x-request-id")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let response_body = response
-            .body_mut()
-            .with_config()
-            .limit(self.config.response_body_limit)
-            .read_to_string()
-            .map_err(|error| match error {
-                ureq::Error::BodyExceedsLimit(_limit) => ModelError::ResponseTooLarge {
-                    limit: self.config.response_body_limit,
-                },
-                other => ModelError::Transport {
-                    message: other.to_string(),
-                },
-            })?;
-        if !(200..300).contains(&status) {
-            return Err(ModelError::HttpStatus {
-                status,
-                request_id,
-                message: openai_error_message(&response_body),
-            });
-        }
-        let document: serde_json::Value =
-            serde_json::from_str(&response_body).map_err(|error| {
-                ModelError::MalformedResponse {
-                    message: error.to_string(),
-                }
-            })?;
+        let response = self.post(request, "application/json")?;
+        let request_id = response.request_id().map(str::to_owned);
+        let document = response.read_json()?;
         let response: OpenAiChatResponse =
             serde_json::from_value(document.clone()).map_err(|error| {
                 ModelError::MalformedResponse {
@@ -157,15 +208,12 @@ impl OpenAiChatCompletionsModel {
                 }
             })?;
         let (message, usage) = one_openai_message(response)?;
-        let millis = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         Ok(ModelOutput {
             message,
             usage,
-            timing: Some(ModelTiming {
-                wall_time_millis: millis,
-            }),
+            timing: Some(transport::timing_since(started)),
             provider_response: Some(ProviderResponseArtifact::new(
-                "openai-chat-completions",
+                PROVIDER_ID,
                 document,
                 request_id,
             )),
@@ -174,62 +222,22 @@ impl OpenAiChatCompletionsModel {
 
     fn send_streaming(
         &self,
-        model_request: &ModelRequest,
+        request: &ModelRequest,
         sink: &mut dyn ModelEventSink,
         cancellation: &CancellationToken,
     ) -> Result<ModelOutput, ModelError> {
         let started = Instant::now();
-        let mut request = self
-            .agent
-            .post(&self.config.endpoint)
-            .header("accept", "text/event-stream");
-        if let Some(token) = &self.config.bearer_token {
-            request = request.header("authorization", format!("Bearer {}", token.as_str()));
-        }
-        let mut response = request
-            .send_json(model_request.payload())
-            .map_err(|error| ModelError::Transport {
-                message: error.to_string(),
-            })?;
-        let status = response.status().as_u16();
-        let request_id = response
-            .headers()
-            .get("x-request-id")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        if !(200..300).contains(&status) {
-            let response_body = response
-                .body_mut()
-                .with_config()
-                .limit(self.config.response_body_limit)
-                .read_to_string()
-                .map_err(|error| match error {
-                    ureq::Error::BodyExceedsLimit(_limit) => ModelError::ResponseTooLarge {
-                        limit: self.config.response_body_limit,
-                    },
-                    other => ModelError::Transport {
-                        message: other.to_string(),
-                    },
-                })?;
-            return Err(ModelError::HttpStatus {
-                status,
-                request_id,
-                message: openai_error_message(&response_body),
-            });
-        }
-        let reader = response
-            .body_mut()
-            .with_config()
-            .limit(self.config.response_body_limit)
-            .reader();
-        let mut output = read_openai_stream(BufReader::new(reader), sink, cancellation)?;
+        let mut response = self.post(request, "text/event-stream")?;
+        let request_id = response.request_id().map(str::to_owned);
+        let mut accumulator = OpenAiStreamAccumulator::default();
+        response.for_each_sse_event(cancellation, |data| {
+            apply_openai_stream_event(data, &mut accumulator, sink)
+        })?;
+        let mut output = finish_openai_stream(accumulator)?;
         if let Some(artifact) = &mut output.provider_response {
             artifact.set_request_id(request_id);
         }
-        let millis = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-        output.timing = Some(ModelTiming {
-            wall_time_millis: millis,
-        });
+        output.timing = Some(transport::timing_since(started));
         Ok(output)
     }
 }
@@ -250,15 +258,12 @@ impl ConversationModel for OpenAiChatCompletionsModel {
         mode: ModelRequestMode,
     ) -> Result<ModelRequest, ModelError> {
         let metadata = ModelRequestMetadata::new(
-            "openai-chat-completions",
+            PROVIDER_ID,
             &self.config.model,
             serde_json::json!({
                 "n": 1,
-                "reasoning_effort": self.config.reasoning_effort,
-                "stream": match mode {
-                    ModelRequestMode::Complete => false,
-                    ModelRequestMode::Streaming => true,
-                },
+                "reasoning_effort": self.config.reasoning_effort.map(openai_reasoning_effort),
+                "stream": streaming_flag(mode),
                 "tool_choice": "auto",
             }),
         );
@@ -271,25 +276,46 @@ impl ConversationModel for OpenAiChatCompletionsModel {
         Ok(ModelRequest::new(metadata, mode, prompt, payload))
     }
 
-    fn generate<'a>(
-        &'a mut self,
-        request: &'a ModelRequest,
-        events: &'a mut dyn ModelEventSink,
+    fn generate(
+        &mut self,
+        request: &ModelRequest,
+        events: &mut dyn ModelEventSink,
         cancellation: CancellationToken,
-    ) -> ModelGeneration<'a> {
-        Box::pin(async move {
-            if cancellation.is_cancelled() {
-                return Err(ModelError::Cancelled);
-            }
-            let output = match request.mode() {
-                ModelRequestMode::Complete => self.send(request),
-                ModelRequestMode::Streaming => self.send_streaming(request, events, &cancellation),
-            }?;
-            if cancellation.is_cancelled() {
-                return Err(ModelError::Cancelled);
-            }
-            Ok(output)
-        })
+    ) -> Result<ModelOutput, ModelError> {
+        if cancellation.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
+        let output = match request.mode() {
+            ModelRequestMode::Complete => self.send(request),
+            ModelRequestMode::Streaming => self.send_streaming(request, events, &cancellation),
+        }?;
+        if cancellation.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
+        Ok(output)
+    }
+}
+
+/// Maps ansi's reasoning scale onto the `reasoning_effort` request field.
+///
+/// Chat Completions accepts the same six levels, so the mapping is one to one;
+/// it still lives here so this adapter, not the neutral enum, owns the wire
+/// vocabulary.
+const fn openai_reasoning_effort(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::None => "none",
+        ReasoningEffort::Minimal => "minimal",
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "medium",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::Xhigh => "xhigh",
+    }
+}
+
+const fn streaming_flag(mode: ModelRequestMode) -> bool {
+    match mode {
+        ModelRequestMode::Complete => false,
+        ModelRequestMode::Streaming => true,
     }
 }
 
@@ -389,69 +415,6 @@ struct OpenAiToolCallAccumulator {
     arguments: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct OpenAiErrorEnvelope {
-    error: OpenAiRemoteError,
-}
-
-#[derive(Debug, Deserialize)]
-struct OpenAiRemoteError {
-    message: String,
-}
-
-fn read_openai_stream(
-    mut reader: impl BufRead,
-    sink: &mut dyn ModelEventSink,
-    cancellation: &CancellationToken,
-) -> Result<ModelOutput, ModelError> {
-    let mut accumulator = OpenAiStreamAccumulator::default();
-    let mut data = String::new();
-    let mut line = String::new();
-    loop {
-        if cancellation.is_cancelled() {
-            return Err(ModelError::Cancelled);
-        }
-        line.clear();
-        let count = reader.read_line(&mut line).map_err(stream_read_error)?;
-        if count == 0 {
-            if !data.is_empty() {
-                apply_openai_stream_event(&data, &mut accumulator, sink)?;
-            }
-            break;
-        }
-        let line = line.trim_end_matches(['\r', '\n']);
-        if line.is_empty() {
-            if !data.is_empty() {
-                apply_openai_stream_event(&data, &mut accumulator, sink)?;
-                data.clear();
-            }
-            continue;
-        }
-        let Some(value) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let value = value.strip_prefix(' ').unwrap_or(value);
-        if !data.is_empty() {
-            data.push('\n');
-        }
-        data.push_str(value);
-    }
-    finish_openai_stream(accumulator)
-}
-
-fn stream_read_error(error: io::Error) -> ModelError {
-    if let Some(source) = error
-        .get_ref()
-        .and_then(|source| source.downcast_ref::<ureq::Error>())
-        && let ureq::Error::BodyExceedsLimit(limit) = source
-    {
-        return ModelError::ResponseTooLarge { limit: *limit };
-    }
-    ModelError::Transport {
-        message: error.to_string(),
-    }
-}
-
 fn apply_openai_stream_event(
     data: &str,
     accumulator: &mut OpenAiStreamAccumulator,
@@ -489,16 +452,16 @@ fn apply_openai_stream_event(
             message: format!("expected choice index 0, received {}", choice.index),
         });
     }
+    apply_chunk_choice(choice, accumulator, sink)
+}
+
+fn apply_chunk_choice(
+    choice: &OpenAiChunkChoice,
+    accumulator: &mut OpenAiStreamAccumulator,
+    sink: &mut dyn ModelEventSink,
+) -> Result<(), ModelError> {
     if let Some(role) = &choice.delta.role {
-        match &accumulator.role {
-            Some(existing) if existing != role => {
-                return Err(ModelError::InvalidResponse {
-                    message: format!("assistant stream changed role from {existing} to {role}"),
-                });
-            }
-            Some(_existing) => {}
-            None => accumulator.role = Some(role.clone()),
-        }
+        settle_stream_field(&mut accumulator.role, role, "role")?;
     }
     let content = openai_assistant_text(choice.delta.content.as_ref())?;
     if !content.is_empty() {
@@ -510,39 +473,52 @@ fn apply_openai_stream_event(
     }
     let calls = choice.delta.tool_calls.as_deref().unwrap_or_default();
     for call in calls {
-        while accumulator.calls.len() <= call.index {
-            accumulator.calls.push(OpenAiToolCallAccumulator::default());
-        }
-        let target = &mut accumulator.calls[call.index];
-        if let Some(id) = &call.id {
-            target.id.push_str(id);
-        }
-        if let Some(kind) = &call.kind {
-            target.kind.push_str(kind);
-        }
-        if let Some(function) = &call.function {
-            if let Some(name) = &function.name {
-                target.name.push_str(name);
-            }
-            if let Some(arguments) = &function.arguments {
-                target.arguments.push_str(arguments);
-            }
-        }
+        apply_tool_call_delta(call, &mut accumulator.calls);
     }
     if let Some(reason) = &choice.finish_reason {
-        match &accumulator.finish_reason {
-            Some(existing) if existing != reason => {
-                return Err(ModelError::InvalidResponse {
-                    message: format!(
-                        "assistant stream changed finish reason from {existing} to {reason}"
-                    ),
-                });
-            }
-            Some(_existing) => {}
-            None => accumulator.finish_reason = Some(reason.clone()),
-        }
+        settle_stream_field(&mut accumulator.finish_reason, reason, "finish reason")?;
     }
     Ok(())
+}
+
+/// Records a once-only stream field, rejecting a later chunk that changes it.
+fn settle_stream_field(
+    slot: &mut Option<String>,
+    value: &str,
+    field: &str,
+) -> Result<(), ModelError> {
+    match slot {
+        Some(existing) if existing != value => Err(ModelError::InvalidResponse {
+            message: format!("assistant stream changed {field} from {existing} to {value}"),
+        }),
+        Some(_existing) => Ok(()),
+        None => {
+            *slot = Some(value.to_owned());
+            Ok(())
+        }
+    }
+}
+
+fn apply_tool_call_delta(call: &OpenAiToolCallDelta, calls: &mut Vec<OpenAiToolCallAccumulator>) {
+    while calls.len() <= call.index {
+        calls.push(OpenAiToolCallAccumulator::default());
+    }
+    let target = &mut calls[call.index];
+    if let Some(id) = &call.id {
+        target.id.push_str(id);
+    }
+    if let Some(kind) = &call.kind {
+        target.kind.push_str(kind);
+    }
+    let Some(function) = &call.function else {
+        return;
+    };
+    if let Some(name) = &function.name {
+        target.name.push_str(name);
+    }
+    if let Some(arguments) = &function.arguments {
+        target.arguments.push_str(arguments);
+    }
 }
 
 fn finish_openai_stream(accumulator: OpenAiStreamAccumulator) -> Result<ModelOutput, ModelError> {
@@ -586,7 +562,7 @@ fn finish_openai_stream(accumulator: OpenAiStreamAccumulator) -> Result<ModelOut
         usage,
         timing: None,
         provider_response: Some(ProviderResponseArtifact::new(
-            "openai-chat-completions",
+            PROVIDER_ID,
             serde_json::Value::Array(accumulator.documents),
             None,
         )),
@@ -614,22 +590,40 @@ fn one_openai_message(
             ),
         });
     }
-    let mut content = openai_assistant_text(choice.message.content.as_ref())?;
-    if let Some(refusal) = choice
-        .message
+    let content = assistant_content(&choice.message)?;
+    let calls = assistant_tool_calls(choice.message.tool_calls.as_deref().unwrap_or_default())?;
+    check_finish_reason(choice.finish_reason.as_deref(), &calls)?;
+    if calls.is_empty() && content.trim().is_empty() {
+        return Err(ModelError::InvalidResponse {
+            message: String::from("terminal assistant response did not contain text"),
+        });
+    }
+    let usage = response.usage.map(|usage| ModelUsage {
+        input_tokens: usage.prompt_tokens,
+        output_tokens: usage.completion_tokens,
+    });
+    Ok((AssistantMessage::new(content, calls), usage))
+}
+
+/// Returns the assistant text, letting a refusal stand in for absent content.
+fn assistant_content(message: &OpenAiMessage) -> Result<String, ModelError> {
+    let content = openai_assistant_text(message.content.as_ref())?;
+    let Some(refusal) = message
         .refusal
         .as_deref()
         .filter(|value| !value.trim().is_empty())
-    {
-        if !content.trim().is_empty() {
-            return Err(ModelError::InvalidResponse {
-                message: String::from("assistant response contained both text and a refusal"),
-            });
-        }
-        content = refusal.to_owned();
+    else {
+        return Ok(content);
+    };
+    if !content.trim().is_empty() {
+        return Err(ModelError::InvalidResponse {
+            message: String::from("assistant response contained both text and a refusal"),
+        });
     }
+    Ok(refusal.to_owned())
+}
 
-    let provider_calls = choice.message.tool_calls.as_deref().unwrap_or_default();
+fn assistant_tool_calls(provider_calls: &[OpenAiToolCall]) -> Result<Vec<ToolCall>, ModelError> {
     let mut calls = Vec::with_capacity(provider_calls.len());
     let mut call_ids = BTreeSet::new();
     for call in provider_calls {
@@ -659,30 +653,21 @@ fn one_openai_message(
             &call.function.arguments,
         ));
     }
+    Ok(calls)
+}
 
-    let expected_finish_reason = if calls.is_empty() {
+fn check_finish_reason(finish_reason: Option<&str>, calls: &[ToolCall]) -> Result<(), ModelError> {
+    let expected = if calls.is_empty() {
         "stop"
     } else {
         "tool_calls"
     };
-    if choice.finish_reason.as_deref() != Some(expected_finish_reason) {
+    if finish_reason != Some(expected) {
         return Err(ModelError::InvalidResponse {
-            message: format!(
-                "expected finish_reason {expected_finish_reason}, received {:?}",
-                choice.finish_reason
-            ),
+            message: format!("expected finish_reason {expected}, received {finish_reason:?}"),
         });
     }
-    if calls.is_empty() && content.trim().is_empty() {
-        return Err(ModelError::InvalidResponse {
-            message: String::from("terminal assistant response did not contain text"),
-        });
-    }
-    let usage = response.usage.map(|usage| ModelUsage {
-        input_tokens: usage.prompt_tokens,
-        output_tokens: usage.completion_tokens,
-    });
-    Ok((AssistantMessage::new(content, calls), usage))
+    Ok(())
 }
 
 fn openai_assistant_text(content: Option<&serde_json::Value>) -> Result<String, ModelError> {
@@ -693,6 +678,21 @@ fn openai_assistant_text(content: Option<&serde_json::Value>) -> Result<String, 
             message: format!("unsupported assistant content shape: {other}"),
         }),
     }
+}
+
+fn openai_tools(tools: &[ModelToolDefinition]) -> Vec<serde_json::Value> {
+    let mut values = Vec::with_capacity(tools.len());
+    for tool in tools {
+        values.push(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": tool.name(),
+                "description": tool.description(),
+                "parameters": tool.parameters(),
+            }
+        }));
+    }
+    values
 }
 
 fn openai_conversation_message(message: &ConversationMessage) -> serde_json::Value {
@@ -716,61 +716,39 @@ fn openai_conversation_message(message: &ConversationMessage) -> serde_json::Val
                 },
             );
             if message.has_tool_calls() {
-                value.insert(
-                    String::from("tool_calls"),
-                    serde_json::Value::Array(
-                        message
-                            .tool_calls()
-                            .iter()
-                            .map(|call| {
-                                serde_json::json!({
-                                    "id": call.id(),
-                                    "type": "function",
-                                    "function": {
-                                        "name": call.name(),
-                                        "arguments": call.arguments_json(),
-                                    }
-                                })
-                            })
-                            .collect(),
-                    ),
-                );
+                let mut calls = Vec::with_capacity(message.tool_calls().len());
+                for call in message.tool_calls() {
+                    calls.push(serde_json::json!({
+                        "id": call.id(),
+                        "type": "function",
+                        "function": {
+                            "name": call.name(),
+                            "arguments": call.arguments_json(),
+                        }
+                    }));
+                }
+                value.insert(String::from("tool_calls"), serde_json::Value::Array(calls));
             }
             serde_json::Value::Object(value)
         }
-        ConversationMessage::ToolResult(message) => {
-            let content =
-                if message.is_error() && !message.content().trim_start().starts_with("Error") {
-                    format!("Error: {}", message.content())
-                } else {
-                    message.content().to_owned()
-                };
-            serde_json::json!({
-                "role": "tool",
-                "tool_call_id": message.tool_call_id(),
-                "name": message.tool_name(),
-                "content": content,
-            })
-        }
+        ConversationMessage::ToolResult(message) => serde_json::json!({
+            "role": "tool",
+            "tool_call_id": message.tool_call_id(),
+            "name": message.tool_name(),
+            "content": transport::tool_result_text(message),
+        }),
     }
-}
-
-fn openai_error_message(body: &str) -> String {
-    let message = match serde_json::from_str::<OpenAiErrorEnvelope>(body) {
-        Ok(envelope) => envelope.error.message,
-        Err(_error) => body.trim().to_owned(),
-    };
-    bounded_text(&message, 1_024)
-}
-
-fn bounded_text(value: &str, maximum_chars: usize) -> String {
-    value.chars().take(maximum_chars).collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+    use std::net::TcpListener;
+    use std::thread;
+
     use super::*;
     use crate::provider::conversation::ToolResultMessage;
+    use crate::provider::transport::testing::read_http_request;
 
     #[derive(Default)]
     struct RecordingModelEvents {
@@ -781,6 +759,18 @@ mod tests {
         fn emit(&mut self, event: ModelEvent) {
             self.events.push(event);
         }
+    }
+
+    fn read_openai_stream(
+        stream: &[u8],
+        sink: &mut dyn ModelEventSink,
+        cancellation: &CancellationToken,
+    ) -> Result<ModelOutput, ModelError> {
+        let mut accumulator = OpenAiStreamAccumulator::default();
+        transport::for_each_sse_event(stream, cancellation, |data| {
+            apply_openai_stream_event(data, &mut accumulator, sink)
+        })?;
+        finish_openai_stream(accumulator)
     }
 
     #[test]
@@ -862,22 +852,36 @@ mod tests {
         assert_eq!(request["messages"][2]["role"], "assistant");
         assert_eq!(request["messages"][3]["role"], "tool");
         assert_eq!(request["messages"][3]["tool_call_id"], "call_1");
+        assert_eq!(
+            request["messages"][3]["content"],
+            "Error: file does not exist"
+        );
     }
 
     #[test]
-    fn request_includes_explicit_reasoning_effort() {
-        let config = OpenAiChatCompletionsConfig::new("http://localhost:8080/v1", "test-model")
-            .unwrap()
-            .with_reasoning_effort(ReasoningEffort::High);
-        assert_eq!(config.reasoning_effort(), Some(ReasoningEffort::High));
-        let model = OpenAiChatCompletionsModel::new(config);
-        let conversation = Conversation::new("inspect").unwrap();
+    fn request_maps_every_reasoning_effort_level() {
+        let levels = [
+            (ReasoningEffort::None, "none"),
+            (ReasoningEffort::Minimal, "minimal"),
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::Medium, "medium"),
+            (ReasoningEffort::High, "high"),
+            (ReasoningEffort::Xhigh, "xhigh"),
+        ];
+        for (effort, wire) in levels {
+            let config = OpenAiChatCompletionsConfig::new("http://localhost:8080/v1", "test-model")
+                .unwrap()
+                .with_reasoning_effort(effort);
+            assert_eq!(config.reasoning_effort(), Some(effort));
+            let model = OpenAiChatCompletionsModel::new(config);
+            let conversation = Conversation::new("inspect").unwrap();
 
-        let request = model
-            .request("", &conversation, &[], ModelRequestMode::Complete)
-            .unwrap();
+            let request = model
+                .request("", &conversation, &[], ModelRequestMode::Complete)
+                .unwrap();
 
-        assert_eq!(request["reasoning_effort"], "high");
+            assert_eq!(request["reasoning_effort"], wire);
+        }
     }
 
     #[test]
@@ -917,9 +921,7 @@ mod tests {
 
     #[test]
     fn complete_response_preserves_the_provider_document_and_request_id() {
-        use std::io::{Read as _, Write as _};
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         let document = serde_json::json!({
             "id": "chatcmpl-1",
@@ -931,32 +933,9 @@ mod tests {
             "usage": {"prompt_tokens": 4, "completion_tokens": 2}
         });
         let expected = document.clone();
-        let server = std::thread::spawn(move || {
+        let server = thread::spawn(move || {
             let (mut stream, _address) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0_u8; 4_096];
-            loop {
-                let count = stream.read(&mut chunk).unwrap();
-                request.extend_from_slice(&chunk[..count]);
-                let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
-                else {
-                    continue;
-                };
-                let header = std::str::from_utf8(&request[..header_end]).unwrap();
-                let content_length = header
-                    .split("\r\n")
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        if !name.eq_ignore_ascii_case("content-length") {
-                            return None;
-                        }
-                        value.trim().parse::<usize>().ok()
-                    })
-                    .unwrap();
-                if request.len() >= header_end + 4 + content_length {
-                    break;
-                }
-            }
+            let _request = read_http_request(&mut stream);
             let body = document.to_string();
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Request-Id: request-openai-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -976,7 +955,7 @@ mod tests {
             .unwrap();
 
         let output = model
-            .generate_blocking(
+            .generate(
                 &request,
                 &mut RecordingModelEvents::default(),
                 CancellationToken::new(),
@@ -990,6 +969,51 @@ mod tests {
         assert_eq!(artifact.provider(), "openai-chat-completions");
         assert_eq!(artifact.request_id(), Some("request-openai-1"));
         assert_eq!(artifact.document(), &expected);
+    }
+
+    #[test]
+    fn error_statuses_carry_the_provider_message_and_request_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _address) = listener.accept().unwrap();
+            let _request = read_http_request(&mut stream);
+            let body = r#"{"error":{"message":"quota exceeded","type":"insufficient_quota"}}"#;
+            let response = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nX-Request-Id: request-openai-2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let config = OpenAiChatCompletionsConfig::new(endpoint, "model").unwrap();
+        let mut model = OpenAiChatCompletionsModel::new(config);
+        let prompt = Arc::new(Prompt::new(
+            "",
+            Conversation::new("hello").unwrap(),
+            Vec::new(),
+        ));
+        let request = model
+            .prepare_request(prompt, ModelRequestMode::Complete)
+            .unwrap();
+
+        let error = model
+            .generate(
+                &request,
+                &mut RecordingModelEvents::default(),
+                CancellationToken::new(),
+            )
+            .unwrap_err();
+
+        server.join().unwrap();
+        assert_eq!(
+            error,
+            ModelError::HttpStatus {
+                status: 429,
+                request_id: Some("request-openai-2".to_owned()),
+                message: "quota exceeded".to_owned(),
+            }
+        );
+        assert!(error.is_retryable());
     }
 
     #[test]
@@ -1047,36 +1071,31 @@ mod tests {
     }
 
     #[test]
-    fn streamed_bodies_are_not_bounded_by_the_phase_timeout() {
-        use std::io::{Read as _, Write as _};
+    fn stream_rejects_a_changed_role_or_finish_reason() {
+        let stream = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"user\"},\"finish_reason\":\"stop\"}]}\n\n",
+        );
+        let mut events = RecordingModelEvents::default();
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
-            let (mut stream, _address) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0_u8; 4_096];
-            loop {
-                let count = stream.read(&mut chunk).unwrap();
-                assert!(count > 0, "client disconnected before sending its request");
-                request.extend_from_slice(&chunk[..count]);
-                let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
-                else {
-                    continue;
-                };
-                let header = std::str::from_utf8(&request[..header_end]).unwrap();
-                let content_length = header
-                    .split("\r\n")
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse::<usize>().unwrap())
-                    })
-                    .unwrap();
-                if request.len() >= header_end + 4 + content_length {
-                    break;
-                }
+        let error = read_openai_stream(stream.as_bytes(), &mut events, &CancellationToken::new())
+            .unwrap_err();
+
+        assert_eq!(
+            error,
+            ModelError::InvalidResponse {
+                message: "assistant stream changed role from assistant to user".to_owned(),
             }
+        );
+    }
+
+    #[test]
+    fn streamed_bodies_are_not_bounded_by_the_phase_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _address) = listener.accept().unwrap();
+            let _request = read_http_request(&mut stream);
             stream
                 .write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
@@ -1090,7 +1109,7 @@ mod tests {
                 .unwrap();
             stream.flush().unwrap();
             for piece in ["l", "o"] {
-                std::thread::sleep(Duration::from_millis(150));
+                thread::sleep(Duration::from_millis(150));
                 let next = serde_json::json!({
                     "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": null}]
                 });
@@ -1099,7 +1118,7 @@ mod tests {
                     .unwrap();
                 stream.flush().unwrap();
             }
-            std::thread::sleep(Duration::from_millis(150));
+            thread::sleep(Duration::from_millis(150));
             let last = serde_json::json!({
                 "choices": [{"index": 0, "delta": {"content": "!"}, "finish_reason": "stop"}]
             });
@@ -1121,7 +1140,7 @@ mod tests {
             .unwrap();
 
         let output = model
-            .generate_blocking(
+            .generate(
                 &request,
                 &mut RecordingModelEvents::default(),
                 CancellationToken::new(),
@@ -1134,11 +1153,11 @@ mod tests {
 
     #[test]
     fn stalled_streams_fail_after_the_idle_timeout() {
-        use std::io::{Read as _, Write as _};
+        use std::io::Read as _;
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
+        let server = thread::spawn(move || {
             let (mut stream, _address) = listener.accept().unwrap();
             let mut chunk = [0_u8; 4_096];
             let _count = stream.read(&mut chunk).unwrap();
@@ -1154,7 +1173,7 @@ mod tests {
                 .write_all(format!("data: {first}\n\n").as_bytes())
                 .unwrap();
             stream.flush().unwrap();
-            std::thread::sleep(Duration::from_millis(700));
+            thread::sleep(Duration::from_millis(700));
         });
         let config = OpenAiChatCompletionsConfig::new(endpoint, "model")
             .unwrap()
@@ -1170,7 +1189,7 @@ mod tests {
             .unwrap();
 
         let error = model
-            .generate_blocking(
+            .generate(
                 &request,
                 &mut RecordingModelEvents::default(),
                 CancellationToken::new(),
@@ -1198,10 +1217,12 @@ mod tests {
 
     #[test]
     fn configuration_rejects_invalid_values_and_redacts_tokens() {
-        assert!(matches!(
+        assert_eq!(
             OpenAiChatCompletionsConfig::new("file:///tmp/socket", "model"),
-            Err(ModelConfigError::InvalidBaseUrl { .. })
-        ));
+            Err(ModelConfigError::InvalidBaseUrl {
+                value: "file:///tmp/socket".to_owned(),
+            })
+        );
         assert_eq!(
             OpenAiChatCompletionsConfig::new("http://localhost:8080/v1", ""),
             Err(ModelConfigError::EmptyModel)

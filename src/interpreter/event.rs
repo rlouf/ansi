@@ -1,10 +1,12 @@
+//! Defines the events and inspection payloads the interpreter emits.
+
 use serde::{Deserialize, Serialize};
 
 use crate::runtime::agent::PromptPreview;
 use crate::runtime::trajectory::ModelAttempt;
 use crate::semantic::observation::CommandFinished;
-use crate::session::output::{CommandResult, RecordedOutput};
 use crate::skill::{SkillCatalogSnapshot, SkillManifest};
+use crate::transcript::output::{ActionSummary, CommandResult, RecordedOutput};
 
 /// Summarizes one submitted turn for history navigation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -114,8 +116,8 @@ pub enum InterpreterEvent {
     AssistantDelta(String),
     /// Renders a shell command without executing it.
     ShellCommand(String),
-    /// Renders output produced by the most recent command.
-    CommandOutput(String),
+    /// Renders the action the agent started.
+    ActionStarted(ActionSummary),
     /// Renders one compact completed-command outcome.
     CommandResult(CommandResult),
     /// Updates transient model or action activity without entering history.
@@ -140,7 +142,7 @@ impl From<RecordedOutput> for InterpreterEvent {
             RecordedOutput::AssistantText(text) => Self::AssistantText(text),
             RecordedOutput::AssistantDelta(text) => Self::AssistantDelta(text),
             RecordedOutput::ShellCommand(command) => Self::ShellCommand(command),
-            RecordedOutput::CommandOutput(output) => Self::CommandOutput(output),
+            RecordedOutput::ActionStarted(summary) => Self::ActionStarted(summary),
             RecordedOutput::CommandResult(result) => Self::CommandResult(result),
             RecordedOutput::FileEdited(path) => Self::FileEdited(path),
             RecordedOutput::Status(status) => Self::Status(status),

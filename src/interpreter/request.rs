@@ -1,4 +1,6 @@
-use crate::session::transcript::ShellInput;
+//! Defines the requests a user interface submits to the interpreter.
+
+use crate::transcript::ShellInput;
 
 /// Represents one UI-independent request submitted to an interpreter.
 #[derive(Clone, Debug, Eq, PartialEq)]

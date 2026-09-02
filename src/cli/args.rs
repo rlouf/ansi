@@ -1,8 +1,17 @@
-use std::path::PathBuf;
+//! Declares the root command tree and the arguments shared across subcommands.
 
-use clap::{Parser, Subcommand};
+use std::path::{Path, PathBuf};
 
-use super::{CliSessionArgs, CompletionArgs, SessionsArgs, SkillsArgs, StoreArgs};
+use clap::{Args, Parser, Subcommand};
+use clap_complete::Shell;
+
+use crate::skill::{SkillCatalogSnapshot, SkillDiscoveryPolicy, SkillSelector, discover_skills};
+
+use super::CliError;
+use super::repl::CliSessionArgs;
+use super::sessions::SessionsArgs;
+use super::skills::{SkillsArgs, skill_usage};
+use super::store::StoreArgs;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -23,7 +32,7 @@ pub(super) struct Cli {
     pub(super) session: CliSessionArgs,
 }
 
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Args)]
 pub(super) struct SharedArgs {
     #[arg(
         short = 'C',
@@ -57,9 +66,9 @@ pub(super) enum Command {
     )]
     Sessions(SessionsArgs),
     #[command(
-        about = "Verify or rebuild the durable content store",
-        long_about = "The durable store keeps canonical content-addressed session graphs and disposable event indexes. Verification is read-only and checks hashes, links, derivations, indexes, and session projections. Rebuilding replaces only disposable indexes derived from canonical graphs; it does not rewrite canonical objects.",
-        after_long_help = "Examples:\n  ansi store verify\n  ansi store verify --json\n  ansi store rebuild\n\nRun verification first. Rebuild only when verification reports an index or projection problem."
+        about = "Verify, rebuild, or prune the durable content store",
+        long_about = "The durable store keeps canonical content-addressed session graphs and disposable event indexes. Verification is read-only and checks hashes, links, derivations, indexes, and session projections. Rebuilding replaces only disposable indexes derived from canonical graphs; it does not rewrite canonical objects. Pruning drops objects no branch head reaches and compacts the file.",
+        after_long_help = "Examples:\n  ansi store verify\n  ansi store verify --json\n  ansi store rebuild\n  ansi store prune\n\nRun verification first. Rebuild only when verification reports an index or projection problem."
     )]
     Store(StoreArgs),
     #[command(
@@ -68,4 +77,48 @@ pub(super) enum Command {
         after_long_help = "Examples:\n  ansi skills list\n  ansi skills list --skills project\n  ansi skills show review\n  ansi skills validate .ansi/skills/review\n  ansi '$review Check this change'\n\nDiscovery order:\n  1. Each --skill-dir PATH (highest precedence)\n  2. .ansi/skills and .agents/skills from the workspace to its Git root\n  3. $HOME/.ansi/skills and $HOME/.agents/skills"
     )]
     Skills(SkillsArgs),
+}
+
+#[derive(Debug, Args)]
+pub(super) struct CompletionArgs {
+    #[arg(
+        value_enum,
+        value_name = "SHELL",
+        help = "Shell whose completion script to generate"
+    )]
+    pub(super) shell: Shell,
+}
+
+#[derive(Debug, Args)]
+pub(super) struct SkillDiscoveryArgs {
+    #[arg(
+        long,
+        default_value = "all",
+        value_name = "SELECTOR",
+        help_heading = "Skills",
+        help = "Select all, none, project, global, or exact only:NAME[,NAME...] skills"
+    )]
+    pub(super) skills: String,
+    #[arg(
+        long = "skill-dir",
+        value_name = "PATH",
+        help_heading = "Skills",
+        help = "Add a discovery root before project and global roots; repeatable"
+    )]
+    pub(super) skill_dirs: Vec<PathBuf>,
+}
+
+impl SkillDiscoveryArgs {
+    pub(super) fn selector(&self) -> Result<SkillSelector, CliError> {
+        SkillSelector::parse(&self.skills).map_err(skill_usage)
+    }
+
+    pub(super) fn catalog(&self, workspace: &Path) -> Result<SkillCatalogSnapshot, CliError> {
+        let selector = self.selector()?;
+        let mut policy = SkillDiscoveryPolicy::default();
+        for root in &self.skill_dirs {
+            policy = policy.with_root(root.clone());
+        }
+        discover_skills(workspace, &policy, &selector).map_err(skill_usage)
+    }
 }

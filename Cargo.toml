@@ -2,6 +2,7 @@
 name = "ansi"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.91"
 license = "Apache-2.0"
 
 [dependencies]
@@ -15,7 +16,6 @@ clap = { version = "4", features = ["derive", "env", "string"] }
 clap_complete = "4"
 crossterm = "0.29"
 fs2 = "0.4"
-futures-lite = "2.6.1"
 globset = "0.4"
 ignore = "0.4"
 nix = { version = "0.30", features = ["fs", "poll", "process", "signal"] }
@@ -33,6 +33,9 @@ tempfile = "3"
 ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 unicode-width = "0.2"
 wait-timeout = "0.2"
+
+[lints.rust]
+unsafe_code = "forbid"
 
 [profile.release]
 lto = true

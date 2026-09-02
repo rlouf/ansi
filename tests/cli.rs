@@ -526,6 +526,76 @@ fn skills_validate_accepts_valid_packages_and_rejects_invalid_manifests() {
 }
 
 #[test]
+fn store_prune_reports_what_it_removed_and_leaves_a_verifiable_store() {
+    let home = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let store = home.path().join("sessions.sqlite");
+    let server = FakeServer::new(vec![assistant_stream("answer")]);
+    let output = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .arg("prune test")
+        .arg("--session-store")
+        .arg(&store)
+        .args(["--base-url", server.endpoint(), "--model", "test-model"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.finish(1);
+
+    let output = command()
+        .current_dir(root.path())
+        .args(["store", "--json", "--session-store"])
+        .arg(&store)
+        .arg("prune")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["schema"], "ansi.store_prune.v1");
+    assert_eq!(report["workspaces"], 1);
+    assert!(report["index_entries"].is_u64(), "{report}");
+    assert!(report["objects"].is_u64(), "{report}");
+    assert!(report["derivations"].is_u64(), "{report}");
+
+    let output = command()
+        .current_dir(root.path())
+        .args(["store", "--session-store"])
+        .arg(&store)
+        .arg("prune")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.starts_with("pruned 0 objects and 0 derivations"),
+        "{stdout}"
+    );
+
+    let output = command()
+        .current_dir(root.path())
+        .args(["store", "--session-store"])
+        .arg(&store)
+        .arg("verify")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn store_verify_detects_and_rebuild_repairs_event_indexes() {
     let home = TempDir::new().unwrap();
     let root = TempDir::new().unwrap();
@@ -1039,10 +1109,17 @@ fn sessions_cli_inspects_renames_and_deletes_without_running_a_model() {
         String::from_utf8_lossy(&output.stderr)
     );
     let inspection: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(inspection["schema"], "ansi.session_inspection.v2");
+    assert_eq!(inspection["schema"], "ansi.session_inspection.v3");
     assert_eq!(inspection["session"]["id"], session);
     assert_eq!(inspection["view"]["kind"], "turn");
-    assert_eq!(inspection["view"]["turn"]["input"]["text"], "stored prompt");
+    assert_eq!(inspection["view"]["data"]["turn"], 1);
+    assert_eq!(inspection["view"]["data"]["input"], "stored prompt");
+    assert!(
+        inspection["view"]["data"]["output"]
+            .to_string()
+            .contains("Stored answer."),
+        "{inspection}"
+    );
     assert_eq!(fs::read(&store).unwrap(), before);
 
     let output = command()
@@ -1056,7 +1133,10 @@ fn sessions_cli_inspects_renames_and_deletes_without_running_a_model() {
     assert!(output.status.success());
     let request: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(request["view"]["kind"], "request");
-    assert_eq!(request["view"]["attempt"]["request"]["model"], "test-model");
+    assert_eq!(
+        request["view"]["data"]["request"]["metadata"]["model"],
+        "test-model"
+    );
 
     let output = command()
         .current_dir(caller.path())
@@ -1077,7 +1157,10 @@ fn sessions_cli_inspects_renames_and_deletes_without_running_a_model() {
     assert!(output.status.success());
     let events: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(events["view"]["kind"], "events");
-    assert_eq!(events["view"]["events"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        events["view"]["data"]["events"].as_array().unwrap().len(),
+        1
+    );
 
     let output = command()
         .current_dir(caller.path())

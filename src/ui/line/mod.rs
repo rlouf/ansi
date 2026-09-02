@@ -1,30 +1,27 @@
 //! Provides the line-oriented terminal interface for the interpreter.
 //!
 //! The module parses user input, reads edited lines with [`reedline`], and
-//! renders structured interpreter events.
+//! renders structured interpreter events. It depends on [`crate::interpreter`]
+//! alone, so another interface can be built against the same surface.
 
 mod command;
 mod host;
 mod input;
-pub(crate) mod inspection;
-mod presentation;
+mod inspection;
 mod renderer;
+mod summary;
 mod terminal;
 
-pub use crate::interpreter::ShellInput;
-pub use crate::interpreter::ShellInput as UserShellCommand;
 pub use crate::interpreter::{
-    ActivityKind, CommandOutcome, CommandResult, InterpreterActivity as ReplActivity,
-    InterpreterEvent as ReplOutput,
+    ActivityKind, CommandOutcome, CommandResult, InterpreterActivity, InterpreterEvent, ShellInput,
+    UserShellInvocation,
 };
-pub use crate::runtime::agent::UserShellInvocation;
 pub use command::{MagicCommandName, magic_command_completions, magic_command_help};
 pub use host::TerminalHost;
-pub(crate) use input::LineAction;
-pub use input::{MagicCommand, ParseReplInputError, ReplInput, parse_input};
-pub(crate) use presentation::{HumanTurnPresenter, PresentationMode, TurnCompletion};
-pub(crate) use renderer::{DEFAULT_COMMAND_COLUMNS, command_preview};
+pub use input::{LineAction, MagicCommand, ParseReplInputError, ReplInput, parse_input};
+pub use inspection::render_inspection;
 pub use renderer::{OutputStyle, ReplRenderer};
+pub use summary::{HumanTurnPresenter, PresentationMode, TurnCompletion};
 pub use terminal::TerminalRepl;
 
 /// Holds the host-controlled session label and next turn number.
@@ -98,12 +95,6 @@ impl ReplSubmission {
             None
         };
         Self { input, turn }
-    }
-
-    /// Returns the parsed input.
-    #[must_use]
-    pub const fn input(&self) -> &ReplInput {
-        &self.input
     }
 
     /// Consumes the submission and returns its parsed input.

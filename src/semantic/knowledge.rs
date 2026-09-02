@@ -103,16 +103,6 @@ impl KnowledgeState {
             }
             Observation::EditApplied(edit) => self.apply_edit(edit),
             Observation::CommandFinished(_command) => {}
-            Observation::StaleAction(stale) => {
-                match (stale_action_file(&stale.action), &stale.actual_revision) {
-                    (Some(file), Some(actual)) => {
-                        self.update_current_revision(file, actual.clone());
-                    }
-                    (Some(file), None) => self.remove_current_revision(file),
-                    (None, Some(_actual)) => {}
-                    (None, None) => {}
-                }
-            }
             Observation::ActionRejected(rejected) => {
                 match (
                     stale_action_file(&rejected.action),

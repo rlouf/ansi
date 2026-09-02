@@ -88,6 +88,73 @@ impl CommandResult {
     }
 }
 
+/// Names the action an agent is about to take, for transcript rendering.
+///
+/// Shell commands are recorded separately as [`RecordedOutput::ShellCommand`]
+/// because they carry their own live output.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ActionSummary {
+    /// Reads one workspace file.
+    Read {
+        /// Stores the display path of the file.
+        path: String,
+    },
+    /// Creates or overwrites one workspace file.
+    Write {
+        /// Stores the display path of the file.
+        path: String,
+    },
+    /// Edits one workspace file in place.
+    Edit {
+        /// Stores the display path of the file.
+        path: String,
+    },
+    /// Finds files matching a glob.
+    Glob {
+        /// Stores the glob expression.
+        pattern: String,
+    },
+    /// Searches workspace contents.
+    Search {
+        /// Stores the search expression.
+        pattern: String,
+    },
+    /// Invokes an extension capability.
+    Capability {
+        /// Stores the stable tool identity.
+        tool: String,
+    },
+}
+
+impl ActionSummary {
+    /// Describes the action while it runs.
+    #[must_use]
+    pub fn started(&self) -> String {
+        match self {
+            Self::Read { path } => format!("reading {path}"),
+            Self::Write { path } => format!("writing {path}"),
+            Self::Edit { path } => format!("editing {path}"),
+            Self::Glob { pattern } => format!("finding files matching {pattern}"),
+            Self::Search { pattern } => format!("searching for {pattern}"),
+            Self::Capability { tool } => format!("using capability {tool}"),
+        }
+    }
+
+    /// Describes the action after it completed.
+    #[must_use]
+    pub fn completed(&self) -> String {
+        match self {
+            Self::Read { path } => format!("read {path}"),
+            Self::Write { path } => format!("wrote {path}"),
+            Self::Edit { path } => format!("edited {path}"),
+            Self::Glob { pattern } => format!("found files matching {pattern}"),
+            Self::Search { pattern } => format!("searched for {pattern}"),
+            Self::Capability { tool } => format!("used capability {tool}"),
+        }
+    }
+}
+
 /// Represents durable output stored in a session transcript.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RecordedOutput {
@@ -97,8 +164,8 @@ pub enum RecordedOutput {
     AssistantDelta(String),
     /// Stores a displayed shell command.
     ShellCommand(String),
-    /// Stores output produced by a command.
-    CommandOutput(String),
+    /// Stores the action the agent started.
+    ActionStarted(ActionSummary),
     /// Stores one compact completed-command outcome.
     CommandResult(CommandResult),
     /// Stores a compact file-edit notification.

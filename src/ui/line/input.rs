@@ -3,14 +3,21 @@
 use std::error::Error;
 use std::fmt;
 
-use crate::interpreter::{InterpreterCommand, InterpreterRequest, ShellInput};
-use crate::runtime::agent::UserShellInvocation;
+use crate::interpreter::{InterpreterCommand, InterpreterRequest, ShellInput, UserShellInvocation};
 
-use super::command::{MagicCommandName, magic_command_help, magic_command_name};
+use super::command::{MagicCommandName, magic_command_help, spec_named};
 
-pub(crate) enum LineAction {
+/// Tells the enclosing loop what one parsed input asks for.
+///
+/// Help and quit are handled by the interface itself; only [`LineAction::Submit`]
+/// reaches the interpreter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LineAction {
+    /// Submits a request to the interpreter.
     Submit(InterpreterRequest),
+    /// Displays the rendered help text without consulting the interpreter.
     ShowHelp(String),
+    /// Leaves the interactive loop.
     Quit,
 }
 
@@ -44,7 +51,17 @@ impl ReplInput {
         }
     }
 
-    pub(crate) fn into_action(self) -> LineAction {
+    /// Lowers the input into the action the enclosing loop performs.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ansi::ui::line::{LineAction, MagicCommand, ReplInput};
+    ///
+    /// assert_eq!(ReplInput::Magic(MagicCommand::Quit).into_action(), LineAction::Quit);
+    /// ```
+    #[must_use]
+    pub fn into_action(self) -> LineAction {
         match self {
             Self::Text(text) => LineAction::Submit(InterpreterRequest::Text(text)),
             Self::Shell(shell) => LineAction::Submit(InterpreterRequest::Shell(shell)),
@@ -68,14 +85,10 @@ impl MagicCommand {
     fn into_action(self) -> LineAction {
         match self {
             Self::Help(topic) => LineAction::ShowHelp(magic_command_help(topic)),
-            Self::Interpreter(command) => submit_command(command),
+            Self::Interpreter(command) => LineAction::Submit(InterpreterRequest::Command(command)),
             Self::Quit => LineAction::Quit,
         }
     }
-}
-
-fn submit_command(command: InterpreterCommand) -> LineAction {
-    LineAction::Submit(InterpreterRequest::Command(command))
 }
 
 /// Describes why a line could not be parsed as REPL input.
@@ -85,7 +98,7 @@ pub struct ParseReplInputError {
 }
 
 impl ParseReplInputError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(super) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
         }
@@ -115,13 +128,12 @@ impl Error for ParseReplInputError {}
 /// # Examples
 ///
 /// ```
-/// use ansi::interpreter::InterpreterCommand;
-/// use ansi::ui::line::{MagicCommand, ReplInput, UserShellCommand, parse_input};
-/// use ansi::runtime::agent::UserShellInvocation;
+/// use ansi::interpreter::{InterpreterCommand, UserShellInvocation};
+/// use ansi::ui::line::{MagicCommand, ReplInput, ShellInput, parse_input};
 ///
 /// assert_eq!(
 ///     parse_input("!cargo test")?,
-///     Some(ReplInput::Shell(UserShellCommand::Inherited(
+///     Some(ReplInput::Shell(ShellInput::Inherited(
 ///         UserShellInvocation::Command("cargo test".into()),
 ///     )))
 /// );
@@ -173,131 +185,12 @@ fn parse_magic(command: &str) -> Result<Option<MagicCommand>, ParseReplInputErro
     let Some(name) = parts.next() else {
         return Ok(None);
     };
-    let Some(command) = magic_command_name(name) else {
+    let Some(spec) = spec_named(name) else {
         return Ok(None);
     };
     let mut arguments = Vec::new();
     for part in parts {
         arguments.push(part);
     }
-
-    let command = match command {
-        MagicCommandName::Help => help_argument(&arguments),
-        MagicCommandName::History => no_arguments(name, &arguments, InterpreterCommand::History),
-        MagicCommandName::Show => turn_argument(name, &arguments, InterpreterCommand::Show),
-        MagicCommandName::Output => turn_argument(name, &arguments, InterpreterCommand::Output),
-        MagicCommandName::Context => no_arguments(name, &arguments, InterpreterCommand::Context),
-        MagicCommandName::Skills => no_arguments(name, &arguments, InterpreterCommand::Skills),
-        MagicCommandName::Request => request_arguments(&arguments),
-        MagicCommandName::Diff => no_arguments(name, &arguments, InterpreterCommand::Diff),
-        MagicCommandName::Fork => turn_argument(name, &arguments, InterpreterCommand::Fork),
-        MagicCommandName::Sessions => no_arguments(name, &arguments, InterpreterCommand::Sessions),
-        MagicCommandName::Switch => session_argument(name, &arguments),
-        MagicCommandName::Quit => quit_arguments(name, &arguments),
-    }?;
-    Ok(Some(command))
-}
-
-fn help_argument(arguments: &[&str]) -> Result<MagicCommand, ParseReplInputError> {
-    if arguments.is_empty() {
-        return Ok(MagicCommand::Help(None));
-    }
-    let [topic] = arguments else {
-        return Err(ParseReplInputError::new(
-            "`/help` accepts at most one command name",
-        ));
-    };
-    let topic = topic.trim_start_matches('/');
-    let Some(topic) = magic_command_name(topic) else {
-        return Err(ParseReplInputError::new(format!(
-            "unknown help topic `{topic}`; use `/help` to list commands"
-        )));
-    };
-    Ok(MagicCommand::Help(Some(topic)))
-}
-
-fn request_arguments(arguments: &[&str]) -> Result<MagicCommand, ParseReplInputError> {
-    if arguments.is_empty() {
-        return Ok(MagicCommand::Interpreter(InterpreterCommand::Request(None)));
-    }
-    if let [turn] = arguments {
-        let Ok(turn) = turn.parse::<u64>() else {
-            return Err(ParseReplInputError::new(format!(
-                "invalid turn number `{turn}` for `/request`"
-            )));
-        };
-        return Ok(MagicCommand::Interpreter(InterpreterCommand::Request(
-            Some(turn),
-        )));
-    }
-    if let ["diff", before, after] = arguments {
-        let Ok(before) = before.parse::<u64>() else {
-            return Err(ParseReplInputError::new(format!(
-                "invalid turn number `{before}` for `/request diff`"
-            )));
-        };
-        let Ok(after) = after.parse::<u64>() else {
-            return Err(ParseReplInputError::new(format!(
-                "invalid turn number `{after}` for `/request diff`"
-            )));
-        };
-        return Ok(MagicCommand::Interpreter(InterpreterCommand::RequestDiff {
-            before,
-            after,
-        }));
-    }
-    Err(ParseReplInputError::new(
-        "`/request` accepts no arguments, one turn, or `diff BEFORE AFTER`",
-    ))
-}
-
-fn no_arguments(
-    name: &str,
-    arguments: &[&str],
-    command: InterpreterCommand,
-) -> Result<MagicCommand, ParseReplInputError> {
-    if arguments.is_empty() {
-        return Ok(MagicCommand::Interpreter(command));
-    }
-    Err(ParseReplInputError::new(format!(
-        "`/{name}` does not accept arguments"
-    )))
-}
-
-fn quit_arguments(name: &str, arguments: &[&str]) -> Result<MagicCommand, ParseReplInputError> {
-    if arguments.is_empty() {
-        return Ok(MagicCommand::Quit);
-    }
-    Err(ParseReplInputError::new(format!(
-        "`/{name}` does not accept arguments"
-    )))
-}
-
-fn turn_argument(
-    name: &str,
-    arguments: &[&str],
-    command: fn(u64) -> InterpreterCommand,
-) -> Result<MagicCommand, ParseReplInputError> {
-    let [turn] = arguments else {
-        return Err(ParseReplInputError::new(format!(
-            "`/{name}` requires one turn number"
-        )));
-    };
-    let Ok(turn) = turn.parse::<u64>() else {
-        return Err(ParseReplInputError::new(format!(
-            "invalid turn number `{turn}` for `/{name}`"
-        )));
-    };
-    Ok(MagicCommand::Interpreter(command(turn)))
-}
-
-fn session_argument(name: &str, arguments: &[&str]) -> Result<MagicCommand, ParseReplInputError> {
-    let [session] = arguments else {
-        return Err(ParseReplInputError::new(format!(
-            "`/{name}` requires one session name or ID"
-        )));
-    };
-    Ok(MagicCommand::Interpreter(InterpreterCommand::Switch(
-        (*session).to_owned(),
-    )))
+    Ok(Some(spec.parse(&arguments)?))
 }

@@ -6,13 +6,14 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::capability::CancellationToken;
 use crate::capability::parallel::ParallelProvider;
 use crate::capability::{
-    Capability, CapabilityErrorCode, CapabilityExecutor, CapabilityId, CapabilityInvocation,
-    CapabilityOutcome, CapabilityProvider, ProviderSetupError, SessionContext, ToolContract,
+    Capability, CapabilityErrorCode, CapabilityExecutor, CapabilityOutcome, CapabilityProvider,
+    ProviderSetupError, SessionContext, ToolContract, ToolId, ToolInvocation,
 };
 use crate::provider::conversation::ConversationError;
-use crate::provider::model::{CancellationToken, ConversationModel};
+use crate::provider::model::ConversationModel;
 use crate::runtime::agent::AgentEnvironment;
 use crate::runtime::agent::CodingAgent;
 use crate::runtime::context::PromptTransform;
@@ -37,12 +38,12 @@ pub enum HarnessError {
     /// Two providers registered the same tool contract.
     DuplicateToolContract {
         /// Stores the duplicated tool identity.
-        tool: CapabilityId,
+        tool: ToolId,
     },
     /// A tool contract did not contain an object-shaped parameter schema.
     InvalidToolContract {
         /// Stores the invalid tool identity.
-        tool: CapabilityId,
+        tool: ToolId,
     },
     /// A profile identity was empty.
     EmptyProfileIdentity,
@@ -195,7 +196,7 @@ impl CapabilityProvider for SingleCapabilityProvider {
         context: &SessionContext,
     ) -> Result<Box<dyn CapabilityExecutor>, ProviderSetupError> {
         Ok(Box::new(SingleCapabilityExecutor {
-            capability_id: self.contract.id().clone(),
+            tool_id: self.contract.id().clone(),
             capability: Arc::clone(&self.capability),
             context: context.clone(),
         }))
@@ -203,30 +204,89 @@ impl CapabilityProvider for SingleCapabilityProvider {
 }
 
 struct SingleCapabilityExecutor {
-    capability_id: CapabilityId,
+    tool_id: ToolId,
     capability: Arc<dyn Capability>,
     context: SessionContext,
 }
 
 impl CapabilityExecutor for SingleCapabilityExecutor {
-    fn execute(&mut self, invocation: CapabilityInvocation) -> CapabilityOutcome {
-        if invocation.capability_id() != &self.capability_id {
+    fn execute(&mut self, invocation: ToolInvocation) -> CapabilityOutcome {
+        if invocation.tool_id() != &self.tool_id {
             return CapabilityOutcome::error(
                 CapabilityErrorCode::UnknownCapability,
                 format!(
                     "capability executor does not own {}",
-                    invocation.capability_id().as_str()
+                    invocation.tool_id().as_str()
                 ),
             );
         }
-        let (_capability_id, arguments) = invocation.into_parts();
+        let (_tool_id, arguments) = invocation.into_parts();
         self.capability.execute(&self.context, arguments)
+    }
+}
+
+/// Per-session choices layered over one reusable [`Harness`].
+///
+/// # Examples
+///
+/// ```
+/// use ansi::SessionOptions;
+/// use ansi::skill::SkillSelector;
+///
+/// let options = SessionOptions::new()
+///     .profile("pi")
+///     .skills(SkillSelector::None)
+///     .environment_discovery(false);
+/// # let _ = options;
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct SessionOptions {
+    profile: Option<String>,
+    skills: SkillSelector,
+    skill_roots: Vec<PathBuf>,
+    environment_discovery: Option<bool>,
+}
+
+impl SessionOptions {
+    /// Starts from the harness defaults: its default profile, every discovered skill.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Selects a compiled profile by identity instead of the harness default.
+    #[must_use]
+    pub fn profile(mut self, identity: impl Into<String>) -> Self {
+        self.profile = Some(identity.into());
+        self
+    }
+
+    /// Selects which discovered skills the session may activate.
+    #[must_use]
+    pub fn skills(mut self, selector: SkillSelector) -> Self {
+        self.skills = selector;
+        self
+    }
+
+    /// Adds one directory searched for skills in addition to the harness policy.
+    #[must_use]
+    pub fn skill_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.skill_roots.push(root.into());
+        self
+    }
+
+    /// Overrides the harness default for platform and CLI discovery.
+    #[must_use]
+    pub const fn environment_discovery(mut self, enabled: bool) -> Self {
+        self.environment_discovery = Some(enabled);
+        self
     }
 }
 
 /// Builds one reusable, workspace-independent [`Harness`].
 pub struct HarnessBuilder {
-    world_providers: Vec<Box<dyn WorldProvider>>,
+    world_provider: Option<Box<dyn WorldProvider>>,
+    duplicate_world: bool,
     providers: Vec<Box<dyn CapabilityProvider>>,
     profiles: Vec<ModelProfile>,
     default_profile: Option<String>,
@@ -238,7 +298,8 @@ pub struct HarnessBuilder {
 impl HarnessBuilder {
     fn new() -> Self {
         Self {
-            world_providers: Vec::new(),
+            world_provider: None,
+            duplicate_world: false,
             providers: Vec::new(),
             profiles: Vec::new(),
             default_profile: None,
@@ -261,7 +322,10 @@ impl HarnessBuilder {
     /// ```
     #[must_use]
     pub fn world(mut self, provider: impl WorldProvider + 'static) -> Self {
-        self.world_providers.push(Box::new(provider));
+        if self.world_provider.is_some() {
+            self.duplicate_world = true;
+        }
+        self.world_provider = Some(Box::new(provider));
         self
     }
 
@@ -338,12 +402,12 @@ impl HarnessBuilder {
             | PromptTransform::StructuralTrim { .. }
             | PromptTransform::DropOldest { .. } => {}
         }
-        if self.world_providers.len() > 1 {
+        if self.duplicate_world {
             return Err(HarnessError::MultipleWorlds);
         }
 
         let mut registered_tools = BTreeSet::new();
-        if let Some(provider) = self.world_providers.first() {
+        if let Some(provider) = &self.world_provider {
             for contract in provider.contracts() {
                 register_contract(&contract, &mut registered_tools)?;
             }
@@ -404,10 +468,8 @@ impl HarnessBuilder {
             });
         }
 
-        let mut world_providers = self.world_providers;
-        let world_provider = world_providers.pop();
         Ok(Harness {
-            world_provider,
+            world_provider: self.world_provider,
             providers,
             profiles,
             default_profile,
@@ -420,7 +482,7 @@ impl HarnessBuilder {
 
 fn register_contract(
     contract: &ToolContract,
-    registered: &mut BTreeSet<CapabilityId>,
+    registered: &mut BTreeSet<ToolId>,
 ) -> Result<(), HarnessError> {
     if contract.id().as_str().trim().is_empty() {
         return Err(HarnessError::EmptyToolId);
@@ -445,7 +507,7 @@ struct CompiledProfile {
 
 struct ProviderRegistration {
     provider: Box<dyn CapabilityProvider>,
-    tools: Vec<CapabilityId>,
+    tools: Vec<ToolId>,
 }
 
 /// A validated, reusable runtime composed from static providers and profiles.
@@ -468,7 +530,15 @@ impl Harness {
 
     /// Builds the packaged Pi-default runtime used by the repository binary.
     pub fn builtin() -> Result<Self, HarnessError> {
-        Self::builder()
+        HarnessBuilder::builtin().build()
+    }
+}
+
+impl HarnessBuilder {
+    /// Starts from the packaged runtime so callers can adjust it before building.
+    #[must_use]
+    pub fn builtin() -> Self {
+        Harness::builder()
             .world(FilesystemProvider)
             .provider(ParallelProvider::from_environment())
             .default_profile(
@@ -486,9 +556,10 @@ impl Harness {
                     .bind(crate::surface::profile::web::search())
                     .bind(crate::surface::profile::web::fetch()),
             )
-            .build()
     }
+}
 
+impl Harness {
     /// Returns the compiled profile identities in stable order.
     pub fn profile_names(&self) -> impl ExactSizeIterator<Item = &str> {
         self.profiles.keys().map(String::as_str)
@@ -500,47 +571,36 @@ impl Harness {
         self.default_profile.as_deref()
     }
 
-    /// Returns whether new sessions discover platform and catalogued CLI facts.
-    #[must_use]
-    pub const fn environment_discovery_enabled(&self) -> bool {
-        self.environment_discovery
-    }
-
-    /// Overrides platform and catalogued CLI discovery for subsequently created sessions.
-    #[must_use]
-    pub const fn with_environment_discovery(mut self, enabled: bool) -> Self {
-        self.environment_discovery = enabled;
-        self
-    }
-
     pub(crate) fn profile_selectors(&self) -> impl Iterator<Item = &str> {
         self.profiles.keys().map(String::as_str)
     }
 
-    /// Creates a workspace-bound session using a profile identity or harness default.
+    /// Creates a workspace-bound session from the harness defaults and `options`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the profile is unknown, the world or a provider
+    /// cannot start in `root`, or skill discovery fails.
     pub fn session(
         &self,
         root: impl AsRef<Path>,
-        requested: Option<&str>,
+        options: SessionOptions,
     ) -> Result<HarnessSession, HarnessError> {
-        self.session_with_skills(root, requested, SkillSelector::All, Vec::new())
-    }
-
-    /// Creates a workspace-bound session with process-local skill selection.
-    pub fn session_with_skills(
-        &self,
-        root: impl AsRef<Path>,
-        requested: Option<&str>,
-        selector: SkillSelector,
-        additional_roots: Vec<PathBuf>,
-    ) -> Result<HarnessSession, HarnessError> {
-        let (tools, world, profile, surface) = self.start_session(root, requested)?;
+        let SessionOptions {
+            profile,
+            skills,
+            skill_roots,
+            environment_discovery,
+        } = options;
+        let environment_discovery = environment_discovery.unwrap_or(self.environment_discovery);
+        let (tools, world, profile, surface) =
+            self.start_session(root, profile.as_deref(), environment_discovery)?;
         let mut policy = self.skill_policy.clone();
-        for root in additional_roots {
+        for root in skill_roots {
             policy = policy.with_root(root);
         }
         let catalog =
-            discover_skills(tools.root(), &policy, &selector).map_err(HarnessError::Skill)?;
+            discover_skills(tools.root(), &policy, &skills).map_err(HarnessError::Skill)?;
         if !catalog.effective.is_empty() {
             for definition in surface.definitions() {
                 if definition.name() == "activate_skill"
@@ -553,7 +613,7 @@ impl Harness {
             }
         }
         Ok(HarnessSession {
-            tools: SessionEnvironment {
+            environment: SessionEnvironment {
                 router: tools,
                 world,
             },
@@ -568,12 +628,12 @@ impl Harness {
         &self,
         root: impl AsRef<Path>,
         requested: Option<&str>,
+        environment_discovery: bool,
     ) -> Result<(CapabilityRouter, Box<dyn World>, ModelProfile, ModelSurface), HarnessError> {
         let identity = self.resolve_profile(requested)?;
         let compiled = self.profiles.get(identity).expect("resolved profile");
-        let context =
-            SessionContext::new_with_environment_discovery(root, self.environment_discovery)
-                .map_err(HarnessError::SessionSetup)?;
+        let context = SessionContext::new_with_environment_discovery(root, environment_discovery)
+            .map_err(HarnessError::SessionSetup)?;
         let world = match &self.world_provider {
             Some(provider) => provider
                 .start(&context)
@@ -596,7 +656,7 @@ impl Harness {
         let mut surface = compiled.surface.clone();
         if let Some(environment) = context.execution_environment() {
             surface.append_description_for_target(
-                &CapabilityId::new(crate::capability::builtin::PROCESS_BASH),
+                &ToolId::new(crate::world::contracts::PROCESS_BASH),
                 &environment.bash_description_context(context.workspace_root()),
             );
         }
@@ -634,7 +694,7 @@ impl Harness {
 
 /// A validated workspace-bound session ready to attach to a conversation model.
 pub struct HarnessSession {
-    tools: SessionEnvironment,
+    environment: SessionEnvironment,
     profile: ModelProfile,
     surface: ModelSurface,
     catalog: SkillCatalogSnapshot,
@@ -653,14 +713,14 @@ impl HarnessSession {
         self,
         model: M,
         task: impl Into<String>,
-    ) -> Result<CodingAgent<M, SessionEnvironment>, ConversationError>
+    ) -> Result<CodingAgent<M>, ConversationError>
     where
         M: ConversationModel,
     {
-        let root = self.tools.router.root().to_path_buf();
+        let root = self.environment.router.root().to_path_buf();
         let agent = CodingAgent::from_session(
             model,
-            self.tools,
+            Box::new(self.environment),
             task,
             self.profile,
             self.surface,
@@ -676,23 +736,23 @@ impl HarnessSession {
     ///
     /// ```no_run
     /// use ansi::Harness;
-    /// # use ansi::provider::model::OpenAiChatCompletionsModel;
+    /// # use ansi::provider::model::openai::OpenAiChatCompletionsModel;
     /// # fn example(model: OpenAiChatCompletionsModel) -> Result<(), Box<dyn std::error::Error>> {
     /// let harness = Harness::builtin()?;
-    /// let session = harness.session(".", None)?;
+    /// let session = harness.session(".", ansi::SessionOptions::new())?;
     /// let agent = session.into_interactive_agent(model);
     /// assert!(agent.conversation().messages().is_empty());
     /// # Ok(())
     /// # }
     /// ```
-    pub fn into_interactive_agent<M>(self, model: M) -> CodingAgent<M, SessionEnvironment>
+    pub fn into_interactive_agent<M>(self, model: M) -> CodingAgent<M>
     where
         M: ConversationModel,
     {
-        let root = self.tools.router.root().to_path_buf();
+        let root = self.environment.router.root().to_path_buf();
         CodingAgent::from_interactive_session(
             model,
-            self.tools,
+            Box::new(self.environment),
             self.profile,
             self.surface,
             self.catalog,
@@ -710,26 +770,20 @@ impl HarnessSession {
     /// Returns the canonical workspace root.
     #[must_use]
     pub fn workspace_root(&self) -> &Path {
-        self.tools.router.root()
+        self.environment.router.root()
     }
 
     /// Returns platform and CLI capabilities discovered for this session.
     #[must_use]
     pub fn execution_environment(&self) -> Option<&crate::environment::ExecutionEnvironment> {
-        self.tools.router.context.execution_environment()
+        self.environment.router.context.execution_environment()
     }
 }
 
 /// Combines the workspace world and extension executors used by one agent session.
-pub struct SessionEnvironment {
+pub(crate) struct SessionEnvironment {
     router: CapabilityRouter,
     world: Box<dyn World>,
-}
-
-impl CapabilityExecutor for SessionEnvironment {
-    fn execute(&mut self, invocation: CapabilityInvocation) -> CapabilityOutcome {
-        self.router.execute(invocation)
-    }
 }
 
 impl AgentEnvironment for SessionEnvironment {
@@ -749,7 +803,11 @@ impl AgentEnvironment for SessionEnvironment {
         self.world.execute(action, cancellation)
     }
 
-    fn execute_capability(&mut self, invocation: CapabilityInvocation) -> CapabilityOutcome {
+    fn action_retry_policy(&self, action: &Action) -> Option<crate::effect::RetryPolicy> {
+        self.world.retry_policy(action)
+    }
+
+    fn execute_capability(&mut self, invocation: ToolInvocation) -> CapabilityOutcome {
         self.router.execute(invocation)
     }
 }
@@ -758,7 +816,7 @@ impl AgentEnvironment for SessionEnvironment {
 pub(crate) struct CapabilityRouter {
     context: SessionContext,
     executors: Vec<Box<dyn CapabilityExecutor>>,
-    routes: BTreeMap<CapabilityId, usize>,
+    routes: BTreeMap<ToolId, usize>,
 }
 
 impl CapabilityRouter {
@@ -768,13 +826,13 @@ impl CapabilityRouter {
 }
 
 impl CapabilityExecutor for CapabilityRouter {
-    fn execute(&mut self, invocation: CapabilityInvocation) -> CapabilityOutcome {
-        let Some(provider_index) = self.routes.get(invocation.capability_id()).copied() else {
+    fn execute(&mut self, invocation: ToolInvocation) -> CapabilityOutcome {
+        let Some(provider_index) = self.routes.get(invocation.tool_id()).copied() else {
             return CapabilityOutcome::error(
                 CapabilityErrorCode::UnknownCapability,
                 format!(
                     "no provider owns internal capability {}",
-                    invocation.capability_id().as_str()
+                    invocation.tool_id().as_str()
                 ),
             );
         };

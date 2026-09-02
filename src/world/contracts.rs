@@ -3,7 +3,7 @@
 use schemars::{JsonSchema, schema_for};
 use serde::Deserialize;
 
-use crate::capability::{CapabilityId, ToolContract};
+use crate::capability::{ToolContract, ToolId};
 use crate::semantic::action::SearchOutput;
 
 /// Identifies the canonical file-read tool contract.
@@ -35,7 +35,7 @@ pub fn contracts() -> Vec<ToolContract> {
 fn contract<T: JsonSchema>(id: &str) -> ToolContract {
     let parameters = serde_json::to_value(schema_for!(T))
         .expect("a generated JSON Schema is always serializable");
-    ToolContract::new(CapabilityId::new(id), parameters)
+    ToolContract::new(ToolId::new(id), parameters)
 }
 
 /// Canonical arguments for [`FS_READ`].

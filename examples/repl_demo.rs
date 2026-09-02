@@ -1,53 +1,39 @@
 //! Runs the terminal REPL against a credential-free mock host.
+//!
+//! Text input replays a scripted agent turn through the same compact presenter
+//! the real CLI uses, so the transient activity stack, streamed answer, and
+//! turn summary look exactly like a live session without a model or a shell.
 
 use std::env;
 use std::io;
+use std::thread;
+use std::time::Duration;
 
-use ansi::interpreter::InterpreterCommand;
+use ansi::interpreter::{ActionSummary, InterpreterCommand};
 use ansi::ui::line::{
-    CommandOutcome, CommandResult, MagicCommand, OutputStyle, ReplEvent, ReplInput, ReplOutput,
-    ReplRenderer, ReplSession, TerminalRepl, magic_command_help,
+    ActivityKind, CommandOutcome, CommandResult, HumanTurnPresenter, InterpreterActivity,
+    InterpreterEvent, MagicCommand, OutputStyle, PresentationMode, ReplEvent, ReplInput,
+    ReplSession, TerminalRepl, TurnCompletion, magic_command_help,
 };
+
+type Presenter = HumanTurnPresenter<io::Stdout>;
+
+const BEAT: Duration = Duration::from_millis(350);
 
 struct MockHost;
 
 impl MockHost {
-    fn respond(
-        &mut self,
-        input: ReplInput,
-        output: &mut ReplRenderer<io::Stdout>,
-    ) -> io::Result<HostAction> {
+    fn respond(&mut self, input: ReplInput, output: &mut Presenter) -> io::Result<HostAction> {
         match input {
             ReplInput::Text(_instruction) => {
-                output.render(&ReplOutput::ShellCommand("cargo test parser".into()))?;
-                output.render(&ReplOutput::CommandResult(CommandResult {
-                    outcome: CommandOutcome::Failed,
-                    exit_code: Some(101),
-                    duration_millis: 2_000,
-                    captured_lines: 186,
-                    capture_truncated: false,
-                    excerpt: vec![String::from("error: 2 tests failed")],
-                }))?;
-                output.render(&ReplOutput::FileEdited("src/parser.rs".into()))?;
-                output.render(&ReplOutput::FileEdited("tests/parser.rs".into()))?;
-                output.render(&ReplOutput::ShellCommand("cargo test parser".into()))?;
-                output.render(&ReplOutput::CommandResult(CommandResult {
-                    outcome: CommandOutcome::Succeeded,
-                    exit_code: Some(0),
-                    duration_millis: 900,
-                    captured_lines: 18,
-                    capture_truncated: false,
-                    excerpt: vec![String::from("✓ 18 passed")],
-                }))?;
-                output.render(&ReplOutput::AssistantDelta("Fixed empty ".into()))?;
-                output.render(&ReplOutput::AssistantDelta(
-                    "alternatives and added the regression test.".into(),
-                ))?;
-                output.flush()?;
+                for event in scripted_agent_turn() {
+                    output.render(&event)?;
+                    thread::sleep(BEAT);
+                }
                 Ok(HostAction::Continue)
             }
             ReplInput::Shell(command) => {
-                output.render(&ReplOutput::Notice(format!(
+                output.render(&InterpreterEvent::Notice(format!(
                     "mock host received `{command}`; nothing was executed"
                 )))?;
                 Ok(HostAction::Continue)
@@ -56,93 +42,119 @@ impl MockHost {
         }
     }
 
-    fn magic(
-        &mut self,
-        command: MagicCommand,
-        output: &mut ReplRenderer<io::Stdout>,
-    ) -> io::Result<HostAction> {
+    fn magic(&mut self, command: MagicCommand, output: &mut Presenter) -> io::Result<HostAction> {
         match command {
             MagicCommand::Help(topic) => {
-                output.render(&ReplOutput::Notice(magic_command_help(topic)))?;
+                output.render(&InterpreterEvent::Notice(magic_command_help(topic)))?;
                 Ok(HostAction::Continue)
             }
-            MagicCommand::Interpreter(command) => self.interpreter(command, output),
+            MagicCommand::Interpreter(command) => {
+                output.render(&InterpreterEvent::Notice(mock_notice(&command)))?;
+                Ok(HostAction::Continue)
+            }
             MagicCommand::Quit => Ok(HostAction::Quit),
         }
     }
+}
 
-    fn interpreter(
-        &mut self,
-        command: InterpreterCommand,
-        output: &mut ReplRenderer<io::Stdout>,
-    ) -> io::Result<HostAction> {
-        match command {
-            InterpreterCommand::History => {
-                output.render(&ReplOutput::Notice(
-                    "reedline keeps input history for this demo process".into(),
-                ))?;
-                Ok(HostAction::Continue)
-            }
-            InterpreterCommand::Show(turn) => {
-                output.render(&ReplOutput::Notice(format!(
-                    "mock host would show turn {turn}"
-                )))?;
-                Ok(HostAction::Continue)
-            }
-            InterpreterCommand::Output(turn) => {
-                output.render(&ReplOutput::Notice(format!(
-                    "mock host would show complete command output for turn {turn}"
-                )))?;
-                Ok(HostAction::Continue)
-            }
-            InterpreterCommand::Fork(turn) => {
-                output.render(&ReplOutput::Notice(format!(
-                    "mock host would fork from turn {turn}"
-                )))?;
-                Ok(HostAction::Continue)
-            }
-            InterpreterCommand::Sessions => {
-                output.render(&ReplOutput::Notice("main (current)".into()))?;
-                Ok(HostAction::Continue)
-            }
-            InterpreterCommand::Switch(session) => {
-                output.render(&ReplOutput::Notice(format!(
-                    "mock host would switch to `{session}`"
-                )))?;
-                Ok(HostAction::Continue)
-            }
-            InterpreterCommand::Context => {
-                output.render(&ReplOutput::Notice(
-                    "mock context: no model is connected".into(),
-                ))?;
-                Ok(HostAction::Continue)
-            }
-            InterpreterCommand::Skills => {
-                output.render(&ReplOutput::Notice(
-                    "mock host has no configured skills".into(),
-                ))?;
-                Ok(HostAction::Continue)
-            }
-            InterpreterCommand::Request(turn) => {
-                output.render(&ReplOutput::Notice(format!(
-                    "mock request inspection for {turn:?}: no model is connected"
-                )))?;
-                Ok(HostAction::Continue)
-            }
-            InterpreterCommand::RequestDiff { before, after } => {
-                output.render(&ReplOutput::Notice(format!(
-                    "mock request diff for turns {before} and {after}: no model is connected"
-                )))?;
-                Ok(HostAction::Continue)
-            }
-            InterpreterCommand::Diff => {
-                output.render(&ReplOutput::Notice(
-                    "mock diff: no files were changed".into(),
-                ))?;
-                Ok(HostAction::Continue)
-            }
+fn mock_notice(command: &InterpreterCommand) -> String {
+    match command {
+        InterpreterCommand::History => {
+            "reedline keeps input history for this demo process".to_owned()
         }
+        InterpreterCommand::Show(turn) => format!("mock host would show turn {turn}"),
+        InterpreterCommand::Output(turn) => {
+            format!("mock host would show complete command output for turn {turn}")
+        }
+        InterpreterCommand::Fork(turn) => format!("mock host would fork from turn {turn}"),
+        InterpreterCommand::Sessions => "main (current)".to_owned(),
+        InterpreterCommand::Switch(session) => format!("mock host would switch to `{session}`"),
+        InterpreterCommand::Context => "mock context: no model is connected".to_owned(),
+        InterpreterCommand::Skills => "mock host has no configured skills".to_owned(),
+        InterpreterCommand::Request(turn) => {
+            format!("mock request inspection for {turn:?}: no model is connected")
+        }
+        InterpreterCommand::RequestDiff { before, after } => {
+            format!("mock request diff for turns {before} and {after}: no model is connected")
+        }
+        InterpreterCommand::Diff => "mock diff: no files were changed".to_owned(),
     }
+}
+
+fn scripted_agent_turn() -> Vec<InterpreterEvent> {
+    vec![
+        thinking(0),
+        thinking(1_100),
+        InterpreterEvent::ActionStarted(ActionSummary::Read {
+            path: "src/parser.rs".into(),
+        }),
+        running(0),
+        finished_running(40),
+        InterpreterEvent::ActionStarted(ActionSummary::Search {
+            pattern: "parse_error".into(),
+        }),
+        running(0),
+        finished_running(80),
+        thinking(0),
+        InterpreterEvent::ShellCommand("cargo test parser".into()),
+        running(0),
+        running(1_200),
+        InterpreterEvent::CommandResult(CommandResult {
+            outcome: CommandOutcome::Failed,
+            exit_code: Some(101),
+            duration_millis: 2_000,
+            captured_lines: 186,
+            capture_truncated: false,
+            excerpt: vec![String::from("error: 2 tests failed")],
+        }),
+        thinking(0),
+        InterpreterEvent::ActionStarted(ActionSummary::Edit {
+            path: "src/parser.rs".into(),
+        }),
+        running(0),
+        finished_running(30),
+        InterpreterEvent::FileEdited("src/parser.rs".into()),
+        InterpreterEvent::ActionStarted(ActionSummary::Edit {
+            path: "tests/parser.rs".into(),
+        }),
+        running(0),
+        finished_running(30),
+        InterpreterEvent::FileEdited("tests/parser.rs".into()),
+        InterpreterEvent::ShellCommand("cargo test parser".into()),
+        running(0),
+        InterpreterEvent::CommandResult(CommandResult {
+            outcome: CommandOutcome::Succeeded,
+            exit_code: Some(0),
+            duration_millis: 900,
+            captured_lines: 18,
+            capture_truncated: false,
+            excerpt: vec![String::from("✓ 18 passed")],
+        }),
+        thinking(0),
+        InterpreterEvent::AssistantDelta("Fixed empty ".into()),
+        InterpreterEvent::AssistantDelta("alternatives and added the regression test.".into()),
+    ]
+}
+
+fn thinking(elapsed_millis: u64) -> InterpreterEvent {
+    InterpreterEvent::Activity(InterpreterActivity {
+        kind: ActivityKind::Thinking { attempt: 1 },
+        elapsed_millis,
+    })
+}
+
+fn running(elapsed_millis: u64) -> InterpreterEvent {
+    InterpreterEvent::Activity(InterpreterActivity {
+        kind: ActivityKind::Running,
+        elapsed_millis,
+    })
+}
+
+fn finished_running(elapsed_millis: u64) -> InterpreterEvent {
+    InterpreterEvent::ActivityFinished(InterpreterActivity {
+        kind: ActivityKind::Running,
+        elapsed_millis,
+    })
 }
 
 enum HostAction {
@@ -157,7 +169,7 @@ fn main() -> io::Result<()> {
     let mut repl = TerminalRepl::new();
     let output = io::stdout();
     let style = OutputStyle::detect(&output);
-    let mut output = ReplRenderer::new(output, session.next_turn(), style);
+    let mut output = HumanTurnPresenter::new(output, session.next_turn(), style);
     let mut host = MockHost;
 
     loop {
@@ -165,8 +177,14 @@ fn main() -> io::Result<()> {
         match event {
             ReplEvent::Submitted(submission) => {
                 let turn = submission.turn();
-                output.set_turn(turn.unwrap_or(session.next_turn()))?;
-                let action = host.respond(submission.into_input(), &mut output)?;
+                let input = submission.into_input();
+                let mode = match &input {
+                    ReplInput::Text(_instruction) => PresentationMode::CompactAgentTurn,
+                    ReplInput::Shell(_) | ReplInput::Magic(_) => PresentationMode::Detailed,
+                };
+                output.begin_submission(turn.unwrap_or(session.next_turn()), mode)?;
+                let action = host.respond(input, &mut output)?;
+                output.finish_turn(TurnCompletion::Succeeded)?;
                 if let Some(turn) = turn {
                     session.set_next_turn(turn + 1);
                 }
@@ -177,11 +195,11 @@ fn main() -> io::Result<()> {
             }
             ReplEvent::InputCancelled => {}
             ReplEvent::CancelRequested => {
-                output.render(&ReplOutput::Status("cancellation requested".into()))?;
+                output.render(&InterpreterEvent::Status("cancellation requested".into()))?;
             }
             ReplEvent::QuitRequested => break,
             ReplEvent::ParseError(error) => {
-                output.render(&ReplOutput::Error(error.to_string()))?;
+                output.render(&InterpreterEvent::Error(error.to_string()))?;
             }
         }
     }

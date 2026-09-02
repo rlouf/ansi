@@ -1,19 +1,28 @@
 //! Runs stateful coding-agent sessions independently of user-interface concerns.
+//!
+//! A user interface depends on this module alone: every type it needs to
+//! submit input, render events, or show history is defined or re-exported here.
 
 mod activity;
+mod coordinator;
 mod driver;
 mod event;
 mod host;
-pub(crate) mod projection;
+pub(crate) mod inspect;
+mod record;
 mod request;
-mod session;
 
-pub use crate::session::output::{CommandOutcome, CommandResult, RecordedOutput};
-pub use crate::session::transcript::ShellInput;
+pub use crate::runtime::agent::{PromptPreview, UserShellInvocation};
+pub use crate::runtime::trajectory::ModelAttempt;
+pub use crate::semantic::observation::CommandFinished;
+pub use crate::skill::{SkillDiagnosticSeverity, SkillScope};
+pub use crate::transcript::ShellInput;
+pub use crate::transcript::output::{ActionSummary, CommandOutcome, CommandResult, RecordedOutput};
 pub use driver::{Interpreter, InterpreterError, StepBudget};
 pub use event::{
     ActivityKind, CommandOutputInspection, InterpreterActivity, InterpreterEvent,
     InterpreterInspection, InterpreterSessionSummary, SkillInspection, TurnInspection, TurnSummary,
 };
 pub use host::{HostError, HostProcessStatus, InterpreterHost};
+pub use record::compact_command_result;
 pub use request::{InterpreterCommand, InterpreterOutcome, InterpreterRequest};

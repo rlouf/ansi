@@ -1,36 +1,65 @@
 //! Projects detailed runtime events into a compact interactive transcript.
 
+use crate::interpreter::ActionSummary;
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
 use super::renderer::format_duration;
-use super::{ActivityKind, CommandOutcome, OutputStyle, ReplActivity, ReplOutput, ReplRenderer};
+use super::{
+    ActivityKind, CommandOutcome, InterpreterActivity, InterpreterEvent, OutputStyle, ReplRenderer,
+};
 
 const MAX_TRANSIENT_ACTIVITY_ROWS: usize = 5;
 
+/// Selects how much of a submission's activity stays on screen.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PresentationMode {
+pub enum PresentationMode {
+    /// Folds agent activity into a transient stack and a closing summary.
     CompactAgentTurn,
+    /// Prints every event as a durable line.
     Detailed,
 }
 
+/// Reports how a submission ended so the summary can say so.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TurnCompletion {
+pub enum TurnCompletion {
+    /// The interpreter finished the request.
     Succeeded,
+    /// The interpreter returned an error.
     Failed,
+    /// The user cancelled the request.
     Cancelled,
 }
 
-pub(crate) struct HumanTurnPresenter<W> {
+/// Renders interpreter events for a person, compacting agent turns.
+///
+/// # Examples
+///
+/// ```
+/// use ansi::ui::line::{
+///     HumanTurnPresenter, InterpreterEvent, OutputStyle, PresentationMode, TurnCompletion,
+/// };
+///
+/// let mut presenter = HumanTurnPresenter::new(Vec::new(), 1, OutputStyle::Plain);
+/// presenter.begin_submission(12, PresentationMode::CompactAgentTurn)?;
+/// presenter.render(&InterpreterEvent::AssistantText("Done.".into()))?;
+/// presenter.finish_turn(TurnCompletion::Succeeded)?;
+/// let output = String::from_utf8(presenter.into_inner()?).unwrap();
+/// assert!(output.contains("Done."));
+/// assert!(output.contains("/show 12 for details"));
+/// # Ok::<(), std::io::Error>(())
+/// ```
+pub struct HumanTurnPresenter<W> {
     renderer: ReplRenderer<W>,
     mode: PresentationMode,
     digest: Option<TurnDigest>,
 }
 
 impl<W: Write> HumanTurnPresenter<W> {
-    pub(crate) fn new(writer: W, turn: u64, style: OutputStyle) -> Self {
+    /// Creates a presenter that starts in detailed mode at `turn`.
+    pub fn new(writer: W, turn: u64, style: OutputStyle) -> Self {
         Self {
             renderer: ReplRenderer::new(writer, turn, style),
             mode: PresentationMode::Detailed,
@@ -38,7 +67,12 @@ impl<W: Write> HumanTurnPresenter<W> {
         }
     }
 
-    pub(crate) fn begin_submission(&mut self, turn: u64, mode: PresentationMode) -> io::Result<()> {
+    /// Starts rendering one submission under its turn number.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if pending output of the previous turn cannot be finished.
+    pub fn begin_submission(&mut self, turn: u64, mode: PresentationMode) -> io::Result<()> {
         self.renderer.set_turn(turn)?;
         self.mode = mode;
         self.digest = match mode {
@@ -48,14 +82,24 @@ impl<W: Write> HumanTurnPresenter<W> {
         Ok(())
     }
 
-    pub(crate) fn render(&mut self, output: &ReplOutput) -> io::Result<()> {
+    /// Renders one interpreter event in the current mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the underlying writer fails.
+    pub fn render(&mut self, output: &InterpreterEvent) -> io::Result<()> {
         match self.mode {
             PresentationMode::Detailed => self.renderer.render(output),
             PresentationMode::CompactAgentTurn => self.render_compact(output),
         }
     }
 
-    pub(crate) fn finish_turn(&mut self, completion: TurnCompletion) -> io::Result<()> {
+    /// Closes the submission, printing the compact summary when one was collected.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the underlying writer fails.
+    pub fn finish_turn(&mut self, completion: TurnCompletion) -> io::Result<()> {
         match self.mode {
             PresentationMode::Detailed => self.renderer.flush(),
             PresentationMode::CompactAgentTurn => {
@@ -69,44 +113,52 @@ impl<W: Write> HumanTurnPresenter<W> {
                     .as_millis()
                     .min(u128::from(u64::MAX)) as u64;
                 let summary = digest.summary(completion, elapsed_millis);
-                self.renderer.render(&ReplOutput::Status(summary))?;
+                self.renderer.render(&InterpreterEvent::Status(summary))?;
                 self.renderer.flush()
             }
         }
     }
 
-    pub(crate) fn flush(&mut self) -> io::Result<()> {
+    /// Finishes any streamed line and flushes the writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the underlying writer fails.
+    pub fn flush(&mut self) -> io::Result<()> {
         self.renderer.flush()
     }
 
-    #[cfg(test)]
-    fn into_inner(self) -> io::Result<W> {
+    /// Finishes pending output and returns the underlying writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the pending streamed line cannot be finished.
+    pub fn into_inner(self) -> io::Result<W> {
         self.renderer.into_inner()
     }
 
-    fn render_compact(&mut self, output: &ReplOutput) -> io::Result<()> {
+    fn render_compact(&mut self, output: &InterpreterEvent) -> io::Result<()> {
         let Some(digest) = self.digest.as_mut() else {
             return self.renderer.render(output);
         };
         match output {
-            ReplOutput::AssistantText(_text) => {
+            InterpreterEvent::AssistantText(_text) => {
                 digest.activities.clear();
                 self.renderer.render(output)
             }
-            ReplOutput::AssistantDelta(text) => {
+            InterpreterEvent::AssistantDelta(text) => {
                 if text.is_empty() {
                     return Ok(());
                 }
                 digest.activities.clear();
                 self.renderer.render(output)
             }
-            ReplOutput::ShellCommand(command) => {
+            InterpreterEvent::ShellCommand(command) => {
                 digest.activities.start_command(command.clone());
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
-            ReplOutput::CommandOutput(_output) => Ok(()),
-            ReplOutput::CommandResult(result) => {
+            InterpreterEvent::CommandResult(result) => {
                 digest.commands_run = digest.commands_run.saturating_add(1);
                 let failed = match result.outcome {
                     CommandOutcome::Succeeded => false,
@@ -122,49 +174,56 @@ impl<W: Write> HumanTurnPresenter<W> {
                 digest.commands_failed = digest.commands_failed.saturating_add(1);
                 let command = digest.activities.take_command();
                 if let Some(command) = command {
-                    self.renderer.render(&ReplOutput::ShellCommand(command))?;
+                    self.renderer
+                        .render(&InterpreterEvent::ShellCommand(command))?;
                 }
                 self.renderer.render(output)?;
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
-            ReplOutput::Activity(activity) => {
+            InterpreterEvent::Activity(activity) => {
                 digest.observe_activity_start(*activity);
                 digest.activities.observe(*activity, digest.model_steps);
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
-            ReplOutput::ActivityFinished(activity) => {
+            InterpreterEvent::ActivityFinished(activity) => {
                 digest.activities.finish(*activity, digest.model_steps);
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
-            ReplOutput::FileEdited(path) => {
+            InterpreterEvent::FileEdited(path) => {
                 digest.edited_files.insert(path.clone());
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
-            ReplOutput::Status(status) => {
+            InterpreterEvent::ActionStarted(summary) => {
+                digest.activities.start_action(summary);
+                let lines = digest.activities.rendered();
+                self.renderer.render_transient_stack(&lines)
+            }
+            InterpreterEvent::Status(status) => {
                 digest.activities.start_status(status.clone());
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
-            ReplOutput::Inspection(_inspection) => {
+            InterpreterEvent::Inspection(_inspection) => {
                 digest.activities.clear();
                 self.renderer.render(output)
             }
-            ReplOutput::Notice(_notice) => {
+            InterpreterEvent::Notice(_notice) => {
                 digest.activities.clear();
                 self.renderer.render(output)
             }
-            ReplOutput::Error(_error) => {
+            InterpreterEvent::Error(_error) => {
                 let activity = digest.activities.take_durable_active();
                 match activity {
                     Some(DurableActivity::Command(command)) => {
-                        self.renderer.render(&ReplOutput::ShellCommand(command))?;
+                        self.renderer
+                            .render(&InterpreterEvent::ShellCommand(command))?;
                     }
                     Some(DurableActivity::Status(status)) => {
-                        self.renderer.render(&ReplOutput::Status(status))?;
+                        self.renderer.render(&InterpreterEvent::Status(status))?;
                     }
                     None => {}
                 }
@@ -201,7 +260,7 @@ impl TurnDigest {
         }
     }
 
-    fn observe_activity_start(&mut self, activity: ReplActivity) {
+    fn observe_activity_start(&mut self, activity: InterpreterActivity) {
         let ActivityKind::Thinking { attempt } = activity.kind else {
             return;
         };
@@ -282,11 +341,18 @@ impl ActivityStack {
         self.completed.push_back(activity);
     }
 
+    fn start_action(&mut self, summary: &ActionSummary) {
+        self.active = Some(ActiveActivity::Status {
+            active: summary.started(),
+            completed: Some(summary.completed()),
+            elapsed_millis: 0,
+        });
+    }
+
     fn start_status(&mut self, status: String) {
-        let completed = completed_status(&status);
         self.active = Some(ActiveActivity::Status {
             active: status,
-            completed,
+            completed: None,
             elapsed_millis: 0,
         });
     }
@@ -298,7 +364,7 @@ impl ActivityStack {
         });
     }
 
-    fn observe(&mut self, activity: ReplActivity, model_step: usize) {
+    fn observe(&mut self, activity: InterpreterActivity, model_step: usize) {
         match activity.kind {
             ActivityKind::Thinking { attempt } => {
                 self.active = Some(ActiveActivity::Thinking {
@@ -347,7 +413,7 @@ impl ActivityStack {
         }
     }
 
-    fn finish(&mut self, activity: ReplActivity, model_step: usize) {
+    fn finish(&mut self, activity: InterpreterActivity, model_step: usize) {
         match activity.kind {
             ActivityKind::Thinking { attempt } => {
                 self.active = Some(ActiveActivity::Thinking {
@@ -550,28 +616,6 @@ impl ActiveActivity {
     }
 }
 
-fn completed_status(status: &str) -> Option<String> {
-    if let Some(target) = status.strip_prefix("reading ") {
-        return Some(format!("read {target}"));
-    }
-    if let Some(target) = status.strip_prefix("writing ") {
-        return Some(format!("wrote {target}"));
-    }
-    if let Some(target) = status.strip_prefix("editing ") {
-        return Some(format!("edited {target}"));
-    }
-    if let Some(pattern) = status.strip_prefix("finding files matching ") {
-        return Some(format!("found files matching {pattern}"));
-    }
-    if let Some(pattern) = status.strip_prefix("searching for ") {
-        return Some(format!("searched for {pattern}"));
-    }
-    if let Some(capability) = status.strip_prefix("using capability ") {
-        return Some(format!("used capability {capability}"));
-    }
-    None
-}
-
 fn activity_elapsed(elapsed_millis: u64) -> String {
     if elapsed_millis < 1_000 {
         return String::new();
@@ -587,7 +631,7 @@ fn counted(count: usize, singular: &str, plural: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::line::{CommandResult, ReplOutput};
+    use crate::ui::line::{CommandResult, InterpreterEvent};
 
     fn command_result(outcome: CommandOutcome) -> CommandResult {
         CommandResult {
@@ -611,19 +655,21 @@ mod tests {
             .begin_submission(12, PresentationMode::CompactAgentTurn)
             .unwrap();
         let events = [
-            ReplOutput::Activity(ReplActivity {
+            InterpreterEvent::Activity(InterpreterActivity {
                 kind: ActivityKind::Thinking { attempt: 1 },
                 elapsed_millis: 0,
             }),
-            ReplOutput::Status(String::from("reading src/parser.rs")),
-            ReplOutput::ShellCommand(String::from("cargo test parser")),
-            ReplOutput::Activity(ReplActivity {
+            InterpreterEvent::ActionStarted(ActionSummary::Read {
+                path: String::from("src/parser.rs"),
+            }),
+            InterpreterEvent::ShellCommand(String::from("cargo test parser")),
+            InterpreterEvent::Activity(InterpreterActivity {
                 kind: ActivityKind::Running,
                 elapsed_millis: 1_200,
             }),
-            ReplOutput::CommandResult(command_result(CommandOutcome::Succeeded)),
-            ReplOutput::FileEdited(PathBuf::from("src/parser.rs")),
-            ReplOutput::AssistantDelta(String::from("Fixed it.")),
+            InterpreterEvent::CommandResult(command_result(CommandOutcome::Succeeded)),
+            InterpreterEvent::FileEdited(PathBuf::from("src/parser.rs")),
+            InterpreterEvent::AssistantDelta(String::from("Fixed it.")),
         ];
         for event in &events {
             presenter.render(event).unwrap();
@@ -651,29 +697,33 @@ mod tests {
             .begin_submission(12, PresentationMode::CompactAgentTurn)
             .unwrap();
         let events = [
-            ReplOutput::Status(String::from("reading src/parser.rs")),
-            ReplOutput::Activity(ReplActivity {
+            InterpreterEvent::ActionStarted(ActionSummary::Read {
+                path: String::from("src/parser.rs"),
+            }),
+            InterpreterEvent::Activity(InterpreterActivity {
                 kind: ActivityKind::Running,
                 elapsed_millis: 0,
             }),
-            ReplOutput::ActivityFinished(ReplActivity {
+            InterpreterEvent::ActivityFinished(InterpreterActivity {
                 kind: ActivityKind::Running,
                 elapsed_millis: 40,
             }),
-            ReplOutput::Status(String::from("searching for parse_error")),
-            ReplOutput::Activity(ReplActivity {
+            InterpreterEvent::ActionStarted(ActionSummary::Search {
+                pattern: String::from("parse_error"),
+            }),
+            InterpreterEvent::Activity(InterpreterActivity {
                 kind: ActivityKind::Running,
                 elapsed_millis: 0,
             }),
-            ReplOutput::ActivityFinished(ReplActivity {
+            InterpreterEvent::ActivityFinished(InterpreterActivity {
                 kind: ActivityKind::Running,
                 elapsed_millis: 80,
             }),
-            ReplOutput::Activity(ReplActivity {
+            InterpreterEvent::Activity(InterpreterActivity {
                 kind: ActivityKind::Thinking { attempt: 1 },
                 elapsed_millis: 0,
             }),
-            ReplOutput::Activity(ReplActivity {
+            InterpreterEvent::Activity(InterpreterActivity {
                 kind: ActivityKind::Thinking { attempt: 1 },
                 elapsed_millis: 2_000,
             }),
@@ -701,17 +751,19 @@ mod tests {
             .unwrap();
         for index in 1..=6 {
             presenter
-                .render(&ReplOutput::Status(format!("reading src/file_{index}.rs")))
+                .render(&InterpreterEvent::ActionStarted(ActionSummary::Read {
+                    path: format!("src/file_{index}.rs"),
+                }))
                 .unwrap();
             presenter
-                .render(&ReplOutput::ActivityFinished(ReplActivity {
+                .render(&InterpreterEvent::ActivityFinished(InterpreterActivity {
                     kind: ActivityKind::Running,
                     elapsed_millis: 20,
                 }))
                 .unwrap();
         }
         presenter
-            .render(&ReplOutput::Activity(ReplActivity {
+            .render(&InterpreterEvent::Activity(InterpreterActivity {
                 kind: ActivityKind::Thinking { attempt: 1 },
                 elapsed_millis: 0,
             }))
@@ -740,20 +792,22 @@ mod tests {
             .begin_submission(12, PresentationMode::CompactAgentTurn)
             .unwrap();
         let events = [
-            ReplOutput::Status(String::from("using capability project.lookup_ticket")),
-            ReplOutput::Activity(ReplActivity {
+            InterpreterEvent::ActionStarted(ActionSummary::Capability {
+                tool: String::from("project.lookup_ticket"),
+            }),
+            InterpreterEvent::Activity(InterpreterActivity {
                 kind: ActivityKind::Running,
                 elapsed_millis: 0,
             }),
-            ReplOutput::Activity(ReplActivity {
+            InterpreterEvent::Activity(InterpreterActivity {
                 kind: ActivityKind::Running,
                 elapsed_millis: 2_000,
             }),
-            ReplOutput::ActivityFinished(ReplActivity {
+            InterpreterEvent::ActivityFinished(InterpreterActivity {
                 kind: ActivityKind::Running,
                 elapsed_millis: 2_200,
             }),
-            ReplOutput::Activity(ReplActivity {
+            InterpreterEvent::Activity(InterpreterActivity {
                 kind: ActivityKind::Thinking { attempt: 1 },
                 elapsed_millis: 0,
             }),
@@ -779,10 +833,10 @@ mod tests {
             .begin_submission(1, PresentationMode::CompactAgentTurn)
             .unwrap();
         presenter
-            .render(&ReplOutput::ShellCommand(String::from("cargo test")))
+            .render(&InterpreterEvent::ShellCommand(String::from("cargo test")))
             .unwrap();
         presenter
-            .render(&ReplOutput::CommandResult(command_result(
+            .render(&InterpreterEvent::CommandResult(command_result(
                 CommandOutcome::Failed,
             )))
             .unwrap();
@@ -803,14 +857,16 @@ mod tests {
             .begin_submission(12, PresentationMode::CompactAgentTurn)
             .unwrap();
         let events = [
-            ReplOutput::Status(String::from("reading src/parser.rs")),
-            ReplOutput::ActivityFinished(ReplActivity {
+            InterpreterEvent::ActionStarted(ActionSummary::Read {
+                path: String::from("src/parser.rs"),
+            }),
+            InterpreterEvent::ActivityFinished(InterpreterActivity {
                 kind: ActivityKind::Running,
                 elapsed_millis: 20,
             }),
-            ReplOutput::ShellCommand(String::from("cargo test parser")),
-            ReplOutput::CommandResult(command_result(CommandOutcome::Failed)),
-            ReplOutput::Activity(ReplActivity {
+            InterpreterEvent::ShellCommand(String::from("cargo test parser")),
+            InterpreterEvent::CommandResult(command_result(CommandOutcome::Failed)),
+            InterpreterEvent::Activity(InterpreterActivity {
                 kind: ActivityKind::Thinking { attempt: 1 },
                 elapsed_millis: 0,
             }),
@@ -827,27 +883,31 @@ mod tests {
     }
 
     #[test]
-    fn compact_turn_keeps_failed_capability_identity_with_its_error() {
+    fn compact_turn_keeps_failed_tool_identity_with_its_error() {
         let mut presenter = HumanTurnPresenter::new(Vec::new(), 12, OutputStyle::Ansi);
         presenter
             .begin_submission(12, PresentationMode::CompactAgentTurn)
             .unwrap();
         presenter
-            .render(&ReplOutput::Status(String::from(
-                "using capability project.lookup_ticket",
-            )))
+            .render(&InterpreterEvent::ActionStarted(
+                ActionSummary::Capability {
+                    tool: String::from("project.lookup_ticket"),
+                },
+            ))
             .unwrap();
         presenter
-            .render(&ReplOutput::Activity(ReplActivity {
+            .render(&InterpreterEvent::Activity(InterpreterActivity {
                 kind: ActivityKind::Running,
                 elapsed_millis: 0,
             }))
             .unwrap();
         presenter
-            .render(&ReplOutput::Error(String::from("capability failed (Io)")))
+            .render(&InterpreterEvent::Error(String::from(
+                "capability failed (Io)",
+            )))
             .unwrap();
         presenter
-            .render(&ReplOutput::ActivityFinished(ReplActivity {
+            .render(&InterpreterEvent::ActivityFinished(InterpreterActivity {
                 kind: ActivityKind::Running,
                 elapsed_millis: 20,
             }))
@@ -876,10 +936,10 @@ mod tests {
             .begin_submission(1, PresentationMode::Detailed)
             .unwrap();
         presenter
-            .render(&ReplOutput::ShellCommand(String::from("cargo test")))
+            .render(&InterpreterEvent::ShellCommand(String::from("cargo test")))
             .unwrap();
         presenter
-            .render(&ReplOutput::CommandResult(command_result(
+            .render(&InterpreterEvent::CommandResult(command_result(
                 CommandOutcome::Succeeded,
             )))
             .unwrap();

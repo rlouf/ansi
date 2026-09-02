@@ -1,9 +1,10 @@
-//! Exact semantic turn records used for inspection and evaluation.
+//! Exact model-step records used for inspection and evaluation.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::identity::IdentityHasher;
 use crate::provider::conversation::{AssistantMessage, ConversationCursor};
 use crate::provider::model::{
     ModelOutput, ModelRequest, ModelRequestMetadata, ModelTiming, ModelToolDefinition, ModelUsage,
@@ -16,7 +17,7 @@ use crate::semantic::refs::WorkspaceRevision;
 use crate::skill::SkillDigest;
 use crate::surface::compiler::SchemaConstraintMode;
 
-use super::session::SessionEvent;
+use super::journal::SessionEvent;
 
 const MODEL_ATTEMPT_ID_DOMAIN: &str = "ansi 2026-08 model attempt v2";
 const MODEL_OUTPUT_ID_DOMAIN: &str = "ansi 2026-08 model output";
@@ -38,9 +39,9 @@ impl ModelAttemptId {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelAttempt {
     id: ModelAttemptId,
-    /// Stores the one-based runtime turn number.
-    pub turn: usize,
-    /// Stores this attempt's one-based number within the turn.
+    /// Stores the one-based model-step number.
+    pub step: usize,
+    /// Stores this attempt's one-based number within the step.
     pub number: usize,
     /// Stores the exact semantic authorization domain.
     pub action_domain: ActionDomain,
@@ -58,7 +59,7 @@ impl ModelAttempt {
     /// Creates a stable attempt record from one prepared request.
     #[must_use]
     pub fn new(
-        turn: usize,
+        step: usize,
         number: usize,
         action_domain: ActionDomain,
         schema_mode: SchemaConstraintMode,
@@ -66,19 +67,18 @@ impl ModelAttempt {
         active_skill_digests: Vec<SkillDigest>,
         request: ModelRequest,
     ) -> Self {
-        let identity = identity_bytes(&(
+        let mut hasher = IdentityHasher::new(MODEL_ATTEMPT_ID_DOMAIN);
+        hasher.canonical(&(
             &request,
             &action_domain,
             schema_mode,
             &skill_catalog_digest,
             &active_skill_digests,
         ));
-        let mut hasher = blake3::Hasher::new_derive_key(MODEL_ATTEMPT_ID_DOMAIN);
-        hasher.update(&identity);
-        let id = ModelAttemptId(format!("attempt:{}", hasher.finalize().to_hex()));
+        let id = ModelAttemptId(format!("attempt:{}", hasher.finish_hex()));
         Self {
             id,
-            turn,
+            step,
             number,
             action_domain,
             schema_mode,
@@ -134,11 +134,9 @@ impl ModelOutputRecord {
             timing,
             provider_response,
         } = output;
-        let identity =
-            identity_bytes(&(&attempt_id, &message, &usage, &timing, &provider_response));
-        let mut hasher = blake3::Hasher::new_derive_key(MODEL_OUTPUT_ID_DOMAIN);
-        hasher.update(&identity);
-        let id = ModelOutputId(format!("output:{}", hasher.finalize().to_hex()));
+        let mut hasher = IdentityHasher::new(MODEL_OUTPUT_ID_DOMAIN);
+        hasher.canonical(&(&attempt_id, &message, &usage, &timing, &provider_response));
+        let id = ModelOutputId(format!("output:{}", hasher.finish_hex()));
         Self {
             id,
             attempt_id,
@@ -154,12 +152,6 @@ impl ModelOutputRecord {
     pub const fn id(&self) -> &ModelOutputId {
         &self.id
     }
-}
-
-fn identity_bytes(value: &impl Serialize) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    ciborium::into_writer(value, &mut bytes).expect("runtime content identity must serialize");
-    bytes
 }
 
 /// Records a model attempt that did not produce an accepted response.
@@ -218,12 +210,12 @@ pub struct ActionExecution {
     pub refresh_error: Option<String>,
 }
 
-/// Represents one model turn derived from authoritative session facts.
+/// Represents one model step derived from authoritative session facts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelTurn {
-    /// One-based runtime turn number.
-    pub turn: usize,
-    /// Identifies the exact model attempt that completed this turn.
+pub struct ModelStep {
+    /// One-based model-step number.
+    pub step: usize,
+    /// Identifies the exact model attempt that completed this step.
     pub attempt_id: ModelAttemptId,
     /// Exact conversation prefix supplied to the model.
     pub conversation: ConversationCursor,
@@ -233,13 +225,13 @@ pub struct ModelTurn {
     pub action_domain: ActionDomain,
     /// Exact provider-visible structured definitions.
     pub surface: Vec<ModelToolDefinition>,
-    /// Generation constraint condition selected for this turn.
+    /// Generation constraint condition selected for this step.
     pub schema_mode: SchemaConstraintMode,
     /// Provider, model, and options that affect the exact request.
     pub request_metadata: ModelRequestMetadata,
     /// Conversation index of the generated assistant message.
     pub assistant_message_index: usize,
-    /// Canonical actions successfully lowered from this model turn.
+    /// Canonical actions successfully lowered from this model step.
     pub actions: Vec<Action>,
     /// Typed world observations produced by those actions and refreshes.
     pub observations: Vec<Observation>,
@@ -252,19 +244,13 @@ pub struct ModelTurn {
 /// Represents the semantic trajectory derived for one task.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trajectory {
-    turns: Vec<ModelTurn>,
+    turns: Vec<ModelStep>,
 }
 
 impl Trajectory {
-    /// Creates an empty trajectory.
+    /// Returns exact model-step records.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Returns exact semantic turn records.
-    #[must_use]
-    pub fn turns(&self) -> &[ModelTurn] {
+    pub fn turns(&self) -> &[ModelStep] {
         &self.turns
     }
 
@@ -273,7 +259,7 @@ impl Trajectory {
         let mut outputs = BTreeMap::new();
         let mut accepted = Vec::new();
         let mut executions = BTreeMap::<ModelAttemptId, Vec<&ActionExecution>>::new();
-        let mut turn_start_observations = BTreeMap::new();
+        let mut step_start_observations = BTreeMap::new();
         let mut latest_observation = None;
         let mut conversation_messages = None;
         for event in events {
@@ -316,9 +302,9 @@ impl Trajectory {
                     latest_observation = Some(observation.clone());
                 }
                 SessionEvent::UserActionRecorded(_action) => {}
-                SessionEvent::TurnStarted(turn) => {
+                SessionEvent::StepStarted(turn) => {
                     if let Some(observation) = &latest_observation {
-                        turn_start_observations.insert(*turn, observation.clone());
+                        step_start_observations.insert(*turn, observation.clone());
                     }
                 }
                 SessionEvent::StateChanged(_state) => {}
@@ -328,14 +314,14 @@ impl Trajectory {
             }
         }
 
-        let mut trajectory = Self::new();
+        let mut trajectory = Self::default();
         for (attempt, response, assistant_message_index) in accepted {
             let Some(output) = outputs.get(&response.output_id) else {
                 continue;
             };
             let mut actions = Vec::new();
             let mut observations = Vec::new();
-            if let Some(observation) = turn_start_observations.get(&attempt.turn) {
+            if let Some(observation) = step_start_observations.get(&attempt.step) {
                 observations.push(observation.clone());
             }
             let mut accepted_calls = BTreeSet::new();
@@ -353,8 +339,8 @@ impl Trajectory {
                     }
                 }
             }
-            trajectory.turns.push(ModelTurn {
-                turn: attempt.turn,
+            trajectory.turns.push(ModelStep {
+                step: attempt.step,
                 attempt_id: response.attempt_id.clone(),
                 conversation: attempt.request.prompt().conversation().cursor(),
                 workspace_revision: attempt.action_domain.workspace_revision().cloned(),

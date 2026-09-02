@@ -7,8 +7,8 @@ use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 
 use crate::capability::{
-    CapabilityErrorCode, CapabilityExecutor, CapabilityId, CapabilityInvocation, CapabilityOutcome,
-    CapabilityProvider, ProviderSetupError, SessionContext, ToolContract,
+    CapabilityErrorCode, CapabilityExecutor, CapabilityOutcome, CapabilityProvider,
+    ProviderSetupError, SessionContext, ToolContract, ToolId, ToolInvocation,
 };
 
 /// Identifies the canonical web-search tool contract.
@@ -133,7 +133,7 @@ pub fn fetch_contract() -> ToolContract {
 fn contract<T: JsonSchema>(id: &str) -> ToolContract {
     let parameters = serde_json::to_value(schema_for!(T))
         .expect("a generated JSON Schema is always serializable");
-    ToolContract::new(CapabilityId::new(id), parameters)
+    ToolContract::new(ToolId::new(id), parameters)
 }
 
 enum ApiKeySource {
@@ -173,15 +173,15 @@ struct ParallelExecutor {
 }
 
 impl CapabilityExecutor for ParallelExecutor {
-    fn execute(&mut self, invocation: CapabilityInvocation) -> CapabilityOutcome {
-        match invocation.capability_id().as_str() {
+    fn execute(&mut self, invocation: ToolInvocation) -> CapabilityOutcome {
+        match invocation.tool_id().as_str() {
             WEB_SEARCH => self.search(invocation.arguments().clone()),
             WEB_FETCH => self.fetch(invocation.arguments().clone()),
             _ => CapabilityOutcome::error(
                 CapabilityErrorCode::UnknownCapability,
                 format!(
                     "Parallel provider does not own {}",
-                    invocation.capability_id().as_str()
+                    invocation.tool_id().as_str()
                 ),
             ),
         }
@@ -409,8 +409,8 @@ mod tests {
             "ANSI_TEST_PARALLEL_API_KEY_THAT_DOES_NOT_EXIST",
         );
         let mut executor = start(&provider);
-        let outcome = executor.execute(CapabilityInvocation::new(
-            CapabilityId::new(WEB_SEARCH),
+        let outcome = executor.execute(ToolInvocation::new(
+            ToolId::new(WEB_SEARCH),
             serde_json::json!({"search_queries": ["ansi rust agent"]}),
         ));
 
@@ -423,8 +423,8 @@ mod tests {
     fn malformed_arguments_do_not_attempt_a_request() {
         let provider = ParallelProvider::new("test-key");
         let mut executor = start(&provider);
-        let outcome = executor.execute(CapabilityInvocation::new(
-            CapabilityId::new(WEB_FETCH),
+        let outcome = executor.execute(ToolInvocation::new(
+            ToolId::new(WEB_FETCH),
             serde_json::json!({"urls": [], "unknown": true}),
         ));
 
@@ -474,14 +474,14 @@ mod tests {
 
         let provider = ParallelProvider::new("test-key").with_base_url(base_url);
         let mut executor = start(&provider);
-        let search = executor.execute(CapabilityInvocation::new(
-            CapabilityId::new(WEB_SEARCH),
+        let search = executor.execute(ToolInvocation::new(
+            ToolId::new(WEB_SEARCH),
             serde_json::json!({"search_queries": ["rust agents"]}),
         ));
         assert!(!search.is_error(), "{}", search.content());
 
-        let fetch = executor.execute(CapabilityInvocation::new(
-            CapabilityId::new(WEB_FETCH),
+        let fetch = executor.execute(ToolInvocation::new(
+            ToolId::new(WEB_FETCH),
             serde_json::json!({
                 "urls": ["https://example.com"],
                 "full_content": true

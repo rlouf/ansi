@@ -1,10 +1,150 @@
+//! Lists, selects, renames, and deletes stored sessions.
+
 mod inspection;
 
-use self::inspection::render_session_inspection;
-pub(super) use self::inspection::runtime_output_value;
-use super::*;
+use std::io::{self, IsTerminal, Write as _};
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 
-enum ResolvedSessionRequest {
+use chrono::Utc;
+use clap::{ArgGroup, Args, Subcommand};
+use serde_json::json;
+
+use crate::store::journal::{
+    SessionDeletion, SessionSummary, delete_session, inspect_session, list_sessions,
+    rename_session, resolve_session, short_session_id, validate_session_name,
+};
+
+use self::inspection::render_session_inspection;
+use super::args::SharedArgs;
+use super::{
+    CliError, DirectoryCreation, canonical_workspace, encode_cli_json, is_human_stderr,
+    is_human_stdout, scoped_path, session_backend_error, session_store_path, usage_error,
+};
+
+#[derive(Debug, Args)]
+pub(super) struct SessionsArgs {
+    #[command(flatten)]
+    scope: SessionCommandScope,
+    #[arg(long, global = true, help = "Emit one versioned JSON document")]
+    json: bool,
+    #[command(subcommand)]
+    command: Option<SessionsCommand>,
+}
+
+#[derive(Debug, Args)]
+struct SessionCommandScope {
+    #[arg(
+        short = 'C',
+        long,
+        global = true,
+        value_name = "PATH",
+        help = "Select the workspace whose sessions are managed"
+    )]
+    workspace: Option<PathBuf>,
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        help = "Override the default $HOME/.ansi/sessions.sqlite store"
+    )]
+    session_store: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionsCommand {
+    /// Lists sessions in descending update order.
+    List,
+    #[command(
+        about = "Inspect one stored session without entering the REPL",
+        long_about = "Inspect a stored session without running a model. With no view option, this shows session metadata and its submitted turns. Select `--turn N` or `--last` to replay a turn. Add `--output` for captured shell-command output, or `--request` for the last prepared model request. Use `--events` for event-oriented pagination.",
+        after_long_help = "Examples:\n  ansi sessions show NAME\n  ansi sessions show NAME --turn 2\n  ansi sessions show NAME --last\n  ansi sessions show NAME --turn 2 --output\n  ansi sessions show NAME --last --request\n  ansi sessions show NAME --events --after 100 --limit 25"
+    )]
+    Show(SessionShowArgs),
+    /// Assigns a workspace-local name to a stored session.
+    Rename(SessionRenameArgs),
+    /// Removes a session namespace without deleting stored objects.
+    Delete(SessionDeleteArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("turn_selector").args(["turn", "last"]).multiple(false)))]
+struct SessionShowArgs {
+    #[arg(value_name = "SESSION", help = "Session ID, short ID, or name")]
+    session: String,
+    #[arg(
+        long,
+        value_name = "TURN",
+        conflicts_with = "events",
+        help = "Show one numbered submitted turn"
+    )]
+    turn: Option<u64>,
+    #[arg(
+        long,
+        conflicts_with = "events",
+        help = "Select the most recent submitted turn"
+    )]
+    last: bool,
+    #[arg(
+        long,
+        requires = "turn_selector",
+        conflicts_with_all = ["events", "request"],
+        help = "Show captured shell-command output for the selected turn"
+    )]
+    output: bool,
+    #[arg(
+        long,
+        conflicts_with = "events",
+        help = "Show the last prepared model request, optionally within a selected turn"
+    )]
+    request: bool,
+    #[arg(
+        long,
+        conflicts_with_all = ["turn", "last", "output", "request"],
+        help = "List recorded events instead of the turn-oriented view"
+    )]
+    events: bool,
+    #[arg(
+        long,
+        value_name = "EVENT",
+        requires = "events",
+        help = "Return events strictly after this event number"
+    )]
+    after: Option<u64>,
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "events",
+        help = "Limit the number of returned events"
+    )]
+    limit: Option<NonZeroUsize>,
+}
+
+#[derive(Debug, Args)]
+struct SessionRenameArgs {
+    #[arg(value_name = "SESSION", help = "Session ID, short ID, or name")]
+    session: String,
+    #[arg(value_name = "NAME", help = "New workspace-local name")]
+    name: String,
+}
+
+#[derive(Debug, Args)]
+struct SessionDeleteArgs {
+    #[arg(value_name = "SESSION", help = "Session ID, short ID, or name")]
+    session: String,
+    #[arg(long, help = "Skip interactive confirmation")]
+    yes: bool,
+}
+
+/// Which stored session an interactive invocation asked for.
+pub(super) enum SessionRequest {
+    Fresh { name: Option<String> },
+    Continue,
+    Resume { query: String },
+    Choose,
+}
+
+pub(super) enum ResolvedSessionRequest {
     Fresh { name: Option<String> },
     Resume { id: String },
 }
@@ -32,42 +172,15 @@ pub(super) fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8,
         }
         Some(SessionsCommand::Rename(rename)) => {
             let session = resolve_session_command_query(&summaries, &rename.session, json)?;
-            let old_name = session.name.clone();
-            rename_session(&path, &workspace_root, &session.id, &rename.name)
-                .map_err(session_backend_error)?;
-            if json {
-                println!(
-                    "{}",
-                    encode_cli_json(&json!({
-                        "schema": "ansi.session_rename.v1",
-                        "id": session.id,
-                        "old_name": old_name,
-                        "name": rename.name,
-                    }))?
-                );
-            } else {
-                println!(
-                    "renamed {} to {}",
-                    short_session_id(&session.id),
-                    rename.name
-                );
-                if is_human_stdout() {
-                    println!(
-                        "\nNext steps:\n  Resume this session:  ansi --resume {}\n  Inspect this session: ansi sessions show {}",
-                        rename.name, rename.name
-                    );
-                }
-            }
+            rename_stored_session(&path, &workspace_root, session, &rename.name, json)?;
         }
         Some(SessionsCommand::Delete(delete)) => {
             let session = resolve_session_command_query(&summaries, &delete.session, json)?;
             if !delete.yes {
                 if json || !io::stdin().is_terminal() {
-                    return Err(CliError::Usage {
-                        message:
-                            "sessions delete requires --yes when confirmation cannot be requested"
-                                .to_owned(),
-                    });
+                    return Err(usage_error(
+                        "sessions delete requires --yes when confirmation cannot be requested",
+                    ));
                 }
                 if !confirm_session_deletion(session)? {
                     return Ok(1);
@@ -81,9 +194,38 @@ pub(super) fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8,
     Ok(0)
 }
 
-fn resolve_session_request(
-    path: Option<&std::path::Path>,
-    workspace_root: &std::path::Path,
+fn rename_stored_session(
+    path: &Path,
+    workspace_root: &Path,
+    session: &SessionSummary,
+    name: &str,
+    json: bool,
+) -> Result<(), CliError> {
+    rename_session(path, workspace_root, &session.id, name).map_err(session_backend_error)?;
+    if json {
+        println!(
+            "{}",
+            encode_cli_json(&json!({
+                "schema": "ansi.session_rename.v1",
+                "id": session.id,
+                "old_name": session.name,
+                "name": name,
+            }))?
+        );
+        return Ok(());
+    }
+    println!("renamed {} to {name}", short_session_id(&session.id));
+    if is_human_stdout() {
+        println!(
+            "\nNext steps:\n  Resume this session:  ansi --resume {name}\n  Inspect this session: ansi sessions show {name}"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn resolve_session_request(
+    path: Option<&Path>,
+    workspace_root: &Path,
     request: SessionRequest,
     machine_output: bool,
 ) -> Result<ResolvedSessionRequest, CliError> {
@@ -120,29 +262,25 @@ fn resolve_session_request(
 }
 
 fn validate_new_session_name(
-    path: Option<&std::path::Path>,
-    workspace_root: &std::path::Path,
+    path: Option<&Path>,
+    workspace_root: &Path,
     name: &str,
 ) -> Result<(), CliError> {
     validate_session_name(name).map_err(session_backend_error)?;
     let Some(path) = path else {
-        return Err(CliError::Usage {
-            message: "named sessions require persistence".to_owned(),
-        });
+        return Err(usage_error("named sessions require persistence"));
     };
     let summaries = list_sessions(path, workspace_root).map_err(session_backend_error)?;
     ensure_available_session_name(&summaries, name)
 }
 
 fn load_requested_sessions(
-    path: Option<&std::path::Path>,
-    workspace_root: &std::path::Path,
+    path: Option<&Path>,
+    workspace_root: &Path,
     machine_output: bool,
 ) -> Result<Vec<SessionSummary>, CliError> {
     let Some(path) = path else {
-        return Err(CliError::Usage {
-            message: "resuming requires session persistence".to_owned(),
-        });
+        return Err(usage_error("resuming requires session persistence"));
     };
     let summaries = list_sessions(path, workspace_root).map_err(session_backend_error)?;
     if summaries.is_empty() {
@@ -158,7 +296,7 @@ fn no_sessions_error(machine_output: bool) -> CliError {
             "\n\nNext steps:\n  Start an interactive session: ansi\n  Start a named session:       ansi --name NAME",
         );
     }
-    CliError::Usage { message }
+    usage_error(message)
 }
 
 fn session_query_guidance(error: CliError, machine_output: bool) -> CliError {
@@ -168,16 +306,14 @@ fn session_query_guidance(error: CliError, machine_output: bool) -> CliError {
     if !machine_output && is_human_stderr() {
         message.push_str("\n\nNext step:\n  List available sessions: ansi sessions list");
     }
-    CliError::Usage { message }
+    usage_error(message)
 }
 
 fn resolve_session_query<'a>(
     summaries: &'a [SessionSummary],
     query: &str,
 ) -> Result<&'a SessionSummary, CliError> {
-    resolve_session(summaries, query).map_err(|error| CliError::Usage {
-        message: error.to_string(),
-    })
+    resolve_session(summaries, query).map_err(|error| usage_error(error.to_string()))
 }
 
 fn resolve_session_command_query<'a>(
@@ -185,15 +321,8 @@ fn resolve_session_command_query<'a>(
     query: &str,
     json_output: bool,
 ) -> Result<&'a SessionSummary, CliError> {
-    resolve_session_query(summaries, query).map_err(|error| {
-        let CliError::Usage { mut message } = error else {
-            return error;
-        };
-        if !json_output && is_human_stderr() {
-            message.push_str("\n\nNext step:\n  List available sessions: ansi sessions list");
-        }
-        CliError::Usage { message }
-    })
+    resolve_session_query(summaries, query)
+        .map_err(|error| session_query_guidance(error, json_output))
 }
 
 fn ensure_available_session_name(summaries: &[SessionSummary], name: &str) -> Result<(), CliError> {
@@ -202,9 +331,10 @@ fn ensure_available_session_name(summaries: &[SessionSummary], name: &str) -> Re
             continue;
         };
         if existing.eq_ignore_ascii_case(name) {
-            return Err(CliError::Usage {
-                message: format!("session name {name} is already used by {}", summary.id),
-            });
+            return Err(usage_error(format!(
+                "session name {name} is already used by {}",
+                summary.id
+            )));
         }
     }
     Ok(())
@@ -212,9 +342,9 @@ fn ensure_available_session_name(summaries: &[SessionSummary], name: &str) -> Re
 
 fn choose_session(summaries: &[SessionSummary]) -> Result<SessionSummary, CliError> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(CliError::Usage {
-            message: "--resume without a value requires a terminal; pass an ID or name".to_owned(),
-        });
+        return Err(usage_error(
+            "--resume without a value requires a terminal; pass an ID or name",
+        ));
     }
     println!("Select a session:\n");
     for (index, summary) in summaries.iter().enumerate() {
@@ -225,46 +355,29 @@ fn choose_session(summaries: &[SessionSummary]) -> Result<SessionSummary, CliErr
         );
     }
     print!("\nSession [1]: ");
-    io::stdout().flush().map_err(|error| CliError::Io {
-        message: error.to_string(),
-    })?;
+    io::stdout().flush()?;
     let mut selection = String::new();
-    io::stdin()
-        .read_line(&mut selection)
-        .map_err(|error| CliError::Io {
-            message: error.to_string(),
-        })?;
+    io::stdin().read_line(&mut selection)?;
     let selection = selection.trim();
     if selection.is_empty() {
         let Some(summary) = summaries.first() else {
-            return Err(CliError::Usage {
-                message: "no stored sessions exist in this workspace".to_owned(),
-            });
+            return Err(usage_error("no stored sessions exist in this workspace"));
         };
         return Ok(summary.clone());
     }
-    match selection.parse::<usize>() {
-        Ok(index) => {
-            let index = index.checked_sub(1);
-            let Some(index) = index else {
-                return Err(CliError::Usage {
-                    message: format!("invalid session selection {selection}"),
-                });
-            };
-            let Some(summary) = summaries.get(index) else {
-                return Err(CliError::Usage {
-                    message: format!("invalid session selection {selection}"),
-                });
-            };
-            return Ok(summary.clone());
-        }
-        Err(_error) => {}
-    }
-    resolve_session_query(summaries, selection).cloned()
+    let Ok(index) = selection.parse::<usize>() else {
+        return resolve_session_query(summaries, selection).cloned();
+    };
+    let Some(summary) = index.checked_sub(1).and_then(|index| summaries.get(index)) else {
+        return Err(usage_error(format!(
+            "invalid session selection {selection}"
+        )));
+    };
+    Ok(summary.clone())
 }
 
 fn render_session_catalog(
-    workspace_root: &std::path::Path,
+    workspace_root: &Path,
     summaries: &[SessionSummary],
     json_output: bool,
 ) -> Result<(), CliError> {
@@ -351,13 +464,6 @@ fn format_session_age(updated_at_millis: Option<i64>) -> String {
     format!("{}d ago", elapsed / 86_400)
 }
 
-pub(super) fn canonical_workspace(path: Option<&std::path::Path>) -> Result<PathBuf, CliError> {
-    let path = path.unwrap_or_else(|| std::path::Path::new("."));
-    fs::canonicalize(path).map_err(|error| CliError::Io {
-        message: format!("could not resolve workspace {}: {error}", path.display()),
-    })
-}
-
 const fn snapshot_state(checkpoint_count: usize) -> &'static str {
     if checkpoint_count == 0 {
         "settled"
@@ -397,251 +503,14 @@ fn render_session_deletion(deletion: &SessionDeletion, json_output: bool) -> Res
                 "objects_deleted": 0,
             }))?
         );
-    } else {
-        println!(
-            "deleted session namespace {} (0 objects deleted)",
-            short_session_id(&deletion.id)
-        );
-        if is_human_stdout() {
-            println!("\nNext step:\n  List remaining sessions: ansi sessions list");
-        }
-    }
-    Ok(())
-}
-
-fn empty_marker(value: &str) -> &str {
-    if value.is_empty() { "<empty>" } else { value }
-}
-
-pub(super) fn usage_error(message: impl Into<String>) -> CliError {
-    CliError::Usage {
-        message: message.into(),
-    }
-}
-
-pub(super) fn session_backend_error(error: impl std::fmt::Display) -> CliError {
-    CliError::Session {
-        message: error.to_string(),
-    }
-}
-
-pub(super) fn encode_cli_json(value: &impl serde::Serialize) -> Result<String, CliError> {
-    serde_json::to_string(value).map_err(|error| CliError::Io {
-        message: format!("could not encode JSON output: {error}"),
-    })
-}
-
-pub(super) fn run_session(
-    args: CliSessionArgs,
-    harness: Harness,
-    shared: SharedArgs,
-) -> Result<u8, CliError> {
-    let CliSessionArgs {
-        prompt,
-        model,
-        max_steps,
-        environment_discovery,
-        discovery,
-        persistence,
-        jsonl,
-    } = args;
-    let harness = if environment_discovery {
-        harness
-    } else {
-        harness.with_environment_discovery(false)
-    };
-    if persistence.ephemeral && shared.session_store.is_some() {
-        return Err(usage_error("--ephemeral conflicts with --session-store"));
-    }
-    let prompt = one_shot_prompt(prompt)?;
-    let (session_store, session_request) = persistence.resolve(shared.session_store)?;
-    let model = model.resolve()?;
-    let workspace = shared.workspace.unwrap_or_else(|| PathBuf::from("."));
-    let skills = discovery.selector()?;
-    let factory_skills = skills.clone();
-    let factory_skill_dirs = discovery.skill_dirs.clone();
-    let session =
-        harness.session_with_skills(&workspace, model.profile(), skills, discovery.skill_dirs)?;
-    let workspace_root = session.workspace_root().to_path_buf();
-    let selection = resolve_session_request(
-        session_store.as_deref(),
-        &workspace_root,
-        session_request,
-        jsonl,
-    )?;
-    let mut announce_created_session = if session_store.is_some() {
-        match &selection {
-            ResolvedSessionRequest::Fresh { name: _name } => true,
-            ResolvedSessionRequest::Resume { id: _id } => false,
-        }
-    } else {
-        false
-    };
-    let header = format!(
-        "{} · {}",
-        session.workspace_root().display(),
-        model.model_name()
-    );
-    let agent = model.interactive_agent(session);
-    let factory_model = model.clone();
-    let step_budget = match max_steps {
-        Some(limit) => StepBudget::Limited(limit),
-        None => StepBudget::Unlimited,
-    };
-    let backend = Interpreter::with_session_factory(agent, step_budget, move || {
-        let session = harness
-            .session_with_skills(
-                &workspace_root,
-                factory_model.profile(),
-                factory_skills.clone(),
-                factory_skill_dirs.clone(),
-            )
-            .map_err(|error| error.to_string())?;
-        Ok(factory_model.interactive_agent(session))
-    })
-    .with_host(TerminalHost::new());
-    let mut backend = match session_store {
-        Some(path) => match selection {
-            ResolvedSessionRequest::Fresh { name: Some(name) } => {
-                Ok(backend.with_fresh_named_session_store(path, name))
-            }
-            ResolvedSessionRequest::Fresh { name: None } => {
-                Ok(backend.with_fresh_session_store(path))
-            }
-            ResolvedSessionRequest::Resume { id } => backend.with_named_session_store(path, id),
-        }
-        .map_err(session_backend_error)?,
-        None => backend,
-    };
-    let _signal =
-        signal_hook::flag::register(signal_hook::consts::SIGINT, backend.cancellation_flag())
-            .map_err(|error| CliError::Io {
-                message: format!("could not install cancellation handler: {error}"),
-            })?;
-    let mut session = ReplSession::new(header, backend.session_display_name(), backend.next_turn());
-    let mut output = CliOutput::new(session.next_turn(), jsonl);
-
-    if let Some(prompt) = prompt {
-        let display_prompt = prompt.clone();
-        if output.is_human() {
-            let mut stdout = io::stdout().lock();
-            writeln!(stdout, "{}\n", session.display_header())?;
-            writeln!(stdout, "{} │ {display_prompt}", session.next_turn())?;
-            stdout.flush()?;
-        }
-        let action = submit_interpreter_request(
-            &mut backend,
-            InterpreterRequest::Text(prompt),
-            Some(session.next_turn()),
-            session.next_turn(),
-            &mut output,
-        )?;
-        session.set_next_turn(backend.next_turn());
-        let exit_code = match &action {
-            Ok(InterpreterOutcome::Continue) => 0,
-            Ok(InterpreterOutcome::SessionChanged(_name)) => 0,
-            Err(_error) => 1,
-        };
-        output.finish()?;
-        let created = match &action {
-            Ok(InterpreterOutcome::Continue) => true,
-            Ok(InterpreterOutcome::SessionChanged(_name)) => false,
-            Err(_error) => false,
-        };
-        if announce_created_session && created && output.is_human() {
-            render_created_session_guidance(backend.session_name(), backend.session_display_name());
-        }
-        return Ok(exit_code);
-    }
-
-    let mut terminal = TerminalRepl::with_skill_names(&backend.skill_names());
-
-    loop {
-        let event = terminal
-            .read_event(&session)
-            .map_err(|error| CliError::Io {
-                message: error.to_string(),
-            })?;
-        match event {
-            ReplEvent::Submitted(submission) => {
-                let turn = submission.turn();
-                let input = submission.into_input();
-                let request = match input.into_action() {
-                    LineAction::Quit => break,
-                    LineAction::ShowHelp(help) => {
-                        output.begin_submission(
-                            turn.unwrap_or(session.next_turn()),
-                            PresentationMode::Detailed,
-                        )?;
-                        output.render(&InterpreterEvent::Notice(help))?;
-                        output.finish_turn(TurnCompletion::Succeeded)?;
-                        continue;
-                    }
-                    LineAction::Submit(request) => request,
-                };
-                let action = submit_interpreter_request(
-                    &mut backend,
-                    request,
-                    turn,
-                    session.next_turn(),
-                    &mut output,
-                )?;
-                session.set_next_turn(backend.next_turn());
-                match &action {
-                    Ok(InterpreterOutcome::Continue) => {}
-                    Ok(InterpreterOutcome::SessionChanged(_name)) => {
-                        session.set_session_name(backend.session_display_name());
-                    }
-                    Err(_error) => {}
-                }
-                if announce_created_session && output.is_human() {
-                    let created = match &action {
-                        Ok(InterpreterOutcome::Continue) => true,
-                        Ok(InterpreterOutcome::SessionChanged(_name)) => {
-                            announce_created_session = false;
-                            false
-                        }
-                        Err(_error) => false,
-                    };
-                    if created {
-                        render_created_session_guidance(
-                            backend.session_name(),
-                            backend.session_display_name(),
-                        );
-                        announce_created_session = false;
-                    }
-                }
-            }
-            ReplEvent::InputCancelled => {}
-            ReplEvent::CancelRequested => {
-                backend.cancel();
-                output.render(&InterpreterEvent::Status(
-                    "cancellation requested".to_owned(),
-                ))?;
-            }
-            ReplEvent::QuitRequested => break,
-            ReplEvent::ParseError(error) => {
-                output.render(&InterpreterEvent::Error(error.to_string()))?;
-            }
-        }
-    }
-    output.finish()?;
-    Ok(0)
-}
-
-fn render_created_session_guidance(id: &str, display_name: &str) {
-    let short_id = short_session_id(id);
-    let query = if display_name == id {
-        shell_words::join([short_id.as_str()])
-    } else {
-        shell_words::join([display_name])
-    };
-    if display_name == id {
-        println!("\nSession saved as {short_id}.");
-    } else {
-        println!("\nSession saved as {display_name} ({short_id}).");
+        return Ok(());
     }
     println!(
-        "\nNext steps:\n  Resume it:  ansi --resume {query}\n  Inspect it: ansi sessions show {query}"
+        "deleted session namespace {} (0 objects deleted)",
+        short_session_id(&deletion.id)
     );
+    if is_human_stdout() {
+        println!("\nNext step:\n  List remaining sessions: ansi sessions list");
+    }
+    Ok(())
 }

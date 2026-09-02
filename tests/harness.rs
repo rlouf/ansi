@@ -1,17 +1,17 @@
-use ansi::Harness;
-use ansi::capability::builtin::FS_READ;
-use ansi::capability::{Capability, CapabilityId, CapabilityOutcome, SessionContext, ToolContract};
+mod common;
+
+use ansi::capability::{Capability, CapabilityOutcome, SessionContext, ToolContract, ToolId};
 use ansi::provider::conversation::{AssistantMessage, ToolCall};
-use ansi::provider::model::{
-    CancellationToken, ConversationModel, ModelError, ModelEventSink, ModelGeneration, ModelOutput,
-    ModelRequest, ModelRequestMetadata, ModelRequestMode, ModelToolDefinition,
-};
+use ansi::provider::model::ModelToolDefinition;
 use ansi::runtime::agent::CodingStepOutcome;
-use ansi::runtime::context::{Prompt, PromptTransform};
+use ansi::runtime::context::PromptTransform;
 use ansi::runtime::harness::HarnessError;
 use ansi::surface::presentation::StructuredTool;
 use ansi::surface::profile::{ModelProfile, pi};
+use ansi::world::contracts::FS_READ;
 use ansi::world::filesystem::FilesystemProvider;
+use ansi::{Harness, SessionOptions};
+use common::{ScriptedModel, builtin_harness};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
@@ -67,7 +67,7 @@ struct CountingCapability(Arc<AtomicUsize>);
 impl Capability for CountingCapability {
     fn contract(&self) -> ToolContract {
         ToolContract::new(
-            CapabilityId::new("test.count"),
+            ToolId::new("test.count"),
             serde_json::json!({"type": "object"}),
         )
     }
@@ -89,10 +89,7 @@ struct NamedCountingCapability {
 
 impl Capability for NamedCountingCapability {
     fn contract(&self) -> ToolContract {
-        ToolContract::new(
-            CapabilityId::new(self.id),
-            serde_json::json!({"type": "object"}),
-        )
+        ToolContract::new(ToolId::new(self.id), serde_json::json!({"type": "object"}))
     }
 
     fn execute(
@@ -109,10 +106,7 @@ struct ShadowRead;
 
 impl Capability for ShadowRead {
     fn contract(&self) -> ToolContract {
-        ToolContract::new(
-            CapabilityId::new(FS_READ),
-            serde_json::json!({"type": "object"}),
-        )
+        ToolContract::new(ToolId::new(FS_READ), serde_json::json!({"type": "object"}))
     }
 
     fn execute(
@@ -137,47 +131,11 @@ fn world_and_capability_contracts_share_one_validated_registry() {
     assert_eq!(tool.as_str(), FS_READ);
 }
 
-struct SingleCallModel;
-
-impl ConversationModel for SingleCallModel {
-    fn prepare_request(
-        &self,
-        prompt: Arc<Prompt>,
-        mode: ModelRequestMode,
-    ) -> Result<ModelRequest, ModelError> {
-        let metadata =
-            ModelRequestMetadata::new("single-call", "test", serde_json::json!({"mode": mode}));
-        let payload = serde_json::json!({
-            "system_prompt": prompt.system_prompt(),
-            "conversation": prompt.conversation(),
-            "tools": prompt.tools(),
-            "mode": mode,
-        });
-        Ok(ModelRequest::new(metadata, mode, prompt, payload))
-    }
-
-    fn generate<'a>(
-        &'a mut self,
-        _request: &'a ModelRequest,
-        _events: &'a mut dyn ModelEventSink,
-        _cancellation: CancellationToken,
-    ) -> ModelGeneration<'a> {
-        Box::pin(async {
-            Ok(ModelOutput {
-                message: AssistantMessage::new("", vec![ToolCall::new("call_1", "count", "{}")]),
-                usage: None,
-                timing: None,
-                provider_response: None,
-            })
-        })
-    }
-}
-
 #[test]
 fn capability_owns_its_contract_and_execution() {
     let executions = Arc::new(AtomicUsize::new(0));
     let binding = StructuredTool::new(
-        CapabilityId::new("test.count"),
+        ToolId::new("test.count"),
         ModelToolDefinition::new(
             "count",
             "Count one invocation.",
@@ -192,7 +150,9 @@ fn capability_owns_its_contract_and_execution() {
     assert_eq!(executions.load(Ordering::SeqCst), 0);
 
     let workspace = TempDir::new().unwrap();
-    let session = harness.session(workspace.path(), None).unwrap();
+    let session = harness
+        .session(workspace.path(), SessionOptions::new())
+        .unwrap();
     assert_eq!(executions.load(Ordering::SeqCst), 0);
     assert_eq!(session.profile().identity().as_str(), "counter");
     assert_eq!(
@@ -200,7 +160,7 @@ fn capability_owns_its_contract_and_execution() {
         workspace.path().canonicalize().unwrap()
     );
 
-    let mut agent = session.into_agent(SingleCallModel, "Count once.").unwrap();
+    let mut agent = session.into_agent(single_call(), "Count once.").unwrap();
     assert_eq!(
         agent.step().unwrap(),
         CodingStepOutcome::Continue {
@@ -216,7 +176,7 @@ fn capability_routes_remain_attached_to_their_provider() {
     let first = Arc::new(AtomicUsize::new(0));
     let second = Arc::new(AtomicUsize::new(0));
     let binding = StructuredTool::new(
-        CapabilityId::new("test.second"),
+        ToolId::new("test.second"),
         ModelToolDefinition::new(
             "count",
             "Count one invocation.",
@@ -236,9 +196,11 @@ fn capability_routes_remain_attached_to_their_provider() {
         .build()
         .unwrap();
     let workspace = TempDir::new().unwrap();
-    let session = harness.session(workspace.path(), None).unwrap();
+    let session = harness
+        .session(workspace.path(), SessionOptions::new())
+        .unwrap();
 
-    let mut agent = session.into_agent(SingleCallModel, "Count once.").unwrap();
+    let mut agent = session.into_agent(single_call(), "Count once.").unwrap();
     assert_eq!(
         agent.step().unwrap(),
         CodingStepOutcome::Continue {
@@ -253,8 +215,10 @@ fn capability_routes_remain_attached_to_their_provider() {
 #[test]
 fn session_environment_is_shared_with_the_bash_description() {
     let workspace = TempDir::new().unwrap();
-    let harness = Harness::builtin().unwrap();
-    let session = harness.session(workspace.path(), Some("pi")).unwrap();
+    let harness = builtin_harness();
+    let session = harness
+        .session(workspace.path(), SessionOptions::new().profile("pi"))
+        .unwrap();
     let environment = session.execution_environment().unwrap();
     let operating_system = environment.platform().operating_system().to_owned();
     let architecture = environment.platform().architecture().to_owned();
@@ -264,7 +228,7 @@ fn session_environment_is_shared_with_the_bash_description() {
         .map(|tool| tool.command().to_owned())
         .collect::<Vec<_>>();
 
-    let mut agent = session.into_interactive_agent(SingleCallModel);
+    let mut agent = session.into_interactive_agent(single_call());
     let preview = agent.preview_prompt().unwrap();
     let bash = preview
         .prompt()
@@ -302,11 +266,12 @@ fn harness_can_disable_environment_discovery() {
         .environment_discovery(false)
         .build()
         .unwrap();
-    assert!(!harness.environment_discovery_enabled());
-    let session = harness.session(workspace.path(), None).unwrap();
+    let session = harness
+        .session(workspace.path(), SessionOptions::new())
+        .unwrap();
     assert!(session.execution_environment().is_none());
 
-    let mut agent = session.into_interactive_agent(SingleCallModel);
+    let mut agent = session.into_interactive_agent(single_call());
     let preview = agent.preview_prompt().unwrap();
     let bash = preview
         .prompt()
@@ -333,8 +298,10 @@ fn harness_prompt_transform_is_propagated_to_coding_agents() {
         .prompt_transform(transform)
         .build()
         .unwrap();
-    let session = harness.session(workspace.path(), None).unwrap();
-    let agent = session.into_interactive_agent(SingleCallModel);
+    let session = harness
+        .session(workspace.path(), SessionOptions::new())
+        .unwrap();
+    let agent = session.into_interactive_agent(single_call());
 
     assert_eq!(agent.prompt_transform(), &transform);
 }
@@ -348,9 +315,11 @@ fn coding_agent_prompt_transform_can_be_overridden() {
         .default_profile(ModelProfile::pi())
         .build()
         .unwrap();
-    let session = harness.session(workspace.path(), None).unwrap();
+    let session = harness
+        .session(workspace.path(), SessionOptions::new())
+        .unwrap();
     let agent = session
-        .into_interactive_agent(SingleCallModel)
+        .into_interactive_agent(single_call())
         .with_prompt_transform(transform);
 
     assert_eq!(agent.prompt_transform(), &transform);
@@ -377,12 +346,14 @@ fn harness_rejects_zero_prompt_transform_limits() {
 
 #[test]
 fn builtin_profiles_present_parallel_web_tools() {
-    let harness = Harness::builtin().unwrap();
+    let harness = builtin_harness();
     let workspace = TempDir::new().unwrap();
 
     for profile in ["pi", "claude-code", "shell-command"] {
-        let session = harness.session(workspace.path(), Some(profile)).unwrap();
-        let mut agent = session.into_interactive_agent(SingleCallModel);
+        let session = harness
+            .session(workspace.path(), SessionOptions::new().profile(profile))
+            .unwrap();
+        let mut agent = session.into_interactive_agent(single_call());
         let preview = agent.preview_prompt().unwrap();
         let mut search = false;
         let mut fetch = false;
@@ -397,4 +368,11 @@ fn builtin_profiles_present_parallel_web_tools() {
         assert!(search, "{profile} omitted search_web");
         assert!(fetch, "{profile} omitted fetch_url");
     }
+}
+
+fn single_call() -> ScriptedModel {
+    ScriptedModel::repeating(AssistantMessage::new(
+        "",
+        vec![ToolCall::new("call_1", "count", "{}")],
+    ))
 }

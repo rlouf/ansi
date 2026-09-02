@@ -5,17 +5,20 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::provider::model::{CancellationToken, ConversationModel};
+use crate::capability::CancellationToken;
+use crate::provider::model::ConversationModel;
+use crate::runtime::agent::CheckpointError;
 use crate::runtime::agent::{
-    AgentEnvironment, CodingAgent, CodingAgentError, CodingAgentEvent, CodingAgentEventSink,
+    CodingAgent, CodingAgentError, CodingAgentEvent, CodingAgentEventSink,
 };
-use crate::runtime::session::RuntimeCheckpoint;
+use crate::runtime::journal::RuntimeCheckpoint;
 use crate::semantic::observation::Observation;
+use crate::transcript::SessionErrorKind;
 
 use super::driver::{InterpreterError, emit_recorded};
-use super::projection::{FilePaths, render_action, render_observation};
+use super::record::{FilePaths, ObservationOutput, observe, render_action};
 use super::{ActivityKind, InterpreterActivity, InterpreterEvent};
-use crate::session::output::RecordedOutput;
+use crate::transcript::output::{ActionSummary, RecordedOutput};
 
 struct BackendAgentEvents<'a> {
     emit: &'a mut dyn FnMut(InterpreterEvent),
@@ -168,41 +171,27 @@ impl<'a> BackendAgentEvents<'a> {
             }
             CodingAgentEvent::ActionStarted(action) => {
                 self.finish_activity();
-                if let Some(output) = render_action(&action, &self.paths) {
-                    self.emit_output(output);
-                }
+                let output = render_action(&action, &self.paths);
+                self.emit_output(output);
                 self.start_activity(ActivityKind::Running);
             }
-            CodingAgentEvent::Observation(observation) => match observation {
-                Observation::StaleAction(_) | Observation::ActionRejected(_) => {
-                    let Some(RecordedOutput::Error(error)) =
-                        render_observation(&observation, &self.paths)
-                    else {
-                        unreachable!("failed observations render as errors")
-                    };
-                    self.finish_failed_activity(error);
-                }
-                Observation::FileWritten(_) | Observation::EditApplied(_) => {
+            CodingAgentEvent::Observation(observation) => match observe(&observation) {
+                ObservationOutput::Rejected(error) => self.finish_failed_activity(error),
+                ObservationOutput::Deferred => {
                     self.finish_activity();
                     self.deferred.push(observation);
                 }
-                Observation::WorkspaceObserved(_)
-                | Observation::FileRead(_)
-                | Observation::FilesFound(_)
-                | Observation::SearchCompleted(_)
-                | Observation::CommandFinished(_) => {
+                ObservationOutput::Recorded(output) => {
                     self.finish_activity();
-                    if let Some(output) = render_observation(&observation, &self.paths) {
-                        self.emit_output(output);
-                    }
+                    self.emit_output(output);
                 }
+                ObservationOutput::Silent => self.finish_activity(),
             },
             CodingAgentEvent::CapabilityStarted(invocation) => {
                 self.finish_activity();
-                self.emit_output(RecordedOutput::Status(format!(
-                    "using capability {}",
-                    invocation.capability_id().as_str()
-                )));
+                self.emit_output(RecordedOutput::ActionStarted(ActionSummary::Capability {
+                    tool: invocation.tool_id().as_str().to_owned(),
+                }));
                 self.start_activity(ActivityKind::Running);
             }
             CodingAgentEvent::CapabilityFinished { error } => match error {
@@ -234,7 +223,7 @@ enum AgentMessage {
     Event(CodingAgentEvent),
     Checkpoint {
         checkpoint: Box<RuntimeCheckpoint>,
-        acknowledgement: mpsc::SyncSender<Result<(), String>>,
+        acknowledgement: mpsc::SyncSender<Result<(), CheckpointError>>,
     },
 }
 
@@ -251,15 +240,35 @@ impl CodingAgentEventSink for ChannelAgentEvents {
         true
     }
 
-    fn checkpoint(&mut self, checkpoint: &RuntimeCheckpoint) -> Result<(), String> {
+    fn checkpoint(&mut self, checkpoint: &RuntimeCheckpoint) -> Result<(), CheckpointError> {
         let (sender, receiver) = mpsc::sync_channel(0);
         self.sender
             .send(AgentMessage::Checkpoint {
                 checkpoint: Box::new(checkpoint.clone()),
                 acknowledgement: sender,
             })
-            .map_err(|error| error.to_string())?;
-        receiver.recv().map_err(|error| error.to_string())?
+            .map_err(|error| CheckpointError::Io(error.to_string()))?;
+        receiver
+            .recv()
+            .map_err(|error| CheckpointError::Io(error.to_string()))?
+    }
+}
+
+fn checkpoint_error(error: InterpreterError) -> CheckpointError {
+    let message = error.to_string();
+    match error {
+        InterpreterError::Session(session) => match session.kind() {
+            SessionErrorKind::LeaseHeld => CheckpointError::LeaseLost(message),
+            SessionErrorKind::Conflict => CheckpointError::Conflict(message),
+            SessionErrorKind::Corrupt
+            | SessionErrorKind::NotFound
+            | SessionErrorKind::Version
+            | SessionErrorKind::Io
+            | SessionErrorKind::Invalid => CheckpointError::Io(message),
+        },
+        InterpreterError::Agent(_)
+        | InterpreterError::StepLimit { limit: _ }
+        | InterpreterError::UserShell { message: _ } => CheckpointError::Io(message),
     }
 }
 
@@ -269,22 +278,21 @@ pub(super) struct AgentRun<R> {
     pub(super) deferred: Vec<Observation>,
 }
 
-pub(super) fn run_with_agent_events<M, T, R>(
-    agent: &mut CodingAgent<M, T>,
+pub(super) fn run_with_agent_events<M, R>(
+    agent: &mut CodingAgent<M>,
     cancellation: Arc<AtomicBool>,
     paths: FilePaths,
     emit: &mut dyn FnMut(InterpreterEvent),
     output: &mut Vec<RecordedOutput>,
     mut checkpoint: impl FnMut(&RuntimeCheckpoint) -> Result<(), InterpreterError>,
     operation: impl FnOnce(
-        &mut CodingAgent<M, T>,
+        &mut CodingAgent<M>,
         &mut dyn CodingAgentEventSink,
     ) -> Result<R, CodingAgentError>
     + Send,
 ) -> AgentRun<R>
 where
     M: ConversationModel,
-    T: AgentEnvironment,
     R: Send,
 {
     let mut events = BackendAgentEvents::new(emit, output, paths);
@@ -304,7 +312,7 @@ where
                     checkpoint: candidate,
                     acknowledgement,
                 }) => {
-                    let result = checkpoint(&candidate).map_err(|error| error.to_string());
+                    let result = checkpoint(&candidate).map_err(checkpoint_error);
                     let _result = acknowledgement.send(result);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => events.tick(),
@@ -314,7 +322,7 @@ where
         worker
             .join()
             .map_err(|_panic| {
-                InterpreterError::from(crate::session::SessionError::new(
+                InterpreterError::from(crate::transcript::SessionError::io(
                     "agent execution worker panicked",
                 ))
             })?
@@ -330,7 +338,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::capability::{CapabilityErrorCode, CapabilityId, CapabilityInvocation};
+    use crate::capability::{CapabilityErrorCode, ToolId, ToolInvocation};
 
     use super::*;
 
@@ -341,12 +349,10 @@ mod tests {
         {
             let mut emit = |event| emitted.push(event);
             let mut events = BackendAgentEvents::new(&mut emit, &mut output, FilePaths::new());
-            events.handle(CodingAgentEvent::CapabilityStarted(
-                CapabilityInvocation::new(
-                    CapabilityId::new("project.lookup_ticket"),
-                    serde_json::json!({}),
-                ),
-            ));
+            events.handle(CodingAgentEvent::CapabilityStarted(ToolInvocation::new(
+                ToolId::new("project.lookup_ticket"),
+                serde_json::json!({}),
+            )));
             events.handle(CodingAgentEvent::CapabilityFinished { error: None });
         }
 
@@ -358,7 +364,6 @@ mod tests {
             InterpreterEvent::AssistantText(_text) => false,
             InterpreterEvent::AssistantDelta(_text) => false,
             InterpreterEvent::ShellCommand(_text) => false,
-            InterpreterEvent::CommandOutput(_text) => false,
             InterpreterEvent::CommandResult(_result) => false,
             InterpreterEvent::Activity(InterpreterActivity {
                 kind: ActivityKind::Thinking { attempt: _attempt },
@@ -374,6 +379,7 @@ mod tests {
             }) => false,
             InterpreterEvent::FileEdited(_path) => false,
             InterpreterEvent::Status(_text) => false,
+            InterpreterEvent::ActionStarted(_summary) => false,
             InterpreterEvent::Inspection(_inspection) => false,
             InterpreterEvent::Notice(_text) => false,
             InterpreterEvent::Error(_text) => false,
@@ -381,9 +387,9 @@ mod tests {
         assert!(finished);
         assert_eq!(
             output,
-            vec![RecordedOutput::Status(String::from(
-                "using capability project.lookup_ticket"
-            ))]
+            vec![RecordedOutput::ActionStarted(ActionSummary::Capability {
+                tool: String::from("project.lookup_ticket"),
+            })]
         );
     }
 
@@ -394,12 +400,10 @@ mod tests {
         {
             let mut emit = |event| emitted.push(event);
             let mut events = BackendAgentEvents::new(&mut emit, &mut output, FilePaths::new());
-            events.handle(CodingAgentEvent::CapabilityStarted(
-                CapabilityInvocation::new(
-                    CapabilityId::new("project.lookup_ticket"),
-                    serde_json::json!({}),
-                ),
-            ));
+            events.handle(CodingAgentEvent::CapabilityStarted(ToolInvocation::new(
+                ToolId::new("project.lookup_ticket"),
+                serde_json::json!({}),
+            )));
             events.handle(CodingAgentEvent::CapabilityFinished {
                 error: Some(CapabilityErrorCode::Io),
             });
@@ -408,7 +412,9 @@ mod tests {
         assert_eq!(
             output,
             vec![
-                RecordedOutput::Status(String::from("using capability project.lookup_ticket")),
+                RecordedOutput::ActionStarted(ActionSummary::Capability {
+                    tool: String::from("project.lookup_ticket"),
+                }),
                 RecordedOutput::Error(String::from("capability failed (Io)")),
             ]
         );
@@ -419,12 +425,12 @@ mod tests {
                 InterpreterEvent::AssistantText(_text) => false,
                 InterpreterEvent::AssistantDelta(_text) => false,
                 InterpreterEvent::ShellCommand(_text) => false,
-                InterpreterEvent::CommandOutput(_text) => false,
                 InterpreterEvent::CommandResult(_result) => false,
                 InterpreterEvent::Activity(_activity) => false,
                 InterpreterEvent::ActivityFinished(_activity) => false,
                 InterpreterEvent::FileEdited(_path) => false,
                 InterpreterEvent::Status(_text) => false,
+                InterpreterEvent::ActionStarted(_summary) => false,
                 InterpreterEvent::Inspection(_inspection) => false,
                 InterpreterEvent::Notice(_text) => false,
             })
@@ -439,7 +445,6 @@ mod tests {
                 InterpreterEvent::AssistantText(_text) => false,
                 InterpreterEvent::AssistantDelta(_text) => false,
                 InterpreterEvent::ShellCommand(_text) => false,
-                InterpreterEvent::CommandOutput(_text) => false,
                 InterpreterEvent::CommandResult(_result) => false,
                 InterpreterEvent::Activity(_activity) => false,
                 InterpreterEvent::ActivityFinished(InterpreterActivity {
@@ -448,6 +453,7 @@ mod tests {
                 }) => false,
                 InterpreterEvent::FileEdited(_path) => false,
                 InterpreterEvent::Status(_text) => false,
+                InterpreterEvent::ActionStarted(_summary) => false,
                 InterpreterEvent::Inspection(_inspection) => false,
                 InterpreterEvent::Notice(_text) => false,
                 InterpreterEvent::Error(_text) => false,

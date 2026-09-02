@@ -4,12 +4,11 @@ use std::io::{self, IsTerminal, Write};
 
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
-use crate::interpreter::{
-    ActivityKind, InterpreterActivity, InterpreterActivity as ReplActivity, InterpreterEvent,
-    InterpreterEvent as ReplOutput,
-};
+use crate::interpreter::{ActivityKind, InterpreterActivity, InterpreterEvent};
 
-pub(crate) const DEFAULT_COMMAND_COLUMNS: usize = 120;
+use super::inspection::{error_line, file_edited_line, render_inspection, shell_command_line};
+
+const DEFAULT_COMMAND_COLUMNS: usize = 120;
 
 impl InterpreterActivity {
     fn rendered(self) -> String {
@@ -73,10 +72,10 @@ impl<W: Write> ReplRenderer<W> {
     /// # Examples
     ///
     /// ```
-    /// use ansi::ui::line::{OutputStyle, ReplOutput, ReplRenderer};
+    /// use ansi::ui::line::{OutputStyle, InterpreterEvent, ReplRenderer};
     ///
     /// let mut renderer = ReplRenderer::new(Vec::new(), 12, OutputStyle::Plain);
-    /// renderer.render(&ReplOutput::AssistantText("Done.".into()))?;
+    /// renderer.render(&InterpreterEvent::AssistantText("Done.".into()))?;
     /// assert_eq!(renderer.into_inner()?, b"\n   Done.\n");
     /// # Ok::<(), std::io::Error>(())
     /// ```
@@ -113,86 +112,67 @@ impl<W: Write> ReplRenderer<W> {
     ///
     /// Returns an I/O error if the underlying writer fails.
     pub fn render(&mut self, output: &InterpreterEvent) -> io::Result<()> {
-        match output {
-            ReplOutput::Activity(activity) => return self.render_activity(*activity),
-            ReplOutput::ActivityFinished(activity) => return self.finish_activity(*activity),
-            ReplOutput::AssistantText(_)
-            | ReplOutput::AssistantDelta(_)
-            | ReplOutput::ShellCommand(_)
-            | ReplOutput::CommandOutput(_)
-            | ReplOutput::CommandResult(_)
-            | ReplOutput::FileEdited(_)
-            | ReplOutput::Status(_)
-            | ReplOutput::Inspection(_)
-            | ReplOutput::Notice(_)
-            | ReplOutput::Error(_) => {}
-        }
-        let replaces_activity = self.transient_rows != 0;
-        self.clear_activity()?;
-        let output_kind = match output {
-            ReplOutput::AssistantText(_) | ReplOutput::AssistantDelta(_) => OutputKind::Assistant,
-            ReplOutput::ShellCommand(_) => OutputKind::ShellCommand,
-            ReplOutput::CommandOutput(_)
-            | ReplOutput::CommandResult(_)
-            | ReplOutput::FileEdited(_)
-            | ReplOutput::Status(_)
-            | ReplOutput::Inspection(_)
-            | ReplOutput::Notice(_)
-            | ReplOutput::Error(_) => OutputKind::Action,
-            ReplOutput::Activity(_activity) | ReplOutput::ActivityFinished(_activity) => {
-                unreachable!("activity events return before output classification")
+        let durable = match output {
+            InterpreterEvent::Activity(activity) => return self.render_activity(*activity),
+            InterpreterEvent::ActivityFinished(activity) => return self.finish_activity(*activity),
+            InterpreterEvent::AssistantDelta(text) => DurableOutput::Delta(text),
+            InterpreterEvent::AssistantText(text) => {
+                DurableOutput::block(OutputKind::Assistant, LineKind::Assistant, text.clone())
             }
-        };
-        self.begin_output(output_kind, replaces_activity)?;
-        match output {
-            ReplOutput::AssistantDelta(text) => self.render_delta(text),
-            ReplOutput::AssistantText(text) => {
-                self.finish_stream()?;
-                self.render_block(text, LineKind::Assistant)
-            }
-            ReplOutput::ShellCommand(command) => {
-                self.finish_stream()?;
+            InterpreterEvent::ShellCommand(command) => {
                 let width = self
                     .command_columns()
                     .saturating_sub(self.indentation().len() + 2);
                 let command = command_preview(command, width);
-                self.render_block(&format!("$ {command}"), LineKind::Tool)
-            }
-            ReplOutput::CommandOutput(output) => {
-                self.finish_stream()?;
-                self.render_block(output, LineKind::CommandOutput)
-            }
-            ReplOutput::CommandResult(result) => {
-                self.finish_stream()?;
-                self.render_block(&result.rendered(), LineKind::CommandOutput)
-            }
-            ReplOutput::FileEdited(path) => {
-                self.finish_stream()?;
-                self.render_block(&format!("> edited {}", path.display()), LineKind::Tool)
-            }
-            ReplOutput::Status(status) => {
-                self.finish_stream()?;
-                self.render_block(status, LineKind::Tool)
-            }
-            ReplOutput::Inspection(inspection) => {
-                self.finish_stream()?;
-                self.render_block(
-                    &super::inspection::render_inspection(inspection),
-                    LineKind::Notice,
+                DurableOutput::block(
+                    OutputKind::ShellCommand,
+                    LineKind::Tool,
+                    shell_command_line(&command),
                 )
             }
-            ReplOutput::Notice(notice) => {
+            InterpreterEvent::CommandResult(result) => DurableOutput::block(
+                OutputKind::Action,
+                LineKind::CommandOutput,
+                result.rendered(),
+            ),
+            InterpreterEvent::FileEdited(path) => {
+                DurableOutput::block(OutputKind::Action, LineKind::Tool, file_edited_line(path))
+            }
+            InterpreterEvent::ActionStarted(summary) => {
+                DurableOutput::block(OutputKind::Action, LineKind::Tool, summary.started())
+            }
+            InterpreterEvent::Status(status) => {
+                DurableOutput::block(OutputKind::Action, LineKind::Tool, status.clone())
+            }
+            InterpreterEvent::Inspection(inspection) => DurableOutput::block(
+                OutputKind::Action,
+                LineKind::Notice,
+                render_inspection(inspection),
+            ),
+            InterpreterEvent::Notice(notice) => {
+                DurableOutput::block(OutputKind::Action, LineKind::Notice, notice.clone())
+            }
+            InterpreterEvent::Error(error) => {
+                DurableOutput::block(OutputKind::Action, LineKind::Error, error_line(error))
+            }
+        };
+        let replaces_activity = self.transient_rows != 0;
+        self.clear_activity()?;
+        match durable {
+            DurableOutput::Delta(text) => {
+                self.begin_output(OutputKind::Assistant, replaces_activity)?;
+                self.render_delta(text)?;
+            }
+            DurableOutput::Block {
+                output_kind,
+                line_kind,
+                text,
+            } => {
+                self.begin_output(output_kind, replaces_activity)?;
                 self.finish_stream()?;
-                self.render_block(notice, LineKind::Notice)
+                self.render_block(&text, line_kind)?;
             }
-            ReplOutput::Error(error) => {
-                self.finish_stream()?;
-                self.render_block(&format!("error: {error}"), LineKind::Error)
-            }
-            ReplOutput::Activity(_activity) | ReplOutput::ActivityFinished(_activity) => {
-                unreachable!("activity events return before durable rendering")
-            }
-        }?;
+        }
         self.writer.flush()
     }
 
@@ -320,18 +300,18 @@ impl<W: Write> ReplRenderer<W> {
         Ok(())
     }
 
-    fn render_activity(&mut self, activity: ReplActivity) -> io::Result<()> {
+    fn render_activity(&mut self, activity: InterpreterActivity) -> io::Result<()> {
         self.draw_activity(activity)
     }
 
-    fn finish_activity(&mut self, activity: ReplActivity) -> io::Result<()> {
+    fn finish_activity(&mut self, activity: InterpreterActivity) -> io::Result<()> {
         if self.style == OutputStyle::Plain || self.transient_rows == 0 {
             return Ok(());
         }
         self.draw_activity(activity)
     }
 
-    fn draw_activity(&mut self, activity: ReplActivity) -> io::Result<()> {
+    fn draw_activity(&mut self, activity: InterpreterActivity) -> io::Result<()> {
         self.render_transient_stack_with_kind(&[activity.rendered()], activity.kind)
     }
 
@@ -414,6 +394,26 @@ impl<W: Write> ReplRenderer<W> {
     }
 }
 
+/// Splits one event into its stream fragment or its finished block.
+enum DurableOutput<'a> {
+    Delta(&'a str),
+    Block {
+        output_kind: OutputKind,
+        line_kind: LineKind,
+        text: String,
+    },
+}
+
+impl DurableOutput<'_> {
+    const fn block(output_kind: OutputKind, line_kind: LineKind, text: String) -> Self {
+        Self::Block {
+            output_kind,
+            line_kind,
+            text,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum LineKind {
     Assistant,
@@ -438,7 +438,7 @@ pub(crate) fn format_duration(duration_millis: u64) -> String {
     format!("{seconds}s")
 }
 
-pub(crate) fn command_preview(command: &str, width: usize) -> String {
+fn command_preview(command: &str, width: usize) -> String {
     let mut line_count = 0;
     for _line in command.lines() {
         line_count += 1;
@@ -535,7 +535,7 @@ fn take_suffix(text: &str, width: usize) -> String {
 mod tests {
     use unicode_width::UnicodeWidthStr as _;
 
-    use super::{OutputStyle, ReplOutput, ReplRenderer, command_preview};
+    use super::{InterpreterEvent, OutputStyle, ReplRenderer, command_preview};
 
     #[test]
     fn multiline_transient_stack_redraws_and_clears_every_row() {
@@ -554,7 +554,7 @@ mod tests {
             ])
             .unwrap();
         renderer
-            .render(&ReplOutput::AssistantDelta(String::from("Done.")))
+            .render(&InterpreterEvent::AssistantDelta(String::from("Done.")))
             .unwrap();
 
         let output = String::from_utf8(renderer.into_inner().unwrap()).unwrap();
@@ -602,7 +602,7 @@ mod tests {
             .render_transient_stack(&[String::from("✓ read three"), String::from("◌ thinking")])
             .unwrap();
         renderer
-            .render(&ReplOutput::AssistantDelta(String::from("Done.")))
+            .render(&InterpreterEvent::AssistantDelta(String::from("Done.")))
             .unwrap();
 
         let output = String::from_utf8(renderer.into_inner().unwrap()).unwrap();

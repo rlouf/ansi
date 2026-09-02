@@ -7,6 +7,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use crate::identity::IdentityHasher;
 use serde::{Deserialize, Serialize};
 
 const MAX_DEPTH: usize = 8;
@@ -138,9 +139,10 @@ impl SkillCatalogSnapshot {
 }
 
 /// Selects a subset of the merged effective catalog.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SkillSelector {
     /// Selects every effective skill.
+    #[default]
     All,
     /// Selects no skills.
     None,
@@ -598,8 +600,8 @@ fn parse_manifest(
         );
     }
     let resources = resources(&canonical_root, diagnostics);
-    let mut hasher = blake3::Hasher::new_derive_key("ansi 2026-08 skill manifest v1");
-    hasher.update(&bytes);
+    let mut hasher = IdentityHasher::new("ansi 2026-08 skill manifest v1");
+    hasher.bytes(&bytes);
     let mut metadata = BTreeMap::new();
     for (key, value) in value.metadata {
         if let Ok(value) = serde_json::to_value(value) {
@@ -620,7 +622,7 @@ fn parse_manifest(
         canonical_root,
         scope,
         resources,
-        digest: SkillDigest(format!("skill:{}", hasher.finalize().to_hex())),
+        digest: SkillDigest(format!("skill:{}", hasher.finish_hex())),
     })
 }
 
@@ -773,18 +775,15 @@ fn catalog(
     shadowed: Vec<ShadowedSkill>,
     diagnostics: Vec<SkillDiagnostic>,
 ) -> SkillCatalogSnapshot {
-    let mut hasher = blake3::Hasher::new_derive_key("ansi 2026-08 skill catalog v1");
+    let mut hasher = IdentityHasher::new("ansi 2026-08 skill catalog v1");
     for manifest in &effective {
-        hasher.update(manifest.name.as_bytes());
-        hasher.update(&[0]);
-        hasher.update(manifest.digest.as_str().as_bytes());
-        hasher.update(&[0]);
+        hasher.text(&manifest.name).text(manifest.digest.as_str());
     }
     SkillCatalogSnapshot {
         effective,
         shadowed,
         diagnostics,
-        digest: SkillDigest(format!("skillcat:{}", hasher.finalize().to_hex())),
+        digest: SkillDigest(format!("skillcat:{}", hasher.finish_hex())),
     }
 }
 
@@ -836,14 +835,14 @@ pub fn read_skill_resource(
     let bytes = fs::read(&path).map_err(|error| SkillError::Resource(error.to_string()))?;
     let contents = String::from_utf8(bytes.clone())
         .map_err(|error| SkillError::Resource(format!("skill resource is not UTF-8: {error}")))?;
-    let mut hasher = blake3::Hasher::new_derive_key("ansi 2026-08 skill resource v1");
-    hasher.update(&bytes);
+    let mut hasher = IdentityHasher::new("ansi 2026-08 skill resource v1");
+    hasher.bytes(&bytes);
     Ok(SkillResourceRead {
         skill: manifest.name.clone(),
         manifest_digest: manifest.digest.clone(),
         path: normalized,
         contents,
-        digest: SkillDigest(format!("skillres:{}", hasher.finalize().to_hex())),
+        digest: SkillDigest(format!("skillres:{}", hasher.finish_hex())),
     })
 }
 

@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::capability::CapabilityInvocation;
-use crate::runtime::trajectory::ModelAttemptId;
+use crate::capability::ToolInvocation;
+use crate::identity::IdentityHasher;
 use crate::semantic::action::Action;
 use crate::semantic::observation::Observation;
 
@@ -13,14 +13,10 @@ const EFFECT_ID_DOMAIN: &str = "ansi 2026-08 external effect";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum RetryPolicy {
-    /// Allows the same observation-only operation to run again.
-    Repeatable,
     /// Allows the same revision-bound content transition to run again.
     ContentIdempotent,
     /// Forbids automatic retry because execution may have changed external state.
     Unsafe,
-    /// Allows a provider to deduplicate attempts carrying the same key.
-    ProviderDeduplicated(String),
 }
 
 /// Identifies one external effect independently of its lifecycle events.
@@ -31,25 +27,21 @@ pub struct EffectId(String);
 impl EffectId {
     /// Derives an effect identity from its model attempt and tool-call position.
     #[must_use]
-    pub fn for_model_tool_call(
-        attempt: &ModelAttemptId,
-        tool_call_id: &str,
-        call_index: usize,
-    ) -> Self {
-        let mut hasher = blake3::Hasher::new_derive_key(EFFECT_ID_DOMAIN);
-        hasher.update(attempt.as_str().as_bytes());
-        hasher.update(tool_call_id.as_bytes());
-        hasher.update(&call_index.to_le_bytes());
-        Self(format!("eff:{}", hasher.finalize().to_hex()))
+    pub fn for_model_tool_call(attempt_id: &str, tool_call_id: &str, call_index: usize) -> Self {
+        let mut hasher = IdentityHasher::new(EFFECT_ID_DOMAIN);
+        hasher
+            .text(attempt_id)
+            .text(tool_call_id)
+            .bytes(&call_index.to_le_bytes());
+        Self(format!("eff:{}", hasher.finish_hex()))
     }
 
     /// Derives an identity for one explicitly submitted user action.
     #[must_use]
     pub fn user_action(sequence: usize) -> Self {
-        let mut hasher = blake3::Hasher::new_derive_key(EFFECT_ID_DOMAIN);
-        hasher.update(b"user-action");
-        hasher.update(&sequence.to_le_bytes());
-        Self(format!("eff:{}", hasher.finalize().to_hex()))
+        let mut hasher = IdentityHasher::new(EFFECT_ID_DOMAIN);
+        hasher.text("user-action").bytes(&sequence.to_le_bytes());
+        Self(format!("eff:{}", hasher.finish_hex()))
     }
 
     /// Returns the domain-separated effect identifier.
@@ -66,7 +58,7 @@ pub enum EffectTarget {
     /// Executes one canonical semantic action.
     Action(Action),
     /// Executes one extension capability.
-    Capability(CapabilityInvocation),
+    Capability(ToolInvocation),
 }
 
 /// Stores the authoritative result returned by a completed external effect.

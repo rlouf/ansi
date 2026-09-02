@@ -114,6 +114,28 @@ Without `PARALLEL_API_KEY`, ansi still starts normally and web-tool calls return
 a recoverable configuration error. Search and fetch calls in one ansi session
 reuse the same Parallel session identifier.
 
+### Skills
+
+ansi discovers [Agent Skills](https://agentskills.io) packages: directories
+holding a `SKILL.md` manifest and optional resources. Discovery looks in
+`.ansi/skills` and `.agents/skills` of the workspace and each parent directory
+up to the Git root, then in the same two directories under `$HOME`. Add roots
+with `--skill-dir PATH` (repeatable; they take precedence) and choose what the
+model may activate with `--skills all|none|project|global|only:NAME[,NAME...]`.
+
+```bash
+ansi skills list                # effective catalog, shadowed names, diagnostics
+ansi skills show NAME           # manifest, location, resources, digest
+ansi skills validate PATH       # check one skill directory or SKILL.md
+ansi --skills only:reviewer "Review the diff with $reviewer"
+```
+
+Inside a session, `/skills` shows the catalog and the active manifests. The
+model activates a skill through the `activate_skill` tool and reads its files
+through `read_skill_resource`; mentioning `$NAME` in a prompt activates that
+skill directly. Every activation and resource read is journaled, and each
+model request records the exact catalog and active-skill digests it saw.
+
 ### One-shot tasks and pipelines
 
 ansi is also Unix-friendly outside a terminal:
@@ -202,7 +224,20 @@ ansi sessions rename auth-fix login-regression
 `ansi sessions list` shows recency, names, and the first prompt as a preview
 without entering the REPL. Names are unique within a workspace and do not
 replace the stable session ID. Use `/sessions` and `/switch NAME_OR_ID` for the
-same discovery and selection workflow interactively.
+same discovery and selection workflow interactively. `ansi sessions delete
+NAME` removes a session's branch heads and metadata; the objects it referenced
+stay in the store.
+
+```bash
+ansi store verify     # hashes, links, derivations, indexes, projections
+ansi store rebuild    # recompute the disposable event indexes
+ansi store prune      # drop objects no branch head reaches, then vacuum
+```
+
+Listing, inspecting, and verifying open the store read-only, so an
+unsupported file is reported without being modified. Branch heads are
+optimistic-concurrency expectations: when another ansi process moves the same
+branch, the next write fails with a conflict and the session must be reopened.
 
 The shared database namespaces journals by canonical workspace identity, so a
 session from one repository cannot be resumed in another. Fresh sessions are
@@ -238,9 +273,16 @@ automatically. Normal resume streams the compact facts needed to rebuild live
 state, while `/request`, `/output`, and event inspection hydrate exact historical
 objects only when requested.
 
-The store accepts only the current journal format; it contains conversation and
-capability history and should be protected like other local development state.
-On Unix, ansi restricts the default `$HOME/.ansi` directory to the current user.
+The store accepts only the current journal format and never migrates an older
+one. A store written by an earlier ansi is refused with a message that names
+the file; move it aside to start fresh, or keep using it with an older binary
+through `--session-store`. The store contains conversation and capability
+history and should be protected like other local development state. On Unix,
+ansi restricts the default `$HOME/.ansi` directory to the current user.
+
+Workspace identity is the canonical root path. Symbolic-link aliases collapse
+to one identity; moving or renaming a workspace makes its sessions unavailable
+until it is moved back.
 
 ### Terminal output
 
@@ -313,8 +355,9 @@ retained.
 At session startup, ansi detects the platform and a small catalog of useful
 commands on `PATH`, exposes the typed inventory through the harness session,
 and adds the same facts to the Bash tool description. Pass
-`--no-environment-discovery` to disable this. Embedded runtimes can use
-`HarnessBuilder::environment_discovery(false)` instead.
+`--no-environment-discovery` to disable this. Embedded runtimes set the
+default with `HarnessBuilder::environment_discovery(false)` and override it per
+session with `SessionOptions::environment_discovery`.
 
 `--profile` accepts `pi`, `claude-code`, or `shell-command`; it defaults to
 `pi`.
@@ -341,6 +384,9 @@ environment variable:
 ```bash
 ... --provider openai --bearer-token-env OPENAI_API_KEY
 ```
+
+`ANSI_PROVIDER`, `ANSI_BASE_URL`, and `ANSI_MODEL` supply the same values as
+`--provider`, `--base-url`, and `--model` when the flags are omitted.
 
 Progress goes to stderr and the terminal assistant response goes to stdout.
 Exit code `0` means completion, `1` means an execution, configuration, or turn
@@ -427,7 +473,10 @@ usage, and timing without maintaining a second trace-shaped event stream.
 
 `Prompt` is the exact provider-neutral boundary: one system instruction, one
 conversation, and one ordered tool list. The runtime builds it once; provider
-adapters only prepare their `ModelRequest` payload from that value. Embedded
+adapters only prepare their `ModelRequest` payload from that value. Adapters
+are synchronous: `ConversationModel::generate` blocks until the provider
+finishes streaming, and the interpreter runs each agent step on a worker
+thread so Ctrl-C can trip the shared cancellation token. Embedded
 runtimes can inspect the next value with `CodingAgent::preview_prompt`, select a
 policy with `CodingAgent::with_prompt_transform`, or set the harness default
 with `HarnessBuilder::prompt_transform`.
@@ -453,7 +502,7 @@ let reviewer = ModelProfile::new(
 ```
 
 A structured or constrained-text presentation maps a model-visible name and
-argument shape to a stable `CapabilityId` such as `fs.read`. Pi `read`, Claude
+argument shape to a stable `ToolId` such as `fs.read`. Pi `read`, Claude
 Code `Read`, and `cat PATH` therefore lower to the same canonical `Action::Read`.
 Unknown profile targets, duplicate model-visible names, and ambiguous text
 triggers are rejected when the runtime is built.
@@ -473,7 +522,7 @@ output can affect the model transcript, but they cannot inject facts into
 ```rust,no_run
 use ansi::Harness;
 use ansi::capability::{
-    Capability, CapabilityId, CapabilityOutcome, SessionContext, ToolContract,
+    Capability, ToolId, CapabilityOutcome, SessionContext, ToolContract,
 };
 use ansi::provider::model::ModelToolDefinition;
 use ansi::surface::presentation::StructuredTool;
@@ -484,7 +533,7 @@ use ansi::world::filesystem::FilesystemProvider;
 # impl Capability for LookupTicket {
 #     fn contract(&self) -> ToolContract {
 #         ToolContract::new(
-#             CapabilityId::new("project.lookup_ticket"),
+#             ToolId::new("project.lookup_ticket"),
 #             serde_json::json!({"type": "object"}),
 #         )
 #     }
@@ -497,7 +546,7 @@ use ansi::world::filesystem::FilesystemProvider;
 #     }
 # }
 let lookup = StructuredTool::new(
-    CapabilityId::new("project.lookup_ticket"),
+    ToolId::new("project.lookup_ticket"),
     ModelToolDefinition::new(
         "lookup_ticket",
         "Look up a ticket.",
@@ -552,19 +601,24 @@ repositories.
 
 ```text
 src/cli/               argument parsing, model selection, and app composition
-src/ui/line/           reedline input, terminal host, and event presentation
-src/interpreter/       UI-independent requests, events, and session execution
-src/session/           durable transcript and recorded-output domain types
+src/ui/line/           reedline input, terminal host, and turn summaries
+src/interpreter/       UI-independent requests, events, and session coordination
+src/transcript/        numbered transcript entries and recorded output
 src/semantic/          canonical actions, observations, knowledge, domains
-src/world/             world interface and filesystem implementation
+src/world/             world interface, tool contracts, filesystem implementation
 src/surface/           profiles, presentations, lowering, compiler boundary
-src/runtime/           session events, projections, harness, and effect runner
-src/provider/          conversation protocol and OpenAI-compatible adapter
-src/capability/        tool contracts and extension capability execution
+src/runtime/           agent loop, journal and projections, harness, context
+src/provider/          conversation protocol, Codex and OpenAI adapters
+src/capability/        extension capability API and cancellation
+src/effect.rs          durable effect identities and retry contracts
+src/identity.rs        canonical encoding behind every content identity
 src/store/             content-addressed objects and session journals
 ```
 
 ## Development
+
+ansi builds with Rust 1.91 or newer (`rust-version` in `Cargo.toml`). CI runs
+every command below on Linux and macOS, plus a build on the minimum version.
 
 ```bash
 cargo fmt --all -- --check

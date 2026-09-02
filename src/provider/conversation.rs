@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
+use crate::identity::IdentityHasher;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// One user-authored turn in a coding conversation.
@@ -311,11 +312,6 @@ pub enum ConversationError {
         /// Stores the transform source digest.
         actual: String,
     },
-    /// Reports an event that violates durable replay causality.
-    CausalityViolation {
-        /// Stores a bounded transition diagnostic.
-        message: String,
-    },
 }
 
 impl fmt::Display for ConversationError {
@@ -349,12 +345,6 @@ impl fmt::Display for ConversationError {
                 formatter,
                 "context transform source {actual} does not match projected context {expected}"
             ),
-            Self::CausalityViolation { message } => {
-                write!(
-                    formatter,
-                    "session event violates replay causality: {message}"
-                )
-            }
         }
     }
 }
@@ -600,66 +590,14 @@ impl<'de> Deserialize<'de> for Conversation {
     }
 }
 
+const CONVERSATION_DIGEST_DOMAIN: &str = "ansi 2026-09 conversation chain";
+
 fn empty_conversation_digest() -> blake3::Hash {
-    blake3::hash(b"ansi-conversation-v1")
+    IdentityHasher::new(CONVERSATION_DIGEST_DOMAIN).finish()
 }
 
 fn next_conversation_digest(previous: blake3::Hash, message: &ConversationMessage) -> blake3::Hash {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"ansi-conversation-message-v1\0");
-    hasher.update(previous.as_bytes());
-    match message {
-        ConversationMessage::User(message) => {
-            hash_field(&mut hasher, b"user", message.content.as_bytes());
-        }
-        ConversationMessage::Assistant(message) => {
-            hash_field(&mut hasher, b"assistant", message.content.as_bytes());
-            for call in &message.tool_calls {
-                hash_field(&mut hasher, b"call_id", call.id.as_bytes());
-                hash_field(&mut hasher, b"call_name", call.name.as_bytes());
-                hash_field(
-                    &mut hasher,
-                    b"call_arguments",
-                    call.arguments_json.as_bytes(),
-                );
-            }
-            if let Some(state) = &message.provider_state {
-                hash_field(&mut hasher, b"provider", state.provider.as_bytes());
-                for item in &state.items {
-                    let encoded = serde_json::to_vec(item)
-                        .expect("provider state must remain JSON-serializable");
-                    hash_field(&mut hasher, b"provider_item", &encoded);
-                }
-            }
-        }
-        ConversationMessage::ToolResult(message) => {
-            hash_field(
-                &mut hasher,
-                b"tool_result_id",
-                message.tool_call_id.as_bytes(),
-            );
-            hash_field(
-                &mut hasher,
-                b"tool_result_name",
-                message.tool_name.as_bytes(),
-            );
-            hash_field(
-                &mut hasher,
-                if message.is_error {
-                    b"tool_error"
-                } else {
-                    b"tool_success"
-                },
-                message.content.as_bytes(),
-            );
-        }
-    }
-    hasher.finalize()
-}
-
-fn hash_field(hasher: &mut blake3::Hasher, label: &[u8], value: &[u8]) {
-    hasher.update(&(label.len() as u64).to_le_bytes());
-    hasher.update(label);
-    hasher.update(&(value.len() as u64).to_le_bytes());
-    hasher.update(value);
+    let mut hasher = IdentityHasher::new(CONVERSATION_DIGEST_DOMAIN);
+    hasher.bytes(previous.as_bytes()).canonical(message);
+    hasher.finish()
 }

@@ -1,6 +1,8 @@
 //! Durable orchestration events and deterministic session projections.
 
 use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -48,8 +50,8 @@ pub enum SessionEvent {
     KnowledgeObserved(Observation),
     /// Records one explicit action initiated outside model generation.
     UserActionRecorded(UserActionTrace),
-    /// Advances the monotonically increasing model-turn number.
-    TurnStarted(usize),
+    /// Advances the monotonically increasing model-step number.
+    StepStarted(usize),
     /// Changes the interactive lifecycle state.
     StateChanged(AgentState),
     /// Records one exact discovered and selected skill catalog.
@@ -60,18 +62,24 @@ pub enum SessionEvent {
     SkillResourceRead(SkillResourceRead),
 }
 
+/// Classifies one effect lifecycle event by the transition it records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PersistedEffectPhase {
+pub(crate) enum EffectTransition {
     Planned,
     Started,
     Terminal,
 }
 
+/// The single projection input derived from a full event or a compact replay.
+///
+/// Persistence hydrates facts without decoding request and response bodies;
+/// live events convert into the same shape, so replay validation and state
+/// updates have exactly one implementation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PersistedProjectionFact {
+pub(crate) enum ProjectionFact {
     AttemptPrepared {
         id: ModelAttemptId,
-        turn: usize,
+        step: usize,
         number: usize,
     },
     OutputReceived {
@@ -94,7 +102,7 @@ pub(crate) enum PersistedProjectionFact {
     },
     Effect {
         id: EffectId,
-        phase: PersistedEffectPhase,
+        transition: EffectTransition,
     },
     ContextTransformed {
         source: ConversationCursor,
@@ -103,11 +111,75 @@ pub(crate) enum PersistedProjectionFact {
     MessageAppended(ConversationMessage),
     KnowledgeObserved(Observation),
     UserActionRecorded,
-    TurnStarted(usize),
+    StepStarted(usize),
     StateChanged(AgentState),
     SkillCatalogObserved,
     SkillActivated(SkillActivation),
     SkillResourceRead(SkillResourceRead),
+}
+
+impl From<&SessionEvent> for ProjectionFact {
+    fn from(event: &SessionEvent) -> Self {
+        match event {
+            SessionEvent::ModelAttemptPrepared(attempt) => Self::AttemptPrepared {
+                id: attempt.id().clone(),
+                step: attempt.step,
+                number: attempt.number,
+            },
+            SessionEvent::ModelOutputReceived(output) => Self::OutputReceived {
+                id: output.id().clone(),
+                attempt_id: output.attempt_id.clone(),
+            },
+            SessionEvent::ModelAttemptFailed(failure) => Self::AttemptFailed {
+                attempt_id: failure.attempt_id.clone(),
+                output_id: failure.output_id.clone(),
+            },
+            SessionEvent::ModelResponded(response) => Self::Responded {
+                attempt_id: response.attempt_id.clone(),
+                output_id: response.output_id.clone(),
+                message: response.message.clone(),
+            },
+            SessionEvent::ActionExecuted(execution) => Self::ActionExecuted {
+                attempt_id: execution.attempt_id.clone(),
+                tool_call_id: execution.tool_call_id.clone(),
+                trim: StructuralTrimAction::from(&execution.action),
+            },
+            SessionEvent::EffectRecorded(effect) => Self::Effect {
+                id: effect.id().clone(),
+                transition: EffectTransition::from(effect),
+            },
+            SessionEvent::ContextTransformed(transform) => Self::ContextTransformed {
+                source: transform.source().cursor(),
+                replacement: transform.replacement().clone(),
+            },
+            SessionEvent::MessageAppended(message) => Self::MessageAppended(message.clone()),
+            SessionEvent::KnowledgeObserved(observation) => {
+                Self::KnowledgeObserved(observation.clone())
+            }
+            SessionEvent::UserActionRecorded(_action) => Self::UserActionRecorded,
+            SessionEvent::StepStarted(turn) => Self::StepStarted(*turn),
+            SessionEvent::StateChanged(state) => Self::StateChanged(*state),
+            SessionEvent::SkillCatalogObserved(_catalog) => Self::SkillCatalogObserved,
+            SessionEvent::SkillActivated(activation) => Self::SkillActivated(activation.clone()),
+            SessionEvent::SkillResourceRead(resource) => Self::SkillResourceRead(resource.clone()),
+        }
+    }
+}
+
+impl From<&EffectEvent> for EffectTransition {
+    fn from(effect: &EffectEvent) -> Self {
+        match effect {
+            EffectEvent::Planned {
+                id: _id,
+                target: _target,
+                retry_policy: _retry_policy,
+            } => Self::Planned,
+            EffectEvent::Started { id: _id } => Self::Started,
+            EffectEvent::Completed { id: _, outcome: _ }
+            | EffectEvent::Failed { id: _, error: _ }
+            | EffectEvent::Ambiguous { id: _ } => Self::Terminal,
+        }
+    }
 }
 
 /// Holds one complete unpersisted journal prefix proposed for durable recovery.
@@ -145,7 +217,7 @@ pub struct SessionProjection {
     model_conversation: Arc<Conversation>,
     knowledge: KnowledgeState,
     user_actions: Vec<UserActionTrace>,
-    turns: usize,
+    steps: usize,
     state: AgentState,
     attempts: Vec<ModelAttempt>,
     outputs: Vec<ModelOutputRecord>,
@@ -168,7 +240,7 @@ enum ProjectionRetention {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ReplayValidator {
-    turn: usize,
+    step: usize,
     state: AgentState,
     attempt_number: usize,
     attempts: Vec<AttemptRecord>,
@@ -179,7 +251,7 @@ struct ReplayValidator {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AttemptRecord {
     id: ModelAttemptId,
-    turn: usize,
+    step: usize,
     phase: AttemptPhase,
     output_id: Option<ModelOutputId>,
 }
@@ -214,9 +286,9 @@ enum EffectPhase {
 }
 
 impl ReplayValidator {
-    fn new(turn: usize, state: AgentState) -> Self {
+    fn new(step: usize, state: AgentState) -> Self {
         Self {
-            turn,
+            step,
             state,
             attempt_number: 0,
             attempts: Vec::new(),
@@ -225,73 +297,36 @@ impl ReplayValidator {
         }
     }
 
-    fn apply(&mut self, event: &SessionEvent) -> Result<(), ConversationError> {
-        match event {
-            SessionEvent::ModelAttemptPrepared(attempt) => self.prepare_attempt(attempt),
-            SessionEvent::ModelOutputReceived(output) => self.receive_output(output),
-            SessionEvent::ModelAttemptFailed(failure) => self.fail_attempt(failure),
-            SessionEvent::ModelResponded(response) => self.accept_response(response),
-            SessionEvent::ActionExecuted(execution) => self.execute_call(execution),
-            SessionEvent::EffectRecorded(effect) => self.apply_effect(effect),
-            SessionEvent::MessageAppended(ConversationMessage::Assistant(_message)) => Err(
-                causality_error("assistant messages require an accepted model response"),
-            ),
-            SessionEvent::MessageAppended(ConversationMessage::ToolResult(result)) => {
-                self.settle_call(result.tool_call_id())
-            }
-            SessionEvent::MessageAppended(ConversationMessage::User(_message)) => {
-                if self.state != AgentState::AwaitingUser {
-                    return Err(causality_error(
-                        "user messages require an agent awaiting user input",
-                    ));
-                }
-                Ok(())
-            }
-            SessionEvent::ContextTransformed(_transform) => Ok(()),
-            SessionEvent::KnowledgeObserved(_observation) => Ok(()),
-            SessionEvent::UserActionRecorded(_action) => Ok(()),
-            SessionEvent::SkillCatalogObserved(_catalog) => Ok(()),
-            SessionEvent::SkillActivated(_activation) => Ok(()),
-            SessionEvent::SkillResourceRead(_resource) => Ok(()),
-            SessionEvent::TurnStarted(turn) => self.start_turn(*turn),
-            SessionEvent::StateChanged(state) => self.change_state(*state),
-        }
-    }
-
-    fn apply_persisted(&mut self, fact: &PersistedProjectionFact) -> Result<(), ConversationError> {
+    fn apply(&mut self, fact: &ProjectionFact) -> Result<(), JournalError> {
         match fact {
-            PersistedProjectionFact::AttemptPrepared { id, turn, number } => {
-                self.prepare_attempt_record(id, *turn, *number)
+            ProjectionFact::AttemptPrepared { id, step, number } => {
+                self.prepare_attempt(id, *step, *number)
             }
-            PersistedProjectionFact::OutputReceived { id, attempt_id } => {
-                self.receive_output_record(id, attempt_id)
+            ProjectionFact::OutputReceived { id, attempt_id } => {
+                self.receive_output(id, attempt_id)
             }
-            PersistedProjectionFact::AttemptFailed {
+            ProjectionFact::AttemptFailed {
                 attempt_id,
                 output_id,
-            } => self.fail_attempt_record(attempt_id, output_id.as_ref()),
-            PersistedProjectionFact::Responded {
+            } => self.fail_attempt(attempt_id, output_id.as_ref()),
+            ProjectionFact::Responded {
                 attempt_id,
                 output_id,
                 message,
-            } => self.accept_response_record(attempt_id, output_id, message),
-            PersistedProjectionFact::ActionExecuted {
+            } => self.accept_response(attempt_id, output_id, message),
+            ProjectionFact::ActionExecuted {
                 attempt_id,
                 tool_call_id,
                 trim: _trim,
-            } => self.execute_call_record(attempt_id, tool_call_id),
-            PersistedProjectionFact::Effect { id, phase } => {
-                self.apply_persisted_effect(id, *phase)
-            }
-            PersistedProjectionFact::MessageAppended(ConversationMessage::Assistant(_message)) => {
-                Err(causality_error(
-                    "assistant messages require an accepted model response",
-                ))
-            }
-            PersistedProjectionFact::MessageAppended(ConversationMessage::ToolResult(result)) => {
+            } => self.execute_call(attempt_id, tool_call_id),
+            ProjectionFact::Effect { id, transition } => self.apply_effect(id, *transition),
+            ProjectionFact::MessageAppended(ConversationMessage::Assistant(_message)) => Err(
+                causality_error("assistant messages require an accepted model response"),
+            ),
+            ProjectionFact::MessageAppended(ConversationMessage::ToolResult(result)) => {
                 self.settle_call(result.tool_call_id())
             }
-            PersistedProjectionFact::MessageAppended(ConversationMessage::User(_message)) => {
+            ProjectionFact::MessageAppended(ConversationMessage::User(_message)) => {
                 if self.state != AgentState::AwaitingUser {
                     return Err(causality_error(
                         "user messages require an agent awaiting user input",
@@ -299,46 +334,46 @@ impl ReplayValidator {
                 }
                 Ok(())
             }
-            PersistedProjectionFact::ContextTransformed { .. }
-            | PersistedProjectionFact::KnowledgeObserved(_)
-            | PersistedProjectionFact::UserActionRecorded
-            | PersistedProjectionFact::SkillCatalogObserved
-            | PersistedProjectionFact::SkillActivated(_)
-            | PersistedProjectionFact::SkillResourceRead(_) => Ok(()),
-            PersistedProjectionFact::TurnStarted(turn) => self.start_turn(*turn),
-            PersistedProjectionFact::StateChanged(state) => self.change_state(*state),
+            ProjectionFact::ContextTransformed { .. }
+            | ProjectionFact::KnowledgeObserved(_)
+            | ProjectionFact::UserActionRecorded
+            | ProjectionFact::SkillCatalogObserved
+            | ProjectionFact::SkillActivated(_)
+            | ProjectionFact::SkillResourceRead(_) => Ok(()),
+            ProjectionFact::StepStarted(step) => self.start_step(*step),
+            ProjectionFact::StateChanged(state) => self.change_state(*state),
         }
     }
 
-    fn start_turn(&mut self, turn: usize) -> Result<(), ConversationError> {
-        if turn <= self.turn {
+    fn start_step(&mut self, step: usize) -> Result<(), JournalError> {
+        if step <= self.step {
             return Err(causality_error(format!(
-                "turn {turn} does not advance beyond {}",
-                self.turn
+                "step {step} does not advance beyond {}",
+                self.step
             )));
         }
         if self.state != AgentState::Running {
             return Err(causality_error(format!(
-                "turn {turn} cannot start while the agent is {:?}",
+                "step {step} cannot start while the agent is {:?}",
                 self.state
             )));
         }
         if self.has_unanswered_attempt() {
             return Err(causality_error(
-                "a new turn cannot start while an attempt is unanswered",
+                "a new step cannot start while an attempt is unanswered",
             ));
         }
         if self.has_pending_call() {
             return Err(causality_error(
-                "a new turn cannot start while an accepted call is unsettled",
+                "a new step cannot start while an accepted call is unsettled",
             ));
         }
-        self.turn = turn;
+        self.step = step;
         self.attempt_number = 0;
         Ok(())
     }
 
-    fn change_state(&mut self, state: AgentState) -> Result<(), ConversationError> {
+    fn change_state(&mut self, state: AgentState) -> Result<(), JournalError> {
         if state == self.state {
             return Err(causality_error(format!("agent state is already {state:?}")));
         }
@@ -356,23 +391,19 @@ impl ReplayValidator {
         Ok(())
     }
 
-    fn prepare_attempt(&mut self, attempt: &ModelAttempt) -> Result<(), ConversationError> {
-        self.prepare_attempt_record(attempt.id(), attempt.turn, attempt.number)
-    }
-
-    fn prepare_attempt_record(
+    fn prepare_attempt(
         &mut self,
         id: &ModelAttemptId,
-        turn: usize,
+        step: usize,
         number: usize,
-    ) -> Result<(), ConversationError> {
+    ) -> Result<(), JournalError> {
         if self.state != AgentState::Running {
             return Err(causality_error("model attempts require a running agent"));
         }
-        if turn != self.turn {
+        if step != self.step {
             return Err(causality_error(format!(
-                "attempt turn {} does not match current turn {}",
-                turn, self.turn
+                "attempt step {} does not match current step {}",
+                step, self.step
             )));
         }
         let Some(expected_number) = self.attempt_number.checked_add(1) else {
@@ -391,12 +422,12 @@ impl ReplayValidator {
         }
         if self.has_responded_attempt() {
             return Err(causality_error(
-                "an accepted response already completed the current turn",
+                "an accepted response already completed the current step",
             ));
         }
         self.attempts.push(AttemptRecord {
             id: id.clone(),
-            turn,
+            step,
             phase: AttemptPhase::Prepared,
             output_id: None,
         });
@@ -404,15 +435,11 @@ impl ReplayValidator {
         Ok(())
     }
 
-    fn receive_output(&mut self, output: &ModelOutputRecord) -> Result<(), ConversationError> {
-        self.receive_output_record(output.id(), &output.attempt_id)
-    }
-
-    fn receive_output_record(
+    fn receive_output(
         &mut self,
         output_id: &ModelOutputId,
         attempt_id: &ModelAttemptId,
-    ) -> Result<(), ConversationError> {
+    ) -> Result<(), JournalError> {
         let attempt = self.active_attempt_mut(attempt_id, "output")?;
         if attempt.phase != AttemptPhase::Prepared {
             return Err(causality_error(format!(
@@ -426,15 +453,11 @@ impl ReplayValidator {
         Ok(())
     }
 
-    fn fail_attempt(&mut self, failure: &ModelFailure) -> Result<(), ConversationError> {
-        self.fail_attempt_record(&failure.attempt_id, failure.output_id.as_ref())
-    }
-
-    fn fail_attempt_record(
+    fn fail_attempt(
         &mut self,
         attempt_id: &ModelAttemptId,
         output_id: Option<&ModelOutputId>,
-    ) -> Result<(), ConversationError> {
+    ) -> Result<(), JournalError> {
         let attempt = self.active_attempt_mut(attempt_id, "failure")?;
         let valid = match (output_id, attempt.phase) {
             (None, AttemptPhase::Prepared) => true,
@@ -459,16 +482,12 @@ impl ReplayValidator {
         Ok(())
     }
 
-    fn accept_response(&mut self, response: &ModelResponse) -> Result<(), ConversationError> {
-        self.accept_response_record(&response.attempt_id, &response.output_id, &response.message)
-    }
-
-    fn accept_response_record(
+    fn accept_response(
         &mut self,
         attempt_id: &ModelAttemptId,
         output_id: &ModelOutputId,
         message: &AssistantMessage,
-    ) -> Result<(), ConversationError> {
+    ) -> Result<(), JournalError> {
         let attempt = self.active_attempt(attempt_id, "response")?;
         if attempt.phase != AttemptPhase::OutputReceived
             || attempt.output_id.as_ref() != Some(output_id)
@@ -506,7 +525,7 @@ impl ReplayValidator {
         &self,
         id: &ModelAttemptId,
         fact: &str,
-    ) -> Result<&AttemptRecord, ConversationError> {
+    ) -> Result<&AttemptRecord, JournalError> {
         let Some(attempt) = self.attempts.last() else {
             return Err(causality_error(format!(
                 "{fact} references unknown attempt {}",
@@ -526,7 +545,7 @@ impl ReplayValidator {
         &mut self,
         id: &ModelAttemptId,
         fact: &str,
-    ) -> Result<&mut AttemptRecord, ConversationError> {
+    ) -> Result<&mut AttemptRecord, JournalError> {
         let Some(attempt) = self.attempts.last_mut() else {
             return Err(causality_error(format!(
                 "{fact} references unknown attempt {}",
@@ -542,15 +561,11 @@ impl ReplayValidator {
         Ok(attempt)
     }
 
-    fn execute_call(&mut self, execution: &ActionExecution) -> Result<(), ConversationError> {
-        self.execute_call_record(&execution.attempt_id, &execution.tool_call_id)
-    }
-
-    fn execute_call_record(
+    fn execute_call(
         &mut self,
         attempt_id: &ModelAttemptId,
         tool_call_id: &str,
-    ) -> Result<(), ConversationError> {
+    ) -> Result<(), JournalError> {
         let Some(call) = self.calls.get_mut(tool_call_id) else {
             return Err(causality_error(format!(
                 "execution references unknown accepted call {}",
@@ -573,7 +588,7 @@ impl ReplayValidator {
         Ok(())
     }
 
-    fn settle_call(&mut self, id: &str) -> Result<(), ConversationError> {
+    fn settle_call(&mut self, id: &str) -> Result<(), JournalError> {
         let Some(call) = self.calls.get_mut(id) else {
             return Err(causality_error(format!(
                 "tool result references unknown accepted call {id}"
@@ -590,13 +605,13 @@ impl ReplayValidator {
         }
     }
 
-    fn apply_effect(&mut self, effect: &EffectEvent) -> Result<(), ConversationError> {
-        match effect {
-            EffectEvent::Planned {
-                id,
-                target: _target,
-                retry_policy: _retry_policy,
-            } => {
+    fn apply_effect(
+        &mut self,
+        id: &EffectId,
+        transition: EffectTransition,
+    ) -> Result<(), JournalError> {
+        match transition {
+            EffectTransition::Planned => {
                 if self.effects.contains_key(id) {
                     return Err(causality_error(format!(
                         "effect {} is already recorded",
@@ -606,44 +621,12 @@ impl ReplayValidator {
                 self.effects.insert(id.clone(), EffectPhase::Planned);
                 Ok(())
             }
-            EffectEvent::Started { id } => self.advance_effect(id, EffectPhase::Planned),
-            EffectEvent::Completed {
-                id,
-                outcome: _outcome,
-            } => self.advance_effect(id, EffectPhase::Started),
-            EffectEvent::Failed { id, error: _error } => {
-                self.advance_effect(id, EffectPhase::Started)
-            }
-            EffectEvent::Ambiguous { id } => self.advance_effect(id, EffectPhase::Started),
+            EffectTransition::Started => self.advance_effect(id, EffectPhase::Planned),
+            EffectTransition::Terminal => self.advance_effect(id, EffectPhase::Started),
         }
     }
 
-    fn apply_persisted_effect(
-        &mut self,
-        id: &EffectId,
-        phase: PersistedEffectPhase,
-    ) -> Result<(), ConversationError> {
-        match phase {
-            PersistedEffectPhase::Planned => {
-                if self.effects.contains_key(id) {
-                    return Err(causality_error(format!(
-                        "effect {} is already recorded",
-                        id.as_str()
-                    )));
-                }
-                self.effects.insert(id.clone(), EffectPhase::Planned);
-                Ok(())
-            }
-            PersistedEffectPhase::Started => self.advance_effect(id, EffectPhase::Planned),
-            PersistedEffectPhase::Terminal => self.advance_effect(id, EffectPhase::Started),
-        }
-    }
-
-    fn advance_effect(
-        &mut self,
-        id: &EffectId,
-        expected: EffectPhase,
-    ) -> Result<(), ConversationError> {
+    fn advance_effect(&mut self, id: &EffectId, expected: EffectPhase) -> Result<(), JournalError> {
         let Some(phase) = self.effects.get_mut(id) else {
             return Err(causality_error(format!(
                 "effect {} has no planned transition",
@@ -684,7 +667,7 @@ impl ReplayValidator {
 
     fn has_responded_attempt(&self) -> bool {
         for attempt in &self.attempts {
-            if attempt.turn == self.turn && attempt.phase == AttemptPhase::Responded {
+            if attempt.step == self.step && attempt.phase == AttemptPhase::Responded {
                 return true;
             }
         }
@@ -738,20 +721,61 @@ impl ReplayValidator {
     }
 }
 
-fn causality_error(message: impl Into<String>) -> ConversationError {
-    ConversationError::CausalityViolation {
-        message: message.into(),
+fn causality_error(message: impl Into<String>) -> JournalError {
+    JournalError::Causality(message.into())
+}
+
+/// Reports why an event could not be appended to the session journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JournalError {
+    /// The appended message violates the conversation protocol.
+    Conversation(ConversationError),
+    /// The event contradicts the causal order of earlier journal facts.
+    Causality(String),
+}
+
+impl fmt::Display for JournalError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Conversation(error) => error.fmt(formatter),
+            Self::Causality(message) => write!(formatter, "journal causality violated: {message}"),
+        }
+    }
+}
+
+impl Error for JournalError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Conversation(error) => Some(error),
+            Self::Causality(_message) => None,
+        }
+    }
+}
+
+impl From<ConversationError> for JournalError {
+    fn from(error: ConversationError) -> Self {
+        Self::Conversation(error)
     }
 }
 
 impl SessionProjection {
-    /// Creates a projection from its complete component state.
+    /// Creates the projection of a session with no recorded events.
     #[must_use]
-    pub fn from_parts(
+    pub fn empty() -> Self {
+        Self::from_parts(
+            Conversation::empty(),
+            KnowledgeState::new(),
+            Vec::new(),
+            0,
+            AgentState::AwaitingUser,
+        )
+    }
+
+    pub(crate) fn from_parts(
         conversation: Conversation,
         knowledge: KnowledgeState,
         user_actions: Vec<UserActionTrace>,
-        turns: usize,
+        steps: usize,
         state: AgentState,
     ) -> Self {
         let conversation = Arc::new(conversation);
@@ -760,7 +784,7 @@ impl SessionProjection {
             conversation,
             knowledge,
             user_actions,
-            turns,
+            steps,
             state,
             attempts: Vec::new(),
             outputs: Vec::new(),
@@ -772,22 +796,8 @@ impl SessionProjection {
             active_skills: Vec::new(),
             skill_resource_reads: Vec::new(),
             structural_trim: StructuralTrimState::default(),
-            replay: ReplayValidator::new(turns, state),
+            replay: ReplayValidator::new(steps, state),
         }
-    }
-
-    /// Replays events over an existing projection base.
-    ///
-    /// # Errors
-    ///
-    /// Returns a conversation protocol error if an appended message is illegal
-    /// for the preceding projected conversation.
-    pub fn replay(base: Self, events: &[SessionEvent]) -> Result<Self, ConversationError> {
-        let mut projection = base;
-        for event in events {
-            projection.apply(event)?;
-        }
-        Ok(projection)
     }
 
     /// Applies one event using no external effects.
@@ -796,28 +806,26 @@ impl SessionProjection {
     ///
     /// Returns a conversation protocol error if a message cannot extend the
     /// current transcript.
-    pub fn apply(&mut self, event: &SessionEvent) -> Result<(), ConversationError> {
+    pub fn apply(&mut self, event: &SessionEvent) -> Result<(), JournalError> {
         self.apply_with_retention(event, ProjectionRetention::Retained)
     }
 
-    fn apply_released(&mut self, event: &SessionEvent) -> Result<(), ConversationError> {
+    fn apply_released(&mut self, event: &SessionEvent) -> Result<(), JournalError> {
         self.apply_with_retention(event, ProjectionRetention::Released)
     }
 
-    pub(crate) fn apply_persisted_fact(
-        &mut self,
-        fact: &PersistedProjectionFact,
-    ) -> Result<(), ConversationError> {
+    /// Applies one projection fact without retaining inspection history.
+    pub(crate) fn apply_fact(&mut self, fact: &ProjectionFact) -> Result<(), JournalError> {
         let mut replay = self.replay.clone();
-        replay.apply_persisted(fact)?;
+        replay.apply(fact)?;
         match fact {
-            PersistedProjectionFact::SkillCatalogObserved
-            | PersistedProjectionFact::AttemptPrepared { .. }
-            | PersistedProjectionFact::OutputReceived { .. }
-            | PersistedProjectionFact::AttemptFailed { .. }
-            | PersistedProjectionFact::Effect { .. }
-            | PersistedProjectionFact::UserActionRecorded => {}
-            PersistedProjectionFact::SkillActivated(activation) => {
+            ProjectionFact::SkillCatalogObserved
+            | ProjectionFact::AttemptPrepared { .. }
+            | ProjectionFact::OutputReceived { .. }
+            | ProjectionFact::AttemptFailed { .. }
+            | ProjectionFact::Effect { .. }
+            | ProjectionFact::UserActionRecorded => {}
+            ProjectionFact::SkillActivated(activation) => {
                 let mut active = false;
                 for manifest in &self.active_skills {
                     if manifest.name == activation.manifest.name {
@@ -829,7 +837,7 @@ impl SessionProjection {
                     self.active_skills.push(activation.manifest.clone());
                 }
             }
-            PersistedProjectionFact::SkillResourceRead(resource) => {
+            ProjectionFact::SkillResourceRead(resource) => {
                 let mut replaced = false;
                 for current in &mut self.skill_resource_reads {
                     if current.skill == resource.skill && current.path == resource.path {
@@ -842,31 +850,33 @@ impl SessionProjection {
                     self.skill_resource_reads.push(resource.clone());
                 }
             }
-            PersistedProjectionFact::Responded { message, .. } => {
+            ProjectionFact::Responded { message, .. } => {
                 self.append_message(&ConversationMessage::Assistant(message.clone()))?;
             }
-            PersistedProjectionFact::ActionExecuted {
+            ProjectionFact::ActionExecuted {
                 tool_call_id, trim, ..
-            } => self.structural_trim.record_persisted(tool_call_id, *trim),
-            PersistedProjectionFact::ContextTransformed {
+            } => self.structural_trim.record(tool_call_id, *trim),
+            ProjectionFact::ContextTransformed {
                 source,
                 replacement,
             } => {
                 let expected = self.model_conversation.cursor();
                 if expected != *source {
-                    return Err(ConversationError::ContextTransformSourceMismatch {
-                        expected: expected.chain_digest().to_owned(),
-                        actual: source.chain_digest().to_owned(),
-                    });
+                    return Err(JournalError::Conversation(
+                        ConversationError::ContextTransformSourceMismatch {
+                            expected: expected.chain_digest().to_owned(),
+                            actual: source.chain_digest().to_owned(),
+                        },
+                    ));
                 }
                 self.model_conversation = Arc::new(replacement.clone());
             }
-            PersistedProjectionFact::MessageAppended(message) => self.append_message(message)?,
-            PersistedProjectionFact::KnowledgeObserved(observation) => {
+            ProjectionFact::MessageAppended(message) => self.append_message(message)?,
+            ProjectionFact::KnowledgeObserved(observation) => {
                 self.knowledge.apply(observation);
             }
-            PersistedProjectionFact::TurnStarted(turn) => self.turns = *turn,
-            PersistedProjectionFact::StateChanged(state) => self.state = *state,
+            ProjectionFact::StepStarted(step) => self.steps = *step,
+            ProjectionFact::StateChanged(state) => self.state = *state,
         }
         self.replay = replay;
         Ok(())
@@ -876,120 +886,37 @@ impl SessionProjection {
         &mut self,
         event: &SessionEvent,
         retention: ProjectionRetention,
-    ) -> Result<(), ConversationError> {
-        let mut replay = self.replay.clone();
-        replay.apply(event)?;
-        let result = match event {
-            SessionEvent::SkillCatalogObserved(_catalog) => Ok(()),
-            SessionEvent::SkillActivated(activation) => {
-                let mut active = false;
-                for manifest in &self.active_skills {
-                    if manifest.name == activation.manifest.name {
-                        active = true;
-                        break;
-                    }
-                }
-                if !active {
-                    self.active_skills.push(activation.manifest.clone());
-                }
-                Ok(())
-            }
-            SessionEvent::SkillResourceRead(resource) => {
-                let mut replaced = false;
-                for current in &mut self.skill_resource_reads {
-                    if current.skill == resource.skill && current.path == resource.path {
-                        *current = resource.clone();
-                        replaced = true;
-                        break;
-                    }
-                }
-                if !replaced {
-                    self.skill_resource_reads.push(resource.clone());
-                }
-                Ok(())
-            }
-            SessionEvent::ModelAttemptPrepared(attempt) => {
-                if retention == ProjectionRetention::Retained {
-                    self.attempts.push(attempt.clone());
-                }
-                Ok(())
-            }
-            SessionEvent::ModelOutputReceived(output) => {
-                if retention == ProjectionRetention::Retained {
-                    self.outputs.push(output.clone());
-                }
-                Ok(())
-            }
-            SessionEvent::ModelAttemptFailed(failure) => {
-                if retention == ProjectionRetention::Retained {
-                    self.failures.push(failure.clone());
-                }
-                Ok(())
-            }
-            SessionEvent::ModelResponded(response) => {
-                self.append_message(&ConversationMessage::Assistant(response.message.clone()))?;
-                if retention == ProjectionRetention::Retained {
-                    self.responses.push(response.clone());
-                }
-                Ok(())
-            }
-            SessionEvent::ActionExecuted(execution) => {
-                self.structural_trim.record(execution);
-                if retention == ProjectionRetention::Retained {
-                    self.executions.push(execution.clone());
-                }
-                Ok(())
-            }
-            SessionEvent::EffectRecorded(event) => {
-                if retention == ProjectionRetention::Retained {
-                    self.effect_events.push(event.clone());
-                }
-                Ok(())
-            }
-            SessionEvent::ContextTransformed(transform) => {
-                let expected = self.model_conversation.cursor();
-                let actual = transform.source().cursor();
-                if expected != actual {
-                    return Err(ConversationError::ContextTransformSourceMismatch {
-                        expected: expected.chain_digest().to_owned(),
-                        actual: actual.chain_digest().to_owned(),
-                    });
-                }
-                self.model_conversation = Arc::new(transform.replacement().clone());
-                if retention == ProjectionRetention::Retained {
-                    self.context_transforms.push(transform.clone());
-                }
-                Ok(())
-            }
-            SessionEvent::MessageAppended(message) => {
-                self.append_message(message)?;
-                Ok(())
-            }
-            SessionEvent::KnowledgeObserved(observation) => {
-                self.knowledge.apply(observation);
-                Ok(())
-            }
-            SessionEvent::UserActionRecorded(action) => {
-                if retention == ProjectionRetention::Retained {
-                    self.user_actions.push(action.clone());
-                }
-                Ok(())
-            }
-            SessionEvent::TurnStarted(turn) => {
-                self.turns = *turn;
-                Ok(())
-            }
-            SessionEvent::StateChanged(state) => {
-                self.state = *state;
-                Ok(())
-            }
-        };
-        result?;
-        self.replay = replay;
+    ) -> Result<(), JournalError> {
+        self.apply_fact(&ProjectionFact::from(event))?;
+        if retention == ProjectionRetention::Retained {
+            self.retain(event);
+        }
         Ok(())
     }
 
-    fn append_message(&mut self, message: &ConversationMessage) -> Result<(), ConversationError> {
+    fn retain(&mut self, event: &SessionEvent) {
+        match event {
+            SessionEvent::ModelAttemptPrepared(attempt) => self.attempts.push(attempt.clone()),
+            SessionEvent::ModelOutputReceived(output) => self.outputs.push(output.clone()),
+            SessionEvent::ModelAttemptFailed(failure) => self.failures.push(failure.clone()),
+            SessionEvent::ModelResponded(response) => self.responses.push(response.clone()),
+            SessionEvent::ActionExecuted(execution) => self.executions.push(execution.clone()),
+            SessionEvent::EffectRecorded(effect) => self.effect_events.push(effect.clone()),
+            SessionEvent::ContextTransformed(transform) => {
+                self.context_transforms.push(transform.clone());
+            }
+            SessionEvent::UserActionRecorded(action) => self.user_actions.push(action.clone()),
+            SessionEvent::MessageAppended(_)
+            | SessionEvent::KnowledgeObserved(_)
+            | SessionEvent::StepStarted(_)
+            | SessionEvent::StateChanged(_)
+            | SessionEvent::SkillCatalogObserved(_)
+            | SessionEvent::SkillActivated(_)
+            | SessionEvent::SkillResourceRead(_) => {}
+        }
+    }
+
+    fn append_message(&mut self, message: &ConversationMessage) -> Result<(), JournalError> {
         if Arc::ptr_eq(&self.conversation, &self.model_conversation) {
             self.conversation.validate_push(message)?;
             Arc::make_mut(&mut self.conversation).append_validated(message.clone());
@@ -1027,10 +954,10 @@ impl SessionProjection {
         &self.user_actions
     }
 
-    /// Returns the latest projected model-turn number.
+    /// Returns the latest projected model-step number.
     #[must_use]
-    pub const fn turns(&self) -> usize {
-        self.turns
+    pub const fn steps(&self) -> usize {
+        self.steps
     }
 
     /// Returns the projected interactive lifecycle state.
@@ -1097,9 +1024,7 @@ impl SessionProjection {
         &self.structural_trim
     }
 
-    /// Returns effects that started without a terminal fact.
-    #[must_use]
-    pub fn interrupted_effects(&self) -> Vec<EffectId> {
+    pub(crate) fn interrupted_effects(&self) -> Vec<EffectId> {
         self.replay.interrupted_effects()
     }
 
@@ -1132,7 +1057,7 @@ impl SessionProjection {
                 SessionEvent::UserActionRecorded(_action) => user_actions += 1,
                 SessionEvent::MessageAppended(_message) => {}
                 SessionEvent::KnowledgeObserved(_observation) => {}
-                SessionEvent::TurnStarted(_turn) => {}
+                SessionEvent::StepStarted(_turn) => {}
                 SessionEvent::StateChanged(_state) => {}
                 SessionEvent::SkillCatalogObserved(_catalog) => {}
                 SessionEvent::SkillActivated(_activation) => {}
@@ -1206,10 +1131,7 @@ impl SessionJournal {
         true
     }
 
-    pub(crate) fn apply_persisted(
-        &mut self,
-        events: &[SessionEvent],
-    ) -> Result<(), ConversationError> {
+    pub(crate) fn apply_persisted(&mut self, events: &[SessionEvent]) -> Result<(), JournalError> {
         debug_assert!(self.tail.is_empty());
         let Some(base) = self.base.checked_add(events.len()) else {
             return Err(causality_error("session-event cursor overflow"));
@@ -1225,15 +1147,15 @@ impl SessionJournal {
 
     pub(crate) fn apply_persisted_facts(
         &mut self,
-        facts: &[PersistedProjectionFact],
-    ) -> Result<(), ConversationError> {
+        facts: &[ProjectionFact],
+    ) -> Result<(), JournalError> {
         debug_assert!(self.tail.is_empty());
         let Some(base) = self.base.checked_add(facts.len()) else {
             return Err(causality_error("session-event cursor overflow"));
         };
         let mut projection = self.projection.clone();
         for fact in facts {
-            projection.apply_persisted_fact(fact)?;
+            projection.apply_fact(fact)?;
         }
         self.projection = projection;
         self.base = base;
@@ -1243,7 +1165,7 @@ impl SessionJournal {
     pub(crate) fn prepare_checkpoint(
         &self,
         events: Vec<SessionEvent>,
-    ) -> Result<RuntimeCheckpoint, ConversationError> {
+    ) -> Result<RuntimeCheckpoint, JournalError> {
         self.validate_append(&events)?;
         let mut candidate = Vec::with_capacity(self.tail.len().saturating_add(events.len()));
         candidate.extend_from_slice(&self.tail);
@@ -1264,27 +1186,28 @@ impl SessionJournal {
         self.apply_validated(events);
     }
 
-    pub(crate) fn record_batch(
-        &mut self,
-        events: Vec<SessionEvent>,
-    ) -> Result<(), ConversationError> {
+    pub(crate) fn record_batch(&mut self, events: Vec<SessionEvent>) -> Result<(), JournalError> {
         self.validate_append(&events)?;
         self.apply_validated(events);
         Ok(())
     }
 
-    pub(crate) fn record(&mut self, event: SessionEvent) -> Result<(), ConversationError> {
+    pub(crate) fn record(&mut self, event: SessionEvent) -> Result<(), JournalError> {
         self.projection.apply(&event)?;
         self.tail.push(event);
         Ok(())
     }
 
+    /// Records an event the replay validator accepts unconditionally.
+    ///
+    /// Only knowledge, user-action, and skill facts qualify: the validator
+    /// never rejects them and the projection cannot fail applying them.
     pub(crate) fn record_infallible(&mut self, event: SessionEvent) {
         self.record(event)
-            .expect("non-conversation session events cannot violate the protocol");
+            .expect("unconditionally accepted session events cannot violate the journal");
     }
 
-    fn validate_append(&self, events: &[SessionEvent]) -> Result<(), ConversationError> {
+    fn validate_append(&self, events: &[SessionEvent]) -> Result<(), JournalError> {
         let mut projection = self.projection.clone();
         for event in events {
             projection.apply(event)?;
@@ -1322,15 +1245,19 @@ mod tests {
         let events = vec![
             SessionEvent::MessageAppended(ConversationMessage::User(UserMessage::new("hello"))),
             SessionEvent::StateChanged(AgentState::Running),
-            SessionEvent::TurnStarted(1),
+            SessionEvent::StepStarted(1),
             SessionEvent::StateChanged(AgentState::AwaitingUser),
         ];
 
-        let first = SessionProjection::replay(base.clone(), &events).expect("first replay");
-        let second = SessionProjection::replay(base, &events).expect("second replay");
+        let mut first = base.clone();
+        let mut second = base;
+        for event in &events {
+            first.apply(event).expect("first replay");
+            second.apply(event).expect("second replay");
+        }
         assert_eq!(first, second);
         assert_eq!(first.conversation().messages().len(), 1);
-        assert_eq!(first.turns(), 1);
+        assert_eq!(first.steps(), 1);
         assert_eq!(first.state(), AgentState::AwaitingUser);
     }
 
@@ -1391,7 +1318,7 @@ mod tests {
         let checkpoint = journal
             .prepare_checkpoint(vec![
                 SessionEvent::StateChanged(AgentState::Running),
-                SessionEvent::TurnStarted(1),
+                SessionEvent::StepStarted(1),
             ])
             .unwrap();
 
@@ -1399,13 +1326,13 @@ mod tests {
         assert_eq!(checkpoint.events().len(), 3);
         assert_eq!(journal.cursor(), 1);
         assert_eq!(journal.projection().state(), AgentState::AwaitingUser);
-        assert_eq!(journal.projection().turns(), 0);
+        assert_eq!(journal.projection().steps(), 0);
 
         journal.apply_checkpoint(checkpoint);
 
         assert_eq!(journal.cursor(), 3);
         assert_eq!(journal.projection().state(), AgentState::Running);
-        assert_eq!(journal.projection().turns(), 1);
+        assert_eq!(journal.projection().steps(), 1);
     }
 
     #[test]
@@ -1479,20 +1406,20 @@ mod tests {
                 SessionEvent::SkillCatalogObserved(SkillCatalogSnapshot::empty()),
                 SessionEvent::MessageAppended(ConversationMessage::User(UserMessage::new("hello"))),
                 SessionEvent::StateChanged(AgentState::Running),
-                SessionEvent::TurnStarted(1),
+                SessionEvent::StepStarted(1),
                 SessionEvent::StateChanged(AgentState::AwaitingUser),
             ])
             .unwrap();
         let mut facts = SessionJournal::new(projection);
         facts
             .apply_persisted_facts(&[
-                PersistedProjectionFact::SkillCatalogObserved,
-                PersistedProjectionFact::MessageAppended(ConversationMessage::User(
-                    UserMessage::new("hello"),
-                )),
-                PersistedProjectionFact::StateChanged(AgentState::Running),
-                PersistedProjectionFact::TurnStarted(1),
-                PersistedProjectionFact::StateChanged(AgentState::AwaitingUser),
+                ProjectionFact::SkillCatalogObserved,
+                ProjectionFact::MessageAppended(ConversationMessage::User(UserMessage::new(
+                    "hello",
+                ))),
+                ProjectionFact::StateChanged(AgentState::Running),
+                ProjectionFact::StepStarted(1),
+                ProjectionFact::StateChanged(AgentState::AwaitingUser),
             ])
             .unwrap();
 
@@ -1514,10 +1441,8 @@ mod tests {
         let projection = journal.projection.clone();
         let cursor = journal.cursor();
         let facts = [
-            PersistedProjectionFact::MessageAppended(ConversationMessage::User(UserMessage::new(
-                "hello",
-            ))),
-            PersistedProjectionFact::MessageAppended(ConversationMessage::ToolResult(
+            ProjectionFact::MessageAppended(ConversationMessage::User(UserMessage::new("hello"))),
+            ProjectionFact::MessageAppended(ConversationMessage::ToolResult(
                 ToolResultMessage::success("missing", "read", "contents"),
             )),
         ];

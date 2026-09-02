@@ -6,10 +6,10 @@ use std::fmt;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-use crate::capability::builtin::{FS_EDIT, FS_GLOB, FS_READ, FS_SEARCH, FS_WRITE, PROCESS_BASH};
 use crate::provider::model::ModelToolDefinition;
 use crate::semantic::domain::ActionDomain;
 use crate::surface::presentation::ModelSurface;
+use crate::world::contracts::{FS_EDIT, FS_GLOB, FS_READ, FS_SEARCH, FS_WRITE, PROCESS_BASH};
 
 /// Identifies the schema constraint condition used for one model turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
@@ -263,17 +263,17 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::capability::builtin;
     use crate::semantic::domain::derive_action_domain;
     use crate::semantic::knowledge::KnowledgeState;
     use crate::semantic::observation::{FileRead, Observation, ObservedFile, WorkspaceObserved};
     use crate::semantic::refs::{FileId, FileRef, Revision, WorkspaceRevision};
     use crate::surface::profile::ModelProfile;
+    use crate::world::contracts;
 
     #[test]
     fn dynamic_compiler_projects_readable_and_editable_path_domains() {
         let mut registered = BTreeSet::new();
-        for contract in builtin::contracts() {
+        for contract in contracts::contracts() {
             registered.insert(contract.id().clone());
         }
         let profile = ModelProfile::pi();

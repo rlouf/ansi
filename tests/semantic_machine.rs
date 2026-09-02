@@ -6,10 +6,12 @@ use ansi::semantic::action::{
 use ansi::semantic::domain::{AuthorizationError, derive_action_domain};
 use ansi::semantic::knowledge::KnowledgeState;
 use ansi::semantic::observation::{
-    FileRead, FileWritten, FilesFound, Observation, ObservedFile, SearchCompleted, StaleAction,
+    FileRead, FileWritten, FilesFound, Observation, ObservedFile, SearchCompleted,
     WorkspaceObserved,
 };
-use ansi::semantic::refs::{FileId, FileRef, Revision, WorkspaceRevision};
+use ansi::semantic::refs::{
+    FileId, FileRef, Revision, WorkspacePath, WorkspacePathError, WorkspaceRevision,
+};
 
 fn file(value: u64) -> FileRef {
     FileRef::new(FileId::new(value))
@@ -83,7 +85,7 @@ fn derived_domains_have_no_unconditional_action_availability_state() {
         domain
             .validate(&Action::Write(Write {
                 target: WriteTarget::Create {
-                    path: PathBuf::from("new.txt"),
+                    path: WorkspacePath::new("new.txt").unwrap(),
                 },
                 content: String::new(),
             }))
@@ -228,41 +230,6 @@ fn external_revision_revokes_a_pinned_overwrite() {
 }
 
 #[test]
-fn stale_action_updates_current_revision_and_evicts_the_old_snapshot() {
-    let source = file(1);
-    let mut state = KnowledgeState::new();
-    state.apply(&observed(
-        "workspace-1",
-        &[(source, "src/retry.py", "file-1")],
-    ));
-    state.apply(&Observation::FileRead(FileRead {
-        file: source,
-        revision: revision("file-1"),
-        offset: 1,
-        limit: 2_000,
-        contents: "old contents".into(),
-    }));
-    let edit = Action::Edit(Edit {
-        file: source,
-        base_revision: revision("file-1"),
-        replacements: vec![Replacement {
-            search: "old".to_owned(),
-            replacement: "new".to_owned(),
-        }],
-        replace_all: false,
-    });
-    state.apply(&Observation::StaleAction(StaleAction {
-        action: edit,
-        expected_revision: Some(revision("file-1")),
-        actual_revision: Some(revision("file-2")),
-    }));
-
-    assert_eq!(state.current_revision(source), Some(&revision("file-2")));
-    assert!(state.fresh_snapshot(source).is_none());
-    assert_eq!(state.workspace_revision(), Some(&workspace("workspace-1")));
-}
-
-#[test]
 fn primary_observations_update_files_without_advancing_the_workspace_revision() {
     let existing = file(1);
     let created = file(2);
@@ -348,4 +315,68 @@ fn domain_can_hold_large_hidden_reference_sets() {
         })),
         Ok(())
     );
+}
+
+#[test]
+fn workspace_paths_reject_escapes_before_reaching_the_domain() {
+    let cases = [
+        ("", WorkspacePathError::Empty),
+        ("/etc/passwd", WorkspacePathError::Absolute),
+        ("../escape.txt", WorkspacePathError::ParentDirectory),
+        ("src/../escape.txt", WorkspacePathError::ParentDirectory),
+        ("./src/lib.rs", WorkspacePathError::CurrentDirectory),
+        ("src//lib.rs", WorkspacePathError::NotNormalized),
+        ("src/lib.rs/", WorkspacePathError::NotNormalized),
+        ("src/\0lib.rs", WorkspacePathError::ContainsNul),
+    ];
+    for (candidate, expected) in cases {
+        assert_eq!(
+            WorkspacePath::new(candidate).unwrap_err(),
+            expected,
+            "{candidate:?}"
+        );
+    }
+}
+
+#[test]
+fn deserialized_actions_cannot_carry_unnormalized_paths() {
+    let create = serde_json::json!({
+        "kind": "write",
+        "action": {
+            "target": { "kind": "create", "path": "../escape.txt" },
+            "content": "",
+        },
+    });
+    assert!(serde_json::from_value::<Action>(create).is_err());
+    let glob = serde_json::json!({
+        "kind": "glob",
+        "action": { "pattern": "*.rs", "path": "/" },
+    });
+    assert!(serde_json::from_value::<Action>(glob).is_err());
+    let search = serde_json::json!({
+        "kind": "search",
+        "action": {
+            "pattern": "needle",
+            "path": "src//nested",
+            "glob": null,
+            "output": "content",
+            "before": 0,
+            "after": 0,
+            "case_insensitive": false,
+            "file_type": null,
+            "head_limit": null,
+            "offset": 0,
+            "multiline": false,
+        },
+    });
+    assert!(serde_json::from_value::<Action>(search).is_err());
+
+    let accepted = serde_json::json!({
+        "kind": "glob",
+        "action": { "pattern": "*.rs", "path": "src/nested" },
+    });
+    let Action::Glob(glob) = serde_json::from_value::<Action>(accepted).unwrap() else {
+        panic!("expected a glob action");
+    };
+    assert_eq!(glob.path.unwrap().as_path(), Path::new("src/nested"));
 }

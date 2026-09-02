@@ -1,13 +1,30 @@
-use crate::interpreter::{
-    CommandOutputInspection, InterpreterInspection, InterpreterSessionSummary, SkillInspection,
-    TurnInspection, TurnSummary,
-};
-use crate::runtime::agent::PromptPreview;
-use crate::runtime::trajectory::ModelAttempt;
-use crate::session::output::RecordedOutput;
-use crate::skill::{SkillDiagnosticSeverity, SkillScope};
+//! Renders inspection payloads and durable output as plain text.
+//!
+//! The REPL, the pager, and `ansi sessions show` all print history through
+//! this module so the wording of a replayed turn never diverges from the
+//! wording the user saw live.
 
-pub(crate) fn render_inspection(inspection: &InterpreterInspection) -> String {
+use std::path::Path;
+
+use crate::interpreter::{
+    CommandFinished, CommandOutputInspection, InterpreterInspection, InterpreterSessionSummary,
+    ModelAttempt, PromptPreview, RecordedOutput, SkillDiagnosticSeverity, SkillInspection,
+    SkillScope, TurnInspection, TurnSummary, compact_command_result,
+};
+
+/// Renders one inspection payload as the text shown in a terminal.
+///
+/// # Examples
+///
+/// ```
+/// use ansi::interpreter::InterpreterInspection;
+/// use ansi::ui::line::render_inspection;
+///
+/// let rendered = render_inspection(&InterpreterInspection::History(Vec::new()));
+/// assert_eq!(rendered, "no submitted turns");
+/// ```
+#[must_use]
+pub fn render_inspection(inspection: &InterpreterInspection) -> String {
     match inspection {
         InterpreterInspection::History(turns) => render_history(turns),
         InterpreterInspection::Turn(turn) => render_turn(turn),
@@ -18,6 +35,18 @@ pub(crate) fn render_inspection(inspection: &InterpreterInspection) -> String {
         InterpreterInspection::RequestDiff { before, after } => render_request_diff(before, after),
         InterpreterInspection::Sessions(sessions) => render_sessions(sessions),
     }
+}
+
+pub(super) fn shell_command_line(command: &str) -> String {
+    format!("$ {command}")
+}
+
+pub(super) fn file_edited_line(path: &Path) -> String {
+    format!("> edited {}", path.display())
+}
+
+pub(super) fn error_line(error: &str) -> String {
+    format!("error: {error}")
 }
 
 fn render_history(turns: &[TurnSummary]) -> String {
@@ -43,12 +72,12 @@ fn render_turn(turn: &TurnInspection) -> String {
 fn render_recorded_output(output: &RecordedOutput) -> String {
     match output {
         RecordedOutput::AssistantText(text) | RecordedOutput::AssistantDelta(text) => text.clone(),
-        RecordedOutput::ShellCommand(command) => format!("$ {command}"),
-        RecordedOutput::CommandOutput(output) => output.clone(),
+        RecordedOutput::ShellCommand(command) => shell_command_line(command),
+        RecordedOutput::ActionStarted(summary) => summary.started(),
         RecordedOutput::CommandResult(result) => result.rendered(),
-        RecordedOutput::FileEdited(path) => format!("> edited {}", path.display()),
+        RecordedOutput::FileEdited(path) => file_edited_line(path),
         RecordedOutput::Status(status) | RecordedOutput::Notice(status) => status.clone(),
-        RecordedOutput::Error(error) => format!("error: {error}"),
+        RecordedOutput::Error(error) => error_line(error),
     }
 }
 
@@ -61,7 +90,8 @@ fn render_command_output(output: &CommandOutputInspection) -> String {
         if index != 0 {
             rendered.push_str("\n\n");
         }
-        rendered.push_str(&format!("$ {}\n", command.command));
+        rendered.push_str(&shell_command_line(&command.command));
+        rendered.push('\n');
         rendered.push_str(&render_command_status(command));
         rendered.push_str("\n\nstdout:\n");
         if command.stdout.is_empty() {
@@ -83,6 +113,10 @@ fn render_command_output(output: &CommandOutputInspection) -> String {
         }
     }
     rendered
+}
+
+fn render_command_status(command: &CommandFinished) -> String {
+    compact_command_result(command).summary()
 }
 
 fn render_context(context: &PromptPreview) -> String {
@@ -168,9 +202,9 @@ fn render_request(attempt: &ModelAttempt) -> String {
     let options = pretty_json(attempt.request.metadata().options());
     let payload = pretty_json(attempt.request.payload());
     format!(
-        "model request\n\nattempt: {}\nturn: {}\nnumber: {}\nprovider: {}\nmodel: {}\nmode: {:?}\nschema mode: {:?}\npayload hash: {}\n\nsystem prompt:\n{}\n\nmessages:\n{}\n\ntool definitions:\n{}\n\nprovider options:\n{}\n\nexact provider payload:\n{}\n\naction domain:\n{:#?}",
+        "model request\n\nattempt: {}\nstep: {}\nnumber: {}\nprovider: {}\nmodel: {}\nmode: {:?}\nschema mode: {:?}\npayload hash: {}\n\nsystem prompt:\n{}\n\nmessages:\n{}\n\ntool definitions:\n{}\n\nprovider options:\n{}\n\nexact provider payload:\n{}\n\naction domain:\n{:#?}",
         attempt.id().as_str(),
-        attempt.turn,
+        attempt.step,
         attempt.number,
         attempt.request.metadata().provider(),
         attempt.request.metadata().model(),
@@ -188,9 +222,9 @@ fn render_request(attempt: &ModelAttempt) -> String {
 
 fn render_request_diff(before: &ModelAttempt, after: &ModelAttempt) -> String {
     let mut rendered = format!(
-        "model request diff: turn {} -> turn {}\n\n{}\n{}\n",
-        before.turn,
-        after.turn,
+        "model request diff: step {} -> step {}\n\n{}\n{}\n",
+        before.step,
+        after.step,
         request_component_change(
             "system prompt",
             before.request.prompt().system_prompt(),
@@ -258,10 +292,4 @@ fn pretty_json(value: &(impl serde::Serialize + ?Sized)) -> String {
         Ok(value) => value,
         Err(error) => format!("<could not render JSON: {error}>"),
     }
-}
-
-pub(crate) fn render_command_status(
-    command: &crate::semantic::observation::CommandFinished,
-) -> String {
-    crate::interpreter::projection::compact_command_result(command).summary()
 }

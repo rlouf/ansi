@@ -1,12 +1,12 @@
 use std::path::Path;
 
 use ansi::Harness;
-use ansi::capability::CapabilityId;
-use ansi::capability::builtin::FS_READ;
+use ansi::capability::ToolId;
 use ansi::provider::conversation::ToolCall;
 use ansi::provider::model::ModelToolDefinition;
 use ansi::surface::presentation::{StructuredTool, SurfaceError, ToolPresentation};
 use ansi::surface::profile::{ModelProfile, claude, pi, shell};
+use ansi::world::contracts::FS_READ;
 use ansi::world::filesystem::FilesystemProvider;
 
 #[test]
@@ -38,11 +38,8 @@ fn pi_and_claude_read_presentations_lower_to_the_same_capability() {
     let claude_call = ToolCall::new("claude", "Read", r#"{"file_path":"src/lib.rs","limit":10}"#);
     let claude_invocation = claude.decode_call(&claude_call).unwrap().unwrap();
 
-    assert_eq!(pi_invocation.capability_id().as_str(), FS_READ);
-    assert_eq!(
-        claude_invocation.capability_id(),
-        pi_invocation.capability_id()
-    );
+    assert_eq!(pi_invocation.tool_id().as_str(), FS_READ);
+    assert_eq!(claude_invocation.tool_id(), pi_invocation.tool_id());
     assert_eq!(
         claude_invocation.arguments()["path"],
         pi_invocation.arguments()["path"]
@@ -57,13 +54,13 @@ fn pi_and_claude_read_presentations_lower_to_the_same_capability() {
 fn constrained_commands_lower_without_executing_a_shell() {
     let cat = shell::cat_read();
     let read = cat.decode_text("cat src/lib.rs").unwrap().unwrap();
-    assert_eq!(read.capability_id().as_str(), FS_READ);
+    assert_eq!(read.tool_id().as_str(), FS_READ);
     assert_eq!(read.arguments(), &serde_json::json!({"path": "src/lib.rs"}));
     assert!(cat.decode_text("cat").is_err());
 
     let rg = shell::rg_search();
     let search = rg.decode_text("rg retry").unwrap().unwrap();
-    assert_eq!(search.capability_id().as_str(), "fs.search");
+    assert_eq!(search.tool_id().as_str(), "fs.search");
     assert_eq!(
         search.arguments(),
         &serde_json::json!({"pattern": "retry", "output_mode": "content"})
@@ -73,7 +70,7 @@ fn constrained_commands_lower_without_executing_a_shell() {
 #[test]
 fn users_author_profiles_by_binding_presentations() {
     let lookup = StructuredTool::new(
-        CapabilityId::new("project.lookup"),
+        ToolId::new("project.lookup"),
         ModelToolDefinition::new(
             "lookup",
             "Look up a value.",
@@ -89,7 +86,7 @@ fn users_author_profiles_by_binding_presentations() {
 fn harness_rejects_unknown_targets_and_duplicate_model_names() {
     let missing =
         ModelProfile::new("missing", "Use one missing capability.").bind(StructuredTool::new(
-            CapabilityId::new("missing"),
+            ToolId::new("missing"),
             ModelToolDefinition::new("missing", "Missing.", serde_json::json!({"type":"object"})),
         ));
     assert!(matches!(
@@ -106,7 +103,7 @@ fn harness_rejects_unknown_targets_and_duplicate_model_names() {
     let duplicate = ModelProfile::new("duplicate", "Duplicate names.")
         .bind(pi::read())
         .bind(StructuredTool::new(
-            CapabilityId::new(FS_READ),
+            ToolId::new(FS_READ),
             ModelToolDefinition::new("read", "Again.", serde_json::json!({"type":"object"})),
         ));
     assert!(matches!(

@@ -1,20 +1,46 @@
+//! Attaches interpreter process requests to the controlling terminal.
+//!
+//! Human shells, Git diff, and the pager inherit the terminal, so the host
+//! probes interactivity once at construction and refuses those attachments
+//! when either standard stream is redirected.
+
 use std::env;
 use std::io::{self, IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
-use crate::interpreter::{HostError, HostProcessStatus, InterpreterHost, InterpreterInspection};
-use crate::runtime::agent::UserShellInvocation;
+use crate::interpreter::{
+    HostError, HostProcessStatus, InterpreterHost, InterpreterInspection, UserShellInvocation,
+};
+
+use super::inspection::render_inspection;
 
 /// Connects interpreter process requests to an interactive terminal.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct TerminalHost;
+#[derive(Clone, Copy, Debug)]
+pub struct TerminalHost {
+    interactive: bool,
+}
 
 impl TerminalHost {
     /// Creates a host backed by the current process terminal.
     #[must_use]
-    pub const fn new() -> Self {
-        Self
+    pub fn new() -> Self {
+        Self {
+            interactive: io::stdin().is_terminal() && io::stdout().is_terminal(),
+        }
+    }
+
+    fn require_interactive(&self, message: &str) -> Result<(), HostError> {
+        if self.interactive {
+            return Ok(());
+        }
+        Err(HostError::new(message))
+    }
+}
+
+impl Default for TerminalHost {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -28,7 +54,7 @@ impl InterpreterHost for TerminalHost {
         invocation: &UserShellInvocation,
         workspace_root: &Path,
     ) -> Result<HostProcessStatus, HostError> {
-        require_interactive_terminal(
+        self.require_interactive(
             "`!` requires an interactive terminal; use `!!command` to capture output",
         )?;
         let mut process = Command::new(configured_shell());
@@ -43,14 +69,14 @@ impl InterpreterHost for TerminalHost {
     }
 
     fn can_show_workspace_diff(&self) -> bool {
-        io::stdin().is_terminal() && io::stdout().is_terminal()
+        self.interactive
     }
 
     fn show_workspace_diff(
         &mut self,
         workspace_root: &Path,
     ) -> Result<HostProcessStatus, HostError> {
-        require_interactive_terminal("attached workspace diff requires an interactive terminal")?;
+        self.require_interactive("attached workspace diff requires an interactive terminal")?;
         let mut process = Command::new("git");
         process.args(["diff", "--"]);
         let status = run_inherited_process(process, workspace_root, "start git diff")?;
@@ -61,15 +87,7 @@ impl InterpreterHost for TerminalHost {
         &mut self,
         inspection: &InterpreterInspection,
     ) -> Result<bool, HostError> {
-        if matches!(
-            inspection,
-            InterpreterInspection::Turn(_)
-                | InterpreterInspection::Skills(_)
-                | InterpreterInspection::Sessions(_)
-        ) {
-            return Ok(false);
-        }
-        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        if !pages(inspection) || !self.interactive {
             return Ok(false);
         }
         let Ok(pager) = env::var("PAGER") else {
@@ -90,7 +108,7 @@ impl InterpreterHost for TerminalHost {
         let Some(mut input) = child.stdin.take() else {
             return Err(HostError::new("configured pager did not expose stdin"));
         };
-        let inspection = super::inspection::render_inspection(inspection);
+        let inspection = render_inspection(inspection);
         input
             .write_all(inspection.as_bytes())
             .map_err(|error| host_error("write to configured pager", error))?;
@@ -102,6 +120,23 @@ impl InterpreterHost for TerminalHost {
     }
 }
 
+/// Says which inspections are long enough to deserve the pager.
+fn pages(inspection: &InterpreterInspection) -> bool {
+    match inspection {
+        InterpreterInspection::History(_)
+        | InterpreterInspection::CommandOutput(_)
+        | InterpreterInspection::Context(_)
+        | InterpreterInspection::Request(_)
+        | InterpreterInspection::RequestDiff {
+            before: _,
+            after: _,
+        } => true,
+        InterpreterInspection::Turn(_)
+        | InterpreterInspection::Skills(_)
+        | InterpreterInspection::Sessions(_) => false,
+    }
+}
+
 fn configured_shell() -> PathBuf {
     let Some(shell) = env::var_os("SHELL") else {
         return PathBuf::from("/bin/sh");
@@ -110,13 +145,6 @@ fn configured_shell() -> PathBuf {
         return PathBuf::from("/bin/sh");
     }
     PathBuf::from(shell)
-}
-
-fn require_interactive_terminal(message: &str) -> Result<(), HostError> {
-    if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        return Ok(());
-    }
-    Err(HostError::new(message))
 }
 
 fn run_inherited_process(

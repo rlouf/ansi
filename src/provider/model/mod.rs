@@ -2,24 +2,16 @@
 
 use std::error::Error;
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-use crate::provider::conversation::AssistantMessage;
-use crate::runtime::context::Prompt;
+use crate::capability::CancellationToken;
+use crate::identity::IdentityHasher;
+use crate::provider::conversation::{AssistantMessage, Conversation};
 
-mod openai;
-
-pub use openai::OpenAiChatCompletionsModel;
-
-const DEFAULT_OPENAI_TIMEOUT: Duration = Duration::from_secs(120);
-const DEFAULT_OPENAI_RESPONSE_LIMIT: u64 = 1_048_576;
+pub mod openai;
 
 /// Records provider-reported token usage for one generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,7 +47,7 @@ impl fmt::Display for ModelConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidBaseUrl { value } => {
-                write!(formatter, "invalid OpenAI-compatible base URL: {value}")
+                write!(formatter, "invalid model base URL: {value}")
             }
             Self::EmptyModel => formatter.write_str("model identifier cannot be empty"),
             Self::InvalidBearerToken => formatter.write_str("invalid bearer token"),
@@ -84,7 +76,7 @@ impl BearerToken {
         Ok(Self(value))
     }
 
-    fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 }
@@ -95,12 +87,14 @@ impl fmt::Debug for BearerToken {
     }
 }
 
-/// Selects how much reasoning work a compatible model should perform.
+/// Selects how much reasoning work a model should perform, on ansi's scale.
 ///
-/// Individual models may support only a subset of these provider-defined
-/// values. Leaving the setting unset preserves the provider's model default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
-#[serde(rename_all = "lowercase")]
+/// The variants are ansi's vocabulary, not any provider's: each adapter maps
+/// them to its own wire values and may collapse or reject levels its provider
+/// does not offer. Leaving the setting unset preserves the provider's model
+/// default. The enum deliberately has no serialization so a neutral name can
+/// never leak onto the wire by accident.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ReasoningEffort {
     /// Requests no reasoning work on models that support it.
     None,
@@ -114,117 +108,6 @@ pub enum ReasoningEffort {
     High,
     /// Requests the highest reasoning budget on models that support it.
     Xhigh,
-}
-
-impl ReasoningEffort {
-    /// Returns the provider-visible request value.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Minimal => "minimal",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::Xhigh => "xhigh",
-        }
-    }
-}
-
-/// Configures one synchronous OpenAI-compatible Chat Completions adapter.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OpenAiChatCompletionsConfig {
-    endpoint: String,
-    model: String,
-    bearer_token: Option<BearerToken>,
-    reasoning_effort: Option<ReasoningEffort>,
-    timeout: Duration,
-    response_body_limit: u64,
-}
-
-impl OpenAiChatCompletionsConfig {
-    /// Creates configuration from an API base URL and model identifier.
-    ///
-    /// # Errors
-    ///
-    /// Returns a typed error when the URL is not HTTP(S) or the model is empty.
-    pub fn new(
-        base_url: impl Into<String>,
-        model: impl Into<String>,
-    ) -> Result<Self, ModelConfigError> {
-        let base_url = base_url.into();
-        let model = model.into();
-        if model.trim().is_empty() {
-            return Err(ModelConfigError::EmptyModel);
-        }
-        let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-        let uri = endpoint.parse::<ureq::http::Uri>().map_err(|_error| {
-            ModelConfigError::InvalidBaseUrl {
-                value: base_url.clone(),
-            }
-        })?;
-        let valid_scheme = matches!(uri.scheme_str(), Some("http" | "https"));
-        if !valid_scheme || uri.authority().is_none() || base_url.contains(['?', '#']) {
-            return Err(ModelConfigError::InvalidBaseUrl { value: base_url });
-        }
-        Ok(Self {
-            endpoint,
-            model,
-            bearer_token: None,
-            reasoning_effort: None,
-            timeout: DEFAULT_OPENAI_TIMEOUT,
-            response_body_limit: DEFAULT_OPENAI_RESPONSE_LIMIT,
-        })
-    }
-
-    /// Adds bearer authentication for servers that require it.
-    #[must_use]
-    pub fn with_bearer_token(mut self, token: BearerToken) -> Self {
-        self.bearer_token = Some(token);
-        self
-    }
-
-    /// Requests an explicit reasoning effort from compatible models.
-    #[must_use]
-    pub const fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
-        self.reasoning_effort = Some(effort);
-        self
-    }
-
-    /// Replaces the deadline for name resolution, connection, upload, the wait
-    /// for response headers, and each pause between response-body reads. A
-    /// generation may run longer than this in total as long as the server
-    /// keeps sending.
-    #[must_use]
-    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
-
-    /// Replaces the maximum accepted response body size in bytes.
-    #[must_use]
-    pub const fn with_response_body_limit(mut self, limit: u64) -> Self {
-        self.response_body_limit = limit;
-        self
-    }
-
-    /// Returns the concrete Chat Completions endpoint.
-    #[must_use]
-    pub fn endpoint(&self) -> &str {
-        &self.endpoint
-    }
-
-    /// Returns the exact model identifier sent to the provider.
-    #[must_use]
-    pub fn model(&self) -> &str {
-        &self.model
-    }
-
-    /// Returns the explicit reasoning effort, if one was selected.
-    #[must_use]
-    pub const fn reasoning_effort(&self) -> Option<ReasoningEffort> {
-        self.reasoning_effort
-    }
 }
 
 /// Reports failures while requesting one assistant conversation turn.
@@ -292,7 +175,125 @@ impl fmt::Display for ModelError {
     }
 }
 
+impl ModelError {
+    /// Reports whether the same request may be retried without changing it.
+    ///
+    /// Transport interruptions, malformed provider output, and overload or
+    /// throttling statuses are transient. Oversized responses, client-side
+    /// rejections, and cancellation are not.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Transport { message: _ }
+            | Self::MalformedResponse { message: _ }
+            | Self::InvalidResponse { message: _ } => true,
+            Self::HttpStatus {
+                status,
+                request_id: _,
+                message: _,
+            } => {
+                *status == 408
+                    || *status == 409
+                    || *status == 425
+                    || *status == 429
+                    || (500..=599).contains(status)
+            }
+            Self::ResponseTooLarge { limit: _ } => false,
+            Self::Cancelled => false,
+        }
+    }
+}
+
 impl Error for ModelError {}
+/// Holds one exact provider-neutral model input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Prompt {
+    system_prompt: String,
+    conversation: Conversation,
+    tools: Vec<ModelToolDefinition>,
+}
+
+impl Prompt {
+    /// Creates a prompt from its exact provider-neutral components.
+    #[must_use]
+    pub fn new(
+        system_prompt: impl Into<String>,
+        conversation: Conversation,
+        tools: Vec<ModelToolDefinition>,
+    ) -> Self {
+        Self {
+            system_prompt: system_prompt.into(),
+            conversation,
+            tools,
+        }
+    }
+
+    /// Returns the complete system instruction.
+    #[must_use]
+    pub fn system_prompt(&self) -> &str {
+        &self.system_prompt
+    }
+
+    /// Returns the exact model-visible conversation.
+    #[must_use]
+    pub const fn conversation(&self) -> &Conversation {
+        &self.conversation
+    }
+
+    /// Returns the ordered provider-visible tool definitions.
+    #[must_use]
+    pub fn tools(&self) -> &[ModelToolDefinition] {
+        &self.tools
+    }
+
+    /// Estimates serialized input size using four characters per token.
+    #[must_use]
+    pub fn estimated_tokens(&self) -> usize {
+        PromptSizeEstimate::new(self).total_tokens()
+    }
+}
+
+pub(crate) struct PromptSizeEstimate {
+    pub(crate) fixed_chars: usize,
+    pub(crate) message_chars: Vec<usize>,
+    pub(crate) total_message_chars: usize,
+}
+
+impl PromptSizeEstimate {
+    pub(crate) fn new(prompt: &Prompt) -> Self {
+        let tool_chars =
+            serde_json::to_string(&prompt.tools).map_or(0, |serialized| serialized.chars().count());
+        let fixed_chars = prompt
+            .system_prompt
+            .chars()
+            .count()
+            .saturating_add(tool_chars);
+        let mut message_chars = Vec::with_capacity(prompt.conversation.messages().len());
+        let mut total_message_chars = 0usize;
+        for message in prompt.conversation.messages() {
+            let chars =
+                serde_json::to_string(message).map_or(0, |serialized| serialized.chars().count());
+            total_message_chars = total_message_chars.saturating_add(chars);
+            message_chars.push(chars);
+        }
+        Self {
+            fixed_chars,
+            message_chars,
+            total_message_chars,
+        }
+    }
+
+    pub(crate) fn total_tokens(&self) -> usize {
+        self.tokens_for(self.message_chars.len(), self.total_message_chars)
+    }
+
+    pub(crate) fn tokens_for(&self, message_count: usize, message_chars: usize) -> usize {
+        let array_chars = message_chars
+            .saturating_add(message_count.saturating_sub(1))
+            .saturating_add(2);
+        self.fixed_chars.saturating_add(array_chars).div_ceil(4)
+    }
+}
 
 /// Describes one provider-visible function tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -493,10 +494,9 @@ impl ModelRequest {
 }
 
 fn provider_payload_hash(payload: &serde_json::Value) -> String {
-    let payload = payload.to_string();
-    let mut hasher = blake3::Hasher::new_derive_key(PROVIDER_PAYLOAD_DOMAIN);
-    hasher.update(payload.as_bytes());
-    format!("b3:{}", hasher.finalize().to_hex())
+    let mut hasher = IdentityHasher::new(PROVIDER_PAYLOAD_DOMAIN);
+    hasher.canonical(payload);
+    format!("b3:{}", hasher.finish_hex())
 }
 
 impl ModelRequestMetadata {
@@ -552,40 +552,6 @@ pub trait ModelEventSink {
     fn emit(&mut self, event: ModelEvent);
 }
 
-/// A shareable cooperative cancellation signal for one generation.
-#[derive(Debug, Clone, Default)]
-pub struct CancellationToken {
-    cancelled: Arc<AtomicBool>,
-}
-
-impl CancellationToken {
-    /// Creates an unset cancellation token.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Wraps an existing atomic cancellation flag.
-    #[must_use]
-    pub fn from_flag(cancelled: Arc<AtomicBool>) -> Self {
-        Self { cancelled }
-    }
-
-    /// Requests cancellation for every clone of this token.
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-    }
-
-    /// Returns whether cancellation has been requested.
-    #[must_use]
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
-    }
-}
-
-/// Future returned by one asynchronous model generation.
-pub type ModelGeneration<'a> = Pin<Box<dyn Future<Output = Result<ModelOutput, ModelError>> + 'a>>;
-
 /// Ignores incremental model events for blocking callers that only need the result.
 pub struct DiscardModelEvents;
 
@@ -610,31 +576,56 @@ pub trait ConversationModel: Send {
         preferred_mode: ModelRequestMode,
     ) -> Result<ModelRequest, ModelError>;
 
-    /// Asynchronously produces one assistant message and optional text deltas.
+    /// Produces one assistant message, emitting text deltas as they arrive.
+    ///
+    /// Generation blocks the calling thread. The runtime drives the agent from
+    /// a worker thread, and `cancellation` is the cooperative way to stop a
+    /// long request early.
     ///
     /// # Errors
     ///
     /// Returns a model error for transport failures or invalid output. A failed
     /// attempt must not mutate the borrowed conversation.
-    fn generate<'a>(
-        &'a mut self,
-        request: &'a ModelRequest,
-        events: &'a mut dyn ModelEventSink,
-        cancellation: CancellationToken,
-    ) -> ModelGeneration<'a>;
-
-    /// Runs the single asynchronous generation interface to completion.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same provider, protocol, or cancellation error as
-    /// [`ConversationModel::generate`].
-    fn generate_blocking(
+    fn generate(
         &mut self,
         request: &ModelRequest,
         events: &mut dyn ModelEventSink,
         cancellation: CancellationToken,
-    ) -> Result<ModelOutput, ModelError> {
-        futures_lite::future::block_on(self.generate(request, events, cancellation))
+    ) -> Result<ModelOutput, ModelError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payload_hash_ignores_json_key_insertion_order() {
+        let mut forward = serde_json::Map::new();
+        forward.insert("model".to_owned(), serde_json::json!("m"));
+        forward.insert("messages".to_owned(), serde_json::json!([{"role": "user"}]));
+        let mut backward = serde_json::Map::new();
+        backward.insert("messages".to_owned(), serde_json::json!([{"role": "user"}]));
+        backward.insert("model".to_owned(), serde_json::json!("m"));
+        let prompt = Arc::new(Prompt::new(
+            "",
+            Conversation::new("hello").unwrap(),
+            Vec::new(),
+        ));
+
+        let forward = ModelRequest::new(
+            ModelRequestMetadata::default(),
+            ModelRequestMode::Complete,
+            Arc::clone(&prompt),
+            serde_json::Value::Object(forward),
+        );
+        let backward = ModelRequest::new(
+            ModelRequestMetadata::default(),
+            ModelRequestMode::Complete,
+            prompt,
+            serde_json::Value::Object(backward),
+        );
+
+        assert_eq!(forward.payload_hash(), backward.payload_hash());
+        assert!(forward.has_valid_payload_hash());
     }
 }

@@ -27,9 +27,13 @@ jobs:
         run: cargo +stable fmt --all -- --check
 
   test:
-    name: Test
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -39,6 +43,38 @@ jobs:
         run: rustup toolchain install stable --profile minimal
       - name: Run tests
         run: cargo +stable test --all-targets --locked
+      - name: Run doctests
+        run: cargo +stable test --doc --locked
+
+  msrv:
+    name: Minimum Rust version
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the minimum supported Rust
+        run: rustup toolchain install 1.91 --profile minimal
+      - name: Build with the minimum supported Rust
+        run: cargo +1.91 check --all-targets --locked
+
+  docs:
+    name: Docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Build documentation
+        run: cargo +stable doc --no-deps --locked
 
   clippy:
     name: Clippy

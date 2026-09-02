@@ -4,6 +4,8 @@ use std::error::Error;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -24,9 +26,9 @@ pub enum CapabilityErrorCode {
 /// Stores the stable model-independent identity of one model-callable tool.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct CapabilityId(String);
+pub struct ToolId(String);
 
-impl CapabilityId {
+impl ToolId {
     /// Creates a stable internal identity.
     #[must_use]
     pub fn new(value: impl Into<String>) -> Self {
@@ -45,24 +47,24 @@ impl CapabilityId {
 /// # Examples
 ///
 /// ```
-/// use ansi::capability::{CapabilityId, ToolContract};
+/// use ansi::capability::{ToolId, ToolContract};
 ///
 /// let contract = ToolContract::new(
-///     CapabilityId::new("project.lookup"),
+///     ToolId::new("project.lookup"),
 ///     serde_json::json!({"type": "object"}),
 /// );
 /// assert_eq!(contract.id().as_str(), "project.lookup");
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolContract {
-    id: CapabilityId,
+    id: ToolId,
     canonical_parameters: serde_json::Value,
 }
 
 impl ToolContract {
     /// Creates a model-independent tool contract.
     #[must_use]
-    pub fn new(id: CapabilityId, canonical_parameters: serde_json::Value) -> Self {
+    pub fn new(id: ToolId, canonical_parameters: serde_json::Value) -> Self {
         Self {
             id,
             canonical_parameters,
@@ -71,7 +73,7 @@ impl ToolContract {
 
     /// Returns the internal tool identity.
     #[must_use]
-    pub const fn id(&self) -> &CapabilityId {
+    pub const fn id(&self) -> &ToolId {
         &self.id
     }
 
@@ -84,25 +86,22 @@ impl ToolContract {
 
 /// Stores one canonical tool invocation produced through a validated presentation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CapabilityInvocation {
-    capability_id: CapabilityId,
+pub struct ToolInvocation {
+    tool_id: ToolId,
     arguments: serde_json::Value,
 }
 
-impl CapabilityInvocation {
+impl ToolInvocation {
     /// Creates a canonical invocation for one internal tool.
     #[must_use]
-    pub fn new(capability_id: CapabilityId, arguments: serde_json::Value) -> Self {
-        Self {
-            capability_id,
-            arguments,
-        }
+    pub fn new(tool_id: ToolId, arguments: serde_json::Value) -> Self {
+        Self { tool_id, arguments }
     }
 
     /// Returns the internal tool identity.
     #[must_use]
-    pub const fn capability_id(&self) -> &CapabilityId {
-        &self.capability_id
+    pub const fn tool_id(&self) -> &ToolId {
+        &self.tool_id
     }
 
     /// Returns the canonical arguments.
@@ -113,8 +112,8 @@ impl CapabilityInvocation {
 
     /// Splits this invocation into its identity and canonical arguments.
     #[must_use]
-    pub fn into_parts(self) -> (CapabilityId, serde_json::Value) {
-        (self.capability_id, self.arguments)
+    pub fn into_parts(self) -> (ToolId, serde_json::Value) {
+        (self.tool_id, self.arguments)
     }
 }
 
@@ -167,6 +166,37 @@ impl CapabilityOutcome {
 
     pub(crate) fn into_parts(self) -> (String, bool, Option<CapabilityErrorCode>) {
         (self.content, self.is_error, self.error_code)
+    }
+}
+
+/// A shareable cooperative cancellation signal shared by model calls and world actions.
+#[derive(Debug, Clone, Default)]
+pub struct CancellationToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancellationToken {
+    /// Creates an unset cancellation token.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Wraps an existing atomic cancellation flag.
+    #[must_use]
+    pub fn from_flag(cancelled: Arc<AtomicBool>) -> Self {
+        Self { cancelled }
+    }
+
+    /// Requests cancellation for every clone of this token.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns whether cancellation has been requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
     }
 }
 
@@ -252,7 +282,7 @@ impl From<std::io::Error> for ProviderSetupError {
 /// Executes canonical invocations for one provider during one session.
 pub trait CapabilityExecutor: Send {
     /// Executes one invocation whose identity belongs to this executor.
-    fn execute(&mut self, invocation: CapabilityInvocation) -> CapabilityOutcome;
+    fn execute(&mut self, invocation: ToolInvocation) -> CapabilityOutcome;
 }
 
 /// Describes directly executed capabilities and creates their session executor.

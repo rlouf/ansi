@@ -1,143 +1,33 @@
+mod common;
+
+use ansi::capability::CancellationToken;
+use common::{ScriptedModel, builtin_harness};
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::sync::Arc;
 use std::time::Duration;
 
-use ansi::Harness;
+use ansi::SessionOptions;
 use ansi::interpreter::{
-    Interpreter, InterpreterCommand, InterpreterInspection, InterpreterOutcome, InterpreterRequest,
-    RecordedOutput, StepBudget,
+    ActionSummary, Interpreter, InterpreterCommand, InterpreterInspection, InterpreterOutcome,
+    InterpreterRequest, RecordedOutput, StepBudget,
 };
 use ansi::provider::conversation::{AssistantMessage, ConversationMessage, ToolCall};
+use ansi::provider::model::Prompt;
 use ansi::provider::model::{
-    CancellationToken, ConversationModel, ModelError, ModelEvent, ModelEventSink, ModelGeneration,
-    ModelOutput, ModelRequest, ModelRequestMetadata, ModelRequestMode, ProviderResponseArtifact,
+    ConversationModel, ModelError, ModelEventSink, ModelOutput, ModelRequest, ModelRequestMode,
+    ProviderResponseArtifact,
 };
 use ansi::runtime::agent::{AgentState, UserShellInvocation};
-use ansi::runtime::context::{Prompt, PromptTransform};
+use ansi::runtime::context::PromptTransform;
 use ansi::semantic::observation::CommandTermination;
-use ansi::ui::line::{ActivityKind, CommandOutcome, ReplActivity, ReplOutput, UserShellCommand};
+use ansi::ui::line::{
+    ActivityKind, CommandOutcome, InterpreterActivity, InterpreterEvent, ShellInput,
+};
 use base64::Engine as _;
 use rusqlite::Connection;
 use tempfile::TempDir;
-
-struct ScriptedModel {
-    output: VecDeque<ModelOutput>,
-    streamed_delta: Option<String>,
-    delay: Duration,
-    captured_requests: Option<Arc<Mutex<Vec<ModelRequest>>>>,
-}
-
-impl ScriptedModel {
-    fn new(messages: Vec<AssistantMessage>) -> Self {
-        let mut output = VecDeque::new();
-        for message in messages {
-            output.push_back(ModelOutput {
-                message,
-                usage: None,
-                timing: None,
-                provider_response: None,
-            });
-        }
-        Self {
-            output,
-            streamed_delta: None,
-            delay: Duration::ZERO,
-            captured_requests: None,
-        }
-    }
-
-    fn capturing(messages: Vec<AssistantMessage>) -> (Self, Arc<Mutex<Vec<ModelRequest>>>) {
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let mut model = Self::new(messages);
-        model.captured_requests = Some(Arc::clone(&captured));
-        (model, captured)
-    }
-
-    fn streaming(message: AssistantMessage) -> Self {
-        let delta = message.content().to_owned();
-        let mut model = Self::new(vec![message]);
-        model.streamed_delta = Some(delta);
-        model
-    }
-
-    fn streaming_prefix(message: AssistantMessage, prefix: &str) -> Self {
-        let mut model = Self::new(vec![message]);
-        model.streamed_delta = Some(prefix.to_owned());
-        model
-    }
-
-    fn with_provider_response(
-        message: AssistantMessage,
-        provider_response: ProviderResponseArtifact,
-    ) -> Self {
-        let mut model = Self::new(vec![message]);
-        model.output.front_mut().unwrap().provider_response = Some(provider_response);
-        model
-    }
-
-    fn delayed(message: AssistantMessage, delay: Duration) -> Self {
-        let mut model = Self::new(vec![message]);
-        model.delay = delay;
-        model
-    }
-
-    fn next(&mut self) -> Result<ModelOutput, ModelError> {
-        if !self.delay.is_zero() {
-            thread::sleep(self.delay);
-        }
-        let Some(output) = self.output.pop_front() else {
-            return Err(ModelError::InvalidResponse {
-                message: "script exhausted".to_owned(),
-            });
-        };
-        Ok(output)
-    }
-}
-
-impl ConversationModel for ScriptedModel {
-    fn prepare_request(
-        &self,
-        prompt: Arc<Prompt>,
-        mode: ModelRequestMode,
-    ) -> Result<ModelRequest, ModelError> {
-        let metadata =
-            ModelRequestMetadata::new("scripted", "test", serde_json::json!({"mode": mode}));
-        let payload = serde_json::json!({
-            "system_prompt": prompt.system_prompt(),
-            "conversation": prompt.conversation(),
-            "tools": prompt.tools(),
-            "mode": mode,
-        });
-        Ok(ModelRequest::new(metadata, mode, prompt, payload))
-    }
-
-    fn generate<'a>(
-        &'a mut self,
-        request: &'a ModelRequest,
-        events: &'a mut dyn ModelEventSink,
-        cancellation: CancellationToken,
-    ) -> ModelGeneration<'a> {
-        Box::pin(async move {
-            if cancellation.is_cancelled() {
-                return Err(ModelError::Cancelled);
-            }
-            if let Some(captured) = &self.captured_requests {
-                captured
-                    .lock()
-                    .expect("captured request lock")
-                    .push(request.clone());
-            }
-            let output = self.next()?;
-            if let Some(delta) = &self.streamed_delta {
-                events.emit(ModelEvent::AssistantTextDelta(delta.clone()));
-            }
-            Ok(output)
-        })
-    }
-}
 
 struct RejectingRequestModel;
 
@@ -152,34 +42,26 @@ impl ConversationModel for RejectingRequestModel {
         })
     }
 
-    fn generate<'a>(
-        &'a mut self,
-        _request: &'a ModelRequest,
-        _events: &'a mut dyn ModelEventSink,
+    fn generate(
+        &mut self,
+        _request: &ModelRequest,
+        _events: &mut dyn ModelEventSink,
         _cancellation: CancellationToken,
-    ) -> ModelGeneration<'a> {
-        Box::pin(async {
-            Err(ModelError::InvalidResponse {
-                message: "generation should not run".to_owned(),
-            })
+    ) -> Result<ModelOutput, ModelError> {
+        Err(ModelError::InvalidResponse {
+            message: "generation should not run".to_owned(),
         })
     }
 }
 
-fn backend(
-    root: &TempDir,
-    model: ScriptedModel,
-) -> Interpreter<ScriptedModel, ansi::SessionEnvironment> {
-    let harness = Harness::builtin().unwrap();
-    let session = harness.session(root.path(), None).unwrap();
+fn backend(root: &TempDir, model: ScriptedModel) -> Interpreter<ScriptedModel> {
+    let harness = builtin_harness();
+    let session = harness.session(root.path(), SessionOptions::new()).unwrap();
     let agent = session.into_interactive_agent(model);
     Interpreter::new(agent, StepBudget::Unlimited)
 }
 
-fn inspected_request(
-    backend: &mut Interpreter<ScriptedModel, ansi::SessionEnvironment>,
-    turn: u64,
-) -> ModelRequest {
+fn inspected_request(backend: &mut Interpreter<ScriptedModel>, turn: u64) -> ModelRequest {
     let mut output = Vec::new();
     backend
         .submit(
@@ -187,7 +69,7 @@ fn inspected_request(
             &mut |event| output.push(event),
         )
         .expect("request inspection");
-    let [ReplOutput::Inspection(InterpreterInspection::Request(attempt))] = output.as_slice()
+    let [InterpreterEvent::Inspection(InterpreterInspection::Request(attempt))] = output.as_slice()
     else {
         panic!("turn {turn} should have one inspected model request");
     };
@@ -197,9 +79,9 @@ fn inspected_request(
 fn agent<M: ConversationModel>(
     root: &std::path::Path,
     model: M,
-) -> ansi::runtime::agent::CodingAgent<M, ansi::SessionEnvironment> {
-    let harness = Harness::builtin().unwrap();
-    let session = harness.session(root, None).unwrap();
+) -> ansi::runtime::agent::CodingAgent<M> {
+    let harness = builtin_harness();
+    let session = harness.session(root, SessionOptions::new()).unwrap();
     session.into_interactive_agent(model)
 }
 
@@ -207,25 +89,26 @@ fn agent_with_prompt_transform<M: ConversationModel>(
     root: &std::path::Path,
     model: M,
     transform: PromptTransform,
-) -> ansi::runtime::agent::CodingAgent<M, ansi::SessionEnvironment> {
+) -> ansi::runtime::agent::CodingAgent<M> {
     agent(root, model).with_prompt_transform(transform)
 }
 
-fn durable_output(output: &[ReplOutput]) -> Vec<ReplOutput> {
+fn durable_output(output: &[InterpreterEvent]) -> Vec<InterpreterEvent> {
     let mut durable = Vec::new();
     for event in output {
         match event {
-            ReplOutput::Activity(_activity) | ReplOutput::ActivityFinished(_activity) => {}
-            ReplOutput::AssistantText(_)
-            | ReplOutput::AssistantDelta(_)
-            | ReplOutput::ShellCommand(_)
-            | ReplOutput::CommandOutput(_)
-            | ReplOutput::CommandResult(_)
-            | ReplOutput::FileEdited(_)
-            | ReplOutput::Status(_)
-            | ReplOutput::Inspection(_)
-            | ReplOutput::Notice(_)
-            | ReplOutput::Error(_) => durable.push(event.clone()),
+            InterpreterEvent::Activity(_activity)
+            | InterpreterEvent::ActivityFinished(_activity) => {}
+            InterpreterEvent::AssistantText(_)
+            | InterpreterEvent::AssistantDelta(_)
+            | InterpreterEvent::ShellCommand(_)
+            | InterpreterEvent::CommandResult(_)
+            | InterpreterEvent::FileEdited(_)
+            | InterpreterEvent::Status(_)
+            | InterpreterEvent::ActionStarted(_)
+            | InterpreterEvent::Inspection(_)
+            | InterpreterEvent::Notice(_)
+            | InterpreterEvent::Error(_) => durable.push(event.clone()),
         }
     }
     durable
@@ -234,7 +117,7 @@ fn durable_output(output: &[ReplOutput]) -> Vec<ReplOutput> {
 #[test]
 fn backend_preserves_the_agent_across_user_prompts() {
     let root = TempDir::new().unwrap();
-    let model = ScriptedModel::new(vec![
+    let model = ScriptedModel::from_messages(vec![
         AssistantMessage::text("First."),
         AssistantMessage::text("Second."),
     ]);
@@ -260,8 +143,8 @@ fn backend_preserves_the_agent_across_user_prompts() {
     assert_eq!(
         durable_output(&output),
         vec![
-            ReplOutput::AssistantText("First.".to_owned()),
-            ReplOutput::AssistantText("Second.".to_owned()),
+            InterpreterEvent::AssistantText("First.".to_owned()),
+            InterpreterEvent::AssistantText("Second.".to_owned()),
         ]
     );
     assert_eq!(backend.agent().conversation().messages().len(), 4);
@@ -271,7 +154,7 @@ fn backend_preserves_the_agent_across_user_prompts() {
 #[test]
 fn backend_renders_capability_activity_before_the_terminal_message() {
     let root = TempDir::new().unwrap();
-    let model = ScriptedModel::new(vec![
+    let model = ScriptedModel::from_messages(vec![
         AssistantMessage::new(
             "",
             vec![ToolCall::new(
@@ -295,28 +178,29 @@ fn backend_renders_capability_activity_before_the_terminal_message() {
     let output = durable_output(&output);
     assert_eq!(
         output[0],
-        ReplOutput::ShellCommand("printf hello".to_owned())
+        InterpreterEvent::ShellCommand("printf hello".to_owned())
     );
-    let ReplOutput::CommandResult(result) = &output[1] else {
+    let InterpreterEvent::CommandResult(result) = &output[1] else {
         panic!("the command should produce one compact result");
     };
     assert_eq!(result.outcome, CommandOutcome::Succeeded);
     assert_eq!(result.captured_lines, 1);
     assert_eq!(result.excerpt, vec![String::from("hello")]);
-    assert_eq!(output[2], ReplOutput::AssistantText("Done.".to_owned()));
+    assert_eq!(
+        output[2],
+        InterpreterEvent::AssistantText("Done.".to_owned())
+    );
 }
 
 #[test]
 fn captured_shell_activity_enters_the_next_model_context() {
     let root = TempDir::new().unwrap();
-    let model = ScriptedModel::new(vec![AssistantMessage::text("I see it.")]);
+    let model = ScriptedModel::from_messages(vec![AssistantMessage::text("I see it.")]);
     let mut backend = backend(&root, model);
 
     backend
         .submit(
-            InterpreterRequest::Shell(UserShellCommand::Captured(
-                "printf 'failure details'".to_owned(),
-            )),
+            InterpreterRequest::Shell(ShellInput::Captured("printf 'failure details'".to_owned())),
             &mut |_event| {},
         )
         .unwrap();
@@ -350,12 +234,12 @@ fn captured_shell_activity_enters_the_next_model_context() {
 #[test]
 fn inherited_shell_requires_a_real_terminal() {
     let root = TempDir::new().unwrap();
-    let model = ScriptedModel::new(Vec::new());
+    let model = ScriptedModel::from_messages(Vec::new());
     let mut backend = backend(&root, model);
 
     let error = backend
         .submit(
-            InterpreterRequest::Shell(UserShellCommand::Inherited(UserShellInvocation::Command(
+            InterpreterRequest::Shell(ShellInput::Inherited(UserShellInvocation::Command(
                 "printf live".to_owned(),
             ))),
             &mut |_event| {},
@@ -370,17 +254,17 @@ fn inherited_shell_requires_a_real_terminal() {
 fn action_start_is_emitted_before_the_command_executes() {
     let root = TempDir::new().unwrap();
     let marker = root.path().join("started-after-event");
-    let model = ScriptedModel::new(Vec::new());
+    let model = ScriptedModel::from_messages(Vec::new());
     let mut backend = backend(&root, model);
     let mut saw_start = false;
 
     backend
         .submit(
-            InterpreterRequest::Shell(UserShellCommand::Captured(
+            InterpreterRequest::Shell(ShellInput::Captured(
                 "printf ready > started-after-event".to_owned(),
             )),
             &mut |event| {
-                if let ReplOutput::ShellCommand(_) = event {
+                if let InterpreterEvent::ShellCommand(_) = event {
                     assert!(!marker.exists());
                     saw_start = true;
                 }
@@ -408,7 +292,7 @@ fn backend_does_not_duplicate_genuinely_streamed_text() {
 
     assert_eq!(
         durable_output(&output),
-        vec![ReplOutput::AssistantDelta("streamed".to_owned())]
+        vec![InterpreterEvent::AssistantDelta("streamed".to_owned())]
     );
 }
 
@@ -432,8 +316,8 @@ fn backend_appends_the_unstreamed_final_suffix() {
     assert_eq!(
         durable_output(&output),
         vec![
-            ReplOutput::AssistantDelta("streamed".to_owned()),
-            ReplOutput::AssistantDelta(" and complete".to_owned()),
+            InterpreterEvent::AssistantDelta("streamed".to_owned()),
+            InterpreterEvent::AssistantDelta(" and complete".to_owned()),
         ]
     );
 }
@@ -456,14 +340,14 @@ fn elapsed_thinking_updates_arrive_while_the_model_is_blocked() {
     let mut saw_elapsed = false;
     let mut saw_finished = false;
     for event in &output {
-        if let ReplOutput::Activity(ReplActivity {
+        if let InterpreterEvent::Activity(InterpreterActivity {
             kind: ActivityKind::Thinking { attempt: 1 },
             elapsed_millis: 0,
         }) = event
         {
             saw_start = true;
         }
-        if let ReplOutput::Activity(ReplActivity {
+        if let InterpreterEvent::Activity(InterpreterActivity {
             kind: ActivityKind::Thinking { attempt: 1 },
             elapsed_millis,
         }) = event
@@ -471,7 +355,7 @@ fn elapsed_thinking_updates_arrive_while_the_model_is_blocked() {
         {
             saw_elapsed = true;
         }
-        if let ReplOutput::ActivityFinished(ReplActivity {
+        if let InterpreterEvent::ActivityFinished(InterpreterActivity {
             kind: ActivityKind::Thinking { attempt: 1 },
             elapsed_millis,
         }) = event
@@ -488,22 +372,20 @@ fn elapsed_thinking_updates_arrive_while_the_model_is_blocked() {
 #[test]
 fn elapsed_running_updates_arrive_while_bash_is_blocked() {
     let root = TempDir::new().unwrap();
-    let model = ScriptedModel::new(Vec::new());
+    let model = ScriptedModel::from_messages(Vec::new());
     let mut backend = backend(&root, model);
     let mut output = Vec::new();
 
     backend
         .submit(
-            InterpreterRequest::Shell(UserShellCommand::Captured(
-                "sleep 1.1; printf done".to_owned(),
-            )),
+            InterpreterRequest::Shell(ShellInput::Captured("sleep 1.1; printf done".to_owned())),
             &mut |event| output.push(event),
         )
         .unwrap();
 
     let mut saw_elapsed = false;
     for event in &output {
-        if let ReplOutput::Activity(ReplActivity {
+        if let InterpreterEvent::Activity(InterpreterActivity {
             kind: ActivityKind::Running,
             elapsed_millis,
         }) = event
@@ -514,7 +396,7 @@ fn elapsed_running_updates_arrive_while_bash_is_blocked() {
     }
     assert!(saw_elapsed);
     let output = durable_output(&output);
-    let ReplOutput::CommandResult(result) = &output[1] else {
+    let InterpreterEvent::CommandResult(result) = &output[1] else {
         panic!("the command should produce one compact result");
     };
     assert!(result.duration_millis >= 1_000);
@@ -524,7 +406,7 @@ fn elapsed_running_updates_arrive_while_bash_is_blocked() {
 fn file_read_has_a_running_activity_boundary() {
     let root = TempDir::new().unwrap();
     std::fs::write(root.path().join("input.txt"), "contents").unwrap();
-    let model = ScriptedModel::new(vec![
+    let model = ScriptedModel::from_messages(vec![
         AssistantMessage::new(
             "",
             vec![ToolCall::new("call_1", "read", r#"{"path":"input.txt"}"#)],
@@ -545,19 +427,17 @@ fn file_read_has_a_running_activity_boundary() {
     let mut saw_start = false;
     let mut saw_finished = false;
     for event in &output {
-        if let ReplOutput::Status(status) = event
-            && status.starts_with("reading ")
-        {
+        if let InterpreterEvent::ActionStarted(ActionSummary::Read { path: _path }) = event {
             saw_status = true;
         }
-        if let ReplOutput::Activity(ReplActivity {
+        if let InterpreterEvent::Activity(InterpreterActivity {
             kind: ActivityKind::Running,
             elapsed_millis: 0,
         }) = event
         {
             saw_start = true;
         }
-        if let ReplOutput::ActivityFinished(ReplActivity {
+        if let InterpreterEvent::ActivityFinished(InterpreterActivity {
             kind: ActivityKind::Running,
             elapsed_millis: _elapsed_millis,
         }) = event
@@ -573,7 +453,7 @@ fn file_read_has_a_running_activity_boundary() {
 #[test]
 fn failed_output_is_compact_but_remains_available_for_inspection() {
     let root = TempDir::new().unwrap();
-    let model = ScriptedModel::new(Vec::new());
+    let model = ScriptedModel::from_messages(Vec::new());
     let mut backend = backend(&root, model);
     let command = concat!(
         "printf 'out1\\nout2\\nout3\\nout4\\nout5\\nout6\\n'; ",
@@ -583,13 +463,13 @@ fn failed_output_is_compact_but_remains_available_for_inspection() {
 
     backend
         .submit(
-            InterpreterRequest::Shell(UserShellCommand::Captured(command.to_owned())),
+            InterpreterRequest::Shell(ShellInput::Captured(command.to_owned())),
             &mut |event| output.push(event),
         )
         .unwrap();
 
     let compact = durable_output(&output);
-    let ReplOutput::CommandResult(result) = &compact[1] else {
+    let InterpreterEvent::CommandResult(result) = &compact[1] else {
         panic!("the command should produce one compact result");
     };
     assert_eq!(result.outcome, CommandOutcome::Failed);
@@ -618,7 +498,7 @@ fn failed_output_is_compact_but_remains_available_for_inspection() {
             &mut |event| output.push(event),
         )
         .unwrap();
-    let [ReplOutput::Inspection(InterpreterInspection::CommandOutput(inspection))] =
+    let [InterpreterEvent::Inspection(InterpreterInspection::CommandOutput(inspection))] =
         output.as_slice()
     else {
         panic!("full output should remain structured inspection data");
@@ -639,7 +519,7 @@ fn failed_output_is_compact_but_remains_available_for_inspection() {
 #[test]
 fn history_and_show_use_recorded_repl_turns() {
     let root = TempDir::new().unwrap();
-    let model = ScriptedModel::new(vec![
+    let model = ScriptedModel::from_messages(vec![
         AssistantMessage::new(
             "",
             vec![ToolCall::new(
@@ -673,8 +553,8 @@ fn history_and_show_use_recorded_repl_turns() {
         .unwrap();
 
     let [
-        ReplOutput::Inspection(InterpreterInspection::History(history)),
-        ReplOutput::Inspection(InterpreterInspection::Turn(turn)),
+        InterpreterEvent::Inspection(InterpreterInspection::History(history)),
+        InterpreterEvent::Inspection(InterpreterInspection::Turn(turn)),
     ] = output.as_slice()
     else {
         panic!("history and turn replay should remain structured");
@@ -702,7 +582,7 @@ fn history_and_show_use_recorded_repl_turns() {
 #[test]
 fn diff_is_transient_and_does_not_consume_a_numbered_turn() {
     let root = TempDir::new().unwrap();
-    let model = ScriptedModel::new(Vec::new());
+    let model = ScriptedModel::from_messages(Vec::new());
     let mut backend = backend(&root, model);
     let conversation = backend.agent().conversation().clone();
 
@@ -724,9 +604,9 @@ fn diff_is_transient_and_does_not_consume_a_numbered_turn() {
         .unwrap();
     assert_eq!(
         output,
-        vec![ReplOutput::Inspection(InterpreterInspection::History(
-            Vec::new()
-        ))]
+        vec![InterpreterEvent::Inspection(
+            InterpreterInspection::History(Vec::new())
+        )]
     );
 }
 
@@ -734,7 +614,7 @@ fn diff_is_transient_and_does_not_consume_a_numbered_turn() {
 fn diff_is_persisted_as_an_unnumbered_session_event() {
     let root = TempDir::new().unwrap();
     let store = root.path().join("state/diff-events.sqlite");
-    let initial = agent(root.path(), ScriptedModel::new(Vec::new()));
+    let initial = agent(root.path(), ScriptedModel::from_messages(Vec::new()));
     let mut backend = Interpreter::new(initial, StepBudget::Unlimited)
         .with_session_store(&store)
         .unwrap();
@@ -762,10 +642,10 @@ fn diff_is_persisted_as_an_unnumbered_session_event() {
 #[test]
 fn context_renders_the_next_prompt() {
     let root = TempDir::new().unwrap();
-    let mut preview_agent = agent(root.path(), ScriptedModel::new(Vec::new()));
+    let mut preview_agent = agent(root.path(), ScriptedModel::from_messages(Vec::new()));
     let preview = preview_agent.preview_prompt().unwrap();
     let prompt = preview.prompt().clone();
-    let model = ScriptedModel::new(Vec::new());
+    let model = ScriptedModel::from_messages(Vec::new());
     let mut backend = backend(&root, model);
     let mut output = Vec::new();
     let conversation = backend.agent().conversation().clone();
@@ -779,7 +659,7 @@ fn context_renders_the_next_prompt() {
         )
         .unwrap();
 
-    let [ReplOutput::Inspection(InterpreterInspection::Context(context))] = output.as_slice()
+    let [InterpreterEvent::Inspection(InterpreterInspection::Context(context))] = output.as_slice()
     else {
         panic!("the next prompt should remain structured inspection data");
     };
@@ -815,7 +695,7 @@ fn context_renders_the_next_prompt() {
 #[test]
 fn request_commands_inspect_and_compare_dispatched_payloads() {
     let root = TempDir::new().unwrap();
-    let model = ScriptedModel::new(vec![
+    let model = ScriptedModel::from_messages(vec![
         AssistantMessage::text("first answer"),
         AssistantMessage::text("second answer"),
     ]);
@@ -840,11 +720,11 @@ fn request_commands_inspect_and_compare_dispatched_payloads() {
             &mut |event| output.push(event),
         )
         .unwrap();
-    let [ReplOutput::Inspection(InterpreterInspection::Request(request))] = output.as_slice()
+    let [InterpreterEvent::Inspection(InterpreterInspection::Request(request))] = output.as_slice()
     else {
         panic!("request should remain structured inspection data");
     };
-    assert_eq!(request.turn, 1);
+    assert_eq!(request.step, 1);
     assert!(request.request.payload_hash().starts_with("b3:"));
     let ConversationMessage::User(first_prompt) =
         &request.request.prompt().conversation().messages()[0]
@@ -870,13 +750,13 @@ fn request_commands_inspect_and_compare_dispatched_payloads() {
             &mut |event| output.push(event),
         )
         .unwrap();
-    let [ReplOutput::Inspection(InterpreterInspection::RequestDiff { before, after })] =
+    let [InterpreterEvent::Inspection(InterpreterInspection::RequestDiff { before, after })] =
         output.as_slice()
     else {
         panic!("request diff should remain structured inspection data");
     };
-    assert_eq!(before.turn, 1);
-    assert_eq!(after.turn, 2);
+    assert_eq!(before.step, 1);
+    assert_eq!(after.step, 2);
     assert_ne!(
         before.request.prompt().conversation().cursor(),
         after.request.prompt().conversation().cursor()
@@ -890,7 +770,7 @@ fn persisted_turn_releases_runtime_events_but_remains_inspectable() {
     let store = root.path().join("state/released-events.sqlite");
     let initial = agent(
         root.path(),
-        ScriptedModel::new(vec![
+        ScriptedModel::from_messages(vec![
             AssistantMessage::new(
                 "",
                 vec![ToolCall::new(
@@ -929,13 +809,13 @@ fn persisted_turn_releases_runtime_events_but_remains_inspectable() {
         .unwrap();
 
     let [
-        ReplOutput::Inspection(InterpreterInspection::Request(request)),
-        ReplOutput::Inspection(InterpreterInspection::CommandOutput(commands)),
+        InterpreterEvent::Inspection(InterpreterInspection::Request(request)),
+        InterpreterEvent::Inspection(InterpreterInspection::CommandOutput(commands)),
     ] = output.as_slice()
     else {
         panic!("persisted request and command output should remain inspectable");
     };
-    assert_eq!(request.turn, 2);
+    assert_eq!(request.step, 2);
     assert_eq!(commands.turn, 1);
     assert_eq!(commands.commands.len(), 1);
     assert_eq!(commands.commands[0].stdout, "persisted");
@@ -960,7 +840,7 @@ fn persisted_turns_keep_only_store_backed_event_history() {
         ));
         messages.push(AssistantMessage::text(format!("done {turn}")));
     }
-    let initial = agent(root.path(), ScriptedModel::new(messages));
+    let initial = agent(root.path(), ScriptedModel::from_messages(messages));
     let mut backend = Interpreter::new(initial, StepBudget::Unlimited)
         .with_session_store(&store)
         .unwrap();
@@ -990,13 +870,13 @@ fn persisted_turns_keep_only_store_backed_event_history() {
         .unwrap();
 
     let [
-        ReplOutput::Inspection(InterpreterInspection::Request(request)),
-        ReplOutput::Inspection(InterpreterInspection::CommandOutput(commands)),
+        InterpreterEvent::Inspection(InterpreterInspection::Request(request)),
+        InterpreterEvent::Inspection(InterpreterInspection::CommandOutput(commands)),
     ] = output.as_slice()
     else {
         panic!("released historical payloads should load from the store");
     };
-    assert_eq!(request.turn, 2);
+    assert_eq!(request.step, 2);
     assert_eq!(commands.turn, 1);
     assert_eq!(commands.commands.len(), 1);
     assert!(commands.commands[0].stdout.starts_with("xxxx"));
@@ -1007,7 +887,7 @@ fn fork_and_switch_restore_named_conversation_branches() {
     let root = TempDir::new().unwrap();
     let initial = agent(
         root.path(),
-        ScriptedModel::new(vec![AssistantMessage::text("first")]),
+        ScriptedModel::from_messages(vec![AssistantMessage::text("first")]),
     );
     let path = root.path().to_path_buf();
     let mut scripts = VecDeque::from([
@@ -1019,7 +899,7 @@ fn fork_and_switch_restore_named_conversation_branches() {
             let Some(script) = scripts.pop_front() else {
                 return Err("session script exhausted".to_owned());
             };
-            Ok(agent(&path, ScriptedModel::new(script)))
+            Ok(agent(&path, ScriptedModel::from_messages(script)))
         });
     backend
         .submit(
@@ -1039,7 +919,7 @@ fn fork_and_switch_restore_named_conversation_branches() {
         action,
         InterpreterOutcome::SessionChanged("fork-1".to_owned())
     );
-    assert!(output.contains(&ReplOutput::Notice(
+    assert!(output.contains(&InterpreterEvent::Notice(
         "forked context from turn 1 as fork-1 · workspace shared".to_owned()
     )));
     backend
@@ -1065,8 +945,8 @@ fn fork_and_switch_restore_named_conversation_branches() {
         )
         .unwrap();
 
-    assert!(output.contains(&ReplOutput::AssistantText("fork answer".to_owned())));
-    assert!(output.contains(&ReplOutput::AssistantText("main answer".to_owned())));
+    assert!(output.contains(&InterpreterEvent::AssistantText("fork answer".to_owned())));
+    assert!(output.contains(&InterpreterEvent::AssistantText("main answer".to_owned())));
     assert_eq!(backend.next_turn(), 3);
 }
 
@@ -1076,7 +956,7 @@ fn explicit_session_store_restores_history_and_conversation() {
     let store = root.path().join("state/sessions.sqlite");
     let initial = agent(
         root.path(),
-        ScriptedModel::new(vec![AssistantMessage::text("first")]),
+        ScriptedModel::from_messages(vec![AssistantMessage::text("first")]),
     );
     let mut backend = Interpreter::new(initial, StepBudget::Unlimited)
         .with_session_store(&store)
@@ -1091,7 +971,7 @@ fn explicit_session_store_restores_history_and_conversation() {
 
     let resumed = agent(
         root.path(),
-        ScriptedModel::new(vec![AssistantMessage::text("second")]),
+        ScriptedModel::from_messages(vec![AssistantMessage::text("second")]),
     );
     let mut backend = Interpreter::new(resumed, StepBudget::Unlimited)
         .with_session_store(&store)
@@ -1109,7 +989,9 @@ fn explicit_session_store_restores_history_and_conversation() {
         .unwrap();
     assert!(matches!(
         request.as_slice(),
-        [ReplOutput::Inspection(InterpreterInspection::Request(_))]
+        [InterpreterEvent::Inspection(
+            InterpreterInspection::Request(_)
+        )]
     ));
     let mut output = Vec::new();
     backend
@@ -1120,18 +1002,18 @@ fn explicit_session_store_restores_history_and_conversation() {
         .unwrap();
     assert_eq!(
         durable_output(&output),
-        vec![ReplOutput::AssistantText("second".to_owned())]
+        vec![InterpreterEvent::AssistantText("second".to_owned())]
     );
 }
 
 #[test]
 fn text_submission_recovers_an_abandoned_running_turn() {
     let root = TempDir::new().unwrap();
-    let harness = Harness::builtin().unwrap();
-    let session = harness.session(root.path(), None).unwrap();
+    let harness = builtin_harness();
+    let session = harness.session(root.path(), SessionOptions::new()).unwrap();
     let agent = session
         .into_agent(
-            ScriptedModel::new(vec![AssistantMessage::text("recovered")]),
+            ScriptedModel::from_messages(vec![AssistantMessage::text("recovered")]),
             "interrupted prompt",
         )
         .unwrap();
@@ -1148,7 +1030,7 @@ fn text_submission_recovers_an_abandoned_running_turn() {
     assert_eq!(backend.agent().state(), AgentState::AwaitingUser);
     assert_eq!(
         durable_output(&output),
-        vec![ReplOutput::AssistantText("recovered".to_owned())]
+        vec![InterpreterEvent::AssistantText("recovered".to_owned())]
     );
 }
 
@@ -1158,7 +1040,7 @@ fn fresh_session_store_defers_history_until_an_explicit_switch() {
     let store = root.path().join("state/sessions.sqlite");
     let initial = agent(
         root.path(),
-        ScriptedModel::new(vec![AssistantMessage::text("first")]),
+        ScriptedModel::from_messages(vec![AssistantMessage::text("first")]),
     );
     let mut initial = Interpreter::new(initial, StepBudget::Unlimited)
         .with_session_store(&store)
@@ -1173,13 +1055,13 @@ fn fresh_session_store_defers_history_until_an_explicit_switch() {
 
     let fresh = agent(
         root.path(),
-        ScriptedModel::new(vec![AssistantMessage::text("fresh")]),
+        ScriptedModel::from_messages(vec![AssistantMessage::text("fresh")]),
     );
     let path = root.path().to_path_buf();
     let mut backend = Interpreter::with_session_factory(fresh, StepBudget::Unlimited, move || {
         Ok(agent(
             &path,
-            ScriptedModel::new(vec![AssistantMessage::text("resumed")]),
+            ScriptedModel::from_messages(vec![AssistantMessage::text("resumed")]),
         ))
     })
     .with_fresh_session_store(&store);
@@ -1217,7 +1099,7 @@ fn fresh_session_store_defers_history_until_an_explicit_switch() {
 fn empty_fresh_sessions_are_not_persisted() {
     let root = TempDir::new().unwrap();
     let store = root.path().join("state/sessions.sqlite");
-    let empty = agent(root.path(), ScriptedModel::new(Vec::new()));
+    let empty = agent(root.path(), ScriptedModel::from_messages(Vec::new()));
     let mut empty = Interpreter::new(empty, StepBudget::Unlimited).with_fresh_session_store(&store);
     assert!(!store.exists());
     assert!(empty.session_name().starts_with("session-"));
@@ -1231,7 +1113,8 @@ fn empty_fresh_sessions_are_not_persisted() {
         )
         .unwrap();
     assert!(store.exists());
-    let [ReplOutput::Inspection(InterpreterInspection::Sessions(sessions))] = output.as_slice()
+    let [InterpreterEvent::Inspection(InterpreterInspection::Sessions(sessions))] =
+        output.as_slice()
     else {
         panic!("sessions should remain structured inspection data");
     };
@@ -1252,7 +1135,7 @@ fn empty_fresh_sessions_are_not_persisted() {
 
     let initial = agent(
         root.path(),
-        ScriptedModel::new(vec![AssistantMessage::text("first")]),
+        ScriptedModel::from_messages(vec![AssistantMessage::text("first")]),
     );
     let mut initial = Interpreter::new(initial, StepBudget::Unlimited)
         .with_session_store(&store)
@@ -1265,7 +1148,7 @@ fn empty_fresh_sessions_are_not_persisted() {
         .unwrap();
     drop(initial);
 
-    let fresh = agent(root.path(), ScriptedModel::new(Vec::new()));
+    let fresh = agent(root.path(), ScriptedModel::from_messages(Vec::new()));
     let fresh = Interpreter::new(fresh, StepBudget::Unlimited).with_fresh_session_store(&store);
     assert!(fresh.session_name().starts_with("session-"));
     drop(fresh);
@@ -1282,7 +1165,7 @@ fn empty_fresh_sessions_are_not_persisted() {
 
     let fresh = agent(
         root.path(),
-        ScriptedModel::new(vec![AssistantMessage::text("saved")]),
+        ScriptedModel::from_messages(vec![AssistantMessage::text("saved")]),
     );
     let mut fresh = Interpreter::new(fresh, StepBudget::Unlimited).with_fresh_session_store(&store);
     let saved_session = fresh.session_name().to_owned();
@@ -1294,7 +1177,7 @@ fn empty_fresh_sessions_are_not_persisted() {
         .unwrap();
     drop(fresh);
 
-    let next = agent(root.path(), ScriptedModel::new(Vec::new()));
+    let next = agent(root.path(), ScriptedModel::from_messages(Vec::new()));
     let next = Interpreter::new(next, StepBudget::Unlimited).with_fresh_session_store(&store);
     assert_ne!(next.session_name(), saved_session);
     let connection = Connection::open(&store).unwrap();
@@ -1312,7 +1195,7 @@ fn empty_fresh_sessions_are_not_persisted() {
 fn named_session_store_rejects_an_unknown_session() {
     let root = TempDir::new().unwrap();
     let store = root.path().join("state/sessions.sqlite");
-    let agent = agent(root.path(), ScriptedModel::new(Vec::new()));
+    let agent = agent(root.path(), ScriptedModel::from_messages(Vec::new()));
 
     let error = Interpreter::new(agent, StepBudget::Unlimited)
         .with_named_session_store(&store, "missing".to_owned())
@@ -1515,13 +1398,13 @@ fn sqlite_session_store_records_the_request_attempt_response_graph() {
         assert_manifest_link(&attempt, "action_domain", &links);
         assert_eq!(links.len(), 2);
         assert!(attempt.get("id").is_some());
-        assert!(attempt.get("turn").is_some());
+        assert!(attempt.get("step").is_some());
         assert!(attempt.get("number").is_some());
         assert!(attempt.get("schema_mode").is_some());
     }
 
     drop(connection);
-    let resumed = agent(&workspace, ScriptedModel::new(Vec::new()));
+    let resumed = agent(&workspace, ScriptedModel::from_messages(Vec::new()));
     let mut resumed = Interpreter::new(resumed, StepBudget::Unlimited)
         .with_session_store(&store)
         .unwrap();
@@ -1588,7 +1471,7 @@ fn sqlite_session_store_links_exact_provider_outputs_and_response_documents() {
     );
     drop(connection);
 
-    let resumed = agent(&workspace, ScriptedModel::new(Vec::new()));
+    let resumed = agent(&workspace, ScriptedModel::from_messages(Vec::new()));
     Interpreter::new(resumed, StepBudget::Unlimited)
         .with_session_store(&store)
         .unwrap();
@@ -1607,7 +1490,7 @@ fn automatic_context_transform_is_linked_before_its_request_and_survives_rebuild
     };
     let initial = agent_with_prompt_transform(
         &workspace,
-        ScriptedModel::new(vec![
+        ScriptedModel::from_messages(vec![
             AssistantMessage::text("x".repeat(40_000)),
             AssistantMessage::text("second answer"),
         ]),
@@ -1618,7 +1501,7 @@ fn automatic_context_transform_is_linked_before_its_request_and_survives_rebuild
         Interpreter::with_session_factory(initial, StepBudget::Unlimited, move || {
             Ok(agent_with_prompt_transform(
                 &path,
-                ScriptedModel::new(Vec::new()),
+                ScriptedModel::from_messages(Vec::new()),
                 transform,
             ))
         })
@@ -1650,7 +1533,7 @@ fn automatic_context_transform_is_linked_before_its_request_and_survives_rebuild
             &mut |event| output.push(event),
         )
         .unwrap();
-    let [ReplOutput::Inspection(InterpreterInspection::Request(request))] = output.as_slice()
+    let [InterpreterEvent::Inspection(InterpreterInspection::Request(request))] = output.as_slice()
     else {
         panic!("the transformed request should load from its transcript turn");
     };
@@ -1749,8 +1632,11 @@ fn automatic_context_transform_is_linked_before_its_request_and_survives_rebuild
     assert_store_command(&workspace, &store, "rebuild");
     assert_store_command(&workspace, &store, "verify");
 
-    let resumed =
-        agent_with_prompt_transform(&workspace, ScriptedModel::new(Vec::new()), transform);
+    let resumed = agent_with_prompt_transform(
+        &workspace,
+        ScriptedModel::from_messages(Vec::new()),
+        transform,
+    );
     let resumed = Interpreter::new(resumed, StepBudget::Unlimited)
         .with_session_store(&store)
         .unwrap();
@@ -1765,7 +1651,7 @@ fn sqlite_session_store_records_attempt_failure_derivations() {
     let workspace = root.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
     let store = root.path().join("state/sessions.sqlite");
-    let initial = agent(&workspace, ScriptedModel::new(Vec::new()));
+    let initial = agent(&workspace, ScriptedModel::from_messages(Vec::new()));
     let mut backend = Interpreter::new(initial, StepBudget::Unlimited)
         .with_session_store(&store)
         .unwrap();
@@ -1869,7 +1755,7 @@ fn sqlite_session_store_rejects_the_previous_format() {
     let workspace = root.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
     let store = root.path().join("state/sessions.sqlite");
-    let initial = agent(&workspace, ScriptedModel::new(Vec::new()));
+    let initial = agent(&workspace, ScriptedModel::from_messages(Vec::new()));
     let backend = Interpreter::new(initial, StepBudget::Unlimited)
         .with_session_store(&store)
         .unwrap();
@@ -1884,7 +1770,7 @@ fn sqlite_session_store_rejects_the_previous_format() {
         .unwrap();
     drop(connection);
 
-    let next = agent(&workspace, ScriptedModel::new(Vec::new()));
+    let next = agent(&workspace, ScriptedModel::from_messages(Vec::new()));
     let error = Interpreter::new(next, StepBudget::Unlimited)
         .with_session_store(&store)
         .err()
@@ -1892,7 +1778,7 @@ fn sqlite_session_store_rejects_the_previous_format() {
     assert!(
         error
             .to_string()
-            .contains("unsupported SQLite session-store version 4; expected 6")
+            .contains("unsupported SQLite session-store version 4; expected 7")
     );
 }
 
@@ -1904,7 +1790,7 @@ fn sqlite_session_store_records_exact_action_provenance() {
     let store = root.path().join("state/sessions.sqlite");
     let initial = agent(
         &workspace,
-        ScriptedModel::new(vec![
+        ScriptedModel::from_messages(vec![
             AssistantMessage::new(
                 "",
                 vec![ToolCall::new(
@@ -2029,7 +1915,7 @@ fn stale_session_writer_cannot_advance_a_branch() {
     let store = root.path().join("state/sessions.sqlite");
     let first = agent(
         &workspace,
-        ScriptedModel::new(vec![AssistantMessage::text("first")]),
+        ScriptedModel::from_messages(vec![AssistantMessage::text("first")]),
     );
     let (second_model, second_requests) =
         ScriptedModel::capturing(vec![AssistantMessage::text("second")]);
@@ -2078,14 +1964,14 @@ fn distinct_session_writers_reserve_independent_event_ids_before_dispatch() {
     let store = root.path().join("state/sessions.sqlite");
     let first = agent(
         &workspace,
-        ScriptedModel::new(vec![
+        ScriptedModel::from_messages(vec![
             AssistantMessage::text("first"),
             AssistantMessage::text("first again"),
         ]),
     );
     let second = agent(
         &workspace,
-        ScriptedModel::new(vec![AssistantMessage::text("second")]),
+        ScriptedModel::from_messages(vec![AssistantMessage::text("second")]),
     );
     let mut first = Interpreter::new(first, StepBudget::Unlimited).with_fresh_session_store(&store);
     let mut second =
@@ -2124,7 +2010,7 @@ fn session_store_rejects_corrupt_reachable_objects() {
     let store = root.path().join("state/sessions.sqlite");
     let initial = agent(
         &workspace,
-        ScriptedModel::new(vec![AssistantMessage::text("first")]),
+        ScriptedModel::from_messages(vec![AssistantMessage::text("first")]),
     );
     let mut backend = Interpreter::new(initial, StepBudget::Unlimited)
         .with_session_store(&store)
@@ -2150,7 +2036,7 @@ fn session_store_rejects_corrupt_reachable_objects() {
         .unwrap();
     drop(connection);
 
-    let resumed = agent(&workspace, ScriptedModel::new(Vec::new()));
+    let resumed = agent(&workspace, ScriptedModel::from_messages(Vec::new()));
     let error = Interpreter::new(resumed, StepBudget::Unlimited)
         .with_session_store(&store)
         .err()
@@ -2164,7 +2050,7 @@ fn session_store_replays_manual_action_journal_events() {
     let store = root.path().join("state/session-events.sqlite");
     let initial = agent(
         root.path(),
-        ScriptedModel::new(vec![
+        ScriptedModel::from_messages(vec![
             AssistantMessage::text("first"),
             AssistantMessage::text("second"),
         ]),
@@ -2180,9 +2066,7 @@ fn session_store_replays_manual_action_journal_events() {
         .unwrap();
     backend
         .submit(
-            InterpreterRequest::Shell(UserShellCommand::Captured(
-                "printf 'manual result'".to_owned(),
-            )),
+            InterpreterRequest::Shell(ShellInput::Captured("printf 'manual result'".to_owned())),
             &mut |_event| {},
         )
         .unwrap();
@@ -2190,7 +2074,7 @@ fn session_store_replays_manual_action_journal_events() {
 
     let resumed = agent(
         root.path(),
-        ScriptedModel::new(vec![AssistantMessage::text("continued")]),
+        ScriptedModel::from_messages(vec![AssistantMessage::text("continued")]),
     );
     let mut backend = Interpreter::new(resumed, StepBudget::Unlimited)
         .with_session_store(&store)
@@ -2515,7 +2399,7 @@ fn unlimited_step_budget_can_exceed_the_former_default() {
         ));
     }
     messages.push(AssistantMessage::text("Finished."));
-    let mut backend = backend(&root, ScriptedModel::new(messages));
+    let mut backend = backend(&root, ScriptedModel::from_messages(messages));
     let mut output = Vec::new();
 
     backend
@@ -2525,13 +2409,13 @@ fn unlimited_step_budget_can_exceed_the_former_default() {
         )
         .unwrap();
 
-    assert!(output.contains(&ReplOutput::AssistantText("Finished.".to_owned())));
+    assert!(output.contains(&InterpreterEvent::AssistantText("Finished.".to_owned())));
 }
 
 #[test]
 fn step_limit_returns_to_a_state_that_accepts_another_prompt() {
     let root = TempDir::new().unwrap();
-    let model = ScriptedModel::new(vec![
+    let model = ScriptedModel::from_messages(vec![
         AssistantMessage::new(
             "",
             vec![ToolCall::new(
@@ -2542,8 +2426,8 @@ fn step_limit_returns_to_a_state_that_accepts_another_prompt() {
         ),
         AssistantMessage::text("Recovered."),
     ]);
-    let harness = Harness::builtin().unwrap();
-    let session = harness.session(root.path(), None).unwrap();
+    let harness = builtin_harness();
+    let session = harness.session(root.path(), SessionOptions::new()).unwrap();
     let agent = session.into_interactive_agent(model);
     let mut backend = Interpreter::new(agent, StepBudget::Limited(NonZeroUsize::new(1).unwrap()));
 
@@ -2565,6 +2449,6 @@ fn step_limit_returns_to_a_state_that_accepts_another_prompt() {
 
     assert_eq!(
         durable_output(&output),
-        vec![ReplOutput::AssistantText("Recovered.".to_owned())]
+        vec![InterpreterEvent::AssistantText("Recovered.".to_owned())]
     );
 }

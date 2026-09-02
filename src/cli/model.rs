@@ -1,6 +1,26 @@
-use super::*;
+//! Selects and configures the provider model behind one interactive agent.
 
+use std::env;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
+
+use clap::{Args, ValueEnum};
+
+use crate::capability::CancellationToken;
+use crate::provider::codex::{ChatGptCodexConfig, ChatGptCodexModel};
+use crate::provider::model::openai::{OpenAiChatCompletionsConfig, OpenAiChatCompletionsModel};
+use crate::provider::model::{
+    BearerToken, ConversationModel, ModelError, ModelEventSink, ModelOutput, ModelRequest,
+    ModelRequestMode, Prompt, ReasoningEffort,
+};
+use crate::runtime::agent::CodingAgent;
+use crate::runtime::context::PromptTransform;
+use crate::runtime::harness::HarnessSession;
+use crate::surface::compiler::{
+    BaselineSchemaCompiler, DynamicSchemaCompiler, SchemaConstraintMode, StaticSchemaCompiler,
+};
+
+use super::{CliError, usage_error};
 
 #[derive(Debug, Args)]
 pub(super) struct ModelArgs {
@@ -101,12 +121,12 @@ impl ConversationModel for CliModel {
         }
     }
 
-    fn generate<'a>(
-        &'a mut self,
-        request: &'a ModelRequest,
-        events: &'a mut dyn ModelEventSink,
+    fn generate(
+        &mut self,
+        request: &ModelRequest,
+        events: &mut dyn ModelEventSink,
         cancellation: CancellationToken,
-    ) -> ModelGeneration<'a> {
+    ) -> Result<ModelOutput, ModelError> {
         match self {
             Self::Codex(model) => model.generate(request, events, cancellation),
             Self::OpenAi(model) => model.generate(request, events, cancellation),
@@ -122,7 +142,7 @@ pub(super) struct AgentLaunch {
     prompt_transform: Option<PromptTransform>,
 }
 
-pub(super) type CliAgent = CodingAgent<CliModel, SessionEnvironment>;
+pub(super) type CliAgent = CodingAgent<CliModel>;
 
 impl ModelArgs {
     pub(super) fn resolve(self) -> Result<AgentLaunch, CliError> {
@@ -147,11 +167,9 @@ impl ModelArgs {
         let config = match provider {
             ModelProvider::Codex => {
                 if bearer_token_env.is_some() {
-                    return Err(CliError::Usage {
-                        message: String::from(
-                            "--bearer-token-env is only valid with --provider openai",
-                        ),
-                    });
+                    return Err(usage_error(
+                        "--bearer-token-env is only valid with --provider openai",
+                    ));
                 }
                 let mut config =
                     ChatGptCodexConfig::subscription(base_url.as_deref(), model.as_deref())?;
@@ -162,16 +180,14 @@ impl ModelArgs {
             }
             ModelProvider::OpenAi => {
                 let Some(base_url) = base_url else {
-                    return Err(CliError::Usage {
-                        message: "--base-url or ANSI_BASE_URL is required for --provider openai"
-                            .to_owned(),
-                    });
+                    return Err(usage_error(
+                        "--base-url or ANSI_BASE_URL is required for --provider openai",
+                    ));
                 };
                 let Some(model) = model else {
-                    return Err(CliError::Usage {
-                        message: "--model or ANSI_MODEL is required for --provider openai"
-                            .to_owned(),
-                    });
+                    return Err(usage_error(
+                        "--model or ANSI_MODEL is required for --provider openai",
+                    ));
                 };
                 let mut config = OpenAiChatCompletionsConfig::new(base_url, model)?;
                 if let Some(effort) = reasoning_effort {
@@ -251,10 +267,12 @@ impl AgentLaunch {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use tempfile::TempDir;
+
+    use super::{ModelArgs, PromptTransform};
+    use crate::runtime::harness::{Harness, SessionOptions};
     use crate::surface::profile::ModelProfile;
     use crate::world::filesystem::FilesystemProvider;
-    use tempfile::TempDir;
 
     #[test]
     fn absent_cli_transform_preserves_the_harness_transform() {
@@ -268,7 +286,9 @@ mod tests {
             .build()
             .unwrap();
         let workspace = TempDir::new().unwrap();
-        let session = harness.session(workspace.path(), None).unwrap();
+        let session = harness
+            .session(workspace.path(), SessionOptions::new())
+            .unwrap();
         let launch = ModelArgs {
             provider: None,
             base_url: None,

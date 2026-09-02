@@ -13,7 +13,11 @@ use crate::semantic::refs::{FileRef, Revision, WorkspaceRevision};
 pub struct ObservedFile {
     /// Stable opaque reference assigned by the world.
     pub file: FileRef,
-    /// Display path used only for context and diagnostics.
+    /// Authoritative workspace-relative label the model uses to name this file.
+    ///
+    /// Surfaces resolve model-supplied paths back to `file` through this
+    /// value and render it in schemas, results, and rejections, so it must be
+    /// the exact relative path the world accepts for the file.
     pub path: PathBuf,
     /// Current content revision.
     pub revision: Revision,
@@ -145,17 +149,6 @@ pub enum CommandTermination {
     TimedOut,
 }
 
-/// Revalidation failure for an action compiled against old state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StaleAction {
-    /// Rejected semantic action.
-    pub action: Action,
-    /// Revision embedded in the action, when applicable.
-    pub expected_revision: Option<Revision>,
-    /// Revision found by the executor, when applicable.
-    pub actual_revision: Option<Revision>,
-}
-
 /// Stable model-independent reason an otherwise well-formed action was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -231,8 +224,6 @@ pub enum Observation {
     EditApplied(EditApplied),
     /// Reports a general process result.
     CommandFinished(CommandFinished),
-    /// Reports executor revalidation against newer state.
-    StaleAction(StaleAction),
     /// Reports a recoverable semantic action rejection.
     ActionRejected(ActionRejected),
 }

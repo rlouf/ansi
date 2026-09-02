@@ -1,3 +1,5 @@
+//! Parses the command line and dispatches to one runner.
+
 use std::env;
 use std::io::{self, Write as _};
 use std::process::ExitCode;
@@ -7,10 +9,14 @@ use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches};
 use clap_complete::Shell;
 
-use super::{
-    Cli, CliError, CliSessionArgs, Command, Harness, is_human_stdout, run_session, run_sessions,
-    run_skills, run_store, usage_error,
-};
+use crate::runtime::harness::Harness;
+
+use super::args::{Cli, Command};
+use super::repl::{CliSessionArgs, run_session};
+use super::sessions::run_sessions;
+use super::skills::run_skills;
+use super::store::run_store;
+use super::{CliError, is_human_stdout, usage_error};
 
 /// Runs the standard coding-agent command-line interface.
 ///
@@ -163,10 +169,9 @@ fn execute(cli: Cli, harness: Harness, explicit_run_options: bool) -> Result<u8,
         Some(Command::Completions(args)) => {
             reject_run_options(&session, explicit_run_options)?;
             if shared.workspace.is_some() || shared.session_store.is_some() {
-                return Err(CliError::Usage {
-                    message: "completions does not accept workspace or session-store selection"
-                        .to_owned(),
-                });
+                return Err(usage_error(
+                    "completions does not accept workspace or session-store selection",
+                ));
             }
             let mut command = Cli::command();
             let mut completion = Vec::new();
@@ -188,18 +193,18 @@ fn execute(cli: Cli, harness: Harness, explicit_run_options: bool) -> Result<u8,
         Some(Command::Skills(args)) => {
             reject_run_options(&session, explicit_run_options)?;
             if shared.session_store.is_some() {
-                return Err(CliError::Usage {
-                    message: "skills commands do not accept session-store selection".to_owned(),
-                });
+                return Err(usage_error(
+                    "skills commands do not accept session-store selection",
+                ));
             }
             run_skills(args, shared.workspace)
         }
         Some(Command::Store(args)) => {
             reject_run_options(&session, explicit_run_options)?;
             if shared.workspace.is_some() {
-                return Err(CliError::Usage {
-                    message: "store commands do not accept workspace selection".to_owned(),
-                });
+                return Err(usage_error(
+                    "store commands do not accept workspace selection",
+                ));
             }
             run_store(args, shared.session_store)
         }

@@ -1,24 +1,36 @@
-//! Renders semantic actions, observations, commands, and context previews.
+//! Turns semantic actions and observations into durable recorded output.
+//!
+//! The wording of every line lives with the renderers; this module only
+//! decides which observation becomes which [`RecordedOutput`] and when.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::provider::model::ConversationModel;
-use crate::runtime::agent::{AgentEnvironment, CodingAgent};
-use crate::runtime::session::SessionEvent;
+use crate::runtime::agent::CodingAgent;
+use crate::runtime::journal::SessionEvent;
 use crate::semantic::action::{Action, WriteTarget};
 use crate::semantic::observation::{CommandFinished, CommandTermination, Observation};
 use crate::semantic::refs::FileRef;
-
-use crate::session::output::{CommandOutcome, CommandResult, RecordedOutput};
-use crate::session::transcript::TranscriptEntry;
+use crate::transcript::output::{ActionSummary, CommandOutcome, CommandResult, RecordedOutput};
 
 pub(super) type FilePaths = BTreeMap<FileRef, PathBuf>;
 
-pub(super) fn known_paths<M, T>(agent: &CodingAgent<M, T>) -> FilePaths
+/// Says how one observation reaches the transcript.
+pub(super) enum ObservationOutput {
+    /// The action was refused; the running activity fails with this message.
+    Rejected(String),
+    /// A file changed; it renders after the step, once every path is known.
+    Deferred,
+    /// The observation renders immediately.
+    Recorded(RecordedOutput),
+    /// The observation only feeds agent knowledge.
+    Silent,
+}
+
+pub(super) fn known_paths<M>(agent: &CodingAgent<M>) -> FilePaths
 where
     M: ConversationModel,
-    T: AgentEnvironment,
 {
     let mut paths = BTreeMap::new();
     for known in agent.knowledge().files().values() {
@@ -34,39 +46,52 @@ pub(super) fn display_file(file: FileRef, paths: &FilePaths) -> String {
     path.display().to_string()
 }
 
-pub(super) fn render_action(action: &Action, paths: &FilePaths) -> Option<RecordedOutput> {
-    match action {
-        Action::Bash(action) => Some(RecordedOutput::ShellCommand(action.command.clone())),
-        Action::Read(action) => Some(RecordedOutput::Status(format!(
-            "reading {}",
-            display_file(action.file, paths)
-        ))),
-        Action::Write(action) => {
-            let path = match &action.target {
+pub(super) fn render_action(action: &Action, paths: &FilePaths) -> RecordedOutput {
+    let summary = match action {
+        Action::Bash(action) => return RecordedOutput::ShellCommand(action.command.clone()),
+        Action::Read(action) => ActionSummary::Read {
+            path: display_file(action.file, paths),
+        },
+        Action::Write(action) => ActionSummary::Write {
+            path: match &action.target {
                 WriteTarget::Create { path } => path.display().to_string(),
                 WriteTarget::Overwrite {
                     file,
                     base_revision: _base_revision,
                 } => display_file(*file, paths),
-            };
-            Some(RecordedOutput::Status(format!("writing {path}")))
+            },
+        },
+        Action::Edit(action) => ActionSummary::Edit {
+            path: display_file(action.file, paths),
+        },
+        Action::Glob(action) => ActionSummary::Glob {
+            pattern: action.pattern.clone(),
+        },
+        Action::Search(action) => ActionSummary::Search {
+            pattern: action.pattern.clone(),
+        },
+    };
+    RecordedOutput::ActionStarted(summary)
+}
+
+pub(super) fn observe(observation: &Observation) -> ObservationOutput {
+    match observation {
+        Observation::FileWritten(_) | Observation::EditApplied(_) => ObservationOutput::Deferred,
+        Observation::CommandFinished(command) => ObservationOutput::Recorded(
+            RecordedOutput::CommandResult(compact_command_result(command)),
+        ),
+        Observation::ActionRejected(rejected) => {
+            ObservationOutput::Rejected(rejected.message.clone())
         }
-        Action::Edit(action) => Some(RecordedOutput::Status(format!(
-            "editing {}",
-            display_file(action.file, paths)
-        ))),
-        Action::Glob(action) => Some(RecordedOutput::Status(format!(
-            "finding files matching {}",
-            action.pattern
-        ))),
-        Action::Search(action) => Some(RecordedOutput::Status(format!(
-            "searching for {}",
-            action.pattern
-        ))),
+        Observation::WorkspaceObserved(_)
+        | Observation::FileRead(_)
+        | Observation::FilesFound(_)
+        | Observation::SearchCompleted(_) => ObservationOutput::Silent,
     }
 }
 
-pub(super) fn render_observation(
+/// Renders a file change deferred by [`observe`] now that every path is known.
+pub(super) fn deferred_output(
     observation: &Observation,
     paths: &FilePaths,
 ) -> Option<RecordedOutput> {
@@ -75,24 +100,39 @@ pub(super) fn render_observation(
         Observation::EditApplied(edit) => Some(RecordedOutput::FileEdited(PathBuf::from(
             display_file(edit.file, paths),
         ))),
-        Observation::CommandFinished(command) => Some(RecordedOutput::CommandResult(
-            compact_command_result(command),
-        )),
-        Observation::ActionRejected(rejected) => {
-            Some(RecordedOutput::Error(rejected.message.clone()))
-        }
-        Observation::StaleAction(stale) => Some(RecordedOutput::Error(format!(
-            "action is stale: expected {:?}, found {:?}",
-            stale.expected_revision, stale.actual_revision
-        ))),
-        Observation::WorkspaceObserved(_workspace) => None,
-        Observation::FileRead(_read) => None,
-        Observation::FilesFound(_found) => None,
-        Observation::SearchCompleted(_search) => None,
+        Observation::CommandFinished(_)
+        | Observation::ActionRejected(_)
+        | Observation::WorkspaceObserved(_)
+        | Observation::FileRead(_)
+        | Observation::FilesFound(_)
+        | Observation::SearchCompleted(_) => None,
     }
 }
 
-pub(crate) fn compact_command_result(command: &CommandFinished) -> CommandResult {
+/// Condenses one finished command into the compact result shown in transcripts.
+///
+/// Successful commands keep at most their last meaningful line; failures keep
+/// the trailing lines of whichever stream explains them.
+///
+/// # Examples
+///
+/// ```
+/// use ansi::interpreter::{CommandFinished, CommandOutcome, compact_command_result};
+/// use ansi::semantic::observation::CommandTermination;
+///
+/// let command = CommandFinished {
+///     command: "true".into(),
+///     termination: CommandTermination::Exited { code: 0 },
+///     stdout: String::new(),
+///     stderr: String::new(),
+///     stdout_truncated: false,
+///     stderr_truncated: false,
+///     duration_millis: 3,
+/// };
+/// assert_eq!(compact_command_result(&command).outcome, CommandOutcome::Succeeded);
+/// ```
+#[must_use]
+pub fn compact_command_result(command: &CommandFinished) -> CommandResult {
     let (outcome, exit_code) = match command.termination {
         CommandTermination::Exited { code: 0 } => (CommandOutcome::Succeeded, Some(0)),
         CommandTermination::Exited { code } => (CommandOutcome::Failed, Some(code)),
@@ -138,7 +178,7 @@ pub(crate) fn compact_command_result(command: &CommandFinished) -> CommandResult
     }
 }
 
-pub(super) fn command_output_lines(output: &str) -> Vec<String> {
+fn command_output_lines(output: &str) -> Vec<String> {
     let mut lines = Vec::new();
     for line in output.lines() {
         lines.push(line.to_owned());
@@ -146,7 +186,7 @@ pub(super) fn command_output_lines(output: &str) -> Vec<String> {
     lines
 }
 
-pub(super) fn has_meaningful_line(lines: &[String]) -> bool {
+fn has_meaningful_line(lines: &[String]) -> bool {
     for line in lines {
         if !line.trim().is_empty() {
             return true;
@@ -155,7 +195,7 @@ pub(super) fn has_meaningful_line(lines: &[String]) -> bool {
     false
 }
 
-pub(super) fn last_meaningful_line(lines: &[String]) -> Option<String> {
+fn last_meaningful_line(lines: &[String]) -> Option<String> {
     for line in lines.iter().rev() {
         if !line.trim().is_empty() {
             return Some(line.clone());
@@ -164,7 +204,7 @@ pub(super) fn last_meaningful_line(lines: &[String]) -> Option<String> {
     None
 }
 
-pub(super) fn trailing_meaningful_lines(lines: &[String], limit: usize) -> Vec<String> {
+fn trailing_meaningful_lines(lines: &[String], limit: usize) -> Vec<String> {
     let mut excerpt = Vec::new();
     for line in lines.iter().rev() {
         if line.trim().is_empty() {
@@ -177,10 +217,6 @@ pub(super) fn trailing_meaningful_lines(lines: &[String], limit: usize) -> Vec<S
     }
     excerpt.reverse();
     excerpt
-}
-
-pub(crate) fn session_command_observations(entry: &TranscriptEntry) -> Vec<&CommandFinished> {
-    command_observations(&entry.agent_events)
 }
 
 pub(super) fn command_observations(events: &[SessionEvent]) -> Vec<&CommandFinished> {

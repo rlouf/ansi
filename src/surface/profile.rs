@@ -2,11 +2,9 @@
 
 use std::path::Path;
 
-use clap::ValueEnum;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::capability::CapabilityId;
-use crate::capability::builtin::{FS_EDIT, FS_GLOB, FS_READ, FS_SEARCH, FS_WRITE, PROCESS_BASH};
+use crate::capability::ToolId;
 use crate::capability::parallel::{WEB_FETCH, WEB_SEARCH, fetch_contract, search_contract};
 use crate::provider::model::ModelToolDefinition;
 use crate::surface::builtin::{claude_definitions, pi_definitions};
@@ -15,6 +13,7 @@ use crate::surface::presentation::{
     ToolPresentation,
 };
 use crate::surface::shell::{ShellCommandAction, ShellCommandCodec};
+use crate::world::contracts::{FS_EDIT, FS_GLOB, FS_READ, FS_SEARCH, FS_WRITE, PROCESS_BASH};
 
 /// Identifies a model-facing profile independently of provider model names.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -155,30 +154,6 @@ impl Default for ModelProfile {
     }
 }
 
-/// Identifies one packaged model-facing profile.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
-pub enum BuiltinModelProfile {
-    /// Pi's minimal default surface.
-    #[default]
-    Pi,
-    /// The core local Claude Code surface.
-    ClaudeCode,
-    /// Constrained `cat`/`rg` commands with structured mutations and Bash.
-    ShellCommand,
-}
-
-impl BuiltinModelProfile {
-    /// Resolves this packaged selection into a complete authored profile.
-    #[must_use]
-    pub fn resolve(self) -> ModelProfile {
-        match self {
-            Self::Pi => ModelProfile::pi(),
-            Self::ClaudeCode => ModelProfile::claude_code(),
-            Self::ShellCommand => ModelProfile::shell_command(),
-        }
-    }
-}
-
 /// Packaged Pi-compatible presentation bindings.
 pub mod pi {
     use super::*;
@@ -256,7 +231,7 @@ pub mod shell {
     /// Presents canonical reads as strict `cat PATH` assistant text.
     pub fn cat_read() -> impl ToolPresentation {
         CommandTool::new(
-            CapabilityId::new(FS_READ),
+            ToolId::new(FS_READ),
             CommandTrigger::new("cat"),
             "shell_command",
             CatCodec,
@@ -266,7 +241,7 @@ pub mod shell {
     /// Presents canonical searches as strict `rg QUERY` assistant text.
     pub fn rg_search() -> impl ToolPresentation {
         CommandTool::new(
-            CapabilityId::new(FS_SEARCH),
+            ToolId::new(FS_SEARCH),
             CommandTrigger::new("rg"),
             "shell_command",
             RgCodec,
@@ -281,7 +256,7 @@ pub mod web {
     /// Presents canonical web search as `search_web`.
     pub fn search() -> StructuredTool {
         StructuredTool::new(
-            CapabilityId::new(WEB_SEARCH),
+            ToolId::new(WEB_SEARCH),
             ModelToolDefinition::new(
                 "search_web",
                 "Search the web for current or factual information. Provide one to five concise keyword queries and a self-contained objective when context would improve relevance.",
@@ -293,7 +268,7 @@ pub mod web {
     /// Presents canonical URL extraction as `fetch_url`.
     pub fn fetch() -> StructuredTool {
         StructuredTool::new(
-            CapabilityId::new(WEB_FETCH),
+            ToolId::new(WEB_FETCH),
             ModelToolDefinition::new(
                 "fetch_url",
                 "Fetch relevant content from up to twenty public URLs. Use an objective for focused excerpts and request full_content only when the complete page is needed.",
@@ -312,7 +287,7 @@ fn definition(definitions: &[ModelToolDefinition], name: &str) -> ModelToolDefin
 }
 
 fn identity(target: &str, definition: ModelToolDefinition) -> StructuredTool {
-    StructuredTool::new(CapabilityId::new(target), definition)
+    StructuredTool::new(ToolId::new(target), definition)
 }
 
 fn mapped(
@@ -321,8 +296,7 @@ fn mapped(
     name: &str,
     decoder: fn(serde_json::Value) -> Result<serde_json::Value, PresentationError>,
 ) -> StructuredTool {
-    StructuredTool::new(CapabilityId::new(target), definition(definitions, name))
-        .decode_with(decoder)
+    StructuredTool::new(ToolId::new(target), definition(definitions, name)).decode_with(decoder)
 }
 
 fn decode<T: DeserializeOwned>(

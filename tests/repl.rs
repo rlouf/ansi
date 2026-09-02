@@ -1,11 +1,13 @@
+use ansi::interpreter::ActionSummary;
 use std::path::PathBuf;
 
 use ansi::interpreter::InterpreterCommand;
 use ansi::runtime::agent::UserShellInvocation;
 use ansi::ui::line::{
-    ActivityKind, CommandOutcome, CommandResult, InterruptContext, MagicCommand, MagicCommandName,
-    OutputStyle, ReplActivity, ReplEvent, ReplInput, ReplOutput, ReplRenderer, UserShellCommand,
-    interrupt_event, magic_command_completions, magic_command_help, parse_event, parse_input,
+    ActivityKind, CommandOutcome, CommandResult, InterpreterActivity, InterpreterEvent,
+    InterruptContext, MagicCommand, MagicCommandName, OutputStyle, ReplEvent, ReplInput,
+    ReplRenderer, ShellInput, interrupt_event, magic_command_completions, magic_command_help,
+    parse_event, parse_input,
 };
 use unicode_width::UnicodeWidthStr as _;
 
@@ -17,19 +19,19 @@ fn parses_text_shell_and_magic_commands() {
     );
     assert_eq!(
         parse_input("!cargo test parser").unwrap(),
-        Some(ReplInput::Shell(UserShellCommand::Inherited(
+        Some(ReplInput::Shell(ShellInput::Inherited(
             UserShellInvocation::Command("cargo test parser".into())
         )))
     );
     assert_eq!(
         parse_input("!!cargo test parser").unwrap(),
-        Some(ReplInput::Shell(UserShellCommand::Captured(
+        Some(ReplInput::Shell(ShellInput::Captured(
             "cargo test parser".into()
         )))
     );
     assert_eq!(
         parse_input("!").unwrap(),
-        Some(ReplInput::Shell(UserShellCommand::Inherited(
+        Some(ReplInput::Shell(ShellInput::Inherited(
             UserShellInvocation::Interactive
         )))
     );
@@ -215,17 +217,13 @@ fn ctrl_c_intent_depends_on_runtime_activity() {
 fn indents_multiline_output_beneath_the_turn() {
     let mut renderer = ReplRenderer::new(Vec::new(), 12, OutputStyle::Plain);
     renderer
-        .render(&ReplOutput::AssistantText("first\nsecond\n\nlast".into()))
-        .unwrap();
-    renderer
-        .render(&ReplOutput::CommandOutput("line one\nline two".into()))
+        .render(&InterpreterEvent::AssistantText(
+            "first\nsecond\n\nlast".into(),
+        ))
         .unwrap();
 
     let output = String::from_utf8(renderer.into_inner().unwrap()).unwrap();
-    assert_eq!(
-        output,
-        "\n   first\n   second\n   \n   last\n\n     line one\n     line two\n"
-    );
+    assert_eq!(output, "\n   first\n   second\n   \n   last\n");
 }
 
 #[test]
@@ -233,7 +231,7 @@ fn streamed_text_keeps_one_continuous_indentation_state() {
     let mut renderer = ReplRenderer::new(Vec::new(), 12, OutputStyle::Plain);
     for delta in ["Fixed ", "empty alternatives", "\nand added ", "a test."] {
         renderer
-            .render(&ReplOutput::AssistantDelta(delta.into()))
+            .render(&InterpreterEvent::AssistantDelta(delta.into()))
             .unwrap();
     }
 
@@ -256,12 +254,18 @@ fn detailed_shell_commands_start_separate_trace_groups() {
         excerpt: Vec::new(),
     };
     let events = [
-        ReplOutput::Status(String::from("reading src/parser.rs")),
-        ReplOutput::Status(String::from("searching for parse_error")),
-        ReplOutput::ShellCommand(String::from("cargo test parser")),
-        ReplOutput::CommandResult(result),
-        ReplOutput::Status(String::from("editing src/parser.rs")),
-        ReplOutput::ShellCommand(String::from("cargo fmt --check")),
+        InterpreterEvent::ActionStarted(ActionSummary::Read {
+            path: String::from("src/parser.rs"),
+        }),
+        InterpreterEvent::ActionStarted(ActionSummary::Search {
+            pattern: String::from("parse_error"),
+        }),
+        InterpreterEvent::ShellCommand(String::from("cargo test parser")),
+        InterpreterEvent::CommandResult(result),
+        InterpreterEvent::ActionStarted(ActionSummary::Edit {
+            path: String::from("src/parser.rs"),
+        }),
+        InterpreterEvent::ShellCommand(String::from("cargo fmt --check")),
     ];
     for event in &events {
         renderer.render(event).unwrap();
@@ -287,8 +291,8 @@ fn detailed_shell_commands_start_separate_trace_groups() {
 #[test]
 fn plain_mode_has_no_ansi_and_tty_mode_styles_tool_activity() {
     let events = [
-        ReplOutput::ShellCommand("cargo test".into()),
-        ReplOutput::Error("failed".into()),
+        InterpreterEvent::ShellCommand("cargo test".into()),
+        InterpreterEvent::Error("failed".into()),
     ];
 
     let mut plain = ReplRenderer::new(Vec::new(), 7, OutputStyle::Plain);
@@ -316,7 +320,7 @@ fn long_shell_commands_fit_the_rendering_width() {
     );
     let mut renderer = ReplRenderer::new(Vec::new(), 12, OutputStyle::Plain);
     renderer
-        .render(&ReplOutput::ShellCommand(command.clone()))
+        .render(&InterpreterEvent::ShellCommand(command.clone()))
         .unwrap();
 
     let output = String::from_utf8(renderer.into_inner().unwrap()).unwrap();
@@ -336,19 +340,19 @@ fn long_shell_commands_fit_the_rendering_width() {
 fn ansi_activity_updates_in_place_and_is_replaced_by_durable_output() {
     let mut renderer = ReplRenderer::new(Vec::new(), 12, OutputStyle::Ansi);
     renderer
-        .render(&ReplOutput::Activity(ReplActivity {
+        .render(&InterpreterEvent::Activity(InterpreterActivity {
             kind: ActivityKind::Thinking { attempt: 1 },
             elapsed_millis: 0,
         }))
         .unwrap();
     renderer
-        .render(&ReplOutput::Activity(ReplActivity {
+        .render(&InterpreterEvent::Activity(InterpreterActivity {
             kind: ActivityKind::Thinking { attempt: 1 },
             elapsed_millis: 1_200,
         }))
         .unwrap();
     renderer
-        .render(&ReplOutput::ShellCommand("cargo test".into()))
+        .render(&InterpreterEvent::ShellCommand("cargo test".into()))
         .unwrap();
 
     let output = String::from_utf8(renderer.into_inner().unwrap()).unwrap();
@@ -368,22 +372,22 @@ fn ansi_activity_updates_in_place_and_is_replaced_by_durable_output() {
 fn completed_activity_is_replaced_by_the_next_output() {
     let mut renderer = ReplRenderer::new(Vec::new(), 12, OutputStyle::Ansi);
     renderer
-        .render(&ReplOutput::ShellCommand("cargo test".into()))
+        .render(&InterpreterEvent::ShellCommand("cargo test".into()))
         .unwrap();
     renderer
-        .render(&ReplOutput::Activity(ReplActivity {
+        .render(&InterpreterEvent::Activity(InterpreterActivity {
             kind: ActivityKind::Thinking { attempt: 1 },
             elapsed_millis: 1_000,
         }))
         .unwrap();
     renderer
-        .render(&ReplOutput::ActivityFinished(ReplActivity {
+        .render(&InterpreterEvent::ActivityFinished(InterpreterActivity {
             kind: ActivityKind::Thinking { attempt: 1 },
             elapsed_millis: 2_100,
         }))
         .unwrap();
     renderer
-        .render(&ReplOutput::AssistantDelta("Done.".into()))
+        .render(&InterpreterEvent::AssistantDelta("Done.".into()))
         .unwrap();
 
     let output = String::from_utf8(renderer.into_inner().unwrap()).unwrap();
@@ -404,8 +408,8 @@ fn completed_activity_is_replaced_by_the_next_output() {
 fn example_transcript_snapshot() {
     let mut renderer = ReplRenderer::new(Vec::new(), 12, OutputStyle::Plain);
     let events = [
-        ReplOutput::ShellCommand("cargo test parser".into()),
-        ReplOutput::CommandResult(CommandResult {
+        InterpreterEvent::ShellCommand("cargo test parser".into()),
+        InterpreterEvent::CommandResult(CommandResult {
             outcome: CommandOutcome::Failed,
             exit_code: Some(101),
             duration_millis: 2_000,
@@ -413,10 +417,10 @@ fn example_transcript_snapshot() {
             capture_truncated: false,
             excerpt: vec![String::from("error: 2 tests failed")],
         }),
-        ReplOutput::FileEdited(PathBuf::from("src/parser.rs")),
-        ReplOutput::FileEdited(PathBuf::from("tests/parser.rs")),
-        ReplOutput::ShellCommand("cargo test parser".into()),
-        ReplOutput::CommandResult(CommandResult {
+        InterpreterEvent::FileEdited(PathBuf::from("src/parser.rs")),
+        InterpreterEvent::FileEdited(PathBuf::from("tests/parser.rs")),
+        InterpreterEvent::ShellCommand("cargo test parser".into()),
+        InterpreterEvent::CommandResult(CommandResult {
             outcome: CommandOutcome::Succeeded,
             exit_code: Some(0),
             duration_millis: 900,
@@ -424,8 +428,8 @@ fn example_transcript_snapshot() {
             capture_truncated: false,
             excerpt: vec![String::from("✓ 18 passed")],
         }),
-        ReplOutput::AssistantDelta("Fixed empty ".into()),
-        ReplOutput::AssistantDelta("alternatives and added the regression test.".into()),
+        InterpreterEvent::AssistantDelta("Fixed empty ".into()),
+        InterpreterEvent::AssistantDelta("alternatives and added the regression test.".into()),
     ];
     for event in &events {
         renderer.render(event).unwrap();

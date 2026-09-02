@@ -1,59 +1,44 @@
-use std::cell::Cell;
-use std::collections::VecDeque;
+mod common;
+
+use ansi::capability::CancellationToken;
+use common::{ScriptedModel, call, harness_agent, output};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 
-use ansi::Harness;
 use ansi::capability::{
-    Capability, CapabilityId, CapabilityOutcome, ProviderSetupError, SessionContext, ToolContract,
+    Capability, CapabilityOutcome, ProviderSetupError, SessionContext, ToolContract, ToolId,
 };
 use ansi::effect::{EffectEvent, EffectId, EffectOutcome, EffectTarget, RetryPolicy};
 use ansi::provider::conversation::{
-    AssistantMessage, Conversation, ConversationCursor, ConversationMessage, ToolCall,
-    ToolResultMessage, UserMessage,
+    AssistantMessage, Conversation, ConversationMessage, ToolResultMessage, UserMessage,
 };
+use ansi::provider::model::Prompt;
 use ansi::provider::model::{
-    CancellationToken, ConversationModel, ModelError, ModelEventSink, ModelGeneration, ModelOutput,
-    ModelRequest, ModelRequestMetadata, ModelRequestMode, ModelToolDefinition,
+    ConversationModel, ModelError, ModelEventSink, ModelOutput, ModelRequest, ModelRequestMode,
+    ModelToolDefinition,
 };
 use ansi::runtime::agent::{
-    AgentState, CodingAgent, CodingAgentError, CodingAgentEvent, CodingAgentEventSink,
-    CodingStepOutcome, PromptPreview, RecoveryConfig,
+    AgentState, CheckpointError, CodingAgent, CodingAgentError, CodingAgentEvent,
+    CodingAgentEventSink, CodingStepOutcome, PromptPreview, RecoveryConfig,
 };
-use ansi::runtime::context::{Prompt, PromptError, PromptTransform};
-use ansi::runtime::session::{RuntimeCheckpoint, SessionEvent};
+use ansi::runtime::context::{PromptError, PromptTransform};
+use ansi::runtime::journal::{RuntimeCheckpoint, SessionEvent};
 use ansi::runtime::trajectory::{ModelAttempt, ResponseProjection};
 use ansi::semantic::action::{Action, Bash, Read};
 use ansi::semantic::observation::{
-    CommandFinished, CommandTermination, Observation, WorkspaceObserved,
+    CommandFinished, CommandTermination, Observation, RejectionReason, WorkspaceObserved,
 };
 use ansi::semantic::refs::WorkspaceRevision;
 use ansi::surface::builtin::CLAUDE_TOOL_NAMES;
 use ansi::surface::presentation::StructuredTool;
 use ansi::surface::profile::{ModelProfile, claude, pi};
-use ansi::world::filesystem::{FilesystemProvider, FilesystemWorld};
+use ansi::world::filesystem::FilesystemProvider;
 use ansi::world::{WorkspaceRefresh, World, WorldError, WorldExecution, WorldProvider};
+use ansi::{Harness, SessionOptions};
 use ansi::{SchemaConstraintMode, StaticSchemaCompiler};
 use serde_json::json;
 use tempfile::TempDir;
-
-#[derive(Debug, Clone)]
-struct RequestRecord {
-    request: ModelRequest,
-    prompt: Prompt,
-    cursor: ConversationCursor,
-    tool_names: Vec<String>,
-    system_prompt: String,
-    last_result_is_error: Option<bool>,
-}
-
-#[derive(Debug)]
-struct ScriptedConversationModel {
-    outputs: VecDeque<Result<ModelOutput, ModelError>>,
-    requests: Vec<RequestRecord>,
-    preparation_count: Cell<usize>,
-}
 
 struct RejectingPreparationModel(ModelError);
 
@@ -154,11 +139,17 @@ impl World for TestWorld {
                     refresh: if truncated {
                         WorkspaceRefresh::NotRequired
                     } else {
-                        WorkspaceRefresh::Failed(WorldError::new("refresh unavailable"))
+                        WorkspaceRefresh::Failed(WorldError::new(
+                            RejectionReason::Io,
+                            "refresh unavailable",
+                        ))
                     },
                 })
             }
-            TestWorldOutcome::Fatal => Err(WorldError::new("primary outcome unavailable")),
+            TestWorldOutcome::Fatal => Err(WorldError::new(
+                RejectionReason::Io,
+                "primary outcome unavailable",
+            )),
         }
     }
 }
@@ -168,21 +159,23 @@ impl CodingAgentEventSink for RejectPreparedAttempt {
         self.events.push(event);
     }
 
-    fn checkpoint(&mut self, checkpoint: &RuntimeCheckpoint) -> Result<(), String> {
+    fn checkpoint(&mut self, checkpoint: &RuntimeCheckpoint) -> Result<(), CheckpointError> {
         let Some(SessionEvent::ModelAttemptPrepared(_attempt)) = checkpoint.events().last() else {
             return Ok(());
         };
-        Err("attempt checkpoint unavailable".to_owned())
+        Err(CheckpointError::Io(
+            "attempt checkpoint unavailable".to_owned(),
+        ))
     }
 }
 
 impl CodingAgentEventSink for RejectStartedEffect {
     fn emit(&mut self, _event: CodingAgentEvent) {}
 
-    fn checkpoint(&mut self, checkpoint: &RuntimeCheckpoint) -> Result<(), String> {
+    fn checkpoint(&mut self, checkpoint: &RuntimeCheckpoint) -> Result<(), CheckpointError> {
         for event in checkpoint.events() {
             if let SessionEvent::EffectRecorded(EffectEvent::Started { id: _id }) = event {
-                return Err("checkpoint unavailable".to_owned());
+                return Err(CheckpointError::Io("checkpoint unavailable".to_owned()));
             }
         }
         Ok(())
@@ -192,7 +185,7 @@ impl CodingAgentEventSink for RejectStartedEffect {
 impl CodingAgentEventSink for RejectTerminalEffect {
     fn emit(&mut self, _event: CodingAgentEvent) {}
 
-    fn checkpoint(&mut self, checkpoint: &RuntimeCheckpoint) -> Result<(), String> {
+    fn checkpoint(&mut self, checkpoint: &RuntimeCheckpoint) -> Result<(), CheckpointError> {
         for event in checkpoint.events() {
             let SessionEvent::EffectRecorded(effect) = event else {
                 continue;
@@ -215,7 +208,9 @@ impl CodingAgentEventSink for RejectTerminalEffect {
                 EffectEvent::Started { id: _id } => false,
             };
             if terminal {
-                return Err("terminal checkpoint unavailable".to_owned());
+                return Err(CheckpointError::Io(
+                    "terminal checkpoint unavailable".to_owned(),
+                ));
             }
         }
         self.durable = Some(checkpoint.clone());
@@ -250,7 +245,7 @@ impl CodingAgentEventSink for ModelCheckpointOrder {
         }
     }
 
-    fn checkpoint(&mut self, checkpoint: &RuntimeCheckpoint) -> Result<(), String> {
+    fn checkpoint(&mut self, checkpoint: &RuntimeCheckpoint) -> Result<(), CheckpointError> {
         let Some(event) = checkpoint.events().last() else {
             return Ok(());
         };
@@ -301,7 +296,7 @@ impl CodingAgentEventSink for ModelCheckpointOrder {
             SessionEvent::MessageAppended(_message) => {}
             SessionEvent::KnowledgeObserved(_observation) => {}
             SessionEvent::UserActionRecorded(_action) => {}
-            SessionEvent::TurnStarted(_turn) => {}
+            SessionEvent::StepStarted(_turn) => {}
             SessionEvent::StateChanged(_state) => {}
             SessionEvent::SkillCatalogObserved(_catalog) => {}
             SessionEvent::SkillActivated(_activation) => {}
@@ -320,71 +315,9 @@ impl CodingAgentEventSink for RecordingEvents {
         self.events.push(event);
     }
 
-    fn checkpoint(&mut self, checkpoint: &RuntimeCheckpoint) -> Result<(), String> {
+    fn checkpoint(&mut self, checkpoint: &RuntimeCheckpoint) -> Result<(), CheckpointError> {
         self.checkpoints.push(checkpoint.clone());
         Ok(())
-    }
-}
-
-impl ScriptedConversationModel {
-    fn new(outputs: Vec<Result<ModelOutput, ModelError>>) -> Self {
-        Self {
-            outputs: outputs.into(),
-            requests: Vec::new(),
-            preparation_count: Cell::new(0),
-        }
-    }
-}
-
-impl ConversationModel for ScriptedConversationModel {
-    fn prepare_request(
-        &self,
-        prompt: Arc<Prompt>,
-        mode: ModelRequestMode,
-    ) -> Result<ModelRequest, ModelError> {
-        self.preparation_count
-            .set(self.preparation_count.get().saturating_add(1));
-        let metadata = ModelRequestMetadata::new("scripted", "test", json!({"mode": mode}));
-        let payload = json!({
-            "system_prompt": prompt.system_prompt(),
-            "conversation": prompt.conversation(),
-            "tools": prompt.tools(),
-            "mode": mode,
-        });
-        Ok(ModelRequest::new(metadata, mode, prompt, payload))
-    }
-
-    fn generate<'a>(
-        &'a mut self,
-        request: &'a ModelRequest,
-        _events: &'a mut dyn ModelEventSink,
-        _cancellation: CancellationToken,
-    ) -> ModelGeneration<'a> {
-        Box::pin(async move {
-            let prompt = request.prompt();
-            self.requests.push(RequestRecord {
-                request: request.clone(),
-                prompt: prompt.clone(),
-                cursor: prompt.conversation().cursor(),
-                tool_names: prompt
-                    .tools()
-                    .iter()
-                    .map(|definition| definition.name().to_owned())
-                    .collect(),
-                system_prompt: prompt.system_prompt().to_owned(),
-                last_result_is_error: prompt.conversation().messages().last().and_then(|message| {
-                    match message {
-                        ConversationMessage::ToolResult(result) => Some(result.is_error()),
-                        ConversationMessage::User(_) | ConversationMessage::Assistant(_) => None,
-                    }
-                }),
-            });
-            self.outputs.pop_front().unwrap_or_else(|| {
-                Err(ModelError::InvalidResponse {
-                    message: "script exhausted".to_owned(),
-                })
-            })
-        })
     }
 }
 
@@ -397,59 +330,42 @@ impl ConversationModel for RejectingPreparationModel {
         Err(self.0.clone())
     }
 
-    fn generate<'a>(
-        &'a mut self,
-        _request: &'a ModelRequest,
-        _events: &'a mut dyn ModelEventSink,
+    fn generate(
+        &mut self,
+        _request: &ModelRequest,
+        _events: &mut dyn ModelEventSink,
         _cancellation: CancellationToken,
-    ) -> ModelGeneration<'a> {
-        Box::pin(async {
-            Err(ModelError::InvalidResponse {
-                message: "generation should not run after request preparation fails".to_owned(),
-            })
+    ) -> Result<ModelOutput, ModelError> {
+        Err(ModelError::InvalidResponse {
+            message: "generation should not run after request preparation fails".to_owned(),
         })
     }
-}
-
-fn output(message: AssistantMessage) -> Result<ModelOutput, ModelError> {
-    Ok(ModelOutput {
-        message,
-        usage: None,
-        timing: None,
-        provider_response: None,
-    })
-}
-
-fn call(id: &str, name: &str, arguments: serde_json::Value) -> ToolCall {
-    ToolCall::new(id, name, serde_json::to_string(&arguments).unwrap())
 }
 
 fn agent(
     workspace: &TempDir,
     outputs: Vec<Result<ModelOutput, ModelError>>,
-) -> CodingAgent<ScriptedConversationModel> {
-    CodingAgent::with_profile(
-        ScriptedConversationModel::new(outputs),
-        FilesystemWorld::new(workspace.path()).unwrap(),
+) -> CodingAgent<ScriptedModel> {
+    harness_agent(
+        workspace.path(),
+        ScriptedModel::new(outputs),
         "Fix the workspace.",
         ModelProfile::claude_code(),
     )
-    .unwrap()
 }
 
-fn test_world_agent(
-    workspace: &TempDir,
-    outcome: TestWorldOutcome,
-) -> CodingAgent<ScriptedConversationModel, impl ansi::runtime::agent::AgentEnvironment> {
+fn test_world_agent(workspace: &TempDir, outcome: TestWorldOutcome) -> CodingAgent<ScriptedModel> {
     let harness = Harness::builder()
         .world(TestWorldProvider(outcome))
         .default_profile(ModelProfile::claude_code())
         .build()
         .unwrap();
-    let session = harness.session(workspace.path(), None).unwrap();
+    let session = harness
+        .session(workspace.path(), SessionOptions::new())
+        .unwrap();
     session
         .into_agent(
-            ScriptedConversationModel::new(vec![output(AssistantMessage::new(
+            ScriptedModel::new(vec![output(AssistantMessage::new(
                 "",
                 vec![call("bash_1", "Bash", json!({"command": "true"}))],
             ))]),
@@ -466,7 +382,7 @@ struct LargeResultCapability;
 impl Capability for LargeResultCapability {
     fn contract(&self) -> ToolContract {
         ToolContract::new(
-            CapabilityId::new(LARGE_CAPABILITY_ID),
+            ToolId::new(LARGE_CAPABILITY_ID),
             json!({"type": "object", "additionalProperties": false}),
         )
     }
@@ -482,7 +398,7 @@ impl Capability for LargeResultCapability {
 
 fn compaction_harness() -> Harness {
     let capability = StructuredTool::new(
-        CapabilityId::new(LARGE_CAPABILITY_ID),
+        ToolId::new(LARGE_CAPABILITY_ID),
         ModelToolDefinition::new(
             LARGE_CAPABILITY_TOOL,
             "Returns a large deterministic test result.",
@@ -763,7 +679,7 @@ fn successful_generation_records_one_attempt_and_one_response_fact() {
             SessionEvent::MessageAppended(_message) => {}
             SessionEvent::KnowledgeObserved(_observation) => {}
             SessionEvent::UserActionRecorded(_action) => {}
-            SessionEvent::TurnStarted(_turn) => {}
+            SessionEvent::StepStarted(_turn) => {}
             SessionEvent::StateChanged(_state) => {}
             SessionEvent::SkillCatalogObserved(_catalog) => {}
             SessionEvent::SkillActivated(_activation) => {}
@@ -916,10 +832,12 @@ fn structural_trim_changes_only_eligible_historical_read_and_search_results() {
         output(AssistantMessage::text("Current exchange complete.")),
     ];
     let harness = compaction_harness();
-    let session = harness.session(workspace.path(), None).unwrap();
+    let session = harness
+        .session(workspace.path(), SessionOptions::new())
+        .unwrap();
     let mut agent = session
         .into_agent(
-            ScriptedConversationModel::new(outputs),
+            ScriptedModel::new(outputs),
             "Exercise structural compaction.",
         )
         .unwrap();
@@ -1044,10 +962,12 @@ fn structural_trim_changes_only_eligible_historical_read_and_search_results() {
     assert!(transform_position < attempt_position);
 
     let events = agent.session_events().to_vec();
-    let session = harness.session(workspace.path(), None).unwrap();
+    let session = harness
+        .session(workspace.path(), SessionOptions::new())
+        .unwrap();
     let mut replayed = session
         .into_agent(
-            ScriptedConversationModel::new(Vec::new()),
+            ScriptedModel::new(Vec::new()),
             "Exercise structural compaction.",
         )
         .unwrap()
@@ -1435,10 +1355,7 @@ fn impossible_prompt_budget_is_typed_and_leaves_the_session_unchanged() {
     assert!(agent.model().requests.is_empty());
 }
 
-fn known_file(
-    agent: &CodingAgent<ScriptedConversationModel>,
-    path: &str,
-) -> ansi::semantic::refs::FileRef {
+fn known_file(agent: &CodingAgent<ScriptedModel>, path: &str) -> ansi::semantic::refs::FileRef {
     agent
         .knowledge()
         .files()
@@ -1565,7 +1482,7 @@ fn bash_observation_rescans_files_created_during_the_call() {
     let mut interrupted = Vec::new();
     for event in agent.session_events() {
         match event {
-            ansi::runtime::session::SessionEvent::EffectRecorded(EffectEvent::Planned {
+            ansi::runtime::journal::SessionEvent::EffectRecorded(EffectEvent::Planned {
                 id,
                 target,
                 retry_policy,
@@ -1573,53 +1490,53 @@ fn bash_observation_rescans_files_created_during_the_call() {
                 let _ = (id, target, retry_policy);
                 interrupted.push(event.clone());
             }
-            ansi::runtime::session::SessionEvent::EffectRecorded(EffectEvent::Started { id }) => {
+            ansi::runtime::journal::SessionEvent::EffectRecorded(EffectEvent::Started { id }) => {
                 let _ = id;
                 interrupted.push(event.clone());
             }
-            ansi::runtime::session::SessionEvent::EffectRecorded(terminal) => {
+            ansi::runtime::journal::SessionEvent::EffectRecorded(terminal) => {
                 let _ = terminal;
             }
-            ansi::runtime::session::SessionEvent::ModelAttemptPrepared(invocation) => {
+            ansi::runtime::journal::SessionEvent::ModelAttemptPrepared(invocation) => {
                 let _ = invocation;
             }
-            ansi::runtime::session::SessionEvent::ModelOutputReceived(output) => {
+            ansi::runtime::journal::SessionEvent::ModelOutputReceived(output) => {
                 let _ = output;
             }
-            ansi::runtime::session::SessionEvent::ModelAttemptFailed(failure) => {
+            ansi::runtime::journal::SessionEvent::ModelAttemptFailed(failure) => {
                 let _ = failure;
             }
-            ansi::runtime::session::SessionEvent::ModelResponded(response) => {
+            ansi::runtime::journal::SessionEvent::ModelResponded(response) => {
                 let _ = response;
             }
-            ansi::runtime::session::SessionEvent::ActionExecuted(execution) => {
+            ansi::runtime::journal::SessionEvent::ActionExecuted(execution) => {
                 let _ = execution;
             }
-            ansi::runtime::session::SessionEvent::ContextTransformed(transform) => {
+            ansi::runtime::journal::SessionEvent::ContextTransformed(transform) => {
                 let _ = transform;
             }
-            ansi::runtime::session::SessionEvent::MessageAppended(message) => {
+            ansi::runtime::journal::SessionEvent::MessageAppended(message) => {
                 let _ = message;
             }
-            ansi::runtime::session::SessionEvent::KnowledgeObserved(observation) => {
+            ansi::runtime::journal::SessionEvent::KnowledgeObserved(observation) => {
                 let _ = observation;
             }
-            ansi::runtime::session::SessionEvent::UserActionRecorded(action) => {
+            ansi::runtime::journal::SessionEvent::UserActionRecorded(action) => {
                 let _ = action;
             }
-            ansi::runtime::session::SessionEvent::SkillCatalogObserved(catalog) => {
+            ansi::runtime::journal::SessionEvent::SkillCatalogObserved(catalog) => {
                 let _ = catalog;
             }
-            ansi::runtime::session::SessionEvent::SkillActivated(activation) => {
+            ansi::runtime::journal::SessionEvent::SkillActivated(activation) => {
                 let _ = activation;
             }
-            ansi::runtime::session::SessionEvent::SkillResourceRead(resource) => {
+            ansi::runtime::journal::SessionEvent::SkillResourceRead(resource) => {
                 let _ = resource;
             }
-            ansi::runtime::session::SessionEvent::TurnStarted(turn) => {
+            ansi::runtime::journal::SessionEvent::StepStarted(turn) => {
                 let _ = turn;
             }
-            ansi::runtime::session::SessionEvent::StateChanged(state) => {
+            ansi::runtime::journal::SessionEvent::StateChanged(state) => {
                 let _ = state;
             }
         }
@@ -1693,11 +1610,11 @@ fn world_error_before_primary_outcome_fails_the_effect_and_turn() {
     let mut agent = test_world_agent(&workspace, TestWorldOutcome::Fatal);
 
     let error = agent.step().unwrap_err();
-    let CodingAgentError::Observation { code, message } = error else {
+    let CodingAgentError::Observation(error) = error else {
         panic!("the missing primary outcome should be an observation error");
     };
-    assert_eq!(code, ansi::surface::presentation::ModelResultErrorCode::Io);
-    assert_eq!(message, "primary outcome unavailable");
+    assert_eq!(error.reason(), RejectionReason::Io);
+    assert_eq!(error.message(), "primary outcome unavailable");
     assert!(agent.action_executions().is_empty());
     let [
         EffectEvent::Planned { .. },
@@ -1731,9 +1648,7 @@ fn mutating_action_does_not_start_without_a_durable_started_checkpoint() {
 
     assert_eq!(
         error,
-        CodingAgentError::Checkpoint {
-            message: "checkpoint unavailable".to_owned(),
-        }
+        CodingAgentError::Checkpoint(CheckpointError::Io("checkpoint unavailable".to_owned()))
     );
     assert!(!workspace.path().join("should-not-exist.txt").exists());
     assert!(agent.effect_events().is_empty());
@@ -1757,10 +1672,13 @@ fn terminal_checkpoint_failure_leaves_started_effect_and_no_tool_result() {
 
     let error = agent.step_with_events(&mut sink).unwrap_err();
 
-    let CodingAgentError::EffectOutcomeUncertain { effect_id, message } = error else {
+    let CodingAgentError::EffectOutcomeUncertain { effect_id, error } = error else {
         panic!("terminal checkpoint rejection must be a fatal uncertain outcome: {error:?}");
     };
-    assert_eq!(message, "terminal checkpoint unavailable");
+    assert_eq!(
+        error,
+        CheckpointError::Io("terminal checkpoint unavailable".to_owned())
+    );
     assert!(workspace.path().join("completed.txt").exists());
     let [
         EffectEvent::Planned {
@@ -1804,10 +1722,13 @@ fn explicit_user_action_terminal_checkpoint_failure_is_uncertain() {
         )
         .unwrap_err();
 
-    let CodingAgentError::EffectOutcomeUncertain { effect_id, message } = error else {
+    let CodingAgentError::EffectOutcomeUncertain { effect_id, error } = error else {
         panic!("explicit action checkpoint rejection must be uncertain: {error:?}");
     };
-    assert_eq!(message, "terminal checkpoint unavailable");
+    assert_eq!(
+        error,
+        CheckpointError::Io("terminal checkpoint unavailable".to_owned())
+    );
     assert!(workspace.path().join("explicit.txt").exists());
     let [
         EffectEvent::Planned {
@@ -1889,12 +1810,12 @@ fn tool_failures_are_correlated_results_and_the_next_turn_recovers() {
 #[test]
 fn new_agent_uses_the_pi_profile_by_default() {
     let workspace = TempDir::new().unwrap();
-    let mut agent = CodingAgent::new(
-        ScriptedConversationModel::new(vec![output(AssistantMessage::text("Done."))]),
-        FilesystemWorld::new(workspace.path()).unwrap(),
+    let mut agent = harness_agent(
+        workspace.path(),
+        ScriptedModel::new(vec![output(AssistantMessage::text("Done."))]),
         "Inspect the workspace.",
-    )
-    .unwrap();
+        ModelProfile::pi(),
+    );
 
     assert!(matches!(
         agent.step().unwrap(),
@@ -1915,12 +1836,12 @@ fn new_agent_uses_the_pi_profile_by_default() {
 #[test]
 fn compiler_receives_and_records_the_exact_turn_surface() {
     let workspace = TempDir::new().unwrap();
-    let mut agent = CodingAgent::new(
-        ScriptedConversationModel::new(vec![output(AssistantMessage::text("Done."))]),
-        FilesystemWorld::new(workspace.path()).unwrap(),
+    let mut agent = harness_agent(
+        workspace.path(),
+        ScriptedModel::new(vec![output(AssistantMessage::text("Done."))]),
         "Inspect the workspace.",
+        ModelProfile::pi(),
     )
-    .unwrap()
     .with_compiler(StaticSchemaCompiler::new());
 
     agent.step().unwrap();
@@ -1942,8 +1863,9 @@ fn user_defined_profile_enforces_its_tool_allowlist() {
     let workspace = TempDir::new().unwrap();
     let profile =
         ModelProfile::new("read-only", "Inspect files without modifying them.").bind(pi::read());
-    let mut agent = CodingAgent::with_profile(
-        ScriptedConversationModel::new(vec![output(AssistantMessage::new(
+    let mut agent = harness_agent(
+        workspace.path(),
+        ScriptedModel::new(vec![output(AssistantMessage::new(
             "",
             vec![call(
                 "write_1",
@@ -1951,11 +1873,9 @@ fn user_defined_profile_enforces_its_tool_allowlist() {
                 json!({"path": "created.txt", "content": "no"}),
             )],
         ))]),
-        FilesystemWorld::new(workspace.path()).unwrap(),
         "Inspect the workspace.",
         profile,
-    )
-    .unwrap();
+    );
 
     assert_eq!(
         agent.step().unwrap(),
@@ -1980,17 +1900,16 @@ fn user_defined_profile_enforces_its_tool_allowlist() {
 fn shell_command_profile_lowers_command_text_and_continues_the_conversation() {
     let workspace = TempDir::new().unwrap();
     std::fs::write(workspace.path().join("input.txt"), "alpha\nbeta\n").unwrap();
-    let model = ScriptedConversationModel::new(vec![
+    let model = ScriptedModel::new(vec![
         output(AssistantMessage::text("cat input.txt")),
         output(AssistantMessage::text("Inspected.")),
     ]);
-    let mut agent = CodingAgent::with_profile(
+    let mut agent = harness_agent(
+        workspace.path(),
         model,
-        FilesystemWorld::new(workspace.path()).unwrap(),
         "Inspect input.txt.",
         ModelProfile::shell_command(),
-    )
-    .unwrap();
+    );
 
     assert_eq!(
         agent.step().unwrap(),
@@ -2037,13 +1956,12 @@ fn shell_command_profile_lowers_command_text_and_continues_the_conversation() {
 #[test]
 fn malformed_shell_command_is_a_recoverable_tool_error() {
     let workspace = TempDir::new().unwrap();
-    let mut agent = CodingAgent::with_profile(
-        ScriptedConversationModel::new(vec![output(AssistantMessage::text("cat"))]),
-        FilesystemWorld::new(workspace.path()).unwrap(),
+    let mut agent = harness_agent(
+        workspace.path(),
+        ScriptedModel::new(vec![output(AssistantMessage::text("cat"))]),
         "Inspect a file.",
         ModelProfile::shell_command(),
-    )
-    .unwrap();
+    );
 
     assert_eq!(
         agent.step().unwrap(),
@@ -2062,8 +1980,9 @@ fn malformed_shell_command_is_a_recoverable_tool_error() {
 fn shell_command_profile_rejects_unexposed_structured_calls() {
     let workspace = TempDir::new().unwrap();
     std::fs::write(workspace.path().join("input.txt"), "secret\n").unwrap();
-    let mut agent = CodingAgent::with_profile(
-        ScriptedConversationModel::new(vec![output(AssistantMessage::new(
+    let mut agent = harness_agent(
+        workspace.path(),
+        ScriptedModel::new(vec![output(AssistantMessage::new(
             "",
             vec![call(
                 "guessed_read",
@@ -2071,11 +1990,9 @@ fn shell_command_profile_rejects_unexposed_structured_calls() {
                 json!({"file_path": "input.txt"}),
             )],
         ))]),
-        FilesystemWorld::new(workspace.path()).unwrap(),
         "Inspect a file.",
         ModelProfile::shell_command(),
-    )
-    .unwrap();
+    );
 
     assert_eq!(
         agent.step().unwrap(),
@@ -2160,7 +2077,7 @@ fn model_attempt_identity_covers_request_domain_schema_and_skills() {
     source.step().unwrap();
     let original = &source.model_attempts()[0];
     let exact = ModelAttempt::new(
-        original.turn + 10,
+        original.step + 10,
         original.number + 10,
         original.action_domain.clone(),
         original.schema_mode,
@@ -2177,7 +2094,7 @@ fn model_attempt_identity_covers_request_domain_schema_and_skills() {
         json!({"different": true}),
     );
     let request_attempt = ModelAttempt::new(
-        original.turn,
+        original.step,
         original.number,
         original.action_domain.clone(),
         original.schema_mode,
@@ -2196,7 +2113,7 @@ fn model_attempt_identity_covers_request_domain_schema_and_skills() {
         .clone();
     assert_ne!(&original.action_domain, &changed_domain);
     let domain_attempt = ModelAttempt::new(
-        original.turn,
+        original.step,
         original.number,
         changed_domain,
         original.schema_mode,
@@ -2213,7 +2130,7 @@ fn model_attempt_identity_covers_request_domain_schema_and_skills() {
         }
     };
     let mode_attempt = ModelAttempt::new(
-        original.turn,
+        original.step,
         original.number,
         original.action_domain.clone(),
         changed_mode,
@@ -2226,7 +2143,7 @@ fn model_attempt_identity_covers_request_domain_schema_and_skills() {
     let skill_digest: ansi::skill::SkillDigest =
         serde_json::from_value(json!("skill:test")).unwrap();
     let skill_attempt = ModelAttempt::new(
-        original.turn,
+        original.step,
         original.number,
         original.action_domain.clone(),
         original.schema_mode,
@@ -2236,7 +2153,7 @@ fn model_attempt_identity_covers_request_domain_schema_and_skills() {
     );
     assert_ne!(original.id(), skill_attempt.id());
     let active_skill_attempt = ModelAttempt::new(
-        original.turn,
+        original.step,
         original.number,
         original.action_domain.clone(),
         original.schema_mode,
@@ -2290,7 +2207,7 @@ fn rejected_provider_output_is_recorded_and_linked_to_its_attempt_failure() {
             SessionEvent::MessageAppended(_message) => {}
             SessionEvent::KnowledgeObserved(_observation) => {}
             SessionEvent::UserActionRecorded(_action) => {}
-            SessionEvent::TurnStarted(_turn) => {}
+            SessionEvent::StepStarted(_turn) => {}
             SessionEvent::StateChanged(_state) => {}
             SessionEvent::SkillCatalogObserved(_catalog) => {}
             SessionEvent::SkillActivated(_activation) => {}
@@ -2379,13 +2296,12 @@ fn request_preparation_failure_emits_no_attempt_activity_or_checkpoint() {
     let failure = ModelError::InvalidResponse {
         message: "request preparation failed".to_owned(),
     };
-    let mut agent = CodingAgent::with_profile(
+    let mut agent = harness_agent(
+        workspace.path(),
         RejectingPreparationModel(failure.clone()),
-        FilesystemWorld::new(workspace.path()).unwrap(),
         "Fix the workspace.",
         ModelProfile::claude_code(),
-    )
-    .unwrap();
+    );
     let mut sink = RecordingEvents::default();
 
     assert_eq!(
@@ -2409,9 +2325,9 @@ fn rejected_attempt_checkpoint_does_not_mutate_the_local_journal_or_start_dispat
 
     assert_eq!(
         agent.step_with_events(&mut sink),
-        Err(CodingAgentError::Checkpoint {
-            message: "attempt checkpoint unavailable".to_owned(),
-        })
+        Err(CodingAgentError::Checkpoint(CheckpointError::Io(
+            "attempt checkpoint unavailable".to_owned()
+        )))
     );
     assert!(sink.events.is_empty());
     assert!(agent.model_attempts().is_empty());
@@ -2515,7 +2431,7 @@ fn replay_rejects_a_response_without_its_prepared_attempt() {
     assert!(
         replayed
             .apply_session_events(&[
-                SessionEvent::TurnStarted(1),
+                SessionEvent::StepStarted(1),
                 SessionEvent::ModelResponded(response),
             ])
             .is_err()
@@ -2540,7 +2456,7 @@ fn replay_rejects_provider_output_without_its_prepared_attempt() {
     assert!(
         replayed
             .apply_session_events(&[
-                SessionEvent::TurnStarted(1),
+                SessionEvent::StepStarted(1),
                 SessionEvent::ModelOutputReceived(output),
             ])
             .is_err()
@@ -2565,7 +2481,7 @@ fn replay_rejects_an_accepted_response_without_provider_output() {
     assert!(
         replayed
             .apply_session_events(&[
-                SessionEvent::TurnStarted(1),
+                SessionEvent::StepStarted(1),
                 SessionEvent::ModelAttemptPrepared(attempt),
                 SessionEvent::ModelResponded(response),
             ])
@@ -2601,7 +2517,7 @@ fn replay_rejects_another_attempt_after_the_turn_has_responded() {
             SessionEvent::MessageAppended(_message) => {}
             SessionEvent::KnowledgeObserved(_observation) => {}
             SessionEvent::UserActionRecorded(_action) => {}
-            SessionEvent::TurnStarted(_turn) => {}
+            SessionEvent::StepStarted(_turn) => {}
             SessionEvent::StateChanged(_state) => {}
             SessionEvent::SkillCatalogObserved(_catalog) => {}
             SessionEvent::SkillActivated(_activation) => {}
@@ -2610,7 +2526,7 @@ fn replay_rejects_another_attempt_after_the_turn_has_responded() {
     }
     let accepted_attempt = accepted_attempt.expect("accepted attempt");
     let next_attempt = ModelAttempt::new(
-        accepted_attempt.turn,
+        accepted_attempt.step,
         accepted_attempt.number + 1,
         accepted_attempt.action_domain.clone(),
         accepted_attempt.schema_mode,
@@ -2678,7 +2594,7 @@ fn replay_rejects_an_execution_without_an_accepted_call() {
             SessionEvent::MessageAppended(_message) => {}
             SessionEvent::KnowledgeObserved(_observation) => {}
             SessionEvent::UserActionRecorded(_action) => {}
-            SessionEvent::TurnStarted(_turn) => {}
+            SessionEvent::StepStarted(_turn) => {}
             SessionEvent::StateChanged(_state) => {}
             SessionEvent::SkillCatalogObserved(_catalog) => {}
             SessionEvent::SkillActivated(_activation) => {}
@@ -2691,7 +2607,7 @@ fn replay_rejects_an_execution_without_an_accepted_call() {
     assert!(
         replayed
             .apply_session_events(&[
-                SessionEvent::TurnStarted(1),
+                SessionEvent::StepStarted(1),
                 SessionEvent::ModelAttemptPrepared(attempt.expect("source attempt")),
                 SessionEvent::ActionExecuted(execution.expect("source execution")),
             ])
@@ -2707,24 +2623,24 @@ fn replay_rejects_duplicate_and_decreasing_turns() {
     let workspace = TempDir::new().unwrap();
     let mut replayed = agent(&workspace, Vec::new());
     replayed
-        .apply_session_events(&[SessionEvent::TurnStarted(2)])
+        .apply_session_events(&[SessionEvent::StepStarted(2)])
         .unwrap();
     let cursor = replayed.session_event_cursor();
 
     assert!(
         replayed
-            .apply_session_events(&[SessionEvent::TurnStarted(2)])
+            .apply_session_events(&[SessionEvent::StepStarted(2)])
             .is_err()
     );
     assert!(
         replayed
-            .apply_session_events(&[SessionEvent::TurnStarted(1)])
+            .apply_session_events(&[SessionEvent::StepStarted(1)])
             .is_err()
     );
     assert_eq!(replayed.session_event_cursor(), cursor);
     assert_eq!(
         replayed.session_events().last(),
-        Some(&SessionEvent::TurnStarted(2))
+        Some(&SessionEvent::StepStarted(2))
     );
 }
 
@@ -2866,14 +2782,14 @@ fn persisted_session_events_advance_projection_without_retaining_payloads() {
     let mut agent = agent(&workspace, Vec::new());
     let bootstrap_cursor = agent.session_event_cursor();
     assert!(matches!(
-        agent.apply_persisted_session_events(&[SessionEvent::TurnStarted(99)]),
+        agent.apply_persisted_session_events(&[SessionEvent::StepStarted(99)]),
         Err(CodingAgentError::JournalCursorMismatch { .. })
     ));
     assert_eq!(agent.session_event_cursor(), bootstrap_cursor);
     assert_eq!(agent.state(), AgentState::Running);
     agent.release_session_events(bootstrap_cursor).unwrap();
     let persisted = [
-        SessionEvent::TurnStarted(7),
+        SessionEvent::StepStarted(7),
         SessionEvent::StateChanged(AgentState::AwaitingUser),
     ];
 
@@ -3219,7 +3135,7 @@ fn interrupted_multi_call_recovery_preserves_settled_results_and_settles_only_pe
     assert_eq!(recovered.session_event_cursor(), cursor);
 }
 
-fn retained_history_bytes(agent: &CodingAgent<ScriptedConversationModel>) -> usize {
+fn retained_history_bytes(agent: &CodingAgent<ScriptedModel>) -> usize {
     let mut encoded = Vec::new();
     ciborium::into_writer(
         &(

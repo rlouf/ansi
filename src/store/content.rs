@@ -1,17 +1,20 @@
 //! Stores immutable content-addressed values and mutable refs in SQLite.
 
+#[cfg(test)]
+pub(crate) mod tests;
+
+use std::collections::{BTreeSet, VecDeque};
 use std::error::Error;
 use std::fmt;
+use std::ops::Deref;
 use std::path::Path;
 use std::str::FromStr;
 
-#[cfg(test)]
-use std::cell::RefCell;
-#[cfg(test)]
-use std::collections::BTreeMap;
-
+use crate::identity::canonical_cbor;
 use base64::Engine as _;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -19,34 +22,6 @@ use serde_json::Value;
 const OBJECT_DOMAIN: &str = "ansi 2026-08 cas object";
 const DERIVATION_DOMAIN: &str = "ansi 2026-08 cas derivation";
 const ADDRESS_PREFIX: &str = "b3:";
-
-#[cfg(test)]
-thread_local! {
-    static OBJECT_READS_BY_KIND: RefCell<BTreeMap<String, usize>> =
-        const { RefCell::new(BTreeMap::new()) };
-}
-
-#[cfg(test)]
-pub(crate) fn reset_object_read_metrics() {
-    OBJECT_READS_BY_KIND.with(|reads| reads.borrow_mut().clear());
-}
-
-#[cfg(test)]
-pub(crate) fn object_reads_for_kind(kind: &str) -> usize {
-    OBJECT_READS_BY_KIND.with(|reads| reads.borrow().get(kind).copied().unwrap_or_default())
-}
-
-#[cfg(test)]
-fn record_object_read(object: Option<&StoredObject>) {
-    let Some(object) = object else {
-        return;
-    };
-    OBJECT_READS_BY_KIND.with(|reads| {
-        let mut reads = reads.borrow_mut();
-        let count = reads.entry(object.kind().to_owned()).or_default();
-        *count = count.saturating_add(1);
-    });
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StoreError {
@@ -232,10 +207,7 @@ impl StoredObject {
         data: &T,
         links: Vec<ObjectId>,
     ) -> Result<Self, StoreError> {
-        let mut value = ciborium::value::Value::serialized(data).map_err(encode_error)?;
-        canonicalize_cbor(&mut value);
-        let mut bytes = Vec::new();
-        ciborium::into_writer(&value, &mut bytes).map_err(encode_error)?;
+        let bytes = canonical_cbor(data).map_err(encode_error)?;
         Ok(Self {
             kind: kind.into(),
             schema: schema.into(),
@@ -270,31 +242,6 @@ impl StoredObject {
     }
 }
 
-fn canonicalize_cbor(value: &mut ciborium::value::Value) {
-    if let Some((_tag, value)) = value.as_tag_mut() {
-        canonicalize_cbor(value);
-        return;
-    }
-    if let Some(values) = value.as_array_mut() {
-        for value in values {
-            canonicalize_cbor(value);
-        }
-        return;
-    }
-    let Some(entries) = value.as_map_mut() else {
-        return;
-    };
-    for (key, value) in entries.iter_mut() {
-        canonicalize_cbor(key);
-        canonicalize_cbor(value);
-    }
-    entries.sort_by(|(left, _), (right, _)| {
-        let left = ciborium::value::CanonicalValue::from(left.clone());
-        let right = ciborium::value::CanonicalValue::from(right.clone());
-        left.cmp(&right)
-    });
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Derivation {
     producer: String,
@@ -323,11 +270,6 @@ impl Derivation {
         let bytes = canonical_bytes(self)?;
         Ok(DerivationId(derive_address(DERIVATION_DOMAIN, &bytes)))
     }
-
-    #[cfg(test)]
-    fn producer(&self) -> &str {
-        &self.producer
-    }
 }
 
 pub(crate) struct ContentStore {
@@ -342,7 +284,38 @@ pub(crate) struct ContentVerification {
     pub(crate) index_entries: usize,
 }
 
+/// Counts what one sweep removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContentPrune {
+    pub(crate) objects: usize,
+    pub(crate) derivations: usize,
+}
+
+/// Holds one deferred read transaction open so every read through it sees
+/// the same WAL snapshot.
+///
+/// Dropping the snapshot ends the transaction. Nothing may start another
+/// transaction on the connection while it lives, which the borrow enforces.
+pub(crate) struct StoreSnapshot<'store> {
+    store: &'store ContentStore,
+}
+
+impl Deref for StoreSnapshot<'_> {
+    type Target = ContentStore;
+
+    fn deref(&self) -> &ContentStore {
+        self.store
+    }
+}
+
+impl Drop for StoreSnapshot<'_> {
+    fn drop(&mut self) {
+        let _finished = self.store.connection.execute_batch("COMMIT");
+    }
+}
+
 impl ContentStore {
+    /// Opens the store for writing, creating the schema when it is absent.
     pub(crate) fn open(path: &Path) -> Result<Self, StoreError> {
         let connection = Connection::open(path)?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
@@ -350,6 +323,53 @@ impl ContentStore {
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         initialize_schema(&connection)?;
         Ok(Self { connection })
+    }
+
+    /// Opens the store without touching it, so listing or verifying never
+    /// creates tables in a file this binary then rejects.
+    pub(crate) fn open_read_only(path: &Path) -> Result<Self, StoreError> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI;
+        let connection = Connection::open_with_flags(path, flags)?;
+        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(Self { connection })
+    }
+
+    /// Reports whether the content schema exists, which a read-only open
+    /// cannot create.
+    pub(crate) fn has_schema(&self) -> Result<bool, StoreError> {
+        let count = self.connection.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'settings'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?;
+        Ok(count != 0)
+    }
+
+    /// Returns the format stamped in `PRAGMA user_version`, zero when unset.
+    pub(crate) fn user_version(&self) -> Result<i64, StoreError> {
+        self.connection
+            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .map_err(StoreError::from)
+    }
+
+    /// Returns a counter that changes only when another connection commits.
+    ///
+    /// SQLite leaves `data_version` untouched for this connection's own
+    /// commits, so callers apply their own writes to caches directly and use
+    /// this value to detect foreign ones.
+    pub(crate) fn data_version(&self) -> Result<i64, StoreError> {
+        self.connection
+            .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .map_err(StoreError::from)
+    }
+
+    /// Begins a deferred read transaction so several reads observe one WAL
+    /// snapshot.
+    pub(crate) fn snapshot(&self) -> Result<StoreSnapshot<'_>, StoreError> {
+        self.connection.execute_batch("BEGIN DEFERRED")?;
+        Ok(StoreSnapshot { store: self })
     }
 
     pub(crate) fn transaction(&mut self) -> Result<StoreTransaction<'_>, StoreError> {
@@ -362,7 +382,7 @@ impl ContentStore {
     pub(crate) fn get_object(&self, id: &ObjectId) -> Result<Option<StoredObject>, StoreError> {
         let object = read_object(&self.connection, id)?;
         #[cfg(test)]
-        record_object_read(object.as_ref());
+        tests::record_object_read(object.as_ref());
         Ok(object)
     }
 
@@ -370,9 +390,25 @@ impl ContentStore {
         read_ref(&self.connection, name)
     }
 
-    #[cfg(test)]
-    fn get_derivation(&self, id: &DerivationId) -> Result<Option<Derivation>, StoreError> {
-        read_derivation(&self.connection, id)
+    /// Removes every object unreachable from the roots through links, every
+    /// derivation touching a removed object, and then compacts the file.
+    ///
+    /// Roots are every ref target, every index entry, and every setting whose
+    /// key ends in `root_setting_suffix`. They are collected inside the same
+    /// immediate transaction as the sweep so a concurrent writer cannot
+    /// publish a ref to an object between marking and deletion.
+    pub(crate) fn prune(&mut self, root_setting_suffix: &str) -> Result<ContentPrune, StoreError> {
+        let transaction = self.transaction()?;
+        let roots = prune_roots(&transaction.transaction, root_setting_suffix)?;
+        let reachable = reachable_objects(&transaction.transaction, &roots)?;
+        let derivations = delete_unreachable_derivations(&transaction.transaction, &reachable)?;
+        let objects = delete_unreachable_objects(&transaction.transaction, &reachable)?;
+        transaction.commit()?;
+        self.connection.execute_batch("VACUUM")?;
+        Ok(ContentPrune {
+            objects,
+            derivations,
+        })
     }
 
     pub(crate) fn settings(&self, suffix: &str) -> Result<Vec<(String, String)>, StoreError> {
@@ -585,22 +621,7 @@ impl ContentStore {
         &self,
         namespace: &str,
     ) -> Result<Vec<(usize, ObjectId)>, StoreError> {
-        let mut statement = self.connection.prepare(
-            "SELECT position, object_id FROM object_indexes
-             WHERE namespace = ?1 ORDER BY position",
-        )?;
-        let rows = statement.query_map(params![namespace], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut entries = Vec::new();
-        for row in rows {
-            let (position, id) = row?;
-            let position = usize::try_from(position).map_err(|error| {
-                StoreError::Corrupt(format!("index position is negative: {error}"))
-            })?;
-            entries.push((position, id.parse()?));
-        }
-        Ok(entries)
+        read_index_entries(&self.connection, namespace)
     }
 
     pub(crate) fn index_entries_after(
@@ -644,17 +665,6 @@ impl ContentStore {
             )
             .optional()
             .map_err(StoreError::from)
-    }
-
-    #[cfg(test)]
-    fn object_count(&self) -> Result<usize, StoreError> {
-        let count = self
-            .connection
-            .query_row("SELECT COUNT(*) FROM objects", [], |row| {
-                row.get::<_, i64>(0)
-            })?;
-        usize::try_from(count)
-            .map_err(|error| StoreError::Corrupt(format!("invalid object count: {error}")))
     }
 }
 
@@ -781,6 +791,13 @@ impl StoreTransaction<'_> {
         read_index_object_at(&self.transaction, namespace, position)
     }
 
+    pub(crate) fn index_entries(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<(usize, ObjectId)>, StoreError> {
+        read_index_entries(&self.transaction, namespace)
+    }
+
     pub(crate) fn setting(&self, key: &str) -> Result<Option<String>, StoreError> {
         self.transaction
             .query_row(
@@ -854,6 +871,14 @@ impl StoreTransaction<'_> {
         Ok(())
     }
 
+    /// Stamps the format into the file header so foreign tools and older
+    /// binaries can reject it without reading the settings table.
+    pub(crate) fn set_user_version(&self, version: i64) -> Result<(), StoreError> {
+        self.transaction
+            .pragma_update(None, "user_version", version)?;
+        Ok(())
+    }
+
     pub(crate) fn commit(self) -> Result<(), StoreError> {
         self.transaction.commit()?;
         Ok(())
@@ -901,6 +926,27 @@ fn initialize_schema(connection: &Connection) -> Result<(), StoreError> {
          ) STRICT;",
     )?;
     Ok(())
+}
+
+fn read_index_entries(
+    connection: &Connection,
+    namespace: &str,
+) -> Result<Vec<(usize, ObjectId)>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT position, object_id FROM object_indexes
+         WHERE namespace = ?1 ORDER BY position",
+    )?;
+    let rows = statement.query_map(params![namespace], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut entries = Vec::new();
+    for row in rows {
+        let (position, id) = row?;
+        let position = usize::try_from(position)
+            .map_err(|error| StoreError::Corrupt(format!("index position is negative: {error}")))?;
+        entries.push((position, id.parse()?));
+    }
+    Ok(entries)
 }
 
 fn read_index_object_at(
@@ -960,33 +1006,113 @@ fn read_ref(connection: &Connection, name: &str) -> Result<Option<ObjectId>, Sto
     }
 }
 
-#[cfg(test)]
-fn read_derivation(
+fn prune_roots(
     connection: &Connection,
-    id: &DerivationId,
-) -> Result<Option<Derivation>, StoreError> {
-    let bytes = connection
-        .query_row(
-            "SELECT derivation_json FROM derivations WHERE id = ?1",
-            params![id.as_str()],
-            |row| row.get::<_, Vec<u8>>(0),
-        )
-        .optional()?;
-    let Some(bytes) = bytes else {
-        return Ok(None);
-    };
-    let derivation = serde_json::from_slice::<Derivation>(&bytes).map_err(|error| {
-        StoreError::Corrupt(format!(
-            "derivation {id} is not valid canonical JSON: {error}"
-        ))
-    })?;
-    let actual = derivation.id()?;
-    if actual != *id {
-        return Err(StoreError::Corrupt(format!(
-            "derivation {id} hashes to {actual}"
-        )));
+    root_setting_suffix: &str,
+) -> Result<BTreeSet<ObjectId>, StoreError> {
+    let mut roots = BTreeSet::new();
+    let mut statement = connection.prepare("SELECT object_id FROM refs")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        roots.insert(row?.parse::<ObjectId>()?);
     }
-    Ok(Some(derivation))
+    let mut statement = connection.prepare("SELECT object_id FROM object_indexes")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        roots.insert(row?.parse::<ObjectId>()?);
+    }
+    let mut statement =
+        connection.prepare("SELECT value FROM settings WHERE key LIKE ?1 ESCAPE '\\'")?;
+    let pattern = format!("%{}", escape_like(root_setting_suffix));
+    let rows = statement.query_map(params![pattern], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        roots.insert(row?.parse::<ObjectId>()?);
+    }
+    Ok(roots)
+}
+
+fn reachable_objects(
+    connection: &Connection,
+    roots: &BTreeSet<ObjectId>,
+) -> Result<BTreeSet<ObjectId>, StoreError> {
+    let mut reachable = BTreeSet::new();
+    let mut pending = VecDeque::new();
+    for root in roots {
+        pending.push_back(root.clone());
+    }
+    while let Some(id) = pending.pop_front() {
+        if !reachable.insert(id.clone()) {
+            continue;
+        }
+        let Some(object) = read_object(connection, &id)? else {
+            return Err(StoreError::Corrupt(format!(
+                "prune root or link {id} is missing"
+            )));
+        };
+        for link in object.links {
+            if !reachable.contains(&link) {
+                pending.push_back(link);
+            }
+        }
+    }
+    Ok(reachable)
+}
+
+fn delete_unreachable_objects(
+    connection: &Connection,
+    reachable: &BTreeSet<ObjectId>,
+) -> Result<usize, StoreError> {
+    let mut statement = connection.prepare("SELECT id FROM objects")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let mut doomed = Vec::new();
+    for row in rows {
+        let id = row?.parse::<ObjectId>()?;
+        if !reachable.contains(&id) {
+            doomed.push(id);
+        }
+    }
+    for id in &doomed {
+        connection.execute("DELETE FROM objects WHERE id = ?1", params![id.as_str()])?;
+    }
+    Ok(doomed.len())
+}
+
+/// Drops derivations whose output or any input was swept, since verification
+/// requires every derivation endpoint to exist.
+fn delete_unreachable_derivations(
+    connection: &Connection,
+    reachable: &BTreeSet<ObjectId>,
+) -> Result<usize, StoreError> {
+    let mut statement = connection.prepare("SELECT id, output_id FROM derivations")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut doomed = Vec::new();
+    for row in rows {
+        let (id, output) = row?;
+        let id = id.parse::<DerivationId>()?;
+        let output = output.parse::<ObjectId>()?;
+        let mut referenced = reachable.contains(&output);
+        for input in derivation_inputs(connection, &id)? {
+            if !reachable.contains(&input) {
+                referenced = false;
+            }
+        }
+        if !referenced {
+            doomed.push(id);
+        }
+    }
+    for id in &doomed {
+        connection.execute(
+            "DELETE FROM derivation_inputs WHERE derivation_id = ?1",
+            params![id.as_str()],
+        )?;
+        connection.execute(
+            "DELETE FROM derivations WHERE id = ?1",
+            params![id.as_str()],
+        )?;
+    }
+    Ok(doomed.len())
 }
 
 fn derivation_inputs(
@@ -1107,203 +1233,4 @@ fn escape_like(text: &str) -> String {
     text.replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_")
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::{ContentStore, Derivation, StoreError, StoredObject};
-
-    #[test]
-    fn canonical_object_identity_is_order_invariant_and_domain_separated() {
-        let vectors: serde_json::Value =
-            serde_json::from_str(include_str!("../../spec/vectors/cas-v1.json")).unwrap();
-        let left = StoredObject::new_cbor(
-            "example",
-            "ansi.example.v1",
-            &json!({"z": 2, "a": 1}),
-            Vec::new(),
-        )
-        .unwrap();
-        let right = StoredObject::new_cbor(
-            "example",
-            "ansi.example.v1",
-            &json!({"a": 1, "z": 2}),
-            Vec::new(),
-        )
-        .unwrap();
-        assert_eq!(left.id().unwrap(), right.id().unwrap());
-        assert_eq!(
-            left.id().unwrap().as_str(),
-            vectors["objects"][0]["id"].as_str().unwrap()
-        );
-        let derivation = Derivation::new(
-            "example",
-            left.id().unwrap(),
-            Vec::new(),
-            &json!({"a": 1, "z": 2}),
-        )
-        .unwrap();
-        assert_ne!(
-            left.id().unwrap().as_str(),
-            derivation.id().unwrap().as_str()
-        );
-        assert_eq!(
-            derivation.id().unwrap().as_str(),
-            vectors["derivations"][0]["id"].as_str().unwrap()
-        );
-    }
-
-    #[test]
-    fn canonical_cbor_orders_map_keys_by_encoded_length() {
-        let object = StoredObject::new_cbor(
-            "example",
-            "ansi.example.v1",
-            &json!({"aa": 1, "z": 2}),
-            Vec::new(),
-        )
-        .unwrap();
-
-        assert_eq!(object.data["content"], "omF6AmJhYQE=");
-    }
-
-    #[test]
-    fn verification_rejects_dangling_links() {
-        let root = tempfile::tempdir().unwrap();
-        let mut store = ContentStore::open(&root.path().join("store.sqlite")).unwrap();
-        let missing = "b3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            .parse()
-            .unwrap();
-        let object = StoredObject::new_cbor(
-            "example",
-            "ansi.example.v1",
-            &json!({"text": "hello"}),
-            vec![missing],
-        )
-        .unwrap();
-        let transaction = store.transaction().unwrap();
-        transaction.put_object(&object).unwrap();
-        transaction.commit().unwrap();
-
-        let error = store.verify().unwrap_err();
-        assert!(error.to_string().contains("links to missing object"));
-    }
-
-    #[test]
-    fn store_deduplicates_objects_and_moves_refs_conditionally() {
-        let root = tempfile::tempdir().unwrap();
-        let mut store = ContentStore::open(&root.path().join("store.sqlite")).unwrap();
-        let object = StoredObject::new_cbor(
-            "example",
-            "ansi.example.v1",
-            &json!({"text": "hello"}),
-            Vec::new(),
-        )
-        .unwrap();
-        let id = object.id().unwrap();
-        let transaction = store.transaction().unwrap();
-        assert_eq!(transaction.put_object(&object).unwrap(), id);
-        assert_eq!(transaction.put_object(&object).unwrap(), id);
-        transaction.move_ref("session/main", None, &id).unwrap();
-        transaction.commit().unwrap();
-        assert_eq!(store.object_count().unwrap(), 1);
-        assert_eq!(store.ref_target("session/main").unwrap(), Some(id.clone()));
-
-        let transaction = store.transaction().unwrap();
-        let transient = StoredObject::new_cbor(
-            "transient",
-            "ansi.example.v1",
-            &json!({"text": "rollback"}),
-            Vec::new(),
-        )
-        .unwrap();
-        transaction.put_object(&transient).unwrap();
-        let error = transaction.move_ref("session/main", None, &id).unwrap_err();
-        assert!(match error {
-            StoreError::Conflict { .. } => true,
-            StoreError::Sql(_) | StoreError::Encode(_) | StoreError::Corrupt(_) => false,
-        });
-        drop(transaction);
-        assert_eq!(store.object_count().unwrap(), 1);
-
-        let derivation =
-            Derivation::new("example", id.clone(), Vec::new(), &json!({"mode": "test"})).unwrap();
-        let derivation_id = derivation.id().unwrap();
-        let transaction = store.transaction().unwrap();
-        transaction.put_derivation(&derivation).unwrap();
-        transaction.commit().unwrap();
-        let stored = store.get_derivation(&derivation_id).unwrap().unwrap();
-        assert_eq!(stored.producer(), "example");
-    }
-
-    #[test]
-    fn store_reads_targeted_index_entries_and_positions() {
-        let root = tempfile::tempdir().unwrap();
-        let mut store = ContentStore::open(&root.path().join("store.sqlite")).unwrap();
-        let first = StoredObject::new_cbor(
-            "example",
-            "ansi.example.v1",
-            &json!({"text": "first"}),
-            Vec::new(),
-        )
-        .unwrap();
-        let second = StoredObject::new_cbor(
-            "example",
-            "ansi.example.v1",
-            &json!({"text": "second"}),
-            Vec::new(),
-        )
-        .unwrap();
-        let transaction = store.transaction().unwrap();
-        let first = transaction.put_object(&first).unwrap();
-        let second = transaction.put_object(&second).unwrap();
-        transaction.append_index("example", 0, &first).unwrap();
-        transaction.append_index("example", 1, &second).unwrap();
-        transaction.commit().unwrap();
-
-        assert_eq!(
-            store.index_entries("example").unwrap(),
-            vec![(0, first.clone()), (1, second.clone())]
-        );
-        assert_eq!(
-            store.index_object_at("example", 0).unwrap(),
-            Some(first.clone())
-        );
-        assert_eq!(
-            store.index_object_at("example", 1).unwrap(),
-            Some(second.clone())
-        );
-        assert_eq!(store.index_object_at("example", 2).unwrap(), None);
-    }
-
-    #[test]
-    fn verification_accepts_sparse_object_indexes() {
-        let root = tempfile::tempdir().unwrap();
-        let mut store = ContentStore::open(&root.path().join("store.sqlite")).unwrap();
-        let first = StoredObject::new_cbor(
-            "example",
-            "ansi.example.v1",
-            &json!({"text": "first"}),
-            Vec::new(),
-        )
-        .unwrap();
-        let third = StoredObject::new_cbor(
-            "example",
-            "ansi.example.v1",
-            &json!({"text": "third"}),
-            Vec::new(),
-        )
-        .unwrap();
-        let transaction = store.transaction().unwrap();
-        let first = transaction.put_object(&first).unwrap();
-        let third = transaction.put_object(&third).unwrap();
-        transaction.append_index("example", 0, &first).unwrap();
-        transaction.append_index("example", 2, &third).unwrap();
-        transaction.commit().unwrap();
-
-        let report = store.verify().unwrap();
-
-        assert_eq!(report.index_entries, 2);
-    }
 }

@@ -1,11 +1,9 @@
 //! Typed model-independent actions understood by a world implementation.
 
-use std::path::PathBuf;
-
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::semantic::refs::{FileRef, Revision};
+use crate::semantic::refs::{FileRef, Revision, WorkspacePath};
 
 /// Exactly one semantic action selected during one model call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,8 +40,8 @@ pub struct Read {
 pub enum WriteTarget {
     /// Creates a previously unknown workspace-relative path.
     Create {
-        /// Validated by the world immediately before creation.
-        path: PathBuf,
+        /// Structurally valid path; the world checks existence at creation.
+        path: WorkspacePath,
     },
     /// Overwrites one known file revision.
     Overwrite {
@@ -91,7 +89,7 @@ pub struct Glob {
     /// Glob expression.
     pub pattern: String,
     /// Optional workspace-relative directory scope.
-    pub path: Option<PathBuf>,
+    pub path: Option<WorkspacePath>,
 }
 
 /// Model-independent search output mode.
@@ -113,7 +111,7 @@ pub struct Search {
     /// Regular-expression query interpreted by the world.
     pub pattern: String,
     /// Optional workspace-relative file or directory scope.
-    pub path: Option<PathBuf>,
+    pub path: Option<WorkspacePath>,
     /// Optional file glob filter.
     pub glob: Option<String>,
     /// Model-independent output selection.

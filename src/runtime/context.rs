@@ -9,103 +9,13 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::identity::IdentityHasher;
 use crate::provider::conversation::{Conversation, ConversationMessage, ToolResultMessage};
-use crate::provider::model::ModelToolDefinition;
-use crate::runtime::trajectory::ActionExecution;
+use crate::provider::model::{ModelToolDefinition, Prompt, PromptSizeEstimate};
 use crate::semantic::action::Action;
 use crate::skill::{SkillCatalogSnapshot, SkillManifest, SkillResourceRead};
 
 const CONTEXT_TRANSFORM_ID_DOMAIN: &str = "ansi 2026-08 context transform";
-
-/// Holds one exact provider-neutral model input.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Prompt {
-    system_prompt: String,
-    conversation: Conversation,
-    tools: Vec<ModelToolDefinition>,
-}
-
-impl Prompt {
-    /// Creates a prompt from its exact provider-neutral components.
-    #[must_use]
-    pub fn new(
-        system_prompt: impl Into<String>,
-        conversation: Conversation,
-        tools: Vec<ModelToolDefinition>,
-    ) -> Self {
-        Self {
-            system_prompt: system_prompt.into(),
-            conversation,
-            tools,
-        }
-    }
-
-    /// Returns the complete system instruction.
-    #[must_use]
-    pub fn system_prompt(&self) -> &str {
-        &self.system_prompt
-    }
-
-    /// Returns the exact model-visible conversation.
-    #[must_use]
-    pub const fn conversation(&self) -> &Conversation {
-        &self.conversation
-    }
-
-    /// Returns the ordered provider-visible tool definitions.
-    #[must_use]
-    pub fn tools(&self) -> &[ModelToolDefinition] {
-        &self.tools
-    }
-
-    /// Estimates serialized input size using four characters per token.
-    #[must_use]
-    pub fn estimated_tokens(&self) -> usize {
-        PromptSizeEstimate::new(self).total_tokens()
-    }
-}
-
-struct PromptSizeEstimate {
-    fixed_chars: usize,
-    message_chars: Vec<usize>,
-    total_message_chars: usize,
-}
-
-impl PromptSizeEstimate {
-    fn new(prompt: &Prompt) -> Self {
-        let tool_chars =
-            serde_json::to_string(&prompt.tools).map_or(0, |serialized| serialized.chars().count());
-        let fixed_chars = prompt
-            .system_prompt
-            .chars()
-            .count()
-            .saturating_add(tool_chars);
-        let mut message_chars = Vec::with_capacity(prompt.conversation.messages().len());
-        let mut total_message_chars = 0usize;
-        for message in prompt.conversation.messages() {
-            let chars =
-                serde_json::to_string(message).map_or(0, |serialized| serialized.chars().count());
-            total_message_chars = total_message_chars.saturating_add(chars);
-            message_chars.push(chars);
-        }
-        Self {
-            fixed_chars,
-            message_chars,
-            total_message_chars,
-        }
-    }
-
-    fn total_tokens(&self) -> usize {
-        self.tokens_for(self.message_chars.len(), self.total_message_chars)
-    }
-
-    fn tokens_for(&self, message_count: usize, message_chars: usize) -> usize {
-        let array_chars = message_chars
-            .saturating_add(message_count.saturating_sub(1))
-            .saturating_add(2);
-        self.fixed_chars.saturating_add(array_chars).div_ceil(4)
-    }
-}
 
 /// Selects the deterministic transformation applied while building a prompt.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,19 +91,18 @@ pub(crate) struct StructuralTrimState {
     actions: BTreeMap<String, StructuralTrimAction>,
 }
 
-impl StructuralTrimState {
-    pub(crate) fn record(&mut self, execution: &ActionExecution) {
-        let action = match &execution.action {
-            Action::Read(_read) => StructuralTrimAction::Read,
-            Action::Search(_search) => StructuralTrimAction::Search,
-            Action::Write(_) | Action::Edit(_) | Action::Glob(_) | Action::Bash(_) => {
-                StructuralTrimAction::Other
-            }
-        };
-        self.record_persisted(&execution.tool_call_id, action);
+impl From<&Action> for StructuralTrimAction {
+    fn from(action: &Action) -> Self {
+        match action {
+            Action::Read(_read) => Self::Read,
+            Action::Search(_search) => Self::Search,
+            Action::Write(_) | Action::Edit(_) | Action::Glob(_) | Action::Bash(_) => Self::Other,
+        }
     }
+}
 
-    pub(crate) fn record_persisted(&mut self, tool_call_id: &str, action: StructuralTrimAction) {
+impl StructuralTrimState {
+    pub(crate) fn record(&mut self, tool_call_id: &str, action: StructuralTrimAction) {
         if action == StructuralTrimAction::Other {
             return;
         }
@@ -630,19 +539,14 @@ impl ContextTransform {
     ) -> Self {
         let producer = producer.into();
         let version = version.into();
-        let mut hasher = blake3::Hasher::new_derive_key(CONTEXT_TRANSFORM_ID_DOMAIN);
-        hasher.update(producer.as_bytes());
-        hasher.update(&[0]);
-        hasher.update(version.as_bytes());
-        hasher.update(&[0]);
-        let encoded_parameters = serde_json::to_vec(&parameters)
-            .expect("context transform parameters must remain JSON-serializable");
-        hasher.update(&encoded_parameters);
-        hasher.update(&[0]);
-        hasher.update(source.cursor().chain_digest().as_bytes());
-        hasher.update(&[0]);
-        hasher.update(replacement.cursor().chain_digest().as_bytes());
-        let id = ContextTransformId(format!("ctx:{}", hasher.finalize().to_hex()));
+        let mut hasher = IdentityHasher::new(CONTEXT_TRANSFORM_ID_DOMAIN);
+        hasher
+            .text(&producer)
+            .text(&version)
+            .canonical(&parameters)
+            .text(source.cursor().chain_digest())
+            .text(replacement.cursor().chain_digest());
+        let id = ContextTransformId(format!("ctx:{}", hasher.finish_hex()));
         Self {
             id,
             producer,
@@ -693,7 +597,7 @@ impl ContextTransform {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::model::ModelToolDefinition;
+    use crate::provider::model::{ModelToolDefinition, Prompt};
     use crate::skill::SkillCatalogSnapshot;
 
     #[test]

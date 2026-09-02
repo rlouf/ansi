@@ -16,42 +16,22 @@ pub trait AgentEnvironment: Send {
     fn execute_action(
         &mut self,
         action: Action,
-        cancellation: &crate::provider::model::CancellationToken,
+        cancellation: &crate::capability::CancellationToken,
     ) -> Result<crate::world::WorldExecution, WorldError>;
 
+    /// Returns the retry contract the world assigns to one action.
+    fn action_retry_policy(&self, action: &Action) -> Option<crate::effect::RetryPolicy>;
+
     /// Executes one custom capability invocation.
-    fn execute_capability(&mut self, invocation: CapabilityInvocation) -> CapabilityOutcome {
+    fn execute_capability(&mut self, invocation: ToolInvocation) -> CapabilityOutcome {
         CapabilityOutcome::error(
             CapabilityErrorCode::UnknownCapability,
-            format!("no provider owns {}", invocation.capability_id().as_str()),
+            format!("no provider owns {}", invocation.tool_id().as_str()),
         )
     }
 
     /// Returns the retry contract for one extension capability.
-    fn capability_retry_policy(
-        &self,
-        _invocation: &CapabilityInvocation,
-    ) -> crate::effect::RetryPolicy {
+    fn capability_retry_policy(&self, _invocation: &ToolInvocation) -> crate::effect::RetryPolicy {
         crate::effect::RetryPolicy::Unsafe
-    }
-}
-
-impl AgentEnvironment for FilesystemWorld {
-    fn invalidate_world(&mut self) {
-        World::invalidate(self);
-    }
-
-    fn observe_world(
-        &mut self,
-    ) -> Result<crate::semantic::observation::WorkspaceObserved, WorldError> {
-        World::observe(self)
-    }
-
-    fn execute_action(
-        &mut self,
-        action: Action,
-        cancellation: &crate::provider::model::CancellationToken,
-    ) -> Result<crate::world::WorldExecution, WorldError> {
-        World::execute(self, action, cancellation)
     }
 }

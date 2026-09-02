@@ -1,4 +1,79 @@
-use super::*;
+//! Lists, shows, and validates Agent Skills packages.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use clap::{Args, Subcommand};
+use serde_json::json;
+
+use crate::skill::{
+    SkillCatalogSnapshot, SkillDiagnostic, SkillDiagnosticSeverity, SkillDiscoveryPolicy,
+    SkillError, SkillManifest, SkillScope, SkillSelector, discover_skills,
+};
+
+use super::args::SkillDiscoveryArgs;
+use super::{
+    CliError, canonical_workspace, encode_cli_json, is_human_stderr, is_human_stdout, scoped_path,
+    usage_error,
+};
+
+#[derive(Debug, Args)]
+#[command(arg_required_else_help = true)]
+pub(super) struct SkillsArgs {
+    #[arg(
+        short = 'C',
+        long,
+        global = true,
+        value_name = "PATH",
+        help = "Select the workspace whose project skills are discovered"
+    )]
+    workspace: Option<PathBuf>,
+    #[command(subcommand)]
+    command: SkillsCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum SkillsCommand {
+    /// Lists the effective selected skill catalog and discovery diagnostics.
+    List(SkillListArgs),
+    /// Shows one selected skill's metadata, location, resources, and digest.
+    Show(SkillShowArgs),
+    /// Validates one skill directory or SKILL.md file in isolation.
+    Validate(SkillValidateArgs),
+}
+
+#[derive(Debug, Args)]
+struct SkillListArgs {
+    #[command(flatten)]
+    discovery: SkillDiscoveryArgs,
+    #[arg(long, help = "Emit JSON instead of human-readable output")]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct SkillShowArgs {
+    #[arg(value_name = "NAME", help = "Exact selected skill name")]
+    name: String,
+    #[command(flatten)]
+    discovery: SkillDiscoveryArgs,
+    #[arg(long, help = "Emit JSON instead of human-readable output")]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct SkillValidateArgs {
+    #[arg(value_name = "PATH", help = "Skill directory or SKILL.md path")]
+    path: PathBuf,
+    #[arg(long, help = "Emit JSON instead of human-readable output")]
+    json: bool,
+}
+
+#[derive(Clone, Copy)]
+enum SkillValidation {
+    Valid,
+    Invalid,
+}
 
 pub(super) fn run_skills(args: SkillsArgs, workspace: Option<PathBuf>) -> Result<u8, CliError> {
     let SkillsArgs {
@@ -104,7 +179,7 @@ fn render_skill(
                 "\n\nNext steps:\n  List selected skills: ansi skills list\n  Select it explicitly: ansi skills show NAME --skills only:NAME",
             );
         }
-        return Err(CliError::Usage { message });
+        return Err(usage_error(message));
     };
     if json_output {
         println!(
@@ -151,34 +226,9 @@ fn render_skill(
 }
 
 fn validate_skill(path: PathBuf, json_output: bool) -> Result<u8, CliError> {
-    let path = fs::canonicalize(&path).map_err(|error| CliError::Usage {
-        message: format!(
-            "could not resolve skill package {}: {error}",
-            path.display()
-        ),
-    })?;
-    let metadata = fs::metadata(&path).map_err(|error| CliError::Io {
-        message: error.to_string(),
-    })?;
-    let path = if metadata.is_dir() {
-        path.join("SKILL.md")
-    } else {
-        if path.file_name().and_then(|name| name.to_str()) != Some("SKILL.md") {
-            return Err(CliError::Usage {
-                message: "skill manifest file must be named SKILL.md".to_owned(),
-            });
-        }
-        path
-    };
-    if !path.is_file() {
-        return Err(CliError::Usage {
-            message: format!("skill package does not contain {}", path.display()),
-        });
-    }
+    let path = locate_skill_manifest(path)?;
     let Some(root) = path.parent() else {
-        return Err(CliError::Usage {
-            message: "skill manifest has no package directory".to_owned(),
-        });
+        return Err(usage_error("skill manifest has no package directory"));
     };
     let policy = SkillDiscoveryPolicy::explicit(vec![root.to_path_buf()]);
     let catalog = discover_skills(root, &policy, &SkillSelector::All).map_err(skill_usage)?;
@@ -199,11 +249,11 @@ fn validate_skill(path: PathBuf, json_output: bool) -> Result<u8, CliError> {
             SkillDiagnosticSeverity::Error => validation = SkillValidation::Invalid,
         }
     }
-    let valid = match validation {
-        SkillValidation::Valid => true,
-        SkillValidation::Invalid => false,
-    };
     if json_output {
+        let valid = match validation {
+            SkillValidation::Valid => true,
+            SkillValidation::Invalid => false,
+        };
         println!(
             "{}",
             encode_cli_json(&json!({
@@ -213,40 +263,63 @@ fn validate_skill(path: PathBuf, json_output: bool) -> Result<u8, CliError> {
             }))?
         );
     } else {
-        match (manifest, validation) {
-            (Some(manifest), SkillValidation::Valid) => {
-                println!(
-                    "valid skill {} ({})",
-                    manifest.name,
-                    manifest.digest.as_str()
-                );
-                if is_human_stdout() {
-                    let root = path.parent().unwrap_or_else(|| Path::new("."));
-                    println!(
-                        "\nNext steps:\n  Inspect it: ansi skills show {} --skill-dir {}\n  Activate it: ansi --skill-dir {} '${} Your prompt'",
-                        manifest.name,
-                        shell_words::join([root.display().to_string()]),
-                        shell_words::join([root.display().to_string()]),
-                        manifest.name,
-                    );
-                }
-            }
-            (Some(_manifest), SkillValidation::Invalid) => {
-                println!("invalid skill {}", path.display())
-            }
-            (None, SkillValidation::Valid) => {
-                println!("invalid skill {}", path.display())
-            }
-            (None, SkillValidation::Invalid) => {
-                println!("invalid skill {}", path.display())
-            }
-        }
+        render_skill_validation(&path, manifest, validation);
         render_skill_diagnostics(&catalog.diagnostics);
     }
     match validation {
         SkillValidation::Valid => Ok(0),
         SkillValidation::Invalid => Ok(1),
     }
+}
+
+fn locate_skill_manifest(path: PathBuf) -> Result<PathBuf, CliError> {
+    let path = fs::canonicalize(&path).map_err(|error| {
+        usage_error(format!(
+            "could not resolve skill package {}: {error}",
+            path.display()
+        ))
+    })?;
+    let metadata = fs::metadata(&path)?;
+    let path = if metadata.is_dir() {
+        path.join("SKILL.md")
+    } else {
+        if path.file_name().and_then(|name| name.to_str()) != Some("SKILL.md") {
+            return Err(usage_error("skill manifest file must be named SKILL.md"));
+        }
+        path
+    };
+    if !path.is_file() {
+        return Err(usage_error(format!(
+            "skill package does not contain {}",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+fn render_skill_validation(
+    path: &Path,
+    manifest: Option<&SkillManifest>,
+    validation: SkillValidation,
+) {
+    let (Some(manifest), SkillValidation::Valid) = (manifest, validation) else {
+        println!("invalid skill {}", path.display());
+        return;
+    };
+    println!(
+        "valid skill {} ({})",
+        manifest.name,
+        manifest.digest.as_str()
+    );
+    if !is_human_stdout() {
+        return;
+    }
+    let root = path.parent().unwrap_or_else(|| Path::new("."));
+    let root = shell_words::join([root.display().to_string()]);
+    println!(
+        "\nNext steps:\n  Inspect it: ansi skills show {} --skill-dir {root}\n  Activate it: ansi --skill-dir {root} '${} Your prompt'",
+        manifest.name, manifest.name,
+    );
 }
 
 fn skill_discovery_roots(workspace: &Path, explicit: &[PathBuf]) -> Vec<PathBuf> {
@@ -330,7 +403,5 @@ fn selected_skill_names(catalog: &SkillCatalogSnapshot) -> String {
 }
 
 pub(super) fn skill_usage(error: SkillError) -> CliError {
-    CliError::Usage {
-        message: error.to_string(),
-    }
+    usage_error(error.to_string())
 }

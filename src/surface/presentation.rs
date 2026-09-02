@@ -7,9 +7,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::capability::{
-    CapabilityErrorCode, CapabilityId, CapabilityInvocation, CapabilityOutcome,
-};
+use crate::capability::{CapabilityErrorCode, CapabilityOutcome, ToolId, ToolInvocation};
 use crate::provider::conversation::ToolCall;
 use crate::provider::model::ModelToolDefinition;
 
@@ -201,7 +199,7 @@ pub enum SurfaceError {
     /// A binding targets no registered internal capability.
     UnknownTarget {
         /// Stores the unresolved internal identity.
-        tool: CapabilityId,
+        tool: ToolId,
     },
     /// Two structured bindings expose the same model-visible name.
     DuplicateStructuredName {
@@ -307,7 +305,7 @@ impl CommandTrigger {
 /// One profile-owned mapping from model representation to internal capability.
 pub trait ToolPresentation: Send + Sync {
     /// Returns the canonical capability targeted by this binding.
-    fn target(&self) -> &CapabilityId;
+    fn target(&self) -> &ToolId;
 
     /// Returns a provider-visible structured definition, when applicable.
     fn model_definition(&self) -> Option<ModelToolDefinition>;
@@ -324,10 +322,7 @@ pub trait ToolPresentation: Send + Sync {
     ///
     /// Returns an error when this binding owns the call name but its arguments
     /// are malformed.
-    fn decode_call(
-        &self,
-        call: &ToolCall,
-    ) -> Result<Option<CapabilityInvocation>, PresentationError>;
+    fn decode_call(&self, call: &ToolCall) -> Result<Option<ToolInvocation>, PresentationError>;
 
     /// Attempts to decode constrained assistant text.
     ///
@@ -335,7 +330,7 @@ pub trait ToolPresentation: Send + Sync {
     ///
     /// Returns an error when this binding owns the text trigger but its syntax
     /// is malformed.
-    fn decode_text(&self, text: &str) -> Result<Option<CapabilityInvocation>, PresentationError>;
+    fn decode_text(&self, text: &str) -> Result<Option<ToolInvocation>, PresentationError>;
 
     /// Converts an internal outcome into model-visible result content.
     fn encode_result(&self, outcome: CapabilityOutcome) -> ModelVisibleResult {
@@ -381,7 +376,7 @@ type ArgumentDecoder =
 
 /// Presents one internal capability as a provider-native structured function.
 pub struct StructuredTool {
-    target: CapabilityId,
+    target: ToolId,
     definition: ModelToolDefinition,
     decoder: Arc<ArgumentDecoder>,
 }
@@ -389,7 +384,7 @@ pub struct StructuredTool {
 impl StructuredTool {
     /// Creates an identity-argument structured presentation.
     #[must_use]
-    pub fn new(target: CapabilityId, definition: ModelToolDefinition) -> Self {
+    pub fn new(target: ToolId, definition: ModelToolDefinition) -> Self {
         Self {
             target,
             definition,
@@ -412,7 +407,7 @@ impl StructuredTool {
 }
 
 impl ToolPresentation for StructuredTool {
-    fn target(&self) -> &CapabilityId {
+    fn target(&self) -> &ToolId {
         &self.target
     }
 
@@ -428,10 +423,7 @@ impl ToolPresentation for StructuredTool {
         None
     }
 
-    fn decode_call(
-        &self,
-        call: &ToolCall,
-    ) -> Result<Option<CapabilityInvocation>, PresentationError> {
+    fn decode_call(&self, call: &ToolCall) -> Result<Option<ToolInvocation>, PresentationError> {
         if call.name() != self.definition.name() {
             return Ok(None);
         }
@@ -439,13 +431,10 @@ impl ToolPresentation for StructuredTool {
             PresentationError::new(format!("{} arguments are invalid: {error}", call.name()))
         })?;
         let arguments = (self.decoder)(arguments)?;
-        Ok(Some(CapabilityInvocation::new(
-            self.target.clone(),
-            arguments,
-        )))
+        Ok(Some(ToolInvocation::new(self.target.clone(), arguments)))
     }
 
-    fn decode_text(&self, _text: &str) -> Result<Option<CapabilityInvocation>, PresentationError> {
+    fn decode_text(&self, _text: &str) -> Result<Option<ToolInvocation>, PresentationError> {
         Ok(None)
     }
 }
@@ -462,7 +451,7 @@ pub trait CommandCodec: Send + Sync {
 
 /// Presents one internal capability as constrained assistant command text.
 pub struct CommandTool<C> {
-    target: CapabilityId,
+    target: ToolId,
     trigger: CommandTrigger,
     synthetic_name: String,
     codec: C,
@@ -472,7 +461,7 @@ impl<C> CommandTool<C> {
     /// Creates one constrained text binding.
     #[must_use]
     pub fn new(
-        target: CapabilityId,
+        target: ToolId,
         trigger: CommandTrigger,
         synthetic_name: impl Into<String>,
         codec: C,
@@ -490,7 +479,7 @@ impl<C> ToolPresentation for CommandTool<C>
 where
     C: CommandCodec,
 {
-    fn target(&self) -> &CapabilityId {
+    fn target(&self) -> &ToolId {
         &self.target
     }
 
@@ -506,18 +495,15 @@ where
         Some(&self.synthetic_name)
     }
 
-    fn decode_call(
-        &self,
-        _call: &ToolCall,
-    ) -> Result<Option<CapabilityInvocation>, PresentationError> {
+    fn decode_call(&self, _call: &ToolCall) -> Result<Option<ToolInvocation>, PresentationError> {
         Ok(None)
     }
 
-    fn decode_text(&self, text: &str) -> Result<Option<CapabilityInvocation>, PresentationError> {
+    fn decode_text(&self, text: &str) -> Result<Option<ToolInvocation>, PresentationError> {
         if !self.trigger.matches(text) {
             return Ok(None);
         }
-        Ok(Some(CapabilityInvocation::new(
+        Ok(Some(ToolInvocation::new(
             self.target.clone(),
             self.codec.decode(text)?,
         )))
@@ -528,7 +514,7 @@ where
 #[derive(Debug)]
 pub(crate) struct DecodedInvocation {
     binding_index: usize,
-    invocation: CapabilityInvocation,
+    invocation: ToolInvocation,
 }
 
 impl DecodedInvocation {
@@ -536,7 +522,7 @@ impl DecodedInvocation {
         self.binding_index
     }
 
-    pub(crate) fn into_invocation(self) -> CapabilityInvocation {
+    pub(crate) fn into_invocation(self) -> ToolInvocation {
         self.invocation
     }
 }
@@ -557,7 +543,7 @@ pub struct ModelSurface {
 impl ModelSurface {
     pub(crate) fn compile(
         bindings: &[ToolBinding],
-        registered_tools: &BTreeSet<CapabilityId>,
+        registered_tools: &BTreeSet<ToolId>,
     ) -> Result<Self, SurfaceError> {
         let mut structured_definitions = Vec::new();
         let mut structured_bindings = BTreeMap::new();
@@ -626,12 +612,12 @@ impl ModelSurface {
 
     /// Returns the canonical capability targeted by one model-visible tool.
     #[must_use]
-    pub fn target_for(&self, model_name: &str) -> Option<&CapabilityId> {
+    pub fn target_for(&self, model_name: &str) -> Option<&ToolId> {
         let binding = *self.structured_bindings.get(model_name)?;
         Some(self.bindings[binding].presentation().target())
     }
 
-    pub(crate) fn append_description_for_target(&mut self, target: &CapabilityId, context: &str) {
+    pub(crate) fn append_description_for_target(&mut self, target: &ToolId, context: &str) {
         for definition in &mut self.structured_definitions {
             let Some(binding_index) = self.structured_bindings.get(definition.name()).copied()
             else {
@@ -744,7 +730,7 @@ mod tests {
 
     #[test]
     fn surface_decodes_structured_and_text_presentations() {
-        let tool = CapabilityId::new("test.echo");
+        let tool = ToolId::new("test.echo");
         let registered = BTreeSet::from([tool.clone()]);
         let bindings = vec![
             ToolBinding::new(
@@ -766,7 +752,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .into_invocation();
-        assert_eq!(structured.capability_id(), &tool);
+        assert_eq!(structured.tool_id(), &tool);
         assert_eq!(
             structured.arguments(),
             &serde_json::json!({"value": "hello"})
@@ -782,7 +768,7 @@ mod tests {
     #[test]
     fn surface_rejects_missing_targets_and_conflicting_names() {
         let missing = ToolBinding::new(StructuredTool::new(
-            CapabilityId::new("missing"),
+            ToolId::new("missing"),
             definition("echo"),
         ));
         assert!(matches!(
@@ -790,7 +776,7 @@ mod tests {
             Err(SurfaceError::UnknownTarget { .. })
         ));
 
-        let tool = CapabilityId::new("test.echo");
+        let tool = ToolId::new("test.echo");
         let registered = BTreeSet::from([tool.clone()]);
         let duplicate = vec![
             ToolBinding::new(StructuredTool::new(tool.clone(), definition("echo"))),

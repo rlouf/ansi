@@ -1,3 +1,5 @@
+//! Defines the process and paging capabilities a user interface lends the interpreter.
+
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};

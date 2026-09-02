@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use ansi::Harness;
 use ansi::capability::{
-    Capability, CapabilityErrorCode, CapabilityId, CapabilityOutcome, SessionContext, ToolContract,
+    Capability, CapabilityErrorCode, CapabilityOutcome, SessionContext, ToolContract, ToolId,
 };
 use ansi::provider::model::ModelToolDefinition;
 use ansi::surface::presentation::StructuredTool;
@@ -17,7 +17,7 @@ struct LookupTicket;
 impl Capability for LookupTicket {
     fn contract(&self) -> ToolContract {
         ToolContract::new(
-            CapabilityId::new("project.lookup_ticket"),
+            ToolId::new("project.lookup_ticket"),
             serde_json::json!({
                 "type": "object",
                 "properties": {"id": {"type": "string", "minLength": 1}},
@@ -44,7 +44,7 @@ impl Capability for LookupTicket {
 
 fn build_harness() -> Result<Harness, Box<dyn Error>> {
     let lookup = StructuredTool::new(
-        CapabilityId::new("project.lookup_ticket"),
+        ToolId::new("project.lookup_ticket"),
         ModelToolDefinition::new(
             "lookup_ticket",
             "Look up a project ticket by identifier.",
