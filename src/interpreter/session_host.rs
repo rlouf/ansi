@@ -5,10 +5,24 @@
 //! trait is that boundary, so a second host can replace the first one without
 //! the interface noticing.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use super::{InterpreterError, InterpreterEvent, InterpreterOutcome, InterpreterRequest};
+
+/// Bounds the model calls one submission may use.
+///
+/// Reaching a limited budget ends the submission; the turn is still recorded
+/// and the session awaits the next message.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StepBudget {
+    /// Allows the agent to continue until it finishes or is cancelled.
+    #[default]
+    Unlimited,
+    /// Stops the agent after the specified number of model calls.
+    Limited(NonZeroUsize),
+}
 
 /// Runs one interactive session on behalf of a user interface.
 pub trait SessionHost {

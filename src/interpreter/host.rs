@@ -4,7 +4,7 @@ use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::runtime::agent::UserShellInvocation;
+use crate::transcript::UserShellInvocation;
 
 use super::InterpreterInspection;
 
@@ -30,10 +30,6 @@ impl HostProcessStatus {
             Some(code) => Some(format!("{process} exited with status {code}")),
             None => Some(format!("{process} terminated by signal")),
         }
-    }
-
-    pub(crate) const fn exit_code(self) -> Option<i32> {
-        self.exit_code
     }
 }
 
@@ -103,7 +99,7 @@ pub trait InterpreterHost {
 
 /// Refuses every terminal attachment, for interpreters that run without a user.
 ///
-/// [`Interpreter::new`] installs this host, so headless use needs no host at
+/// A host installs it by default, so headless use needs no terminal at
 /// all: `!` shells and attached diffs are refused with an explanatory error,
 /// `/diff` falls back to a captured `git diff`, and inspections are emitted as
 /// events.
@@ -119,8 +115,6 @@ pub trait InterpreterHost {
 /// assert!(!host.can_show_workspace_diff());
 /// assert!(host.show_workspace_diff(Path::new(".")).is_err());
 /// ```
-///
-/// [`Interpreter::new`]: super::Interpreter::new
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DetachedHost;
 

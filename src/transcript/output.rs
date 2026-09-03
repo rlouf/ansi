@@ -190,3 +190,146 @@ pub(crate) fn format_duration(duration_millis: u64) -> String {
         format!("{seconds}.{tenths}s")
     }
 }
+
+/// Result of one shell command the agent or the person ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandFinished {
+    /// Command that ran.
+    pub command: String,
+    /// Exact terminal state established for the process.
+    pub termination: CommandTermination,
+    /// Wall-clock execution time.
+    pub duration_millis: u64,
+    /// Bounded standard output.
+    pub stdout: String,
+    /// Whether standard output exceeded its capture bound.
+    pub stdout_truncated: bool,
+    /// Bounded standard error.
+    pub stderr: String,
+    /// Whether standard error exceeded its capture bound.
+    pub stderr_truncated: bool,
+}
+
+/// Classifies how a command process terminated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CommandTermination {
+    /// The process exited normally with this status code.
+    Exited {
+        /// Stores the platform exit status.
+        code: i32,
+    },
+    /// The process terminated because of a signal when known by the platform.
+    Signaled {
+        /// Stores the Unix signal number when the platform exposes it.
+        signal: Option<i32>,
+    },
+    /// The process was killed after its configured deadline.
+    TimedOut,
+}
+
+/// Compacts a finished command into the one-line result a transcript shows.
+///
+/// # Examples
+///
+/// ```
+/// use ansi::interpreter::{CommandFinished, CommandOutcome, CommandTermination, compact_command_result};
+///
+/// let command = CommandFinished {
+///     command: "true".to_owned(),
+///     termination: CommandTermination::Exited { code: 0 },
+///     stdout: String::new(),
+///     stderr: String::new(),
+///     stdout_truncated: false,
+///     stderr_truncated: false,
+///     duration_millis: 3,
+/// };
+/// assert_eq!(compact_command_result(&command).outcome, CommandOutcome::Succeeded);
+/// ```
+#[must_use]
+pub fn compact_command_result(command: &CommandFinished) -> CommandResult {
+    let (outcome, exit_code) = match command.termination {
+        CommandTermination::Exited { code: 0 } => (CommandOutcome::Succeeded, Some(0)),
+        CommandTermination::Exited { code } => (CommandOutcome::Failed, Some(code)),
+        CommandTermination::Signaled { signal: _signal } => (CommandOutcome::Signalled, None),
+        CommandTermination::TimedOut => (CommandOutcome::TimedOut, None),
+    };
+    let stdout = command_output_lines(&command.stdout);
+    let stderr = command_output_lines(&command.stderr);
+    let captured_lines = stdout.len().saturating_add(stderr.len());
+    let excerpt = if captured_lines <= 3 {
+        let mut excerpt = stdout;
+        excerpt.extend(stderr);
+        excerpt
+    } else {
+        match outcome {
+            CommandOutcome::Succeeded => {
+                let line = match last_meaningful_line(&stdout) {
+                    Some(line) => Some(line),
+                    None => last_meaningful_line(&stderr),
+                };
+                match line {
+                    Some(line) => vec![line],
+                    None => Vec::new(),
+                }
+            }
+            CommandOutcome::Failed | CommandOutcome::TimedOut | CommandOutcome::Signalled => {
+                let source = if has_meaningful_line(&stderr) {
+                    &stderr
+                } else {
+                    &stdout
+                };
+                trailing_meaningful_lines(source, 5)
+            }
+        }
+    };
+    CommandResult {
+        outcome,
+        exit_code,
+        duration_millis: command.duration_millis,
+        captured_lines,
+        capture_truncated: command.stdout_truncated || command.stderr_truncated,
+        excerpt,
+    }
+}
+
+fn command_output_lines(output: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    for line in output.lines() {
+        lines.push(line.to_owned());
+    }
+    lines
+}
+
+fn has_meaningful_line(lines: &[String]) -> bool {
+    for line in lines {
+        if !line.trim().is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+fn last_meaningful_line(lines: &[String]) -> Option<String> {
+    for line in lines.iter().rev() {
+        if !line.trim().is_empty() {
+            return Some(line.clone());
+        }
+    }
+    None
+}
+
+fn trailing_meaningful_lines(lines: &[String], limit: usize) -> Vec<String> {
+    let mut excerpt = Vec::new();
+    for line in lines.iter().rev() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        excerpt.push(line.clone());
+        if excerpt.len() == limit {
+            break;
+        }
+    }
+    excerpt.reverse();
+    excerpt
+}

@@ -32,13 +32,13 @@ use uuid::Uuid;
 use crate::host::timeline::{self, FORK_EVENT, SHELL_EVENT};
 use crate::host::{ProjectRevision, ProjectRevisionStore, Runtime, host_model};
 use crate::interpreter::{
-    ActionSummary, CommandFinished, CommandOutputInspection, ContextPreview, DetachedHost,
-    InterpreterCommand, InterpreterError, InterpreterEvent, InterpreterHost, InterpreterInspection,
-    InterpreterOutcome, InterpreterRequest, InterpreterSessionSummary, RecordedOutput,
-    RequestInspection, SessionHost, ShellInput, SkillInspection, SkillSummary, StepBudget,
-    TurnInspection, TurnOutcome, TurnSummary, UserShellInvocation, compact_command_result,
+    ActionSummary, CommandFinished, CommandOutputInspection, CommandTermination, ContextPreview,
+    DetachedHost, InterpreterCommand, InterpreterError, InterpreterEvent, InterpreterHost,
+    InterpreterInspection, InterpreterOutcome, InterpreterRequest, InterpreterSessionSummary,
+    RecordedOutput, RequestInspection, SessionHost, ShellInput, SkillInspection, SkillSummary,
+    StepBudget, TurnInspection, TurnOutcome, TurnSummary, UserShellInvocation,
+    compact_command_result,
 };
-use crate::semantic::observation::CommandTermination;
 use crate::transcript::SessionError;
 
 /// Names the built-in agent every plain `ansi` session runs.
@@ -91,6 +91,7 @@ pub struct InteractiveHost {
     host: Box<dyn InterpreterHost>,
     skills: Vec<SkillSummary>,
     pending_notices: Vec<String>,
+    guard: Option<tempfile::TempDir>,
 }
 
 impl InteractiveHost {
@@ -158,6 +159,7 @@ impl InteractiveHost {
             host: Box::new(DetachedHost),
             skills,
             pending_notices: Vec::new(),
+            guard: None,
         };
         match session {
             Some(selector) => {
@@ -181,6 +183,62 @@ impl InteractiveHost {
     #[must_use]
     pub fn workspace(&self) -> &Path {
         &self.workspace
+    }
+
+    /// Returns the slug of the agent the session runs as.
+    #[must_use]
+    pub fn agent_slug(&self) -> &str {
+        &self.agent.slug
+    }
+
+    /// Keeps a value alive for as long as the host, such as a temporary
+    /// directory holding an ephemeral database.
+    #[must_use]
+    pub fn keep(mut self, guard: Option<tempfile::TempDir>) -> Self {
+        self.guard = guard;
+        self
+    }
+
+    /// Switches to the most recently active session in this workspace.
+    ///
+    /// Returns the session when one exists; a workspace without sessions is
+    /// left on the fresh session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InterpreterError`] when the journal cannot be read.
+    pub fn resume_latest(&mut self) -> Result<Option<String>, InterpreterError> {
+        let mut latest: Option<(u64, String)> = None;
+        for summary in self.sessions()? {
+            if summary.id == self.session && summary.preview.is_none() {
+                continue;
+            }
+            let session = summary.id.clone();
+            let filter = EventFilter {
+                session_id: Some(session.clone()),
+                newest_first: true,
+                limit: Some(1),
+                ..EventFilter::default()
+            };
+            let cursor = self
+                .query_events(filter)?
+                .first()
+                .and_then(|event| event.cursor)
+                .unwrap_or(0);
+            let newer = match &latest {
+                Some((best, _session)) => cursor > *best,
+                None => true,
+            };
+            if newer {
+                latest = Some((cursor, session));
+            }
+        }
+        let Some((_cursor, session)) = latest else {
+            return Ok(None);
+        };
+        self.session = session.clone();
+        self.recover_interrupted_calls()?;
+        Ok(Some(session))
     }
 
     /// Stops the runtime actor.

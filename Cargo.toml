@@ -32,9 +32,6 @@ ansi-journal = { path = "crates/journal" }
 ansi-manifest = { path = "crates/manifest" }
 ansi-substrate = { path = "crates/substrate" }
 base64 = "0.22"
-blake3.workspace = true
-cap-fs-ext = "4"
-cap-std = "4"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 chrono-tz = "0.10"
 clap = { version = "4", features = ["derive", "env", "string"], optional = true }
@@ -42,25 +39,19 @@ clap_complete = { version = "4", optional = true }
 croner = "3"
 crossterm = { version = "0.29", optional = true }
 fs2 = "0.4"
-globset = "0.4"
-ignore = "0.4"
 nix = { version = "0.30", features = ["fs", "poll", "process", "signal"] }
 nu-ansi-term = { version = "0.50", optional = true }
-regex = "1"
 reedline = { version = "0.49", optional = true }
 rusqlite.workspace = true
 rustix = { version = "0.38", features = ["fs", "process", "stdio"] }
-schemars = "1.2.2"
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
-serde_yaml_ng = "0.10.0"
 shell-words = "1"
 signal-hook = { version = "0.3", optional = true }
 tempfile.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 unicode-width = { version = "0.2", optional = true }
-wait-timeout = "0.2"
 uuid = { version = "1", features = ["v4"] }
 yaml_serde.workspace = true
 
@@ -68,10 +59,8 @@ yaml_serde.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
 [features]
-default = ["terminal", "http"]
-http = []
+default = ["terminal"]
 terminal = [
-    "http",
     "dep:clap",
     "dep:clap_complete",
     "dep:crossterm",
@@ -92,10 +81,6 @@ required-features = ["terminal"]
 
 [[test]]
 name = "repl"
-required-features = ["terminal"]
-
-[[test]]
-name = "repl_backend"
 required-features = ["terminal"]
 
 [lints.rust]

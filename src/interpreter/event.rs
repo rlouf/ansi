@@ -6,8 +6,7 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use crate::semantic::observation::CommandFinished;
-use crate::transcript::output::{ActionSummary, CommandResult, RecordedOutput};
+use crate::transcript::output::{ActionSummary, CommandFinished, CommandResult, RecordedOutput};
 
 /// Summarizes one submitted turn for history navigation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

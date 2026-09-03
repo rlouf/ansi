@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::interpreter::{
     ActivityKind, CommandOutcome, InterpreterActivity, InterpreterError, InterpreterEvent,
-    InterpreterOutcome, InterpreterRequest, RecordedOutput, SessionHost, TurnOutcome,
+    InterpreterOutcome, InterpreterRequest, SessionHost, TurnOutcome,
 };
 use crate::ui::line::{
     DetailHint, HumanTurnPresenter, OutputStyle, PresentationMode, ReplRenderer,
@@ -271,11 +271,6 @@ pub(super) fn runtime_output_value(output: &InterpreterEvent) -> Value {
     }
 }
 
-pub(super) fn recorded_output_value(output: &RecordedOutput) -> Value {
-    let output = InterpreterEvent::from(output.clone());
-    runtime_output_value(&output)
-}
-
 fn activity_value(kind: &str, activity: &InterpreterActivity) -> Value {
     let (activity_kind, attempt) = match activity.kind {
         ActivityKind::Thinking { attempt } => ("thinking", Some(attempt)),
@@ -309,8 +304,6 @@ mod tests {
         ActionSummary, InterpreterCommand, InterpreterError, InterpreterEvent, InterpreterOutcome,
         InterpreterRequest, ShellInput,
     };
-    use crate::provider::model::ModelError;
-    use crate::runtime::agent::CodingAgentError;
 
     #[test]
     fn turn_and_action_boundaries_have_stable_json_kinds() {
@@ -363,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn completion_distinguishes_success_failure_and_cancellation() {
+    fn completion_distinguishes_success_from_failure() {
         assert_eq!(
             turn_outcome(&Ok(InterpreterOutcome::Continue)),
             TurnOutcome::Succeeded
@@ -371,12 +364,6 @@ mod tests {
         assert_eq!(
             turn_outcome(&Err(InterpreterError::StepLimit { limit: 1 })),
             TurnOutcome::Failed
-        );
-        assert_eq!(
-            turn_outcome(&Err(InterpreterError::Agent(CodingAgentError::Model(
-                ModelError::Cancelled,
-            )))),
-            TurnOutcome::Cancelled
         );
     }
 }

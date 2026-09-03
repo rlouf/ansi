@@ -1,10 +1,10 @@
 use ansi::interpreter::ActionSummary;
 use std::path::PathBuf;
 
+use ansi::interpreter::UserShellInvocation;
 use ansi::interpreter::{
     InterpreterCommand, InterpreterInspection, InterpreterRequest, RecordedOutput, TurnInspection,
 };
-use ansi::runtime::agent::UserShellInvocation;
 use ansi::ui::line::{
     ActivityKind, CommandOutcome, CommandResult, InterpreterActivity, InterpreterEvent,
     InterruptContext, LineAction, MagicCommand, MagicCommandName, OutputStyle, ReplEvent,

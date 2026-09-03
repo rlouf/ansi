@@ -59,8 +59,6 @@ jobs:
         run: rustup toolchain install stable --profile minimal
       - name: Check the headless library
         run: cargo +stable check --lib --no-default-features --locked
-      - name: Check the library with only the HTTP adapters
-        run: cargo +stable check --lib --no-default-features --features http --locked
 
   msrv:
     name: Minimum Rust version
