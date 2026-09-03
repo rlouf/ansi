@@ -564,7 +564,7 @@ async fn probe_runtime(paths: &RuntimePaths) -> StatusReport {
     }
 }
 
-fn lease_is_held(paths: &RuntimePaths) -> Result<bool, String> {
+pub(super) fn lease_is_held(paths: &RuntimePaths) -> Result<bool, String> {
     match fs::symlink_metadata(paths.lock()) {
         Ok(metadata) if metadata.file_type().is_file() => {}
         Ok(_other) => {

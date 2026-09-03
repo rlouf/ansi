@@ -223,6 +223,7 @@ fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, String), CliErro
         SessionRequest::Resume(query) => Some(query.clone()),
         SessionRequest::Fresh | SessionRequest::Continue => None,
     };
+    refuse_served_database(&database)?;
     let mut host = InteractiveHost::open(InteractiveConfig {
         workspace,
         database,
@@ -374,6 +375,28 @@ fn require_workspace_directory(workspace: &std::path::Path) -> Result<(), CliErr
         "--workspace {} {reason}",
         workspace.display()
     )))
+}
+
+/// A REPL runs its own runtime actor; two actors on one database would
+/// compete for the same queue, so a database that `ansi serve` owns is
+/// refused until the REPL can attach to the server instead.
+fn refuse_served_database(database: &std::path::Path) -> Result<(), CliError> {
+    let state_dir = database
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let paths = crate::host::runtime_services::RuntimePaths::new(state_dir);
+    if paths.dispatch() != database {
+        return Ok(());
+    }
+    let held =
+        super::serve::lease_is_held(&paths).map_err(|error| CliError::Io { message: error })?;
+    if held {
+        return Err(usage_error(format!(
+            "a runtime is serving {}; stop it with `ansi stop`, or pass --session-store PATH to use another database",
+            database.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Returns the shared runtime database every workspace uses by default.
