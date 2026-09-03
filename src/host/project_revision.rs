@@ -15,10 +15,8 @@ use ansi_substrate::{canonical_json, hash_bytes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::host::{ExecutorBundle, PythonProviderCatalog, PythonProviderHost, WorkspaceBundle};
-
 const ACTIVE_PROJECT_SCHEMA: &str = "zeta.active_project";
-const ACTIVE_PROJECT_VERSION: u64 = 3;
+const ACTIVE_PROJECT_VERSION: u64 = 4;
 const EXECUTOR_PROFILES_FILE: &str = "executors.yaml";
 const EXECUTOR_PROFILES_VERSION: u64 = 1;
 
@@ -223,13 +221,8 @@ pub struct ProjectRevision {
     project_root: PathBuf,
     revision_id: String,
     agents: BTreeMap<String, AgentSpec>,
-    providers: PythonProviderCatalog,
     #[serde(default = "default_executor_profiles")]
     executor_profiles: BTreeMap<String, ExecutorProfile>,
-    #[serde(default)]
-    workspace_bundles: BTreeMap<String, WorkspaceBundle>,
-    #[serde(default)]
-    executor_bundles: BTreeMap<String, ExecutorBundle>,
 }
 
 impl ProjectRevision {
@@ -379,24 +372,9 @@ impl ProjectRevision {
         self.agents.values()
     }
 
-    /// Returns the Python providers selected for this revision.
-    pub fn providers(&self) -> &PythonProviderCatalog {
-        &self.providers
-    }
-
     /// Returns the named executor profiles selected for this revision.
     pub fn executor_profiles(&self) -> &BTreeMap<String, ExecutorProfile> {
         &self.executor_profiles
-    }
-
-    /// Returns the immutable workspace bundle for one executor profile.
-    pub fn workspace_bundle(&self, profile: &str) -> Option<&WorkspaceBundle> {
-        self.workspace_bundles.get(profile)
-    }
-
-    /// Returns the immutable remote tool bundle for one agent.
-    pub fn executor_bundle(&self, agent: &str) -> Option<&ExecutorBundle> {
-        self.executor_bundles.get(agent)
     }
 
     /// Returns the public active-revision view.
@@ -447,63 +425,13 @@ impl ProjectRevision {
             ))
         })?;
         let executor_profiles = load_executor_profiles(&project_root)?;
-        let providers = load_python_providers(
-            &project_root,
-            executor_profiles
-                .values()
-                .any(|profile| profile.provider() != "local"),
-        )?;
-        let workspace_bundles = executor_profiles
-            .iter()
-            .filter(|(_name, profile)| profile.provider() != "local")
-            .map(|(name, profile)| {
-                WorkspaceBundle::build(&project_root, profile)
-                    .map(|bundle| (name.clone(), bundle))
-                    .map_err(|error| {
-                        ProjectError::new(format!(
-                            "cannot build the workspace bundle for executor profile {name:?}: {error}"
-                        ))
-                    })
-            })
-            .collect::<Result<BTreeMap<_, _>, _>>()?;
-        let executor_bundles = agents
-            .values()
-            .filter(|agent| agent.enabled)
-            .filter(|agent| {
-                executor_profiles
-                    .get(&agent.executor.provider)
-                    .is_some_and(|profile| profile.provider() != "local")
-            })
-            .map(|agent| {
-                let workspace = workspace_bundles
-                    .get(&agent.executor.provider)
-                    .cloned()
-                    .ok_or_else(|| {
-                        ProjectError::new(format!(
-                            "executor profile {:?} has no workspace bundle",
-                            agent.executor.provider
-                        ))
-                    })?;
-                ExecutorBundle::build_for_agent(&project_root, workspace, &providers, agent)
-                    .map(|bundle| (agent.slug.clone(), bundle))
-                    .map_err(|error| {
-                        ProjectError::new(format!(
-                            "cannot build the executor bundle for agent {:?}: {error}",
-                            agent.slug
-                        ))
-                    })
-            })
-            .collect::<Result<BTreeMap<_, _>, _>>()?;
         let mut revision = Self {
             schema: ACTIVE_PROJECT_SCHEMA.to_owned(),
             version: ACTIVE_PROJECT_VERSION,
             project_root,
             revision_id: String::new(),
             agents,
-            providers,
             executor_profiles,
-            workspace_bundles,
-            executor_bundles,
         };
         revision.validate_provider_references(&revision.project_root)?;
         revision.revision_id = revision.expected_id()?;
@@ -572,10 +500,7 @@ impl ProjectRevision {
             "version": self.version,
             "project_root": self.project_root,
             "agents": self.agents,
-            "providers": self.providers,
             "executor_profiles": self.executor_profiles,
-            "workspace_bundles": self.workspace_bundles,
-            "executor_bundles": self.executor_bundles,
         });
         let bytes = canonical_json(&value).map_err(|error| {
             ProjectError::new(format!("cannot calculate project revision id: {error}"))
@@ -595,64 +520,25 @@ impl ProjectRevision {
                     agent.executor.provider
                 )));
             };
-            if executor_profile.provider() != "local"
-                && !self
-                    .providers
-                    .executors()
-                    .contains_key(executor_profile.provider())
-            {
+            if executor_profile.provider() != "local" {
                 return Err(ProjectError::new(format!(
-                    "active project '{}' has agent {:?} with unavailable executor driver {:?}",
+                    "active project '{}' has agent {:?} with executor driver {:?}, but no executor driver is installed",
                     path.display(),
                     agent.slug,
                     executor_profile.provider()
                 )));
             }
-            if executor_profile.provider() != "local" {
-                let bundle = self.workspace_bundles.get(&agent.executor.provider).ok_or_else(|| {
-                    ProjectError::new(format!(
-                        "active project '{}' has agent {:?} with no workspace bundle for executor profile {:?}",
-                        path.display(),
-                        agent.slug,
-                        agent.executor.provider
-                    ))
-                })?;
-                bundle.verify().map_err(|error| {
-                    ProjectError::new(format!(
-                        "active project '{}' has an invalid workspace bundle for executor profile {:?}: {error}",
-                        path.display(),
-                        agent.executor.provider
-                    ))
-                })?;
-                let bundle = self.executor_bundles.get(&agent.slug).ok_or_else(|| {
-                    ProjectError::new(format!(
-                        "active project '{}' has agent {:?} with no executor bundle",
-                        path.display(),
-                        agent.slug
-                    ))
-                })?;
-                bundle.verify().map_err(|error| {
-                    ProjectError::new(format!(
-                        "active project '{}' has an invalid executor bundle for agent {:?}: {error}",
-                        path.display(),
-                        agent.slug
-                    ))
-                })?;
-            }
             if let Some(model) = &agent.model {
-                let selected_python = self.providers.models().contains_key(model.profile());
-                if !selected_python {
-                    crate::host::host_model::validate_profile(model, &self.project_root).map_err(
-                        |error| {
-                            ProjectError::new(format!(
-                                "active project '{}' has agent {:?} with unavailable model {:?}: {error}",
-                                path.display(),
-                                agent.slug,
-                                model.profile()
-                            ))
-                        },
-                    )?;
-                }
+                crate::host::host_model::validate_profile(model, &self.project_root).map_err(
+                    |error| {
+                        ProjectError::new(format!(
+                            "active project '{}' has agent {:?} with unavailable model {:?}: {error}",
+                            path.display(),
+                            agent.slug,
+                            model.profile()
+                        ))
+                    },
+                )?;
             }
             for binding in &agent.ingress {
                 let Some(connector) = &binding.connector else {
@@ -665,35 +551,30 @@ impl ProjectRevision {
                         agent.slug
                     )));
                 }
-                if !self.providers.connectors().contains_key(connector) {
-                    return Err(ProjectError::new(format!(
-                        "active project '{}' has agent {:?} with unavailable connector {connector:?}",
-                        path.display(),
-                        agent.slug
-                    )));
-                }
+                return Err(ProjectError::new(format!(
+                    "active project '{}' has agent {:?} with connector {connector:?}, but no connector provider is installed",
+                    path.display(),
+                    agent.slug
+                )));
             }
             for binding in &agent.egress {
                 let Some(connector) = &binding.connector else {
                     continue;
                 };
-                if !self.providers.connectors().contains_key(connector) {
-                    return Err(ProjectError::new(format!(
-                        "active project '{}' has agent {:?} with unavailable connector {connector:?}",
-                        path.display(),
-                        agent.slug
-                    )));
-                }
+                return Err(ProjectError::new(format!(
+                    "active project '{}' has agent {:?} with connector {connector:?}, but no connector provider is installed",
+                    path.display(),
+                    agent.slug
+                )));
             }
             if agent.tools_inherit {
                 continue;
             }
             for tool in &agent.tools {
-                let selected_python = self.providers.tools().contains_key(tool);
                 let selected_native = native.iter().any(|capability| {
                     capability.id.as_str() == tool || capability.id.model_name() == tool
                 });
-                if !selected_python && !selected_native {
+                if !selected_native {
                     return Err(ProjectError::new(format!(
                         "active project '{}' has agent {:?} with unavailable tool {tool:?}",
                         path.display(),
@@ -777,29 +658,6 @@ fn load_executor_profiles(
         }
     }
     Ok(profiles.profiles)
-}
-
-fn load_python_providers(
-    project_root: &Path,
-    needs_executor_driver: bool,
-) -> Result<PythonProviderCatalog, ProjectError> {
-    if !needs_executor_driver && !has_python_provider_scope(project_root) {
-        return Ok(PythonProviderCatalog::default());
-    }
-    let host = PythonProviderHost::start(project_root).map_err(|error| {
-        ProjectError::new(format!(
-            "cannot load Python providers for '{}': {error}",
-            project_root.display()
-        ))
-    })?;
-    Ok(host.catalog().clone())
-}
-
-fn has_python_provider_scope(project_root: &Path) -> bool {
-    ["models", "tools", "connectors"]
-        .iter()
-        .any(|directory| project_root.join(directory).is_dir())
-        || project_root.join(".venv").is_dir()
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ProjectError> {

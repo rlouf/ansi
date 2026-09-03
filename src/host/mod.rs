@@ -22,25 +22,16 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-pub mod executor_bundle;
 mod host_model;
 pub mod process_executor;
 pub mod project_revision;
-pub mod python_host;
 pub mod runtime;
 pub mod runtime_services;
 
-pub use executor_bundle::{
-    BundleFile, ExecutorBundle, ExecutorCapability, ToolBundle, WorkspaceBundle,
-};
 pub use process_executor::{ProcessExecutor, ProcessExecutorConfig, ProcessLaunch};
 pub use project_revision::{
     ActiveAgent, ActiveProjectStatus, ExecutorProfile, ExecutorReuse, Project, ProjectError,
     ProjectRevision, ProjectRevisionStore,
-};
-pub use python_host::{
-    PythonModelGateway, PythonProvider, PythonProviderCatalog, PythonProviderHost,
-    PythonProviderHostConfig, PythonProviderSource, PythonToolExecutor, SharedPythonProviderHost,
 };
 pub use runtime::{IngressResult, Runtime, RuntimeError, RuntimeStatus, RuntimeWake};
 pub use runtime_services::{

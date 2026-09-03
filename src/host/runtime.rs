@@ -22,11 +22,9 @@ use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 use crate::host::{
-    CancellationToken, ExecutorBundle, ExecutorReuse, ProjectRevision, ProjectRevisionStore,
-    PythonModelGateway, PythonProviderCatalog, PythonProviderHost, PythonToolExecutor, Scheduler,
-    SharedPythonProviderHost, SystemClock, UuidIdSource, attempt_completion, host_model,
+    CancellationToken, ProjectRevision, ProjectRevisionStore, Scheduler, SystemClock, UuidIdSource,
+    attempt_completion, host_model,
 };
-use ansi_substrate::{canonical_json, hash_bytes};
 
 const DUE_ADVANCE_LIMIT: usize = 128;
 const AGENT_CAPACITY: usize = 4;
@@ -38,8 +36,6 @@ const EGRESS_LEASE_MS: u64 = 60_000;
 const EGRESS_HEARTBEAT_MS: i64 = 15_000;
 const EGRESS_WORKER_NAME: &str = "native-egress";
 const SCHEDULE_TICK_INTERVAL_MS: i64 = 30_000;
-const SUBSCRIPTION_TICK_INTERVAL_MS: i64 = 1_000;
-const SUBSCRIPTION_CURSOR_EVENT: &str = "runtime.connector.cursor";
 
 /// Reports a native runtime failure.
 #[derive(Debug)]
@@ -70,14 +66,6 @@ struct AgentTask {
     pub queue_item_id: String,
     /// Supplies the project directory from that revision.
     pub project_root: PathBuf,
-    /// Identifies the exact provider catalog revision for this task.
-    pub project_revision_id: String,
-    /// Carries the selected Python provider catalog for this task.
-    pub providers: PythonProviderCatalog,
-    /// Carries the selected executor profile for this agent.
-    pub executor_profile: crate::host::ExecutorProfile,
-    /// Carries the immutable workspace and tool content for a remote executor.
-    pub executor_bundle: Option<ExecutorBundle>,
     /// Carries the exact declared agent source.
     pub agent: AgentSpec,
     /// Carries the retained triggering event.
@@ -306,8 +294,6 @@ struct EgressTask {
     project_revision_id: String,
     /// Supplies the project directory for the selected revision.
     project_root: PathBuf,
-    /// Carries the selected Python provider catalog for this delivery.
-    providers: PythonProviderCatalog,
     /// Identifies the connector child.
     connector_id: String,
     /// Names the connector method.
@@ -320,28 +306,6 @@ struct EgressTask {
     idempotency_key: String,
     /// Selects the durable retry contract.
     semantics: EffectDeliverySemantics,
-}
-
-/// Describes one connector subscription selected by an agent declaration.
-#[derive(Clone, Debug, PartialEq)]
-struct SubscriptionTarget {
-    /// Identifies one stable connector subscription configuration.
-    key: String,
-    /// Identifies the connector provider.
-    connector_id: String,
-    /// Names the event that this subscription may publish.
-    event_type: String,
-    /// Carries connector-specific subscription selection values.
-    filter: Map<String, Value>,
-    /// Derives the durable ingress identity from a received event.
-    idempotency_key: String,
-}
-
-/// Holds connector subscriptions and their durable cursors.
-struct SubscriptionServices {
-    provider_hosts: ProviderHosts,
-    targets: Vec<SubscriptionTarget>,
-    cursors: BTreeMap<String, Value>,
 }
 
 /// Reports the terminal result of one connector call.
@@ -358,93 +322,12 @@ type AgentRunner = dyn Fn(AgentTask, CancellationToken) -> AgentExecution + Send
 type EgressRunner =
     dyn Fn(EgressTask, CancellationToken) -> EgressExecution + Send + Sync + 'static;
 
-/// Runs direct-model agents with no external capability grants.
-///
-/// This executor supports an agent-level OpenAI-compatible model declaration.
-/// It preserves the durable attempt boundary before native tool execution is
-/// enabled in a later lane.
-#[derive(Clone, Default)]
-struct ProviderHosts {
-    hosts: Arc<Mutex<BTreeMap<String, SharedPythonProviderHost>>>,
-}
-
-impl ProviderHosts {
-    fn host_for(&self, task: &AgentTask) -> Result<Option<SharedPythonProviderHost>, String> {
-        self.host_for_revision(
-            &task.project_root,
-            &task.project_revision_id,
-            &task.providers,
-        )
-    }
-
-    fn host_for_revision(
-        &self,
-        project_root: &Path,
-        project_revision_id: &str,
-        providers: &PythonProviderCatalog,
-    ) -> Result<Option<SharedPythonProviderHost>, String> {
-        if providers.models().is_empty()
-            && providers.tools().is_empty()
-            && providers.connectors().is_empty()
-            && providers.executors().is_empty()
-        {
-            return Ok(None);
-        }
-        let mut hosts = self
-            .hosts
-            .lock()
-            .map_err(|_error| "the Python provider host registry is unavailable".to_owned())?;
-        if let Some(host) = hosts.get(project_revision_id) {
-            return Ok(Some(Arc::clone(host)));
-        }
-        let host = PythonProviderHost::start(project_root).map_err(|error| error.to_string())?;
-        if host.catalog() != providers {
-            return Err(format!(
-                "Python provider catalog changed after revision {}",
-                project_revision_id
-            ));
-        }
-        let host = Arc::new(Mutex::new(host));
-        hosts.insert(project_revision_id.to_owned(), Arc::clone(&host));
-        Ok(Some(host))
-    }
-}
-
-/// Runs one agent with Python providers when its selected model is Python-owned.
-#[derive(Clone, Default)]
-struct AgentExecutor {
-    provider_hosts: ProviderHosts,
-}
+/// Runs one agent with the built-in model gateway and native tools.
+#[derive(Clone)]
+struct AgentExecutor;
 
 impl AgentExecutor {
     fn execute(&self, task: AgentTask, cancellation: CancellationToken) -> AgentExecution {
-        let provider_host = match self.provider_hosts.host_for(&task) {
-            Ok(host) => host,
-            Err(error) => {
-                return AgentExecution::Failed(AgentExecutionError::new(
-                    error,
-                    AttemptFailureCode::AgentExecutionFailed,
-                ));
-            }
-        };
-        let python_model = task.agent.model.as_ref().and_then(|model| {
-            task.providers
-                .models()
-                .get(model.profile())
-                .map(|provider| (model.profile().to_owned(), provider.tool_profile.clone()))
-        });
-        if let (Some(host), Some((model, tool_profile))) = (provider_host.as_ref(), python_model) {
-            return self.execute_python(task, cancellation, Arc::clone(host), model, tool_profile);
-        }
-        self.execute_native(task, cancellation, provider_host)
-    }
-
-    fn execute_native(
-        &self,
-        task: AgentTask,
-        cancellation: CancellationToken,
-        provider_host: Option<SharedPythonProviderHost>,
-    ) -> AgentExecution {
         let model = match host_model::resolve(
             task.agent.model.as_ref(),
             &task.project_root,
@@ -529,36 +412,7 @@ impl AgentExecutor {
         for event_type in &task.agent.publishes {
             publishable_events.insert(event_type.clone(), Value::Null);
         }
-        let capabilities = match provider_host.as_ref() {
-            Some(_host) if !task.providers.tools().is_empty() => {
-                match selected_native_and_python_capabilities(
-                    &task.agent,
-                    &task.providers,
-                    model.tool_profile,
-                ) {
-                    Ok(capabilities) => capabilities,
-                    Err(error) => {
-                        return AgentExecution::Failed(AgentExecutionError::new(
-                            error,
-                            AttemptFailureCode::AgentExecutionFailed,
-                        ));
-                    }
-                }
-            }
-            Some(_) | None => selected_native_capabilities(&task.agent, model.tool_profile),
-        };
-        let remote_executor = task.executor_profile.provider() != "local";
-        let executor_bundle = if remote_executor {
-            let Some(bundle) = task.executor_bundle.clone() else {
-                return AgentExecution::Failed(AgentExecutionError::new(
-                    "the selected remote executor has no executor bundle",
-                    AttemptFailureCode::AgentExecutionFailed,
-                ));
-            };
-            Some(bundle)
-        } else {
-            None
-        };
+        let capabilities = selected_native_capabilities(&task.agent, model.tool_profile);
         let allowed_capabilities = capabilities
             .iter()
             .map(|capability| capability.canonical.id.clone())
@@ -623,233 +477,21 @@ impl AgentExecutor {
         let mut recorder = RuntimeDraftRecorder::new(task.event_sink.clone());
         let mut ids = UuidIdSource::new("agent");
         let clock = SystemClock;
-        let tool_host = if remote_executor {
-            provider_host
-        } else {
-            provider_host.filter(|_host| !task.providers.tools().is_empty())
-        };
-        let result = match tool_host {
-            Some(host) => {
-                let mut executor = if remote_executor {
-                    PythonToolExecutor::with_executor(
-                        host,
-                        executor,
-                        task.executor_profile.provider(),
-                        task.agent.executor.provider.clone(),
-                        task.executor_profile.policy().clone(),
-                        task.executor_profile.reuse(),
-                        executor_instance_name(&task),
-                        executor_bundle
-                            .clone()
-                            .expect("a remote executor has a verified bundle"),
-                    )
-                } else {
-                    PythonToolExecutor::new(host, executor)
-                };
-                let result = runtime.block_on(
-                    ansi_agent::AgentRunner::new(
-                        &capabilities,
-                        &mut gateway,
-                        &mut executor,
-                        &mut observer,
-                        &mut recorder,
-                        &mut ids,
-                        &cancellation,
-                        &clock,
-                    )
-                    .run(&invocation),
-                );
-                let cleanup = executor.finish();
-                match (result, cleanup) {
-                    (Ok(result), Ok(())) => Ok(result),
-                    (Ok(_result), Err(error)) => Err(error.to_string()),
-                    (Err(error), Ok(()) | Err(_)) => Err(error.to_string()),
-                }
-            }
-            None if !remote_executor => runtime
-                .block_on(
-                    ansi_agent::AgentRunner::new(
-                        &capabilities,
-                        &mut gateway,
-                        &mut executor,
-                        &mut observer,
-                        &mut recorder,
-                        &mut ids,
-                        &cancellation,
-                        &clock,
-                    )
-                    .run(&invocation),
+        let result = runtime
+            .block_on(
+                ansi_agent::AgentRunner::new(
+                    &capabilities,
+                    &mut gateway,
+                    &mut executor,
+                    &mut observer,
+                    &mut recorder,
+                    &mut ids,
+                    &cancellation,
+                    &clock,
                 )
-                .map_err(|error| error.to_string()),
-            None => {
-                return AgentExecution::Failed(AgentExecutionError::new(
-                    "the selected executor driver host is unavailable",
-                    AttemptFailureCode::AgentExecutionFailed,
-                ));
-            }
-        };
-        let result = match result {
-            Ok(result) => result,
-            Err(error) => {
-                return AgentExecution::Failed(AgentExecutionError::new(
-                    error.to_string(),
-                    AttemptFailureCode::AgentExecutionFailed,
-                ));
-            }
-        };
-        match attempt_completion(format_timestamp_now(), &result) {
-            Ok(completion) => AgentExecution::Completed(completion),
-            Err(error) => AgentExecution::Failed(AgentExecutionError::new(
-                error.to_string(),
-                AttemptFailureCode::AgentExecutionFailed,
-            )),
-        }
-    }
-
-    fn execute_python(
-        &self,
-        task: AgentTask,
-        cancellation: CancellationToken,
-        host: SharedPythonProviderHost,
-        model: String,
-        tool_profile: Option<Map<String, Value>>,
-    ) -> AgentExecution {
-        let base_directory = agent_base_directory(&task.agent, &task.project_root);
-        let Some(base_directory) = base_directory.to_str() else {
-            return AgentExecution::Failed(AgentExecutionError::new(
-                "the agent base directory is not valid UTF-8",
-                AttemptFailureCode::AgentExecutionFailed,
-            ));
-        };
-        let mut timeline_event = Map::new();
-        timeline_event.insert("id".to_owned(), Value::String(task.event.id.clone()));
-        timeline_event.insert(
-            "type".to_owned(),
-            Value::String(task.event.event_type.clone()),
-        );
-        timeline_event.insert(
-            "source".to_owned(),
-            Value::String(task.event.source.clone()),
-        );
-        timeline_event.insert(
-            "payload".to_owned(),
-            Value::Object(task.event.payload.clone()),
-        );
-        let context = serde_json::to_string(&Value::Object(timeline_event.clone()))
-            .unwrap_or_else(|_error| "{}".to_owned());
-        let mut publishable_events = Map::new();
-        for event_type in &task.agent.publishes {
-            publishable_events.insert(event_type.clone(), Value::Null);
-        }
-        let capabilities =
-            match selected_python_capabilities(&task.agent, &task.providers, tool_profile.as_ref())
-            {
-                Ok(capabilities) => capabilities,
-                Err(error) => {
-                    return AgentExecution::Failed(AgentExecutionError::new(
-                        error,
-                        AttemptFailureCode::AgentExecutionFailed,
-                    ));
-                }
-            };
-        let remote_executor = task.executor_profile.provider() != "local";
-        let executor_bundle = if remote_executor {
-            let Some(bundle) = task.executor_bundle.clone() else {
-                return AgentExecution::Failed(AgentExecutionError::new(
-                    "the selected remote executor has no executor bundle",
-                    AttemptFailureCode::AgentExecutionFailed,
-                ));
-            };
-            Some(bundle)
-        } else {
-            None
-        };
-        let allowed_capabilities = capabilities
-            .iter()
-            .map(|capability| capability.canonical.id.clone())
-            .collect();
-        let invocation = ansi_agent::AgentInvocation {
-            objective: format!("Handle the event {}.", task.event.event_type),
-            timeline: vec![timeline_event],
-            context,
-            system_prompt: Some(task.agent.instructions.clone()),
-            allowed_capabilities,
-            tool_profile: ansi_agent::ToolProfile::Native,
-            max_model_calls: 25,
-            model_name: Some(model.clone()),
-            model_url: None,
-            model_api: Some("python".to_owned()),
-            thinking: None,
-            model_session_id: Some(task.session_id.clone()),
-            max_tokens: 8_192,
-            tool_choice: Value::String("auto".to_owned()),
-            base_directory: Some(base_directory.to_owned()),
-            effect_scope: Some(task.queue_item_id.clone()),
-            source_queue_item_id: Some(task.queue_item_id.clone()),
-            source_agent_id: Some(task.agent.slug.clone()),
-            source_session_id: Some(task.session_id.clone()),
-            caused_by: Some(task.event.id.clone()),
-            event_source: format!("agent:{}", task.agent.slug),
-            session_id: Some(task.session_id.clone()),
-            run_id: Some(task.run_id.clone()),
-            turn_id: task.event.turn_id.clone(),
-            environment: ansi_agent::PromptEnvironment {
-                working_directory: base_directory.to_owned(),
-                calendar_date: Utc::now().date_naive().to_string(),
-            },
-            prompt_transform: ansi_agent::PromptTransform::None,
-            compaction_threshold_tokens: None,
-            deadline_ms: None,
-            publishable_events,
-        };
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build();
-        let Ok(runtime) = runtime else {
-            return AgentExecution::Failed(AgentExecutionError::new(
-                "the native agent runtime cannot start",
-                AttemptFailureCode::AgentExecutionFailed,
-            ));
-        };
-        let native = ansi_agent::NativeToolExecutor::new(ansi_agent::SystemCommandRunner);
-        let mut gateway = PythonModelGateway::new(Arc::clone(&host), model);
-        let mut executor = if task.executor_profile.provider() != "local" {
-            PythonToolExecutor::with_executor(
-                host,
-                native,
-                task.executor_profile.provider(),
-                task.agent.executor.provider.clone(),
-                task.executor_profile.policy().clone(),
-                task.executor_profile.reuse(),
-                executor_instance_name(&task),
-                executor_bundle.expect("a remote executor has a verified bundle"),
+                .run(&invocation),
             )
-        } else {
-            PythonToolExecutor::new(host, native)
-        };
-        let mut observer = RuntimeAgentObserver::new(&task);
-        let mut recorder = RuntimeDraftRecorder::new(task.event_sink.clone());
-        let mut ids = UuidIdSource::new("agent");
-        let clock = SystemClock;
-        let result = runtime.block_on(
-            ansi_agent::AgentRunner::new(
-                &capabilities,
-                &mut gateway,
-                &mut executor,
-                &mut observer,
-                &mut recorder,
-                &mut ids,
-                &cancellation,
-                &clock,
-            )
-            .run(&invocation),
-        );
-        let cleanup = executor.finish();
-        let result = match (result, cleanup) {
-            (Ok(result), Ok(())) => Ok(result),
-            (Ok(_result), Err(error)) => Err(error.to_string()),
-            (Err(error), Ok(()) | Err(_)) => Err(error.to_string()),
-        };
+            .map_err(|error| error.to_string());
         let result = match result {
             Ok(result) => result,
             Err(error) => {
@@ -889,143 +531,6 @@ fn selected_native_capabilities(
     ansi_agent::resolve_capabilities(&selected, profile)
 }
 
-/// Returns the provider-visible name for one reusable executor environment.
-fn executor_instance_name(task: &AgentTask) -> Option<String> {
-    let scope = match task.executor_profile.reuse() {
-        ExecutorReuse::Call => return None,
-        ExecutorReuse::Session => task.session_id.as_str(),
-        ExecutorReuse::Durable => "durable",
-    };
-    let mut identity = Map::new();
-    identity.insert(
-        "project_revision_id".to_owned(),
-        Value::String(task.project_revision_id.clone()),
-    );
-    identity.insert(
-        "agent_slug".to_owned(),
-        Value::String(task.agent.slug.clone()),
-    );
-    identity.insert(
-        "profile".to_owned(),
-        Value::String(task.agent.executor.provider.clone()),
-    );
-    identity.insert(
-        "provider".to_owned(),
-        Value::String(task.executor_profile.provider().to_owned()),
-    );
-    identity.insert(
-        "reuse".to_owned(),
-        Value::String(task.executor_profile.reuse().as_str().to_owned()),
-    );
-    identity.insert("scope".to_owned(), Value::String(scope.to_owned()));
-    identity.insert(
-        "policy".to_owned(),
-        Value::Object(task.executor_profile.policy().clone()),
-    );
-    let bytes = canonical_json(&Value::Object(identity)).ok()?;
-    let hash = hash_bytes(&bytes).to_hex();
-    Some(format!("zeta-{}", &hash[..40]))
-}
-
-fn selected_python_capabilities(
-    agent: &AgentSpec,
-    providers: &PythonProviderCatalog,
-    tool_profile: Option<&Map<String, Value>>,
-) -> Result<Vec<ansi_agent::ResolvedCapability>, String> {
-    let selected = selected_capability_definitions(agent, providers)?;
-    let mut resolved = Vec::with_capacity(selected.len());
-    for capability in selected {
-        let model_name = tool_profile
-            .and_then(|profile| profile.get(capability.id.as_str()))
-            .and_then(Value::as_str)
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| capability.id.model_name())
-            .to_owned();
-        resolved.push(ansi_agent::ResolvedCapability {
-            model_name,
-            model_description: capability.description.clone(),
-            model_input_schema: capability.input_schema.clone(),
-            argument_adapter: ansi_agent::ArgumentAdapter::Identity,
-            canonical: capability,
-        });
-    }
-    Ok(resolved)
-}
-
-fn selected_native_and_python_capabilities(
-    agent: &AgentSpec,
-    providers: &PythonProviderCatalog,
-    profile: ansi_agent::ToolProfile,
-) -> Result<Vec<ansi_agent::ResolvedCapability>, String> {
-    let selected = selected_capability_definitions(agent, providers)?;
-    Ok(profile.resolve(&selected))
-}
-
-fn selected_capability_definitions(
-    agent: &AgentSpec,
-    providers: &PythonProviderCatalog,
-) -> Result<Vec<ansi_agent::Capability>, String> {
-    let native = ansi_agent::native_capabilities();
-    let mut selected = Vec::new();
-    if agent.tools_inherit {
-        selected.extend(native);
-        for provider in providers.tools().values() {
-            selected.push(python_capability(provider)?);
-        }
-        return Ok(selected);
-    }
-    for identifier in &agent.tools {
-        if let Some(provider) = providers.tools().get(identifier) {
-            selected.push(python_capability(provider)?);
-            continue;
-        }
-        let Some(capability) = native.iter().find(|capability| {
-            capability.id.as_str() == identifier || capability.id.model_name() == identifier
-        }) else {
-            return Err(format!(
-                "agent {:?} has unavailable tool {identifier:?}",
-                agent.slug
-            ));
-        };
-        selected.push(capability.clone());
-    }
-    Ok(selected)
-}
-
-fn python_capability(
-    provider: &crate::host::PythonProvider,
-) -> Result<ansi_agent::Capability, String> {
-    let id = provider
-        .id
-        .parse()
-        .map_err(|error: ansi_agent::AgentError| {
-            format!(
-                "Python tool {:?} has an invalid identifier: {error}",
-                provider.id
-            )
-        })?;
-    let input_schema = provider
-        .input_schema
-        .clone()
-        .ok_or_else(|| format!("Python tool provider {:?} has no input schema", provider.id))?;
-    Ok(ansi_agent::Capability {
-        id,
-        description: provider
-            .description
-            .as_deref()
-            .filter(|description| !description.trim().is_empty())
-            .ok_or_else(|| {
-                format!(
-                    "Python tool provider {:?} has no model description",
-                    provider.id
-                )
-            })?
-            .to_owned(),
-        input_schema,
-        delivery_semantics: None,
-    })
-}
-
 fn agent_base_directory(agent: &AgentSpec, project_root: &Path) -> PathBuf {
     let Some(base_directory) = agent.base_dir.as_deref() else {
         return project_root.to_path_buf();
@@ -1050,8 +555,8 @@ fn agent_base_directory(agent: &AgentSpec, project_root: &Path) -> PathBuf {
     }
 }
 
-fn built_in_agent_runner(provider_hosts: ProviderHosts) -> Arc<AgentRunner> {
-    let executor = AgentExecutor { provider_hosts };
+fn built_in_agent_runner() -> Arc<AgentRunner> {
+    let executor = AgentExecutor;
     Arc::new(move |task, cancellation| executor.execute(task, cancellation))
 }
 
@@ -1133,16 +638,13 @@ impl Runtime {
         database_path: impl AsRef<Path>,
         revision: ProjectRevision,
     ) -> Result<Self, RuntimeError> {
-        let provider_hosts = ProviderHosts::default();
-        let agent_runner = built_in_agent_runner(provider_hosts.clone());
-        let egress = built_in_egress_services(&revision, provider_hosts.clone())?;
-        let subscriptions = built_in_subscription_services(&revision, provider_hosts)?;
+        let agent_runner = built_in_agent_runner();
+        let egress = built_in_egress_services(&revision)?;
         Self::start_inner(
             database_path.as_ref(),
             revision,
             Some(agent_runner),
             Some(egress),
-            Some(subscriptions),
         )
     }
 
@@ -1151,7 +653,6 @@ impl Runtime {
         revision: ProjectRevision,
         agent_runner: Option<Arc<AgentRunner>>,
         egress: Option<EgressServices>,
-        mut subscriptions: Option<SubscriptionServices>,
     ) -> Result<Self, RuntimeError> {
         let routes = revision
             .routes()
@@ -1167,9 +668,6 @@ impl Runtime {
             .map_err(|error| RuntimeError::new(error.to_string()))?;
         let dispatch = Dispatch::open(database_path)
             .map_err(|error| RuntimeError::new(format!("cannot open native dispatch: {error}")))?;
-        if let Some(subscriptions) = subscriptions.as_mut() {
-            subscriptions.cursors = load_subscription_cursors(&dispatch)?;
-        }
         let (sender, receiver) = mpsc::channel();
         let (wake, _initial_receiver) = RuntimeWake::new();
         let (progress, _initial_progress_receiver) = broadcast::channel(256);
@@ -1191,7 +689,6 @@ impl Runtime {
                     actor_progress,
                     agent_runner,
                     egress,
-                    subscriptions,
                 )
             })
             .map_err(|error| RuntimeError::new(format!("cannot start dispatch actor: {error}")))?;
@@ -1208,7 +705,7 @@ impl Runtime {
         database_path: impl AsRef<Path>,
         revision: ProjectRevision,
     ) -> Result<Self, RuntimeError> {
-        Self::start_inner(database_path.as_ref(), revision, None, None, None)
+        Self::start_inner(database_path.as_ref(), revision, None, None)
     }
 
     #[cfg(test)]
@@ -1217,13 +714,7 @@ impl Runtime {
         revision: ProjectRevision,
         agent_runner: Arc<AgentRunner>,
     ) -> Result<Self, RuntimeError> {
-        Self::start_inner(
-            database_path.as_ref(),
-            revision,
-            Some(agent_runner),
-            None,
-            None,
-        )
+        Self::start_inner(database_path.as_ref(), revision, Some(agent_runner), None)
     }
 
     #[cfg(test)]
@@ -1242,7 +733,6 @@ impl Runtime {
                 runner: egress_runner,
                 targets,
             }),
-            None,
         )
     }
 
@@ -1362,12 +852,10 @@ struct ActorState {
     routes: Vec<Route>,
     scheduler: Scheduler,
     next_schedule_tick_ms: i64,
-    next_subscription_tick_ms: i64,
     archive: ProjectRevisionStore,
     active_agents: BTreeMap<String, ActiveAgent>,
     active_egress: BTreeMap<String, ActiveEgress>,
     egress: Option<EgressServices>,
-    subscriptions: Option<SubscriptionServices>,
 }
 
 struct ActiveAgent {
@@ -1382,49 +870,12 @@ struct EgressServices {
     targets: BTreeMap<String, EgressTarget>,
 }
 
-fn built_in_egress_services(
-    revision: &ProjectRevision,
-    provider_hosts: ProviderHosts,
-) -> Result<EgressServices, RuntimeError> {
-    let runner = Arc::new(move |task: EgressTask, cancellation: CancellationToken| {
-        let host = match provider_hosts.host_for_revision(
-            &task.project_root,
-            &task.project_revision_id,
-            &task.providers,
-        ) {
-            Ok(Some(host)) => host,
-            Ok(None) => {
-                return EgressExecution::Failed(
-                    "the connector provider host is unavailable".to_owned(),
-                );
-            }
-            Err(error) => return EgressExecution::Failed(error),
-        };
-        let mut request = Map::new();
-        request.insert("operation".to_owned(), Value::String(task.operation));
-        request.insert("payload".to_owned(), Value::Object(task.payload));
-        request.insert("options".to_owned(), Value::Object(task.options));
-        request.insert(
-            "idempotency_key".to_owned(),
-            Value::String(task.idempotency_key),
-        );
-        let mut host = match host.lock() {
-            Ok(host) => host,
-            Err(_error) => {
-                return EgressExecution::Failed(
-                    "the Python connector host is unavailable".to_owned(),
-                );
-            }
-        };
-        match host.deliver(
-            &task.connector_id,
-            request,
-            Some(task.effect_key),
-            &cancellation,
-        ) {
-            Ok(result) => EgressExecution::Completed(result),
-            Err(error) => EgressExecution::Failed(error.to_string()),
-        }
+fn built_in_egress_services(revision: &ProjectRevision) -> Result<EgressServices, RuntimeError> {
+    let runner = Arc::new(|task: EgressTask, _cancellation: CancellationToken| {
+        EgressExecution::Failed(format!(
+            "no connector provider is installed for {:?}",
+            task.connector_id
+        ))
     });
     Ok(EgressServices {
         runner,
@@ -1444,12 +895,6 @@ fn egress_targets(
             let Some(connector_id) = &binding.connector else {
                 continue;
             };
-            if !revision.providers().connectors().contains_key(connector_id) {
-                return Err(RuntimeError::new(format!(
-                    "agent {:?} selects unavailable connector {connector_id:?}",
-                    spec.slug
-                )));
-            }
             let target = EgressTarget::new(
                 connector_id.clone(),
                 binding.event.clone(),
@@ -1466,79 +911,6 @@ fn egress_targets(
         }
     }
     Ok(targets)
-}
-
-fn built_in_subscription_services(
-    revision: &ProjectRevision,
-    provider_hosts: ProviderHosts,
-) -> Result<SubscriptionServices, RuntimeError> {
-    Ok(SubscriptionServices {
-        provider_hosts,
-        targets: subscription_targets(revision)?,
-        cursors: BTreeMap::new(),
-    })
-}
-
-fn subscription_targets(
-    revision: &ProjectRevision,
-) -> Result<Vec<SubscriptionTarget>, RuntimeError> {
-    let mut targets = BTreeMap::new();
-    for agent in revision.active_agents() {
-        let Some(spec) = revision.agent(&agent.slug) else {
-            continue;
-        };
-        for binding in &spec.ingress {
-            let Some(connector_id) = &binding.connector else {
-                continue;
-            };
-            let Some(idempotency_key) = &binding.idempotency_key else {
-                return Err(RuntimeError::new(format!(
-                    "agent {:?} has connector ingress without an idempotency key",
-                    spec.slug
-                )));
-            };
-            if !revision.providers().connectors().contains_key(connector_id) {
-                return Err(RuntimeError::new(format!(
-                    "agent {:?} selects unavailable connector {connector_id:?}",
-                    spec.slug
-                )));
-            }
-            let key = subscription_target_key(
-                connector_id,
-                &binding.event,
-                &binding.filter,
-                idempotency_key,
-            )?;
-            targets
-                .entry(key.clone())
-                .or_insert_with(|| SubscriptionTarget {
-                    key,
-                    connector_id: connector_id.clone(),
-                    event_type: binding.event.clone(),
-                    filter: binding.filter.clone(),
-                    idempotency_key: idempotency_key.clone(),
-                });
-        }
-    }
-    Ok(targets.into_values().collect())
-}
-
-fn subscription_target_key(
-    connector_id: &str,
-    event_type: &str,
-    filter: &Map<String, Value>,
-    idempotency_key: &str,
-) -> Result<String, RuntimeError> {
-    let value = serde_json::json!({
-        "connector": connector_id,
-        "event": event_type,
-        "filter": filter,
-        "idempotency_key": idempotency_key,
-    });
-    let bytes = canonical_json(&value).map_err(|error| {
-        RuntimeError::new(format!("cannot identify connector subscription: {error}"))
-    })?;
-    Ok(format!("subscription:{}", hash_bytes(&bytes)))
 }
 
 struct ActiveEgress {
@@ -1561,25 +933,17 @@ fn run_actor(
     progress: broadcast::Sender<AgentProgress>,
     agent_runner: Option<Arc<AgentRunner>>,
     egress: Option<EgressServices>,
-    subscriptions: Option<SubscriptionServices>,
 ) {
     let now_ms = current_time_ms().unwrap_or(0);
-    let next_subscription_tick_ms = subscriptions
-        .as_ref()
-        .filter(|services| !services.targets.is_empty())
-        .map(|_services| now_ms)
-        .unwrap_or(i64::MAX);
     let mut state = ActorState {
         revision,
         routes,
         scheduler,
         next_schedule_tick_ms: now_ms,
-        next_subscription_tick_ms,
         archive,
         active_agents: BTreeMap::new(),
         active_egress: BTreeMap::new(),
         egress,
-        subscriptions,
     };
     if refresh_actor_state(&mut dispatch, &mut state, &sender, agent_runner.as_ref())
         .unwrap_or(false)
@@ -1733,13 +1097,6 @@ fn run_actor(
                 }
             }
             Received::Deadline => {
-                let subscribed = current_time_ms()
-                    .ok()
-                    .filter(|now_ms| *now_ms >= state.next_subscription_tick_ms)
-                    .map(|now_ms| poll_subscriptions(&mut dispatch, &mut state, now_ms))
-                    .transpose()
-                    .unwrap_or(Some(false))
-                    .unwrap_or(false);
                 let scheduled = current_time_ms()
                     .ok()
                     .filter(|now_ms| *now_ms >= state.next_schedule_tick_ms)
@@ -1759,7 +1116,7 @@ fn run_actor(
                             &sender,
                             agent_runner.as_ref(),
                         )?;
-                        Ok(subscribed || scheduled || renewed || refreshed)
+                        Ok(scheduled || renewed || refreshed)
                     })
                     .unwrap_or(false);
                 if changed {
@@ -1826,7 +1183,6 @@ fn next_actor_deadline(
         agent_heartbeat,
         egress_heartbeat,
         Some(state.next_schedule_tick_ms),
-        Some(state.next_subscription_tick_ms),
     ]
     .into_iter()
     .flatten()
@@ -1845,14 +1201,6 @@ fn reload_actor(state: &mut ActorState, revision: ProjectRevision) -> Result<(),
         .map_err(|error| RuntimeError::new(error.to_string()))?;
     if let Some(egress) = state.egress.as_mut() {
         egress.targets = egress_targets(&revision)?;
-    }
-    if let Some(subscriptions) = state.subscriptions.as_mut() {
-        subscriptions.targets = subscription_targets(&revision)?;
-        state.next_subscription_tick_ms = if subscriptions.targets.is_empty() {
-            i64::MAX
-        } else {
-            current_time_ms()?
-        };
     }
     state.revision = revision;
     state.routes = routes;
@@ -1874,193 +1222,6 @@ fn tick_schedules(
         .map_err(|error| RuntimeError::new(error.to_string()))?;
     route_unrouted(dispatch, &state.routes)?;
     Ok(requested.len())
-}
-
-struct SubscriptionBatch {
-    events: Vec<Map<String, Value>>,
-    cursor: Option<Value>,
-}
-
-fn poll_subscriptions(
-    dispatch: &mut Dispatch,
-    state: &mut ActorState,
-    now_ms: i64,
-) -> Result<bool, RuntimeError> {
-    state.next_subscription_tick_ms = now_ms.saturating_add(SUBSCRIPTION_TICK_INTERVAL_MS);
-    let Some(services) = state.subscriptions.as_mut() else {
-        return Ok(false);
-    };
-    let targets = services.targets.clone();
-    let cursors = services.cursors.clone();
-    let provider_hosts = services.provider_hosts.clone();
-    let revision = state.revision.clone();
-    let routes = state.routes.clone();
-    let mut changed = false;
-    let mut advanced_cursors = Vec::new();
-    for target in targets {
-        let host = provider_hosts
-            .host_for_revision(
-                revision.project_root(),
-                revision.revision_id(),
-                revision.providers(),
-            )
-            .map_err(RuntimeError::new)?;
-        let Some(host) = host else {
-            return Err(RuntimeError::new(
-                "the connector provider host is unavailable",
-            ));
-        };
-        let mut request = Map::new();
-        request.insert(
-            "event_type".to_owned(),
-            Value::String(target.event_type.clone()),
-        );
-        request.insert("filter".to_owned(), Value::Object(target.filter.clone()));
-        if let Some(cursor) = cursors.get(&target.key) {
-            request.insert("cursor".to_owned(), cursor.clone());
-        }
-        let cancellation = CancellationToken::new();
-        let result = host
-            .lock()
-            .map_err(|_error| RuntimeError::new("the Python connector host is unavailable"))?
-            .subscribe(&target.connector_id, request, &cancellation)
-            .map_err(|error| RuntimeError::new(error.to_string()))?;
-        let batch = parse_subscription_batch(result)?;
-        for payload in batch.events {
-            let provisional = Event::from_draft(
-                &next_event_id("connector"),
-                now_ms,
-                DraftEvent {
-                    event_type: target.event_type.clone(),
-                    source: format!("connector:{}", target.connector_id),
-                    payload: payload.clone(),
-                    idempotency_key: None,
-                    caused_by: None,
-                    session_id: None,
-                    run_id: None,
-                    turn_id: None,
-                },
-            );
-            let idempotency_key =
-                ansi_dispatch::render_event_template(&target.idempotency_key, &provisional)
-                    .map_err(|error| RuntimeError::new(error.to_string()))?;
-            let outcome = ingest_and_route(
-                dispatch,
-                &routes,
-                DraftEvent {
-                    event_type: target.event_type.clone(),
-                    source: format!("connector:{}", target.connector_id),
-                    payload,
-                    idempotency_key: Some(idempotency_key),
-                    caused_by: None,
-                    session_id: None,
-                    run_id: None,
-                    turn_id: None,
-                },
-            )?;
-            changed |= outcome.inserted;
-        }
-        if let Some(cursor) = batch.cursor {
-            advanced_cursors.push((target.key, cursor));
-        }
-    }
-    let Some(services) = state.subscriptions.as_mut() else {
-        return Ok(changed);
-    };
-    for (key, cursor) in advanced_cursors {
-        record_subscription_cursor(dispatch, &key, &cursor, now_ms)?;
-        services.cursors.insert(key, cursor);
-        changed = true;
-    }
-    Ok(changed)
-}
-
-fn parse_subscription_batch(
-    mut value: Map<String, Value>,
-) -> Result<SubscriptionBatch, RuntimeError> {
-    let events = match value.remove("events") {
-        Some(Value::Array(events)) => events,
-        Some(_) | None => {
-            return Err(RuntimeError::new(
-                "Python connector subscription result has no events array",
-            ));
-        }
-    };
-    let cursor = value.remove("cursor");
-    if !value.is_empty() {
-        return Err(RuntimeError::new(
-            "Python connector subscription result has unknown fields",
-        ));
-    }
-    let mut payloads = Vec::with_capacity(events.len());
-    for event in events {
-        let Value::Object(payload) = event else {
-            return Err(RuntimeError::new(
-                "Python connector subscription events must be objects",
-            ));
-        };
-        payloads.push(payload);
-    }
-    Ok(SubscriptionBatch {
-        events: payloads,
-        cursor,
-    })
-}
-
-fn load_subscription_cursors(dispatch: &Dispatch) -> Result<BTreeMap<String, Value>, RuntimeError> {
-    let events = dispatch
-        .list_events(&EventFilter {
-            event_type: Some(SUBSCRIPTION_CURSOR_EVENT.to_owned()),
-            ..EventFilter::default()
-        })
-        .map_err(|error| RuntimeError::new(error.to_string()))?;
-    let mut cursors = BTreeMap::new();
-    for event in events {
-        if event.source != "runtime:connector" {
-            continue;
-        }
-        let Some(key) = event.payload.get("subscription").and_then(Value::as_str) else {
-            return Err(RuntimeError::new(
-                "a connector subscription cursor lacks its subscription identity",
-            ));
-        };
-        let Some(cursor) = event.payload.get("cursor") else {
-            return Err(RuntimeError::new(
-                "a connector subscription cursor lacks its cursor value",
-            ));
-        };
-        cursors.insert(key.to_owned(), cursor.clone());
-    }
-    Ok(cursors)
-}
-
-fn record_subscription_cursor(
-    dispatch: &mut Dispatch,
-    key: &str,
-    cursor: &Value,
-    now_ms: i64,
-) -> Result<(), RuntimeError> {
-    let mut payload = Map::new();
-    payload.insert("subscription".to_owned(), Value::String(key.to_owned()));
-    payload.insert("cursor".to_owned(), cursor.clone());
-    let event = Event::from_draft(
-        &next_event_id("connector_cursor"),
-        now_ms,
-        DraftEvent {
-            event_type: SUBSCRIPTION_CURSOR_EVENT.to_owned(),
-            source: "runtime:connector".to_owned(),
-            payload,
-            idempotency_key: None,
-            caused_by: None,
-            session_id: None,
-            run_id: None,
-            turn_id: None,
-        },
-    );
-    dispatch
-        .append_trusted_event(event)
-        .map_err(|error| RuntimeError::new(error.to_string()))?;
-    Ok(())
 }
 
 fn ingest_and_route(
@@ -2554,7 +1715,6 @@ fn build_egress_task(
         effect_key: effect.key().to_owned(),
         project_revision_id,
         project_root: revision.project_root().to_path_buf(),
-        providers: revision.providers().clone(),
         connector_id: value("connector_id")?,
         operation: value("connector_operation")?,
         payload: object("payload")?,
@@ -2666,28 +1826,9 @@ fn build_agent_task(
         .as_str()
         .to_owned();
     let retry_policy = retry_policy_for_agent(&agent.slug, &revision);
-    let executor_profile = revision
-        .executor_profiles()
-        .get(&agent.executor.provider)
-        .cloned()
-        .ok_or_else(|| RuntimeError::new("the queued agent executor profile is absent"))?;
-    let executor_bundle = if executor_profile.provider() == "local" {
-        None
-    } else {
-        Some(
-            revision
-                .executor_bundle(&agent.slug)
-                .cloned()
-                .ok_or_else(|| RuntimeError::new("the queued agent executor bundle is absent"))?,
-        )
-    };
     Ok(AgentTask {
         queue_item_id: claim.queue_item_id().as_str().to_owned(),
         project_root: revision.project_root().to_path_buf(),
-        project_revision_id: revision.revision_id().to_owned(),
-        providers: revision.providers().clone(),
-        executor_profile,
-        executor_bundle,
         agent,
         event,
         session_id,
@@ -2955,83 +2096,6 @@ mod tests {
         )
         .expect("agent source");
         ProjectRevision::load(root).expect("project revision")
-    }
-
-    #[test]
-    fn python_model_profile_maps_canonical_tool_names() {
-        let agent = ansi_manifest::parse_agent(
-            "worker",
-            b"---\nname: Worker\ndescription: Uses a Python tool.\ntools: [web_search]\n---\nWork.\n",
-        )
-        .expect("agent source");
-        let providers: PythonProviderCatalog = serde_json::from_value(serde_json::json!({
-            "models": {},
-            "tools": {"web_search": {
-                "id": "web_search",
-                "source": {"module": "test", "path": null, "distribution": null},
-                "fingerprint": "a".repeat(64),
-                "description": "Search the web for relevant sources.",
-                "tool_profile": null,
-                "input_schema": {"type": "object"},
-                "output_schema": null
-            }},
-            "connectors": {}
-        }))
-        .expect("provider catalog");
-        let profile = serde_json::json!({"web_search": "search"})
-            .as_object()
-            .expect("profile object")
-            .clone();
-
-        let capabilities = selected_python_capabilities(&agent, &providers, Some(&profile))
-            .expect("capabilities resolve");
-
-        assert_eq!(capabilities.len(), 1);
-        assert_eq!(capabilities[0].canonical.id.as_str(), "web_search");
-        assert_eq!(capabilities[0].model_name, "search");
-        assert_eq!(
-            capabilities[0].model_description,
-            "Search the web for relevant sources."
-        );
-    }
-
-    #[test]
-    fn python_tool_without_an_input_schema_is_rejected() {
-        let provider = crate::host::PythonProvider {
-            id: "web_search".to_owned(),
-            source: crate::host::PythonProviderSource {
-                module: "test".to_owned(),
-                path: None,
-                distribution: None,
-            },
-            fingerprint: "a".repeat(64),
-            description: Some("Search the web for relevant sources.".to_owned()),
-            tool_profile: None,
-            input_schema: None,
-            output_schema: None,
-        };
-
-        let error = python_capability(&provider).expect_err("schema must be present");
-
-        assert!(error.contains("has no input schema"));
-    }
-
-    #[test]
-    fn parses_connector_subscription_events_and_cursor() {
-        let batch = parse_subscription_batch(
-            serde_json::json!({
-                "events": [{"message_ts": "1", "text": "hello"}],
-                "cursor": "cursor-1"
-            })
-            .as_object()
-            .expect("subscription result object")
-            .clone(),
-        )
-        .expect("subscription batch");
-
-        assert_eq!(batch.events.len(), 1);
-        assert_eq!(batch.events[0]["text"], "hello");
-        assert_eq!(batch.cursor, Some(Value::String("cursor-1".to_owned())));
     }
 
     fn draft(id: usize) -> DraftEvent {
@@ -3461,14 +2525,6 @@ mod tests {
         let task = AgentTask {
             queue_item_id: "queue-1".to_owned(),
             project_root: temporary.path().to_path_buf(),
-            project_revision_id: revision.revision_id().to_owned(),
-            providers: revision.providers().clone(),
-            executor_profile: revision
-                .executor_profiles()
-                .get("local")
-                .expect("local profile")
-                .clone(),
-            executor_bundle: None,
             agent: revision.agent("worker").expect("worker").clone(),
             event: Event {
                 id: "event-1".to_owned(),
@@ -3488,7 +2544,7 @@ mod tests {
             retry_policy: RetryPolicy::default(),
             event_sink: None,
         };
-        let execution = AgentExecutor::default().execute(task, CancellationToken::new());
+        let execution = AgentExecutor.execute(task, CancellationToken::new());
         let AgentExecution::Completed(completion) = execution else {
             panic!("the native model agent must complete")
         };
