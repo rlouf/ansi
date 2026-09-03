@@ -206,8 +206,21 @@ fn help_exposes_one_session_surface() {
     let output = command().arg("--help").output().unwrap();
     assert!(output.status.success(), "stderr: {}", stderr_of(&output));
     let stdout = stdout_of(&output);
-    assert!(stdout.contains("completions"));
-    assert!(!stdout.contains("  sessions"));
+    for command in [
+        "completions",
+        "serve",
+        "status",
+        "stop",
+        "sessions",
+        "agents",
+        "events",
+        "queue",
+    ] {
+        assert!(
+            stdout.contains(&format!("  {command}")),
+            "missing {command}\n{stdout}"
+        );
+    }
     assert!(!stdout.contains("  skills"));
     assert!(!stdout.contains("  store"));
     assert!(stdout.contains("--resume <SESSION>"));
@@ -561,4 +574,175 @@ fn declared_agents_run_with_their_own_instructions() {
         .collect();
     assert!(tools.contains(&"read"), "{tools:?}");
     assert!(!tools.contains(&"bash"), "{tools:?}");
+}
+
+#[test]
+fn sessions_agents_events_and_queue_read_the_shared_database() {
+    let server = FakeServer::new(vec![
+        tool_call_stream("call_1", "bash", json!({"command": "printf listed"})),
+        assistant_stream("Listed."),
+    ]);
+    let workspace = Workspace::new(&server);
+    fs::create_dir(workspace.path().join("agents")).unwrap();
+    fs::write(
+        workspace.path().join("agents/map.md"),
+        "---\nname: Map\ndescription: Maps the workspace.\nschedules:\n  - cron: \"30 21 * * 0\"\n---\nYou draw maps.\n",
+    )
+    .unwrap();
+    let run = workspace.command().arg("list the files").output().unwrap();
+    assert!(run.status.success(), "stderr: {}", stderr_of(&run));
+    server.finish(2);
+
+    let list = workspace
+        .command()
+        .args(["sessions", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(list.status.success(), "stderr: {}", stderr_of(&list));
+    let sessions: Value = serde_json::from_str(&stdout_of(&list)).unwrap();
+    assert_eq!(sessions.as_array().map(Vec::len), Some(1));
+    assert_eq!(sessions[0]["agent"], "interactive");
+    assert_eq!(sessions[0]["turns"], 1);
+    assert_eq!(sessions[0]["preview"], "list the files");
+    let session = sessions[0]["id"].as_str().unwrap().to_owned();
+
+    let show = workspace
+        .command()
+        .args(["sessions", "show", &session[..12], "--last"])
+        .output()
+        .unwrap();
+    assert!(show.status.success(), "stderr: {}", stderr_of(&show));
+    let shown = stdout_of(&show);
+    assert!(shown.contains("printf listed"), "{shown}");
+    assert!(shown.contains("Listed."), "{shown}");
+
+    let output = workspace
+        .command()
+        .args(["sessions", "show", &session, "--turn", "1", "--output"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "stderr: {}", stderr_of(&output));
+    assert!(
+        stdout_of(&output).contains("listed"),
+        "{}",
+        stdout_of(&output)
+    );
+
+    let request = workspace
+        .command()
+        .args([
+            "sessions",
+            "show",
+            &session,
+            "--turn",
+            "1",
+            "--request",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(request.status.success(), "stderr: {}", stderr_of(&request));
+    let request: Value = serde_json::from_str(&stdout_of(&request)).unwrap();
+    assert_eq!(request["view"]["kind"], "request");
+    assert!(
+        request["view"]["data"]["payload_address"]
+            .as_str()
+            .unwrap()
+            .starts_with("b3:")
+    );
+
+    let agents = workspace
+        .command()
+        .args(["agents", "--json"])
+        .output()
+        .unwrap();
+    assert!(agents.status.success(), "stderr: {}", stderr_of(&agents));
+    let agents: Value = serde_json::from_str(&stdout_of(&agents)).unwrap();
+    assert_eq!(agents["agents"][0]["slug"], "map");
+    assert_eq!(agents["agents"][0]["schedule_count"], 1);
+
+    let events = workspace
+        .command()
+        .args([
+            "events",
+            "--session",
+            &session,
+            "--type",
+            "zeta.tool_call.started",
+        ])
+        .output()
+        .unwrap();
+    assert!(events.status.success(), "stderr: {}", stderr_of(&events));
+    let lines: Vec<Value> = stdout_of(&events)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["payload"]["name"], "bash");
+
+    let queue = workspace
+        .command()
+        .args(["queue", "--json"])
+        .output()
+        .unwrap();
+    assert!(queue.status.success(), "stderr: {}", stderr_of(&queue));
+    let queue: Value = serde_json::from_str(&stdout_of(&queue)).unwrap();
+    assert_eq!(queue[0]["status"], "completed");
+    assert_eq!(queue[0]["input"], "list the files");
+}
+
+#[test]
+fn serve_owns_the_runtime_until_stopped() {
+    let workspace = Workspace::without_model();
+    workspace.point_model_at("http://127.0.0.1:1/v1/chat/completions");
+    fs::create_dir(workspace.path().join("agents")).unwrap();
+    fs::write(
+        workspace.path().join("agents/map.md"),
+        "---\nname: Map\ndescription: Maps the workspace.\nschedules:\n  - cron: \"30 21 * * 0\"\n---\nYou draw maps.\n",
+    )
+    .unwrap();
+    let stopped = workspace.command().arg("status").output().unwrap();
+    assert_eq!(stopped.status.code(), Some(1));
+    assert!(
+        stdout_of(&stopped).starts_with("Runtime: stopped\n"),
+        "{}",
+        stdout_of(&stopped)
+    );
+
+    let mut server = workspace
+        .command()
+        .arg("serve")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut running = None;
+    for _attempt in 0..100 {
+        let status = workspace.command().arg("status").output().unwrap();
+        if status.status.success() {
+            running = Some(stdout_of(&status));
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let running = running.expect("the server reports running within ten seconds");
+    assert!(running.starts_with("Runtime: running\n"), "{running}");
+    assert!(running.contains("map  Maps the workspace."), "{running}");
+
+    let again = workspace.command().arg("serve").output().unwrap();
+    assert!(again.status.success(), "stderr: {}", stderr_of(&again));
+    assert!(stdout_of(&again).starts_with("Runtime is already running."));
+
+    let stop = workspace.command().arg("stop").output().unwrap();
+    assert!(stop.status.success(), "stderr: {}", stderr_of(&stop));
+    assert_eq!(stdout_of(&stop), "Runtime is stopped.\n");
+    let exit = server.wait().unwrap();
+    assert!(exit.success());
+    let after = workspace.command().arg("status").output().unwrap();
+    assert_eq!(after.status.code(), Some(1));
+    assert!(
+        stdout_of(&after).starts_with("Runtime: stopped\n"),
+        "{}",
+        stdout_of(&after)
+    );
 }

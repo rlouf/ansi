@@ -5,8 +5,10 @@
 
 mod args;
 mod entry;
+mod inspect;
 mod output;
 mod repl;
+mod serve;
 
 pub use self::entry::run_coding_cli;
 

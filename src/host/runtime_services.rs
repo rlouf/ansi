@@ -41,7 +41,7 @@ const RUNTIME_SOCKET_NAME: &str = "runtime.sock";
 const RUNTIME_CONTROL_SOCKET_NAME: &str = "runtime-control.sock";
 const RUNTIME_LOG_NAME: &str = "runtime.log";
 const ACTIVE_PROJECT_NAME: &str = "active-project.json";
-const DISPATCH_DATABASE_NAME: &str = "zeta.sqlite3";
+const DISPATCH_DATABASE_NAME: &str = "ansi.sqlite";
 
 /// Names the process mode recorded by one runtime owner.
 ///

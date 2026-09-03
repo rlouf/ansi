@@ -27,6 +27,7 @@ mod host_model;
 pub mod interactive;
 pub mod process_executor;
 pub mod project_revision;
+pub mod projection;
 pub mod runtime;
 pub mod runtime_services;
 mod timeline;
@@ -38,6 +39,7 @@ pub use project_revision::{
     ActiveAgent, ActiveProjectStatus, ExecutorProfile, ExecutorReuse, Project, ProjectError,
     ProjectRevision, ProjectRevisionStore,
 };
+pub use projection::Projection;
 pub use runtime::{IngressResult, Runtime, RuntimeError, RuntimeStatus, RuntimeWake};
 pub use runtime_services::{
     CallbackDraftRecorder, CallbackObserver, CancellationToken, ExecutorSelection,

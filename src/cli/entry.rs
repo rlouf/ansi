@@ -8,7 +8,9 @@ use clap::{CommandFactory, FromArgMatches};
 use clap_complete::Shell;
 
 use super::args::{Cli, Command};
+use super::inspect::{run_agents, run_events, run_queue, run_sessions};
 use super::repl::{CliSessionArgs, run_session};
+use super::serve::{run_serve, run_status, run_stop};
 use super::{CliError, usage_error};
 
 /// Runs the `ansi` command line and returns the process exit code.
@@ -48,10 +50,27 @@ fn protect_root_command_typos(cli: &Cli, literal_prompt: bool) -> Result<(), Cli
     let Some(prompt) = cli.session.prompt.as_deref() else {
         return Ok(());
     };
-    let command = "completions";
-    if edit_distance(prompt, command) > 2 {
-        return Ok(());
+    let mut suggestion = None;
+    let mut best_distance = usize::MAX;
+    for command in [
+        "completions",
+        "serve",
+        "status",
+        "stop",
+        "sessions",
+        "agents",
+        "events",
+        "queue",
+    ] {
+        let distance = edit_distance(prompt, command);
+        if distance <= 2 && distance < best_distance {
+            suggestion = Some(command);
+            best_distance = distance;
+        }
     }
+    let Some(command) = suggestion else {
+        return Ok(());
+    };
     let prompt = shell_words::join([prompt]);
     Err(usage_error(format!(
         "Did you mean `ansi {command}`?\nTo send the text as a literal prompt, run `ansi -- {prompt}`."
@@ -109,6 +128,34 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
             }
             render_completion_guidance(args.shell);
             Ok(0)
+        }
+        Some(Command::Serve(args)) => {
+            reject_run_options(&session)?;
+            run_serve(args, shared)
+        }
+        Some(Command::Status(args)) => {
+            reject_run_options(&session)?;
+            run_status(shared, args.json)
+        }
+        Some(Command::Stop) => {
+            reject_run_options(&session)?;
+            run_stop(shared)
+        }
+        Some(Command::Sessions(args)) => {
+            reject_run_options(&session)?;
+            run_sessions(args, shared)
+        }
+        Some(Command::Agents(args)) => {
+            reject_run_options(&session)?;
+            run_agents(shared, args.json)
+        }
+        Some(Command::Events(args)) => {
+            reject_run_options(&session)?;
+            run_events(args, shared)
+        }
+        Some(Command::Queue(args)) => {
+            reject_run_options(&session)?;
+            run_queue(shared, args.json)
         }
         None => run_session(session, shared),
     }

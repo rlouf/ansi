@@ -143,6 +143,24 @@ calls, tool calls, and the exact prompt each call used are recorded as the
 turn runs, so a session interrupted mid tool call is resumed with that call
 marked as interrupted rather than re-run.
 
+### Inspect and serve
+
+```bash
+ansi sessions list                       # sessions of this workspace, most recent first
+ansi sessions show SESSION --last        # replay the last turn
+ansi sessions show SESSION --turn 2 --request
+ansi agents                              # agents declared in agents/
+ansi events --session SESSION --limit 20 # journal events, one JSON object per line
+ansi queue                               # queue items and their status
+ansi serve                               # run the workspace's agents: schedules fire, events route
+ansi status                              # is a runtime serving this database?
+ansi stop
+```
+
+`ansi serve` owns the runtime for the shared database in the foreground and
+runs the workspace's declared agents on their schedules. Stop it with Ctrl-C or
+`ansi stop` from another terminal.
+
 ## How it works
 
 The runtime is the one zeta built: a journal-v0 store in SQLite with queues,

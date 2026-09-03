@@ -19,24 +19,27 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ansi_agent::{Observation, PromptEnvironment, PromptInput, ToolProfile, build_prompt};
 use ansi_dispatch::{
-    Attempt, AttemptStatus, CancellationIdentities, Dispatch, QueueItem, QueueItemId, RunId,
+    Attempt, AttemptStatus, CancellationIdentities, QueueItem, QueueItemId, RunId,
     RuntimeEventIdentity, SessionId, SessionMessageIdentities, SessionMessageRequest,
 };
-use ansi_journal::{DraftEvent, Event, EventFilter};
+use ansi_journal::{DraftEvent, Event};
 use ansi_manifest::{AgentSpec, parse_agent, parse_skill};
 use ansi_substrate::{Domain, derive};
 use chrono::Utc;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::host::projection::{
+    MODEL_CALL_EVENT, Projection, TOOL_COMPLETED_EVENT, TOOL_FAILED_EVENT, TOOL_STARTED_EVENT,
+    tool_finished, tool_started,
+};
 use crate::host::timeline::{self, FORK_EVENT, SHELL_EVENT};
 use crate::host::{ProjectRevision, ProjectRevisionStore, Runtime, host_model};
 use crate::interpreter::{
-    ActionSummary, CommandFinished, CommandOutputInspection, CommandTermination, ContextPreview,
-    DetachedHost, InterpreterCommand, InterpreterError, InterpreterEvent, InterpreterHost,
-    InterpreterInspection, InterpreterOutcome, InterpreterRequest, InterpreterSessionSummary,
-    RecordedOutput, RequestInspection, SessionHost, ShellInput, SkillInspection, SkillSummary,
-    StepBudget, TurnInspection, TurnOutcome, TurnSummary, UserShellInvocation,
+    CommandFinished, CommandTermination, ContextPreview, DetachedHost, InterpreterCommand,
+    InterpreterError, InterpreterEvent, InterpreterHost, InterpreterInspection, InterpreterOutcome,
+    InterpreterRequest, InterpreterSessionSummary, RequestInspection, SessionHost, ShellInput,
+    SkillInspection, SkillSummary, StepBudget, TurnOutcome, TurnSummary, UserShellInvocation,
     compact_command_result,
 };
 use crate::transcript::SessionError;
@@ -44,11 +47,6 @@ use crate::transcript::SessionError;
 /// Names the built-in agent every plain `ansi` session runs.
 pub const INTERACTIVE_AGENT: &str = "interactive";
 const DEFAULT_INSTRUCTIONS: &str = "You are an expert coding assistant working inside ansi, an interactive session in the user's workspace. Use the tools to read, search, edit, and run things rather than guessing. Read a file before editing it. Keep working until the task is complete, then finish with a concise summary and the checks you ran.";
-const MODEL_CALL_EVENT: &str = "zeta.model_call.completed";
-const TOOL_STARTED_EVENT: &str = "zeta.tool_call.started";
-const TOOL_COMPLETED_EVENT: &str = "zeta.tool_call.completed";
-const TOOL_FAILED_EVENT: &str = "zeta.tool_call.failed";
-const TURN_FAILED_EVENT: &str = "zeta.turn.failed";
 const PROGRESS_POLL: Duration = Duration::from_millis(50);
 const CAPTURE_LIMIT: usize = 12_000;
 static SESSION_NONCE: AtomicU64 = AtomicU64::new(0);
@@ -214,17 +212,10 @@ impl InteractiveHost {
                 continue;
             }
             let session = summary.id.clone();
-            let filter = EventFilter {
-                session_id: Some(session.clone()),
-                newest_first: true,
-                limit: Some(1),
-                ..EventFilter::default()
+            let cursor = {
+                let session = session.clone();
+                self.project(move |projection| projection.latest_cursor(&session))?
             };
-            let cursor = self
-                .query_events(filter)?
-                .first()
-                .and_then(|event| event.cursor)
-                .unwrap_or(0);
             let newer = match &latest {
                 Some((best, _session)) => cursor > *best,
                 None => true,
@@ -419,24 +410,25 @@ impl InteractiveHost {
     }
 
     fn run_events(&self, run_id: &str) -> Result<Vec<Event>, InterpreterError> {
-        let filter = EventFilter {
-            run_id: Some(run_id.to_owned()),
-            ..EventFilter::default()
-        };
-        self.query_events(filter)
+        let run_id = run_id.to_owned();
+        self.project(move |projection| projection.run_events(&run_id))
     }
 
     fn session_events(&self, session: &str) -> Result<Vec<Event>, InterpreterError> {
-        let filter = EventFilter {
-            session_id: Some(session.to_owned()),
-            ..EventFilter::default()
-        };
-        self.query_events(filter)
+        let session = session.to_owned();
+        self.project(move |projection| projection.session_events(&session))
     }
 
-    fn query_events(&self, filter: EventFilter) -> Result<Vec<Event>, InterpreterError> {
+    /// Runs one projection query on the actor's dispatch connection.
+    fn project<T>(
+        &self,
+        query: impl FnOnce(Projection<'_>) -> Result<T, ansi_dispatch::DispatchError> + Send + 'static,
+    ) -> Result<T, InterpreterError>
+    where
+        T: Send + 'static,
+    {
         self.runtime
-            .query(move |dispatch| dispatch.list_events(&filter))
+            .query(move |dispatch| query(Projection::new(dispatch)))
             .map_err(|error| session_error(error.to_string()))?
             .map_err(|error| session_error(error.to_string()))
     }
@@ -452,68 +444,27 @@ impl InteractiveHost {
     /// Returns this session's turns: its queue items in the order they were queued.
     fn turns(&self, session: &str) -> Result<Vec<QueueItem>, InterpreterError> {
         let session = session.to_owned();
-        let mut items = self
-            .runtime
-            .query(|dispatch| dispatch.list_queue_items())
-            .map_err(|error| session_error(error.to_string()))?
-            .map_err(|error| session_error(error.to_string()))?;
-        items.retain(|item| item.session_id().map(SessionId::as_str) == Some(session.as_str()));
-        items.sort_by_key(QueueItem::input_cursor);
-        Ok(items)
+        self.project(move |projection| projection.turns(&session))
     }
 
     fn turn_input(&self, item: &QueueItem) -> Result<String, InterpreterError> {
-        let event_id = item.event_id().to_owned();
-        let event = self
-            .runtime
-            .query(move |dispatch| dispatch.get_event(&event_id))
-            .map_err(|error| session_error(error.to_string()))?
-            .map_err(|error| session_error(error.to_string()))?;
-        Ok(event
-            .and_then(|event| {
-                event
-                    .payload
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .unwrap_or_default())
+        let item = item.clone();
+        self.project(move |projection| projection.turn_input(&item))
     }
 
     fn turn_run(&self, item: &QueueItem) -> Result<Option<String>, InterpreterError> {
-        let queue_item_id = item.id().clone();
-        let attempts = self
-            .runtime
-            .query(|dispatch| dispatch.list_attempts())
-            .map_err(|error| session_error(error.to_string()))?
-            .map_err(|error| session_error(error.to_string()))?;
-        let mut run = None;
-        for attempt in attempts {
-            if attempt.queue_item_id() == &queue_item_id {
-                run = attempt.run_id().map(|run_id| run_id.as_str().to_owned());
-            }
-        }
-        Ok(run)
+        let item = item.clone();
+        self.project(move |projection| projection.turn_run(&item))
     }
 
     fn selected_turn(&self, number: u64) -> Result<Option<QueueItem>, InterpreterError> {
-        let turns = self.turns(&self.session)?;
-        let index = usize::try_from(number.saturating_sub(1)).unwrap_or(usize::MAX);
-        if number == 0 {
-            return Ok(None);
-        }
-        Ok(turns.into_iter().nth(index))
+        let session = self.session.clone();
+        self.project(move |projection| projection.turn(&session, number))
     }
 
     fn history(&self) -> Result<Vec<TurnSummary>, InterpreterError> {
-        let mut summaries = Vec::new();
-        for (index, item) in self.turns(&self.session)?.iter().enumerate() {
-            summaries.push(TurnSummary {
-                turn: u64::try_from(index).unwrap_or(u64::MAX).saturating_add(1),
-                input: self.turn_input(item)?,
-            });
-        }
-        Ok(summaries)
+        let session = self.session.clone();
+        self.project(move |projection| projection.history(&session))
     }
 
     fn show(
@@ -521,27 +472,15 @@ impl InteractiveHost {
         number: u64,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<(), InterpreterError> {
-        let Some(item) = self.selected_turn(number)? else {
+        let session = self.session.clone();
+        let turn = self.project(move |projection| projection.turn_inspection(&session, number))?;
+        let Some(turn) = turn else {
             emit(InterpreterEvent::Error(format!(
                 "turn {number} does not exist"
             )));
             return Ok(());
         };
-        let input = self.turn_input(&item)?;
-        let mut output = Vec::new();
-        if let Some(run) = self.turn_run(&item)? {
-            for event in self.run_events(&run)? {
-                output.extend(recorded_output(&event));
-            }
-        }
-        self.emit_inspection(
-            InterpreterInspection::Turn(Box::new(TurnInspection {
-                turn: number,
-                input,
-                output,
-            })),
-            emit,
-        )
+        self.emit_inspection(InterpreterInspection::Turn(Box::new(turn)), emit)
     }
 
     fn output(
@@ -549,27 +488,15 @@ impl InteractiveHost {
         number: u64,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<(), InterpreterError> {
-        let Some(item) = self.selected_turn(number)? else {
+        let session = self.session.clone();
+        let output = self.project(move |projection| projection.command_output(&session, number))?;
+        let Some(output) = output else {
             emit(InterpreterEvent::Error(format!(
                 "turn {number} does not exist"
             )));
             return Ok(());
         };
-        let mut commands = Vec::new();
-        if let Some(run) = self.turn_run(&item)? {
-            for event in self.run_events(&run)? {
-                if let Some(command) = command_finished(&event) {
-                    commands.push(command);
-                }
-            }
-        }
-        self.emit_inspection(
-            InterpreterInspection::CommandOutput(Box::new(CommandOutputInspection {
-                turn: number,
-                commands,
-            })),
-            emit,
-        )
+        self.emit_inspection(InterpreterInspection::CommandOutput(Box::new(output)), emit)
     }
 
     fn request(
@@ -581,96 +508,24 @@ impl InteractiveHost {
             Some(number) => number,
             None => self.next_turn().saturating_sub(1),
         };
-        let Some(item) = self.selected_turn(number)? else {
+        let model = host_model::resolve(self.agent.model.as_ref(), &self.workspace, &self.session)
+            .map(|resolved| resolved.selection)
+            .ok();
+        let provider = model
+            .as_ref()
+            .map(|model| model.api.clone())
+            .unwrap_or_default();
+        let model = model.map(|model| model.name).unwrap_or_default();
+        let session = self.session.clone();
+        let request = self
+            .project(move |projection| projection.request(&session, number, &provider, &model))?;
+        if request.is_none() {
             emit(InterpreterEvent::Error(match turn {
                 Some(turn) => format!("turn {turn} has no model request"),
                 None => "no model request has been sent".to_owned(),
             }));
-            return Ok(None);
-        };
-        let Some(run) = self.turn_run(&item)? else {
-            emit(InterpreterEvent::Error(format!(
-                "turn {number} has no model request"
-            )));
-            return Ok(None);
-        };
-        let mut model_calls = Vec::new();
-        for event in self.run_events(&run)? {
-            if event.event_type == MODEL_CALL_EVENT {
-                model_calls.push(event);
-            }
         }
-        let Some(last) = model_calls.last() else {
-            emit(InterpreterEvent::Error(format!(
-                "turn {number} has no model request"
-            )));
-            return Ok(None);
-        };
-        let Some(prompt_object_id) = last.payload.get("prompt_object_id").and_then(Value::as_str)
-        else {
-            emit(InterpreterEvent::Error(format!(
-                "turn {number} has no retained prompt"
-            )));
-            return Ok(None);
-        };
-        let prompt_object_id = prompt_object_id.to_owned();
-        let objects = self
-            .runtime
-            .query(move |dispatch| load_prompt(dispatch, &prompt_object_id))
-            .map_err(|error| session_error(error.to_string()))?
-            .map_err(|error| session_error(error.to_string()))?;
-        let Some((prompt, components)) = objects else {
-            emit(InterpreterEvent::Error(format!(
-                "turn {number} has no retained prompt"
-            )));
-            return Ok(None);
-        };
-        let model = host_model::resolve(self.agent.model.as_ref(), &self.workspace, &self.session)
-            .map(|resolved| resolved.selection)
-            .ok();
-        let mut system_prompt = String::new();
-        let mut messages = Vec::new();
-        let mut tools = Vec::new();
-        for component in components {
-            if component.kind == "system_prompt" {
-                system_prompt = component
-                    .data
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-            }
-            if component.kind == "tool_descriptor_set" {
-                tools = component
-                    .data
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-            }
-            if let Some(message) = component.data.get("message") {
-                messages.push(message.clone());
-            }
-        }
-        Ok(Some(RequestInspection {
-            turn: number,
-            index: model_calls.len(),
-            provider: model
-                .as_ref()
-                .map(|model| model.api.clone())
-                .unwrap_or_default(),
-            model: model.map(|model| model.name).unwrap_or_default(),
-            system_prompt,
-            messages,
-            tools,
-            payload: Value::Null,
-            payload_address: prompt
-                .data
-                .get("payload_address")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-        }))
+        Ok(request)
     }
 
     fn context(&self) -> Result<ContextPreview, InterpreterError> {
@@ -731,24 +586,7 @@ impl InteractiveHost {
     }
 
     fn sessions(&self) -> Result<Vec<InterpreterSessionSummary>, InterpreterError> {
-        let items = self
-            .runtime
-            .query(|dispatch| dispatch.list_queue_items())
-            .map_err(|error| session_error(error.to_string()))?
-            .map_err(|error| session_error(error.to_string()))?;
-        let mut first_items: BTreeMap<String, QueueItem> = BTreeMap::new();
-        for item in items {
-            let Some(session) = item.session_id() else {
-                continue;
-            };
-            let replace = match first_items.get(session.as_str()) {
-                Some(existing) => item.input_cursor() < existing.input_cursor(),
-                None => true,
-            };
-            if replace {
-                first_items.insert(session.as_str().to_owned(), item);
-            }
-        }
+        let first_items = self.project(|projection| projection.first_turns())?;
         let mut sessions = Vec::new();
         for (session, item) in first_items {
             if !self.belongs_to_workspace(&item)? {
@@ -1225,26 +1063,6 @@ fn discover_skills(workspace: &Path) -> Vec<SkillSummary> {
     skills
 }
 
-/// Loads a prompt object and its component objects in link order.
-fn load_prompt(
-    dispatch: &Dispatch,
-    prompt_object_id: &str,
-) -> Result<
-    Option<(ansi_substrate::Object, Vec<ansi_substrate::Object>)>,
-    ansi_dispatch::DispatchError,
-> {
-    let Some(prompt) = dispatch.trace_object(prompt_object_id)? else {
-        return Ok(None);
-    };
-    let mut components = Vec::new();
-    for link in &prompt.links {
-        if let Some(component) = dispatch.trace_object(link)? {
-            components.push(component);
-        }
-    }
-    Ok(Some((prompt, components)))
-}
-
 /// Turns a live observation into the events the REPL renders.
 fn progress_events(observation: Observation) -> Vec<InterpreterEvent> {
     match observation {
@@ -1258,176 +1076,6 @@ fn progress_events(observation: Observation) -> Vec<InterpreterEvent> {
             result,
         } => tool_finished(&name, &result),
     }
-}
-
-/// Projects one journal event into the durable output a turn replay shows.
-fn recorded_output(event: &Event) -> Vec<RecordedOutput> {
-    let payload = &event.payload;
-    let name = payload
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("tool");
-    if event.event_type == MODEL_CALL_EVENT {
-        let content = payload.get("content").and_then(Value::as_str).unwrap_or("");
-        if content.is_empty() {
-            return Vec::new();
-        }
-        return vec![RecordedOutput::AssistantText(content.to_owned())];
-    }
-    if event.event_type == TOOL_STARTED_EVENT {
-        let input = payload
-            .get("input")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        return match tool_started(name, &input) {
-            InterpreterEvent::ShellCommand(command) => vec![RecordedOutput::ShellCommand(command)],
-            InterpreterEvent::ActionStarted(summary) => {
-                vec![RecordedOutput::ActionStarted(summary)]
-            }
-            _other => Vec::new(),
-        };
-    }
-    if event.event_type == TOOL_COMPLETED_EVENT || event.event_type == TOOL_FAILED_EVENT {
-        let result = payload
-            .get("result")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let mut output = Vec::new();
-        for finished in tool_finished(name, &result) {
-            match finished {
-                InterpreterEvent::CommandResult(result) => {
-                    output.push(RecordedOutput::CommandResult(result));
-                }
-                InterpreterEvent::FileEdited(path) => output.push(RecordedOutput::FileEdited(path)),
-                InterpreterEvent::Error(error) => output.push(RecordedOutput::Error(error)),
-                _other => {}
-            }
-        }
-        return output;
-    }
-    if event.event_type == TURN_FAILED_EVENT {
-        let reason = payload
-            .get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or("aborted");
-        return vec![RecordedOutput::Error(format!("turn aborted: {reason}"))];
-    }
-    Vec::new()
-}
-
-fn tool_started(name: &str, input: &Map<String, Value>) -> InterpreterEvent {
-    let text = |key: &str| {
-        input
-            .get(key)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned()
-    };
-    match name {
-        "bash" | "exec_command" => InterpreterEvent::ShellCommand(text("command")),
-        "read" => InterpreterEvent::ActionStarted(ActionSummary::Read { path: text("path") }),
-        "write" => InterpreterEvent::ActionStarted(ActionSummary::Write { path: text("path") }),
-        "edit" | "patch" | "apply_patch" => {
-            InterpreterEvent::ActionStarted(ActionSummary::Edit { path: text("path") })
-        }
-        "ls" => InterpreterEvent::ActionStarted(ActionSummary::Glob {
-            pattern: text("path"),
-        }),
-        "grep" | "ast_grep" => InterpreterEvent::ActionStarted(ActionSummary::Search {
-            pattern: text("pattern"),
-        }),
-        other => InterpreterEvent::ActionStarted(ActionSummary::Capability {
-            tool: other.to_owned(),
-        }),
-    }
-}
-
-fn tool_finished(name: &str, result: &Map<String, Value>) -> Vec<InterpreterEvent> {
-    let ok = result.get("ok") == Some(&Value::Bool(true));
-    match name {
-        "bash" | "exec_command" => {
-            let Some(finished) = command_from_result(result) else {
-                return Vec::new();
-            };
-            vec![InterpreterEvent::CommandResult(compact_command_result(
-                &finished,
-            ))]
-        }
-        "write" | "edit" | "patch" | "apply_patch" if ok => {
-            let path = result
-                .get("metadata")
-                .and_then(|metadata| metadata.get("path"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if path.is_empty() {
-                return Vec::new();
-            }
-            vec![InterpreterEvent::FileEdited(PathBuf::from(path))]
-        }
-        _other if ok => Vec::new(),
-        other => {
-            let message = result
-                .get("error")
-                .and_then(|error| error.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or("failed");
-            vec![InterpreterEvent::Error(format!("{other}: {message}"))]
-        }
-    }
-}
-
-fn command_finished(event: &Event) -> Option<CommandFinished> {
-    if event.event_type != TOOL_COMPLETED_EVENT && event.event_type != TOOL_FAILED_EVENT {
-        return None;
-    }
-    let name = event.payload.get("name").and_then(Value::as_str)?;
-    if name != "bash" && name != "exec_command" {
-        return None;
-    }
-    command_from_result(event.payload.get("result")?.as_object()?)
-}
-
-/// Rebuilds a finished command from the bash tool's result object.
-fn command_from_result(result: &Map<String, Value>) -> Option<CommandFinished> {
-    let metadata = result.get("metadata")?.as_object()?;
-    let command = metadata.get("command")?.as_str()?.to_owned();
-    let status = metadata.get("status").and_then(Value::as_i64).unwrap_or(-1);
-    let timed_out = metadata.get("timed_out").and_then(Value::as_bool) == Some(true);
-    let text = result
-        .get("content")
-        .and_then(Value::as_array)
-        .and_then(|content| content.first())
-        .and_then(|first| first.get("text"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let termination = if timed_out {
-        CommandTermination::TimedOut
-    } else {
-        CommandTermination::Exited {
-            code: i32::try_from(status).unwrap_or(-1),
-        }
-    };
-    Some(CommandFinished {
-        command,
-        termination,
-        duration_millis: metadata
-            .get("duration_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        stdout: text,
-        stdout_truncated: metadata
-            .get("stdout_truncated")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        stderr: String::new(),
-        stderr_truncated: metadata
-            .get("stderr_truncated")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-    })
 }
 
 /// Runs a captured shell command for the person, not the model.
@@ -1554,47 +1202,5 @@ mod tests {
         assert!(agent.instructions.starts_with("Be brief."));
         assert!(agent.instructions.contains("release: Cuts a release."));
         assert!(agent.tools_inherit);
-    }
-
-    #[test]
-    fn bash_results_become_command_results_and_edits_become_file_notices() {
-        let bash = json!({
-            "ok": false,
-            "content": [{"type": "text", "text": "boom"}],
-            "metadata": {"command": "false", "status": 1, "duration_ms": 3, "timed_out": false,
-                         "stdout_truncated": false, "stderr_truncated": false},
-        });
-        let events = tool_finished("bash", bash.as_object().unwrap());
-        let [InterpreterEvent::CommandResult(result)] = events.as_slice() else {
-            panic!("bash results must render as command results");
-        };
-        assert_eq!(result.exit_code, Some(1));
-
-        let edit = json!({"ok": true, "metadata": {"path": "src/lib.rs"}});
-        assert_eq!(
-            tool_finished("edit", edit.as_object().unwrap()),
-            vec![InterpreterEvent::FileEdited(PathBuf::from("src/lib.rs"))]
-        );
-        let failed = json!({"ok": false, "error": {"code": "missing", "message": "no file"}});
-        assert_eq!(
-            tool_finished("read", failed.as_object().unwrap()),
-            vec![InterpreterEvent::Error("read: no file".to_owned())]
-        );
-    }
-
-    #[test]
-    fn started_tools_render_as_shell_commands_or_actions() {
-        let input = json!({"command": "ls -la"}).as_object().cloned().unwrap();
-        assert_eq!(
-            tool_started("bash", &input),
-            InterpreterEvent::ShellCommand("ls -la".to_owned())
-        );
-        let input = json!({"path": "README.md"}).as_object().cloned().unwrap();
-        assert_eq!(
-            tool_started("read", &input),
-            InterpreterEvent::ActionStarted(ActionSummary::Read {
-                path: "README.md".to_owned()
-            })
-        );
     }
 }
