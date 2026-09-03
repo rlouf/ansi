@@ -17,6 +17,8 @@ crates/substrate/    ansi-substrate, implementing spec/substrate-v0.md
 crates/journal/      ansi-journal, implementing spec/journal-v0.md
 crates/ipc/          ansi-ipc, implementing spec/ipc-v0.md
 crates/manifest/     ansi-manifest, agent declarations and project manifests
+crates/dispatch/     ansi-dispatch, the SQLite journal-v0 store, queues, claims, and waits
+crates/agent/        ansi-agent, the provider-neutral agent runner and its tools
 spec/                the specifications and their conformance vectors
 ```
 
