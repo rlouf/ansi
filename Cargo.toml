@@ -13,11 +13,15 @@ resolver = "2"
 blake3 = { version = "1.8.6", features = ["mmap"] }
 jsonschema = { version = "0.33", default-features = false }
 minijinja = { version = "2", default-features = false, features = ["builtins", "macros", "serde"] }
+num-bigint = "0.4"
 proptest = "1"
+rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"] }
+rustpython-format = { version = "0.4", default-features = false, features = ["num-bigint"] }
 serde = { version = "1.0.219", features = ["derive"] }
 # Exact: canonical float rendering is part of the on-disk identity format.
 serde_json = { version = "=1.0.140", features = ["arbitrary_precision"] }
 tempfile = "3"
+time = { version = "0.3", features = ["formatting", "parsing"] }
 yaml_serde = "0.10"
 
 [dependencies]
@@ -37,7 +41,7 @@ nix = { version = "0.30", features = ["fs", "poll", "process", "signal"] }
 nu-ansi-term = { version = "0.50", optional = true }
 regex = "1"
 reedline = { version = "0.49", optional = true }
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite.workspace = true
 schemars = "1.2.2"
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "ansi-dispatch"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+license = "Apache-2.0"
+
+[dependencies]
+num-bigint.workspace = true
+rusqlite.workspace = true
+rustpython-format.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+ansi-journal = { path = "../journal" }
+ansi-substrate = { path = "../substrate" }
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
