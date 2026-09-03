@@ -29,7 +29,7 @@ use super::inspect::TranscriptInspector;
 use super::record::{deferred_output, known_paths};
 use super::{
     InterpreterCommand, InterpreterEvent, InterpreterInspection, InterpreterOutcome,
-    InterpreterRequest, ShellInput, SkillInspection, TurnOutcome,
+    InterpreterRequest, ShellInput, TurnOutcome,
 };
 
 /// Selects the maximum number of model/tool steps for one user submission.
@@ -674,14 +674,17 @@ where
             InterpreterCommand::Output(number) => self.output(number, emit)?,
             InterpreterCommand::Context => {
                 let preview = self.agent.preview_prompt()?;
-                let inspection = InterpreterInspection::Context(Box::new(preview));
+                let inspection = InterpreterInspection::Context(Box::new(
+                    super::inspect::context_preview(&preview),
+                ));
                 self.emit_inspection(inspection, emit)?;
             }
             InterpreterCommand::Skills => {
-                let inspection = InterpreterInspection::Skills(Box::new(SkillInspection {
-                    catalog: self.agent.skill_catalog().clone(),
-                    active: self.agent.active_skills().to_vec(),
-                }));
+                let inspection =
+                    InterpreterInspection::Skills(Box::new(super::inspect::skill_inspection(
+                        self.agent.skill_catalog(),
+                        self.agent.active_skills(),
+                    )));
                 self.emit_inspection(inspection, emit)?;
             }
             InterpreterCommand::Request(turn) => self.request(turn, emit)?,
@@ -725,7 +728,13 @@ where
             emit(InterpreterEvent::Error(message));
             return Ok(());
         };
-        self.emit_inspection(InterpreterInspection::Request(Box::new(attempt)), emit)?;
+        let turn = turn.unwrap_or_else(|| self.sessions.next_turn().saturating_sub(1));
+        self.emit_inspection(
+            InterpreterInspection::Request(Box::new(super::inspect::request_inspection(
+                turn, &attempt,
+            ))),
+            emit,
+        )?;
         Ok(())
     }
 
@@ -751,8 +760,8 @@ where
         };
         self.emit_inspection(
             InterpreterInspection::RequestDiff {
-                before: Box::new(before_attempt),
-                after: Box::new(after_attempt),
+                before: Box::new(super::inspect::request_inspection(before, &before_attempt)),
+                after: Box::new(super::inspect::request_inspection(after, &after_attempt)),
             },
             emit,
         )?;

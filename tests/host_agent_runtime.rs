@@ -420,19 +420,32 @@ async fn runner_streams_http_reads_native_file_and_finishes() {
     assert_eq!(result.final_answer, "The file says ready.");
     assert_eq!(result.stop_reason, Some(RunStopReason::Finished));
     assert!(result.answer_streamed);
-    assert_eq!(
-        *observations
-            .lock()
-            .expect("the observation lock must be available"),
-        [
-            Observation::TextDelta {
-                text: "The file says ".to_owned(),
-            },
-            Observation::TextDelta {
-                text: "ready.".to_owned(),
-            },
-        ],
-    );
+    let observed = observations
+        .lock()
+        .expect("the observation lock must be available")
+        .clone();
+    let [
+        Observation::ToolCallStarted {
+            name: started,
+            input,
+        },
+        Observation::ToolCallFinished {
+            name: finished,
+            status,
+            result: _,
+        },
+        Observation::TextDelta { text: first },
+        Observation::TextDelta { text: second },
+    ] = observed.as_slice()
+    else {
+        panic!("the run must report the tool call and both answer fragments: {observed:?}");
+    };
+    assert_eq!(started, "read");
+    assert_eq!(finished, "read");
+    assert_eq!(status, "completed");
+    assert!(input.contains_key("path"));
+    assert_eq!(first, "The file says ");
+    assert_eq!(second, "ready.");
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0]["tools"].as_array().map(Vec::len), Some(1));
     assert_eq!(requests[0]["tools"][0]["function"]["name"], "read");

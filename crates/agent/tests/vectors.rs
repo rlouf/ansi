@@ -674,6 +674,7 @@ fn context_budget_uses_latest_provider_telemetry() {
 fn shared_invocation_vectors_match_python_ground_truth() {
     let vectors: InvocationVectors = serde_json::from_value(vectors("invocations.json")).unwrap();
     assert_eq!(vectors.version, 2);
+    let mut refreshed_observations = Vec::new();
     for case in vectors.cases.into_iter().filter(|case| {
         !case.capabilities.iter().any(|capability| {
             matches!(
@@ -769,8 +770,42 @@ fn shared_invocation_vectors_match_python_ground_truth() {
             "executor_calls": executor.calls,
             "trace": result.trace,
         });
+        if std::env::var_os("ANSI_UPDATE_AGENT_VECTORS").is_some() {
+            refreshed_observations.push((name.clone(), actual["observations"].clone()));
+            continue;
+        }
         assert_eq!(actual, expected, "invocation case {name}");
     }
+    if !refreshed_observations.is_empty() {
+        write_observations("invocations.json", &refreshed_observations);
+    }
+}
+
+/// Rewrites the expected observations of the named cases in place.
+///
+/// The runner's observations are the one part of the invocation vectors that
+/// this repository owns rather than inherits, so they can be refreshed from a
+/// run by setting `ANSI_UPDATE_AGENT_VECTORS`; every other expectation stays
+/// hand-checked.
+fn write_observations(name: &str, observations: &[(String, Value)]) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("spec/vectors/agent")
+        .join(name);
+    let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for case in document["cases"].as_array_mut().unwrap() {
+        for (case_name, observed) in observations {
+            if case["name"] == json!(case_name) {
+                case["expected"]["observations"] = observed.clone();
+            }
+        }
+    }
+    let mut rendered = serde_json::to_string_pretty(&document).unwrap();
+    rendered.push('\n');
+    fs::write(path, rendered).unwrap();
 }
 
 #[test]

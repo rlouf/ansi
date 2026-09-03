@@ -463,7 +463,32 @@
             "turn_id": null
           }
         ],
-        "observations": [],
+        "observations": [
+          {
+            "kind": "tool_call_started",
+            "name": "lookup",
+            "input": {
+              "key": "version"
+            }
+          },
+          {
+            "kind": "tool_call_finished",
+            "name": "lookup",
+            "status": "completed",
+            "result": {
+              "ok": true,
+              "content": [
+                {
+                  "type": "text",
+                  "text": "1.0"
+                }
+              ],
+              "metadata": {
+                "key": "version"
+              }
+            }
+          }
+        ],
         "requests": [],
         "prompt_traces": [
           {
@@ -1022,7 +1047,27 @@
             "turn_id": null
           }
         ],
-        "observations": [],
+        "observations": [
+          {
+            "kind": "tool_call_started",
+            "name": "lookup",
+            "input": {
+              "key": "version"
+            }
+          },
+          {
+            "kind": "tool_call_finished",
+            "name": "lookup",
+            "status": "refused",
+            "result": {
+              "ok": false,
+              "error": {
+                "code": "disallowed-tool",
+                "message": "tool is not allowed for this run: lookup"
+              }
+            }
+          }
+        ],
         "requests": [],
         "prompt_traces": [
           {
@@ -1489,7 +1534,28 @@
             "turn_id": null
           }
         ],
-        "observations": [],
+        "observations": [
+          {
+            "kind": "tool_call_started",
+            "name": "wait_for",
+            "input": {
+              "event_type": "review.completed",
+              "fields": {
+                "status": "approved"
+              }
+            }
+          },
+          {
+            "kind": "tool_call_finished",
+            "name": "wait_for",
+            "status": "completed",
+            "result": {
+              "ok": true,
+              "handle": "wait_b3:60372c6af494bac7b510d36d770415c450b8fb80005ea792723bab4c0631a0b6",
+              "stop": true
+            }
+          }
+        ],
         "requests": [
           {
             "type": "wait",
@@ -2035,7 +2101,44 @@
             "turn_id": null
           }
         ],
-        "observations": [],
+        "observations": [
+          {
+            "kind": "tool_call_started",
+            "name": "lookup",
+            "input": {}
+          },
+          {
+            "kind": "tool_call_finished",
+            "name": "lookup",
+            "status": "refused",
+            "result": {
+              "ok": false,
+              "error": {
+                "code": "invalid-json-args",
+                "message": "Expecting value: line 1 column 8 (char 7)"
+              }
+            }
+          },
+          {
+            "kind": "tool_call_started",
+            "name": "exec_command",
+            "input": {
+              "cmd": "pytest"
+            }
+          },
+          {
+            "kind": "tool_call_finished",
+            "name": "exec_command",
+            "status": "failed",
+            "result": {
+              "ok": false,
+              "error": {
+                "code": "invalid-tool-args",
+                "message": "canonical arguments: 'timeout' is a required property"
+              }
+            }
+          }
+        ],
         "requests": [],
         "prompt_traces": [
           {
@@ -2835,7 +2938,29 @@
             "turn_id": null
           }
         ],
-        "observations": [],
+        "observations": [
+          {
+            "kind": "tool_call_started",
+            "name": "exec_command",
+            "input": {
+              "cmd": "pytest"
+            }
+          },
+          {
+            "kind": "tool_call_finished",
+            "name": "exec_command",
+            "status": "completed",
+            "result": {
+              "ok": true,
+              "content": [
+                {
+                  "type": "text",
+                  "text": "tests passed"
+                }
+              ]
+            }
+          }
+        ],
         "requests": [],
         "prompt_traces": [
           {
@@ -3591,7 +3716,29 @@
             "turn_id": null
           }
         ],
-        "observations": [],
+        "observations": [
+          {
+            "kind": "tool_call_started",
+            "name": "bash",
+            "input": {
+              "command": "pytest"
+            }
+          },
+          {
+            "kind": "tool_call_finished",
+            "name": "bash",
+            "status": "completed",
+            "result": {
+              "ok": true,
+              "content": [
+                {
+                  "type": "text",
+                  "text": "tests passed"
+                }
+              ]
+            }
+          }
+        ],
         "requests": [],
         "prompt_traces": [
           {
@@ -4500,7 +4647,150 @@
             "turn_id": null
           }
         ],
-        "observations": [],
+        "observations": [
+          {
+            "kind": "tool_call_started",
+            "name": "publish_event",
+            "input": {
+              "event_type": "issue.triaged",
+              "payload": {
+                "status": "ready"
+              },
+              "at": "not-a-date"
+            }
+          },
+          {
+            "kind": "tool_call_finished",
+            "name": "publish_event",
+            "status": "failed",
+            "result": {
+              "ok": false,
+              "error": {
+                "code": "invalid-publish-time",
+                "message": "at must be an ISO 8601 date-time with a UTC offset"
+              }
+            }
+          },
+          {
+            "kind": "tool_call_started",
+            "name": "publish_event",
+            "input": {
+              "event_type": "issue.triaged",
+              "payload": {
+                "status": "ready"
+              },
+              "at": "2030-01-02T03:04:05"
+            }
+          },
+          {
+            "kind": "tool_call_finished",
+            "name": "publish_event",
+            "status": "failed",
+            "result": {
+              "ok": false,
+              "error": {
+                "code": "invalid-publish-time",
+                "message": "at must include a UTC offset"
+              }
+            }
+          },
+          {
+            "kind": "tool_call_started",
+            "name": "publish_event",
+            "input": {
+              "event_type": "issue.triaged",
+              "payload": {
+                "status": "ready"
+              },
+              "at": "2030-01-02T05:04:05+02:00"
+            }
+          },
+          {
+            "kind": "tool_call_finished",
+            "name": "publish_event",
+            "status": "completed",
+            "result": {
+              "ok": true,
+              "handle": "pub_b3:f91a68b93dd0ff628d2a35e52f0ebccf35b7c688aa62a48c317040e6739af65d"
+            }
+          },
+          {
+            "kind": "tool_call_started",
+            "name": "cancel",
+            "input": {
+              "handle": "wait_0123456789abcdef01234567",
+              "reason": "No longer needed."
+            }
+          },
+          {
+            "kind": "tool_call_finished",
+            "name": "cancel",
+            "status": "completed",
+            "result": {
+              "ok": true,
+              "handle": "wait_0123456789abcdef01234567",
+              "status": "requested"
+            }
+          },
+          {
+            "kind": "tool_call_started",
+            "name": "wait_for",
+            "input": {
+              "event_type": "issue.updated",
+              "deadline": "not-a-date"
+            }
+          },
+          {
+            "kind": "tool_call_finished",
+            "name": "wait_for",
+            "status": "failed",
+            "result": {
+              "ok": false,
+              "error": {
+                "code": "invalid-wait-deadline",
+                "message": "deadline must be an ISO 8601 date-time with a UTC offset"
+              }
+            }
+          },
+          {
+            "kind": "tool_call_started",
+            "name": "wait_for",
+            "input": {
+              "event_type": "issue.updated",
+              "deadline": "2030-01-02T03:04:05"
+            }
+          },
+          {
+            "kind": "tool_call_finished",
+            "name": "wait_for",
+            "status": "failed",
+            "result": {
+              "ok": false,
+              "error": {
+                "code": "invalid-wait-deadline",
+                "message": "deadline must include a UTC offset"
+              }
+            }
+          },
+          {
+            "kind": "tool_call_started",
+            "name": "wait_for",
+            "input": {
+              "event_type": "issue.updated",
+              "deadline": "2030-01-02T05:04:05+02:00"
+            }
+          },
+          {
+            "kind": "tool_call_finished",
+            "name": "wait_for",
+            "status": "completed",
+            "result": {
+              "ok": true,
+              "handle": "wait_b3:280abafa8485622f5a541539dc7d7ea41787115e5a5c53f52d2253aa7597babd",
+              "stop": true
+            }
+          }
+        ],
         "requests": [
           {
             "type": "publish",

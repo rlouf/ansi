@@ -2,10 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::runtime::agent::PromptPreview;
-use crate::runtime::trajectory::ModelAttempt;
+use std::path::PathBuf;
+
+use serde_json::Value;
+
 use crate::semantic::observation::CommandFinished;
-use crate::skill::{SkillCatalogSnapshot, SkillManifest};
 use crate::transcript::output::{ActionSummary, CommandResult, RecordedOutput};
 
 /// Summarizes one submitted turn for history navigation.
@@ -37,13 +38,64 @@ pub struct CommandOutputInspection {
     pub commands: Vec<CommandFinished>,
 }
 
-/// Describes the process-local skill catalog and active manifests.
+/// Describes one discovered skill.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SkillSummary {
+    /// Stores the skill's name as the model refers to it.
+    pub name: String,
+    /// Stores the authored one-line description.
+    pub description: String,
+    /// Stores where the skill was discovered.
+    pub path: PathBuf,
+    /// Says where the skill came from: the workspace, the user, or an explicit root.
+    pub scope: String,
+}
+
+/// Describes the skills a session can use and the ones it has activated.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SkillInspection {
-    /// Stores the complete discovered catalog snapshot.
-    pub catalog: SkillCatalogSnapshot,
-    /// Stores active manifests in activation order.
-    pub active: Vec<SkillManifest>,
+    /// Stores every discovered skill in catalog order.
+    pub available: Vec<SkillSummary>,
+    /// Stores the names of the skills active in the session, in activation order.
+    pub active: Vec<String>,
+    /// Stores catalog diagnostics such as shadowed or invalid skills.
+    pub diagnostics: Vec<String>,
+}
+
+/// Describes the prefix the next model request will carry.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ContextPreview {
+    /// Stores the system prompt as the model receives it.
+    pub system_prompt: String,
+    /// Stores the conversation messages in provider order.
+    pub messages: Vec<Value>,
+    /// Stores the tool definitions the request will carry.
+    pub tools: Vec<Value>,
+    /// Stores a rough input token estimate.
+    pub estimated_input_tokens: usize,
+}
+
+/// Preserves one model request as it was dispatched.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RequestInspection {
+    /// Stores the turn the request belongs to.
+    pub turn: u64,
+    /// Stores the request's position within the turn, starting at one.
+    pub index: usize,
+    /// Names the provider or API the request went to.
+    pub provider: String,
+    /// Names the model the request selected.
+    pub model: String,
+    /// Stores the system prompt as sent.
+    pub system_prompt: String,
+    /// Stores the conversation messages as sent.
+    pub messages: Vec<Value>,
+    /// Stores the tool definitions as sent.
+    pub tools: Vec<Value>,
+    /// Stores the exact provider payload when it is retained.
+    pub payload: Value,
+    /// Stores the content address of the exact payload.
+    pub payload_address: String,
 }
 
 /// Summarizes one session for interactive selection.
@@ -70,17 +122,17 @@ pub enum InterpreterInspection {
     /// Preserves full captured command output for one selected turn.
     CommandOutput(Box<CommandOutputInspection>),
     /// Describes the prefix for the next model request.
-    Context(Box<PromptPreview>),
+    Context(Box<ContextPreview>),
     /// Describes the skill catalog and active manifests.
     Skills(Box<SkillInspection>),
     /// Preserves one exact dispatched model request.
-    Request(Box<ModelAttempt>),
+    Request(Box<RequestInspection>),
     /// Preserves two exact requests selected for comparison.
     RequestDiff {
         /// Stores the earlier request.
-        before: Box<ModelAttempt>,
+        before: Box<RequestInspection>,
         /// Stores the later request.
-        after: Box<ModelAttempt>,
+        after: Box<RequestInspection>,
     },
     /// Lists sessions visible in the current workspace.
     Sessions(Vec<InterpreterSessionSummary>),

@@ -458,6 +458,12 @@ fn model_output(decoded: DecodedModelStream) -> ModelOutput {
             Observation::TextDelta { text: _ } => streamed_content = true,
             Observation::ReasoningDelta { text: _ } => {}
             Observation::Status { status: _, text: _ } => {}
+            Observation::ToolCallStarted { name: _, input: _ } => {}
+            Observation::ToolCallFinished {
+                name: _,
+                status: _,
+                result: _,
+            } => {}
         }
     }
     ModelOutput {

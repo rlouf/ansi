@@ -10,8 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ansi_dispatch::{
     AttemptCompletion, AttemptFailure, AttemptFailureCode, ClaimToken, Dispatch, Effect,
-    EffectDeliverySemantics, EffectStatus, EgressDeliveryClaim, QueueClaim, RetryPolicy, Route,
-    RuntimeEventIdentity, effect_key, route_event,
+    EffectDeliverySemantics, EffectStatus, EgressDeliveryClaim, QueueClaim, QueueItemId,
+    RetryPolicy, Route, RuntimeEventIdentity, effect_key, route_event,
 };
 use ansi_journal::{DraftEvent, Event, EventFilter};
 use ansi_manifest::AgentSpec;
@@ -781,6 +781,72 @@ impl Runtime {
         self.request(|reply| RuntimeCommand::TickSchedules { now_ms, reply })
     }
 
+    /// Reads durable state through the actor's own dispatch connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the actor is not running.
+    pub fn query<T>(
+        &self,
+        query: impl FnOnce(&Dispatch) -> T + Send + 'static,
+    ) -> Result<T, RuntimeError>
+    where
+        T: Send + 'static,
+    {
+        let (reply, receiver) = mpsc::channel();
+        let query = Box::new(move |dispatch: &mut Dispatch| {
+            let _sent = reply.send(query(dispatch));
+        });
+        self.sender
+            .send(RuntimeCommand::Query { query })
+            .map_err(|_error| RuntimeError::new("the runtime actor is not running"))?;
+        receiver
+            .recv()
+            .map_err(|_error| RuntimeError::new("the runtime actor stopped during a query"))
+    }
+
+    /// Changes durable state through the actor, then lets it pick up new work.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the actor is not running.
+    pub fn mutate<T>(
+        &self,
+        mutation: impl FnOnce(&mut Dispatch) -> T + Send + 'static,
+    ) -> Result<T, RuntimeError>
+    where
+        T: Send + 'static,
+    {
+        let (reply, receiver) = mpsc::channel();
+        let mutation = Box::new(move |dispatch: &mut Dispatch| {
+            let _sent = reply.send(mutation(dispatch));
+        });
+        self.sender
+            .send(RuntimeCommand::Mutate { mutation })
+            .map_err(|_error| RuntimeError::new("the runtime actor is not running"))?;
+        receiver
+            .recv()
+            .map_err(|_error| RuntimeError::new("the runtime actor stopped during a mutation"))
+    }
+
+    /// Asks the agent running one queue item to stop; returns whether one was running.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the actor is not running.
+    pub fn cancel_active_run(&self, queue_item_id: &QueueItemId) -> Result<bool, RuntimeError> {
+        let (reply, receiver) = mpsc::channel();
+        self.sender
+            .send(RuntimeCommand::CancelActiveRun {
+                queue_item_id: queue_item_id.clone(),
+                reply,
+            })
+            .map_err(|_error| RuntimeError::new("the runtime actor is not running"))?;
+        receiver
+            .recv()
+            .map_err(|_error| RuntimeError::new("the runtime actor stopped during a cancellation"))
+    }
+
     /// Stops the actor and asks active agents to cancel.
     pub fn shutdown(&self) -> Result<(), RuntimeError> {
         let result = self.request(|reply| RuntimeCommand::Shutdown { reply });
@@ -859,6 +925,16 @@ enum RuntimeCommand {
         effect: Effect,
         execution: EgressExecution,
         retry_policy: RetryPolicy,
+    },
+    Query {
+        query: Box<dyn FnOnce(&mut Dispatch) + Send>,
+    },
+    Mutate {
+        mutation: Box<dyn FnOnce(&mut Dispatch) + Send>,
+    },
+    CancelActiveRun {
+        queue_item_id: QueueItemId,
+        reply: mpsc::Sender<bool>,
     },
 }
 
@@ -1078,6 +1154,30 @@ fn run_actor(
                 if changed {
                     wake.signal();
                 }
+            }
+            Received::Command(RuntimeCommand::Query { query }) => {
+                query(&mut dispatch);
+            }
+            Received::Command(RuntimeCommand::Mutate { mutation }) => {
+                mutation(&mut dispatch);
+                let _changed =
+                    refresh_actor_state(&mut dispatch, &mut state, &sender, agent_runner.as_ref());
+                wake.signal();
+            }
+            Received::Command(RuntimeCommand::CancelActiveRun {
+                queue_item_id,
+                reply,
+            }) => {
+                let mut cancelled = false;
+                for active in state.active_agents.values() {
+                    if active.claim.queue_item_id() == &queue_item_id {
+                        let _cancelled = active
+                            .cancellation
+                            .cancel(ansi_agent::AbortReason::Cancelled);
+                        cancelled = true;
+                    }
+                }
+                let _sent = reply.send(cancelled);
             }
             Received::Command(RuntimeCommand::EgressFinished {
                 claim,

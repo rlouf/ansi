@@ -95,6 +95,22 @@ pub enum Observation {
     ReasoningDelta { text: String },
     /// Carries a transient run status.
     Status { status: String, text: String },
+    /// Reports that one tool call was accepted and is about to run.
+    ToolCallStarted {
+        /// Names the tool as the model called it.
+        name: String,
+        /// Carries the parsed arguments.
+        input: Map<String, Value>,
+    },
+    /// Reports that one tool call returned.
+    ToolCallFinished {
+        /// Names the tool as the model called it.
+        name: String,
+        /// Carries the tool's status word.
+        status: String,
+        /// Carries the tool's result object.
+        result: Map<String, Value>,
+    },
 }
 
 /// Receives transient observations while a run is active.

@@ -6,12 +6,17 @@
 //!
 //! [`InterpreterInspection`]: super::InterpreterInspection
 
+use crate::runtime::agent::PromptPreview;
 use crate::runtime::journal::SessionEvent;
 use crate::runtime::trajectory::ModelAttempt;
+use crate::skill::{SkillCatalogSnapshot, SkillDiagnosticSeverity, SkillManifest, SkillScope};
 use crate::transcript::{SessionError, SessionTranscript, TranscriptEventId};
 
 use super::record::command_observations;
-use super::{CommandOutputInspection, TurnInspection, TurnSummary};
+use super::{
+    CommandOutputInspection, ContextPreview, RequestInspection, SkillInspection, SkillSummary,
+    TurnInspection, TurnSummary,
+};
 
 /// Reads inspection views from the active branch of one transcript.
 ///
@@ -117,4 +122,97 @@ fn last_model_attempt(events: &[SessionEvent]) -> Option<ModelAttempt> {
         return Some(attempt.clone());
     }
     None
+}
+
+/// Presents one recorded model attempt as a host-neutral request inspection.
+pub(crate) fn request_inspection(turn: u64, attempt: &ModelAttempt) -> RequestInspection {
+    let prompt = attempt.request.prompt();
+    let mut messages = Vec::new();
+    for message in prompt.conversation().messages() {
+        messages.push(serde_json::to_value(message).unwrap_or(serde_json::Value::Null));
+    }
+    let mut tools = Vec::new();
+    for tool in prompt.tools() {
+        tools.push(serde_json::to_value(tool).unwrap_or(serde_json::Value::Null));
+    }
+    RequestInspection {
+        turn,
+        index: attempt.step,
+        provider: attempt.request.metadata().provider().to_owned(),
+        model: attempt.request.metadata().model().to_owned(),
+        system_prompt: prompt.system_prompt().to_owned(),
+        messages,
+        tools,
+        payload: attempt.request.payload().clone(),
+        payload_address: attempt.request.payload_hash().to_owned(),
+    }
+}
+
+/// Presents the agent's next prompt as a host-neutral context preview.
+pub(crate) fn context_preview(preview: &PromptPreview) -> ContextPreview {
+    let prompt = preview.prompt();
+    let mut messages = Vec::new();
+    for message in prompt.conversation().messages() {
+        messages.push(serde_json::to_value(message).unwrap_or(serde_json::Value::Null));
+    }
+    let mut tools = Vec::new();
+    for tool in prompt.tools() {
+        tools.push(serde_json::to_value(tool).unwrap_or(serde_json::Value::Null));
+    }
+    ContextPreview {
+        system_prompt: prompt.system_prompt().to_owned(),
+        messages,
+        tools,
+        estimated_input_tokens: preview.estimated_input_tokens(),
+    }
+}
+
+/// Presents the agent's skill catalog as a host-neutral skill inspection.
+pub(crate) fn skill_inspection(
+    catalog: &SkillCatalogSnapshot,
+    active: &[SkillManifest],
+) -> SkillInspection {
+    let mut available = Vec::new();
+    for manifest in &catalog.effective {
+        let scope = match manifest.scope {
+            SkillScope::Explicit => "explicit",
+            SkillScope::Project => "project",
+            SkillScope::Global => "global",
+        };
+        available.push(SkillSummary {
+            name: manifest.name.clone(),
+            description: manifest.description.clone(),
+            path: manifest.discovered_path.clone(),
+            scope: scope.to_owned(),
+        });
+    }
+    let mut active_names = Vec::new();
+    for manifest in active {
+        active_names.push(manifest.name.clone());
+    }
+    let mut diagnostics = Vec::new();
+    for shadowed in &catalog.shadowed {
+        diagnostics.push(format!(
+            "{}: {} shadows {}",
+            shadowed.name,
+            shadowed.selected.display(),
+            shadowed.shadowed.display()
+        ));
+    }
+    for diagnostic in &catalog.diagnostics {
+        let severity = match diagnostic.severity {
+            SkillDiagnosticSeverity::Warning => "warning",
+            SkillDiagnosticSeverity::Error => "error",
+        };
+        let mut line = format!("{severity} [{}] {}", diagnostic.code, diagnostic.message);
+        if let Some(path) = &diagnostic.path {
+            line.push_str(&format!(" ({})", path.display()));
+        }
+        diagnostics.push(line);
+    }
+    SkillInspection {
+        available,
+        active: active_names,
+        diagnostics,
+    }
 }

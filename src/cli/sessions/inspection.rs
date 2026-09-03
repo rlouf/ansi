@@ -115,7 +115,10 @@ fn select_inspection(
             };
             return Err(usage_error(message));
         };
-        return Ok(InterpreterInspection::Request(Box::new(attempt)));
+        let turn = selected.unwrap_or_else(|| inspector.history().len() as u64);
+        return Ok(InterpreterInspection::Request(Box::new(
+            crate::interpreter::inspect::request_inspection(turn, &attempt),
+        )));
     }
     if let Some(number) = selected {
         let Some(turn) = inspector.turn(number) else {

@@ -60,7 +60,7 @@ fn backend(root: &TempDir, model: ScriptedModel) -> Interpreter<ScriptedModel> {
     Interpreter::new(agent, StepBudget::Unlimited)
 }
 
-fn inspected_request(backend: &mut Interpreter<ScriptedModel>, turn: u64) -> ModelRequest {
+fn inspected_request(backend: &mut Interpreter<ScriptedModel>, turn: u64) -> serde_json::Value {
     let mut output = Vec::new();
     backend
         .submit(
@@ -68,11 +68,11 @@ fn inspected_request(backend: &mut Interpreter<ScriptedModel>, turn: u64) -> Mod
             &mut |event| output.push(event),
         )
         .expect("request inspection");
-    let [InterpreterEvent::Inspection(InterpreterInspection::Request(attempt))] = output.as_slice()
+    let [InterpreterEvent::Inspection(InterpreterInspection::Request(request))] = output.as_slice()
     else {
         panic!("turn {turn} should have one inspected model request");
     };
-    attempt.request.clone()
+    request.payload.clone()
 }
 
 fn agent<M: ConversationModel>(
@@ -670,16 +670,26 @@ fn context_renders_the_next_prompt() {
     else {
         panic!("the next prompt should remain structured inspection data");
     };
-    assert_eq!(context.prompt().system_prompt(), prompt.system_prompt());
+    assert_eq!(context.system_prompt, prompt.system_prompt());
     assert_eq!(
-        context.prompt().conversation().messages(),
-        prompt.conversation().messages()
+        context.messages,
+        prompt
+            .conversation()
+            .messages()
+            .iter()
+            .map(|message| serde_json::to_value(message).unwrap())
+            .collect::<Vec<_>>()
     );
-    assert_eq!(context.prompt().tools(), prompt.tools());
-    assert_eq!(context.action_domain(), preview.action_domain());
-    assert_eq!(context.schema_mode(), preview.schema_mode());
     assert_eq!(
-        context.estimated_input_tokens(),
+        context.tools,
+        prompt
+            .tools()
+            .iter()
+            .map(|tool| serde_json::to_value(tool).unwrap())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        context.estimated_input_tokens,
         preview.estimated_input_tokens()
     );
     let serialized = serde_json::to_value(InterpreterInspection::Context(context.clone())).unwrap();
@@ -687,6 +697,7 @@ fn context_renders_the_next_prompt() {
     assert_eq!(serialized["data"]["messages"], serde_json::json!([]));
     assert!(serialized["data"].get("prompt").is_none());
     assert!(serialized["data"].get("conversation").is_none());
+    assert!(serialized["data"].get("action_domain").is_none());
     let round_trip: InterpreterInspection = serde_json::from_value(serialized).unwrap();
     assert_eq!(round_trip, InterpreterInspection::Context(context.clone()));
     assert!(!prompt.system_prompt().is_empty());
@@ -731,21 +742,15 @@ fn request_commands_inspect_and_compare_dispatched_payloads() {
     else {
         panic!("request should remain structured inspection data");
     };
-    assert_eq!(request.step, 1);
-    assert!(request.request.payload_hash().starts_with("b3:"));
-    let ConversationMessage::User(first_prompt) =
-        &request.request.prompt().conversation().messages()[0]
-    else {
+    assert_eq!(request.index, 1);
+    assert!(request.payload_address.starts_with("b3:"));
+    let first_prompt: ConversationMessage =
+        serde_json::from_value(request.messages[0].clone()).unwrap();
+    let ConversationMessage::User(first_prompt) = first_prompt else {
         panic!("the dispatched prompt should begin with its user message");
     };
     assert_eq!(first_prompt.content(), "first prompt");
-    assert!(
-        request
-            .request
-            .payload()
-            .to_string()
-            .contains("first prompt")
-    );
+    assert!(request.payload.to_string().contains("first prompt"));
 
     output.clear();
     backend
@@ -762,13 +767,10 @@ fn request_commands_inspect_and_compare_dispatched_payloads() {
     else {
         panic!("request diff should remain structured inspection data");
     };
-    assert_eq!(before.step, 1);
-    assert_eq!(after.step, 2);
-    assert_ne!(
-        before.request.prompt().conversation().cursor(),
-        after.request.prompt().conversation().cursor()
-    );
-    assert_ne!(before.request.payload_hash(), after.request.payload_hash());
+    assert_eq!(before.index, 1);
+    assert_eq!(after.index, 2);
+    assert_ne!(before.messages, after.messages);
+    assert_ne!(before.payload_address, after.payload_address);
 }
 
 #[test]
@@ -822,7 +824,7 @@ fn persisted_turn_releases_runtime_events_but_remains_inspectable() {
     else {
         panic!("persisted request and command output should remain inspectable");
     };
-    assert_eq!(request.step, 2);
+    assert_eq!(request.index, 2);
     assert_eq!(commands.turn, 1);
     assert_eq!(commands.commands.len(), 1);
     assert_eq!(commands.commands[0].stdout, "persisted");
@@ -883,7 +885,7 @@ fn persisted_turns_keep_only_store_backed_event_history() {
     else {
         panic!("released historical payloads should load from the store");
     };
-    assert_eq!(request.step, 2);
+    assert_eq!(request.index, 2);
     assert_eq!(commands.turn, 1);
     assert_eq!(commands.commands.len(), 1);
     assert!(commands.commands[0].stdout.starts_with("xxxx"));
@@ -1237,7 +1239,7 @@ fn sqlite_session_store_records_the_request_attempt_response_graph() {
     assert_eq!(expected_requests.len(), 2);
     for (index, expected) in expected_requests.iter().enumerate() {
         let turn = u64::try_from(index).unwrap() + 1;
-        assert_eq!(inspected_request(&mut backend, turn), *expected);
+        assert_eq!(&inspected_request(&mut backend, turn), expected.payload());
     }
     drop(backend);
 
@@ -1418,7 +1420,7 @@ fn sqlite_session_store_records_the_request_attempt_response_graph() {
     for (index, expected) in expected_requests.iter().enumerate() {
         let turn = u64::try_from(index).unwrap() + 1;
         let actual = inspected_request(&mut resumed, turn);
-        assert_eq!(&actual, expected);
+        assert_eq!(&actual, expected.payload());
     }
 }
 
@@ -1545,8 +1547,12 @@ fn automatic_context_transform_is_linked_before_its_request_and_survives_rebuild
     else {
         panic!("the transformed request should load from its transcript turn");
     };
-    let prompt = request.request.prompt();
-    let [ConversationMessage::User(current)] = prompt.conversation().messages() else {
+    let messages: Vec<ConversationMessage> = request
+        .messages
+        .iter()
+        .map(|message| serde_json::from_value(message.clone()).unwrap())
+        .collect();
+    let [ConversationMessage::User(current)] = messages.as_slice() else {
         panic!("drop-oldest should preserve exactly the current exchange at dispatch");
     };
     assert_eq!(current.content(), "second prompt");

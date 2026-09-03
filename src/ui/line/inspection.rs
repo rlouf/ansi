@@ -7,9 +7,9 @@
 use std::path::Path;
 
 use crate::interpreter::{
-    CommandFinished, CommandOutputInspection, InterpreterInspection, InterpreterSessionSummary,
-    ModelAttempt, PromptPreview, RecordedOutput, SkillDiagnosticSeverity, SkillInspection,
-    SkillScope, TurnInspection, TurnSummary, compact_command_result,
+    CommandFinished, CommandOutputInspection, ContextPreview, InterpreterInspection,
+    InterpreterSessionSummary, RecordedOutput, RequestInspection, SkillInspection, TurnInspection,
+    TurnSummary, compact_command_result,
 };
 
 /// Renders one inspection payload as the text shown in a terminal.
@@ -143,79 +143,42 @@ fn render_command_status(command: &CommandFinished) -> String {
     compact_command_result(command).summary()
 }
 
-fn render_context(context: &PromptPreview) -> String {
-    let prompt = context.prompt();
-    let messages = pretty_json(prompt.conversation().messages());
-    let tools = pretty_json(prompt.tools());
-    let domain = pretty_json(context.action_domain());
+fn render_context(context: &ContextPreview) -> String {
     format!(
-        "next model request prefix (before the next user input)\n\nschema mode: {:?}\nestimated input tokens: ~{}\n\nsystem prompt:\n{}\n\nmessages:\n{}\n\ntool definitions:\n{}\n\naction domain:\n{}",
-        context.schema_mode(),
-        context.estimated_input_tokens(),
-        prompt.system_prompt(),
-        messages,
-        tools,
-        domain,
+        "next model request prefix (before the next user input)\n\nestimated input tokens: ~{}\n\nsystem prompt:\n{}\n\nmessages:\n{}\n\ntool definitions:\n{}",
+        context.estimated_input_tokens,
+        context.system_prompt,
+        pretty_json(&context.messages),
+        pretty_json(&context.tools),
     )
 }
 
 fn render_skills(skills: &SkillInspection) -> String {
-    let catalog = &skills.catalog;
     let mut rendered = String::new();
     rendered.push_str("Available skills:\n");
-    if catalog.effective.is_empty() {
+    if skills.available.is_empty() {
         rendered.push_str("  (none)\n");
     }
-    for manifest in &catalog.effective {
-        let scope = match manifest.scope {
-            SkillScope::Explicit => "explicit",
-            SkillScope::Project => "project",
-            SkillScope::Global => "global",
-        };
+    for skill in &skills.available {
         rendered.push_str(&format!(
-            "  ${} [{scope}] {}\n    {}\n",
-            manifest.name,
-            manifest.description,
-            manifest.discovered_path.display()
+            "  ${} [{}] {}\n    {}\n",
+            skill.name,
+            skill.scope,
+            skill.description,
+            skill.path.display()
         ));
     }
     rendered.push_str("Active skills:\n");
     if skills.active.is_empty() {
         rendered.push_str("  (none)\n");
     }
-    for manifest in &skills.active {
-        rendered.push_str(&format!(
-            "  {} {}\n",
-            manifest.name,
-            manifest.digest.as_str()
-        ));
+    for name in &skills.active {
+        rendered.push_str(&format!("  {name}\n"));
     }
-    if !catalog.shadowed.is_empty() {
-        rendered.push_str("Shadowed skills:\n");
-        for shadowed in &catalog.shadowed {
-            rendered.push_str(&format!(
-                "  {}: {} shadows {}\n",
-                shadowed.name,
-                shadowed.selected.display(),
-                shadowed.shadowed.display()
-            ));
-        }
-    }
-    if !catalog.diagnostics.is_empty() {
+    if !skills.diagnostics.is_empty() {
         rendered.push_str("Diagnostics:\n");
-        for diagnostic in &catalog.diagnostics {
-            let severity = match diagnostic.severity {
-                SkillDiagnosticSeverity::Warning => "warning",
-                SkillDiagnosticSeverity::Error => "error",
-            };
-            rendered.push_str(&format!(
-                "  {severity} [{}] {}",
-                diagnostic.code, diagnostic.message
-            ));
-            if let Some(path) = &diagnostic.path {
-                rendered.push_str(&format!(" ({})", path.display()));
-            }
-            rendered.push('\n');
+        for diagnostic in &skills.diagnostics {
+            rendered.push_str(&format!("  {diagnostic}\n"));
         }
     }
     rendered
@@ -223,61 +186,42 @@ fn render_skills(skills: &SkillInspection) -> String {
 
 /// Renders one dispatched request; the tool definitions appear only inside
 /// the exact payload, which already carries them verbatim.
-fn render_request(attempt: &ModelAttempt) -> String {
-    let messages = pretty_json(attempt.request.prompt().conversation().messages());
-    let options = pretty_json(attempt.request.metadata().options());
-    let payload = pretty_json(attempt.request.payload());
-    let domain = pretty_json(&attempt.action_domain);
+fn render_request(request: &RequestInspection) -> String {
     format!(
-        "model request\n\nattempt: {}\nstep: {}\nnumber: {}\nprovider: {}\nmodel: {}\nmode: {:?}\nschema mode: {:?}\npayload hash: {}\n\nsystem prompt:\n{}\n\nmessages:\n{}\n\nprovider options:\n{}\n\nexact provider payload:\n{}\n\naction domain:\n{}",
-        attempt.id().as_str(),
-        attempt.step,
-        attempt.number,
-        attempt.request.metadata().provider(),
-        attempt.request.metadata().model(),
-        attempt.request.mode(),
-        attempt.schema_mode,
-        attempt.request.payload_hash(),
-        attempt.request.prompt().system_prompt(),
-        messages,
-        options,
-        payload,
-        domain,
+        "model request\n\nturn: {}\nrequest: {}\nprovider: {}\nmodel: {}\npayload address: {}\n\nsystem prompt:\n{}\n\nmessages:\n{}\n\nexact provider payload:\n{}",
+        request.turn,
+        request.index,
+        request.provider,
+        request.model,
+        request.payload_address,
+        request.system_prompt,
+        pretty_json(&request.messages),
+        pretty_json(&request.payload),
     )
 }
 
-fn render_request_diff(before: &ModelAttempt, after: &ModelAttempt) -> String {
+fn render_request_diff(before: &RequestInspection, after: &RequestInspection) -> String {
     let mut rendered = format!(
-        "model request diff: step {} -> step {}\n\n{}\n{}\n",
-        before.step,
-        after.step,
-        request_component_change(
-            "system prompt",
-            before.request.prompt().system_prompt(),
-            after.request.prompt().system_prompt(),
-        ),
+        "model request diff: turn {} -> turn {}\n\n{}\n{}\n",
+        before.turn,
+        after.turn,
+        request_component_change("system prompt", &before.system_prompt, &after.system_prompt),
         request_component_change(
             "conversation",
-            &pretty_json(before.request.prompt().conversation()),
-            &pretty_json(after.request.prompt().conversation()),
+            &pretty_json(&before.messages),
+            &pretty_json(&after.messages),
         ),
     );
     rendered.push_str(&request_component_change(
         "tool definitions",
-        &pretty_json(before.request.prompt().tools()),
-        &pretty_json(after.request.prompt().tools()),
-    ));
-    rendered.push('\n');
-    rendered.push_str(&request_component_change(
-        "provider options",
-        &pretty_json(before.request.metadata().options()),
-        &pretty_json(after.request.metadata().options()),
+        &pretty_json(&before.tools),
+        &pretty_json(&after.tools),
     ));
     rendered.push('\n');
     rendered.push_str(&request_component_change(
         "provider payload",
-        &pretty_json(before.request.payload()),
-        &pretty_json(after.request.payload()),
+        &pretty_json(&before.payload),
+        &pretty_json(&after.payload),
     ));
     rendered
 }

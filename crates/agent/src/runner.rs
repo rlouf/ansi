@@ -16,7 +16,9 @@ use crate::capability::{
 use crate::control::AgentProposal;
 use crate::error::{AgentError, AgentRunAborted, AgentRunError};
 use crate::invocation::AgentInvocation;
-use crate::model::{AbortReason, AbortSignal, AgentObserver, Clock, ModelGateway, ModelRequest};
+use crate::model::{
+    AbortReason, AbortSignal, AgentObserver, Clock, ModelGateway, ModelRequest, Observation,
+};
 use crate::prompt::{build_prompt, PromptBuild, PromptInput, PromptTransform};
 use crate::result::{AgentRunResult, RunStopReason, StepName};
 use crate::trace::{PromptTrace, TraceBatch};
@@ -359,6 +361,10 @@ impl<'a> AgentRunner<'a> {
             assistant_event_id,
         );
         let call_event_id = self.record_durable_draft(result, &call_event_id, call_draft)?;
+        self.observer.observe(Observation::ToolCallStarted {
+            name: parsed.name.clone(),
+            input: parsed.params.clone(),
+        });
         projection
             .tool_calls
             .insert(parsed.call_id.clone(), call_object_id.clone());
@@ -389,6 +395,11 @@ impl<'a> AgentRunner<'a> {
 
         let event_id = next_event_id(self.id_source)?;
         let status = tool_result_status(&execution.tool_result);
+        self.observer.observe(Observation::ToolCallFinished {
+            name: parsed.name.clone(),
+            status: status.to_owned(),
+            result: execution.tool_result.clone(),
+        });
         let mut result_payload = object(json!({
             "tool_call_id": parsed.call_id,
             "status": status,

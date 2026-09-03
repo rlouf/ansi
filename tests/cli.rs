@@ -1176,10 +1176,7 @@ fn sessions_cli_inspects_renames_and_deletes_without_running_a_model() {
     let request = String::from_utf8(output.stdout).unwrap();
     assert!(request.contains("exact provider payload:\n"), "{request}");
     assert!(!request.contains("tool definitions:"), "{request}");
-    assert!(
-        request.contains("action domain:\n{\n  \"workspace_revision\""),
-        "{request}"
-    );
+    assert!(request.contains("payload address: b3:"), "{request}");
     assert!(!request.contains("FileRef {"), "{request}");
 
     let output = command()
@@ -1193,10 +1190,7 @@ fn sessions_cli_inspects_renames_and_deletes_without_running_a_model() {
     assert!(output.status.success());
     let request: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(request["view"]["kind"], "request");
-    assert_eq!(
-        request["view"]["data"]["request"]["metadata"]["model"],
-        "test-model"
-    );
+    assert_eq!(request["view"]["data"]["model"], "test-model");
 
     let output = command()
         .current_dir(caller.path())

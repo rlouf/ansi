@@ -21,9 +21,9 @@ pub use crate::transcript::ShellInput;
 pub use crate::transcript::output::{ActionSummary, CommandOutcome, CommandResult, RecordedOutput};
 pub use driver::{Interpreter, InterpreterError, StepBudget};
 pub use event::{
-    ActivityKind, CommandOutputInspection, InterpreterActivity, InterpreterEvent,
-    InterpreterInspection, InterpreterSessionSummary, SkillInspection, TurnInspection, TurnOutcome,
-    TurnSummary,
+    ActivityKind, CommandOutputInspection, ContextPreview, InterpreterActivity, InterpreterEvent,
+    InterpreterInspection, InterpreterSessionSummary, RequestInspection, SkillInspection,
+    SkillSummary, TurnInspection, TurnOutcome, TurnSummary,
 };
 pub use host::{DetachedHost, HostError, HostProcessStatus, InterpreterHost};
 pub use record::compact_command_result;
