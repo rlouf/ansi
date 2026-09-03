@@ -1,0 +1,19 @@
+[package]
+name = "ansi-manifest"
+description = "Agent declarations and manifest compilation for Zeta agent systems."
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+jsonschema.workspace = true
+minijinja.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+yaml_serde.workspace = true
+ansi-substrate = { path = "../substrate" }
+
+[dev-dependencies]
+tempfile.workspace = true

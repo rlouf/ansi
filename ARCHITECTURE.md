@@ -14,7 +14,10 @@ crates live under `crates/` and their conformance vectors under `spec/`.
 Cargo.toml           ansi, the root package, plus the workspace
 src/                 the runtime, store, interpreter, UI, and CLI
 crates/substrate/    ansi-substrate, implementing spec/substrate-v0.md
-spec/                substrate-v0.md and its vectors
+crates/journal/      ansi-journal, implementing spec/journal-v0.md
+crates/ipc/          ansi-ipc, implementing spec/ipc-v0.md
+crates/manifest/     ansi-manifest, agent declarations and project manifests
+spec/                the specifications and their conformance vectors
 ```
 
 ## Vocabulary
