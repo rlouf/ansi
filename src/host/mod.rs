@@ -22,12 +22,14 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+mod codex_auth;
 mod host_model;
 pub mod process_executor;
 pub mod project_revision;
 pub mod runtime;
 pub mod runtime_services;
 
+pub use codex_auth::{CodexAuthError, CredentialStore, codex_credentials};
 pub use process_executor::{ProcessExecutor, ProcessExecutorConfig, ProcessLaunch};
 pub use project_revision::{
     ActiveAgent, ActiveProjectStatus, ExecutorProfile, ExecutorReuse, Project, ProjectError,

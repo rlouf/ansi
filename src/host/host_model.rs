@@ -11,7 +11,6 @@ use ansi_agent::{
     ModelHttpEndpoint, ModelInput, ModelRequest, ModelTransportTimeouts, Observation, ToolProfile,
 };
 use ansi_manifest::ModelSpec;
-use base64::Engine as _;
 use serde_json::{Map, Value, json};
 
 use crate::host::ProjectRevision;
@@ -345,69 +344,8 @@ fn required_profile_field<'a>(value: Option<&'a str>, field: &str) -> Result<&'a
 }
 
 pub(crate) fn codex_headers(session: &str) -> Result<BTreeMap<String, String>, String> {
-    let Some(home) = env::var_os("HOME") else {
-        return Err("HOME is not set".to_owned());
-    };
-    let path = Path::new(&home).join(".codex/auth.json");
-    let source = fs::read_to_string(&path).map_err(|error| {
-        format!(
-            "could not read {}: {error}; run `codex login` once",
-            path.display()
-        )
-    })?;
-    let document: Value = serde_json::from_str(&source)
-        .map_err(|error| format!("could not parse {}: {error}", path.display()))?;
-    let tokens = document
-        .get("tokens")
-        .and_then(Value::as_object)
-        .ok_or_else(|| {
-            format!(
-                "{} carries no tokens; run `codex login` again",
-                path.display()
-            )
-        })?;
-    let access_token = tokens
-        .get("access_token")
-        .and_then(Value::as_str)
-        .filter(|token| !token.is_empty())
-        .ok_or_else(|| {
-            format!(
-                "{} carries no access token; run `codex login` again",
-                path.display()
-            )
-        })?;
-    let account_id = tokens
-        .get("account_id")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .or_else(|| account_id_from_token(access_token))
-        .ok_or_else(|| format!("{} carries no ChatGPT account id", path.display()))?;
-    let credentials = ansi_agent::CodexCredentials::new(access_token.to_owned(), account_id);
+    let credentials = crate::host::codex_credentials().map_err(|error| error.to_string())?;
     Ok(ansi_agent::codex_request_headers(&credentials, session))
-}
-
-fn account_id_from_token(token: &str) -> Option<String> {
-    let payload = token.split('.').nth(1)?;
-    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload)
-        .ok()
-        .or_else(|| {
-            base64::engine::general_purpose::URL_SAFE
-                .decode(format!(
-                    "{payload}{}",
-                    "=".repeat((4 - payload.len() % 4) % 4)
-                ))
-                .ok()
-        })?;
-    let claims: Value = serde_json::from_slice(&decoded).ok()?;
-    claims
-        .get("https://api.openai.com/auth")
-        .and_then(Value::as_object)
-        .and_then(|auth| auth.get("chatgpt_account_id"))
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
 }
 
 fn parse_profiles(source: &str) -> Result<Vec<ModelProfile>, String> {

@@ -1,6 +1,7 @@
 //! Translates Responses requests and streamed response events.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde_json::{json, Map, Value};
 
@@ -16,6 +17,16 @@ const REASONING_SUMMARY_SEPARATOR: &str = "\n\n";
 pub struct CodexCredentials {
     access_token: String,
     account_id: String,
+}
+
+impl fmt::Debug for CodexCredentials {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CodexCredentials")
+            .field("access_token", &"[REDACTED]")
+            .field("account_id", &self.account_id)
+            .finish()
+    }
 }
 
 impl CodexCredentials {
