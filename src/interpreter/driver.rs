@@ -19,6 +19,7 @@ use crate::semantic::observation::Observation;
 use crate::transcript::output::RecordedOutput;
 use crate::transcript::{SessionError, SessionInput, TranscriptEventId};
 
+use super::SessionHost;
 use super::activity::{AgentRun, run_with_agent_events};
 use super::coordinator::{
     SessionCoordinator, SessionRecording, SessionStoreSelection, SessionSwitch,
@@ -327,7 +328,49 @@ where
     pub fn cancel(&mut self) {
         self.cancellation.store(true, Ordering::SeqCst);
     }
+}
 
+impl<M> SessionHost for Interpreter<M>
+where
+    M: ConversationModel,
+{
+    fn submit(
+        &mut self,
+        request: InterpreterRequest,
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<InterpreterOutcome, InterpreterError> {
+        Interpreter::submit(self, request, emit)
+    }
+
+    fn cancel(&mut self) {
+        Interpreter::cancel(self);
+    }
+
+    fn cancellation_flag(&self) -> Arc<AtomicBool> {
+        Interpreter::cancellation_flag(self)
+    }
+
+    fn skill_names(&self) -> Vec<String> {
+        Interpreter::skill_names(self)
+    }
+
+    fn next_turn(&self) -> u64 {
+        Interpreter::next_turn(self)
+    }
+
+    fn session_name(&self) -> &str {
+        Interpreter::session_name(self)
+    }
+
+    fn session_display_name(&self) -> &str {
+        Interpreter::session_display_name(self)
+    }
+}
+
+impl<M> Interpreter<M>
+where
+    M: ConversationModel,
+{
     /// Runs one numbered submission between its `TurnStarted` and
     /// `TurnFinished` events.
     ///

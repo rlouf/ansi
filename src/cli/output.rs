@@ -9,10 +9,9 @@ use std::io::{self, IsTerminal, Write as _};
 use serde_json::{Value, json};
 
 use crate::interpreter::{
-    ActivityKind, CommandOutcome, Interpreter, InterpreterActivity, InterpreterError,
-    InterpreterEvent, InterpreterOutcome, InterpreterRequest, RecordedOutput, TurnOutcome,
+    ActivityKind, CommandOutcome, InterpreterActivity, InterpreterError, InterpreterEvent,
+    InterpreterOutcome, InterpreterRequest, RecordedOutput, SessionHost, TurnOutcome,
 };
-use crate::provider::model::ConversationModel;
 use crate::ui::line::{
     DetailHint, HumanTurnPresenter, OutputStyle, PresentationMode, ReplRenderer,
 };
@@ -163,16 +162,13 @@ fn render_raw(
 /// the closing `TurnFinished` event is held back until that error has been
 /// rendered; a consumer of the stream then sees the failure before the
 /// outcome that classifies it.
-pub(super) fn submit_interpreter_request<M>(
-    backend: &mut Interpreter<M>,
+pub(super) fn submit_interpreter_request(
+    backend: &mut dyn SessionHost,
     request: InterpreterRequest,
     turn: Option<u64>,
     fallback_turn: u64,
     output: &mut CliOutput,
-) -> Result<Result<InterpreterOutcome, InterpreterError>, CliError>
-where
-    M: ConversationModel,
-{
+) -> Result<Result<InterpreterOutcome, InterpreterError>, CliError> {
     let mode = presentation_mode(&request);
     output.begin_submission(turn.unwrap_or(fallback_turn), mode)?;
     let mut render_error = None;

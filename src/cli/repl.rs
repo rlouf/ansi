@@ -12,7 +12,7 @@ use clap::Args;
 
 use crate::interpreter::{
     Interpreter, InterpreterError, InterpreterEvent, InterpreterOutcome, InterpreterRequest,
-    StepBudget, TurnOutcome,
+    SessionHost, StepBudget, TurnOutcome,
 };
 use crate::runtime::harness::{Harness, SessionOptions};
 use crate::store::journal::short_session_id;
@@ -340,7 +340,7 @@ fn open_interpreter(
 }
 
 fn run_one_shot(
-    backend: &mut Interpreter<CliModel>,
+    backend: &mut dyn SessionHost,
     session: &mut ReplSession,
     output: &mut CliOutput,
     prompt: String,
@@ -371,7 +371,7 @@ fn run_one_shot(
 }
 
 fn run_interactive(
-    backend: &mut Interpreter<CliModel>,
+    backend: &mut dyn SessionHost,
     session: &mut ReplSession,
     output: &mut CliOutput,
     notice: &mut CreatedSessionNotice,
@@ -433,7 +433,7 @@ fn run_interactive(
 fn announce_created_session(
     notice: &mut CreatedSessionNotice,
     action: &Result<InterpreterOutcome, InterpreterError>,
-    backend: &Interpreter<CliModel>,
+    backend: &dyn SessionHost,
     output: &CliOutput,
 ) {
     let CreatedSessionNotice::Pending = notice else {

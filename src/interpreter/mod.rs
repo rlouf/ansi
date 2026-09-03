@@ -11,6 +11,7 @@ mod host;
 pub(crate) mod inspect;
 mod record;
 mod request;
+mod session_host;
 
 pub use crate::runtime::agent::{PromptPreview, UserShellInvocation};
 pub use crate::runtime::trajectory::ModelAttempt;
@@ -27,3 +28,4 @@ pub use event::{
 pub use host::{DetachedHost, HostError, HostProcessStatus, InterpreterHost};
 pub use record::compact_command_result;
 pub use request::{InterpreterCommand, InterpreterOutcome, InterpreterRequest};
+pub use session_host::SessionHost;
