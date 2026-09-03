@@ -28,6 +28,7 @@ pub mod process_executor;
 pub mod project_revision;
 pub mod runtime;
 pub mod runtime_services;
+mod timeline;
 
 pub use codex_auth::{CodexAuthError, CredentialStore, codex_credentials};
 pub use process_executor::{ProcessExecutor, ProcessExecutorConfig, ProcessLaunch};

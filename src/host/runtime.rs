@@ -21,6 +21,7 @@ use serde_json::{Map, Value};
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
+use crate::host::timeline;
 use crate::host::{
     CancellationToken, ProjectRevision, ProjectRevisionStore, Scheduler, SystemClock, UuidIdSource,
     attempt_completion, host_model,
@@ -44,7 +45,7 @@ pub struct RuntimeError {
 }
 
 impl RuntimeError {
-    fn new(detail: impl Into<String>) -> Self {
+    pub(crate) fn new(detail: impl Into<String>) -> Self {
         Self {
             detail: detail.into(),
         }
@@ -66,6 +67,8 @@ struct AgentTask {
     pub queue_item_id: String,
     /// Supplies the project directory from that revision.
     pub project_root: PathBuf,
+    /// Carries the session's prior turns as the prompt builder's timeline.
+    pub timeline: Vec<Map<String, Value>>,
     /// Carries the exact declared agent source.
     pub agent: AgentSpec,
     /// Carries the retained triggering event.
@@ -408,6 +411,18 @@ impl AgentExecutor {
         );
         let context = serde_json::to_string(&Value::Object(timeline_event.clone()))
             .unwrap_or_else(|_error| "{}".to_owned());
+        let (objective, context, timeline) = match timeline::user_message(&task.event) {
+            Some(message) => (message.to_owned(), String::new(), task.timeline.clone()),
+            None => {
+                let mut timeline = task.timeline.clone();
+                timeline.push(timeline_event);
+                (
+                    format!("Handle the event {}.", task.event.event_type),
+                    context,
+                    timeline,
+                )
+            }
+        };
         let mut publishable_events = Map::new();
         for event_type in &task.agent.publishes {
             publishable_events.insert(event_type.clone(), Value::Null);
@@ -418,8 +433,8 @@ impl AgentExecutor {
             .map(|capability| capability.canonical.id.clone())
             .collect();
         let invocation = ansi_agent::AgentInvocation {
-            objective: format!("Handle the event {}.", task.event.event_type),
-            timeline: vec![timeline_event],
+            objective,
+            timeline,
             context,
             system_prompt: Some(task.agent.instructions.clone()),
             allowed_capabilities,
@@ -1826,9 +1841,11 @@ fn build_agent_task(
         .as_str()
         .to_owned();
     let retry_policy = retry_policy_for_agent(&agent.slug, &revision);
+    let timeline = timeline::session_timeline(dispatch, &session_id, event.cursor)?;
     Ok(AgentTask {
         queue_item_id: claim.queue_item_id().as_str().to_owned(),
         project_root: revision.project_root().to_path_buf(),
+        timeline,
         agent,
         event,
         session_id,
@@ -2525,6 +2542,7 @@ mod tests {
         let task = AgentTask {
             queue_item_id: "queue-1".to_owned(),
             project_root: temporary.path().to_path_buf(),
+            timeline: Vec::new(),
             agent: revision.agent("worker").expect("worker").clone(),
             event: Event {
                 id: "event-1".to_owned(),
