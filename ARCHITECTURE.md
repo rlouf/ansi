@@ -13,6 +13,7 @@ crates live under `crates/` and their conformance vectors under `spec/`.
 ```text
 Cargo.toml           ansi, the root package, plus the workspace
 src/                 the runtime, store, interpreter, UI, and CLI
+src/host/            the runtime host copied from zeta: sockets, scheduler, ingress
 crates/substrate/    ansi-substrate, implementing spec/substrate-v0.md
 crates/journal/      ansi-journal, implementing spec/journal-v0.md
 crates/ipc/          ansi-ipc, implementing spec/ipc-v0.md

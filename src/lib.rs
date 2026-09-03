@@ -70,6 +70,7 @@ pub mod capability;
 mod cli;
 pub mod effect;
 pub mod environment;
+pub mod host;
 pub mod interpreter;
 pub mod provider;
 pub mod runtime;
