@@ -6,6 +6,7 @@
 /cli.md
 /spec/*
 !/spec/vectors/
+!/spec/*.md
 
 # Added by cargo
 
