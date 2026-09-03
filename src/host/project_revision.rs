@@ -414,7 +414,7 @@ impl ProjectRevision {
         Ok(routes)
     }
 
-    fn from_agents(
+    pub(crate) fn from_agents(
         project_root: &Path,
         agents: BTreeMap<String, AgentSpec>,
     ) -> Result<Self, ProjectError> {

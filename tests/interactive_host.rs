@@ -1,0 +1,497 @@
+//! Drives the dispatch-backed interactive host through the SessionHost trait.
+//!
+//! A scripted chat-completions server plays the model. Every test opens the
+//! host on a fresh workspace and database, so the behaviors here are the
+//! contract the REPL relies on: turns keep their history, output streams,
+//! tool calls render, and sessions can be listed, switched, and forked.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::thread::{self, JoinHandle};
+
+use ansi::host::{InteractiveAgent, InteractiveConfig, InteractiveHost};
+use ansi::interpreter::{
+    InterpreterCommand, InterpreterEvent, InterpreterInspection, InterpreterOutcome,
+    InterpreterRequest, SessionHost, ShellInput, StepBudget, TurnOutcome,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+/// Serves scripted SSE responses and returns every request body it saw.
+fn scripted_model(responses: Vec<String>) -> (String, JoinHandle<Vec<Value>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("model listener");
+    let address = listener.local_addr().expect("model address");
+    let server = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for response in responses {
+            let (mut socket, _peer) = listener.accept().expect("model connection");
+            requests.push(read_request(&mut socket));
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response.len()
+            );
+            socket.write_all(headers.as_bytes()).expect("headers");
+            socket.write_all(response.as_bytes()).expect("body");
+        }
+        requests
+    });
+    (format!("http://{address}/v1/chat/completions"), server)
+}
+
+fn read_request(socket: &mut TcpStream) -> Value {
+    let mut request = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    loop {
+        let count = socket.read(&mut buffer).expect("request bytes");
+        assert!(count > 0, "the request ended early");
+        request.extend_from_slice(&buffer[..count]);
+        let Some(headers_end) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
+            continue;
+        };
+        let headers = String::from_utf8_lossy(&request[..headers_end]).to_ascii_lowercase();
+        let content_length = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .map(|value| value.trim().parse::<usize>().expect("numeric length"))
+            .expect("content length");
+        let body_start = headers_end + 4;
+        if request.len() < body_start + content_length {
+            continue;
+        }
+        return serde_json::from_slice(&request[body_start..body_start + content_length])
+            .expect("JSON body");
+    }
+}
+
+fn answer_stream(parts: &[&str]) -> String {
+    let mut stream = String::new();
+    for (index, part) in parts.iter().enumerate() {
+        let finish_reason = if index + 1 == parts.len() {
+            json!("stop")
+        } else {
+            Value::Null
+        };
+        let role = if index == 0 {
+            json!("assistant")
+        } else {
+            Value::Null
+        };
+        let chunk = json!({
+            "id": "chat-answer",
+            "choices": [{
+                "index": 0,
+                "delta": {"role": role, "content": part},
+                "finish_reason": finish_reason,
+            }],
+        });
+        stream.push_str(&format!("data: {chunk}\n\n"));
+    }
+    stream.push_str("data: [DONE]\n\n");
+    stream
+}
+
+fn tool_call_stream(call_id: &str, name: &str, arguments: Value) -> String {
+    let arguments = serde_json::to_string(&arguments).expect("arguments");
+    let chunk = json!({
+        "id": "chat-tool",
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "role": "assistant",
+                "tool_calls": [{
+                    "index": 0,
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments},
+                }],
+            },
+            "finish_reason": "tool_calls",
+        }],
+    });
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+struct Fixture {
+    root: TempDir,
+    server: JoinHandle<Vec<Value>>,
+}
+
+impl Fixture {
+    fn new(responses: Vec<String>) -> Self {
+        let root = TempDir::new().expect("temporary root");
+        let workspace = root.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("workspace");
+        let (url, server) = scripted_model(responses);
+        fs::write(
+            workspace.join("zeta.toml"),
+            format!(
+                "[[models]]\nname = \"scripted\"\nmodel = \"scripted-model\"\nurl = \"{url}\"\ndefault = true\n"
+            ),
+        )
+        .expect("model configuration");
+        Self { root, server }
+    }
+
+    fn workspace(&self) -> std::path::PathBuf {
+        self.root.path().join("workspace")
+    }
+
+    fn database(&self) -> std::path::PathBuf {
+        self.root.path().join("state").join("ansi.sqlite")
+    }
+
+    fn open(&self, session: Option<&str>) -> InteractiveHost {
+        InteractiveHost::open(InteractiveConfig {
+            workspace: self.workspace(),
+            database: self.database(),
+            agent: InteractiveAgent::BuiltIn { instructions: None },
+            session: session.map(str::to_owned),
+            step_budget: StepBudget::Unlimited,
+        })
+        .expect("the interactive host opens")
+    }
+
+    fn requests(self) -> Vec<Value> {
+        self.server.join().expect("the model fixture finishes")
+    }
+}
+
+fn submit(host: &mut InteractiveHost, request: InterpreterRequest) -> Vec<InterpreterEvent> {
+    let mut events = Vec::new();
+    host.submit(request, &mut |event| events.push(event))
+        .expect("the request succeeds");
+    events
+}
+
+fn text(host: &mut InteractiveHost, prompt: &str) -> Vec<InterpreterEvent> {
+    submit(host, InterpreterRequest::Text(prompt.to_owned()))
+}
+
+fn assistant_text(events: &[InterpreterEvent]) -> String {
+    let mut text = String::new();
+    for event in events {
+        match event {
+            InterpreterEvent::AssistantDelta(delta) => text.push_str(delta),
+            InterpreterEvent::AssistantText(whole) => text.push_str(whole),
+            _other => {}
+        }
+    }
+    text
+}
+
+fn message_contents(request: &Value) -> Vec<String> {
+    let mut contents = Vec::new();
+    for message in request["messages"].as_array().expect("messages") {
+        if let Some(content) = message["content"].as_str() {
+            contents.push(content.to_owned());
+        }
+    }
+    contents
+}
+
+#[test]
+fn turns_stream_their_answer_and_keep_the_session_history() {
+    let fixture = Fixture::new(vec![
+        answer_stream(&["Hello ", "there."]),
+        answer_stream(&["Still here."]),
+    ]);
+    let mut host = fixture.open(None);
+
+    let first = text(&mut host, "say hello");
+    let second = text(&mut host, "are you still here?");
+
+    assert_eq!(
+        first[0],
+        InterpreterEvent::TurnStarted {
+            turn: 1,
+            input: "say hello".to_owned()
+        }
+    );
+    assert_eq!(assistant_text(&first), "Hello there.");
+    let InterpreterEvent::TurnFinished {
+        turn,
+        outcome,
+        steps,
+        elapsed_millis: _,
+    } = first.last().expect("a closing event")
+    else {
+        panic!("the turn must close: {first:?}");
+    };
+    assert_eq!((*turn, *outcome, *steps), (1, TurnOutcome::Succeeded, 1));
+    assert_eq!(assistant_text(&second), "Still here.");
+    assert_eq!(host.next_turn(), 3);
+    host.shutdown().expect("clean shutdown");
+
+    let requests = fixture.requests();
+    let contents = message_contents(&requests[1]);
+    assert!(
+        contents.iter().any(|content| content.contains("say hello")),
+        "the second request must carry the first prompt: {contents:?}"
+    );
+    assert!(
+        contents.iter().any(|content| content == "Hello there."),
+        "the second request must carry the first answer: {contents:?}"
+    );
+}
+
+#[test]
+fn tool_calls_render_live_and_replay_from_the_journal() {
+    let fixture = Fixture::new(vec![
+        tool_call_stream("call-1", "bash", json!({"command": "printf ready"})),
+        answer_stream(&["The command printed ready."]),
+    ]);
+    let mut host = fixture.open(None);
+
+    let events = text(&mut host, "run printf ready");
+
+    assert!(
+        events.contains(&InterpreterEvent::ShellCommand("printf ready".to_owned())),
+        "{events:?}"
+    );
+    let result = events.iter().find_map(|event| match event {
+        InterpreterEvent::CommandResult(result) => Some(result.clone()),
+        _other => None,
+    });
+    let result = result.expect("the shell result renders live");
+    assert_eq!(result.exit_code, Some(0));
+    assert_eq!(assistant_text(&events), "The command printed ready.");
+
+    let shown = submit(
+        &mut host,
+        InterpreterRequest::Command(InterpreterCommand::Show(1)),
+    );
+    let [InterpreterEvent::Inspection(InterpreterInspection::Turn(turn))] = shown.as_slice() else {
+        panic!("show must return the turn: {shown:?}");
+    };
+    assert_eq!(turn.input, "run printf ready");
+    assert!(
+        turn.output
+            .iter()
+            .any(|output| matches!(output, ansi::interpreter::RecordedOutput::ShellCommand(command) if command == "printf ready")),
+        "{:?}",
+        turn.output
+    );
+    let output = submit(
+        &mut host,
+        InterpreterRequest::Command(InterpreterCommand::Output(1)),
+    );
+    let [InterpreterEvent::Inspection(InterpreterInspection::CommandOutput(commands))] =
+        output.as_slice()
+    else {
+        panic!("output must return the commands: {output:?}");
+    };
+    assert_eq!(commands.commands.len(), 1);
+    assert!(commands.commands[0].stdout.contains("ready"));
+    host.shutdown().expect("clean shutdown");
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 2);
+}
+
+#[test]
+fn history_request_and_context_read_the_journal_and_trace() {
+    let fixture = Fixture::new(vec![answer_stream(&["Four."])]);
+    let mut host = fixture.open(None);
+    text(&mut host, "what is two plus two?");
+
+    let history = submit(
+        &mut host,
+        InterpreterRequest::Command(InterpreterCommand::History),
+    );
+    let [InterpreterEvent::Inspection(InterpreterInspection::History(turns))] = history.as_slice()
+    else {
+        panic!("history must be an inspection: {history:?}");
+    };
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].input, "what is two plus two?");
+
+    let request = submit(
+        &mut host,
+        InterpreterRequest::Command(InterpreterCommand::Request(Some(1))),
+    );
+    let [InterpreterEvent::Inspection(InterpreterInspection::Request(request))] =
+        request.as_slice()
+    else {
+        panic!("request must be an inspection: {request:?}");
+    };
+    assert_eq!(request.turn, 1);
+    assert!(request.payload_address.starts_with("b3:"));
+    assert_eq!(request.model, "scripted-model");
+    assert!(request.messages.iter().any(|message| {
+        message["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("two plus two"))
+    }));
+
+    let context = submit(
+        &mut host,
+        InterpreterRequest::Command(InterpreterCommand::Context),
+    );
+    let [InterpreterEvent::Inspection(InterpreterInspection::Context(preview))] =
+        context.as_slice()
+    else {
+        panic!("context must be an inspection: {context:?}");
+    };
+    assert!(!preview.system_prompt.is_empty());
+    assert!(
+        preview
+            .messages
+            .iter()
+            .any(|message| message["content"] == "Four."),
+        "{:?}",
+        preview.messages
+    );
+    assert!(!preview.tools.is_empty());
+    host.shutdown().expect("clean shutdown");
+    fixture.requests();
+}
+
+#[test]
+fn sessions_fork_with_their_history_and_switch_back() {
+    let fixture = Fixture::new(vec![
+        answer_stream(&["Blue."]),
+        answer_stream(&["Still blue."]),
+        answer_stream(&["Green now."]),
+    ]);
+    let mut host = fixture.open(None);
+    let original = host.session_name().to_owned();
+    text(&mut host, "my favorite color is blue; what is it?");
+
+    let outcome = host
+        .submit(
+            InterpreterRequest::Command(InterpreterCommand::Fork(1)),
+            &mut |_event| {},
+        )
+        .expect("fork");
+    let InterpreterOutcome::SessionChanged(fork) = outcome else {
+        panic!("fork must change the session");
+    };
+    assert_ne!(fork, original);
+    assert_eq!(host.next_turn(), 1);
+    let forked = text(&mut host, "what is my favorite color?");
+    assert_eq!(assistant_text(&forked), "Still blue.");
+
+    let sessions = submit(
+        &mut host,
+        InterpreterRequest::Command(InterpreterCommand::Sessions),
+    );
+    let [InterpreterEvent::Inspection(InterpreterInspection::Sessions(summaries))] =
+        sessions.as_slice()
+    else {
+        panic!("sessions must be an inspection: {sessions:?}");
+    };
+    assert_eq!(summaries.len(), 2);
+    assert!(
+        summaries
+            .iter()
+            .any(|summary| summary.id == original && !summary.current)
+    );
+    assert!(
+        summaries
+            .iter()
+            .any(|summary| summary.id == fork && summary.current)
+    );
+
+    let outcome = host
+        .submit(
+            InterpreterRequest::Command(InterpreterCommand::Switch(original.clone())),
+            &mut |_event| {},
+        )
+        .expect("switch");
+    assert_eq!(
+        outcome,
+        InterpreterOutcome::SessionChanged(original.clone())
+    );
+    assert_eq!(host.next_turn(), 2);
+    text(&mut host, "now it is green; what is it?");
+    host.shutdown().expect("clean shutdown");
+
+    let requests = fixture.requests();
+    let fork_contents = message_contents(&requests[1]);
+    assert!(
+        fork_contents.iter().any(|content| content == "Blue."),
+        "the fork must inherit the parent's answer: {fork_contents:?}"
+    );
+    let original_contents = message_contents(&requests[2]);
+    assert!(
+        original_contents.iter().any(|content| content == "Blue."),
+        "the original session keeps its own history: {original_contents:?}"
+    );
+    assert!(
+        !original_contents
+            .iter()
+            .any(|content| content == "Still blue."),
+        "the original session must not see the fork's turn: {original_contents:?}"
+    );
+}
+
+#[test]
+fn captured_shell_output_reaches_the_next_model_request() {
+    let fixture = Fixture::new(vec![answer_stream(&["It printed marker."])]);
+    let mut host = fixture.open(None);
+
+    let events = submit(
+        &mut host,
+        InterpreterRequest::Shell(ShellInput::Captured("printf marker".to_owned())),
+    );
+    assert_eq!(
+        events[0],
+        InterpreterEvent::ShellCommand("printf marker".to_owned())
+    );
+    assert!(matches!(events[1], InterpreterEvent::CommandResult(_)));
+    assert_eq!(host.next_turn(), 1);
+    text(&mut host, "what did that print?");
+    host.shutdown().expect("clean shutdown");
+
+    let requests = fixture.requests();
+    let contents = message_contents(&requests[0]);
+    assert!(
+        contents
+            .iter()
+            .any(|content| content.contains("printf marker") && content.contains("marker")),
+        "{contents:?}"
+    );
+}
+
+#[test]
+fn resuming_a_session_continues_its_turn_numbering() {
+    let fixture = Fixture::new(vec![answer_stream(&["One."]), answer_stream(&["Two."])]);
+    let session = {
+        let mut host = fixture.open(None);
+        text(&mut host, "first");
+        let session = host.session_name().to_owned();
+        host.shutdown().expect("clean shutdown");
+        session
+    };
+
+    let mut host = fixture.open(Some(&session));
+    assert_eq!(host.session_name(), session);
+    assert_eq!(host.next_turn(), 2);
+    let events = text(&mut host, "second");
+    assert_eq!(assistant_text(&events), "Two.");
+    host.shutdown().expect("clean shutdown");
+    let requests = fixture.requests();
+    assert!(
+        message_contents(&requests[1])
+            .iter()
+            .any(|content| content == "One.")
+    );
+}
+
+#[test]
+fn a_missing_session_is_reported_when_resuming() {
+    let fixture = Fixture::new(Vec::new());
+    let error = InteractiveHost::open(InteractiveConfig {
+        workspace: fixture.workspace(),
+        database: fixture.database(),
+        agent: InteractiveAgent::BuiltIn { instructions: None },
+        session: Some("session-nope".to_owned()),
+        step_budget: StepBudget::Unlimited,
+    })
+    .err()
+    .expect("an unknown session is an error");
+    assert!(error.to_string().contains("session-nope"), "{error}");
+    fixture.requests();
+    let _keep = Path::new(".");
+}

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 
+use crate::host::{InteractiveAgent, InteractiveConfig, InteractiveHost};
 use crate::interpreter::{
     Interpreter, InterpreterError, InterpreterEvent, InterpreterOutcome, InterpreterRequest,
     SessionHost, StepBudget, TurnOutcome,
@@ -63,6 +64,28 @@ pub(super) struct CliSessionArgs {
         help = "Emit versioned newline-delimited runtime events"
     )]
     pub(super) jsonl: bool,
+    #[arg(
+        long,
+        help_heading = "Runtime",
+        help = "Run on the dispatch-backed runtime; the host that replaces the built-in one"
+    )]
+    pub(super) dispatch: bool,
+    #[arg(
+        long,
+        value_name = "SLUG",
+        requires = "dispatch",
+        help_heading = "Runtime",
+        help = "Run as an agent declared in the workspace's agents directory"
+    )]
+    pub(super) agent: Option<String>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "dispatch",
+        help_heading = "Runtime",
+        help = "Replace the built-in agent's instructions with the file's contents"
+    )]
+    pub(super) instructions: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -135,6 +158,14 @@ struct SessionLaunch {
     session_store: Option<PathBuf>,
     session_request: SessionRequest,
     jsonl: bool,
+    dispatch: Option<DispatchLaunch>,
+}
+
+/// What the dispatch-backed host needs beyond the shared launch.
+struct DispatchLaunch {
+    database: Option<PathBuf>,
+    agent: Option<String>,
+    instructions: Option<PathBuf>,
 }
 
 /// Whether the first recorded turn should tell the user how to resume.
@@ -149,11 +180,21 @@ pub(super) fn run_session(
     harness: Harness,
     shared: SharedArgs,
 ) -> Result<u8, CliError> {
-    let launch = resolve_launch(args, shared)?;
+    let mut launch = resolve_launch(args, shared)?;
     let jsonl = launch.jsonl;
     let prompt = launch.prompt.clone();
     let persistent = launch.session_store.is_some();
-    let (mut backend, header, mut notice) = open_interpreter(launch, harness)?;
+    let (mut backend, header, mut notice): (Box<dyn SessionHost>, String, CreatedSessionNotice) =
+        match launch.dispatch.take() {
+            Some(dispatch) => {
+                let (host, header) = open_dispatch_host(launch, dispatch)?;
+                (Box::new(host), header, CreatedSessionNotice::Done)
+            }
+            None => {
+                let (backend, header, notice) = open_interpreter(launch, harness)?;
+                (Box::new(backend), header, notice)
+            }
+        };
     let _signal =
         signal_hook::flag::register(signal_hook::consts::SIGINT, backend.cancellation_flag())
             .map_err(|error| CliError::Io {
@@ -169,9 +210,9 @@ pub(super) fn run_session(
     let mut session = ReplSession::new(header, backend.next_turn());
     let mut output = CliOutput::new(session.next_turn(), jsonl, hint);
     let exit_code = match prompt {
-        Some(prompt) => run_one_shot(&mut backend, &mut session, &mut output, prompt, notice)?,
+        Some(prompt) => run_one_shot(&mut *backend, &mut session, &mut output, prompt, notice)?,
         None => {
-            run_interactive(&mut backend, &mut session, &mut output, &mut notice)?;
+            run_interactive(&mut *backend, &mut session, &mut output, &mut notice)?;
             0
         }
     };
@@ -188,7 +229,15 @@ fn resolve_launch(args: CliSessionArgs, shared: SharedArgs) -> Result<SessionLau
         discovery,
         persistence,
         jsonl,
+        dispatch,
+        agent,
+        instructions,
     } = args;
+    let dispatch = dispatch.then_some(DispatchLaunch {
+        database: shared.session_store.clone(),
+        agent,
+        instructions,
+    });
     if persistence.ephemeral && shared.session_store.is_some() {
         return Err(usage_error("--ephemeral conflicts with --session-store"));
     }
@@ -220,7 +269,66 @@ fn resolve_launch(args: CliSessionArgs, shared: SharedArgs) -> Result<SessionLau
         session_store,
         session_request,
         jsonl,
+        dispatch,
     })
+}
+
+/// Opens the dispatch-backed host for the launch; the old runtime is not started.
+fn open_dispatch_host(
+    launch: SessionLaunch,
+    dispatch: DispatchLaunch,
+) -> Result<(InteractiveHost, String), CliError> {
+    let DispatchLaunch {
+        database,
+        agent,
+        instructions,
+    } = dispatch;
+    let database = match database {
+        Some(database) => database,
+        None => default_runtime_database()?,
+    };
+    let instructions = match instructions {
+        Some(path) => Some(
+            std::fs::read_to_string(&path).map_err(|error| CliError::Io {
+                message: format!("could not read instructions {}: {error}", path.display()),
+            })?,
+        ),
+        None => None,
+    };
+    let agent = match agent {
+        Some(slug) => InteractiveAgent::Declared(slug),
+        None => InteractiveAgent::BuiltIn { instructions },
+    };
+    let session = match launch.session_request {
+        SessionRequest::Resume { query } => Some(query),
+        SessionRequest::Fresh { name: _ } => None,
+        SessionRequest::Continue | SessionRequest::Choose => {
+            return Err(usage_error(
+                "--continue and --choose are not available with --dispatch yet; pass --resume SESSION",
+            ));
+        }
+    };
+    let host = InteractiveHost::open(InteractiveConfig {
+        workspace: launch.workspace,
+        database,
+        agent,
+        session,
+        step_budget: launch.step_budget,
+    })
+    .map_err(session_backend_error)?
+    .with_host(TerminalHost::new());
+    let header = format!("{} · dispatch", host.workspace().display());
+    Ok((host, header))
+}
+
+/// Returns the shared runtime database every workspace uses by default.
+fn default_runtime_database() -> Result<PathBuf, CliError> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Err(usage_error(
+            "HOME is not set; pass --session-store to choose the runtime database",
+        ));
+    };
+    Ok(PathBuf::from(home).join(".ansi").join("ansi.sqlite"))
 }
 
 /// Resolves the one-shot prompt from the argument and, only when asked, stdin.
@@ -290,6 +398,7 @@ fn open_interpreter(
 ) -> Result<(Interpreter<CliModel>, String, CreatedSessionNotice), CliError> {
     let SessionLaunch {
         prompt: _prompt,
+        dispatch: _dispatch,
         model,
         workspace,
         options,

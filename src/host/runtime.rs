@@ -439,7 +439,13 @@ impl AgentExecutor {
             system_prompt: Some(task.agent.instructions.clone()),
             allowed_capabilities,
             tool_profile: model.tool_profile,
-            max_model_calls: 25,
+            max_model_calls: task
+                .agent
+                .extensions
+                .get("max_model_calls")
+                .and_then(Value::as_u64)
+                .and_then(|calls| usize::try_from(calls).ok())
+                .unwrap_or(25),
             model_name: Some(model.name),
             model_url: Some(model.url),
             model_api: Some(model.api),

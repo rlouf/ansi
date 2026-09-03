@@ -12,7 +12,12 @@ use serde_json::{Map, Value};
 use crate::host::RuntimeError;
 
 const USER_MESSAGE_EVENT: &str = "session.message.requested";
+/// Marks the first event of a forked session; its payload names the parent.
+pub(crate) const FORK_EVENT: &str = "ansi.session.forked";
+/// Records a shell command the person ran and showed to the model.
+pub(crate) const SHELL_EVENT: &str = "ansi.shell.captured";
 const AGENT_EVENT_PREFIX: &str = "zeta.";
+const ANSI_EVENT_PREFIX: &str = "ansi.";
 const RUNTIME_EVENT_PREFIX: &str = "runtime.";
 
 /// Returns the normalized timeline of every event on a session before `before`.
@@ -38,6 +43,24 @@ pub(crate) fn session_timeline(
             (None, Some(_)) | (Some(_), None) | (None, None) => false,
         };
         if !precedes {
+            continue;
+        }
+        if event.event_type == FORK_EVENT {
+            let parent = event
+                .payload
+                .get("parent_session")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let parent_cursor = event
+                .payload
+                .get("parent_cursor")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if !parent.is_empty() && parent != session_id {
+                let inherited =
+                    session_timeline(dispatch, parent, Some(parent_cursor.saturating_add(1)))?;
+                timeline.extend(inherited);
+            }
             continue;
         }
         if let Some(entry) = timeline_entry(&event) {
@@ -67,7 +90,9 @@ pub(crate) fn timeline_entry(event: &Event) -> Option<Map<String, Value>> {
     if event.event_type.starts_with(RUNTIME_EVENT_PREFIX) {
         return None;
     }
-    if event.event_type.starts_with(AGENT_EVENT_PREFIX) {
+    if event.event_type.starts_with(AGENT_EVENT_PREFIX)
+        || event.event_type.starts_with(ANSI_EVENT_PREFIX)
+    {
         let timeline_type = event.payload.get("_timeline_type")?.as_str()?;
         let mut entry = event.payload.clone();
         entry.insert("type".to_owned(), Value::String(timeline_type.to_owned()));

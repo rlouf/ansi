@@ -248,7 +248,16 @@ that appends them.
 | `agent.<slug>.scheduled` | `scheduler` | `date` (calendar date), `timestamp` (RFC 3339 occurrence) | the host's scheduler, as ordinary application ingress; idempotency key `schedule:<slug>:<cron>:<timestamp>` |
 | any declared application type | connector or caller identity | the declared schema | `ingest_event`; routed by the manifest's `accepts` declarations |
 
-External ingress MUST NOT use the `runtime.*` namespace.
+External ingress MUST NOT use the `runtime.*` namespace. Events under
+`runtime.*`, `zeta.*`, and `ansi.*` are facts, never queueable ingress: dispatch
+indexes them but creates no work item for them.
+
+### Session facts, owned by ansi
+
+| type | source | payload | meaning |
+|---|---|---|---|
+| `ansi.session.forked` | `user` | `parent_session`, `parent_cursor`, `turn` | the first event of a forked session; `caused_by` names the parent turn's event, and the fork's timeline is the parent's timeline up to `parent_cursor` followed by its own events |
+| `ansi.shell.captured` | `user` | `command`, `status`, `content`, `_timeline_type: "user_message"` | a shell command the person ran in the REPL and showed to the model; it enters the timeline as a user message and consumes no turn |
 
 ### Turn and run lifecycle, owned by dispatch
 
