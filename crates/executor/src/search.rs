@@ -12,7 +12,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 
 use serde_json::{json, Map, Value};
 
-use crate::{AbortSignal, AgentError};
+use crate::{AbortSignal, ExecutionError};
 
 use super::{
     content_hash, error_result, integer_param, object, resolve_path, short_tag, string_param,
@@ -25,7 +25,7 @@ const MAX_TOOL_RESULT_CHARS: usize = 12_000;
 /// # Examples
 ///
 /// ```
-/// let output = ansi_agent::CommandOutput {
+/// let output = ansi_executor::CommandOutput {
 ///     status: 0,
 ///     stdout: "done".to_owned(),
 ///     stderr: String::new(),
@@ -53,7 +53,7 @@ pub struct CommandOutput {
 ///
 /// ```no_run
 /// use std::path::Path;
-/// use ansi_agent::{AbortReason, AbortSignal, CommandRunner, SystemCommandRunner};
+/// use ansi_executor::{AbortReason, AbortSignal, CommandRunner, SystemCommandRunner};
 ///
 /// struct Active;
 /// impl AbortSignal for Active {
@@ -86,7 +86,7 @@ pub trait CommandRunner {
     /// ```no_run
     /// use std::path::Path;
     /// use std::time::Duration;
-    /// use ansi_agent::{AbortReason, AbortSignal, CommandRunner, SystemCommandRunner};
+    /// use ansi_executor::{AbortReason, AbortSignal, CommandRunner, SystemCommandRunner};
     ///
     /// struct Active;
     /// impl AbortSignal for Active {
@@ -122,7 +122,7 @@ pub trait CommandRunner {
 /// # Examples
 ///
 /// ```
-/// let runner = ansi_agent::SystemCommandRunner;
+/// let runner = ansi_executor::SystemCommandRunner;
 /// let _ = runner;
 /// ```
 pub struct SystemCommandRunner;
@@ -319,12 +319,12 @@ fn elapsed_millis(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-pub(super) fn grep<C: CommandRunner>(
+pub(crate) fn grep<C: CommandRunner>(
     params: &Map<String, Value>,
     base_directory: &Path,
     commands: &mut C,
     abort: &dyn AbortSignal,
-) -> Result<Map<String, Value>, AgentError> {
+) -> Result<Map<String, Value>, ExecutionError> {
     let pattern = string_param(params, "pattern");
     if pattern.is_empty() {
         return Ok(error_result("missing-pattern", "missing pattern"));
@@ -348,25 +348,25 @@ pub(super) fn grep<C: CommandRunner>(
             match grep_fallback(&pattern, &path, limit, abort) {
                 Ok(result) => result,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    return Err(AgentError::tool(error.to_string()))
+                    return Err(ExecutionError::new(error.to_string()))
                 }
                 Err(error) => SearchResult::failure(error.to_string(), -1),
             }
         }
         Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-            return Err(AgentError::tool(error.to_string()))
+            return Err(ExecutionError::new(error.to_string()))
         }
         Err(error) => SearchResult::failure(error.to_string(), -1),
     };
     Ok(render_grep_result(&pattern, &path, limit, result))
 }
 
-pub(super) fn ast_grep<C: CommandRunner>(
+pub(crate) fn ast_grep<C: CommandRunner>(
     params: &Map<String, Value>,
     base_directory: &Path,
     commands: &mut C,
     abort: &dyn AbortSignal,
-) -> Result<Map<String, Value>, AgentError> {
+) -> Result<Map<String, Value>, ExecutionError> {
     let pattern = string_param(params, "pattern");
     if pattern.is_empty() {
         return Ok(error_result("missing-pattern", "missing pattern"));
@@ -396,7 +396,7 @@ pub(super) fn ast_grep<C: CommandRunner>(
             ))
         }
         Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-            return Err(AgentError::tool(error.to_string()))
+            return Err(ExecutionError::new(error.to_string()))
         }
         Err(error) => return Ok(error_result("ast-grep-failed", error.to_string())),
     };

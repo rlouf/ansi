@@ -1,0 +1,16 @@
+[package]
+name = "ansi-executor"
+description = "The boundary where an agent's workspace effects happen: local files, search, and shells."
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+ansi-substrate = { path = "../substrate" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

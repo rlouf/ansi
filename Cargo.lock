@@ -88,6 +88,7 @@ dependencies = [
 name = "ansi-agent"
 version = "0.1.0"
 dependencies = [
+ "ansi-executor",
  "ansi-journal",
  "ansi-substrate",
  "futures-util",
@@ -113,6 +114,16 @@ dependencies = [
  "serde_json",
  "tempfile",
  "time",
+]
+
+[[package]]
+name = "ansi-executor"
+version = "0.1.0"
+dependencies = [
+ "ansi-substrate",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

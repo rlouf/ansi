@@ -15,6 +15,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 time.workspace = true
 tokio = { version = "1", features = ["macros", "time"] }
+ansi-executor = { path = "../executor" }
 ansi-journal = { path = "../journal" }
 ansi-substrate = { path = "../substrate" }
 

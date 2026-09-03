@@ -11,7 +11,7 @@ use super::{
     write_artifact,
 };
 
-pub(super) fn edit(params: &Map<String, Value>, base_directory: &Path) -> Map<String, Value> {
+pub(crate) fn edit(params: &Map<String, Value>, base_directory: &Path) -> Map<String, Value> {
     if params.contains_key("input") {
         return hashline_edit(params, base_directory);
     }
@@ -389,7 +389,7 @@ fn apply_line_operations(
     Ok(lines.concat())
 }
 
-pub(super) fn patch(params: &Map<String, Value>, base_directory: &Path) -> Map<String, Value> {
+pub(crate) fn patch(params: &Map<String, Value>, base_directory: &Path) -> Map<String, Value> {
     let source = string_param(params, "patch");
     if source.is_empty() {
         return error_result("missing-patch", "missing patch");

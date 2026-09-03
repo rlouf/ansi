@@ -14,7 +14,7 @@ use super::{
 const DEFAULT_READ_LIMIT: usize = 2_000;
 const MAX_READ_CHARS: usize = 50_000;
 const BINARY_SNIFF_BYTES: usize = 8_192;
-pub(super) fn read(params: &Map<String, Value>, base_directory: &Path) -> Map<String, Value> {
+pub(crate) fn read(params: &Map<String, Value>, base_directory: &Path) -> Map<String, Value> {
     let path_value = string_param(params, "path");
     if path_value.starts_with("http://") || path_value.starts_with("https://") {
         return error_result("read-failed", "URL reads are not supported");
@@ -71,7 +71,7 @@ pub(super) fn read(params: &Map<String, Value>, base_directory: &Path) -> Map<St
     }))
 }
 
-pub(super) fn write(params: &Map<String, Value>, base_directory: &Path) -> Map<String, Value> {
+pub(crate) fn write(params: &Map<String, Value>, base_directory: &Path) -> Map<String, Value> {
     let destination = string_param(params, "path");
     if destination.is_empty() {
         return error_result("missing-path", "missing path");
@@ -100,7 +100,7 @@ pub(super) fn write(params: &Map<String, Value>, base_directory: &Path) -> Map<S
     }))
 }
 
-pub(super) fn list(params: &Map<String, Value>, base_directory: &Path) -> Map<String, Value> {
+pub(crate) fn list(params: &Map<String, Value>, base_directory: &Path) -> Map<String, Value> {
     let path_value = params.get("path").and_then(Value::as_str).unwrap_or(".");
     let path = resolve_path(path_value, base_directory);
     let limit = integer_param(params, "limit", 200);

@@ -265,7 +265,7 @@ fn verify_files(case: &ToolCase, workspace: &Path) {
 }
 
 fn execute_system(capability: &str, params: Map<String, Value>, workspace: &Path) -> Value {
-    let mut executor = NativeToolExecutor::<SystemCommandRunner>::default();
+    let mut executor = NativeToolExecutor::default();
     let invocation = CapabilityInvocation {
         capability_id: capability.parse().unwrap(),
         params,
@@ -457,7 +457,7 @@ fn bash_timeout_kills_the_descendant_process_group() {
 #[test]
 fn bash_cancellation_kills_the_descendant_process_group() {
     let workspace = TempWorkspace::new();
-    let mut executor = NativeToolExecutor::<SystemCommandRunner>::default();
+    let mut executor = NativeToolExecutor::default();
     let invocation = CapabilityInvocation {
         capability_id: "zeta.bash".parse().unwrap(),
         params: object(json!({

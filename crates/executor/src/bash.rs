@@ -6,18 +6,18 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use super::{bounded_output, error_result, object, string_param, CommandOutput, CommandRunner};
-use crate::{AbortSignal, AgentError};
+use crate::{AbortSignal, ExecutionError};
 
 const DEFAULT_TIMEOUT_SECONDS: f64 = 120.0;
 const MAX_TIMEOUT_SECONDS: f64 = 600.0;
 const MAX_OUTPUT_CHARS: usize = 12_000;
 
-pub(super) fn bash<C: CommandRunner>(
+pub(crate) fn bash<C: CommandRunner>(
     params: &Map<String, Value>,
     base_directory: &Path,
     commands: &mut C,
     abort: &dyn AbortSignal,
-) -> Result<Map<String, Value>, AgentError> {
+) -> Result<Map<String, Value>, ExecutionError> {
     let command = string_param(params, "command");
     let command = command.trim();
     if command.is_empty() {
@@ -32,7 +32,7 @@ pub(super) fn bash<C: CommandRunner>(
     ) {
         Ok(output) => output,
         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-            return Err(AgentError::tool(error.to_string()))
+            return Err(ExecutionError::new(error.to_string()))
         }
         Err(error) => return Ok(error_result("bash-failed", error.to_string())),
     };

@@ -1,29 +1,23 @@
 //! Executes the native capabilities owned by one agent invocation.
+//!
+//! Workspace tools run through an [`Executor`] from `ansi-executor`; the web
+//! tools stay here because they reach the network, not the workspace.
 
-mod bash;
 mod declarations;
-mod edit;
-mod files;
-mod search;
 mod web;
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 
-use ansi_substrate::hash_bytes;
-use serde_json::{json, Map, Value};
+use ansi_executor::{Executor, LocalExecutor, SystemCommandRunner};
+use serde_json::{Map, Value};
 
 use crate::{AbortSignal, AgentError, CapabilityExecutor, CapabilityFuture, CapabilityInvocation};
 
+pub use ansi_executor::{bounded_output, error_result};
 pub use declarations::native_capabilities;
-pub use search::{CommandOutput, CommandRunner, SystemCommandRunner};
 pub use web::WebSearchConfig;
 
-static NEXT_ARTIFACT_ID: AtomicU64 = AtomicU64::new(0);
-
-/// Executes native capabilities against an explicit invocation directory.
+/// Executes native capabilities through one executor.
 ///
 /// # Examples
 ///
@@ -31,19 +25,19 @@ static NEXT_ARTIFACT_ID: AtomicU64 = AtomicU64::new(0);
 /// let executor = ansi_agent::NativeToolExecutor::default();
 /// drop(executor);
 /// ```
-pub struct NativeToolExecutor<C = SystemCommandRunner> {
-    commands: C,
+pub struct NativeToolExecutor<E = LocalExecutor<SystemCommandRunner>> {
+    executor: E,
     web_search: Option<web::WebSearchClient>,
 }
 
-impl Default for NativeToolExecutor<SystemCommandRunner> {
+impl Default for NativeToolExecutor<LocalExecutor<SystemCommandRunner>> {
     fn default() -> Self {
         NativeToolExecutor::new(SystemCommandRunner)
     }
 }
 
-impl<C> NativeToolExecutor<C> {
-    /// Creates an executor with one explicit subprocess boundary.
+impl<C> NativeToolExecutor<LocalExecutor<C>> {
+    /// Creates a local executor with one explicit subprocess boundary.
     ///
     /// # Examples
     ///
@@ -54,8 +48,24 @@ impl<C> NativeToolExecutor<C> {
     /// drop(executor);
     /// ```
     pub fn new(commands: C) -> Self {
+        NativeToolExecutor::with_executor(LocalExecutor::new(commands))
+    }
+}
+
+impl<E> NativeToolExecutor<E> {
+    /// Creates a tool executor over any workspace executor.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let executor = ansi_agent::NativeToolExecutor::with_executor(
+    ///     ansi_executor::LocalExecutor::default(),
+    /// );
+    /// drop(executor);
+    /// ```
+    pub fn with_executor(executor: E) -> Self {
         NativeToolExecutor {
-            commands,
+            executor,
             web_search: None,
         }
     }
@@ -71,9 +81,9 @@ impl<C> NativeToolExecutor<C> {
     }
 }
 
-impl<C> CapabilityExecutor for NativeToolExecutor<C>
+impl<E> CapabilityExecutor for NativeToolExecutor<E>
 where
-    C: CommandRunner,
+    E: Executor,
 {
     fn execute<'a>(
         &'a mut self,
@@ -84,9 +94,9 @@ where
     }
 }
 
-impl<C> NativeToolExecutor<C>
+impl<E> NativeToolExecutor<E>
 where
-    C: CommandRunner,
+    E: Executor,
 {
     async fn execute_now(
         &mut self,
@@ -99,45 +109,31 @@ where
             .as_deref()
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
+        let params = &invocation.params;
         let id = invocation.capability_id.as_str();
         if id == "zeta.read" {
-            return Ok(files::read(&invocation.params, &base_directory));
+            return Ok(self.executor.read(params, &base_directory));
         }
         if id == "zeta.write" {
-            return Ok(files::write(&invocation.params, &base_directory));
+            return Ok(self.executor.write(params, &base_directory));
         }
         if id == "zeta.ls" {
-            return Ok(files::list(&invocation.params, &base_directory));
+            return Ok(self.executor.list(params, &base_directory));
         }
         if id == "zeta.edit" {
-            return Ok(edit::edit(&invocation.params, &base_directory));
+            return Ok(self.executor.edit(params, &base_directory));
         }
         if id == "zeta.patch" {
-            return Ok(edit::patch(&invocation.params, &base_directory));
+            return Ok(self.executor.patch(params, &base_directory));
         }
         if id == "zeta.grep" {
-            return search::grep(
-                &invocation.params,
-                &base_directory,
-                &mut self.commands,
-                abort,
-            );
+            return tool_result(self.executor.grep(params, &base_directory, abort));
         }
         if id == "zeta.ast_grep" {
-            return search::ast_grep(
-                &invocation.params,
-                &base_directory,
-                &mut self.commands,
-                abort,
-            );
+            return tool_result(self.executor.ast_grep(params, &base_directory, abort));
         }
         if id == "zeta.bash" {
-            return bash::bash(
-                &invocation.params,
-                &base_directory,
-                &mut self.commands,
-                abort,
-            );
+            return tool_result(self.executor.bash(params, &base_directory, abort));
         }
         if id == "zeta.web_search" {
             let Some(web_search) = &self.web_search else {
@@ -146,13 +142,19 @@ where
                     "web search needs a Codex Responses model",
                 ));
             };
-            return web_search.execute(&invocation.params, abort).await;
+            return web_search.execute(params, abort).await;
         }
         Ok(error_result(
             "unknown-native-tool",
             format!("unknown native capability: {id}"),
         ))
     }
+}
+
+fn tool_result(
+    result: Result<Map<String, Value>, ansi_executor::ExecutionError>,
+) -> Result<Map<String, Value>, AgentError> {
+    result.map_err(|error| AgentError::tool(error.to_string()))
 }
 
 fn check_abort(abort: &dyn AbortSignal) -> Result<(), AgentError> {
@@ -164,108 +166,9 @@ fn check_abort(abort: &dyn AbortSignal) -> Result<(), AgentError> {
     )))
 }
 
-/// Bounds text by preserving equal head and tail portions.
-///
-/// # Examples
-///
-/// ```
-/// assert_eq!(
-///     ansi_agent::bounded_output("012345", 4),
-///     ("01\n... 2 characters truncated ...\n45".to_owned(), true),
-/// );
-/// ```
-pub fn bounded_output(text: &str, limit: usize) -> (String, bool) {
-    let characters: Vec<char> = text.chars().collect();
-    if characters.len() <= limit {
-        return (text.to_owned(), false);
-    }
-    let half = limit / 2;
-    let head: String = characters[..half].iter().collect();
-    let tail_start = characters.len().saturating_sub(half);
-    let tail: String = characters[tail_start..].iter().collect();
-    let omitted = characters.len() - head.chars().count() - tail.chars().count();
-    (
-        format!("{head}\n... {omitted} characters truncated ...\n{tail}"),
-        true,
-    )
-}
-
-fn resolve_path(path: &str, base_directory: &Path) -> PathBuf {
-    let path = PathBuf::from(path);
-    if path.is_absolute() {
-        path
-    } else {
-        base_directory.join(path)
-    }
-}
-
-fn content_hash(bytes: &[u8]) -> String {
-    hash_bytes(bytes).to_string()
-}
-
-fn short_tag(hash: &str) -> &str {
-    hash.strip_prefix("b3:")
-        .and_then(|digest| digest.get(..8))
-        .unwrap_or("")
-}
-
-fn error_result(code: &str, message: impl Into<String>) -> Map<String, Value> {
-    object(json!({
-        "ok": false,
-        "error": {"code": code, "message": message.into()},
-    }))
-}
-
 fn object(value: Value) -> Map<String, Value> {
     let Value::Object(value) = value else {
         unreachable!("tool result must be a JSON object")
     };
     value
-}
-
-fn string_param(params: &Map<String, Value>, name: &str) -> String {
-    params
-        .get(name)
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned()
-}
-
-fn integer_param(params: &Map<String, Value>, name: &str, default: usize) -> usize {
-    params
-        .get(name)
-        .and_then(Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
-        .unwrap_or(default)
-}
-
-fn write_artifact(prefix: &str, content: &str) -> Result<PathBuf, std::io::Error> {
-    loop {
-        let id = NEXT_ARTIFACT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{id}.patch", std::process::id()));
-        let opened = OpenOptions::new().write(true).create_new(true).open(&path);
-        match opened {
-            Ok(mut file) => {
-                file.write_all(content.as_bytes())?;
-                return Ok(path);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-fn change_hashes(path: &Path, content: &str) -> Map<String, Value> {
-    let mut hashes = Map::new();
-    if let Ok(bytes) = fs::read(path) {
-        hashes.insert(
-            "before_hash".to_owned(),
-            Value::String(content_hash(&bytes)),
-        );
-    }
-    hashes.insert(
-        "after_hash".to_owned(),
-        Value::String(content_hash(content.as_bytes())),
-    );
-    hashes
 }

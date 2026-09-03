@@ -1,6 +1,5 @@
 //! Provider-neutral model values and injected runtime boundaries.
 
-use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -104,30 +103,7 @@ pub trait AgentObserver {
     fn observe(&mut self, observation: Observation);
 }
 
-/// Names a cooperative reason to stop work.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AbortReason {
-    /// Stops because the caller cancelled the run.
-    Cancelled,
-    /// Stops because the caller-defined deadline passed.
-    DeadlineExceeded,
-}
-
-impl fmt::Display for AbortReason {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            AbortReason::Cancelled => write!(formatter, "cancelled"),
-            AbortReason::DeadlineExceeded => write!(formatter, "deadline_exceeded"),
-        }
-    }
-}
-
-/// Supplies cooperative cancellation independently of a runtime framework.
-pub trait AbortSignal {
-    /// Returns the current stop reason when the run should abort.
-    fn reason(&self) -> Option<AbortReason>;
-}
+pub use ansi_executor::{AbortReason, AbortSignal};
 
 /// Supplies time without reading a process-global clock.
 pub trait Clock {
