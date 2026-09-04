@@ -1,12 +1,13 @@
 //! Capability declarations, validated calls, and execution boundaries.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
 use ansi_journal::DraftEvent;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 use crate::error::AgentError;
 use crate::model::AbortSignal;
@@ -99,10 +100,80 @@ pub struct Capability {
     /// States the retry contract for a side effect.
     #[serde(default)]
     pub delivery_semantics: Option<DeliverySemantics>,
+    /// Names and shapes the capability for model families trained on a
+    /// different presentation than the canonical one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub presentations: BTreeMap<ToolProfile, Presentation>,
+}
+
+impl Capability {
+    /// Adds the presentation one model family sees for this capability.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ansi_agent::{ArgumentAdapter, Capability, Presentation, ToolProfile};
+    ///
+    /// let capability = Capability {
+    ///     id: "zeta.bash".parse().unwrap(),
+    ///     description: "Execute a shell command.".to_owned(),
+    ///     input_schema: serde_json::Map::new(),
+    ///     delivery_semantics: None,
+    ///     presentations: Default::default(),
+    /// }
+    /// .presented_to(
+    ///     ToolProfile::Codex,
+    ///     Presentation {
+    ///         model_name: "exec_command".to_owned(),
+    ///         model_description: "Run a shell command.".to_owned(),
+    ///         model_input_schema: serde_json::Map::new(),
+    ///         argument_adapter: ArgumentAdapter::Identity,
+    ///     },
+    /// );
+    /// let resolved = ToolProfile::Codex.resolve_capability(&capability, "bash");
+    /// assert_eq!(resolved.model_name, "exec_command");
+    /// ```
+    #[must_use]
+    pub fn presented_to(mut self, profile: ToolProfile, presentation: Presentation) -> Self {
+        self.presentations.insert(profile, presentation);
+        self
+    }
+}
+
+/// Presents one capability to one model family under the name, description,
+/// and schema that family was trained on.
+///
+/// A presentation is declared beside the capability so that the profile
+/// resolving it never needs to know which capabilities exist.
+///
+/// # Examples
+///
+/// ```
+/// let presentation = ansi_agent::Presentation {
+///     model_name: "exec_command".to_owned(),
+///     model_description: "Run a shell command.".to_owned(),
+///     model_input_schema: serde_json::Map::new(),
+///     argument_adapter: ansi_agent::ArgumentAdapter::Identity,
+/// };
+/// assert_eq!(presentation.model_name, "exec_command");
+/// ```
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Presentation {
+    /// Names the function exposed to the model.
+    pub model_name: String,
+    /// Explains the model-facing operation.
+    pub model_description: String,
+    /// Validates arguments before adaptation.
+    pub model_input_schema: Map<String, Value>,
+    /// Converts validated model arguments to the canonical schema.
+    #[serde(default)]
+    pub argument_adapter: ArgumentAdapter,
 }
 
 /// Selects one exact model-facing presentation of canonical capabilities.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolProfile {
     /// Preserves each canonical declaration's native presentation.
@@ -133,8 +204,8 @@ impl ToolProfile {
 
     /// Resolves one declaration with an explicit authored model-facing name.
     ///
-    /// The authored name is retained unless this profile defines a built-in
-    /// adapter for the declaration's canonical id.
+    /// The authored name is retained unless the declaration carries a
+    /// presentation for this profile.
     ///
     /// # Examples
     ///
@@ -151,43 +222,27 @@ impl ToolProfile {
         capability: &Capability,
         model_name: &str,
     ) -> ResolvedCapability {
-        if self == ToolProfile::Codex && capability.id.as_str() == "zeta.bash" {
+        let Some(presentation) = capability.presentations.get(&self) else {
             return ResolvedCapability {
                 canonical: capability.clone(),
-                model_name: "exec_command".to_owned(),
-                model_description: "Run a shell command.".to_owned(),
-                model_input_schema: object_schema(json!({
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["cmd"],
-                    "properties": {"cmd": {"type": "string"}},
-                })),
-                argument_adapter: ArgumentAdapter::RenameField {
-                    from: "cmd".to_owned(),
-                    to: "command".to_owned(),
-                },
-            };
-        }
-        if self == ToolProfile::Codex && capability.id.as_str() == "zeta.patch" {
-            return ResolvedCapability {
-                canonical: capability.clone(),
-                model_name: "apply_patch".to_owned(),
-                model_description: "Apply a patch to files.".to_owned(),
-                model_input_schema: object_schema(json!({
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["patch"],
-                    "properties": {"patch": {"type": "string", "minLength": 1}},
-                })),
+                model_name: model_name.to_owned(),
+                model_description: capability.description.clone(),
+                model_input_schema: capability.input_schema.clone(),
                 argument_adapter: ArgumentAdapter::Identity,
             };
-        }
+        };
+        let Presentation {
+            model_name,
+            model_description,
+            model_input_schema,
+            argument_adapter,
+        } = presentation.clone();
         ResolvedCapability {
             canonical: capability.clone(),
-            model_name: model_name.to_owned(),
-            model_description: capability.description.clone(),
-            model_input_schema: capability.input_schema.clone(),
-            argument_adapter: ArgumentAdapter::Identity,
+            model_name,
+            model_description,
+            model_input_schema,
+            argument_adapter,
         }
     }
 }
@@ -268,10 +323,6 @@ pub fn resolve_capabilities(
     profile: ToolProfile,
 ) -> Vec<ResolvedCapability> {
     profile.resolve(capabilities)
-}
-
-fn object_schema(value: Value) -> Map<String, Value> {
-    value.as_object().cloned().unwrap_or_default()
 }
 
 /// Carries one validated call to an injected capability executor.

@@ -1,6 +1,6 @@
 //! Concrete runtime services for native invocation composition.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -2142,6 +2142,10 @@ fn resolved_capabilities(
 ) -> Result<Vec<ResolvedCapability>, PrepareAgentError> {
     let mut resolved = Vec::with_capacity(execution.agent.tools.len());
     let mut names = BTreeSet::new();
+    let mut native_presentations = BTreeMap::new();
+    for capability in ansi_agent::native_capabilities() {
+        native_presentations.insert(capability.id.to_string(), capability.presentations);
+    }
     for id in &execution.agent.tools {
         let Some(authored) = execution.capabilities.get(id) else {
             return Err(PrepareAgentError::new(
@@ -2157,6 +2161,10 @@ fn resolved_capabilities(
             description: authored.description.clone(),
             input_schema: authored.input_schema.clone(),
             delivery_semantics: authored.delivery_semantics.map(delivery_semantics),
+            presentations: native_presentations
+                .get(authored.id.as_str())
+                .cloned()
+                .unwrap_or_default(),
         };
         let capability = profile.resolve_capability(&capability, &authored.name);
         if !names.insert(capability.model_name.clone()) {

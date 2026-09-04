@@ -14,7 +14,7 @@ mod trace;
 pub use ansi_executor::{CommandOutput, CommandRunner, SystemCommandRunner};
 pub use capability::{
     resolve_capabilities, ArgumentAdapter, Capability, CapabilityExecutor, CapabilityFuture,
-    CapabilityId, CapabilityInvocation, DeliverySemantics, DraftRecorder, IdSource,
+    CapabilityId, CapabilityInvocation, DeliverySemantics, DraftRecorder, IdSource, Presentation,
     ResolvedCapability, ToolProfile,
 };
 pub use control::AgentProposal;

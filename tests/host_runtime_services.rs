@@ -708,7 +708,9 @@ fn prepared_agent_preserves_the_verified_authored_projection() {
             description,
             input_schema,
             delivery_semantics,
+            presentations,
         } = canonical;
+        assert!(presentations.is_empty());
         ids.push(id.as_str());
         names.push(model_name.as_str());
         semantics.push(*delivery_semantics);

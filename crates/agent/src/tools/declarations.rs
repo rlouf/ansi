@@ -1,8 +1,10 @@
 //! Declares the canonical native capability vocabulary.
 
+use std::collections::BTreeMap;
+
 use serde_json::{json, Map, Value};
 
-use crate::{Capability, DeliverySemantics};
+use crate::{ArgumentAdapter, Capability, DeliverySemantics, Presentation, ToolProfile};
 
 /// Returns native capability declarations in canonical id order.
 ///
@@ -61,6 +63,23 @@ pub fn native_capabilities() -> Vec<Capability> {
                 },
             })),
             Some(DeliverySemantics::UnsafeToRetry),
+        )
+        .presented_to(
+            ToolProfile::Codex,
+            Presentation {
+                model_name: "exec_command".to_owned(),
+                model_description: "Run a shell command.".to_owned(),
+                model_input_schema: object(json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["cmd"],
+                    "properties": {"cmd": {"type": "string"}},
+                })),
+                argument_adapter: ArgumentAdapter::RenameField {
+                    from: "cmd".to_owned(),
+                    to: "command".to_owned(),
+                },
+            },
         ),
         capability(
             "zeta.edit",
@@ -143,6 +162,20 @@ pub fn native_capabilities() -> Vec<Capability> {
                 "properties": {"patch": {"type": "string", "minLength": 1}},
             })),
             Some(DeliverySemantics::IdempotentWithKey),
+        )
+        .presented_to(
+            ToolProfile::Codex,
+            Presentation {
+                model_name: "apply_patch".to_owned(),
+                model_description: "Apply a patch to files.".to_owned(),
+                model_input_schema: object(json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["patch"],
+                    "properties": {"patch": {"type": "string", "minLength": 1}},
+                })),
+                argument_adapter: ArgumentAdapter::Identity,
+            },
         ),
         capability(
             "zeta.read",
@@ -259,6 +292,7 @@ fn capability(
         description: description.to_owned(),
         input_schema,
         delivery_semantics,
+        presentations: BTreeMap::new(),
     }
 }
 

@@ -1920,6 +1920,29 @@
                 "type": "number"
               }
             }
+          },
+          "presentations": {
+            "codex": {
+              "model_name": "exec_command",
+              "model_description": "Run a shell command.",
+              "model_input_schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "cmd"
+                ],
+                "properties": {
+                  "cmd": {
+                    "type": "string"
+                  }
+                }
+              },
+              "argument_adapter": {
+                "kind": "rename_field",
+                "from": "cmd",
+                "to": "command"
+              }
+            }
           }
         }
       ],
@@ -2686,7 +2709,30 @@
               }
             }
           },
-          "delivery_semantics": "unsafe_to_retry"
+          "delivery_semantics": "unsafe_to_retry",
+          "presentations": {
+            "codex": {
+              "model_name": "exec_command",
+              "model_description": "Run a shell command.",
+              "model_input_schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "cmd"
+                ],
+                "properties": {
+                  "cmd": {
+                    "type": "string"
+                  }
+                }
+              },
+              "argument_adapter": {
+                "kind": "rename_field",
+                "from": "cmd",
+                "to": "command"
+              }
+            }
+          }
         }
       ],
       "model_script": [
@@ -3506,7 +3552,30 @@
               }
             }
           },
-          "delivery_semantics": "idempotent_with_key"
+          "delivery_semantics": "idempotent_with_key",
+          "presentations": {
+            "codex": {
+              "model_name": "exec_command",
+              "model_description": "Run a shell command.",
+              "model_input_schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "cmd"
+                ],
+                "properties": {
+                  "cmd": {
+                    "type": "string"
+                  }
+                }
+              },
+              "argument_adapter": {
+                "kind": "rename_field",
+                "from": "cmd",
+                "to": "command"
+              }
+            }
+          }
         }
       ],
       "model_script": [

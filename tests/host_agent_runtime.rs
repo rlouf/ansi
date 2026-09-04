@@ -587,6 +587,7 @@ async fn runner_calls_fake_ipc_provider_and_returns_result_to_model() {
             "additionalProperties": false,
         })),
         delivery_semantics: None,
+        presentations: Default::default(),
     };
     let capabilities = resolve_capabilities(&[capability], ToolProfile::Native);
     let invocation = invocation("test.deliver", temp.path());

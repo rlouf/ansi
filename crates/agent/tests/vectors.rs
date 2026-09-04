@@ -10,11 +10,12 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use ansi_agent::{
-    build_prompt, resolve_capabilities, AbortReason, AbortSignal, AgentErrorKind, AgentInvocation,
-    AgentObserver, AgentProposal, AgentRunError, AgentRunResult, AgentRunner, ArgumentAdapter,
-    Capability, CapabilityExecutor, CapabilityInvocation, Clock, DeliverySemantics, DraftRecorder,
-    IdSource, ModelGateway, ModelInput, ModelOutput, ModelRequest, Observation, PromptEnvironment,
-    PromptInput, PromptTransform, RunStopReason, StepName, ToolProfile,
+    build_prompt, native_capabilities, resolve_capabilities, AbortReason, AbortSignal,
+    AgentErrorKind, AgentInvocation, AgentObserver, AgentProposal, AgentRunError, AgentRunResult,
+    AgentRunner, ArgumentAdapter, Capability, CapabilityExecutor, CapabilityInvocation, Clock,
+    DeliverySemantics, DraftRecorder, IdSource, ModelGateway, ModelInput, ModelOutput,
+    ModelRequest, Observation, PromptEnvironment, PromptInput, PromptTransform, RunStopReason,
+    StepName, ToolProfile,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -428,6 +429,7 @@ fn capability(schema: Value, delivery_semantics: Option<DeliverySemantics>) -> C
         description: "Look up a value.".to_owned(),
         input_schema: schema.as_object().unwrap().clone(),
         delivery_semantics,
+        presentations: Default::default(),
     }
 }
 
@@ -553,29 +555,18 @@ fn codex_profile_preserves_an_explicit_model_name_for_ordinary_capabilities() {
 }
 
 #[test]
-fn codex_profile_preserves_builtin_adapter_contracts() {
-    let mut bash = capability(
-        json!({
-            "type": "object",
-            "required": ["command"],
-            "properties": {"command": {"type": "string"}},
-            "additionalProperties": false,
-        }),
-        Some(DeliverySemantics::UnsafeToRetry),
-    );
-    bash.id = "zeta.bash".parse().unwrap();
-    bash.description = "Execute a shell command.".to_owned();
-    let mut patch = capability(
-        json!({
-            "type": "object",
-            "required": ["patch"],
-            "properties": {"patch": {"type": "string"}},
-            "additionalProperties": false,
-        }),
-        Some(DeliverySemantics::IdempotentWithKey),
-    );
-    patch.id = "zeta.patch".parse().unwrap();
-    patch.description = "Patch files.".to_owned();
+fn codex_profile_uses_the_presentations_declared_on_native_capabilities() {
+    let mut bash = None;
+    let mut patch = None;
+    for capability in native_capabilities() {
+        if capability.id.as_str() == "zeta.bash" {
+            bash = Some(capability);
+        } else if capability.id.as_str() == "zeta.patch" {
+            patch = Some(capability);
+        }
+    }
+    let bash = bash.expect("bash is declared");
+    let patch = patch.expect("patch is declared");
 
     let bash = ToolProfile::Codex.resolve_capability(&bash, "run_shell");
     let patch = ToolProfile::Codex.resolve_capability(&patch, "modify_files");
@@ -613,6 +604,25 @@ fn codex_profile_preserves_builtin_adapter_contracts() {
         ),
         json!({"patch": "*** Begin Patch"})
     );
+}
+
+#[test]
+fn codex_profile_leaves_a_capability_without_a_presentation_alone() {
+    let mut bash = capability(
+        json!({
+            "type": "object",
+            "required": ["command"],
+            "properties": {"command": {"type": "string"}},
+            "additionalProperties": false,
+        }),
+        Some(DeliverySemantics::UnsafeToRetry),
+    );
+    bash.id = "zeta.bash".parse().unwrap();
+
+    let resolved = ToolProfile::Codex.resolve_capability(&bash, "run_shell");
+
+    assert_eq!(resolved.model_name, "run_shell");
+    assert_eq!(resolved.argument_adapter, ArgumentAdapter::Identity);
 }
 
 #[test]

@@ -62,6 +62,29 @@
           "command"
         ],
         "type": "object"
+      },
+      "presentations": {
+        "codex": {
+          "model_name": "exec_command",
+          "model_description": "Run a shell command.",
+          "model_input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "cmd"
+            ],
+            "properties": {
+              "cmd": {
+                "type": "string"
+              }
+            }
+          },
+          "argument_adapter": {
+            "kind": "rename_field",
+            "from": "cmd",
+            "to": "command"
+          }
+        }
       }
     },
     {
@@ -182,6 +205,28 @@
           "patch"
         ],
         "type": "object"
+      },
+      "presentations": {
+        "codex": {
+          "model_name": "apply_patch",
+          "model_description": "Apply a patch to files.",
+          "model_input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "patch"
+            ],
+            "properties": {
+              "patch": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "argument_adapter": {
+            "kind": "identity"
+          }
+        }
       }
     },
     {
