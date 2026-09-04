@@ -10,6 +10,8 @@
 
 pub mod backend;
 pub mod broker;
+pub mod credentials;
+pub mod oauth;
 pub mod protocol;
 pub mod store;
 
@@ -19,5 +21,6 @@ pub use broker::{
     CALL_STARTED_EVENT, NoTokens, PluginBackend, PluginBroker, PluginJournal, ShellLease,
     TokenSource,
 };
+pub use credentials::{CredentialError, CredentialStore, StoredCredential};
 pub use protocol::{InvokeReply, InvokeRequest, ReplyFile, SOCKET_VARIABLE, TOKEN_VARIABLE};
 pub use store::{InstalledPlugin, PluginStoreError, installed_plugins, plugins_dir, read_plugin};

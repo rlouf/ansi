@@ -1222,7 +1222,8 @@ pub(crate) struct SkillCatalog {
 pub(crate) fn discover_skills(workspace: &Path) -> SkillCatalog {
     let mut roots = vec![(workspace.join("skills"), "project")];
     if let Some(home) = std::env::var_os("HOME") {
-        roots.push((PathBuf::from(home).join(".ansi").join("skills"), "global"));
+        roots.push((PathBuf::from(&home).join(".ansi").join("skills"), "global"));
+        roots.push((PathBuf::from(&home).join(".ansi").join("plugins"), "plugin"));
     }
     let mut catalog = SkillCatalog::default();
     let mut seen: BTreeMap<String, PathBuf> = BTreeMap::new();
@@ -1655,7 +1656,10 @@ fn start_plugin_broker(
         grants,
         plugins,
         backend: Arc::new(McpBackend::default()),
-        tokens: Arc::new(NoTokens),
+        tokens: match crate::host::plugins::CredentialStore::default_location() {
+            Some(store) => Arc::new(store),
+            None => Arc::new(NoTokens),
+        },
         journal: Arc::new(ChannelJournal {
             sender: Mutex::new(sender),
         }),

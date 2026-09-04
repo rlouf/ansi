@@ -30,8 +30,8 @@ pub use invocation::{
     BackendCall, ErrorCode, Format, Plan, Planned, PluginError, Rendered, RenderedFile,
 };
 pub use manifest::{
-    parse_manifest, Accounts, AuthKind, AuthSpec, ManifestError, PluginManifest, PluginName,
-    ServerSpec, Transport,
+    parse_manifest, Accounts, AuthKind, AuthSpec, ManifestError, OAuthProvider, PluginManifest,
+    PluginName, ServerSpec, Transport,
 };
 pub use permission::{decide, Decision, Grants, Permission, Source};
 pub use projection::render;
@@ -56,7 +56,7 @@ pub use projection::render;
 /// # version: 1
 /// # description: Echoes.
 /// # server: {transport: http, url: https://example.test/mcp}
-/// # auth: {kind: oauth2, scopes: [read], accounts: single}
+/// # auth: {kind: oauth2, provider: google, scopes: [read], accounts: single}
 /// # commands:
 /// #   say:
 /// #     tool: say

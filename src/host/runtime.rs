@@ -2444,7 +2444,10 @@ fn plugin_broker(task: &AgentTask) -> Result<Option<PluginBroker>, String> {
         grants,
         plugins,
         backend: Arc::new(crate::host::plugins::McpBackend::default()),
-        tokens: Arc::new(crate::host::plugins::NoTokens),
+        tokens: match crate::host::plugins::CredentialStore::default_location() {
+            Some(store) => Arc::new(store),
+            None => Arc::new(crate::host::plugins::NoTokens),
+        },
         journal: Arc::new(SinkJournal { sink }),
         runtime_dir: crate::host::runtime_services::runtime_dir(),
         shim_executable,

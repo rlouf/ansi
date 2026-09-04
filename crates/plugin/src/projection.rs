@@ -89,7 +89,7 @@ fn encode_path(segment: &str) -> String {
 /// # version: 1
 /// # description: Echoes.
 /// # server: {transport: http, url: https://example.test/mcp}
-/// # auth: {kind: oauth2, scopes: [read], accounts: single}
+/// # auth: {kind: oauth2, provider: google, scopes: [read], accounts: single}
 /// # commands:
 /// #   say:
 /// #     tool: say

@@ -18,6 +18,7 @@ server:
 
 auth:
   kind: oauth2
+  provider: google
   scopes: [https://www.googleapis.com/auth/gmail.readonly]
   accounts: multiple
 

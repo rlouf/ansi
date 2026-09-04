@@ -43,7 +43,7 @@ version: 1
 description: Search and read Gmail, download attachments.
 skill: SKILL.md
 server: {transport: http, url: https://gmailmcp.googleapis.com/mcp/v1}
-auth: {kind: oauth2, scopes: [https://www.googleapis.com/auth/gmail.readonly], accounts: multiple}
+auth: {kind: oauth2, provider: google, scopes: [https://www.googleapis.com/auth/gmail.readonly], accounts: multiple}
 commands:
   search:
     tool: search_threads

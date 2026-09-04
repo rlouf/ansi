@@ -9,6 +9,7 @@ use clap_complete::Shell;
 
 use super::args::{Cli, Command};
 use super::inspect::{run_agents, run_events, run_queue, run_sessions};
+use super::plugins::run_plugins;
 use super::repl::{CliSessionArgs, run_session};
 use super::serve::{run_serve, run_status, run_stop};
 use super::shim::run_plugin_shim;
@@ -83,6 +84,7 @@ fn protect_root_command_typos(cli: &Cli, literal_prompt: bool) -> Result<(), Cli
         "agents",
         "events",
         "queue",
+        "plugins",
     ] {
         let distance = edit_distance(prompt, command);
         if distance <= 2 && distance < best_distance {
@@ -166,6 +168,15 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
         Some(Command::Sessions(args)) => {
             reject_run_options(&session)?;
             run_sessions(args, shared)
+        }
+        Some(Command::Plugins(args)) => {
+            reject_run_options(&session)?;
+            if shared.workspace.is_some() || shared.session_store.is_some() {
+                return Err(usage_error(
+                    "plugins does not accept workspace or session-store selection",
+                ));
+            }
+            run_plugins(args)
         }
         Some(Command::Agents(args)) => {
             reject_run_options(&session)?;

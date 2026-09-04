@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use ansi_substrate::{hash_bytes, Hash};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::command::{
@@ -142,10 +142,20 @@ pub enum Transport {
 pub struct AuthSpec {
     /// The authentication kind; only OAuth 2.0 exists today.
     pub kind: AuthKind,
+    /// The identity provider, which fixes the endpoints and the registration.
+    pub provider: OAuthProvider,
     /// The scopes the read commands need, requested at connect time.
     pub scopes: Vec<String>,
     /// Whether more than one account may be connected.
     pub accounts: Accounts,
+}
+
+/// The identity providers the host knows how to authorize against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthProvider {
+    /// Google accounts, through Google's OAuth 2.0 endpoints.
+    Google,
 }
 
 /// The authentication kinds a plugin may declare.
@@ -176,7 +186,7 @@ pub enum Accounts {
 /// version: 1
 /// description: Echoes.
 /// server: {transport: http, url: https://example.test/mcp}
-/// auth: {kind: oauth2, scopes: [read], accounts: single}
+/// auth: {kind: oauth2, provider: google, scopes: [read], accounts: single}
 /// commands:
 ///   say:
 ///     tool: say
@@ -232,6 +242,7 @@ struct ServerDocument {
 #[serde(deny_unknown_fields)]
 struct AuthDocument {
     kind: AuthKind,
+    provider: OAuthProvider,
     scopes: Vec<String>,
     accounts: Accounts,
 }
@@ -345,6 +356,7 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
     let server = ServerSpec { transport, url };
     let AuthDocument {
         kind,
+        provider,
         scopes,
         accounts,
     } = auth;
@@ -356,6 +368,7 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
     }
     let auth = AuthSpec {
         kind,
+        provider,
         scopes,
         accounts,
     };

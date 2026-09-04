@@ -76,6 +76,12 @@ pub(super) enum Command {
     Events(EventsArgs),
     #[command(about = "List queue items and their status")]
     Queue(JsonArgs),
+    #[command(
+        about = "Install, connect, and inspect external-service plugins",
+        long_about = "Plugins make a service available to the model as a program in its shell, such as `gmail`. Install one, connect an account in the browser once, and the agent can use it. The program is not on your login shell's PATH; from the REPL, `!!gmail search 'is:unread'` runs it and shows the model the result.",
+        after_long_help = "Examples:\n  ansi plugins install gmail\n  ansi plugins list\n  ansi plugins show gmail\n  ansi plugins connect gmail --account other@example.com\n  ansi plugins disconnect gmail\n  ansi plugins remove gmail"
+    )]
+    Plugins(super::plugins::PluginsArgs),
 }
 
 /// A command whose only option is JSON output.
