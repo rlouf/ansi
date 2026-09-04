@@ -447,3 +447,17 @@ peer -> runtime: shutdown result
 ```
 
 The executable transcript is `spec/vectors/ipc/sessions/source-provider.jsonl`.
+
+## Appendix: ansi extensions
+
+This appendix is owned by ansi; §§1–12 are frozen. `session.start` accepts two
+optional members beyond §7, each a non-empty string or `null`:
+
+- `agent`: the slug of the agent the new session runs as. Absent, the runtime
+  runs its built-in `interactive` agent.
+- `session_id`: the identifier the client chose for the new session, so a
+  client that names sessions the same way whether or not it is attached to a
+  server can keep one naming scheme. Absent, the runtime mints one.
+
+The runtime also accepts `ansi.*` events through `events.publish`. They are
+facts, never queueable ingress (see the journal-v0 appendix).

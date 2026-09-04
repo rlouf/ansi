@@ -335,9 +335,15 @@ fn validate_events_list(params: &Map<String, Value>) -> Result<(), IpcError> {
 }
 
 fn validate_session_start(params: &Map<String, Value>) -> Result<(), IpcError> {
-    validate_keys(params, &["message", "idempotency_key"], &["message"])?;
+    validate_keys(
+        params,
+        &["message", "idempotency_key", "agent", "session_id"],
+        &["message"],
+    )?;
     required_string(params, "message")?;
     optional_string(params, "idempotency_key")?;
+    optional_string(params, "agent")?;
+    optional_string(params, "session_id")?;
     Ok(())
 }
 

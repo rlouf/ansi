@@ -495,3 +495,122 @@ fn a_missing_session_is_reported_when_resuming() {
     fixture.requests();
     let _keep = Path::new(".");
 }
+
+/// A server in this process: the state, its sockets, and a way to stop it.
+struct ServedRuntime {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    socket: std::path::PathBuf,
+}
+
+impl ServedRuntime {
+    fn start(workspace: &Path, state_dir: &Path) -> Self {
+        use ansi::host::runtime_services::RuntimePaths;
+        use ansi::host::{ApplicationState, Server};
+        fs::create_dir_all(state_dir).expect("state directory");
+        let paths = RuntimePaths::new(state_dir);
+        let socket = paths.socket().to_path_buf();
+        let state = std::sync::Arc::new(
+            ApplicationState::start(workspace, &paths).expect("the served state starts"),
+        );
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let (ready, ready_receiver) = std::sync::mpsc::channel::<()>();
+        let thread = thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("server runtime");
+            runtime.block_on(async {
+                let server = Server::bind(std::sync::Arc::clone(&state), &paths, "test-instance")
+                    .await
+                    .expect("the server binds");
+                ready.send(()).expect("the test waits for readiness");
+                loop {
+                    match stopped.try_recv() {
+                        Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        }
+                    }
+                }
+                server.shutdown().await.expect("the sockets close");
+                state.shutdown().expect("the runtime stops");
+            });
+        });
+        ready_receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the server is ready within ten seconds");
+        Self {
+            stop: Some(stop),
+            thread: Some(thread),
+            socket,
+        }
+    }
+}
+
+impl Drop for ServedRuntime {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _sent = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _joined = thread.join();
+        }
+    }
+}
+
+#[test]
+fn an_attached_host_runs_its_turns_on_the_server() {
+    let fixture = Fixture::new(vec![
+        tool_call_stream("call-1", "bash", json!({"command": "printf served"})),
+        answer_stream(&["Served."]),
+        answer_stream(&["Still served."]),
+    ]);
+    let state_dir = fixture.root.path().join("state");
+    let server = ServedRuntime::start(&fixture.workspace(), &state_dir);
+    let mut host = InteractiveHost::attach(
+        InteractiveConfig {
+            workspace: fixture.workspace(),
+            database: state_dir.join("ansi.sqlite"),
+            agent: InteractiveAgent::BuiltIn { instructions: None },
+            session: None,
+            step_budget: StepBudget::Unlimited,
+        },
+        &server.socket,
+    )
+    .expect("the host attaches");
+    assert!(host.backend_description().starts_with("attached to"));
+
+    let first = text(&mut host, "run printf served");
+    assert!(
+        first.contains(&InterpreterEvent::ShellCommand("printf served".to_owned())),
+        "{first:?}"
+    );
+    assert_eq!(assistant_text(&first), "Served.");
+    let InterpreterEvent::TurnFinished { outcome, steps, .. } = first.last().unwrap() else {
+        panic!("the turn closes: {first:?}");
+    };
+    assert_eq!((*outcome, *steps), (TurnOutcome::Succeeded, 2));
+
+    let second = text(&mut host, "still there?");
+    assert_eq!(assistant_text(&second), "Still served.");
+    assert_eq!(host.next_turn(), 3);
+
+    let history = submit(
+        &mut host,
+        InterpreterRequest::Command(InterpreterCommand::History),
+    );
+    let [InterpreterEvent::Inspection(InterpreterInspection::History(turns))] = history.as_slice()
+    else {
+        panic!("history must be an inspection: {history:?}");
+    };
+    assert_eq!(turns.len(), 2);
+    host.shutdown().expect("detaching is clean");
+    drop(server);
+    let requests = fixture.requests();
+    assert!(
+        message_contents(&requests[2])
+            .iter()
+            .any(|content| content == "Served.")
+    );
+}

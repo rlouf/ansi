@@ -9,15 +9,13 @@
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ansi_ipc::{
-    Action, ErrorObject, INVALID_PARAMS, InitializeParams, MAX_FRAME_BYTES, METHOD_NOT_FOUND,
-    Message, PROTOCOL_VERSION, PeerIdentity, Request, RequestId, Retryability, Role, SERVER_ERROR,
-    Session, ShutdownDirection,
+    Action, InitializeParams, MAX_FRAME_BYTES, Message, PROTOCOL_VERSION, PeerIdentity, RequestId,
+    Role, Session, ShutdownDirection,
 };
-use ansi_journal::DraftEvent;
 use clap::Args;
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 use serde::Serialize;
@@ -31,8 +29,7 @@ use crate::host::runtime_services::{
     RuntimePhase,
 };
 use crate::host::{
-    ActiveProjectStatus, LocalSocketConfig, LocalSocketServer, Project, ProjectRevision, Runtime,
-    RuntimeStatus, check_project_models,
+    ActiveProjectStatus, ApplicationState, RuntimeStatus, Server, check_project_models,
 };
 
 use super::args::SharedArgs;
@@ -248,11 +245,9 @@ async fn serve(workspace: PathBuf, paths: RuntimePaths) -> Result<u8, CliError> 
     lease
         .reconcile_stale_sockets()
         .map_err(session_backend_error)?;
-    let project = Project::open(&workspace).map_err(session_backend_error)?;
-    let revision = project.revision().map_err(session_backend_error)?;
-    revision
-        .write(paths.active_project())
-        .map_err(session_backend_error)?;
+    let state =
+        Arc::new(ApplicationState::start(&workspace, &paths).map_err(session_backend_error)?);
+    let revision = state.revision().map_err(session_backend_error)?;
     match check_project_models(&revision).await {
         Ok(warnings) => {
             for warning in warnings {
@@ -261,42 +256,10 @@ async fn serve(workspace: PathBuf, paths: RuntimePaths) -> Result<u8, CliError> 
         }
         Err(error) => eprintln!("warning: {error}"),
     }
-    let runtime =
-        Runtime::start(paths.dispatch(), revision.clone()).map_err(session_backend_error)?;
-    let state = Arc::new(ApplicationState {
-        workspace: workspace.clone(),
-        active_project: paths.active_project().to_path_buf(),
-        revision: Mutex::new(revision),
-        runtime,
-    });
     let instance_id = uuid::Uuid::new_v4().to_string();
-    let handler_state = Arc::clone(&state);
-    let application = LocalSocketServer::bind(
-        paths.socket(),
-        LocalSocketConfig::application(&instance_id),
-        move |request| handler_state.handle(request),
-    )
-    .await
-    .map_err(session_backend_error)?;
-    let control = match LocalSocketServer::bind(
-        paths.control_socket(),
-        LocalSocketConfig::control(&instance_id),
-        |_request| {
-            Err(ErrorObject::new(
-                METHOD_NOT_FOUND,
-                "the control socket answers only protocol methods",
-                None,
-            ))
-        },
-    )
-    .await
-    {
-        Ok(control) => control,
-        Err(error) => {
-            let _cleanup = application.shutdown().await;
-            return Err(session_backend_error(error));
-        }
-    };
+    let server = Server::bind(Arc::clone(&state), &paths, &instance_id)
+        .await
+        .map_err(session_backend_error)?;
     let started_at_ms = now_ms()?;
     let mut metadata = RuntimeMetadata::new(
         &instance_id,
@@ -315,19 +278,17 @@ async fn serve(workspace: PathBuf, paths: RuntimePaths) -> Result<u8, CliError> 
         metadata.pid
     );
     io::stdout().flush()?;
-    let mut host_shutdown = control.host_shutdown();
-    let wait = wait_for_shutdown(&application, &control, &mut host_shutdown).await;
+    let mut host_shutdown = server.host_shutdown();
+    let wait = wait_for_shutdown(&server, &mut host_shutdown).await;
     metadata.phase = RuntimePhase::Stopping;
     let metadata_result = lease.write_metadata(&metadata);
-    let control_result = control.shutdown().await;
-    let application_result = application.shutdown().await;
-    let runtime_result = state.runtime.shutdown();
+    let sockets_result = server.shutdown().await;
+    let runtime_result = state.shutdown();
     let remove_result = lease.remove_metadata(&instance_id);
     drop(lease);
     wait.map_err(session_backend_error)?;
     metadata_result.map_err(session_backend_error)?;
-    control_result.map_err(session_backend_error)?;
-    application_result.map_err(session_backend_error)?;
+    sockets_result.map_err(session_backend_error)?;
     runtime_result.map_err(session_backend_error)?;
     remove_result.map_err(session_backend_error)?;
     println!("Runtime stopped.");
@@ -335,8 +296,7 @@ async fn serve(workspace: PathBuf, paths: RuntimePaths) -> Result<u8, CliError> 
 }
 
 async fn wait_for_shutdown(
-    application: &LocalSocketServer,
-    control: &LocalSocketServer,
+    server: &Server,
     host_shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -358,143 +318,12 @@ async fn wait_for_shutdown(
             _signal = interrupt.recv() => return Ok(()),
             _signal = hangup.recv() => return Ok(()),
             _instant = listener_check.tick() => {
-                if application.is_finished() || control.is_finished() {
+                if server.is_finished() {
                     return Err("a lifecycle socket listener stopped unexpectedly".to_owned());
                 }
             }
         }
     }
-}
-
-/// What the application socket serves: the agents, a reload, ingress, and status.
-struct ApplicationState {
-    workspace: PathBuf,
-    active_project: PathBuf,
-    revision: Mutex<ProjectRevision>,
-    runtime: Runtime,
-}
-
-impl ApplicationState {
-    fn handle(&self, request: Request) -> Result<Value, ErrorObject> {
-        match request.method.as_str() {
-            "agents.list" => self.without_parameters(&request, Self::active_project),
-            "project.reload" => self.without_parameters(&request, Self::reload),
-            "events.publish" => self.publish(request.params),
-            "runtime.status" => self.runtime_status(),
-            _other => Err(ErrorObject::new(METHOD_NOT_FOUND, "Method not found", None)),
-        }
-    }
-
-    fn without_parameters(
-        &self,
-        request: &Request,
-        handler: fn(&Self) -> Result<Value, ErrorObject>,
-    ) -> Result<Value, ErrorObject> {
-        if !request.params.is_empty() {
-            return Err(ErrorObject::protocol(
-                INVALID_PARAMS,
-                "unexpected_parameters",
-                format!("method {:?} does not accept parameters", request.method),
-            ));
-        }
-        handler(self)
-    }
-
-    fn active_project(&self) -> Result<Value, ErrorObject> {
-        let revision = self.revision.lock().map_err(|_poisoned| {
-            application_error(
-                "project_state_poisoned",
-                "the active project state is unavailable",
-            )
-        })?;
-        serde_json::to_value(revision.status())
-            .map_err(|error| application_error("project_status_encoding_failed", error))
-    }
-
-    fn reload(&self) -> Result<Value, ErrorObject> {
-        let project = Project::open(&self.workspace)
-            .map_err(|error| application_error("project_reload_rejected", error))?;
-        let replacement = project
-            .revision()
-            .map_err(|error| application_error("project_reload_rejected", error))?;
-        let mut revision = self.revision.lock().map_err(|_poisoned| {
-            application_error(
-                "project_state_poisoned",
-                "the active project state is unavailable",
-            )
-        })?;
-        replacement
-            .write(&self.active_project)
-            .map_err(|error| application_error("project_activation_failed", error))?;
-        self.runtime
-            .reload(replacement.clone())
-            .map_err(|error| application_error("project_runtime_reload_failed", error))?;
-        *revision = replacement;
-        serde_json::to_value(revision.status())
-            .map_err(|error| application_error("project_status_encoding_failed", error))
-    }
-
-    fn publish(&self, params: Map<String, Value>) -> Result<Value, ErrorObject> {
-        let _revision = self.revision.lock().map_err(|_poisoned| {
-            application_error(
-                "project_runtime_unavailable",
-                "the active project revision is unavailable",
-            )
-        })?;
-        let event_type = params
-            .get("type")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| invalid_parameter("type"))?;
-        let payload = params
-            .get("payload")
-            .and_then(Value::as_object)
-            .ok_or_else(|| invalid_parameter("payload"))?
-            .clone();
-        let optional = |field: &str| -> Result<Option<String>, ErrorObject> {
-            match params.get(field) {
-                None | Some(Value::Null) => Ok(None),
-                Some(Value::String(value)) if !value.is_empty() => Ok(Some(value.clone())),
-                Some(_other) => Err(invalid_parameter(field)),
-            }
-        };
-        let result = self
-            .runtime
-            .ingest(DraftEvent {
-                event_type: event_type.to_owned(),
-                source: "ansi:ipc".to_owned(),
-                payload,
-                idempotency_key: optional("idempotency_key")?,
-                caused_by: optional("caused_by")?,
-                session_id: optional("session_id")?,
-                run_id: optional("run_id")?,
-                turn_id: optional("turn_id")?,
-            })
-            .map_err(|error| application_error("ingress_rejected", error))?;
-        serde_json::to_value(result)
-            .map_err(|error| application_error("ingress_encoding_failed", error))
-    }
-
-    fn runtime_status(&self) -> Result<Value, ErrorObject> {
-        let status = self
-            .runtime
-            .status()
-            .map_err(|error| application_error("dispatch_status_unavailable", error))?;
-        serde_json::to_value(status)
-            .map_err(|error| application_error("dispatch_status_encoding_failed", error))
-    }
-}
-
-fn application_error(code: &str, detail: impl std::fmt::Display) -> ErrorObject {
-    ErrorObject::application(SERVER_ERROR, code, detail.to_string(), Retryability::Final)
-}
-
-fn invalid_parameter(field: &str) -> ErrorObject {
-    ErrorObject::protocol(
-        INVALID_PARAMS,
-        "invalid_parameters",
-        format!("parameter {field:?} is invalid"),
-    )
 }
 
 async fn probe_runtime(paths: &RuntimePaths) -> StatusReport {

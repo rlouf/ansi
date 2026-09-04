@@ -161,6 +161,12 @@ ansi stop
 runs the workspace's declared agents on their schedules. Stop it with Ctrl-C or
 `ansi stop` from another terminal.
 
+While a server is running, plain `ansi` attaches to it: turns are submitted to
+the server over its Unix socket and followed through its event notifications,
+while history and inspection read the shared database directly. `--local`
+insists on running the runtime in the REPL's own process, which is refused
+while a server holds the database; `--attach SOCKET` names a server explicitly.
+
 ## How it works
 
 The runtime is the one zeta built: a journal-v0 store in SQLite with queues,

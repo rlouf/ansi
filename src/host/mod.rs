@@ -22,16 +22,20 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+pub mod backend;
 mod codex_auth;
 mod host_model;
 pub mod interactive;
 pub mod process_executor;
 pub mod project_revision;
 pub mod projection;
+pub mod remote;
 pub mod runtime;
 pub mod runtime_services;
+pub mod server;
 mod timeline;
 
+pub use backend::{Backend, BackendError, ProgressSource, SubmittedTurn, TurnProgress};
 pub use codex_auth::{CodexAuthError, CredentialStore, codex_credentials};
 pub use interactive::{INTERACTIVE_AGENT, InteractiveAgent, InteractiveConfig, InteractiveHost};
 pub use process_executor::{ProcessExecutor, ProcessExecutorConfig, ProcessLaunch};
@@ -40,12 +44,15 @@ pub use project_revision::{
     ProjectRevision, ProjectRevisionStore,
 };
 pub use projection::Projection;
+pub use remote::{IpcClient, RemoteError};
+pub use runtime::AgentProgress;
 pub use runtime::{IngressResult, Runtime, RuntimeError, RuntimeStatus, RuntimeWake};
 pub use runtime_services::{
     CallbackDraftRecorder, CallbackObserver, CancellationToken, ExecutorSelection,
     InvocationInputs, PrepareAgentError, PrepareAgentErrorKind, PreparedAgent, ScheduleStatus,
     Scheduler, SchedulerError, SchedulerErrorKind, SystemClock, UuidIdSource, prepare_agent,
 };
+pub use server::{ApplicationState, Server};
 
 /// Checks model profiles and verifies their endpoints before runtime startup.
 pub async fn check_project_models(revision: &ProjectRevision) -> Result<Vec<String>, String> {
@@ -347,6 +354,71 @@ impl LocalSocketServer {
     ///
     /// Returns [`LocalSocketError`] when the event cannot be serialized as a
     /// valid `zeta-ipc` event notification.
+    /// Stops the listener and removes only the socket entry that it bound.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example(server: ansi::host::LocalSocketServer) -> Result<(), ansi::host::LocalSocketError> {
+    /// server.shutdown().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalSocketError`] when the accept task fails or the owned
+    /// socket entry cannot be removed.
+    pub async fn shutdown(mut self) -> Result<(), LocalSocketError> {
+        let _result = self.shutdown.send(true);
+        let Some(task) = self.task.take() else {
+            return Ok(());
+        };
+        match task.await {
+            Ok(result) => result,
+            Err(error) => Err(LocalSocketError::new("task", &self.path, error.to_string())),
+        }
+    }
+
+    /// Returns a handle that can push event notifications after the server
+    /// itself has been moved elsewhere.
+    #[must_use]
+    pub fn notifications_handle(&self) -> NotificationHandle {
+        NotificationHandle {
+            path: self.path.clone(),
+            notifications: self.notifications.clone(),
+        }
+    }
+
+    /// Sends one committed event to every client as an `event` notification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalSocketError`] when the event cannot be encoded as a
+    /// valid notification.
+    pub fn notify_event(&self, event: &Event) -> Result<usize, LocalSocketError> {
+        NotificationHandle {
+            path: self.path.clone(),
+            notifications: self.notifications.clone(),
+        }
+        .notify_event(event)
+    }
+}
+
+/// Pushes committed events to a socket server's connected clients.
+#[derive(Clone)]
+pub struct NotificationHandle {
+    path: PathBuf,
+    notifications: broadcast::Sender<Map<String, Value>>,
+}
+
+impl NotificationHandle {
+    /// Sends one committed event to every client as an `event` notification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalSocketError`] when the event cannot be encoded as a
+    /// valid notification.
     pub fn notify_event(&self, event: &Event) -> Result<usize, LocalSocketError> {
         let event = serde_json::to_value(event);
         let Ok(event) = event else {
@@ -372,32 +444,6 @@ impl LocalSocketServer {
         match self.notifications.send(params) {
             Ok(receivers) => Ok(receivers),
             Err(_error) => Ok(0),
-        }
-    }
-
-    /// Stops the listener and removes only the socket entry that it bound.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// # async fn example(server: ansi::host::LocalSocketServer) -> Result<(), ansi::host::LocalSocketError> {
-    /// server.shutdown().await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LocalSocketError`] when the accept task fails or the owned
-    /// socket entry cannot be removed.
-    pub async fn shutdown(mut self) -> Result<(), LocalSocketError> {
-        let _result = self.shutdown.send(true);
-        let Some(task) = self.task.take() else {
-            return Ok(());
-        };
-        match task.await {
-            Ok(result) => result,
-            Err(error) => Err(LocalSocketError::new("task", &self.path, error.to_string())),
         }
     }
 }

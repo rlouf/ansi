@@ -228,6 +228,14 @@ pub struct ProjectRevision {
 impl ProjectRevision {
     /// Loads direct Markdown agent declarations from one project root.
     pub(crate) fn load(project_root: &Path) -> Result<Self, ProjectError> {
+        let agents = Self::load_agents(project_root)?;
+        Self::from_agents(project_root, agents)
+    }
+
+    /// Loads the agents declared under `<project_root>/agents`.
+    pub(crate) fn load_agents(
+        project_root: &Path,
+    ) -> Result<BTreeMap<String, AgentSpec>, ProjectError> {
         let agents_directory = project_root.join("agents");
         let directory_metadata = fs::symlink_metadata(&agents_directory).map_err(|error| {
             ProjectError::new(format!(
@@ -299,7 +307,7 @@ impl ProjectRevision {
                 agents_directory.display()
             )));
         }
-        Self::from_agents(project_root, agents)
+        Ok(agents)
     }
 
     /// Reads and verifies the active project document when it exists.

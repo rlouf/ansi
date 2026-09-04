@@ -88,6 +88,20 @@ pub(super) struct PersistenceArgs {
         help = "Keep this run's sessions in a temporary database that is discarded on exit"
     )]
     pub(super) ephemeral: bool,
+    #[arg(
+        long,
+        conflicts_with = "attach",
+        help_heading = "Runtime",
+        help = "Run the runtime in this process even if a server is serving the database"
+    )]
+    pub(super) local: bool,
+    #[arg(
+        long,
+        value_name = "SOCKET",
+        help_heading = "Runtime",
+        help = "Attach to the server listening on this socket instead of the default"
+    )]
+    pub(super) attach: Option<PathBuf>,
 }
 
 enum SessionRequest {
@@ -118,6 +132,17 @@ struct SessionLaunch {
     session: SessionRequest,
     step_budget: StepBudget,
     jsonl: bool,
+    runtime: RuntimeChoice,
+}
+
+/// Where the session's turns run.
+enum RuntimeChoice {
+    /// Attach to a server when one serves the database, else run locally.
+    Automatic,
+    /// Run locally; a served database is an error.
+    Local,
+    /// Attach to this socket.
+    Attach(PathBuf),
 }
 
 pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError> {
@@ -168,6 +193,11 @@ fn resolve_launch(args: CliSessionArgs, shared: SharedArgs) -> Result<SessionLau
     }
     let prompt = one_shot_prompt(prompt)?;
     let session = persistence.request();
+    let runtime = match (persistence.local, persistence.attach.clone()) {
+        (true, _attach) => RuntimeChoice::Local,
+        (false, Some(socket)) => RuntimeChoice::Attach(socket),
+        (false, None) => RuntimeChoice::Automatic,
+    };
     let (database, ephemeral) = if persistence.ephemeral {
         let directory = tempfile::tempdir().map_err(|error| CliError::Io {
             message: format!("could not create an ephemeral runtime directory: {error}"),
@@ -204,6 +234,7 @@ fn resolve_launch(args: CliSessionArgs, shared: SharedArgs) -> Result<SessionLau
         session,
         step_budget,
         jsonl,
+        runtime,
     })
 }
 
@@ -218,21 +249,34 @@ fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, String), CliErro
         session,
         step_budget,
         jsonl: _jsonl,
+        runtime,
     } = launch;
     let resume = match &session {
         SessionRequest::Resume(query) => Some(query.clone()),
         SessionRequest::Fresh | SessionRequest::Continue => None,
     };
-    refuse_served_database(&database)?;
-    let mut host = InteractiveHost::open(InteractiveConfig {
+    let socket = match runtime {
+        RuntimeChoice::Attach(socket) => Some(socket),
+        RuntimeChoice::Local => {
+            refuse_served_database(&database)?;
+            None
+        }
+        RuntimeChoice::Automatic => served_socket(&database)?,
+    };
+    let config = InteractiveConfig {
         workspace,
         database,
         agent,
         session: resume,
         step_budget,
-    })
-    .map_err(session_backend_error)?
-    .with_host(TerminalHost::new());
+    };
+    let host = match &socket {
+        Some(socket) => InteractiveHost::attach(config, socket),
+        None => InteractiveHost::open(config),
+    };
+    let mut host = host
+        .map_err(session_backend_error)?
+        .with_host(TerminalHost::new());
     if let SessionRequest::Continue = session {
         let resumed = host.resume_latest().map_err(session_backend_error)?;
         if resumed.is_none() {
@@ -241,8 +285,30 @@ fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, String), CliErro
             ));
         }
     }
-    let header = format!("{} · {}", host.workspace().display(), host.agent_slug());
+    let header = format!(
+        "{} · {} · {}",
+        host.workspace().display(),
+        host.agent_slug(),
+        host.backend_description()
+    );
     Ok((host.keep(ephemeral), header))
+}
+
+/// Returns the server socket when a server serves this database.
+fn served_socket(database: &std::path::Path) -> Result<Option<PathBuf>, CliError> {
+    let state_dir = database
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let paths = crate::host::runtime_services::RuntimePaths::new(state_dir);
+    if paths.dispatch() != database {
+        return Ok(None);
+    }
+    let held =
+        super::serve::lease_is_held(&paths).map_err(|error| CliError::Io { message: error })?;
+    if held && paths.socket().exists() {
+        return Ok(Some(paths.socket().to_path_buf()));
+    }
+    Ok(None)
 }
 
 fn run_one_shot(
@@ -392,7 +458,7 @@ fn refuse_served_database(database: &std::path::Path) -> Result<(), CliError> {
         super::serve::lease_is_held(&paths).map_err(|error| CliError::Io { message: error })?;
     if held {
         return Err(usage_error(format!(
-            "a runtime is serving {}; stop it with `ansi stop`, or pass --session-store PATH to use another database",
+            "a runtime is serving {}; drop --local to attach to it, stop it with `ansi stop`, or pass --session-store PATH to use another database",
             database.display()
         )));
     }

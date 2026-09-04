@@ -18,10 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ansi_agent::{Observation, PromptEnvironment, PromptInput, ToolProfile, build_prompt};
-use ansi_dispatch::{
-    Attempt, AttemptStatus, CancellationIdentities, QueueItem, QueueItemId, RunId,
-    RuntimeEventIdentity, SessionId, SessionMessageIdentities, SessionMessageRequest,
-};
+use ansi_dispatch::{Attempt, AttemptStatus, QueueItem, QueueItemId, SessionId};
 use ansi_journal::{DraftEvent, Event};
 use ansi_manifest::{AgentSpec, parse_agent, parse_skill};
 use ansi_substrate::{Domain, derive};
@@ -29,12 +26,14 @@ use chrono::Utc;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::host::backend::{Backend, TurnProgress};
 use crate::host::projection::{
     MODEL_CALL_EVENT, Projection, TOOL_COMPLETED_EVENT, TOOL_FAILED_EVENT, TOOL_STARTED_EVENT,
-    tool_finished, tool_started,
+    recorded_output, tool_finished, tool_started,
 };
 use crate::host::timeline::{self, FORK_EVENT, SHELL_EVENT};
 use crate::host::{ProjectRevision, ProjectRevisionStore, Runtime, host_model};
+use crate::interpreter::RecordedOutput;
 use crate::interpreter::{
     CommandFinished, CommandTermination, ContextPreview, DetachedHost, InterpreterCommand,
     InterpreterError, InterpreterEvent, InterpreterHost, InterpreterInspection, InterpreterOutcome,
@@ -79,7 +78,7 @@ pub struct InteractiveConfig {
 
 /// Runs interactive sessions on the runtime without a server.
 pub struct InteractiveHost {
-    runtime: Runtime,
+    backend: Backend,
     revision: ProjectRevision,
     revisions: ProjectRevisionStore,
     workspace: PathBuf,
@@ -100,6 +99,26 @@ impl InteractiveHost {
     /// Returns [`InterpreterError`] when the agent cannot be loaded, the
     /// runtime cannot start, or the requested session does not exist.
     pub fn open(config: InteractiveConfig) -> Result<Self, InterpreterError> {
+        Self::start(config, None)
+    }
+
+    /// Opens or resumes a session on the server listening at `socket`.
+    ///
+    /// Turns are submitted to the server and followed through its event
+    /// notifications; the journal is read from the shared database directly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InterpreterError`] when the server refuses the connection or
+    /// the requested session does not exist.
+    pub fn attach(config: InteractiveConfig, socket: &Path) -> Result<Self, InterpreterError> {
+        Self::start(config, Some(socket.to_path_buf()))
+    }
+
+    fn start(
+        config: InteractiveConfig,
+        attach_to: Option<PathBuf>,
+    ) -> Result<Self, InterpreterError> {
         let InteractiveConfig {
             workspace,
             database,
@@ -144,10 +163,16 @@ impl InteractiveHost {
             ))
         })?;
         let revisions = ProjectRevisionStore::new(parent.join("revisions"));
-        let runtime = Runtime::start(&database, revision.clone())
-            .map_err(|error| session_error(error.to_string()))?;
+        let backend = match attach_to {
+            Some(socket) => Backend::attach(&socket, &database)
+                .map_err(|error| session_error(error.to_string()))?,
+            None => Backend::Local(
+                Runtime::start(&database, revision.clone())
+                    .map_err(|error| session_error(error.to_string()))?,
+            ),
+        };
         let mut host = Self {
-            runtime,
+            backend,
             revision,
             revisions,
             workspace,
@@ -238,9 +263,15 @@ impl InteractiveHost {
     ///
     /// Returns [`InterpreterError`] when the actor did not stop cleanly.
     pub fn shutdown(self) -> Result<(), InterpreterError> {
-        self.runtime
+        self.backend
             .shutdown()
             .map_err(|error| session_error(error.to_string()))
+    }
+
+    /// Describes where turns run, for the prompt header.
+    #[must_use]
+    pub fn backend_description(&self) -> String {
+        self.backend.describe()
     }
 
     fn text(
@@ -255,54 +286,58 @@ impl InteractiveHost {
             input: text.clone(),
         });
         self.cancellation.store(false, Ordering::SeqCst);
-        let mut progress = self.runtime.subscribe_progress();
-        let mut wake = self.runtime.subscribe();
-        let run_id = format!("run-{}", Uuid::new_v4());
-        let request = SessionMessageRequest::new(
-            text,
-            self.agent.slug.clone(),
-            parse_id::<SessionId>(&self.session)?,
-            self.revision.revision_id().to_owned(),
-            parse_id::<RunId>(&run_id)?,
-        );
-        let now = now_ms()?;
-        let identities = SessionMessageIdentities::new(
-            runtime_identity(now)?,
-            runtime_identity(now)?,
-            runtime_identity(now)?,
-        );
+        let mut source = self.backend.progress();
         let submitted = self
-            .runtime
-            .mutate(move |dispatch| dispatch.submit_session_message(&request, identities))
-            .map_err(|error| session_error(error.to_string()))?
+            .backend
+            .submit_turn(
+                &text,
+                &self.agent.slug,
+                &self.session,
+                self.revision.revision_id(),
+            )
             .map_err(|error| session_error(error.to_string()))?;
-        let queue_item_id = submitted.queue_item_id().clone();
+        let queue_item_id = submitted.queue_item_id.clone();
         let mut streamed = false;
         let mut cancel_requested = false;
         let attempt = loop {
             if self.cancellation.load(Ordering::SeqCst) && !cancel_requested {
                 cancel_requested = true;
-                self.cancel_queue_item(&queue_item_id)?;
+                self.backend
+                    .cancel_turn(&submitted, &self.session)
+                    .map_err(|error| session_error(error.to_string()))?;
             }
-            match progress.try_recv() {
-                Ok(update) if update.queue_item_id == queue_item_id.as_str() => {
-                    if let Observation::TextDelta { text: _ } = &update.observation {
-                        streamed = true;
+            let progress = self.backend.poll_progress(&mut source, &queue_item_id);
+            let mut reported = false;
+            for update in progress {
+                reported = true;
+                match update {
+                    TurnProgress::Observation(observation) => {
+                        if let Observation::TextDelta { text: _ } = &observation {
+                            streamed = true;
+                        }
+                        for event in progress_events(observation) {
+                            emit(event);
+                        }
                     }
-                    for event in progress_events(update.observation) {
-                        emit(event);
+                    TurnProgress::Event(event) => {
+                        if event.session_id.as_deref() != Some(self.session.as_str()) {
+                            continue;
+                        }
+                        for output in recorded_output(&event) {
+                            if let RecordedOutput::AssistantText(_text) = &output {
+                                streamed = true;
+                            }
+                            emit(InterpreterEvent::from(output));
+                        }
                     }
-                    continue;
                 }
-                Ok(_other_run) => continue,
-                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_skipped)) => continue,
-                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-                | Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {}
+            }
+            if reported {
+                continue;
             }
             if let Some(attempt) = self.finished_attempt(&queue_item_id)? {
                 break attempt;
             }
-            let _epoch = *wake.borrow_and_update();
             std::thread::sleep(PROGRESS_POLL);
         };
         let run_id = attempt
@@ -352,38 +387,14 @@ impl InteractiveHost {
         Ok(InterpreterOutcome::Continue)
     }
 
-    fn cancel_queue_item(&self, queue_item_id: &QueueItemId) -> Result<(), InterpreterError> {
-        let item = queue_item_id.clone();
-        let session = self.session.clone();
-        let now = now_ms()?;
-        let identities =
-            CancellationIdentities::new(runtime_identity(now)?, runtime_identity(now)?);
-        self.runtime
-            .mutate(move |dispatch| {
-                dispatch.cancel_queue_item(
-                    &item,
-                    Some(&session),
-                    Some("cancelled by the user"),
-                    identities,
-                )
-            })
-            .map_err(|error| session_error(error.to_string()))?
-            .map_err(|error| session_error(error.to_string()))?;
-        self.runtime
-            .cancel_active_run(queue_item_id)
-            .map_err(|error| session_error(error.to_string()))?;
-        Ok(())
-    }
-
     fn finished_attempt(
         &self,
         queue_item_id: &QueueItemId,
     ) -> Result<Option<Attempt>, InterpreterError> {
         let queue_item_id = queue_item_id.clone();
         let attempts = self
-            .runtime
+            .backend
             .query(|dispatch| dispatch.list_attempts())
-            .map_err(|error| session_error(error.to_string()))?
             .map_err(|error| session_error(error.to_string()))?;
         let mut latest: Option<Attempt> = None;
         for attempt in attempts {
@@ -427,18 +438,15 @@ impl InteractiveHost {
     where
         T: Send + 'static,
     {
-        self.runtime
+        self.backend
             .query(move |dispatch| query(Projection::new(dispatch)))
-            .map_err(|error| session_error(error.to_string()))?
             .map_err(|error| session_error(error.to_string()))
     }
 
     fn append_event(&self, event: Event) -> Result<(), InterpreterError> {
-        self.runtime
-            .mutate(move |dispatch| dispatch.append_trusted_event(event))
-            .map_err(|error| session_error(error.to_string()))?
-            .map_err(|error| session_error(error.to_string()))?;
-        Ok(())
+        self.backend
+            .append(event)
+            .map_err(|error| session_error(error.to_string()))
     }
 
     /// Returns this session's turns: its queue items in the order they were queued.
@@ -531,8 +539,14 @@ impl InteractiveHost {
     fn context(&self) -> Result<ContextPreview, InterpreterError> {
         let session = self.session.clone();
         let timeline = self
-            .runtime
-            .query(move |dispatch| timeline::session_timeline(dispatch, &session, Some(u64::MAX)))
+            .backend
+            .query(move |dispatch| {
+                Ok(timeline::session_timeline(
+                    dispatch,
+                    &session,
+                    Some(u64::MAX),
+                ))
+            })
             .map_err(|error| session_error(error.to_string()))?
             .map_err(|error| session_error(error.to_string()))?;
         let tool_profile =
@@ -709,9 +723,8 @@ impl InteractiveHost {
 
     fn event(&self, id: &str) -> Result<Option<Event>, InterpreterError> {
         let id = id.to_owned();
-        self.runtime
+        self.backend
             .query(move |dispatch| dispatch.get_event(&id))
-            .map_err(|error| session_error(error.to_string()))?
             .map_err(|error| session_error(error.to_string()))
     }
 
@@ -856,13 +869,10 @@ impl InteractiveHost {
     fn session_is_running(&self) -> Result<bool, InterpreterError> {
         let session = parse_id::<SessionId>(&self.session)?;
         let status = self
-            .runtime
-            .query(move |dispatch| dispatch.session_status(&session))
+            .backend
+            .query(move |dispatch| Ok(dispatch.session_status(&session).ok()))
             .map_err(|error| session_error(error.to_string()))?;
-        match status {
-            Ok(session) => Ok(session.active_run_id().is_some()),
-            Err(_absent) => Ok(false),
-        }
+        Ok(status.is_some_and(|session| session.active_run_id().is_some()))
     }
 }
 
@@ -986,7 +996,7 @@ impl SessionHost for InteractiveHost {
 
 /// Builds the built-in interactive agent, with the workspace's skills named
 /// in its instructions so the model can read the ones it needs.
-fn built_in_agent(
+pub(crate) fn built_in_agent(
     instructions: Option<&str>,
     skills: &[SkillSummary],
     step_budget: StepBudget,
@@ -1020,7 +1030,7 @@ fn built_in_agent(
 }
 
 /// Discovers `skills/<name>/SKILL.md` in the workspace and under `~/.ansi`.
-fn discover_skills(workspace: &Path) -> Vec<SkillSummary> {
+pub(crate) fn discover_skills(workspace: &Path) -> Vec<SkillSummary> {
     let mut roots = vec![(workspace.join("skills"), "project")];
     if let Some(home) = std::env::var_os("HOME") {
         roots.push((PathBuf::from(home).join(".ansi").join("skills"), "global"));
@@ -1164,11 +1174,6 @@ fn now_ms() -> Result<i64, InterpreterError> {
         .duration_since(UNIX_EPOCH)
         .map_err(|error| session_error(error.to_string()))?;
     i64::try_from(duration.as_millis()).map_err(|error| session_error(error.to_string()))
-}
-
-fn runtime_identity(now: i64) -> Result<RuntimeEventIdentity, InterpreterError> {
-    RuntimeEventIdentity::new(format!("runtime_{}", Uuid::new_v4()), now)
-        .map_err(|error| session_error(error.to_string()))
 }
 
 fn parse_id<T: FromStr>(text: &str) -> Result<T, InterpreterError>

@@ -746,3 +746,71 @@ fn serve_owns_the_runtime_until_stopped() {
         stdout_of(&after)
     );
 }
+
+#[test]
+fn a_repl_beside_a_server_attaches_to_it() {
+    let server_model = FakeServer::new(vec![
+        assistant_stream("Verified."),
+        assistant_stream("Attached answer."),
+    ]);
+    let workspace = Workspace::new(&server_model);
+    let mut server = workspace
+        .command()
+        .arg("serve")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    for _attempt in 0..100 {
+        if workspace
+            .command()
+            .arg("status")
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    let local = workspace
+        .command()
+        .args(["--local", "hello"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        local.status.code(),
+        Some(2),
+        "stderr: {}",
+        stderr_of(&local)
+    );
+    assert!(stderr_of(&local).contains("a runtime is serving"));
+
+    let attached = workspace
+        .command()
+        .arg("hello from the side")
+        .output()
+        .unwrap();
+    assert!(
+        attached.status.success(),
+        "stderr: {}",
+        stderr_of(&attached)
+    );
+    assert_eq!(stdout_of(&attached), "Attached answer.\n");
+
+    let list = workspace
+        .command()
+        .args(["sessions", "list", "--json"])
+        .output()
+        .unwrap();
+    let sessions: Value = serde_json::from_str(&stdout_of(&list)).unwrap();
+    assert_eq!(sessions.as_array().map(Vec::len), Some(1));
+    assert_eq!(sessions[0]["preview"], "hello from the side");
+
+    let stop = workspace.command().arg("stop").output().unwrap();
+    assert!(stop.status.success(), "stderr: {}", stderr_of(&stop));
+    assert!(server.wait().unwrap().success());
+    server_model.finish(2);
+}

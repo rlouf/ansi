@@ -1,0 +1,570 @@
+//! Serves the runtime to ipc-v0 clients over the application socket.
+//!
+//! A server owns the runtime actor for one state directory and answers the
+//! runtime's client methods: the agent list, a project reload, ingress,
+//! status, and the session methods a REPL attaches through. Every committed
+//! journal event is pushed to connected clients as an `event` notification,
+//! which is how an attached REPL follows a turn without polling the socket.
+
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ansi_dispatch::{
+    CancellationIdentities, QueueItem, RunId, RuntimeEventIdentity, SessionId,
+    SessionMessageIdentities, SessionMessageRequest,
+};
+use ansi_ipc::{
+    ErrorObject, INVALID_PARAMS, METHOD_NOT_FOUND, Request, Retryability, SERVER_ERROR,
+};
+use ansi_journal::{DraftEvent, EventFilter};
+use serde_json::{Map, Value, json};
+
+use crate::host::interactive::{INTERACTIVE_AGENT, built_in_agent, discover_skills};
+use crate::host::runtime_services::RuntimePaths;
+use crate::host::{
+    LocalSocketConfig, LocalSocketError, LocalSocketServer, NotificationHandle, ProjectRevision,
+    Runtime, RuntimeError,
+};
+use crate::interpreter::StepBudget;
+
+const NOTIFY_POLL: Duration = Duration::from_millis(50);
+
+/// The runtime actor plus everything the application socket answers with.
+pub struct ApplicationState {
+    workspace: PathBuf,
+    active_project: PathBuf,
+    revision: Mutex<ProjectRevision>,
+    runtime: Runtime,
+}
+
+impl ApplicationState {
+    /// Builds the workspace's revision, with the built-in interactive agent
+    /// added so attached REPLs have an agent to run as, and starts the runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the workspace has no loadable agents or
+    /// the runtime cannot start.
+    pub fn start(workspace: &Path, paths: &RuntimePaths) -> Result<Self, RuntimeError> {
+        let workspace = std::fs::canonicalize(workspace)
+            .map_err(|error| RuntimeError::new(format!("cannot resolve workspace: {error}")))?;
+        let revision = served_revision(&workspace)?;
+        revision
+            .write(paths.active_project())
+            .map_err(|error| RuntimeError::new(error.to_string()))?;
+        let runtime = Runtime::start(paths.dispatch(), revision.clone())?;
+        Ok(Self {
+            workspace,
+            active_project: paths.active_project().to_path_buf(),
+            revision: Mutex::new(revision),
+            runtime,
+        })
+    }
+
+    /// Returns the runtime this state serves.
+    #[must_use]
+    pub fn runtime(&self) -> &Runtime {
+        &self.runtime
+    }
+
+    /// Returns the served revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the revision lock is poisoned.
+    pub fn revision(&self) -> Result<ProjectRevision, RuntimeError> {
+        self.revision
+            .lock()
+            .map(|revision| revision.clone())
+            .map_err(|_poisoned| RuntimeError::new("the active project state is unavailable"))
+    }
+
+    /// Stops the runtime actor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the actor did not stop cleanly.
+    pub fn shutdown(&self) -> Result<(), RuntimeError> {
+        self.runtime.shutdown()
+    }
+
+    /// Answers one application-socket request.
+    pub fn handle(&self, request: Request) -> Result<Value, ErrorObject> {
+        match request.method.as_str() {
+            "agents.list" => self.without_parameters(&request, Self::active_project),
+            "project.reload" => self.without_parameters(&request, Self::reload),
+            "events.publish" => self.publish(request.params),
+            "events.list" => self.list_events(request.params),
+            "runtime.status" => self.runtime_status(),
+            "session.start" => self.session_start(request.params),
+            "session.send" => self.session_send(request.params),
+            "session.status" => self.session_status(request.params),
+            "session.list" => self.session_list(),
+            "session.cancel" => self.session_cancel(request.params),
+            _other => Err(ErrorObject::new(METHOD_NOT_FOUND, "Method not found", None)),
+        }
+    }
+
+    fn without_parameters(
+        &self,
+        request: &Request,
+        handler: fn(&Self) -> Result<Value, ErrorObject>,
+    ) -> Result<Value, ErrorObject> {
+        if !request.params.is_empty() {
+            return Err(ErrorObject::protocol(
+                INVALID_PARAMS,
+                "unexpected_parameters",
+                format!("method {:?} does not accept parameters", request.method),
+            ));
+        }
+        handler(self)
+    }
+
+    fn active_project(&self) -> Result<Value, ErrorObject> {
+        let revision = self
+            .revision()
+            .map_err(|error| application_error("project_state_poisoned", error))?;
+        serde_json::to_value(revision.status())
+            .map_err(|error| application_error("project_status_encoding_failed", error))
+    }
+
+    fn reload(&self) -> Result<Value, ErrorObject> {
+        let replacement = served_revision(&self.workspace)
+            .map_err(|error| application_error("project_reload_rejected", error))?;
+        let mut revision = self.revision.lock().map_err(|_poisoned| {
+            application_error(
+                "project_state_poisoned",
+                "the active project state is unavailable",
+            )
+        })?;
+        replacement
+            .write(&self.active_project)
+            .map_err(|error| application_error("project_activation_failed", error))?;
+        self.runtime
+            .reload(replacement.clone())
+            .map_err(|error| application_error("project_runtime_reload_failed", error))?;
+        *revision = replacement;
+        serde_json::to_value(revision.status())
+            .map_err(|error| application_error("project_status_encoding_failed", error))
+    }
+
+    fn publish(&self, params: Map<String, Value>) -> Result<Value, ErrorObject> {
+        let _revision = self.revision.lock().map_err(|_poisoned| {
+            application_error(
+                "project_runtime_unavailable",
+                "the active project revision is unavailable",
+            )
+        })?;
+        let event_type = params
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| invalid_parameter("type"))?;
+        let payload = params
+            .get("payload")
+            .and_then(Value::as_object)
+            .ok_or_else(|| invalid_parameter("payload"))?
+            .clone();
+        let optional = |field: &str| optional_string(&params, field);
+        let result = self
+            .runtime
+            .ingest(DraftEvent {
+                event_type: event_type.to_owned(),
+                source: optional("source")?.unwrap_or_else(|| "ansi:ipc".to_owned()),
+                payload,
+                idempotency_key: optional("idempotency_key")?,
+                caused_by: optional("caused_by")?,
+                session_id: optional("session_id")?,
+                run_id: optional("run_id")?,
+                turn_id: optional("turn_id")?,
+            })
+            .map_err(|error| application_error("ingress_rejected", error))?;
+        serde_json::to_value(result)
+            .map_err(|error| application_error("ingress_encoding_failed", error))
+    }
+
+    fn list_events(&self, params: Map<String, Value>) -> Result<Value, ErrorObject> {
+        let filter = EventFilter {
+            event_type: optional_string(&params, "type")?,
+            session_id: optional_string(&params, "session_id")?,
+            run_id: optional_string(&params, "run_id")?,
+            after_cursor: params.get("after_cursor").and_then(Value::as_u64),
+            limit: params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .and_then(|limit| usize::try_from(limit).ok()),
+            ..EventFilter::default()
+        };
+        let events = self
+            .runtime
+            .query(move |dispatch| dispatch.list_events(&filter))
+            .map_err(|error| application_error("dispatch_unavailable", error))?
+            .map_err(|error| application_error("events_unavailable", error))?;
+        let next_cursor = events.last().and_then(|event| event.cursor);
+        Ok(json!({"events": events, "next_cursor": next_cursor}))
+    }
+
+    fn runtime_status(&self) -> Result<Value, ErrorObject> {
+        let status = self
+            .runtime
+            .status()
+            .map_err(|error| application_error("dispatch_status_unavailable", error))?;
+        serde_json::to_value(status)
+            .map_err(|error| application_error("dispatch_status_encoding_failed", error))
+    }
+
+    fn session_start(&self, params: Map<String, Value>) -> Result<Value, ErrorObject> {
+        let message = required_string(&params, "message")?;
+        let agent =
+            optional_string(&params, "agent")?.unwrap_or_else(|| INTERACTIVE_AGENT.to_owned());
+        let session = optional_string(&params, "session_id")?
+            .unwrap_or_else(|| format!("session-{}", uuid::Uuid::new_v4()));
+        let revision = self
+            .revision()
+            .map_err(|error| application_error("project_state_poisoned", error))?;
+        if revision.agent(&agent).is_none() {
+            return Err(application_error(
+                "agent_unknown",
+                format!("agent {agent:?} is not served by this runtime"),
+            ));
+        }
+        self.submit(
+            message,
+            agent,
+            session,
+            revision.revision_id().to_owned(),
+            optional_string(&params, "idempotency_key")?,
+        )
+    }
+
+    fn session_send(&self, params: Map<String, Value>) -> Result<Value, ErrorObject> {
+        let message = required_string(&params, "message")?;
+        let session = required_string(&params, "session_id")?;
+        let lookup = session.clone();
+        let items = self
+            .runtime
+            .query(move |dispatch| {
+                let mut items = dispatch.list_queue_items()?;
+                items.retain(|item| {
+                    item.session_id().map(SessionId::as_str) == Some(lookup.as_str())
+                });
+                items.sort_by_key(QueueItem::input_cursor);
+                Ok::<_, ansi_dispatch::DispatchError>(items)
+            })
+            .map_err(|error| application_error("dispatch_unavailable", error))?
+            .map_err(|error| application_error("queue_unavailable", error))?;
+        let Some(first) = items.first() else {
+            return Err(application_error(
+                "session_unknown",
+                format!("session {session:?} has no turns yet; use session.start"),
+            ));
+        };
+        let agent = first.target_agent().to_owned();
+        let revision = self
+            .revision()
+            .map_err(|error| application_error("project_state_poisoned", error))?;
+        self.submit(
+            message,
+            agent,
+            session,
+            revision.revision_id().to_owned(),
+            optional_string(&params, "idempotency_key")?,
+        )
+    }
+
+    fn submit(
+        &self,
+        message: String,
+        agent: String,
+        session: String,
+        revision_id: String,
+        idempotency_key: Option<String>,
+    ) -> Result<Value, ErrorObject> {
+        let session_id =
+            SessionId::from_str(&session).map_err(|_error| invalid_parameter("session_id"))?;
+        let run_id = RunId::from_str(&format!("run-{}", uuid::Uuid::new_v4()))
+            .map_err(|error| application_error("run_identity", error))?;
+        let mut request =
+            SessionMessageRequest::new(message, agent, session_id, revision_id, run_id);
+        if let Some(key) = idempotency_key {
+            request = request.with_idempotency_key(key);
+        }
+        let now = now_ms().map_err(|error| application_error("clock", error))?;
+        let identities = SessionMessageIdentities::new(
+            runtime_identity(now)?,
+            runtime_identity(now)?,
+            runtime_identity(now)?,
+        );
+        let submitted = self
+            .runtime
+            .mutate(move |dispatch| dispatch.submit_session_message(&request, identities))
+            .map_err(|error| application_error("dispatch_unavailable", error))?
+            .map_err(|error| application_error("session_message_rejected", error))?;
+        Ok(json!({
+            "event_id": submitted.event_id(),
+            "queue_item_id": submitted.queue_item_id().as_str(),
+            "agent_id": submitted.agent_id(),
+            "session_id": submitted.session_id().as_str(),
+            "run_id": submitted.run_id().as_str(),
+            "status": "queued",
+        }))
+    }
+
+    fn session_status(&self, params: Map<String, Value>) -> Result<Value, ErrorObject> {
+        let session = required_string(&params, "session_id")?;
+        let session_id =
+            SessionId::from_str(&session).map_err(|_error| invalid_parameter("session_id"))?;
+        let status = self
+            .runtime
+            .query(move |dispatch| dispatch.session_status(&session_id))
+            .map_err(|error| application_error("dispatch_unavailable", error))?
+            .map_err(|error| application_error("session_unknown", error))?;
+        serde_json::to_value(status)
+            .map_err(|error| application_error("session_encoding_failed", error))
+    }
+
+    fn session_list(&self) -> Result<Value, ErrorObject> {
+        let sessions = self
+            .runtime
+            .query(|dispatch| dispatch.list_sessions())
+            .map_err(|error| application_error("dispatch_unavailable", error))?
+            .map_err(|error| application_error("sessions_unavailable", error))?;
+        Ok(json!({"sessions": sessions}))
+    }
+
+    fn session_cancel(&self, params: Map<String, Value>) -> Result<Value, ErrorObject> {
+        let run = required_string(&params, "run_id")?;
+        let run_id = RunId::from_str(&run).map_err(|_error| invalid_parameter("run_id"))?;
+        let session = optional_string(&params, "session_id")?;
+        let reason = optional_string(&params, "reason")?;
+        let now = now_ms().map_err(|error| application_error("clock", error))?;
+        let identities =
+            CancellationIdentities::new(runtime_identity(now)?, runtime_identity(now)?);
+        let outcome = self
+            .runtime
+            .mutate(move |dispatch| {
+                dispatch.cancel_run(&run_id, session.as_deref(), reason.as_deref(), identities)
+            })
+            .map_err(|error| application_error("dispatch_unavailable", error))?
+            .map_err(|error| application_error("cancellation_rejected", error))?;
+        if let Some(queue_item_id) = outcome.queue_item_id() {
+            self.runtime
+                .cancel_active_run(queue_item_id)
+                .map_err(|error| application_error("dispatch_unavailable", error))?;
+        }
+        Ok(json!({
+            "cancelled": outcome.changed(),
+            "changed": outcome.changed(),
+            "run_id": run,
+            "queue_item_id": outcome.queue_item_id().map(|id| id.as_str()),
+            "session_id": params.get("session_id").cloned().unwrap_or(Value::Null),
+            "status": format!("{:?}", outcome.status()).to_lowercase(),
+            "terminal_status": Value::Null,
+        }))
+    }
+}
+
+/// A running server: the state, its sockets, and the notifier that pushes
+/// committed events to clients.
+pub struct Server {
+    state: Arc<ApplicationState>,
+    application: LocalSocketServer,
+    control: LocalSocketServer,
+    notifier: tokio::task::JoinHandle<()>,
+    instance_id: String,
+}
+
+impl Server {
+    /// Binds both sockets over an already started state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalSocketError`] when a socket cannot be bound.
+    pub async fn bind(
+        state: Arc<ApplicationState>,
+        paths: &RuntimePaths,
+        instance_id: &str,
+    ) -> Result<Self, LocalSocketError> {
+        let handler_state = Arc::clone(&state);
+        let application = LocalSocketServer::bind(
+            paths.socket(),
+            LocalSocketConfig::application(instance_id),
+            move |request| handler_state.handle(request),
+        )
+        .await?;
+        let control = match LocalSocketServer::bind(
+            paths.control_socket(),
+            LocalSocketConfig::control(instance_id),
+            |_request| {
+                Err(ErrorObject::new(
+                    METHOD_NOT_FOUND,
+                    "the control socket answers only protocol methods",
+                    None,
+                ))
+            },
+        )
+        .await
+        {
+            Ok(control) => control,
+            Err(error) => {
+                let _cleanup = application.shutdown().await;
+                return Err(error);
+            }
+        };
+        let notifier = tokio::spawn(notify_committed_events(
+            Arc::clone(&state),
+            application.notifications_handle(),
+        ));
+        Ok(Self {
+            state,
+            application,
+            control,
+            notifier,
+            instance_id: instance_id.to_owned(),
+        })
+    }
+
+    /// Returns the instance id both sockets identify themselves with.
+    #[must_use]
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    /// Returns the served state.
+    #[must_use]
+    pub fn state(&self) -> &Arc<ApplicationState> {
+        &self.state
+    }
+
+    /// Returns a receiver that turns true when a client asked the host to stop.
+    #[must_use]
+    pub fn host_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.control.host_shutdown()
+    }
+
+    /// Reports whether either socket listener stopped.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.application.is_finished() || self.control.is_finished()
+    }
+
+    /// Closes both sockets and stops the notifier; the runtime is left to the caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalSocketError`] when a socket did not close cleanly.
+    pub async fn shutdown(self) -> Result<(), LocalSocketError> {
+        self.notifier.abort();
+        let control = self.control.shutdown().await;
+        let application = self.application.shutdown().await;
+        control.and(application)
+    }
+}
+
+/// Pushes every event committed after startup to connected clients, in order.
+async fn notify_committed_events(state: Arc<ApplicationState>, notifications: NotificationHandle) {
+    let mut cursor = state
+        .runtime
+        .query(|dispatch| {
+            dispatch.list_events(&EventFilter {
+                newest_first: true,
+                limit: Some(1),
+                ..EventFilter::default()
+            })
+        })
+        .ok()
+        .and_then(|events| events.ok())
+        .and_then(|events| events.first().and_then(|event| event.cursor));
+    let mut wake = state.runtime.subscribe();
+    loop {
+        let after = cursor;
+        let events = state
+            .runtime
+            .query(move |dispatch| {
+                dispatch.list_events(&EventFilter {
+                    after_cursor: after,
+                    ..EventFilter::default()
+                })
+            })
+            .ok()
+            .and_then(|events| events.ok())
+            .unwrap_or_default();
+        for event in events {
+            cursor = event.cursor.or(cursor);
+            let _receivers = notifications.notify_event(&event);
+        }
+        tokio::select! {
+            changed = wake.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            () = tokio::time::sleep(NOTIFY_POLL) => {}
+        }
+    }
+}
+
+/// Loads the workspace's declared agents and adds the built-in interactive
+/// agent when the workspace does not declare one of its own.
+fn served_revision(workspace: &Path) -> Result<ProjectRevision, RuntimeError> {
+    let mut agents = if workspace.join("agents").exists() {
+        ProjectRevision::load_agents(workspace)
+            .map_err(|error| RuntimeError::new(error.to_string()))?
+    } else {
+        Default::default()
+    };
+    if !agents.contains_key(INTERACTIVE_AGENT) {
+        let skills = discover_skills(workspace);
+        let agent = built_in_agent(None, &skills, StepBudget::Unlimited)
+            .map_err(|error| RuntimeError::new(error.to_string()))?;
+        agents.insert(agent.slug.clone(), agent);
+    }
+    ProjectRevision::from_agents(workspace, agents)
+        .map_err(|error| RuntimeError::new(error.to_string()))
+}
+
+fn application_error(code: &str, detail: impl std::fmt::Display) -> ErrorObject {
+    ErrorObject::application(SERVER_ERROR, code, detail.to_string(), Retryability::Final)
+}
+
+fn invalid_parameter(field: &str) -> ErrorObject {
+    ErrorObject::protocol(
+        INVALID_PARAMS,
+        "invalid_parameters",
+        format!("parameter {field:?} is invalid"),
+    )
+}
+
+fn required_string(params: &Map<String, Value>, field: &str) -> Result<String, ErrorObject> {
+    params
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| invalid_parameter(field))
+}
+
+fn optional_string(
+    params: &Map<String, Value>,
+    field: &str,
+) -> Result<Option<String>, ErrorObject> {
+    match params.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if !value.is_empty() => Ok(Some(value.clone())),
+        Some(_other) => Err(invalid_parameter(field)),
+    }
+}
+
+fn runtime_identity(now: i64) -> Result<RuntimeEventIdentity, ErrorObject> {
+    RuntimeEventIdentity::new(format!("runtime_{}", uuid::Uuid::new_v4()), now)
+        .map_err(|error| application_error("identity", error))
+}
+
+fn now_ms() -> Result<i64, String> {
+    let duration = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?;
+    i64::try_from(duration.as_millis()).map_err(|error| error.to_string())
+}

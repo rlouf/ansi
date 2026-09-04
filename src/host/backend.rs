@@ -1,0 +1,403 @@
+//! Where an interactive session's turns run: in this process or on a server.
+//!
+//! The interactive host asks the same questions either way: run a turn,
+//! cancel it, append a fact, read the journal, tell me what happened since I
+//! last asked. Locally the runtime actor answers through its own dispatch
+//! connection; attached, writes go over ipc-v0 to the server and reads open
+//! the shared database directly, which is the same file the server writes.
+
+use std::path::Path;
+use std::str::FromStr;
+
+use ansi_agent::Observation;
+use ansi_dispatch::{
+    CancellationIdentities, Dispatch, DispatchError, QueueItemId, RunId, RuntimeEventIdentity,
+    SessionId, SessionMessageIdentities, SessionMessageRequest,
+};
+use ansi_journal::Event;
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use crate::host::remote::{IpcClient, RemoteError};
+use crate::host::{Runtime, RuntimeError};
+
+/// What a running turn reports back while it runs.
+pub enum TurnProgress {
+    /// A live observation from the runner in this process.
+    Observation(Observation),
+    /// A journal event the server committed and pushed.
+    Event(Event),
+}
+
+/// One submitted turn, as the backend identifies it.
+pub struct SubmittedTurn {
+    /// The queue item the turn became.
+    pub queue_item_id: QueueItemId,
+    /// The run id the message requested; the attempt may mint another.
+    pub run_id: String,
+}
+
+/// Runs turns locally or on a server.
+pub enum Backend {
+    /// The runtime actor lives in this process.
+    Local(Runtime),
+    /// A server owns the runtime; this process talks ipc-v0 and reads the database.
+    Remote {
+        /// The socket client.
+        client: IpcClient,
+        /// A read-only view of the shared database.
+        dispatch: Dispatch,
+        /// The server's instance id, for error messages.
+        instance_id: String,
+    },
+}
+
+/// Reports a backend failure.
+#[derive(Debug)]
+pub struct BackendError(String);
+
+impl std::fmt::Display for BackendError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BackendError {}
+
+impl From<RuntimeError> for BackendError {
+    fn from(error: RuntimeError) -> Self {
+        Self(error.to_string())
+    }
+}
+
+impl From<DispatchError> for BackendError {
+    fn from(error: DispatchError) -> Self {
+        Self(error.to_string())
+    }
+}
+
+impl From<RemoteError> for BackendError {
+    fn from(error: RemoteError) -> Self {
+        Self(error.to_string())
+    }
+}
+
+impl Backend {
+    /// Attaches to the server at `socket`, reading the journal from `database`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the socket refuses the connection or the
+    /// database cannot be opened.
+    pub fn attach(socket: &Path, database: &Path) -> Result<Self, BackendError> {
+        let client = IpcClient::connect(socket)?;
+        let instance_id = client.instance_id().unwrap_or("unknown").to_owned();
+        let dispatch = Dispatch::open(database)?;
+        Ok(Self::Remote {
+            client,
+            dispatch,
+            instance_id,
+        })
+    }
+
+    /// Runs one read against the journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the runtime actor or the database is unavailable.
+    pub fn query<T>(
+        &self,
+        query: impl FnOnce(&Dispatch) -> Result<T, DispatchError> + Send + 'static,
+    ) -> Result<T, BackendError>
+    where
+        T: Send + 'static,
+    {
+        match self {
+            Self::Local(runtime) => Ok(runtime.query(query)??),
+            Self::Remote {
+                client: _,
+                dispatch,
+                instance_id: _,
+            } => Ok(query(dispatch)?),
+        }
+    }
+
+    /// Queues one user message as a turn on `session`, run as `agent`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the message is rejected.
+    pub fn submit_turn(
+        &self,
+        message: &str,
+        agent: &str,
+        session: &str,
+        revision_id: &str,
+    ) -> Result<SubmittedTurn, BackendError> {
+        match self {
+            Self::Local(runtime) => {
+                let run_id = format!("run-{}", Uuid::new_v4());
+                let request = SessionMessageRequest::new(
+                    message,
+                    agent,
+                    parse_id::<SessionId>(session)?,
+                    revision_id,
+                    parse_id::<RunId>(&run_id)?,
+                );
+                let now = now_ms()?;
+                let identities = SessionMessageIdentities::new(
+                    runtime_identity(now)?,
+                    runtime_identity(now)?,
+                    runtime_identity(now)?,
+                );
+                let submitted = runtime.mutate(move |dispatch| {
+                    dispatch.submit_session_message(&request, identities)
+                })??;
+                Ok(SubmittedTurn {
+                    queue_item_id: submitted.queue_item_id().clone(),
+                    run_id,
+                })
+            }
+            Self::Remote {
+                client,
+                dispatch,
+                instance_id: _,
+            } => {
+                let started = {
+                    let session = session.to_owned();
+                    let mut items = dispatch.list_queue_items()?;
+                    items.retain(|item| {
+                        item.session_id().map(SessionId::as_str) == Some(session.as_str())
+                    });
+                    !items.is_empty()
+                };
+                let mut params = Map::new();
+                params.insert("message".to_owned(), Value::String(message.to_owned()));
+                params.insert("session_id".to_owned(), Value::String(session.to_owned()));
+                let method = if started {
+                    "session.send"
+                } else {
+                    params.insert("agent".to_owned(), Value::String(agent.to_owned()));
+                    "session.start"
+                };
+                let result = client.request(method, params)?;
+                let queue_item_id = result
+                    .get("queue_item_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| BackendError("the server returned no queue item".to_owned()))?;
+                let run_id = result
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| BackendError("the server returned no run id".to_owned()))?;
+                Ok(SubmittedTurn {
+                    queue_item_id: parse_id(queue_item_id)?,
+                    run_id: run_id.to_owned(),
+                })
+            }
+        }
+    }
+
+    /// Asks the runtime to stop one turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the cancellation is rejected.
+    pub fn cancel_turn(&self, turn: &SubmittedTurn, session: &str) -> Result<(), BackendError> {
+        match self {
+            Self::Local(runtime) => {
+                let item = turn.queue_item_id.clone();
+                let session = session.to_owned();
+                let now = now_ms()?;
+                let identities =
+                    CancellationIdentities::new(runtime_identity(now)?, runtime_identity(now)?);
+                runtime.mutate(move |dispatch| {
+                    dispatch.cancel_queue_item(
+                        &item,
+                        Some(&session),
+                        Some("cancelled by the user"),
+                        identities,
+                    )
+                })??;
+                runtime.cancel_active_run(&turn.queue_item_id)?;
+                Ok(())
+            }
+            Self::Remote {
+                client,
+                dispatch: _,
+                instance_id: _,
+            } => {
+                let params = json!({
+                    "run_id": turn.run_id,
+                    "session_id": session,
+                    "reason": "cancelled by the user",
+                })
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+                client.request("session.cancel", params)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Appends one session fact: a fork marker, a captured shell, an interrupted call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the append is rejected.
+    pub fn append(&self, event: Event) -> Result<(), BackendError> {
+        match self {
+            Self::Local(runtime) => {
+                runtime.mutate(move |dispatch| dispatch.append_trusted_event(event))??;
+                Ok(())
+            }
+            Self::Remote {
+                client,
+                dispatch: _,
+                instance_id: _,
+            } => {
+                let params = json!({
+                    "type": event.event_type,
+                    "source": event.source,
+                    "payload": event.payload,
+                    "idempotency_key": event.idempotency_key,
+                    "caused_by": event.caused_by,
+                    "session_id": event.session_id,
+                    "run_id": event.run_id,
+                    "turn_id": event.turn_id,
+                })
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+                client.request("events.publish", params)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns a progress source for the turn about to be submitted.
+    ///
+    /// The source is created before the turn is submitted so nothing the
+    /// turn produces is missed.
+    #[must_use]
+    pub fn progress(&self) -> ProgressSource {
+        match self {
+            Self::Local(runtime) => ProgressSource::Local(runtime.subscribe_progress()),
+            Self::Remote {
+                client: _,
+                dispatch: _,
+                instance_id: _,
+            } => ProgressSource::Remote,
+        }
+    }
+
+    /// Drains what the turn reported since the last call.
+    pub fn poll_progress(
+        &self,
+        source: &mut ProgressSource,
+        queue_item_id: &QueueItemId,
+    ) -> Vec<TurnProgress> {
+        match (self, source) {
+            (Self::Local(_runtime), ProgressSource::Local(receiver)) => {
+                let mut progress = Vec::new();
+                loop {
+                    match receiver.try_recv() {
+                        Ok(update) if update.queue_item_id == queue_item_id.as_str() => {
+                            progress.push(TurnProgress::Observation(update.observation));
+                        }
+                        Ok(_other_run) => continue,
+                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_skipped)) => {
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                        | Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                            return progress;
+                        }
+                    }
+                }
+            }
+            (
+                Self::Remote {
+                    client,
+                    dispatch: _,
+                    instance_id: _,
+                },
+                ProgressSource::Remote,
+            ) => {
+                let mut progress = Vec::new();
+                for event in client.drain_events() {
+                    progress.push(TurnProgress::Event(event));
+                }
+                progress
+            }
+            (Self::Local(_runtime), ProgressSource::Remote) => Vec::new(),
+            (
+                Self::Remote {
+                    client: _,
+                    dispatch: _,
+                    instance_id: _,
+                },
+                ProgressSource::Local(_receiver),
+            ) => Vec::new(),
+        }
+    }
+
+    /// Stops the local runtime actor; a server keeps running.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the actor did not stop cleanly.
+    pub fn shutdown(self) -> Result<(), BackendError> {
+        match self {
+            Self::Local(runtime) => Ok(runtime.shutdown()?),
+            Self::Remote {
+                client,
+                dispatch: _,
+                instance_id: _,
+            } => {
+                drop(client);
+                Ok(())
+            }
+        }
+    }
+
+    /// Describes the backend for the prompt header.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Local(_runtime) => "local".to_owned(),
+            Self::Remote {
+                client: _,
+                dispatch: _,
+                instance_id,
+            } => format!("attached to {instance_id}"),
+        }
+    }
+}
+
+/// Where a turn's progress comes from.
+pub enum ProgressSource {
+    /// The local runtime's observation broadcast.
+    Local(tokio::sync::broadcast::Receiver<crate::host::AgentProgress>),
+    /// The server's event notifications, read from the client.
+    Remote,
+}
+
+fn parse_id<T: FromStr>(text: &str) -> Result<T, BackendError>
+where
+    T::Err: std::fmt::Display,
+{
+    T::from_str(text).map_err(|error| BackendError(error.to_string()))
+}
+
+fn now_ms() -> Result<i64, BackendError> {
+    let duration = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| BackendError(error.to_string()))?;
+    i64::try_from(duration.as_millis()).map_err(|error| BackendError(error.to_string()))
+}
+
+fn runtime_identity(now: i64) -> Result<RuntimeEventIdentity, BackendError> {
+    RuntimeEventIdentity::new(format!("runtime_{}", Uuid::new_v4()), now)
+        .map_err(|error| BackendError(error.to_string()))
+}
