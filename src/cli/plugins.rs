@@ -8,9 +8,10 @@ use ansi_plugin::{AuthKind, OAuthProvider, Permission, PluginName};
 use clap::{Args, Subcommand};
 
 use super::{CliError, usage_error};
+use crate::host::McpClient;
 use crate::host::plugins::{
-    CredentialStore, InstalledPlugin, StoredCredential, installed_plugins, oauth, plugins_dir,
-    read_plugin, store::MANIFEST_FILE,
+    CredentialStore, InstalledPlugin, StoredCredential, authorize_discovered, installed_plugins,
+    oauth, plugins_dir, read_plugin, store::MANIFEST_FILE,
 };
 
 /// The plugins that ship with ansi.
@@ -335,17 +336,6 @@ fn connect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
     let manifest = &plugin.manifest;
     let AuthKind::Oauth2 = manifest.auth.kind;
     let provider = manifest.auth.provider;
-    let registration = oauth::registration(provider).map_err(|error| CliError::Session {
-        message: error.to_string(),
-    })?;
-    let Some(endpoints) = oauth::Endpoints::of(provider) else {
-        return Err(CliError::Session {
-            message: format!(
-                "{} authorizes through its server's own metadata, which this build does not follow yet",
-                manifest.name
-            ),
-        });
-    };
     let mut stderr = io::stderr().lock();
     let _written = writeln!(
         stderr,
@@ -353,21 +343,80 @@ fn connect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
         manifest.name,
         provider_name(provider)
     );
-    let authorized = oauth::authorize(
-        &endpoints,
-        &registration,
-        &manifest.auth.scopes,
-        &oauth::open_in_browser,
-        &mut stderr,
-    )
-    .map_err(|error| CliError::Session {
-        message: error.to_string(),
-    })?;
-    let identity = oauth::identity(&endpoints, &authorized.access_token).map_err(|error| {
-        CliError::Session {
-            message: error.to_string(),
+    let (authorized, registration, token_url, identity) = match provider {
+        OAuthProvider::Google => {
+            let registration =
+                oauth::registration(provider).map_err(|error| CliError::Session {
+                    message: error.to_string(),
+                })?;
+            let Some(endpoints) = oauth::Endpoints::of(provider) else {
+                return Err(CliError::Session {
+                    message: format!("{} has no fixed endpoints", manifest.name),
+                });
+            };
+            let authorized = oauth::authorize(
+                &endpoints,
+                &registration,
+                &manifest.auth.scopes,
+                &oauth::open_in_browser,
+                &mut stderr,
+            )
+            .map_err(|error| CliError::Session {
+                message: error.to_string(),
+            })?;
+            let identity =
+                oauth::identity(&endpoints, &authorized.access_token).map_err(|error| {
+                    CliError::Session {
+                        message: error.to_string(),
+                    }
+                })?;
+            (authorized, registration, endpoints.token_url, identity)
         }
-    })?;
+        OAuthProvider::Mcp => {
+            let (authorized, discovered) = authorize_discovered(
+                &manifest.server.url,
+                &manifest.auth.scopes,
+                None,
+                &oauth::open_in_browser,
+                &mut stderr,
+            )
+            .map_err(|error| CliError::Session {
+                message: error.to_string(),
+            })?;
+            let identity = match &manifest.auth.identity {
+                Some(identity) => {
+                    let client =
+                        McpClient::connect(&manifest.server.url, &authorized.access_token, &[])
+                            .map_err(|error| CliError::Session {
+                                message: error.to_string(),
+                            })?;
+                    let result = client
+                        .call_tool(&identity.tool, &serde_json::json!({}))
+                        .map_err(|error| CliError::Session {
+                            message: error.to_string(),
+                        })?;
+                    match result.get(&identity.field) {
+                        Some(serde_json::Value::String(account)) => account.clone(),
+                        Some(_) | None => {
+                            return Err(CliError::Session {
+                                message: format!(
+                                    "{} did not name the account: {} has no {} field",
+                                    manifest.name, identity.tool, identity.field
+                                ),
+                            });
+                        }
+                    }
+                }
+                None => "default".to_owned(),
+            };
+            (
+                authorized,
+                discovered.registration,
+                discovered.token_url,
+                identity,
+            )
+        }
+    };
     if let Some(expected) = account
         && expected != identity
     {
@@ -379,7 +428,7 @@ fn connect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
         account: identity.clone(),
         provider,
         registration,
-        token_url: endpoints.token_url.clone(),
+        token_url,
         access_token: authorized.access_token,
         refresh_token: authorized.refresh_token,
         expires_at: authorized.expires_at,

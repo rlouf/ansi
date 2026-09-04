@@ -89,8 +89,14 @@ fn serve_one(mut stream: TcpStream, log: &Mutex<Vec<Received>>, handler: &Handle
     reader
         .read_line(&mut request_line)
         .expect("read the request line");
-    assert!(
-        request_line.starts_with("POST /mcp HTTP/1.1"),
+    if request_line.is_empty() {
+        return;
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_owned();
+    assert_eq!(
+        parts.next(),
+        Some("/mcp"),
         "unexpected request line {request_line:?}"
     );
     let mut headers = BTreeMap::new();
@@ -106,17 +112,35 @@ fn serve_one(mut stream: TcpStream, log: &Mutex<Vec<Received>>, handler: &Handle
         };
         headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
     }
-    let length: usize = headers
-        .get("content-length")
-        .expect("every request carries a content length")
-        .parse()
-        .expect("the content length is a number");
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body).expect("read the request body");
-    let message: Value = serde_json::from_slice(&body).expect("the body is JSON");
-    let received = Received { headers, message };
-    let reply = handler(&received);
-    log.lock().expect("lock the request log").push(received);
+    let reply = match method.as_str() {
+        "POST" => {
+            let length: usize = headers
+                .get("content-length")
+                .expect("every request carries a content length")
+                .parse()
+                .expect("the content length is a number");
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).expect("read the request body");
+            let message: Value = serde_json::from_slice(&body).expect("the body is JSON");
+            let received = Received { headers, message };
+            let reply = handler(&received);
+            log.lock().expect("lock the request log").push(received);
+            reply
+        }
+        "GET" => Reply {
+            status: 405,
+            content_type: "text/plain",
+            body: String::new(),
+            session_id: None,
+        },
+        "DELETE" => Reply {
+            status: 200,
+            content_type: "text/plain",
+            body: String::new(),
+            session_id: None,
+        },
+        method => panic!("unexpected method {method}"),
+    };
     let Reply {
         status,
         content_type,
@@ -186,16 +210,22 @@ fn connect_completes_the_handshake_and_echoes_the_session() {
         ["initialize", "notifications/initialized", "tools/list"]
     );
     let initialize = &received[0];
-    assert_eq!(initialize.message["id"], json!(1));
+    assert!(initialize.message["id"].is_number());
     assert_eq!(
         initialize.message["params"]["protocolVersion"],
         "2025-06-18"
     );
     assert_eq!(initialize.message["params"]["clientInfo"]["name"], "ansi");
-    assert_eq!(
-        initialize.headers.get("accept").map(String::as_str),
-        Some("application/json, text/event-stream")
-    );
+    let accept = initialize
+        .headers
+        .get("accept")
+        .expect("the request says what it accepts");
+    let mut accepted = Vec::new();
+    for mime_type in accept.split(',') {
+        accepted.push(mime_type.trim());
+    }
+    accepted.sort_unstable();
+    assert_eq!(accepted, ["application/json", "text/event-stream"]);
     assert_eq!(
         initialize.headers.get("content-type").map(String::as_str),
         Some("application/json")
@@ -318,9 +348,10 @@ fn call_tool_returns_structured_content() {
     let received = server.received();
     let call = &received[2];
     assert_eq!(call.message["method"], "tools/call");
+    assert_eq!(call.message["params"]["name"], "get_thread");
     assert_eq!(
-        call.message["params"],
-        json!({"name": "get_thread", "arguments": {"threadId": "18c4"}})
+        call.message["params"]["arguments"],
+        json!({"threadId": "18c4"})
     );
 }
 
@@ -416,7 +447,12 @@ fn an_unauthorized_status_requires_authentication() {
 
     let error = McpClient::connect(&server.url, "secret-token", &[]).expect_err("rejected");
 
-    assert_eq!(error.code, ErrorCode::AuthenticationRequired);
+    assert_eq!(
+        error.code,
+        ErrorCode::AuthenticationRequired,
+        "{}",
+        error.message
+    );
     assert!(
         !error.message.contains("secret-token"),
         "the message leaks the token: {}",
@@ -435,7 +471,7 @@ fn other_statuses_map_onto_plugin_codes() {
     for (status, code) in cases {
         let server = FakeServer::start(move |_| Reply::json(status, json!({})));
         let error = McpClient::connect(&server.url, "secret-token", &[]).expect_err("rejected");
-        assert_eq!(error.code, code, "HTTP {status}");
+        assert_eq!(error.code, code, "HTTP {status}: {}", error.message);
     }
 }
 

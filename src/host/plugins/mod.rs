@@ -11,6 +11,7 @@
 pub mod backend;
 pub mod broker;
 pub mod credentials;
+pub mod discovery;
 pub mod oauth;
 pub mod protocol;
 pub mod store;
@@ -22,5 +23,6 @@ pub use broker::{
     TokenSource,
 };
 pub use credentials::{CredentialError, CredentialStore, StoredCredential};
+pub use discovery::{Discovered, DiscoveryMetadata, authorize_discovered, discover};
 pub use protocol::{InvokeReply, InvokeRequest, ReplyFile, SOCKET_VARIABLE, TOKEN_VARIABLE};
 pub use store::{InstalledPlugin, PluginStoreError, installed_plugins, plugins_dir, read_plugin};

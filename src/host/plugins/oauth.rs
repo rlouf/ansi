@@ -29,7 +29,7 @@ pub struct OAuthError {
 }
 
 impl OAuthError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         OAuthError {
             message: message.into(),
         }
@@ -236,17 +236,14 @@ pub fn authorize(
     }
     let _written = prompt.flush();
     let code = wait_for_code(&listener, &state)?;
-    let body = form_encode(&[
+    let fields = vec![
         ("code", code.as_str()),
         ("client_id", registration.client_id.as_str()),
-        (
-            "client_secret",
-            registration.client_secret.as_deref().unwrap_or(""),
-        ),
         ("redirect_uri", redirect_uri.as_str()),
         ("grant_type", "authorization_code"),
         ("code_verifier", verifier.as_str()),
-    ]);
+    ];
+    let body = with_secret(fields, registration);
     token_request(&endpoints.token_url, &body, None)
 }
 
@@ -260,15 +257,12 @@ pub fn refresh(
     registration: &Registration,
     refresh_token: &str,
 ) -> Result<Authorized, OAuthError> {
-    let body = form_encode(&[
+    let fields = vec![
         ("refresh_token", refresh_token),
         ("client_id", registration.client_id.as_str()),
-        (
-            "client_secret",
-            registration.client_secret.as_deref().unwrap_or(""),
-        ),
         ("grant_type", "refresh_token"),
-    ]);
+    ];
+    let body = with_secret(fields, registration);
     token_request(token_url, &body, Some(refresh_token))
 }
 
@@ -336,7 +330,7 @@ fn random_token() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String, OAuthError> {
+pub(crate) fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String, OAuthError> {
     listener
         .set_nonblocking(false)
         .map_err(|error| OAuthError::new(error.to_string()))?;
@@ -488,6 +482,15 @@ fn token_request(
         expires_at,
         scopes,
     })
+}
+
+/// Adds the client secret to a token request only when the client has one:
+/// a public client sends none, and an empty one is refused by strict servers.
+fn with_secret<'a>(mut fields: Vec<(&'a str, &'a str)>, registration: &'a Registration) -> String {
+    if let Some(secret) = &registration.client_secret {
+        fields.push(("client_secret", secret.as_str()));
+    }
+    form_encode(&fields)
 }
 
 fn agent() -> ureq::Agent {

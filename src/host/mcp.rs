@@ -1,41 +1,33 @@
-//! A minimal MCP client over the Streamable HTTP transport.
+//! An MCP client over streamable HTTP, built on the official `rmcp` crate.
 //!
-//! The client speaks the 2025-06-18 revision of the protocol: every message
-//! is one HTTP POST to the server URL, the server answers with one JSON
-//! document or with a server-sent event stream carrying the response, and
-//! a session, when the server opens one, travels in the `Mcp-Session-Id`
-//! header. Only the three calls a plugin host needs are implemented:
-//! the initialize handshake, listing tools, and calling one.
+//! The broker's threads are synchronous, so the client owns a small tokio
+//! runtime and blocks on it. The bearer token is attached to every request
+//! and never appears in an error or a debug rendering.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ansi_plugin::{ErrorCode, PluginError, ToolCatalogue, ToolSpec};
-use serde_json::{Value, json};
+use rmcp::ServiceExt;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResult, ClientCapabilities, ClientInfo, ContentBlock, ErrorData,
+    Implementation, ProtocolVersion,
+};
+use rmcp::service::{RoleClient, RunningService, ServiceError};
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClientTransport, StreamableHttpClientTransportConfig, StreamableHttpError,
+};
+use serde_json::Value;
 
-const PROTOCOL_VERSION: &str = "2025-06-18";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const RESPONSE_LIMIT: u64 = 4 * 1024 * 1024;
-const JSON_RPC_INVALID_PARAMS: i64 = -32602;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// One failure of an MCP call, classified with the plugin error codes.
-///
-/// # Examples
-///
-/// ```
-/// use ansi::host::McpError;
-/// use ansi_plugin::{ErrorCode, PluginError};
-///
-/// let error = McpError { code: ErrorCode::NotFound, message: "no such server".to_owned() };
-/// assert_eq!(error.to_string(), "not_found: no such server");
-/// assert_eq!(PluginError::from(error).code, ErrorCode::NotFound);
-/// ```
+/// Why an MCP exchange failed, classified for the caller.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpError {
-    /// The stable classification.
+    /// The classification a shell exit status is derived from.
     pub code: ErrorCode,
-    /// The message shown to the caller; never carries the credential.
+    /// The message shown to the caller; never contains the token.
     pub message: String,
 }
 
@@ -45,10 +37,6 @@ impl McpError {
             code,
             message: message.into(),
         }
-    }
-
-    fn unavailable(message: impl Into<String>) -> Self {
-        McpError::new(ErrorCode::ConnectorUnavailable, message)
     }
 }
 
@@ -62,402 +50,302 @@ impl std::error::Error for McpError {}
 
 impl From<McpError> for PluginError {
     fn from(error: McpError) -> Self {
-        let McpError { code, message } = error;
-        PluginError::new(code, message)
+        PluginError::new(error.code, error.message)
     }
 }
 
-/// A connection to one MCP server over Streamable HTTP.
-///
-/// The client is created by [`McpClient::connect`], which performs the
-/// initialize handshake; afterwards every call is one request-response
-/// exchange carrying the negotiated protocol version and, when the server
-/// opened one, the session.
-///
-/// # Examples
-///
-/// ```no_run
-/// use ansi::host::McpClient;
-/// use serde_json::json;
-///
-/// let client = McpClient::connect("https://example.test/mcp", "token", &[]).unwrap();
-/// let catalogue = client.list_tools().unwrap();
-/// assert!(catalogue.get("get_thread").is_some());
-/// let result = client.call_tool("get_thread", &json!({"threadId": "18c4"})).unwrap();
-/// println!("{result}");
-/// ```
+/// One initialized connection to an MCP server.
 pub struct McpClient {
-    agent: ureq::Agent,
+    runtime: tokio::runtime::Runtime,
+    service: Option<RunningService<RoleClient, ClientInfo>>,
     url: String,
-    bearer_token: String,
-    protocol_version: String,
-    session_id: Option<String>,
-    extra_headers: Vec<(String, String)>,
-    next_id: AtomicU64,
 }
 
-/// Shows the connection without the credential it carries.
 impl fmt::Debug for McpClient {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let McpClient {
-            agent: _,
-            url,
-            bearer_token: _,
-            protocol_version,
-            session_id,
-            extra_headers,
-            next_id,
-        } = self;
         formatter
             .debug_struct("McpClient")
-            .field("url", url)
-            .field("protocol_version", protocol_version)
-            .field("session_id", session_id)
-            .field("extra_headers", extra_headers)
-            .field("next_id", next_id)
+            .field("url", &self.url)
             .finish_non_exhaustive()
     }
 }
 
 impl McpClient {
-    /// Opens a session with the server and completes the initialize handshake.
+    /// Connects and completes the `initialize` handshake.
     ///
-    /// The extra headers are sent on every request, for servers that need
-    /// more than the bearer token to route a call.
+    /// `extra_headers` are sent on every request beside the bearer, for
+    /// servers that need a project or tenant header.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorCode::AuthenticationRequired`] when the server rejects
-    /// the token, [`ErrorCode::AuthorizationScopeRequired`] when it forbids
-    /// the call, and [`ErrorCode::ConnectorUnavailable`] when it cannot be
-    /// reached or answers something other than an initialize result.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use ansi::host::McpClient;
-    ///
-    /// let project = ("x-goog-user-project".to_owned(), "my-project".to_owned());
-    /// let client = McpClient::connect("https://example.test/mcp", "token", &[project]);
-    /// assert!(client.is_ok());
-    /// ```
+    /// Returns [`McpError`] with `authentication_required` for a 401,
+    /// `authorization_scope_required` for a 403, `not_found` for a 404,
+    /// `rate_limited` for a 429, and `connector_unavailable` otherwise.
     pub fn connect(
         url: &str,
         bearer_token: &str,
         extra_headers: &[(String, String)],
     ) -> Result<McpClient, McpError> {
-        let config = ureq::config::Config::builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .timeout_resolve(Some(REQUEST_TIMEOUT))
-            .timeout_connect(Some(REQUEST_TIMEOUT))
-            .timeout_send_request(Some(REQUEST_TIMEOUT))
-            .timeout_send_body(Some(REQUEST_TIMEOUT))
-            .timeout_recv_response(Some(REQUEST_TIMEOUT))
-            .timeout_recv_body(Some(REQUEST_TIMEOUT))
-            .build();
-        let mut client = McpClient {
-            agent: ureq::Agent::new_with_config(config),
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|error| McpError::new(ErrorCode::ConnectorUnavailable, error.to_string()))?;
+        let mut headers = HashMap::new();
+        for (name, value) in extra_headers {
+            let name =
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
+                    McpError::new(
+                        ErrorCode::ConnectorUnavailable,
+                        format!("header {name} is not valid: {error}"),
+                    )
+                })?;
+            let value = reqwest::header::HeaderValue::from_str(value).map_err(|error| {
+                McpError::new(
+                    ErrorCode::ConnectorUnavailable,
+                    format!("the value of {name} is not valid: {error}"),
+                )
+            })?;
+            headers.insert(name, value);
+        }
+        let mut config = StreamableHttpClientTransportConfig::with_uri(url.to_owned())
+            .auth_header(bearer_token.to_owned())
+            .custom_headers(headers);
+        config.allow_stateless = true;
+        let http = reqwest::Client::builder()
+            .timeout(HTTP_TIMEOUT)
+            .build()
+            .map_err(|error| McpError::new(ErrorCode::ConnectorUnavailable, error.to_string()))?;
+        let entered = runtime.enter();
+        let transport = StreamableHttpClientTransport::with_client(http, config);
+        let mut info = ClientInfo::new(
+            ClientCapabilities::default(),
+            Implementation::new("ansi", env!("CARGO_PKG_VERSION")),
+        );
+        info.protocol_version = ProtocolVersion::V_2025_06_18;
+        let service = runtime
+            .block_on(info.serve(transport))
+            .map_err(|error| classify(&error))?;
+        drop(entered);
+        Ok(McpClient {
+            runtime,
+            service: Some(service),
             url: url.to_owned(),
-            bearer_token: bearer_token.to_owned(),
-            protocol_version: PROTOCOL_VERSION.to_owned(),
-            session_id: None,
-            extra_headers: extra_headers.to_vec(),
-            next_id: AtomicU64::new(1),
-        };
-        client.initialize()?;
-        Ok(client)
+        })
     }
 
-    /// Lists every tool the server offers, following pagination to the end.
+    fn service(&self) -> Result<&RunningService<RoleClient, ClientInfo>, McpError> {
+        self.service.as_ref().ok_or_else(|| {
+            McpError::new(ErrorCode::ConnectorUnavailable, "the connection was closed")
+        })
+    }
+
+    /// Lists every tool the server offers, following pagination.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorCode::ConnectorUnavailable`] when the server cannot be
-    /// reached, answers with a JSON-RPC error, or lists a tool without a
-    /// name, and the HTTP status classifications of [`McpClient::connect`].
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use ansi::host::McpClient;
-    ///
-    /// let client = McpClient::connect("https://example.test/mcp", "token", &[]).unwrap();
-    /// for name in client.list_tools().unwrap().names() {
-    ///     println!("{name}");
-    /// }
-    /// ```
+    /// Returns [`McpError`] as [`McpClient::connect`] does.
     pub fn list_tools(&self) -> Result<ToolCatalogue, McpError> {
+        let service = self.service()?;
+        let tools = self
+            .runtime
+            .block_on(service.peer().list_all_tools())
+            .map_err(|error| classify(&error))?;
         let mut catalogue = ToolCatalogue::default();
-        let mut cursor: Option<String> = None;
-        loop {
-            let params = match &cursor {
-                Some(cursor) => json!({"cursor": cursor}),
-                None => json!({}),
-            };
-            let result = self.request("tools/list", params)?;
-            let Some(tools) = result.get("tools").and_then(Value::as_array) else {
-                return Err(McpError::unavailable(
-                    "the server's tools/list result carries no tools array",
-                ));
-            };
-            for tool in tools {
-                let Some(name) = tool.get("name").and_then(Value::as_str) else {
-                    return Err(McpError::unavailable(
-                        "the server listed a tool without a name",
-                    ));
-                };
-                let description = tool
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let input_schema = tool.get("inputSchema").cloned().unwrap_or(json!({}));
-                catalogue.insert(
-                    name,
-                    ToolSpec {
-                        description,
-                        input_schema,
-                    },
-                );
-            }
-            match result.get("nextCursor").and_then(Value::as_str) {
-                Some(next) if !next.is_empty() => cursor = Some(next.to_owned()),
-                Some(_) | None => return Ok(catalogue),
-            }
+        for tool in tools {
+            let description = tool.description.as_deref().unwrap_or_default().to_owned();
+            let input_schema = Value::Object((*tool.input_schema).clone());
+            catalogue.insert(
+                tool.name.into_owned(),
+                ToolSpec {
+                    description,
+                    input_schema,
+                },
+            );
         }
+        Ok(catalogue)
     }
 
     /// Calls one tool and returns its structured result.
     ///
-    /// The result is `structuredContent` when the server provides it;
-    /// otherwise a single text item that parses as JSON is returned as that
-    /// JSON, and any other text content is returned as one string.
+    /// The structured content is returned when the server sends one. Else a
+    /// single text item that parses as JSON is that JSON, and any other text
+    /// items are joined into one JSON string.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorCode::InvalidArguments`] when the server rejects the
-    /// parameters, [`ErrorCode::ConnectorUnavailable`] when the tool reports
-    /// an error result or the server cannot be reached, and the HTTP status
-    /// classifications of [`McpClient::connect`].
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use ansi::host::McpClient;
-    /// use serde_json::json;
-    ///
-    /// let client = McpClient::connect("https://example.test/mcp", "token", &[]).unwrap();
-    /// let result = client.call_tool("search", &json!({"query": "invoices"})).unwrap();
-    /// println!("{result}");
-    /// ```
+    /// Returns [`McpError`] as [`McpClient::connect`] does, with
+    /// `invalid_arguments` for a JSON-RPC invalid-params error and
+    /// `connector_unavailable` carrying the text when the tool reports an
+    /// error result.
     pub fn call_tool(&self, name: &str, arguments: &Value) -> Result<Value, McpError> {
-        let params = json!({"name": name, "arguments": arguments});
-        let result = self.request("tools/call", params)?;
+        let service = self.service()?;
+        let mut params = CallToolRequestParams::new(name.to_owned());
+        params.arguments = arguments.as_object().cloned();
+        let result = self
+            .runtime
+            .block_on(service.peer().call_tool(params))
+            .map_err(|error| classify(&error))?;
         tool_result(result)
     }
+}
 
-    fn initialize(&mut self) -> Result<(), McpError> {
-        let params = json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": {"name": "ansi", "version": env!("CARGO_PKG_VERSION")},
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        let Some(service) = self.service.take() else {
+            return;
+        };
+        let _closed = self.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), service.cancel()).await
         });
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let message = json!({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": params});
-        let response = self.post(&message)?;
-        let session_id = response
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let result = read_result(response, id)?;
-        if let Some(version) = result.get("protocolVersion").and_then(Value::as_str) {
-            self.protocol_version = version.to_owned();
-        }
-        self.session_id = session_id;
-        let message = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-        let response = self.post(&message)?;
-        let status = response.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(status_error(status));
-        }
-        Ok(())
-    }
-
-    fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        let response = self.post(&message)?;
-        read_result(response, id)
-    }
-
-    fn post(&self, message: &Value) -> Result<ureq::http::Response<ureq::Body>, McpError> {
-        let mut request = self
-            .agent
-            .post(&self.url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream")
-            .header("Authorization", format!("Bearer {}", self.bearer_token))
-            .header("MCP-Protocol-Version", &self.protocol_version);
-        if let Some(session_id) = &self.session_id {
-            request = request.header("Mcp-Session-Id", session_id);
-        }
-        for (name, value) in &self.extra_headers {
-            request = request.header(name, value);
-        }
-        let body = message.to_string();
-        request
-            .send(body)
-            .map_err(|error| McpError::unavailable(format!("could not reach the server: {error}")))
     }
 }
 
-fn read_result(response: ureq::http::Response<ureq::Body>, id: u64) -> Result<Value, McpError> {
-    let status = response.status().as_u16();
-    if !(200..300).contains(&status) {
-        return Err(status_error(status));
-    }
-    let mime_type = response.body().mime_type().map(str::to_owned);
-    let body = response
-        .into_body()
-        .with_config()
-        .limit(RESPONSE_LIMIT)
-        .read_to_string()
-        .map_err(|error| McpError::unavailable(format!("could not read the response: {error}")))?;
-    let payloads = match mime_type.as_deref() {
-        Some("text/event-stream") => event_stream_payloads(&body),
-        Some(_) | None => vec![body],
-    };
-    let Some(message) = matching_response(&payloads, id)? else {
-        return Err(McpError::unavailable(format!(
-            "the server did not answer request {id}"
-        )));
-    };
-    if let Some(error) = message.get("error") {
-        return Err(rpc_error(error));
-    }
-    let Some(result) = message.get("result") else {
-        return Err(McpError::unavailable(format!(
-            "the server's answer to request {id} carries neither result nor error"
-        )));
-    };
-    Ok(result.clone())
-}
-
-/// Splits an SSE body into the `data` payloads of its events.
-///
-/// Comment, `event`, `id`, and `retry` lines are dropped; the `data` lines
-/// of one event are joined with newlines, as the SSE specification requires.
-fn event_stream_payloads(body: &str) -> Vec<String> {
-    let mut payloads = Vec::new();
-    let mut data: Vec<&str> = Vec::new();
-    for line in body.lines() {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
-            if !data.is_empty() {
-                payloads.push(data.join("\n"));
-                data.clear();
-            }
-            continue;
-        }
-        let Some(value) = line.strip_prefix("data:") else {
-            continue;
-        };
-        data.push(value.strip_prefix(' ').unwrap_or(value));
-    }
-    if !data.is_empty() {
-        payloads.push(data.join("\n"));
-    }
-    payloads
-}
-
-/// Finds the JSON-RPC response to request `id` among the payloads, skipping
-/// notifications and responses to other requests.
-fn matching_response(payloads: &[String], id: u64) -> Result<Option<Value>, McpError> {
-    let expected = Value::from(id);
-    for payload in payloads {
-        let message: Value = serde_json::from_str(payload).map_err(|error| {
-            McpError::unavailable(format!("the server sent malformed JSON: {error}"))
-        })?;
-        let candidates = match message {
-            Value::Array(messages) => messages,
-            Value::Object(_) => vec![message],
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => Vec::new(),
-        };
-        for candidate in candidates {
-            if candidate.get("id") == Some(&expected) {
-                return Ok(Some(candidate));
-            }
-        }
-    }
-    Ok(None)
-}
-
-fn rpc_error(error: &Value) -> McpError {
-    let message = error
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("no error message")
-        .to_owned();
-    let code = match error.get("code").and_then(Value::as_i64) {
-        Some(JSON_RPC_INVALID_PARAMS) => ErrorCode::InvalidArguments,
-        Some(_) | None => ErrorCode::ConnectorUnavailable,
-    };
-    McpError::new(code, message)
-}
-
-pub(crate) fn status_error(status: u16) -> McpError {
-    match status {
-        401 => McpError::new(
-            ErrorCode::AuthenticationRequired,
-            "the server rejected the credential (HTTP 401)",
-        ),
-        403 => McpError::new(
-            ErrorCode::AuthorizationScopeRequired,
-            "the server forbade the call (HTTP 403)",
-        ),
-        404 => McpError::new(
-            ErrorCode::NotFound,
-            "the server has no such resource (HTTP 404)",
-        ),
-        429 => McpError::new(
-            ErrorCode::RateLimited,
-            "the server is rate limiting calls (HTTP 429)",
-        ),
-        status => McpError::unavailable(format!("the server answered HTTP {status}")),
-    }
-}
-
-/// Reduces a `tools/call` result to one JSON value.
-fn tool_result(result: Value) -> Result<Value, McpError> {
+fn tool_result(result: CallToolResult) -> Result<Value, McpError> {
+    let CallToolResult {
+        content,
+        structured_content,
+        is_error,
+        ..
+    } = result;
     let mut texts = Vec::new();
-    if let Some(items) = result.get("content").and_then(Value::as_array) {
-        for item in items {
-            if item.get("type").and_then(Value::as_str) != Some("text") {
-                continue;
-            }
-            let Some(text) = item.get("text").and_then(Value::as_str) else {
-                continue;
-            };
-            texts.push(text);
+    for block in &content {
+        if let Some(text) = block.as_text() {
+            texts.push(text.text.clone());
         }
     }
-    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+    if is_error == Some(true) {
         let message = if texts.is_empty() {
             "the tool reported an error".to_owned()
         } else {
             texts.join("\n")
         };
-        return Err(McpError::unavailable(message));
+        return Err(McpError::new(ErrorCode::ConnectorUnavailable, message));
     }
-    if let Some(structured) = result.get("structuredContent") {
-        return Ok(structured.clone());
+    if let Some(structured) = structured_content {
+        return Ok(structured);
     }
-    if let [text] = texts.as_slice()
-        && let Ok(parsed) = serde_json::from_str::<Value>(text)
+    if let [only] = texts.as_slice()
+        && let Ok(parsed) = serde_json::from_str::<Value>(only)
     {
         return Ok(parsed);
     }
+    let _blocks: Vec<ContentBlock> = content;
     Ok(Value::String(texts.join("\n")))
+}
+
+/// Maps an rmcp failure onto a plugin error code by walking its causes.
+fn classify(error: &(dyn std::error::Error + 'static)) -> McpError {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(cause) = current {
+        if let Some(data) = cause.downcast_ref::<ErrorData>() {
+            return rpc_error(data);
+        }
+        if let Some(service) = cause.downcast_ref::<ServiceError>()
+            && let ServiceError::McpError(data) = service
+        {
+            return rpc_error(data);
+        }
+        if let Some(transport) = cause.downcast_ref::<StreamableHttpError<reqwest::Error>>() {
+            match transport {
+                StreamableHttpError::AuthRequired(_) => {
+                    return McpError::new(
+                        ErrorCode::AuthenticationRequired,
+                        "the server requires authentication",
+                    );
+                }
+                StreamableHttpError::InsufficientScope(_) => {
+                    return McpError::new(
+                        ErrorCode::AuthorizationScopeRequired,
+                        "the connected account lacks a scope this needs",
+                    );
+                }
+                StreamableHttpError::SessionExpired => {
+                    return McpError::new(
+                        ErrorCode::ConnectorUnavailable,
+                        "the server session expired",
+                    );
+                }
+                StreamableHttpError::Client(inner) => return reqwest_error(inner),
+                _ => {}
+            }
+        }
+        if let Some(inner) = cause.downcast_ref::<reqwest::Error>() {
+            return reqwest_error(inner);
+        }
+        current = cause.source();
+    }
+    let text = error.to_string();
+    if let Some(status) = status_in_text(&text) {
+        return status_error(status);
+    }
+    McpError::new(ErrorCode::ConnectorUnavailable, text)
+}
+
+fn reqwest_error(error: &reqwest::Error) -> McpError {
+    if let Some(status) = error.status() {
+        return status_error(status.as_u16());
+    }
+    if error.is_timeout() {
+        return McpError::new(
+            ErrorCode::ConnectorUnavailable,
+            "the server did not answer in time",
+        );
+    }
+    McpError::new(
+        ErrorCode::ConnectorUnavailable,
+        format!("the request failed: {error}"),
+    )
+}
+
+fn rpc_error(data: &ErrorData) -> McpError {
+    let code = if data.code.0 == -32602 {
+        ErrorCode::InvalidArguments
+    } else {
+        ErrorCode::ConnectorUnavailable
+    };
+    McpError::new(code, data.message.to_string())
+}
+
+/// Reads an HTTP status out of an error's text, for causes that carry one
+/// only in their message, such as "HTTP 401 Unauthorized".
+fn status_in_text(text: &str) -> Option<u16> {
+    let mut rest = text;
+    while let Some(index) = rest.find("HTTP ") {
+        let after = &rest[index + 5..];
+        let digits: String = after
+            .chars()
+            .take_while(|character| character.is_ascii_digit())
+            .collect();
+        if digits.len() == 3
+            && let Ok(status) = digits.parse::<u16>()
+        {
+            return Some(status);
+        }
+        rest = after;
+    }
+    None
+}
+
+/// Maps an HTTP status onto a plugin error.
+pub(crate) fn status_error(status: u16) -> McpError {
+    match status {
+        401 => McpError::new(
+            ErrorCode::AuthenticationRequired,
+            "the server requires authentication",
+        ),
+        403 => McpError::new(
+            ErrorCode::AuthorizationScopeRequired,
+            "the connected account lacks a scope this needs",
+        ),
+        404 => McpError::new(ErrorCode::NotFound, "the server has no such resource"),
+        429 => McpError::new(
+            ErrorCode::RateLimited,
+            "the server is rate limiting; retry later",
+        ),
+        other => McpError::new(
+            ErrorCode::ConnectorUnavailable,
+            format!("the server returned HTTP {other}"),
+        ),
+    }
 }

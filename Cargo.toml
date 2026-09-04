@@ -43,8 +43,11 @@ crossterm = { version = "0.29", optional = true }
 fs2 = "0.4"
 nix = { version = "0.30", features = ["fs", "poll", "process", "signal", "socket", "term"] }
 nu-ansi-term = { version = "0.50", optional = true }
+oauth2 = { version = "5", default-features = false }
 reedline = { version = "0.49", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 ring = "0.17"
+rmcp = { version = "3.2.0", default-features = false, features = ["auth", "client", "reqwest", "transport-streamable-http-client-reqwest"] }
 rusqlite.workspace = true
 rustix = { version = "0.38", features = ["fs", "process", "stdio"] }
 serde = { workspace = true, features = ["rc"] }
@@ -52,7 +55,7 @@ serde_json.workspace = true
 shell-words = "1"
 signal-hook = { version = "0.3", optional = true }
 tempfile.workspace = true
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 unicode-width = { version = "0.2", optional = true }
 uuid = { version = "1", features = ["v4"] }
