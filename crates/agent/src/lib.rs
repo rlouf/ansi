@@ -11,7 +11,7 @@ mod runner;
 mod tools;
 mod trace;
 
-pub use ansi_executor::{CommandOutput, CommandRunner, SystemCommandRunner};
+pub use ansi_executor::{CommandOutput, CommandRunner, ShellContext, SystemCommandRunner};
 pub use capability::{
     resolve_capabilities, ArgumentAdapter, Capability, CapabilityExecutor, CapabilityFuture,
     CapabilityId, CapabilityInvocation, DeliverySemantics, DraftRecorder, IdSource, Presentation,

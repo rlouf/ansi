@@ -6,9 +6,10 @@
 mod declarations;
 mod web;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use ansi_executor::{Executor, LocalExecutor, SystemCommandRunner};
+use ansi_executor::{Executor, LocalExecutor, ShellContext, SystemCommandRunner};
 use serde_json::{Map, Value};
 
 use crate::{AbortSignal, AgentError, CapabilityExecutor, CapabilityFuture, CapabilityInvocation};
@@ -133,7 +134,11 @@ where
             return tool_result(self.executor.ast_grep(params, &base_directory, abort));
         }
         if id == "zeta.bash" {
-            return tool_result(self.executor.bash(params, &base_directory, abort));
+            let context = ShellContext {
+                event_id: invocation.event_id.clone(),
+                environment: BTreeMap::new(),
+            };
+            return tool_result(self.executor.bash(params, &base_directory, &context, abort));
         }
         if id == "zeta.web_search" {
             let Some(web_search) = &self.web_search else {

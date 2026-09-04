@@ -519,6 +519,7 @@ impl<'a> AgentRunner<'a> {
                     params: canonical_params.clone(),
                     base_directory: invocation.base_directory.clone(),
                     effect_key: effect_key.clone(),
+                    event_id: Some(call_event_id.to_owned()),
                 };
                 let active_abort = RunAbort {
                     external: self.abort,

@@ -336,6 +336,8 @@ pub struct CapabilityInvocation {
     pub base_directory: Option<String>,
     /// Carries a retry-stable side-effect identity when needed.
     pub effect_key: Option<String>,
+    /// Identifies the journal event that recorded the call, when one did.
+    pub event_id: Option<String>,
 }
 
 /// Executes validated capabilities without choosing a host or plugin system.

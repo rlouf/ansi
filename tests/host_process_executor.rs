@@ -49,6 +49,7 @@ fn effectful_invocation(input: Value) -> CapabilityInvocation {
         params: object(input),
         base_directory: Some("/workspace/project".to_owned()),
         effect_key: Some("effect-vector".to_owned()),
+        event_id: None,
     }
 }
 
@@ -58,6 +59,7 @@ fn read_only_invocation(input: Value) -> CapabilityInvocation {
         params: object(input),
         base_directory: Some("/workspace/project".to_owned()),
         effect_key: None,
+        event_id: None,
     }
 }
 

@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use super::{bounded_output, error_result, object, string_param, CommandOutput, CommandRunner};
-use crate::{AbortSignal, ExecutionError};
+use crate::{AbortSignal, ExecutionError, ShellContext};
 
 const DEFAULT_TIMEOUT_SECONDS: f64 = 120.0;
 const MAX_TIMEOUT_SECONDS: f64 = 600.0;
@@ -15,6 +15,7 @@ const MAX_OUTPUT_CHARS: usize = 12_000;
 pub(crate) fn bash<C: CommandRunner>(
     params: &Map<String, Value>,
     base_directory: &Path,
+    context: &ShellContext,
     commands: &mut C,
     abort: &dyn AbortSignal,
 ) -> Result<Map<String, Value>, ExecutionError> {
@@ -27,6 +28,7 @@ pub(crate) fn bash<C: CommandRunner>(
     let output = match commands.run_shell(
         command,
         base_directory,
+        context,
         Duration::from_secs_f64(timeout),
         abort,
     ) {

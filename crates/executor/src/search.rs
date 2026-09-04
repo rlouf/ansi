@@ -12,7 +12,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 
 use serde_json::{json, Map, Value};
 
-use crate::{AbortSignal, ExecutionError};
+use crate::{AbortSignal, ExecutionError, ShellContext};
 
 use super::{
     content_hash, error_result, integer_param, object, resolve_path, short_tag, string_param,
@@ -97,6 +97,7 @@ pub trait CommandRunner {
     /// let output = runner.run_shell(
     ///     "printf ok",
     ///     Path::new("."),
+    ///     &ansi_executor::ShellContext::default(),
     ///     Duration::from_secs(1),
     ///     &Active,
     /// )?;
@@ -112,6 +113,7 @@ pub trait CommandRunner {
         &mut self,
         command: &str,
         base_directory: &Path,
+        context: &ShellContext,
         timeout: Duration,
         abort: &dyn AbortSignal,
     ) -> io::Result<CommandOutput>;
@@ -144,21 +146,26 @@ impl CommandRunner for SystemCommandRunner {
         &mut self,
         command: &str,
         base_directory: &Path,
+        context: &ShellContext,
         timeout: Duration,
         abort: &dyn AbortSignal,
     ) -> io::Result<CommandOutput> {
-        run_shell_command(command, base_directory, timeout, abort)
+        run_shell_command(command, base_directory, context, timeout, abort)
     }
 }
 
 fn run_shell_command(
     source: &str,
     base_directory: &Path,
+    context: &ShellContext,
     timeout: Duration,
     abort: &dyn AbortSignal,
 ) -> io::Result<CommandOutput> {
     let mut command = Command::new("/bin/sh");
     command.arg("-c").arg(source).current_dir(base_directory);
+    for (key, value) in &context.environment {
+        command.env(key, value);
+    }
     run_command(command, Some(timeout), abort)
 }
 
