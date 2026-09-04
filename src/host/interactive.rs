@@ -13,10 +13,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::host::plugins::{BrokerConfig, McpBackend, NoTokens, PluginBroker, PluginJournal};
 use ansi_agent::{Observation, PromptEnvironment, PromptInput, ToolProfile, build_prompt};
 use ansi_dispatch::{Attempt, AttemptStatus, QueueItem, QueueItemId, QueueItemStatus, SessionId};
 use ansi_journal::{DraftEvent, Event};
@@ -94,6 +95,8 @@ pub struct InteractiveHost {
     skills: SkillCatalog,
     pending_notices: Vec<String>,
     guard: Option<tempfile::TempDir>,
+    plugins: Option<PluginBroker>,
+    plugin_facts: PluginFacts,
 }
 
 impl InteractiveHost {
@@ -195,6 +198,8 @@ impl InteractiveHost {
             skills,
             pending_notices: Vec::new(),
             guard: None,
+            plugins: None,
+            plugin_facts: mpsc::channel().1,
         };
         match session {
             Some(selector) => {
@@ -205,6 +210,9 @@ impl InteractiveHost {
             }
             None => host.session = fresh_session_id(),
         }
+        let (plugins, plugin_facts) = start_plugin_broker(&host.session)?;
+        host.plugins = plugins;
+        host.plugin_facts = plugin_facts;
         Ok(host)
     }
 
@@ -527,6 +535,18 @@ impl InteractiveHost {
             .map_err(|error| session_error(error.to_string()))
     }
 
+    /// Appends the plugin calls a person's shell made, once it has returned.
+    ///
+    /// The broker journals from its own thread through a channel; the facts
+    /// reach the journal here, on the session's thread, in order.
+    fn append_plugin_facts(&self) -> Result<(), InterpreterError> {
+        while let Ok((event_id, draft)) = self.plugin_facts.try_recv() {
+            let event = Event::from_draft(&event_id, now_ms()?, draft);
+            self.append_event(event)?;
+        }
+        Ok(())
+    }
+
     /// Returns this session's turns: its queue items in the order they were queued.
     fn turns(&self, session: &str) -> Result<Vec<QueueItem>, InterpreterError> {
         let session = session.to_owned();
@@ -822,7 +842,19 @@ impl InteractiveHost {
     ) -> Result<InterpreterOutcome, InterpreterError> {
         match input {
             ShellInput::Inherited(invocation) => {
-                let status = self.host.run_shell(&invocation, &self.workspace)?;
+                let lease = self.plugins.as_ref().map(|broker| broker.lease(None));
+                let environment = lease
+                    .as_ref()
+                    .map(|lease| lease.environment.clone())
+                    .unwrap_or_default();
+                let status = self
+                    .host
+                    .run_shell(&invocation, &self.workspace, &environment);
+                if let (Some(broker), Some(lease)) = (&self.plugins, &lease) {
+                    broker.release(&lease.token);
+                }
+                self.append_plugin_facts()?;
+                let status = status?;
                 let process = match &invocation {
                     UserShellInvocation::Interactive => "shell".to_owned(),
                     UserShellInvocation::Command(command) => command.clone(),
@@ -833,7 +865,16 @@ impl InteractiveHost {
             }
             ShellInput::Captured(command) => {
                 emit(InterpreterEvent::ShellCommand(command.clone()));
-                let finished = run_captured(&command, &self.workspace);
+                let lease = self.plugins.as_ref().map(|broker| broker.lease(None));
+                let environment = lease
+                    .as_ref()
+                    .map(|lease| lease.environment.clone())
+                    .unwrap_or_default();
+                let finished = run_captured(&command, &self.workspace, &environment);
+                if let (Some(broker), Some(lease)) = (&self.plugins, &lease) {
+                    broker.release(&lease.token);
+                }
+                self.append_plugin_facts()?;
                 emit(InterpreterEvent::CommandResult(compact_command_result(
                     &finished,
                 )));
@@ -1455,12 +1496,17 @@ fn progress_events(observation: Observation) -> Vec<InterpreterEvent> {
 }
 
 /// Runs a captured shell command for the person, not the model.
-fn run_captured(command: &str, workspace: &Path) -> CommandFinished {
+fn run_captured(
+    command: &str,
+    workspace: &Path,
+    environment: &BTreeMap<String, String>,
+) -> CommandFinished {
     let started = Instant::now();
     let output = Command::new("sh")
         .arg("-c")
         .arg(command)
         .current_dir(workspace)
+        .envs(environment)
         .output();
     let duration_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match output {
@@ -1551,6 +1597,73 @@ where
 
 fn session_error(message: impl Into<String>) -> InterpreterError {
     SessionError::io(message).into()
+}
+
+/// The facts a person's shell produced, waiting for the session's thread.
+type PluginFacts = mpsc::Receiver<(String, DraftEvent)>;
+
+/// Hands the broker's facts to the session's thread.
+struct ChannelJournal {
+    sender: Mutex<mpsc::Sender<(String, DraftEvent)>>,
+}
+
+impl PluginJournal for ChannelJournal {
+    fn record(&self, event_id: &str, draft: &DraftEvent) -> Result<(), String> {
+        let sender = self
+            .sender
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sender
+            .send((event_id.to_owned(), draft.clone()))
+            .map_err(|_error| "the session is gone".to_owned())
+    }
+}
+
+/// Starts the broker that serves a person's `!` and `!!` commands.
+///
+/// A person may run every installed plugin; their command is its own
+/// approval. Without installed plugins there is no broker and the shell's
+/// environment is untouched.
+fn start_plugin_broker(
+    session: &str,
+) -> Result<(Option<PluginBroker>, PluginFacts), InterpreterError> {
+    let (sender, receiver) = mpsc::channel();
+    let Some(plugins_dir) = crate::host::plugins::plugins_dir() else {
+        return Ok((None, receiver));
+    };
+    let plugins = crate::host::plugins::installed_plugins(&plugins_dir)
+        .map_err(|error| session_error(format!("plugin store: {error}")))?;
+    if plugins.is_empty() {
+        return Ok((None, receiver));
+    }
+    let mut grants = BTreeMap::new();
+    for plugin in &plugins {
+        grants.insert(
+            plugin.manifest.name.as_str().to_owned(),
+            ansi_plugin::Grants::new([
+                ansi_plugin::Permission::Read,
+                ansi_plugin::Permission::Write,
+            ]),
+        );
+    }
+    let shim_executable =
+        std::env::current_exe().map_err(|error| session_error(format!("plugin shim: {error}")))?;
+    let broker = PluginBroker::start(BrokerConfig {
+        session_id: session.to_owned(),
+        source: ansi_plugin::Source::Human,
+        source_label: "user".to_owned(),
+        grants,
+        plugins,
+        backend: Arc::new(McpBackend::default()),
+        tokens: Arc::new(NoTokens),
+        journal: Arc::new(ChannelJournal {
+            sender: Mutex::new(sender),
+        }),
+        runtime_dir: crate::host::runtime_services::runtime_dir(),
+        shim_executable,
+    })
+    .map_err(|error| session_error(format!("plugin broker: {error}")))?;
+    Ok((Some(broker), receiver))
 }
 
 #[cfg(test)]
