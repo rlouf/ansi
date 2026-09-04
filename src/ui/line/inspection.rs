@@ -168,12 +168,8 @@ fn render_skills(skills: &SkillInspection) -> String {
             skill.path.display()
         ));
     }
-    rendered.push_str("Active skills:\n");
-    if skills.active.is_empty() {
-        rendered.push_str("  (none)\n");
-    }
-    for name in &skills.active {
-        rendered.push_str(&format!("  {name}\n"));
+    if !skills.available.is_empty() {
+        rendered.push_str("Read a skill's file with the read tool to use it.\n");
     }
     if !skills.diagnostics.is_empty() {
         rendered.push_str("Diagnostics:\n");

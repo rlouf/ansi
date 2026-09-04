@@ -437,7 +437,10 @@ impl AgentExecutor {
             objective,
             timeline,
             context,
-            system_prompt: Some(task.agent.instructions.clone()),
+            system_prompt: Some(crate::host::instructions_with_skills(
+                &task.agent,
+                &task.project_root,
+            )),
             allowed_capabilities,
             tool_profile: model.tool_profile,
             max_model_calls: task

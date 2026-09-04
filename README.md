@@ -99,8 +99,12 @@ Refresh MAP.md so it describes every top-level directory.
 `ansi --agent map` opens a session as that agent, with its instructions and
 its tool selection. `--instructions FILE` replaces the built-in agent's
 instructions for one run. Skills are `skills/<name>/SKILL.md` files in the
-workspace or under `~/.ansi/skills`; `/skills` lists them and the built-in
-agent is told where they are.
+workspace or under `~/.ansi/skills`; `/skills` lists them, with a note for any
+that do not parse or are shadowed. Every agent is told where its skills are
+and reads the ones it needs: the built-in agent sees all of them, and a
+declared agent sees the ones its `skills:` list names, or all of them when
+the list is absent. A name that matches no skill is an error when the
+workspace loads.
 
 ### One-shot tasks and pipelines
 

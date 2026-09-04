@@ -55,8 +55,6 @@ pub struct SkillSummary {
 pub struct SkillInspection {
     /// Stores every discovered skill in catalog order.
     pub available: Vec<SkillSummary>,
-    /// Stores the names of the skills active in the session, in activation order.
-    pub active: Vec<String>,
     /// Stores catalog diagnostics such as shadowed or invalid skills.
     pub diagnostics: Vec<String>,
 }

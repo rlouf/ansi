@@ -901,6 +901,136 @@ fn an_attached_turn_reports_its_thinking_and_running_phases() {
     fixture.requests();
 }
 
+fn write_skill(workspace: &Path, directory: &str, source: &str) {
+    let skill = workspace.join("skills").join(directory);
+    fs::create_dir_all(&skill).expect("skill directory");
+    fs::write(skill.join("SKILL.md"), source).expect("skill file");
+}
+
+fn write_agent(workspace: &Path, slug: &str, source: &str) {
+    let agents = workspace.join("agents");
+    fs::create_dir_all(&agents).expect("agents directory");
+    fs::write(agents.join(format!("{slug}.md")), source).expect("agent file");
+}
+
+fn system_prompt(request: &Value) -> String {
+    request["messages"][0]["content"]
+        .as_str()
+        .expect("the first message is the system prompt")
+        .to_owned()
+}
+
+#[test]
+fn skills_are_listed_with_their_diagnostics_and_offered_to_the_model() {
+    let fixture = Fixture::new(vec![answer_stream(&["Tidy."])]);
+    let workspace = fixture.workspace();
+    write_skill(
+        &workspace,
+        "tidy",
+        "---\nname: tidy\ndescription: Keeps things tidy.\n---\nSort, then sweep.\n",
+    );
+    write_skill(
+        &workspace,
+        "broken",
+        "---\nname: broken\n---\nNo description.\n",
+    );
+    write_skill(
+        &workspace,
+        "tidy-again",
+        "---\nname: tidy\ndescription: A second tidy.\n---\nShadowed.\n",
+    );
+    let mut host = fixture.open(None);
+
+    let events = submit(
+        &mut host,
+        InterpreterRequest::Command(InterpreterCommand::Skills),
+    );
+    let [InterpreterEvent::Inspection(InterpreterInspection::Skills(skills))] = events.as_slice()
+    else {
+        panic!("skills must be an inspection: {events:?}");
+    };
+    assert_eq!(skills.available.len(), 1);
+    assert_eq!(skills.available[0].name, "tidy");
+    assert_eq!(skills.diagnostics.len(), 2, "{:?}", skills.diagnostics);
+    assert!(skills.diagnostics[0].contains("broken/SKILL.md"));
+    assert!(skills.diagnostics[1].contains("shadowed by"));
+    assert_eq!(host.skill_names(), ["tidy"]);
+
+    text(&mut host, "tidy up");
+    host.shutdown().expect("clean shutdown");
+    let requests = fixture.requests();
+    let prompt = system_prompt(&requests[0]);
+    assert!(prompt.contains("- tidy: Keeps things tidy. ("), "{prompt}");
+    assert!(prompt.contains("skills/tidy/SKILL.md"), "{prompt}");
+    assert!(!prompt.contains("A second tidy"), "{prompt}");
+}
+
+#[test]
+fn declared_agents_see_the_skills_they_declare() {
+    let fixture = Fixture::new(vec![
+        answer_stream(&["Mapped."]),
+        answer_stream(&["Plain."]),
+    ]);
+    let workspace = fixture.workspace();
+    write_skill(
+        &workspace,
+        "tidy",
+        "---\nname: tidy\ndescription: Keeps things tidy.\n---\nSort, then sweep.\n",
+    );
+    write_agent(
+        &workspace,
+        "map",
+        "---\nname: Map\ndescription: Maps.\ntools: [read]\nskills: [tidy]\n---\nDraw maps.\n",
+    );
+    write_agent(
+        &workspace,
+        "plain",
+        "---\nname: Plain\ndescription: Plain.\ntools: [read]\nskills: []\n---\nDo plain things.\n",
+    );
+    for slug in ["map", "plain"] {
+        let mut host = InteractiveHost::open(InteractiveConfig {
+            workspace: workspace.clone(),
+            database: fixture.database(),
+            agent: InteractiveAgent::Declared(slug.to_owned()),
+            session: None,
+            name: None,
+            step_budget: StepBudget::Unlimited,
+        })
+        .expect("the declared agent opens");
+        text(&mut host, "go");
+        host.shutdown().expect("clean shutdown");
+    }
+    let requests = fixture.requests();
+    assert!(system_prompt(&requests[0]).contains("- tidy: Keeps things tidy."));
+    let plain = system_prompt(&requests[1]);
+    assert!(plain.starts_with("Do plain things."), "{plain}");
+    assert!(!plain.contains("Skills available"), "{plain}");
+}
+
+#[test]
+fn a_declared_agent_naming_an_unknown_skill_is_refused() {
+    let fixture = Fixture::new(Vec::new());
+    let workspace = fixture.workspace();
+    write_agent(
+        &workspace,
+        "map",
+        "---\nname: Map\ndescription: Maps.\ntools: [read]\nskills: [nope]\n---\nDraw maps.\n",
+    );
+    let error = InteractiveHost::open(InteractiveConfig {
+        workspace,
+        database: fixture.database(),
+        agent: InteractiveAgent::Declared("map".to_owned()),
+        session: None,
+        name: None,
+        step_budget: StepBudget::Unlimited,
+    })
+    .err()
+    .expect("an unknown skill is refused")
+    .to_string();
+    assert!(error.contains("nope"), "{error}");
+    fixture.requests();
+}
+
 #[test]
 fn the_host_names_its_model_without_touching_the_provider() {
     let fixture = Fixture::new(Vec::new());

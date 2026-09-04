@@ -21,7 +21,7 @@ use ansi_ipc::{
 use ansi_journal::{DraftEvent, EventFilter};
 use serde_json::{Map, Value, json};
 
-use crate::host::interactive::{INTERACTIVE_AGENT, built_in_agent, discover_skills};
+use crate::host::interactive::{INTERACTIVE_AGENT, built_in_agent};
 use crate::host::runtime_services::RuntimePaths;
 use crate::host::{
     LocalSocketConfig, LocalSocketError, LocalSocketServer, NotificationHandle, ProjectRevision,
@@ -523,8 +523,7 @@ fn served_revision(workspace: &Path) -> Result<ProjectRevision, RuntimeError> {
         Default::default()
     };
     if !agents.contains_key(INTERACTIVE_AGENT) {
-        let skills = discover_skills(workspace);
-        let agent = built_in_agent(None, &skills, StepBudget::Unlimited)
+        let agent = built_in_agent(None, StepBudget::Unlimited)
             .map_err(|error| RuntimeError::new(error.to_string()))?;
         agents.insert(agent.slug.clone(), agent);
     }

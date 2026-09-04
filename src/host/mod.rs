@@ -38,8 +38,8 @@ mod timeline;
 pub use backend::{Backend, BackendError, ProgressSource, SubmittedTurn, TurnProgress};
 pub use codex_auth::{CodexAuthError, CredentialStore, codex_credentials};
 pub use interactive::{
-    INTERACTIVE_AGENT, InteractiveAgent, InteractiveConfig, InteractiveHost, session_name_event,
-    validate_session_name,
+    INTERACTIVE_AGENT, InteractiveAgent, InteractiveConfig, InteractiveHost,
+    instructions_with_skills, session_name_event, validate_session_name,
 };
 pub use process_executor::{ProcessExecutor, ProcessExecutorConfig, ProcessLaunch};
 pub use project_revision::{

@@ -91,7 +91,7 @@ pub struct InteractiveHost {
     pending_name: Option<String>,
     cancellation: Arc<AtomicBool>,
     host: Box<dyn InterpreterHost>,
-    skills: Vec<SkillSummary>,
+    skills: SkillCatalog,
     pending_notices: Vec<String>,
     guard: Option<tempfile::TempDir>,
 }
@@ -145,7 +145,7 @@ impl InteractiveHost {
         let skills = discover_skills(&workspace);
         let (revision, agent) = match agent {
             InteractiveAgent::BuiltIn { instructions } => {
-                let spec = built_in_agent(instructions.as_deref(), &skills, step_budget)?;
+                let spec = built_in_agent(instructions.as_deref(), step_budget)?;
                 let mut agents = BTreeMap::new();
                 agents.insert(spec.slug.clone(), spec.clone());
                 let revision = ProjectRevision::from_agents(&workspace, agents)
@@ -644,7 +644,7 @@ impl InteractiveHost {
         }
         let input = PromptInput {
             timeline,
-            system: Some(self.agent.instructions.clone()),
+            system: Some(instructions_with_skills(&self.agent, &self.workspace)),
             tools,
             ..PromptInput::default()
         };
@@ -1029,9 +1029,8 @@ impl SessionHost for InteractiveHost {
                 }
                 InterpreterCommand::Skills => {
                     let inspection = SkillInspection {
-                        available: self.skills.clone(),
-                        active: Vec::new(),
-                        diagnostics: Vec::new(),
+                        available: self.skills.skills.clone(),
+                        diagnostics: self.skills.diagnostics.clone(),
                     };
                     self.emit_inspection(
                         InterpreterInspection::Skills(Box::new(inspection)),
@@ -1077,7 +1076,7 @@ impl SessionHost for InteractiveHost {
 
     fn skill_names(&self) -> Vec<String> {
         let mut names = Vec::new();
-        for skill in &self.skills {
+        for skill in &self.skills.skills {
             names.push(skill.name.clone());
         }
         names
@@ -1146,30 +1145,17 @@ pub fn session_name_event(session: &str, name: Option<&str>, now_ms: i64) -> Eve
     )
 }
 
-/// Builds the built-in interactive agent, with the workspace's skills named
-/// in its instructions so the model can read the ones it needs.
+/// Builds the built-in interactive agent. Skills are not part of its
+/// instructions: every agent gets its skill catalog at invocation time, see
+/// [`instructions_with_skills`].
 pub(crate) fn built_in_agent(
     instructions: Option<&str>,
-    skills: &[SkillSummary],
     step_budget: StepBudget,
 ) -> Result<AgentSpec, InterpreterError> {
-    let mut body = instructions
+    let body = instructions
         .unwrap_or(DEFAULT_INSTRUCTIONS)
         .trim()
         .to_owned();
-    if !skills.is_empty() {
-        body.push_str(
-            "\n\nSkills available in this workspace; read a skill's file before using it:\n",
-        );
-        for skill in skills {
-            body.push_str(&format!(
-                "- {}: {} ({})\n",
-                skill.name,
-                skill.description,
-                skill.path.display()
-            ));
-        }
-    }
     let max_model_calls = match step_budget {
         StepBudget::Unlimited => usize::MAX,
         StepBudget::Limited(limit) => limit.get(),
@@ -1181,14 +1167,24 @@ pub(crate) fn built_in_agent(
         .map_err(|error| session_error(format!("cannot build the interactive agent: {error}")))
 }
 
+/// The skills a workspace offers, and what discovery had to skip.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SkillCatalog {
+    /// Every usable skill, project skills before global ones.
+    pub skills: Vec<SkillSummary>,
+    /// A `SKILL.md` that does not parse, or a name an earlier root already
+    /// took, one line each.
+    pub diagnostics: Vec<String>,
+}
+
 /// Discovers `skills/<name>/SKILL.md` in the workspace and under `~/.ansi`.
-pub(crate) fn discover_skills(workspace: &Path) -> Vec<SkillSummary> {
+pub(crate) fn discover_skills(workspace: &Path) -> SkillCatalog {
     let mut roots = vec![(workspace.join("skills"), "project")];
     if let Some(home) = std::env::var_os("HOME") {
         roots.push((PathBuf::from(home).join(".ansi").join("skills"), "global"));
     }
-    let mut skills = Vec::new();
-    let mut seen = BTreeMap::new();
+    let mut catalog = SkillCatalog::default();
+    let mut seen: BTreeMap<String, PathBuf> = BTreeMap::new();
     for (root, scope) in roots {
         let Ok(entries) = fs::read_dir(&root) else {
             continue;
@@ -1207,14 +1203,26 @@ pub(crate) fn discover_skills(workspace: &Path) -> Vec<SkillSummary> {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let Ok(skill) = parse_skill(&fallback, &source) else {
-                continue;
+            let skill = match parse_skill(&fallback, &source) {
+                Ok(skill) => skill,
+                Err(error) => {
+                    catalog
+                        .diagnostics
+                        .push(format!("{}: {error}", path.display()));
+                    continue;
+                }
             };
-            if seen.contains_key(&skill.name) {
+            if let Some(earlier) = seen.get(&skill.name) {
+                catalog.diagnostics.push(format!(
+                    "{}: skill {} is shadowed by {}",
+                    path.display(),
+                    skill.name,
+                    earlier.display()
+                ));
                 continue;
             }
-            seen.insert(skill.name.clone(), ());
-            skills.push(SkillSummary {
+            seen.insert(skill.name.clone(), path.clone());
+            catalog.skills.push(SkillSummary {
                 name: skill.name,
                 description: skill.description,
                 path,
@@ -1222,7 +1230,62 @@ pub(crate) fn discover_skills(workspace: &Path) -> Vec<SkillSummary> {
             });
         }
     }
-    skills
+    catalog
+}
+
+/// Returns the agent's instructions followed by the skills it may use, so
+/// the model knows what exists and where to read it. An agent without a
+/// `skills:` list sees every discovered skill; a list selects by name.
+#[must_use]
+pub fn instructions_with_skills(agent: &AgentSpec, workspace: &Path) -> String {
+    let catalog = discover_skills(workspace);
+    let selected: Vec<&SkillSummary> = catalog
+        .skills
+        .iter()
+        .filter(|skill| agent.skills_inherit || agent.skills.contains(&skill.name))
+        .collect();
+    let mut instructions = agent.instructions.trim().to_owned();
+    instructions.push_str(&skills_section(&selected));
+    instructions
+}
+
+fn skills_section(skills: &[&SkillSummary]) -> String {
+    let mut section = String::new();
+    if skills.is_empty() {
+        return section;
+    }
+    section
+        .push_str("\n\nSkills available in this workspace; read a skill's file before using it:\n");
+    for skill in skills {
+        section.push_str(&format!(
+            "- {}: {} ({})\n",
+            skill.name,
+            skill.description,
+            skill.path.display()
+        ));
+    }
+    section
+}
+
+/// Reports every declared skill the workspace does not offer, so an agent's
+/// author hears about a typo when the revision loads rather than never.
+pub(crate) fn unknown_skills(
+    workspace: &Path,
+    agents: &BTreeMap<String, AgentSpec>,
+) -> Vec<String> {
+    let catalog = discover_skills(workspace);
+    let mut unknown = Vec::new();
+    for agent in agents.values() {
+        for name in &agent.skills {
+            if !catalog.skills.iter().any(|skill| &skill.name == name) {
+                unknown.push(format!(
+                    "agent {} declares skill {name:?}, which is not under skills/ in the workspace or ~/.ansi/skills",
+                    agent.slug
+                ));
+            }
+        }
+    }
+    unknown
 }
 
 /// Follows a turn's phases so the REPL can show what it is waiting on and
@@ -1494,21 +1557,59 @@ fn session_error(message: impl Into<String>) -> InterpreterError {
 mod tests {
     use super::*;
 
-    #[test]
-    fn built_in_agent_lists_workspace_skills_in_its_instructions() {
-        let skills = vec![SkillSummary {
-            name: "release".to_owned(),
-            description: "Cuts a release.".to_owned(),
-            path: PathBuf::from("/w/skills/release/SKILL.md"),
-            scope: "project".to_owned(),
-        }];
+    fn workspace_with_skill() -> tempfile::TempDir {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let release = workspace.path().join("skills").join("release");
+        fs::create_dir_all(&release).expect("skill directory");
+        fs::write(
+            release.join("SKILL.md"),
+            "---\nname: release\ndescription: Cuts a release.\n---\nTag and push.\n",
+        )
+        .expect("skill file");
+        workspace
+    }
 
-        let agent = built_in_agent(Some("Be brief."), &skills, StepBudget::Unlimited)
-            .expect("agent parses");
+    #[test]
+    fn the_built_in_agent_sees_every_workspace_skill() {
+        let workspace = workspace_with_skill();
+        let agent = built_in_agent(Some("Be brief."), StepBudget::Unlimited).expect("agent parses");
 
         assert_eq!(agent.slug, INTERACTIVE_AGENT);
-        assert!(agent.instructions.starts_with("Be brief."));
-        assert!(agent.instructions.contains("release: Cuts a release."));
         assert!(agent.tools_inherit);
+        assert!(agent.skills_inherit);
+        let instructions = instructions_with_skills(&agent, workspace.path());
+        assert!(instructions.starts_with("Be brief."));
+        assert!(instructions.contains("release: Cuts a release."));
+    }
+
+    #[test]
+    fn a_declared_agent_sees_only_the_skills_it_names() {
+        let workspace = workspace_with_skill();
+        let listed = parse_agent(
+            "map",
+            b"---\nname: Map\ndescription: Maps.\nskills: [release]\n---\nDraw maps.\n",
+        )
+        .expect("agent parses");
+        let none = parse_agent(
+            "plain",
+            b"---\nname: Plain\ndescription: Plain.\nskills: []\n---\nDo plain things.\n",
+        )
+        .expect("agent parses");
+
+        assert!(instructions_with_skills(&listed, workspace.path()).contains("release:"));
+        assert_eq!(
+            instructions_with_skills(&none, workspace.path()),
+            "Do plain things."
+        );
+        let mut agents = BTreeMap::new();
+        let typo = parse_agent(
+            "typo",
+            b"---\nname: Typo\ndescription: Typo.\nskills: [relaese]\n---\nOops.\n",
+        )
+        .expect("agent parses");
+        agents.insert("typo".to_owned(), typo);
+        let unknown = unknown_skills(workspace.path(), &agents);
+        assert_eq!(unknown.len(), 1);
+        assert!(unknown[0].contains("relaese"), "{unknown:?}");
     }
 }

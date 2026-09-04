@@ -432,6 +432,10 @@ impl ProjectRevision {
                 project_root.display()
             ))
         })?;
+        let unknown = crate::host::interactive::unknown_skills(&project_root, &agents);
+        if !unknown.is_empty() {
+            return Err(ProjectError::new(unknown.join("; ")));
+        }
         let executor_profiles = load_executor_profiles(&project_root)?;
         let mut revision = Self {
             schema: ACTIVE_PROJECT_SCHEMA.to_owned(),
