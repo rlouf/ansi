@@ -13,7 +13,9 @@ use ansi_journal::EventFilter;
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
-use crate::host::{Project, ProjectRevisionStore, Projection};
+use crate::host::{
+    Project, ProjectRevisionStore, Projection, session_name_event, validate_session_name,
+};
 use crate::interpreter::InterpreterInspection;
 use crate::ui::line::render_inspection;
 
@@ -33,6 +35,17 @@ pub(super) enum SessionsCommand {
     List(ListArgs),
     #[command(about = "Replay one session's turns from the journal")]
     Show(ShowArgs),
+    #[command(about = "Name a session so it can be resumed by name")]
+    Rename(RenameArgs),
+}
+
+/// `ansi sessions rename`: give one session a name.
+#[derive(Debug, Args)]
+pub(super) struct RenameArgs {
+    #[arg(value_name = "SESSION", help = "Session id, name, or unique id prefix")]
+    pub(super) session: String,
+    #[arg(value_name = "NAME", help = "The new name")]
+    pub(super) name: String,
 }
 
 /// `ansi sessions list` output selection.
@@ -46,7 +59,7 @@ pub(super) struct ListArgs {
 #[derive(Debug, Args)]
 #[command(group = clap::ArgGroup::new("selection").args(["turn", "last"]))]
 pub(super) struct ShowArgs {
-    #[arg(value_name = "SESSION", help = "Session id or unique prefix")]
+    #[arg(value_name = "SESSION", help = "Session id, name, or unique id prefix")]
     pub(super) session: String,
     #[arg(
         long,
@@ -120,6 +133,7 @@ pub(super) fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8,
                 for session in &sessions {
                     values.push(json!({
                         "id": session.id,
+                        "name": session.name,
                         "agent": session.agent,
                         "turns": session.turns,
                         "preview": session.preview,
@@ -135,15 +149,44 @@ pub(super) fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8,
             let mut stdout = io::stdout().lock();
             for session in sessions {
                 let turns = if session.turns == 1 { "turn" } else { "turns" };
+                let label = match &session.name {
+                    Some(name) => format!("{name}  {}", session.id),
+                    None => session.id.clone(),
+                };
                 writeln!(
                     stdout,
-                    "{}  {}  {} {turns}  {}",
-                    session.id,
+                    "{label}  {}  {} {turns}  {}",
                     session.agent,
                     session.turns,
                     session.preview.lines().next().unwrap_or_default()
                 )?;
             }
+            Ok(0)
+        }
+        SessionsCommand::Rename(rename) => {
+            let sessions = workspace_sessions(&projection, &revisions, &workspace)?;
+            let session = resolve_session(&sessions, &rename.session)?;
+            let name = validate_session_name(&rename.name).map_err(session_backend_error)?;
+            let taken = sessions
+                .iter()
+                .any(|row| row.id != session && row.name.as_deref() == Some(name.as_str()));
+            if taken {
+                return Err(usage_error(format!(
+                    "session name {name} is already in use"
+                )));
+            }
+            let now_ms = i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(io_error)?
+                    .as_millis(),
+            )
+            .unwrap_or(i64::MAX);
+            let mut dispatch = dispatch;
+            dispatch
+                .append_trusted_event(session_name_event(&session, Some(&name), now_ms))
+                .map_err(session_backend_error)?;
+            println!("session {session} named {name}");
             Ok(0)
         }
         SessionsCommand::Show(show) => {
@@ -260,6 +303,7 @@ fn queue_item_value(item: &QueueItem, projection: &Projection<'_>) -> Result<Val
 #[derive(Clone, Debug)]
 struct SessionRow {
     id: String,
+    name: Option<String>,
     agent: String,
     turns: usize,
     preview: String,
@@ -272,6 +316,7 @@ fn workspace_sessions(
     workspace: &Path,
 ) -> Result<Vec<SessionRow>, CliError> {
     let mut rows = Vec::new();
+    let mut names = projection.session_names().map_err(session_backend_error)?;
     for (session, first) in projection.first_turns().map_err(session_backend_error)? {
         let Some(revision_id) = first.project_revision() else {
             continue;
@@ -281,6 +326,7 @@ fn workspace_sessions(
             continue;
         }
         rows.push(SessionRow {
+            name: names.remove(&session),
             id: session.clone(),
             agent: first.target_agent().to_owned(),
             turns: projection
@@ -300,15 +346,20 @@ fn workspace_sessions(
 
 fn resolve_session(sessions: &[SessionRow], selector: &str) -> Result<String, CliError> {
     let selector = selector.trim();
-    let mut matches = Vec::new();
+    let mut named = Vec::new();
+    let mut prefixed = Vec::new();
     for session in sessions {
         if session.id == selector {
             return Ok(session.id.clone());
         }
+        if session.name.as_deref() == Some(selector) {
+            named.push(session.id.clone());
+        }
         if session.id.starts_with(selector) {
-            matches.push(session.id.clone());
+            prefixed.push(session.id.clone());
         }
     }
+    let matches = if named.is_empty() { prefixed } else { named };
     match matches.as_slice() {
         [session] => Ok(session.clone()),
         [] => Err(usage_error(format!(

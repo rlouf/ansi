@@ -37,7 +37,10 @@ mod timeline;
 
 pub use backend::{Backend, BackendError, ProgressSource, SubmittedTurn, TurnProgress};
 pub use codex_auth::{CodexAuthError, CredentialStore, codex_credentials};
-pub use interactive::{INTERACTIVE_AGENT, InteractiveAgent, InteractiveConfig, InteractiveHost};
+pub use interactive::{
+    INTERACTIVE_AGENT, InteractiveAgent, InteractiveConfig, InteractiveHost, session_name_event,
+    validate_session_name,
+};
 pub use process_executor::{ProcessExecutor, ProcessExecutorConfig, ProcessLaunch};
 pub use project_revision::{
     ActiveAgent, ActiveProjectStatus, ExecutorProfile, ExecutorReuse, Project, ProjectError,

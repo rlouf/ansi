@@ -254,9 +254,13 @@ indexes them but creates no work item for them.
 
 ### Session facts, owned by ansi
 
+The source is `user` when the REPL runs the runtime itself and the attached
+peer's identity when it publishes the fact over ipc-v0.
+
 | type | source | payload | meaning |
 |---|---|---|---|
 | `ansi.session.forked` | `user` | `parent_session`, `parent_cursor`, `turn` | the first event of a forked session; `caused_by` names the parent turn's event, and the fork's timeline is the parent's timeline up to `parent_cursor` followed by its own events |
+| `ansi.session.named` | `user` | `name` (string, or null to clear) | names a session for people; the latest fact on the session wins, names resolve after exact ids and before id prefixes, and naming is not activity for recency |
 | `ansi.shell.captured` | `user` | `command`, `status`, `content`, `_timeline_type: "user_message"` | a shell command the person ran in the REPL and showed to the model; it enters the timeline as a user message and consumes no turn |
 
 ### Turn and run lifecycle, owned by dispatch

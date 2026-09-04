@@ -16,6 +16,8 @@ const USER_MESSAGE_EVENT: &str = "session.message.requested";
 pub(crate) const FORK_EVENT: &str = "ansi.session.forked";
 /// Records a shell command the person ran and showed to the model.
 pub(crate) const SHELL_EVENT: &str = "ansi.shell.captured";
+/// The fact that names a session, or clears its name with a null payload.
+pub(crate) const NAME_EVENT: &str = "ansi.session.named";
 const AGENT_EVENT_PREFIX: &str = "zeta.";
 const ANSI_EVENT_PREFIX: &str = "ansi.";
 const RUNTIME_EVENT_PREFIX: &str = "runtime.";

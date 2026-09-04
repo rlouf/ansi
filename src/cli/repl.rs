@@ -83,7 +83,15 @@ pub(super) struct PersistenceArgs {
     pub(super) continue_session: bool,
     #[arg(
         long,
-        conflicts_with_all = ["session_store", "resume", "continue_session"],
+        value_name = "NAME",
+        conflicts_with_all = ["ephemeral", "resume", "continue_session"],
+        help_heading = "Sessions",
+        help = "Name the new session so it can be resumed by name"
+    )]
+    pub(super) name: Option<String>,
+    #[arg(
+        long,
+        conflicts_with_all = ["session_store", "resume", "continue_session", "name"],
         help_heading = "Sessions",
         help = "Keep this run's sessions in a temporary database that is discarded on exit"
     )]
@@ -130,6 +138,7 @@ struct SessionLaunch {
     ephemeral: Option<tempfile::TempDir>,
     agent: InteractiveAgent,
     session: SessionRequest,
+    name: Option<String>,
     step_budget: StepBudget,
     jsonl: bool,
     runtime: RuntimeChoice,
@@ -193,6 +202,7 @@ fn resolve_launch(args: CliSessionArgs, shared: SharedArgs) -> Result<SessionLau
     }
     let prompt = one_shot_prompt(prompt)?;
     let session = persistence.request();
+    let name = persistence.name.clone();
     let runtime = match (persistence.local, persistence.attach.clone()) {
         (true, _attach) => RuntimeChoice::Local,
         (false, Some(socket)) => RuntimeChoice::Attach(socket),
@@ -232,6 +242,7 @@ fn resolve_launch(args: CliSessionArgs, shared: SharedArgs) -> Result<SessionLau
         ephemeral,
         agent,
         session,
+        name,
         step_budget,
         jsonl,
         runtime,
@@ -247,6 +258,7 @@ fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, String), CliErro
         ephemeral,
         agent,
         session,
+        name,
         step_budget,
         jsonl: _jsonl,
         runtime,
@@ -268,6 +280,7 @@ fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, String), CliErro
         database,
         agent,
         session: resume,
+        name,
         step_budget,
     };
     let host = match &socket {
@@ -349,7 +362,7 @@ fn run_one_shot(
     };
     output.finish()?;
     if output.is_human() {
-        render_resume_guidance(backend.session_name());
+        render_resume_guidance(backend.session_display_name());
     }
     Ok(exit_code)
 }

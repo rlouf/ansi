@@ -42,6 +42,8 @@ pub enum MagicCommandName {
     Sessions,
     /// Switches to a session.
     Switch,
+    /// Names the current session.
+    Name,
     /// Exits the REPL.
     Quit,
 }
@@ -70,6 +72,7 @@ impl MagicCommandName {
             Self::Fork => "fork",
             Self::Sessions => "sessions",
             Self::Switch => "switch",
+            Self::Name => "name",
             Self::Quit => "quit",
         }
     }
@@ -194,6 +197,14 @@ const MAGIC_COMMAND_SPECS: &[MagicCommandSpec] = &[
         details: "Switches to a session selected by its name, full ID, or unique short ID.",
         category: CommandCategory::Sessions,
         parse: session_argument,
+    },
+    MagicCommandSpec {
+        command: MagicCommandName::Name,
+        usages: &["/name [NAME]"],
+        summary: "Name the session",
+        details: "Names the current session so it can be resumed or switched to by name; without an argument, clears the name.",
+        category: CommandCategory::Sessions,
+        parse: |_name, arguments| name_argument(arguments),
     },
     MagicCommandSpec {
         command: MagicCommandName::Help,
@@ -388,6 +399,15 @@ fn turn_argument(
         )));
     };
     Ok(MagicCommand::Interpreter(command(turn)))
+}
+
+fn name_argument(arguments: &[&str]) -> Result<MagicCommand, ParseReplInputError> {
+    let name = if arguments.is_empty() {
+        None
+    } else {
+        Some(arguments.join(" "))
+    };
+    Ok(MagicCommand::Interpreter(InterpreterCommand::Name(name)))
 }
 
 fn session_argument(name: &str, arguments: &[&str]) -> Result<MagicCommand, ParseReplInputError> {

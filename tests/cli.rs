@@ -515,6 +515,85 @@ fn sessions_persist_in_home_and_continue_resumes_the_latest() {
 }
 
 #[test]
+fn sessions_can_be_named_resumed_and_renamed_by_name() {
+    let server = FakeServer::new(vec![
+        assistant_stream("Named."),
+        assistant_stream("Resumed."),
+    ]);
+    let workspace = Workspace::new(&server);
+    let first = workspace
+        .command()
+        .args(["--name", "auth fix", "remember the word pelican"])
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "stderr: {}", stderr_of(&first));
+
+    let list = workspace
+        .command()
+        .args(["sessions", "list", "--json"])
+        .output()
+        .unwrap();
+    let sessions: Value = serde_json::from_str(&stdout_of(&list)).unwrap();
+    assert_eq!(sessions[0]["name"], "auth fix");
+    let id = sessions[0]["id"].as_str().unwrap().to_owned();
+    let text = workspace
+        .command()
+        .args(["sessions", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        stdout_of(&text).starts_with(&format!("auth fix  {id}  interactive  1 turn")),
+        "{}",
+        stdout_of(&text)
+    );
+
+    let second = workspace
+        .command()
+        .args(["--resume", "auth fix", "what was the word?"])
+        .output()
+        .unwrap();
+    assert!(second.status.success(), "stderr: {}", stderr_of(&second));
+    assert_eq!(stdout_of(&second), "Resumed.\n");
+
+    let renamed = workspace
+        .command()
+        .args(["sessions", "rename", "auth fix", "parser"])
+        .output()
+        .unwrap();
+    assert!(renamed.status.success(), "stderr: {}", stderr_of(&renamed));
+    assert_eq!(stdout_of(&renamed), format!("session {id} named parser\n"));
+    let shown = workspace
+        .command()
+        .args(["sessions", "show", "parser", "--last"])
+        .output()
+        .unwrap();
+    assert!(shown.status.success(), "stderr: {}", stderr_of(&shown));
+    assert!(
+        stdout_of(&shown).contains("Resumed."),
+        "{}",
+        stdout_of(&shown)
+    );
+    let stale = workspace
+        .command()
+        .args(["sessions", "show", "auth fix", "--last"])
+        .output()
+        .unwrap();
+    assert!(!stale.status.success());
+    let empty = workspace
+        .command()
+        .args(["sessions", "rename", "parser", "  "])
+        .output()
+        .unwrap();
+    assert!(!empty.status.success());
+    assert!(
+        stderr_of(&empty).contains("cannot be empty"),
+        "{}",
+        stderr_of(&empty)
+    );
+    server.finish(2);
+}
+
+#[test]
 fn continue_reports_when_the_workspace_has_no_sessions() {
     let workspace = Workspace::without_model();
     let output = workspace

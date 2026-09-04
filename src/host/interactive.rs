@@ -31,7 +31,7 @@ use crate::host::projection::{
     MODEL_CALL_EVENT, Projection, TOOL_COMPLETED_EVENT, TOOL_FAILED_EVENT, TOOL_STARTED_EVENT,
     recorded_output, tool_finished, tool_started,
 };
-use crate::host::timeline::{self, FORK_EVENT, SHELL_EVENT};
+use crate::host::timeline::{self, FORK_EVENT, NAME_EVENT, SHELL_EVENT};
 use crate::host::{ProjectRevision, ProjectRevisionStore, Runtime, host_model};
 use crate::interpreter::RecordedOutput;
 use crate::interpreter::{
@@ -73,6 +73,8 @@ pub struct InteractiveConfig {
     pub agent: InteractiveAgent,
     /// Resumes an existing session instead of starting a fresh one.
     pub session: Option<String>,
+    /// Names the session with its first turn.
+    pub name: Option<String>,
     /// Caps the model calls one turn may use.
     pub step_budget: StepBudget,
 }
@@ -85,6 +87,8 @@ pub struct InteractiveHost {
     workspace: PathBuf,
     agent: AgentSpec,
     session: String,
+    name: Option<String>,
+    pending_name: Option<String>,
     cancellation: Arc<AtomicBool>,
     host: Box<dyn InterpreterHost>,
     skills: Vec<SkillSummary>,
@@ -125,8 +129,13 @@ impl InteractiveHost {
             database,
             agent,
             session,
+            name,
             step_budget,
         } = config;
+        let pending_name = match name {
+            Some(name) => Some(validate_session_name(&name)?),
+            None => None,
+        };
         let workspace = fs::canonicalize(&workspace).map_err(|error| {
             session_error(format!(
                 "cannot resolve workspace {}: {error}",
@@ -179,6 +188,8 @@ impl InteractiveHost {
             workspace,
             agent,
             session: String::new(),
+            name: None,
+            pending_name,
             cancellation: Arc::new(AtomicBool::new(false)),
             host: Box::new(DetachedHost),
             skills,
@@ -189,6 +200,7 @@ impl InteractiveHost {
             Some(selector) => {
                 let session = host.resolve_session(&selector)?;
                 host.session = session;
+                host.name = host.current_name()?;
                 host.recover_interrupted_calls()?;
             }
             None => host.session = fresh_session_id(),
@@ -263,8 +275,40 @@ impl InteractiveHost {
             return Ok(None);
         };
         self.session = session.clone();
+        self.name = self.current_name()?;
         self.recover_interrupted_calls()?;
         Ok(Some(session))
+    }
+
+    /// Returns the current session's name from the journal.
+    fn current_name(&self) -> Result<Option<String>, InterpreterError> {
+        let session = self.session.clone();
+        self.project(move |projection| Ok(projection.session_names()?.remove(&session)))
+    }
+
+    /// Names or unnames the current session. A name another session already
+    /// carries is refused when it is visible here; two attached clients can
+    /// still race, and resolution then reports the name as ambiguous.
+    fn rename(&mut self, name: Option<&str>) -> Result<(), InterpreterError> {
+        let name = match name {
+            Some(name) => Some(validate_session_name(name)?),
+            None => None,
+        };
+        if let Some(name) = &name {
+            let taken = self.sessions()?.into_iter().any(|summary| {
+                summary.id != self.session && summary.name.as_deref() == Some(name.as_str())
+            });
+            if taken {
+                return Err(SessionError::invalid(format!(
+                    "session name {name} is already in use"
+                ))
+                .into());
+            }
+        }
+        let event = session_name_event(&self.session, name.as_deref(), now_ms()?);
+        self.append_event(event)?;
+        self.name = name;
+        Ok(())
     }
 
     /// Stops the runtime actor.
@@ -307,6 +351,11 @@ impl InteractiveHost {
             )
             .map_err(|error| session_error(error.to_string()))?;
         let queue_item_id = submitted.queue_item_id.clone();
+        if let Some(name) = self.pending_name.take()
+            && let Err(InterpreterError::Session(error)) = self.rename(Some(&name))
+        {
+            emit(InterpreterEvent::Error(error.to_string()));
+        }
         let mut streamed = false;
         let mut cancel_requested = false;
         let mut activity = ActivityTracker::new();
@@ -630,14 +679,15 @@ impl InteractiveHost {
 
     fn sessions(&self) -> Result<Vec<InterpreterSessionSummary>, InterpreterError> {
         let first_items = self.project(|projection| projection.first_turns())?;
+        let mut names = self.project(|projection| projection.session_names())?;
         let mut sessions = Vec::new();
         for (session, item) in first_items {
             if !self.belongs_to_workspace(&item)? {
                 continue;
             }
             sessions.push(InterpreterSessionSummary {
+                name: names.remove(&session),
                 id: session.clone(),
-                name: None,
                 preview: Some(self.turn_input(&item)?),
                 current: session == self.session,
             });
@@ -645,7 +695,7 @@ impl InteractiveHost {
         if !sessions.iter().any(|summary| summary.current) {
             sessions.push(InterpreterSessionSummary {
                 id: self.session.clone(),
-                name: None,
+                name: self.name.clone(),
                 preview: None,
                 current: true,
             });
@@ -672,15 +722,21 @@ impl InteractiveHost {
         if selector.is_empty() {
             return Err(SessionError::invalid("session id cannot be empty").into());
         }
-        let mut matches = Vec::new();
-        for summary in self.sessions()? {
+        let sessions = self.sessions()?;
+        let mut named = Vec::new();
+        let mut prefixed = Vec::new();
+        for summary in sessions {
             if summary.id == selector {
                 return Ok(summary.id);
             }
+            if summary.name.as_deref() == Some(selector) {
+                named.push(summary.id.clone());
+            }
             if summary.id.starts_with(selector) {
-                matches.push(summary.id);
+                prefixed.push(summary.id);
             }
         }
+        let matches = if named.is_empty() { prefixed } else { named };
         match matches.as_slice() {
             [session] => Ok(session.clone()),
             [] => Err(SessionError::not_found(format!(
@@ -699,6 +755,7 @@ impl InteractiveHost {
             return Ok(InterpreterOutcome::Continue);
         }
         self.session = session.clone();
+        self.name = self.current_name()?;
         self.recover_interrupted_calls()?;
         Ok(InterpreterOutcome::SessionChanged(session))
     }
@@ -747,6 +804,7 @@ impl InteractiveHost {
         );
         self.append_event(event)?;
         self.session = fork.clone();
+        self.name = None;
         Ok(InterpreterOutcome::SessionChanged(fork))
     }
 
@@ -858,16 +916,10 @@ impl InteractiveHost {
                 .and_then(Value::as_str)
                 .unwrap_or("tool")
                 .to_owned();
-            let event = Event::from_draft(
-                &format!("interrupted_{}", Uuid::new_v4()),
-                now_ms()?,
-                DraftEvent {
-                    event_type: TOOL_FAILED_EVENT.to_owned(),
-                    source: "ansi".to_owned(),
-                    payload: json!({
-                        "tool_call_id": call_id,
-                        "name": name,
-                        "status": "interrupted",
+            let mut payload = json!({
+                "tool_call_id": call_id,
+                "name": name,
+                "status": "interrupted",
                         "result": {
                             "ok": false,
                             "error": {
@@ -939,6 +991,21 @@ impl SessionHost for InteractiveHost {
                 }
                 InterpreterCommand::Switch(selector) => match self.switch(&selector) {
                     Ok(outcome) => Ok(outcome),
+                    Err(InterpreterError::Session(error)) => {
+                        emit(InterpreterEvent::Error(error.to_string()));
+                        Ok(InterpreterOutcome::Continue)
+                    }
+                    Err(error) => Err(error),
+                },
+                InterpreterCommand::Name(name) => match self.rename(name.as_deref()) {
+                    Ok(()) => {
+                        let notice = match &self.name {
+                            Some(name) => format!("session named {name}"),
+                            None => "session name cleared".to_owned(),
+                        };
+                        emit(InterpreterEvent::Notice(notice));
+                        Ok(InterpreterOutcome::SessionChanged(self.session.clone()))
+                    }
                     Err(InterpreterError::Session(error)) => {
                         emit(InterpreterEvent::Error(error.to_string()));
                         Ok(InterpreterOutcome::Continue)
@@ -1019,8 +1086,54 @@ impl SessionHost for InteractiveHost {
     }
 
     fn session_display_name(&self) -> &str {
-        &self.session
+        self.name
+            .as_deref()
+            .or(self.pending_name.as_deref())
+            .unwrap_or(&self.session)
     }
+}
+
+/// Checks a session name the way every entry point does: trimmed, 1 to 64
+/// characters, none of them control characters.
+pub fn validate_session_name(name: &str) -> Result<String, SessionError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(SessionError::invalid("session name cannot be empty"));
+    }
+    if name.chars().count() > 64 {
+        return Err(SessionError::invalid(
+            "session name cannot exceed 64 characters",
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(SessionError::invalid(
+            "session name cannot contain control characters",
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+/// Builds the fact that names a session, or clears its name when `name` is
+/// `None`.
+#[must_use]
+pub fn session_name_event(session: &str, name: Option<&str>, now_ms: i64) -> Event {
+    Event::from_draft(
+        &format!("name_{}", Uuid::new_v4()),
+        now_ms,
+        DraftEvent {
+            event_type: NAME_EVENT.to_owned(),
+            source: "user".to_owned(),
+            payload: json!({ "name": name })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            idempotency_key: None,
+            caused_by: None,
+            session_id: Some(session.to_owned()),
+            run_id: None,
+            turn_id: None,
+        },
+    )
 }
 
 /// Builds the built-in interactive agent, with the workspace's skills named
@@ -1169,9 +1282,14 @@ impl ActivityTracker {
     fn observe(&mut self, observation: &Observation, emit: &mut dyn FnMut(InterpreterEvent)) {
         match observation {
             Observation::TextDelta { text } if !text.is_empty() => self.finish(emit),
-            Observation::ToolCallStarted { name: _, input: _ } => self.tool_started(emit),
+            Observation::ToolCallStarted {
+                name: _,
+                capability_id: _,
+                input: _,
+            } => self.tool_started(emit),
             Observation::ToolCallFinished {
                 name: _,
+                capability_id: _,
                 status: _,
                 result: _,
             } => self.tool_finished(emit),
@@ -1249,12 +1367,17 @@ fn progress_events(observation: Observation) -> Vec<InterpreterEvent> {
         Observation::TextDelta { text } => vec![InterpreterEvent::AssistantDelta(text)],
         Observation::ReasoningDelta { text: _ } => Vec::new(),
         Observation::Status { status: _, text } => vec![InterpreterEvent::Status(text)],
-        Observation::ToolCallStarted { name, input } => vec![tool_started(&name, &input)],
+        Observation::ToolCallStarted {
+            name,
+            capability_id,
+            input,
+        } => vec![tool_started(capability_id.as_ref(), &name, &input)],
         Observation::ToolCallFinished {
             name,
+            capability_id,
             status: _,
             result,
-        } => tool_finished(&name, &result),
+        } => tool_finished(capability_id.as_ref(), &name, &result),
     }
 }
 

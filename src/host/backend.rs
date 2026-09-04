@@ -258,7 +258,6 @@ impl Backend {
             } => {
                 let params = json!({
                     "type": event.event_type,
-                    "source": event.source,
                     "payload": event.payload,
                     "idempotency_key": event.idempotency_key,
                     "caused_by": event.caused_by,

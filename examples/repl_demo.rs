@@ -69,6 +69,10 @@ fn mock_notice(command: &InterpreterCommand) -> String {
         InterpreterCommand::Fork(turn) => format!("mock host would fork from turn {turn}"),
         InterpreterCommand::Sessions => "main (current)".to_owned(),
         InterpreterCommand::Switch(session) => format!("mock host would switch to `{session}`"),
+        InterpreterCommand::Name(Some(name)) => {
+            format!("mock host would name the session `{name}`")
+        }
+        InterpreterCommand::Name(None) => "mock host would clear the session name".to_owned(),
         InterpreterCommand::Context => "mock context: no model is connected".to_owned(),
         InterpreterCommand::Skills => "mock host has no configured skills".to_owned(),
         InterpreterCommand::Request(turn) => {

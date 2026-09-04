@@ -26,6 +26,8 @@ pub enum InterpreterCommand {
     Fork(u64),
     /// Lists known sessions.
     Sessions,
+    /// Names the current session, or clears its name.
+    Name(Option<String>),
     /// Switches to a session selected by name or identifier.
     Switch(String),
     /// Selects the next provider request context.

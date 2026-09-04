@@ -38,7 +38,9 @@ $ ansi --continue 'Run the full test suite'
 ```
 
 `ansi --continue` resumes the most recently active session in the current
-workspace; `ansi --resume SESSION` picks one by id. Inside the REPL, `/history`,
+workspace; `ansi --resume SESSION` picks one by name or id. `ansi --name NAME`
+names a new session, `/name NAME` names the current one, and `ansi sessions
+rename SESSION NAME` names any session. Inside the REPL, `/history`,
 `/show N`, `/output N`, and `/request N` replay any turn from the journal.
 
 ## Get started
@@ -125,9 +127,9 @@ stderr. `--ephemeral` keeps the run's sessions in a temporary database.
 replays one, `/output N` displays complete captured command output, `/context`
 prints the next prompt, `/request N` shows the exact request a turn sent and
 `/request diff A B` compares two, `/diff` shows the worktree without consuming
-a turn, and `/skills` lists the discovered skills. `/sessions`, `/switch`, and
-`/fork N` manage sessions: a fork is a new session that inherits the parent's
-turns up to `N`. Ctrl-C cancels the turn; Ctrl-D or `/quit` exits.
+a turn, and `/skills` lists the discovered skills. `/sessions`, `/switch`,
+`/name`, and `/fork N` manage sessions: a fork is a new session that inherits
+the parent's turns up to `N`. Ctrl-C cancels the turn; Ctrl-D or `/quit` exits.
 
 Input history persists under `$XDG_STATE_HOME/ansi/history`. `/history`,
 `/context`, and `/request` use `$PAGER` when configured, and `/diff` delegates

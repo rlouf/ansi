@@ -69,6 +69,14 @@ fn parses_text_shell_and_magic_commands() {
             MagicCommand::Interpreter(InterpreterCommand::Switch("experiment".into())),
         ),
         (
+            "/name auth fix",
+            MagicCommand::Interpreter(InterpreterCommand::Name(Some("auth fix".into()))),
+        ),
+        (
+            "/name",
+            MagicCommand::Interpreter(InterpreterCommand::Name(None)),
+        ),
+        (
             "/context",
             MagicCommand::Interpreter(InterpreterCommand::Context),
         ),
@@ -177,6 +185,7 @@ fn command_catalog_drives_help_and_completion() {
             "/fork",
             "/sessions",
             "/switch",
+            "/name",
             "/help",
             "/quit",
         ]

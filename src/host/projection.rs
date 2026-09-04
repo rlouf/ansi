@@ -14,6 +14,7 @@ use ansi_journal::{Event, EventFilter};
 use ansi_substrate::Object;
 use serde_json::{Map, Value};
 
+use crate::host::timeline::NAME_EVENT;
 use crate::interpreter::{
     ActionSummary, CommandFinished, CommandOutputInspection, CommandTermination, InterpreterEvent,
     RecordedOutput, RequestInspection, TurnInspection, TurnSummary, compact_command_result,
@@ -295,7 +296,33 @@ impl<'a> Projection<'a> {
         Ok(first)
     }
 
-    /// Returns the cursor of the newest event on a session, or zero.
+    /// Returns the current name of every named session. The latest naming
+    /// fact wins and a null name clears an earlier one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when the journal cannot be read.
+    pub fn session_names(&self) -> Result<BTreeMap<String, String>, DispatchError> {
+        let events = self.dispatch.list_events(&EventFilter {
+            event_type: Some(NAME_EVENT.to_owned()),
+            ..EventFilter::default()
+        })?;
+        let mut names = BTreeMap::new();
+        for event in events {
+            let Some(session) = &event.session_id else {
+                continue;
+            };
+            match event.payload.get("name").and_then(Value::as_str) {
+                Some(name) => names.insert(session.clone(), name.to_owned()),
+                None => names.remove(session),
+            };
+        }
+        Ok(names)
+    }
+
+    /// Returns the cursor of the newest activity on a session, or zero.
+    /// Naming a session is not activity: renaming an old session must not
+    /// make it the one `--continue` resumes.
     ///
     /// # Errors
     ///
@@ -304,10 +331,15 @@ impl<'a> Projection<'a> {
         let events = self.dispatch.list_events(&EventFilter {
             session_id: Some(session.to_owned()),
             newest_first: true,
-            limit: Some(1),
             ..EventFilter::default()
         })?;
-        Ok(events.first().and_then(|event| event.cursor).unwrap_or(0))
+        for event in events {
+            if event.event_type == NAME_EVENT {
+                continue;
+            }
+            return Ok(event.cursor.unwrap_or(0));
+        }
+        Ok(0)
     }
 
     fn prompt(

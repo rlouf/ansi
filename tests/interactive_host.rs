@@ -150,14 +150,31 @@ impl Fixture {
     }
 
     fn open(&self, session: Option<&str>) -> InteractiveHost {
+        self.open_named(session, None)
+    }
+
+    fn open_named(&self, session: Option<&str>, name: Option<&str>) -> InteractiveHost {
         InteractiveHost::open(InteractiveConfig {
             workspace: self.workspace(),
             database: self.database(),
             agent: InteractiveAgent::BuiltIn { instructions: None },
             session: session.map(str::to_owned),
+            name: name.map(str::to_owned),
             step_budget: StepBudget::Unlimited,
         })
         .expect("the interactive host opens")
+    }
+
+    fn try_open(&self, session: &str) -> Result<InteractiveHost, String> {
+        InteractiveHost::open(InteractiveConfig {
+            workspace: self.workspace(),
+            database: self.database(),
+            agent: InteractiveAgent::BuiltIn { instructions: None },
+            session: Some(session.to_owned()),
+            name: None,
+            step_budget: StepBudget::Unlimited,
+        })
+        .map_err(|error| error.to_string())
     }
 
     fn requests(self) -> Vec<Value> {
@@ -433,6 +450,157 @@ fn sessions_fork_with_their_history_and_switch_back() {
     );
 }
 
+fn session_summaries(
+    host: &mut InteractiveHost,
+) -> Vec<ansi::interpreter::InterpreterSessionSummary> {
+    let events = submit(
+        host,
+        InterpreterRequest::Command(InterpreterCommand::Sessions),
+    );
+    let [InterpreterEvent::Inspection(InterpreterInspection::Sessions(summaries))] =
+        events.as_slice()
+    else {
+        panic!("sessions must be an inspection: {events:?}");
+    };
+    summaries.clone()
+}
+
+#[test]
+fn a_named_session_is_listed_resumed_renamed_and_cleared_by_name() {
+    let fixture = Fixture::new(vec![
+        answer_stream(&["One."]),
+        answer_stream(&["Two."]),
+        answer_stream(&["Three."]),
+    ]);
+    let mut host = fixture.open_named(None, Some("  auth fix  "));
+    let id = host.session_name().to_owned();
+    assert_eq!(host.session_display_name(), "auth fix");
+    text(&mut host, "first");
+    let summaries = session_summaries(&mut host);
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].name.as_deref(), Some("auth fix"));
+
+    let mut other = fixture.open(None);
+    text(&mut other, "another session");
+    let events = submit(
+        &mut other,
+        InterpreterRequest::Command(InterpreterCommand::Name(Some("auth fix".to_owned()))),
+    );
+    assert!(
+        matches!(&events[..], [InterpreterEvent::Error(error)] if error.contains("already in use")),
+        "{events:?}"
+    );
+    assert_eq!(other.session_display_name(), other.session_name());
+    other.shutdown().expect("clean shutdown");
+    host.shutdown().expect("clean shutdown");
+
+    let mut resumed = fixture.open(Some("auth fix"));
+    assert_eq!(resumed.session_name(), id);
+    assert_eq!(resumed.session_display_name(), "auth fix");
+    assert_eq!(resumed.next_turn(), 2);
+    let renamed = submit(
+        &mut resumed,
+        InterpreterRequest::Command(InterpreterCommand::Name(Some("parser".to_owned()))),
+    );
+    assert_eq!(
+        renamed,
+        [InterpreterEvent::Notice("session named parser".to_owned())]
+    );
+    assert_eq!(resumed.session_display_name(), "parser");
+    assert!(fixture.try_open("auth fix").is_err());
+    let cleared = submit(
+        &mut resumed,
+        InterpreterRequest::Command(InterpreterCommand::Name(None)),
+    );
+    assert_eq!(
+        cleared,
+        [InterpreterEvent::Notice("session name cleared".to_owned())]
+    );
+    assert_eq!(resumed.session_display_name(), id);
+    assert!(fixture.try_open("parser").is_err());
+    let invalid = submit(
+        &mut resumed,
+        InterpreterRequest::Command(InterpreterCommand::Name(Some("   ".to_owned()))),
+    );
+    assert!(
+        matches!(&invalid[..], [InterpreterEvent::Error(error)] if error.contains("cannot be empty")),
+        "{invalid:?}"
+    );
+    text(&mut resumed, "third");
+    resumed.shutdown().expect("clean shutdown");
+    fixture.requests();
+}
+
+#[test]
+fn a_name_two_sessions_share_is_ambiguous_and_ids_still_win() {
+    let fixture = Fixture::new(vec![answer_stream(&["One."]), answer_stream(&["Two."])]);
+    let (first, second) = {
+        let mut host = fixture.open(None);
+        text(&mut host, "first");
+        let first = host.session_name().to_owned();
+        let mut other = fixture.open(None);
+        text(&mut other, "second");
+        let second = other.session_name().to_owned();
+        host.shutdown().expect("clean shutdown");
+        other.shutdown().expect("clean shutdown");
+        (first, second)
+    };
+    let mut dispatch =
+        ansi_dispatch::Dispatch::open(fixture.database()).expect("the database opens");
+    for session in [&first, &second] {
+        dispatch
+            .append_trusted_event(ansi::host::session_name_event(session, Some("dup"), 1_000))
+            .expect("the naming fact appends");
+    }
+    let Err(error) = fixture.try_open("dup") else {
+        panic!("a shared name cannot resolve");
+    };
+    assert!(error.contains("ambiguous"), "{error}");
+
+    dispatch
+        .append_trusted_event(ansi::host::session_name_event(&first, Some(&second), 1_001))
+        .expect("the naming fact appends");
+    drop(dispatch);
+    let host = fixture.open(Some(&second));
+    assert_eq!(host.session_name(), second, "an exact id beats a name");
+    host.shutdown().expect("clean shutdown");
+    let host = fixture.open(Some("dup"));
+    assert_eq!(host.session_name(), second, "the remaining holder resolves");
+    host.shutdown().expect("clean shutdown");
+    fixture.requests();
+}
+
+#[test]
+fn naming_a_session_is_not_recent_activity() {
+    let fixture = Fixture::new(vec![answer_stream(&["One."]), answer_stream(&["Two."])]);
+    let old = {
+        let mut host = fixture.open(None);
+        text(&mut host, "old");
+        let old = host.session_name().to_owned();
+        host.shutdown().expect("clean shutdown");
+        old
+    };
+    let newer = {
+        let mut host = fixture.open(None);
+        text(&mut host, "newer");
+        let newer = host.session_name().to_owned();
+        host.shutdown().expect("clean shutdown");
+        newer
+    };
+    let mut host = fixture.open(Some(&old));
+    submit(
+        &mut host,
+        InterpreterRequest::Command(InterpreterCommand::Name(Some("old one".to_owned()))),
+    );
+    host.shutdown().expect("clean shutdown");
+
+    let mut host = fixture.open(None);
+    let resumed = host.resume_latest().expect("the latest session resolves");
+    assert_eq!(resumed.as_deref(), Some(newer.as_str()));
+    host.shutdown().expect("clean shutdown");
+    fixture.requests();
+}
+
 #[test]
 fn captured_shell_output_reaches_the_next_model_request() {
     let fixture = Fixture::new(vec![answer_stream(&["It printed marker."])]);
@@ -494,6 +662,7 @@ fn a_missing_session_is_reported_when_resuming() {
         database: fixture.database(),
         agent: InteractiveAgent::BuiltIn { instructions: None },
         session: Some("session-nope".to_owned()),
+        name: None,
         step_budget: StepBudget::Unlimited,
     })
     .err()
@@ -581,6 +750,7 @@ fn an_attached_host_runs_its_turns_on_the_server() {
             database: state_dir.join("ansi.sqlite"),
             agent: InteractiveAgent::BuiltIn { instructions: None },
             session: None,
+            name: None,
             step_budget: StepBudget::Unlimited,
         },
         &server.socket,
@@ -602,6 +772,15 @@ fn an_attached_host_runs_its_turns_on_the_server() {
     let second = text(&mut host, "still there?");
     assert_eq!(assistant_text(&second), "Still served.");
     assert_eq!(host.next_turn(), 3);
+    let named = submit(
+        &mut host,
+        InterpreterRequest::Command(InterpreterCommand::Name(Some("served".to_owned()))),
+    );
+    assert_eq!(
+        named,
+        [InterpreterEvent::Notice("session named served".to_owned())]
+    );
+    assert_eq!(host.session_display_name(), "served");
 
     let history = submit(
         &mut host,
@@ -706,6 +885,7 @@ fn an_attached_turn_reports_its_thinking_and_running_phases() {
             database: state_dir.join("ansi.sqlite"),
             agent: InteractiveAgent::BuiltIn { instructions: None },
             session: None,
+            name: None,
             step_budget: StepBudget::Unlimited,
         },
         &server.socket,
