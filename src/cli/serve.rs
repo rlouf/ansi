@@ -327,7 +327,7 @@ async fn wait_for_shutdown(
 }
 
 async fn probe_runtime(paths: &RuntimePaths) -> StatusReport {
-    match fs::symlink_metadata(paths.state_dir()) {
+    match fs::metadata(paths.state_dir()) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_other) => {
             return StatusReport::bare(

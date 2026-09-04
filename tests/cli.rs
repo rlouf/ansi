@@ -814,3 +814,28 @@ fn a_repl_beside_a_server_attaches_to_it() {
     assert!(server.wait().unwrap().success());
     server_model.finish(2);
 }
+
+#[test]
+fn status_follows_a_symlinked_state_directory() {
+    let home = TempDir::new().unwrap();
+    let state = home.path().join("state");
+    fs::create_dir(&state).unwrap();
+    let link = home.path().join("link");
+    std::os::unix::fs::symlink(&state, &link).unwrap();
+
+    let output = command()
+        .env("HOME", home.path())
+        .arg("--session-store")
+        .arg(link.join("ansi.sqlite"))
+        .arg("status")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert!(
+        stdout_of(&output).starts_with("Runtime: stopped\n"),
+        "{}",
+        stdout_of(&output)
+    );
+}
