@@ -174,13 +174,40 @@ fn run_inherited_process(
     io::stderr()
         .flush()
         .map_err(|error| host_error("flush stderr", error))?;
-    command
+    let status = command
         .current_dir(workspace_root)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .status()
-        .map_err(|error| host_error(operation, error))
+        .map_err(|error| host_error(operation, error))?;
+    reclaim_terminal();
+    Ok(status)
+}
+
+/// Takes the terminal's foreground back after an interactive shell.
+///
+/// A job-controlling shell moves the terminal's foreground process group to
+/// the jobs it runs and leaves it there when it exits. Left in the
+/// background, ansi would be stopped with SIGTTOU the moment it touched the
+/// terminal to redraw its prompt. With SIGTTOU blocked, the call succeeds
+/// from the background and sends no signal.
+fn reclaim_terminal() {
+    use nix::sys::signal::{SigSet, SigmaskHow, Signal, sigprocmask};
+    use nix::unistd::{getpgrp, tcsetpgrp};
+
+    let stdin = io::stdin();
+    if !stdin.is_terminal() {
+        return;
+    }
+    let mut blocked = SigSet::empty();
+    blocked.add(Signal::SIGTTOU);
+    let mut previous = SigSet::empty();
+    if sigprocmask(SigmaskHow::SIG_BLOCK, Some(&blocked), Some(&mut previous)).is_err() {
+        return;
+    }
+    let _taken = tcsetpgrp(&stdin, getpgrp());
+    let _restored = sigprocmask(SigmaskHow::SIG_SETMASK, Some(&previous), None);
 }
 
 fn process_status(status: ExitStatus) -> HostProcessStatus {

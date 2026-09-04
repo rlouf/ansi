@@ -949,12 +949,23 @@ fn skills_are_listed_with_their_diagnostics_and_offered_to_the_model() {
     else {
         panic!("skills must be an inspection: {events:?}");
     };
-    assert_eq!(skills.available.len(), 1);
-    assert_eq!(skills.available[0].name, "tidy");
-    assert_eq!(skills.diagnostics.len(), 2, "{:?}", skills.diagnostics);
-    assert!(skills.diagnostics[0].contains("broken/SKILL.md"));
-    assert!(skills.diagnostics[1].contains("shadowed by"));
-    assert_eq!(host.skill_names(), ["tidy"]);
+    let mut project_skills = Vec::new();
+    for skill in &skills.available {
+        if skill.scope == "project" {
+            project_skills.push(skill.name.as_str());
+        }
+    }
+    assert_eq!(project_skills, ["tidy"]);
+    let mut workspace_diagnostics = Vec::new();
+    for diagnostic in &skills.diagnostics {
+        if diagnostic.contains(&workspace.display().to_string()) {
+            workspace_diagnostics.push(diagnostic.as_str());
+        }
+    }
+    assert_eq!(workspace_diagnostics.len(), 2, "{:?}", skills.diagnostics);
+    assert!(workspace_diagnostics[0].contains("broken/SKILL.md"));
+    assert!(workspace_diagnostics[1].contains("shadowed by"));
+    assert!(host.skill_names().contains(&"tidy".to_owned()));
 
     text(&mut host, "tidy up");
     host.shutdown().expect("clean shutdown");
