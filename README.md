@@ -38,7 +38,8 @@ $ ansi --continue 'Run the full test suite'
 ```
 
 `ansi --continue` resumes the most recently active session in the current
-workspace; `ansi --resume SESSION` picks one by name or id. `ansi --name NAME`
+workspace; `ansi --resume SESSION` picks one by name or id, and `ansi --choose`
+offers a numbered list. `ansi --name NAME`
 names a new session, `/name NAME` names the current one, and `ansi sessions
 rename SESSION NAME` names any session. Inside the REPL, `/history`,
 `/show N`, `/output N`, and `/request N` replay any turn from the journal.

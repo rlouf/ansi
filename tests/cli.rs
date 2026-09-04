@@ -225,6 +225,7 @@ fn help_exposes_one_session_surface() {
     assert!(!stdout.contains("  store"));
     assert!(stdout.contains("--resume <SESSION>"));
     assert!(stdout.contains("--continue"));
+    assert!(stdout.contains("--choose"));
     assert!(stdout.contains("--ephemeral"));
     assert!(stdout.contains("--max-steps"));
     assert!(stdout.contains("--agent <SLUG>"));
@@ -591,6 +592,27 @@ fn sessions_can_be_named_resumed_and_renamed_by_name() {
         stderr_of(&empty)
     );
     server.finish(2);
+}
+
+#[test]
+fn choose_requires_a_terminal() {
+    let workspace = Workspace::without_model();
+    let output = workspace
+        .command()
+        .args(["--choose", "hello"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "stderr: {}",
+        stderr_of(&output)
+    );
+    assert!(
+        stderr_of(&output).contains("--choose requires a terminal; pass --resume SESSION"),
+        "{}",
+        stderr_of(&output)
+    );
 }
 
 #[test]

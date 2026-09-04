@@ -148,18 +148,7 @@ pub(super) fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8,
             }
             let mut stdout = io::stdout().lock();
             for session in sessions {
-                let turns = if session.turns == 1 { "turn" } else { "turns" };
-                let label = match &session.name {
-                    Some(name) => format!("{name}  {}", session.id),
-                    None => session.id.clone(),
-                };
-                writeln!(
-                    stdout,
-                    "{label}  {}  {} {turns}  {}",
-                    session.agent,
-                    session.turns,
-                    session.preview.lines().next().unwrap_or_default()
-                )?;
+                writeln!(stdout, "{}", session_line(&session))?;
             }
             Ok(0)
         }
@@ -301,13 +290,90 @@ fn queue_item_value(item: &QueueItem, projection: &Projection<'_>) -> Result<Val
 
 /// One session of the selected workspace, as `sessions list` shows it.
 #[derive(Clone, Debug)]
-struct SessionRow {
+pub(super) struct SessionRow {
     id: String,
     name: Option<String>,
     agent: String,
     turns: usize,
     preview: String,
     latest_cursor: u64,
+}
+
+fn session_line(session: &SessionRow) -> String {
+    let turns = if session.turns == 1 { "turn" } else { "turns" };
+    let label = match &session.name {
+        Some(name) => format!("{name}  {}", session.id),
+        None => session.id.clone(),
+    };
+    format!(
+        "{label}  {}  {} {turns}  {}",
+        session.agent,
+        session.turns,
+        session.preview.lines().next().unwrap_or_default()
+    )
+}
+
+/// Lists the workspace's sessions, most recent first, for `--choose`.
+///
+/// # Errors
+///
+/// Returns [`CliError`] when the database cannot be read.
+pub(super) fn recent_sessions(
+    database: &Path,
+    workspace: &Path,
+) -> Result<Vec<SessionRow>, CliError> {
+    if !database.exists() {
+        return Ok(Vec::new());
+    }
+    let dispatch = open_dispatch(database)?;
+    let projection = Projection::new(&dispatch);
+    let revisions = ProjectRevisionStore::new(
+        database
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("revisions"),
+    );
+    let mut sessions = workspace_sessions(&projection, &revisions, workspace)?;
+    sessions.sort_by_key(|row| std::cmp::Reverse(row.latest_cursor));
+    Ok(sessions)
+}
+
+/// Asks the person to pick one of the sessions by number or by any selector
+/// `--resume` accepts, and returns that session's id.
+///
+/// # Errors
+///
+/// Returns [`CliError`] when there is nothing to choose from, the input
+/// cannot be read, or the answer names no session.
+pub(super) fn choose_session(
+    sessions: &[SessionRow],
+    input: &mut dyn io::BufRead,
+    output: &mut dyn io::Write,
+) -> Result<String, CliError> {
+    if sessions.is_empty() {
+        return Err(usage_error(
+            "no sessions exist in this workspace yet; run ansi without --choose to start one",
+        ));
+    }
+    writeln!(output, "Select a session:\n")?;
+    for (index, session) in sessions.iter().enumerate() {
+        writeln!(output, "  {}) {}", index + 1, session_line(session))?;
+    }
+    write!(output, "\nSession [1]: ")?;
+    output.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    let answer = answer.trim();
+    if answer.is_empty() {
+        return Ok(sessions[0].id.clone());
+    }
+    if let Ok(number) = answer.parse::<usize>() {
+        return match number.checked_sub(1).and_then(|index| sessions.get(index)) {
+            Some(session) => Ok(session.id.clone()),
+            None => Err(usage_error(format!("invalid session selection {answer}"))),
+        };
+    }
+    resolve_session(sessions, answer)
 }
 
 fn workspace_sessions(
@@ -448,5 +514,65 @@ pub(super) fn canonical_workspace(path: Option<&Path>) -> Result<PathBuf, CliErr
 fn io_error(error: impl std::fmt::Display) -> CliError {
     CliError::Io {
         message: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str, name: Option<&str>) -> SessionRow {
+        SessionRow {
+            id: id.to_owned(),
+            name: name.map(str::to_owned),
+            agent: "interactive".to_owned(),
+            turns: 1,
+            preview: "hello".to_owned(),
+            latest_cursor: 0,
+        }
+    }
+
+    fn choose(sessions: &[SessionRow], answer: &str) -> Result<String, String> {
+        let mut input = io::Cursor::new(answer.as_bytes().to_vec());
+        let mut output = Vec::new();
+        choose_session(sessions, &mut input, &mut output).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn choosing_accepts_a_number_a_name_a_prefix_or_the_default() {
+        let sessions = [
+            row("session-aaaa", Some("auth fix")),
+            row("session-bbbb", None),
+        ];
+        assert_eq!(choose(&sessions, "\n").unwrap(), "session-aaaa");
+        assert_eq!(choose(&sessions, "2\n").unwrap(), "session-bbbb");
+        assert_eq!(choose(&sessions, "auth fix\n").unwrap(), "session-aaaa");
+        assert_eq!(choose(&sessions, "session-b\n").unwrap(), "session-bbbb");
+        assert!(
+            choose(&sessions, "3\n")
+                .unwrap_err()
+                .contains("invalid session selection 3")
+        );
+        assert!(
+            choose(&sessions, "nope\n")
+                .unwrap_err()
+                .contains("does not exist")
+        );
+        assert!(
+            choose(&[], "1\n")
+                .unwrap_err()
+                .contains("no sessions exist")
+        );
+    }
+
+    #[test]
+    fn the_menu_numbers_sessions_and_shows_their_names() {
+        let sessions = [row("session-aaaa", Some("auth fix"))];
+        let mut input = io::Cursor::new(b"1\n".to_vec());
+        let mut output = Vec::new();
+        choose_session(&sessions, &mut input, &mut output).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("  1) auth fix  session-aaaa  interactive  1 turn  hello"));
+        assert!(output.ends_with("Session [1]: "));
     }
 }

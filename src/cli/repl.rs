@@ -83,6 +83,13 @@ pub(super) struct PersistenceArgs {
     pub(super) continue_session: bool,
     #[arg(
         long,
+        conflicts_with_all = ["ephemeral", "resume", "continue_session", "name", "jsonl"],
+        help_heading = "Sessions",
+        help = "Pick a session from a numbered list before starting"
+    )]
+    pub(super) choose: bool,
+    #[arg(
+        long,
         value_name = "NAME",
         conflicts_with_all = ["ephemeral", "resume", "continue_session"],
         help_heading = "Sessions",
@@ -91,7 +98,7 @@ pub(super) struct PersistenceArgs {
     pub(super) name: Option<String>,
     #[arg(
         long,
-        conflicts_with_all = ["session_store", "resume", "continue_session", "name"],
+        conflicts_with_all = ["session_store", "resume", "continue_session", "name", "choose"],
         help_heading = "Sessions",
         help = "Keep this run's sessions in a temporary database that is discarded on exit"
     )]
@@ -201,7 +208,7 @@ fn resolve_launch(args: CliSessionArgs, shared: SharedArgs) -> Result<SessionLau
         require_workspace_directory(workspace)?;
     }
     let prompt = one_shot_prompt(prompt)?;
-    let session = persistence.request();
+    let mut session = persistence.request();
     let name = persistence.name.clone();
     let runtime = match (persistence.local, persistence.attach.clone()) {
         (true, _attach) => RuntimeChoice::Local,
@@ -219,6 +226,21 @@ fn resolve_launch(args: CliSessionArgs, shared: SharedArgs) -> Result<SessionLau
             None => (default_runtime_database()?, None),
         }
     };
+    if persistence.choose {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Err(usage_error(
+                "--choose requires a terminal; pass --resume SESSION instead",
+            ));
+        }
+        let workspace = super::inspect::canonical_workspace(shared.workspace.as_deref())?;
+        let sessions = super::inspect::recent_sessions(&database, &workspace)?;
+        let chosen = super::inspect::choose_session(
+            &sessions,
+            &mut io::stdin().lock(),
+            &mut io::stdout().lock(),
+        )?;
+        session = SessionRequest::Resume(chosen);
+    }
     let instructions = match instructions {
         Some(path) => Some(
             std::fs::read_to_string(&path).map_err(|error| CliError::Io {
