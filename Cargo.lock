@@ -144,6 +144,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ansi-plugin"
+version = "0.1.0"
+dependencies = [
+ "ansi-substrate",
+ "base64 0.22.1",
+ "clap",
+ "jsonschema",
+ "serde",
+ "serde_json",
+ "yaml_serde",
+]
+
+[[package]]
 name = "ansi-substrate"
 version = "0.1.0"
 dependencies = [

@@ -23,6 +23,7 @@ crates/ipc/          ansi-ipc, implementing spec/ipc-v0.md
 crates/manifest/     ansi-manifest, agent declarations, skills, schedules, events
 crates/dispatch/     ansi-dispatch, the SQLite journal store, queues, claims, waits
 crates/executor/     ansi-executor, the Executor trait and the local filesystem executor
+crates/plugin/       ansi-plugin, plugin manifests, curated commands, projection, permissions
 crates/agent/        ansi-agent, the provider-neutral runner, model gateways, tool declarations
 spec/                the specifications and their conformance vectors
 ```
@@ -53,13 +54,13 @@ ui ──────┼──▶ interpreter ──▶ transcript
          │         ▲
          └──▶ host ┘ (implements SessionHost)
                │
-   ┌───────────┼──────────┬──────────┐
-   ▼           ▼          ▼          ▼
- agent      dispatch   manifest     ipc
-   │           │
- executor   journal
-   │           │
-   └───▶ substrate ◀───┘
+   ┌───────────┼──────────┬──────────┬──────────┐
+   ▼           ▼          ▼          ▼          ▼
+ agent      dispatch   manifest     ipc      plugin
+   │           │                               │
+ executor   journal                            │
+   │           │                               │
+   └───▶ substrate ◀───┴───────────────────────┘
 ```
 
 - `substrate`: canonical JSON, domain-separated BLAKE3 addresses, objects,
@@ -72,6 +73,9 @@ ui ──────┼──▶ interpreter ──▶ transcript
   schemas, and whole-project validation.
 - `executor`: the `Executor` trait (read, write, list, edit, patch, grep,
   ast_grep, bash) and `LocalExecutor`. A sandbox is a second implementation.
+- `plugin`: the plugin manifest, its curated command line, the projection
+  onto a server's tool catalogue, renderers, and permission classes. Pure:
+  the host performs the call it plans.
 - `agent`: the runner. It builds prompts from a session's timeline, calls the
   model, validates tool calls, runs them through an executor, and appends one
   journal event per model call and tool call as it goes.
@@ -132,4 +136,6 @@ ui ──────┼──▶ interpreter ──▶ transcript
 - An agent: a Markdown file in the workspace's `agents/` directory; no code.
 - A connector: a process speaking ipc-v0, launched by the host's process
   executor.
+- A plugin: a manifest and a skill under `plugins/<name>/`; no code. The
+  manifest maps subcommands onto an MCP server's tools.
 - A UI: consume `interpreter` only and hand it a `SessionHost`.
