@@ -52,6 +52,9 @@ impl CodexCredentials {
 
 /// Builds one streaming Responses request.
 ///
+/// The Codex backend rejects `max_output_tokens`, so the input's token cap is
+/// never sent.
+///
 /// # Examples
 ///
 /// ```
@@ -85,7 +88,6 @@ pub fn responses_request(input: &ModelInput) -> Result<Map<String, Value>, Agent
     body.insert("model".to_owned(), Value::String(model.clone()));
     body.insert("stream".to_owned(), Value::Bool(true));
     body.insert("store".to_owned(), Value::Bool(false));
-    body.insert("max_output_tokens".to_owned(), json!(input.max_tokens));
     body.insert(
         "input".to_owned(),
         Value::Array(responses_input_items(&input.messages)),

@@ -283,7 +283,7 @@ async fn http_gateway_selects_responses_and_normalizes_usage() {
     let body: Value = serde_json::from_str(body).unwrap();
     assert_eq!(body["stream"], true);
     assert_eq!(body["store"], false);
-    assert_eq!(body["max_output_tokens"], 64);
+    assert!(body.get("max_output_tokens").is_none());
     assert!(body.get("tools").is_none());
 }
 
