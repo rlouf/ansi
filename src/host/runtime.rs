@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ansi_dispatch::{
     AttemptCompletion, AttemptFailure, AttemptFailureCode, ClaimToken, Dispatch, Effect,
-    EffectDeliverySemantics, EffectStatus, EgressDeliveryClaim, QueueClaim, QueueItemId,
+    EffectDeliverySemantics, EffectStatus, EgressDeliveryClaim, QueueClaim, QueueItemId, QueueLane,
     RetryPolicy, Route, RuntimeEventIdentity, effect_key, route_event,
 };
 use ansi_journal::{DraftEvent, Event, EventFilter};
@@ -29,6 +29,7 @@ use crate::host::{
 
 const DUE_ADVANCE_LIMIT: usize = 128;
 const AGENT_CAPACITY: usize = 4;
+const INTERACTIVE_CAPACITY: usize = 2;
 const AGENT_LEASE_MS: u64 = 60_000;
 const AGENT_HEARTBEAT_MS: i64 = 15_000;
 const AGENT_WORKER_NAME: &str = "native-agent";
@@ -666,6 +667,28 @@ impl Runtime {
             revision,
             Some(agent_runner),
             Some(egress),
+            Lanes::server(),
+        )
+    }
+
+    /// Opens the actor for one interactive process: it claims direct user
+    /// turns only and never fires schedules, so a REPL beside a server can
+    /// never take the server's work.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the database or the actor cannot start.
+    pub fn start_interactive(
+        database_path: impl AsRef<Path>,
+        revision: ProjectRevision,
+    ) -> Result<Self, RuntimeError> {
+        let agent_runner = built_in_agent_runner();
+        Self::start_inner(
+            database_path.as_ref(),
+            revision,
+            Some(agent_runner),
+            None,
+            Lanes::interactive_only(),
         )
     }
 
@@ -674,6 +697,7 @@ impl Runtime {
         revision: ProjectRevision,
         agent_runner: Option<Arc<AgentRunner>>,
         egress: Option<EgressServices>,
+        lanes: Lanes,
     ) -> Result<Self, RuntimeError> {
         let routes = revision
             .routes()
@@ -710,6 +734,7 @@ impl Runtime {
                     actor_progress,
                     agent_runner,
                     egress,
+                    lanes,
                 )
             })
             .map_err(|error| RuntimeError::new(format!("cannot start dispatch actor: {error}")))?;
@@ -726,7 +751,13 @@ impl Runtime {
         database_path: impl AsRef<Path>,
         revision: ProjectRevision,
     ) -> Result<Self, RuntimeError> {
-        Self::start_inner(database_path.as_ref(), revision, None, None)
+        Self::start_inner(
+            database_path.as_ref(),
+            revision,
+            None,
+            None,
+            Lanes::server(),
+        )
     }
 
     #[cfg(test)]
@@ -735,7 +766,28 @@ impl Runtime {
         revision: ProjectRevision,
         agent_runner: Arc<AgentRunner>,
     ) -> Result<Self, RuntimeError> {
-        Self::start_inner(database_path.as_ref(), revision, Some(agent_runner), None)
+        Self::start_inner(
+            database_path.as_ref(),
+            revision,
+            Some(agent_runner),
+            None,
+            Lanes::server(),
+        )
+    }
+
+    #[cfg(test)]
+    fn start_interactive_with_test_agent_runner(
+        database_path: impl AsRef<Path>,
+        revision: ProjectRevision,
+        agent_runner: Arc<AgentRunner>,
+    ) -> Result<Self, RuntimeError> {
+        Self::start_inner(
+            database_path.as_ref(),
+            revision,
+            Some(agent_runner),
+            None,
+            Lanes::interactive_only(),
+        )
     }
 
     #[cfg(test)]
@@ -754,6 +806,7 @@ impl Runtime {
                 runner: egress_runner,
                 targets,
             }),
+            Lanes::server(),
         )
     }
 
@@ -953,6 +1006,37 @@ struct ActorState {
     active_agents: BTreeMap<String, ActiveAgent>,
     active_egress: BTreeMap<String, ActiveEgress>,
     egress: Option<EgressServices>,
+    lanes: Lanes,
+}
+
+/// How many agents may run at once in each lane.
+///
+/// Interactive turns have their own capacity and are claimed first, so a
+/// person's turn never waits behind scheduled work.
+#[derive(Clone, Copy, Debug)]
+pub struct Lanes {
+    interactive: usize,
+    background: usize,
+}
+
+impl Lanes {
+    fn server() -> Self {
+        Self {
+            interactive: INTERACTIVE_CAPACITY,
+            background: AGENT_CAPACITY,
+        }
+    }
+
+    fn interactive_only() -> Self {
+        Self {
+            interactive: INTERACTIVE_CAPACITY,
+            background: 0,
+        }
+    }
+
+    fn capacity(self) -> usize {
+        self.interactive.saturating_add(self.background)
+    }
 }
 
 struct ActiveAgent {
@@ -960,6 +1044,7 @@ struct ActiveAgent {
     cancellation: CancellationToken,
     heartbeat_at_ms: i64,
     thread: thread::JoinHandle<()>,
+    lane: QueueLane,
 }
 
 struct EgressServices {
@@ -1030,6 +1115,7 @@ fn run_actor(
     progress: broadcast::Sender<AgentProgress>,
     agent_runner: Option<Arc<AgentRunner>>,
     egress: Option<EgressServices>,
+    lanes: Lanes,
 ) {
     let now_ms = current_time_ms().unwrap_or(0);
     let mut state = ActorState {
@@ -1041,6 +1127,7 @@ fn run_actor(
         active_agents: BTreeMap::new(),
         active_egress: BTreeMap::new(),
         egress,
+        lanes,
     };
     if refresh_actor_state(&mut dispatch, &mut state, &sender, agent_runner.as_ref())
         .unwrap_or(false)
@@ -1336,6 +1423,9 @@ fn tick_schedules(
     now_ms: i64,
 ) -> Result<usize, RuntimeError> {
     state.next_schedule_tick_ms = now_ms.saturating_add(SCHEDULE_TICK_INTERVAL_MS);
+    if state.lanes.background == 0 {
+        return Ok(0);
+    }
     let mut ids = UuidIdSource::new("scheduler");
     let requested = state
         .scheduler
@@ -1438,15 +1528,38 @@ fn fill_agent_lane(
         return Ok(false);
     };
     let mut claimed = false;
-    while state.active_agents.len() < AGENT_CAPACITY {
+    let mut lane = QueueLane::Interactive;
+    loop {
+        let (active, capacity) = match lane {
+            QueueLane::Interactive => (
+                active_in_lane(state, QueueLane::Interactive),
+                state.lanes.interactive,
+            ),
+            QueueLane::Background => (
+                active_in_lane(state, QueueLane::Background),
+                state.lanes.background,
+            ),
+            QueueLane::Any => (state.active_agents.len(), state.lanes.capacity()),
+        };
+        if active >= capacity {
+            if lane == QueueLane::Interactive {
+                lane = QueueLane::Background;
+                continue;
+            }
+            break;
+        }
         let now_ms = current_time_ms()?;
         let token = ClaimToken::new(next_event_id("claim")).map_err(|error| {
             RuntimeError::new(format!("cannot create native agent claim: {error}"))
         })?;
         let Some(claim) = dispatch
-            .claim_next_queue_item(AGENT_WORKER_NAME, token, AGENT_LEASE_MS, now_ms)
+            .claim_next_queue_item_in_lane(AGENT_WORKER_NAME, token, AGENT_LEASE_MS, now_ms, lane)
             .map_err(|error| RuntimeError::new(error.to_string()))?
         else {
+            if lane == QueueLane::Interactive {
+                lane = QueueLane::Background;
+                continue;
+            }
             break;
         };
         claimed = true;
@@ -1523,10 +1636,21 @@ fn fill_agent_lane(
                 cancellation,
                 heartbeat_at_ms: now_ms.saturating_add(AGENT_HEARTBEAT_MS),
                 thread,
+                lane,
             },
         );
     }
     Ok(claimed)
+}
+
+fn active_in_lane(state: &ActorState, lane: QueueLane) -> usize {
+    let mut count = 0;
+    for active in state.active_agents.values() {
+        if active.lane == lane {
+            count += 1;
+        }
+    }
+    count
 }
 
 fn plan_pending_egress(dispatch: &mut Dispatch, state: &ActorState) -> Result<bool, RuntimeError> {
@@ -2157,7 +2281,7 @@ fn status(
         wake_epoch: wake.epoch(),
         queue,
         active_agents: state.active_agents.len(),
-        agent_capacity: AGENT_CAPACITY,
+        agent_capacity: state.lanes.capacity(),
         active_egress: state.active_egress.len(),
         egress_capacity: EGRESS_CAPACITY,
         pending_egress,
@@ -2262,6 +2386,53 @@ mod tests {
                 0,
             )],
         ))
+    }
+
+    #[test]
+    fn an_interactive_runtime_claims_user_turns_but_never_routed_work() {
+        let temporary = TempDir::new().expect("temporary directory");
+        let revision = project(temporary.path());
+        let (ran_sender, ran) = mpsc::channel();
+        let runtime = Runtime::start_interactive_with_test_agent_runner(
+            temporary.path().join("zeta.sqlite3"),
+            revision.clone(),
+            Arc::new(move |task, _cancellation| {
+                let _sent = ran_sender.send(task.event.event_type.clone());
+                completed_agent_execution()
+            }),
+        )
+        .expect("interactive runtime");
+        runtime.ingest(draft(1)).expect("routed ingress");
+        assert!(
+            ran.recv_timeout(Duration::from_millis(400)).is_err(),
+            "routed work must stay queued for a server"
+        );
+        let status = runtime.status().expect("runtime status");
+        assert_eq!(status.queue.get("available"), Some(&1));
+
+        let request = ansi_dispatch::SessionMessageRequest::new(
+            "hello",
+            "worker",
+            "session-lane".parse().expect("session id"),
+            revision.revision_id(),
+            "run-lane".parse().expect("run id"),
+        );
+        let now = current_time_ms().expect("clock");
+        let identities = ansi_dispatch::SessionMessageIdentities::new(
+            runtime_identity(now),
+            runtime_identity(now),
+            runtime_identity(now),
+        );
+        runtime
+            .mutate(move |dispatch| dispatch.submit_session_message(&request, identities))
+            .expect("actor")
+            .expect("session message");
+        assert_eq!(
+            ran.recv_timeout(Duration::from_secs(5))
+                .expect("the user turn runs"),
+            "session.message.requested"
+        );
+        runtime.shutdown().expect("runtime shutdown");
     }
 
     #[test]

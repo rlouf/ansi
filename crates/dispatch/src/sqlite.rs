@@ -3,6 +3,7 @@
 mod attempts;
 mod cancellation;
 mod coordination;
+pub use coordination::QueueLane;
 mod effects;
 mod journal;
 mod projection;

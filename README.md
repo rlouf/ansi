@@ -161,6 +161,10 @@ ansi stop
 runs the workspace's declared agents on their schedules. Stop it with Ctrl-C or
 `ansi stop` from another terminal.
 
+A server keeps a separate lane for interactive turns, served before scheduled
+work, so a person's turn never waits behind a batch. A REPL running its own
+runtime claims interactive turns only and never fires schedules.
+
 While a server is running, plain `ansi` attaches to it: turns are submitted to
 the server over its Unix socket and followed through its event notifications,
 while history and inspection read the shared database directly. `--local`

@@ -4973,3 +4973,78 @@ fn append_session_wait(dispatch: &mut Dispatch) {
         })
         .unwrap();
 }
+
+#[test]
+fn lanes_separate_direct_user_turns_from_routed_work() {
+    let mut dispatch = Dispatch::open_in_memory().unwrap();
+    let session_id = SessionId::from_str("session-lanes").unwrap();
+    let background = route_specific_work(
+        &mut dispatch,
+        Event {
+            id: "lane-background-event".to_owned(),
+            event_type: "example.created".to_owned(),
+            source: "test".to_owned(),
+            payload: serde_json::Map::new(),
+            idempotency_key: None,
+            caused_by: None,
+            session_id: Some("session-background".to_owned()),
+            run_id: None,
+            turn_id: None,
+            timestamp_ms: 100,
+            cursor: None,
+        },
+        "worker",
+        "session-background",
+        None,
+    );
+    let request = SessionMessageRequest::new(
+        "hello",
+        "worker",
+        session_id.clone(),
+        "revision-1",
+        RunId::from_str("run-lanes").unwrap(),
+    );
+    let submitted = dispatch
+        .submit_session_message(
+            &request,
+            SessionMessageIdentities::new(
+                RuntimeEventIdentity::new("lanes-wait-cancelled", 200).unwrap(),
+                RuntimeEventIdentity::new("lanes-message-requested", 201).unwrap(),
+                RuntimeEventIdentity::new("lanes-message-available", 202).unwrap(),
+            ),
+        )
+        .unwrap();
+
+    let interactive = dispatch
+        .claim_next_queue_item_in_lane(
+            "worker-a",
+            ClaimToken::new("lanes-token-1").unwrap(),
+            1_000,
+            300,
+            ansi_dispatch::QueueLane::Interactive,
+        )
+        .unwrap()
+        .expect("the direct user turn is interactive work");
+    assert_eq!(interactive.queue_item_id(), submitted.queue_item_id());
+    let nothing = dispatch
+        .claim_next_queue_item_in_lane(
+            "worker-a",
+            ClaimToken::new("lanes-token-2").unwrap(),
+            1_000,
+            300,
+            ansi_dispatch::QueueLane::Interactive,
+        )
+        .unwrap();
+    assert!(nothing.is_none(), "routed work is not interactive");
+    let routed = dispatch
+        .claim_next_queue_item_in_lane(
+            "worker-b",
+            ClaimToken::new("lanes-token-3").unwrap(),
+            1_000,
+            300,
+            ansi_dispatch::QueueLane::Background,
+        )
+        .unwrap()
+        .expect("routed work is background work");
+    assert_eq!(routed.queue_item_id(), &background);
+}

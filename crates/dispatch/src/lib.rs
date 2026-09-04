@@ -27,7 +27,7 @@ pub use routing::{
     render_event_template, route_event, EventPattern, Route, RouteDecision, SessionError,
     SessionRule,
 };
-pub use sqlite::{Dispatch, DispatchError};
+pub use sqlite::{Dispatch, DispatchError, QueueLane};
 pub use state::{
     classify_attempt_failure_code, AttemptFailureCode, AttemptStatus, FailureClass,
     QueueItemStatus, RetryPolicy, RetryPolicyError, StateParseError, TransitionError,

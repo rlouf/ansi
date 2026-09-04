@@ -25,6 +25,27 @@ impl Dispatch {
         lease_ms: u64,
         now_ms: i64,
     ) -> Result<Option<QueueClaim>, DispatchError> {
+        self.claim_next_queue_item_in_lane(worker_name, token, lease_ms, now_ms, QueueLane::Any)
+    }
+
+    /// Claims the next available item whose input event belongs to `lane`.
+    ///
+    /// A direct user turn is interactive work; a schedule firing or a
+    /// declared event is background work. A worker with separate capacity
+    /// for each keeps a person's turn from waiting behind a batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when the worker name is empty, the token is
+    /// already in use, or the store cannot be read.
+    pub fn claim_next_queue_item_in_lane(
+        &mut self,
+        worker_name: &str,
+        token: ClaimToken,
+        lease_ms: u64,
+        now_ms: i64,
+        lane: QueueLane,
+    ) -> Result<Option<QueueClaim>, DispatchError> {
         if worker_name.is_empty() {
             return Err(DispatchError::InvalidCoordinationInput {
                 field: "worker_name",
@@ -41,7 +62,7 @@ impl Dispatch {
                 field: "claim_token",
             });
         }
-        let candidates = claim_candidates(&transaction, now_ms)?;
+        let candidates = claim_candidates(&transaction, now_ms, lane)?;
         for candidate in candidates {
             if !locks_are_available(&transaction, &candidate.lock_keys, now_ms)? {
                 continue;
@@ -220,15 +241,44 @@ struct ClaimCandidate {
     lock_keys: Vec<String>,
 }
 
+/// Selects which queue items a worker will claim.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QueueLane {
+    /// Any available item.
+    Any,
+    /// Items bound by a direct user message.
+    Interactive,
+    /// Items bound by a schedule firing or a declared event.
+    Background,
+}
+
 fn claim_candidates(
     connection: &Connection,
     now_ms: i64,
+    lane: QueueLane,
 ) -> Result<Vec<ClaimCandidate>, DispatchError> {
-    let mut statement = connection
-        .prepare(
-            "SELECT queue.queue_item_id, queue.lock_keys_json
+    let lane_predicate = match lane {
+        QueueLane::Any => "",
+        QueueLane::Interactive => {
+            "AND EXISTS (
+                 SELECT 1 FROM journal_entries AS input
+                 WHERE input.event_id = queue.event_id
+                   AND input.event_type = 'session.message.requested'
+               )"
+        }
+        QueueLane::Background => {
+            "AND NOT EXISTS (
+                 SELECT 1 FROM journal_entries AS input
+                 WHERE input.event_id = queue.event_id
+                   AND input.event_type = 'session.message.requested'
+               )"
+        }
+    };
+    let query = format!(
+        "SELECT queue.queue_item_id, queue.lock_keys_json
              FROM queue_items AS queue
              WHERE queue.status = 'available'
+               {lane_predicate}
                AND COALESCE(queue.available_at, queue.updated_at) <= ?1
                AND NOT EXISTS (
                  SELECT 1 FROM queue_claims AS claim
@@ -251,8 +301,10 @@ fn claim_candidates(
                      )
                  )
                )
-             ORDER BY queue.input_cursor ASC, queue.queue_item_id ASC",
-        )
+             ORDER BY queue.input_cursor ASC, queue.queue_item_id ASC"
+    );
+    let mut statement = connection
+        .prepare(&query)
         .map_err(|error| database_error("prepare claim candidates", error))?;
     let rows = statement
         .query_map(params![now_ms], |row| {

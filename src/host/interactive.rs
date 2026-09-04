@@ -167,7 +167,7 @@ impl InteractiveHost {
             Some(socket) => Backend::attach(&socket, &database)
                 .map_err(|error| session_error(error.to_string()))?,
             None => Backend::Local(
-                Runtime::start(&database, revision.clone())
+                Runtime::start_interactive(&database, revision.clone())
                     .map_err(|error| session_error(error.to_string()))?,
             ),
         };
