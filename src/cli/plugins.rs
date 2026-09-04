@@ -25,6 +25,16 @@ const BUNDLED: &[(&str, &str, &str)] = &[
         include_str!("../../plugins/gmail/plugin.yaml"),
         include_str!("../../plugins/gmail/SKILL.md"),
     ),
+    (
+        "granola",
+        include_str!("../../plugins/granola/plugin.yaml"),
+        include_str!("../../plugins/granola/SKILL.md"),
+    ),
+    (
+        "linear",
+        include_str!("../../plugins/linear/plugin.yaml"),
+        include_str!("../../plugins/linear/SKILL.md"),
+    ),
 ];
 
 /// `ansi plugins` arguments.
@@ -328,7 +338,14 @@ fn connect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
     let registration = oauth::registration(provider).map_err(|error| CliError::Session {
         message: error.to_string(),
     })?;
-    let endpoints = oauth::Endpoints::of(provider);
+    let Some(endpoints) = oauth::Endpoints::of(provider) else {
+        return Err(CliError::Session {
+            message: format!(
+                "{} authorizes through its server's own metadata, which this build does not follow yet",
+                manifest.name
+            ),
+        });
+    };
     let mut stderr = io::stderr().lock();
     let _written = writeln!(
         stderr,
@@ -450,6 +467,7 @@ fn accounts(name: &str, json: bool) -> Result<u8, CliError> {
 fn provider_name(provider: OAuthProvider) -> &'static str {
     match provider {
         OAuthProvider::Google => "Google",
+        OAuthProvider::Mcp => "the service",
     }
 }
 

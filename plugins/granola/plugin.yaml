@@ -1,0 +1,76 @@
+name: granola
+version: 1
+description: Read meeting notes and transcripts from Granola.
+skill: SKILL.md
+
+server:
+  transport: http
+  url: https://mcp.granola.ai/mcp
+
+auth:
+  kind: oauth2
+  provider: mcp
+  scopes:
+    - mcp
+  accounts: multiple
+  identity:
+    tool: get_account_info
+    field: email
+
+commands:
+  meetings:
+    tool: list_meetings
+    permission: read
+    args:
+      range:
+        flag: range
+        maps: time_range
+        default: last_30_days
+      from:
+        flag: from
+        maps: custom_start
+      to:
+        flag: to
+        maps: custom_end
+      folder:
+        flag: folder
+        maps: folder_id
+    output: text
+
+  meeting.get:
+    tool: get_meetings
+    permission: read
+    args:
+      ids:
+        positional: 1
+        maps: meeting_ids
+        repeatable: false
+        kind: string
+    output: text
+
+  transcript:
+    tool: get_meeting_transcript
+    permission: read
+    args:
+      id:
+        positional: 1
+        maps: meeting_id
+    output: text
+
+  folders:
+    tool: list_meeting_folders
+    permission: read
+    output: text
+
+  ask:
+    tool: query_granola_meetings
+    permission: read
+    args:
+      query:
+        positional: 1
+    output: text
+
+  whoami:
+    tool: get_account_info
+    permission: read
+    output: text

@@ -223,7 +223,12 @@ fn render_table(
     rows_field: &str,
     cursor: Option<&str>,
 ) -> Result<String, PluginError> {
-    let rows = match lookup(result, rows_field) {
+    let rows = if rows_field == "." {
+        Some(result)
+    } else {
+        lookup(result, rows_field)
+    };
+    let rows = match rows {
         Some(Value::Array(rows)) => rows.clone(),
         Some(Value::Null) | None => Vec::new(),
         Some(other) => {

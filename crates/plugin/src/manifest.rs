@@ -148,6 +148,19 @@ pub struct AuthSpec {
     pub scopes: Vec<String>,
     /// Whether more than one account may be connected.
     pub accounts: Accounts,
+    /// A tool whose result names the connected account, when the provider
+    /// offers no identity endpoint of its own.
+    pub identity: Option<IdentitySpec>,
+}
+
+/// A tool call that names the account behind a connection.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentitySpec {
+    /// The tool to call with no arguments.
+    pub tool: String,
+    /// The field of its result holding the account name.
+    pub field: String,
 }
 
 /// The identity providers the host knows how to authorize against.
@@ -156,6 +169,9 @@ pub struct AuthSpec {
 pub enum OAuthProvider {
     /// Google accounts, through Google's OAuth 2.0 endpoints.
     Google,
+    /// The server's own authorization, discovered from its metadata as the
+    /// MCP specification describes, registering the client dynamically.
+    Mcp,
 }
 
 /// The authentication kinds a plugin may declare.
@@ -245,6 +261,7 @@ struct AuthDocument {
     provider: OAuthProvider,
     scopes: Vec<String>,
     accounts: Accounts,
+    identity: Option<IdentitySpec>,
 }
 
 #[derive(Deserialize)]
@@ -362,7 +379,16 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         provider,
         scopes,
         accounts,
+        identity,
     } = auth;
+    if let Some(identity) = &identity {
+        if identity.tool.is_empty() || identity.field.is_empty() {
+            return Err(ManifestError::new(
+                Some("auth.identity"),
+                "must name a tool and a field",
+            ));
+        }
+    }
     if scopes.is_empty() {
         return Err(ManifestError::new(
             Some("auth.scopes"),
@@ -374,6 +400,7 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         provider,
         scopes,
         accounts,
+        identity,
     };
     if commands.is_empty() {
         return Err(ManifestError::new(

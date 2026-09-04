@@ -142,10 +142,10 @@ plugins:
 
 Commands that act toward other people, such as sending, are never run for
 the model; they return `approval_required` and the person runs the command
-from the REPL. The Gmail and Drive plugins that ship with ansi are
-read-only; `drive search 'quarterly report'`, `drive file read FILE_ID`, and
-`drive file download FILE_ID --output report.pdf` are the Drive shape of the
-same idea. Connecting either needs a Google OAuth client: set `ANSI_GOOGLE_CLIENT_ID` and
+from the REPL. Four read-only plugins ship with ansi: `gmail`, `drive`,
+`linear`, and `granola`. Linear and Granola connect with a browser sign-in
+and nothing else, because their servers register clients dynamically.
+Connecting Gmail or Drive needs a Google OAuth client: set `ANSI_GOOGLE_CLIENT_ID` and
 `ANSI_GOOGLE_CLIENT_SECRET`, or write `~/.ansi/oauth/google.json` with
 `client_id` and `client_secret`, until a maintained registration ships.
 

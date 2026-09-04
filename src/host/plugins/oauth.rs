@@ -69,15 +69,17 @@ pub struct Endpoints {
 }
 
 impl Endpoints {
-    /// Returns the endpoints of a known provider.
-    pub fn of(provider: OAuthProvider) -> Self {
+    /// Returns the fixed endpoints of a provider that publishes no
+    /// discovery metadata; a discovered provider has none here.
+    pub fn of(provider: OAuthProvider) -> Option<Self> {
         match provider {
-            OAuthProvider::Google => Endpoints {
+            OAuthProvider::Mcp => None,
+            OAuthProvider::Google => Some(Endpoints {
                 authorize_url: "https://accounts.google.com/o/oauth2/v2/auth".to_owned(),
                 token_url: "https://oauth2.googleapis.com/token".to_owned(),
                 identity_url: "https://gmail.googleapis.com/gmail/v1/users/me/profile".to_owned(),
                 identity_field: "emailAddress".to_owned(),
-            },
+            }),
         }
     }
 }
@@ -120,6 +122,11 @@ pub fn registration(provider: OAuthProvider) -> Result<Registration, OAuthError>
             "ANSI_GOOGLE_CLIENT_SECRET",
             "google.json",
         ),
+        OAuthProvider::Mcp => {
+            return Err(OAuthError::new(
+                "a discovered provider registers its client dynamically",
+            ));
+        }
     };
     if let Ok(client_id) = std::env::var(id_variable)
         && !client_id.is_empty()
@@ -142,6 +149,7 @@ pub fn registration(provider: OAuthProvider) -> Result<Registration, OAuthError>
     }
     let bundled = match provider {
         OAuthProvider::Google => BUNDLED_GOOGLE_CLIENT,
+        OAuthProvider::Mcp => None,
     };
     if let Some((client_id, client_secret)) = bundled {
         return Ok(Registration {
@@ -156,6 +164,7 @@ pub fn registration(provider: OAuthProvider) -> Result<Registration, OAuthError>
         "this build of ansi ships no OAuth client for {}; set {id_variable} and {secret_variable}, or write {location} with client_id and client_secret",
         match provider {
             OAuthProvider::Google => "Google",
+            OAuthProvider::Mcp => "this server",
         }
     )))
 }

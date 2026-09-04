@@ -30,8 +30,8 @@ pub use invocation::{
     BackendCall, ErrorCode, Format, Plan, Planned, PluginError, Rendered, RenderedFile,
 };
 pub use manifest::{
-    parse_manifest, Accounts, AuthKind, AuthSpec, ManifestError, OAuthProvider, PluginManifest,
-    PluginName, ServerSpec, Transport,
+    parse_manifest, Accounts, AuthKind, AuthSpec, IdentitySpec, ManifestError, OAuthProvider,
+    PluginManifest, PluginName, ServerSpec, Transport,
 };
 pub use permission::{decide, Decision, Grants, Permission, Source};
 pub use projection::render;

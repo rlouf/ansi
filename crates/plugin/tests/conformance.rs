@@ -432,6 +432,46 @@ next: --cursor page2
 }
 
 #[test]
+fn a_root_level_list_renders_as_a_table() {
+    let source = GMAIL.replace("rows: threads", "rows: \".\"");
+    let manifest = parse_manifest(source.as_bytes()).expect("parses");
+    let Planned::Call(plan) = plan(&manifest, &catalogue(), &argv(&["search", "x"])).unwrap()
+    else {
+        panic!("expected a call");
+    };
+    let rendered = render(
+        &plan,
+        &json!([{"id": "1", "subject": "a"}, {"id": "2", "subject": "b"}]),
+    )
+    .unwrap();
+    assert_eq!(
+        rendered.stdout,
+        "ID  DATE  FROM  SUBJECT  MESSAGES  LABELIDS\n1               a\n2               b\n"
+    );
+}
+
+#[test]
+fn a_discovered_provider_may_name_its_identity_tool() {
+    let source = GMAIL.replace("provider: google", "provider: mcp").replace(
+        "accounts: multiple",
+        "accounts: multiple\n  identity: {tool: get_account_info, field: email}",
+    );
+    let manifest = parse_manifest(source.as_bytes()).expect("parses");
+    assert_eq!(manifest.auth.provider, ansi_plugin::OAuthProvider::Mcp);
+    let identity = manifest.auth.identity.expect("identity is declared");
+    assert_eq!(identity.tool, "get_account_info");
+    assert_eq!(identity.field, "email");
+    let broken = GMAIL.replace(
+        "accounts: multiple",
+        "accounts: multiple\n  identity: {tool: '', field: email}",
+    );
+    assert!(parse_manifest(broken.as_bytes())
+        .unwrap_err()
+        .to_string()
+        .contains("identity"));
+}
+
+#[test]
 fn json_format_prints_the_structured_result_verbatim() {
     let plan = planned(&["search", "pilot", "--json"]);
     let result = json!({"threads": [{"id": "18c4"}], "nextPageToken": "p"});

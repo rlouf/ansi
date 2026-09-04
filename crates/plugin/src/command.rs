@@ -139,7 +139,7 @@ pub enum OutputSpec {
     Table {
         /// The columns, by field name in each row.
         columns: Vec<String>,
-        /// The field holding the row list.
+        /// The field holding the row list, or `.` when the result is the list.
         rows: String,
         /// The field holding the next page token, if the server pages.
         cursor: Option<String>,
