@@ -13,7 +13,7 @@ watching.
 ```console
 $ cd my-project
 $ ansi
-/home/me/my-project · interactive
+/home/me/my-project · gpt-5.6-sol
 
 1 │ Find and fix the failing parser tests
 

@@ -285,12 +285,16 @@ fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, String), CliErro
             ));
         }
     }
-    let header = format!(
-        "{} · {} · {}",
-        host.workspace().display(),
-        host.agent_slug(),
-        host.backend_description()
-    );
+    let mut header = host.workspace().display().to_string();
+    if let Some(model) = host.model_name() {
+        header.push_str(&format!(" · {model}"));
+    }
+    if host.agent_slug() != crate::host::INTERACTIVE_AGENT {
+        header.push_str(&format!(" · {}", host.agent_slug()));
+    }
+    if host.backend_description() != "local" {
+        header.push_str(&format!(" · {}", host.backend_description()));
+    }
     Ok((host.keep(ephemeral), header))
 }
 

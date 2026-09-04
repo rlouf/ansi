@@ -214,6 +214,15 @@ impl InteractiveHost {
         &self.agent.slug
     }
 
+    /// Returns the name of the model the session's agent resolves to, when
+    /// a profile is configured.
+    #[must_use]
+    pub fn model_name(&self) -> Option<String> {
+        host_model::resolve(self.agent.model.as_ref(), &self.workspace, &self.session)
+            .ok()
+            .map(|resolved| resolved.selection.name)
+    }
+
     /// Keeps a value alive for as long as the host, such as a temporary
     /// directory holding an ephemeral database.
     #[must_use]
