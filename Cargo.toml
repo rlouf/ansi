@@ -30,6 +30,7 @@ ansi-dispatch = { path = "crates/dispatch" }
 ansi-ipc = { path = "crates/ipc" }
 ansi-journal = { path = "crates/journal" }
 ansi-manifest = { path = "crates/manifest" }
+ansi-plugin = { path = "crates/plugin" }
 ansi-substrate = { path = "crates/substrate" }
 base64 = "0.22"
 blake3.workspace = true

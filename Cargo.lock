@@ -43,6 +43,7 @@ dependencies = [
  "ansi-ipc",
  "ansi-journal",
  "ansi-manifest",
+ "ansi-plugin",
  "ansi-substrate",
  "base64 0.22.1",
  "blake3",
