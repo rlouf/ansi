@@ -64,6 +64,13 @@ commands:
       attachment_id: {positional: 2}
     output: {file: data, encoding: base64url, flag: output}
 
+  read:
+    tool: read_file_content
+    permission: read
+    args:
+      file_id: {positional: 1, maps: fileId}
+    output: {text: fileContent}
+
   draft.send:
     tool: send_draft
     permission: sensitive
@@ -119,6 +126,13 @@ fn catalogue() -> ToolCatalogue {
         },
     );
     catalogue.insert(
+        "read_file_content",
+        ToolSpec {
+            description: String::new(),
+            input_schema: json!({"type": "object", "required": ["fileId"]}),
+        },
+    );
+    catalogue.insert(
         "send_draft",
         ToolSpec {
             description: String::new(),
@@ -169,6 +183,7 @@ fn gmail_manifest_parses_with_a_stable_identity() {
             "attachment.download",
             "draft.send",
             "message.get",
+            "read",
             "search",
             "thread.get"
         ]
@@ -513,6 +528,28 @@ fn file_rendering_decodes_base64url_for_the_output_path() {
 
     let error = render(&plan, &json!({"size": 5})).expect_err("data is missing");
     assert_eq!(error.code, ErrorCode::ConnectorUnavailable);
+}
+
+#[test]
+fn a_text_field_is_printed_verbatim() {
+    let plan = planned(&["read", "f1"]);
+    let result =
+        json!({"fileContent": "Title\n\n  indented line\n", "textFormattingNotSupported": false});
+    let rendered = render(&plan, &result).expect("renders");
+    assert_eq!(rendered.stdout, "Title\n\n  indented line\n");
+    let rendered = render(&plan, &json!({"fileContent": ""})).expect("renders");
+    assert_eq!(rendered.stdout, "\n");
+    let rendered = render(&plan, &json!({})).expect("renders");
+    assert_eq!(rendered.stdout, "null\n");
+}
+
+#[test]
+fn file_decoding_accepts_either_base64_alphabet() {
+    let plan = planned(&["attachment", "download", "m1", "ATT1", "--output", "x.bin"]);
+    let standard = render(&plan, &json!({"data": "+/8="})).expect("standard alphabet decodes");
+    assert_eq!(standard.file.unwrap().bytes, vec![0xFB, 0xFF]);
+    let url_safe = render(&plan, &json!({"data": "-_8"})).expect("url-safe alphabet decodes");
+    assert_eq!(url_safe.file.unwrap().bytes, vec![0xFB, 0xFF]);
 }
 
 #[test]

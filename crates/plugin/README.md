@@ -16,9 +16,9 @@ I/O. The host owns the server, the credential, the approval, and the journal.
 - Two backends per command: one catalogued tool, or one authenticated HTTP
   request whose URL is a template over the arguments.
 - Input validation against the tool's JSON Schema from the server's catalogue.
-- Renderers: text, table with paging cursor, readable conversation, named
-  fields, and a decoded file for a caller-chosen path; `--json` for the
-  structured result.
+- Renderers: text, one text field verbatim, table with paging cursor,
+  readable conversation, named fields, and a decoded file for a
+  caller-chosen path; `--json` for the structured result.
 - Permission classes and the one decision rule: a person's own command is
   its own approval; the model needs the matching grant, and sensitive or
   destructive commands return `approval_required`.

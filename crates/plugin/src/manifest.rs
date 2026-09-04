@@ -284,6 +284,9 @@ struct ArgDocument {
 #[serde(untagged)]
 enum OutputDocument {
     Word(String),
+    TextField {
+        text: String,
+    },
     Table {
         table: Vec<String>,
         rows: String,
@@ -686,6 +689,15 @@ fn validate_command(name: &str, document: CommandDocument) -> Result<CommandSpec
                 rows,
                 cursor,
             }
+        }
+        OutputDocument::TextField { text } => {
+            if text.is_empty() {
+                return Err(ManifestError::new(
+                    Some(&format!("{prefix}.output.text")),
+                    "must name a field",
+                ));
+            }
+            OutputSpec::TextField(text)
         }
         OutputDocument::Thread { thread } => OutputSpec::Thread(thread),
         OutputDocument::Fields { fields } => {

@@ -127,6 +127,13 @@ pub fn render(plan: &Plan, result: &Value) -> Result<Rendered, PluginError> {
             stdout: render_text(result)?,
             file: None,
         }),
+        OutputSpec::TextField(field) => {
+            let value = lookup(result, field).unwrap_or(&Value::Null);
+            Ok(Rendered {
+                stdout: render_text(value)?,
+                file: None,
+            })
+        }
         OutputSpec::Table {
             columns,
             rows,
@@ -171,12 +178,16 @@ pub fn render(plan: &Plan, result: &Value) -> Result<Rendered, PluginError> {
     }
 }
 
+/// Decodes with the declared alphabet first and the other second, since
+/// the two are unambiguous and servers do not always document which they
+/// use.
 fn decode(encoded: &str, encoding: Encoding) -> Result<Vec<u8>, PluginError> {
+    let trimmed = encoded.trim_end_matches('=');
+    let url_safe = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed);
+    let standard = base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed);
     let decoded = match encoding {
-        Encoding::Base64url => base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(encoded.trim_end_matches('='))
-            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(encoded)),
-        Encoding::Base64 => base64::engine::general_purpose::STANDARD.decode(encoded),
+        Encoding::Base64url => url_safe.or(standard),
+        Encoding::Base64 => standard.or(url_safe),
     };
     decoded.map_err(|error| {
         PluginError::new(

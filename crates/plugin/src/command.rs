@@ -133,6 +133,8 @@ fn default_subject() -> String {
 pub enum OutputSpec {
     /// A string result as-is, anything else as pretty JSON.
     Text,
+    /// One string field as-is, so a document's text keeps its lines.
+    TextField(String),
     /// One row per element of a list field.
     Table {
         /// The columns, by field name in each row.
@@ -438,6 +440,7 @@ pub fn parse_argv(manifest: &PluginManifest, argv: &[String]) -> Result<ParsedAr
             .get_one::<String>(&output_flag_id(flag))
             .map(PathBuf::from),
         OutputSpec::Text
+        | OutputSpec::TextField(_)
         | OutputSpec::Table { .. }
         | OutputSpec::Thread(_)
         | OutputSpec::Fields(_) => None,

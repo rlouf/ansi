@@ -14,11 +14,18 @@ use crate::host::plugins::{
 };
 
 /// The plugins that ship with ansi.
-const BUNDLED: &[(&str, &str, &str)] = &[(
-    "gmail",
-    include_str!("../../plugins/gmail/plugin.yaml"),
-    include_str!("../../plugins/gmail/SKILL.md"),
-)];
+const BUNDLED: &[(&str, &str, &str)] = &[
+    (
+        "drive",
+        include_str!("../../plugins/drive/plugin.yaml"),
+        include_str!("../../plugins/drive/SKILL.md"),
+    ),
+    (
+        "gmail",
+        include_str!("../../plugins/gmail/plugin.yaml"),
+        include_str!("../../plugins/gmail/SKILL.md"),
+    ),
+];
 
 /// `ansi plugins` arguments.
 #[derive(Debug, Args)]
