@@ -309,10 +309,18 @@ fn served_socket(database: &std::path::Path) -> Result<Option<PathBuf>, CliError
     }
     let held =
         super::serve::lease_is_held(&paths).map_err(|error| CliError::Io { message: error })?;
-    if held && paths.socket().exists() {
-        return Ok(Some(paths.socket().to_path_buf()));
+    if !held {
+        return Ok(None);
     }
-    Ok(None)
+    let metadata =
+        crate::host::runtime_services::RuntimeMetadata::read(&paths).map_err(|error| {
+            CliError::Io {
+                message: error.to_string(),
+            }
+        })?;
+    Ok(metadata
+        .map(|metadata| metadata.socket)
+        .filter(|socket| socket.exists()))
 }
 
 fn run_one_shot(

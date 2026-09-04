@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -79,19 +79,27 @@ pub enum RuntimePhase {
     Stopping,
 }
 
-/// Contains every project-local path owned by the runtime lifecycle.
+/// Contains every path owned by the runtime lifecycle.
+///
+/// Durable state lives in the state directory. The two sockets live in a
+/// short per-user runtime directory keyed by the state directory, because a
+/// Unix socket path is capped near a hundred bytes and a database under a
+/// deep path could otherwise never be served. Clients learn the socket paths
+/// from the owner metadata rather than deriving them.
 ///
 /// # Examples
 ///
 /// ```
-/// let paths = ansi::host::runtime_services::RuntimePaths::new("/tmp/project/.zeta");
-/// assert_eq!(paths.socket(), std::path::Path::new("/tmp/project/.zeta/runtime.sock"));
+/// let paths = ansi::host::runtime_services::RuntimePaths::new("/tmp/project/.ansi");
+/// assert_eq!(paths.dispatch(), std::path::Path::new("/tmp/project/.ansi/ansi.sqlite"));
+/// assert_eq!(paths.socket().parent(), Some(paths.socket_dir()));
 /// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimePaths {
     state_dir: PathBuf,
     lock: PathBuf,
     metadata: PathBuf,
+    socket_dir: PathBuf,
     socket: PathBuf,
     control_socket: PathBuf,
     log: PathBuf,
@@ -103,21 +111,28 @@ impl RuntimePaths {
     /// Derives lifecycle entries beneath one resolved state directory.
     pub fn new(state_dir: impl AsRef<Path>) -> Self {
         let state_dir = state_dir.as_ref().to_path_buf();
+        let socket_dir = socket_dir(&state_dir);
         Self {
             lock: state_dir.join(RUNTIME_LOCK_NAME),
             metadata: state_dir.join(RUNTIME_METADATA_NAME),
-            socket: state_dir.join(RUNTIME_SOCKET_NAME),
-            control_socket: state_dir.join(RUNTIME_CONTROL_SOCKET_NAME),
+            socket: socket_dir.join(RUNTIME_SOCKET_NAME),
+            control_socket: socket_dir.join(RUNTIME_CONTROL_SOCKET_NAME),
             log: state_dir.join(RUNTIME_LOG_NAME),
             active_project: state_dir.join(ACTIVE_PROJECT_NAME),
             dispatch: state_dir.join(DISPATCH_DATABASE_NAME),
             state_dir,
+            socket_dir,
         }
     }
 
     /// Returns the directory containing native runtime state.
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
+    }
+
+    /// Returns the owner-only directory holding both lifecycle sockets.
+    pub fn socket_dir(&self) -> &Path {
+        &self.socket_dir
     }
 
     /// Returns the persistent advisory-lock path.
@@ -279,6 +294,8 @@ impl RuntimeMetadata {
 pub enum RuntimeLifecycleErrorKind {
     /// The state directory cannot be created or inspected safely.
     StateDirectory,
+    /// The socket directory cannot be created or is not owner-only.
+    SocketDirectory,
     /// The persistent lease file cannot be opened or locked.
     Lease,
     /// Another process currently owns the lifecycle lease.
@@ -300,6 +317,7 @@ impl RuntimeLifecycleErrorKind {
     pub fn reason(self) -> &'static str {
         match self {
             RuntimeLifecycleErrorKind::StateDirectory => "state_directory",
+            RuntimeLifecycleErrorKind::SocketDirectory => "socket_directory",
             RuntimeLifecycleErrorKind::Lease => "lease",
             RuntimeLifecycleErrorKind::LeaseHeld => "lease_held",
             RuntimeLifecycleErrorKind::Metadata => "metadata",
@@ -388,6 +406,14 @@ pub struct RuntimeLease {
     _lock: File,
 }
 
+/// Removes the socket directory once nothing is bound in it, so a stopped
+/// server leaves nothing behind in the runtime directory.
+impl Drop for RuntimeLease {
+    fn drop(&mut self) {
+        let _removed = fs::remove_dir(self.paths.socket_dir());
+    }
+}
+
 impl RuntimeLease {
     /// Creates owner-only state and acquires its nonblocking exclusive lease.
     ///
@@ -397,6 +423,7 @@ impl RuntimeLease {
     /// lease entry is unsafe, or another owner holds its advisory lock.
     pub fn acquire(paths: RuntimePaths) -> Result<Self, RuntimeLifecycleError> {
         prepare_runtime_state(paths.state_dir())?;
+        prepare_socket_dir(&paths)?;
         let flags = OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW;
         let mode = Mode::RUSR | Mode::WUSR;
         let lock = open(paths.lock(), flags, mode).map_err(|error| {
@@ -579,6 +606,83 @@ fn prepare_runtime_state(state_dir: &Path) -> Result<(), RuntimeLifecycleError> 
             })
         }
     }
+}
+
+/// Keys the socket directory by the state directory it serves, so a
+/// restarted server finds its own stale sockets and two databases never share
+/// sockets. The directory sits under the per-user runtime directory, which is
+/// short on every platform where the state directory might not be.
+fn socket_dir(state_dir: &Path) -> PathBuf {
+    let resolved = resolved_state_dir(state_dir);
+    let key = blake3::hash(resolved.as_os_str().as_encoded_bytes()).to_hex();
+    runtime_dir().join(format!("ansi-{}", &key[..16]))
+}
+
+/// Resolves the state directory the same way before and after it exists, so
+/// the server that creates it and the clients that find it agree on the key.
+fn resolved_state_dir(state_dir: &Path) -> PathBuf {
+    let mut current = state_dir.to_path_buf();
+    if current.is_relative()
+        && let Ok(working_directory) = std::env::current_dir()
+    {
+        current = working_directory.join(current);
+    }
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(mut resolved) = fs::canonicalize(&current) {
+            for component in missing.iter().rev() {
+                resolved.push(component);
+            }
+            return resolved;
+        }
+        let (Some(name), Some(parent)) = (current.file_name(), current.parent()) else {
+            return state_dir.to_path_buf();
+        };
+        missing.push(name.to_os_string());
+        current = parent.to_path_buf();
+    }
+}
+
+fn runtime_dir() -> PathBuf {
+    for variable in ["XDG_RUNTIME_DIR", "TMPDIR"] {
+        if let Some(directory) = std::env::var_os(variable)
+            && !directory.is_empty()
+        {
+            return PathBuf::from(directory);
+        }
+    }
+    PathBuf::from("/tmp")
+}
+
+/// Creates the socket directory and refuses one this user does not own or
+/// that others can enter, since the runtime directory may be shared.
+pub(crate) fn prepare_socket_dir(paths: &RuntimePaths) -> Result<(), RuntimeLifecycleError> {
+    let directory = paths.socket_dir();
+    let socket_error = |message: String| {
+        RuntimeLifecycleError::new(
+            RuntimeLifecycleErrorKind::SocketDirectory,
+            directory,
+            message,
+        )
+    };
+    fs::create_dir_all(directory).map_err(|error| socket_error(error.to_string()))?;
+    let metadata =
+        fs::symlink_metadata(directory).map_err(|error| socket_error(error.to_string()))?;
+    if !metadata.is_dir() {
+        return Err(socket_error(
+            "the socket path is not a directory".to_owned(),
+        ));
+    }
+    if metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(socket_error(
+            "the socket directory belongs to another user".to_owned(),
+        ));
+    }
+    if metadata.permissions().mode() & 0o777 != 0o700 {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+            .map_err(|error| socket_error(error.to_string()))?;
+    }
+    Ok(())
 }
 
 fn write_runtime_metadata(

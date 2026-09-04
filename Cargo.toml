@@ -32,6 +32,7 @@ ansi-journal = { path = "crates/journal" }
 ansi-manifest = { path = "crates/manifest" }
 ansi-substrate = { path = "crates/substrate" }
 base64 = "0.22"
+blake3.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 chrono-tz = "0.10"
 clap = { version = "4", features = ["derive", "env", "string"], optional = true }

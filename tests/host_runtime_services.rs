@@ -1602,12 +1602,58 @@ fn runtime_paths_use_the_project_local_lifecycle_names() {
     assert_eq!(paths.state_dir(), directory.path());
     assert_eq!(paths.lock(), directory.path().join("runtime.lock"));
     assert_eq!(paths.metadata(), directory.path().join("runtime.json"));
-    assert_eq!(paths.socket(), directory.path().join("runtime.sock"));
+    assert_eq!(paths.socket(), paths.socket_dir().join("runtime.sock"));
     assert_eq!(
         paths.control_socket(),
-        directory.path().join("runtime-control.sock")
+        paths.socket_dir().join("runtime-control.sock")
     );
+    assert_ne!(paths.socket_dir(), directory.path());
     assert_eq!(paths.log(), directory.path().join("runtime.log"));
+}
+
+#[test]
+fn runtime_sockets_do_not_grow_with_the_state_directory() {
+    let directory = tempdir().expect("the runtime path directory must exist");
+    let shallow = RuntimePaths::new(directory.path());
+    let deep_dir = directory
+        .path()
+        .join("a-very-long-directory-name-that-keeps-going")
+        .join("and-another-long-segment-beneath-it")
+        .join("and-one-more-so-the-path-clearly-exceeds-the-limit");
+    let deep = RuntimePaths::new(&deep_dir);
+
+    assert_eq!(
+        shallow.socket().as_os_str().len(),
+        deep.socket().as_os_str().len()
+    );
+    assert_ne!(shallow.socket_dir(), deep.socket_dir());
+    assert_eq!(
+        RuntimePaths::new(directory.path()).socket_dir(),
+        shallow.socket_dir()
+    );
+}
+
+#[test]
+fn runtime_sockets_share_a_directory_before_and_after_the_state_directory_exists() {
+    let directory = tempdir().expect("the runtime path directory must exist");
+    let state_dir = directory.path().join(".ansi");
+    let before = RuntimePaths::new(&state_dir);
+    fs::create_dir(&state_dir).expect("the state directory must be creatable");
+    let after = RuntimePaths::new(&state_dir);
+
+    assert_eq!(before.socket_dir(), after.socket_dir());
+}
+
+#[test]
+fn runtime_lease_creates_an_owner_only_socket_directory() {
+    let directory = tempdir().expect("the runtime lease parent must exist");
+    let paths = RuntimePaths::new(directory.path());
+    let _lease = RuntimeLease::acquire(paths.clone()).expect("the owner must acquire");
+
+    let metadata = fs::symlink_metadata(paths.socket_dir()).expect("the socket directory exists");
+    assert!(metadata.is_dir());
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+    let _ = fs::remove_dir_all(paths.socket_dir());
 }
 
 #[test]
@@ -1774,6 +1820,7 @@ fn runtime_lease_preserves_live_sockets_without_partial_stale_cleanup() {
     assert!(paths.socket().exists());
     assert!(paths.control_socket().exists());
     drop(live);
+    fs::remove_dir_all(paths.socket_dir()).expect("the socket directory must be removable");
 }
 
 #[test]
@@ -1800,4 +1847,5 @@ fn runtime_lease_preserves_regular_files_and_symlinks() {
             .file_type()
             .is_symlink()
     );
+    fs::remove_dir_all(paths.socket_dir()).expect("the socket directory must be removable");
 }

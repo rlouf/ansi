@@ -45,6 +45,7 @@ dependencies = [
  "ansi-manifest",
  "ansi-substrate",
  "base64 0.22.1",
+ "blake3",
  "chrono",
  "chrono-tz",
  "clap",

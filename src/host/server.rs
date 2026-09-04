@@ -374,6 +374,7 @@ pub struct Server {
     control: LocalSocketServer,
     notifier: tokio::task::JoinHandle<()>,
     instance_id: String,
+    socket_dir: PathBuf,
 }
 
 impl Server {
@@ -387,6 +388,9 @@ impl Server {
         paths: &RuntimePaths,
         instance_id: &str,
     ) -> Result<Self, LocalSocketError> {
+        crate::host::runtime_services::prepare_socket_dir(paths).map_err(|error| {
+            LocalSocketError::new("socket_directory", paths.socket_dir(), error.to_string())
+        })?;
         let handler_state = Arc::clone(&state);
         let application = LocalSocketServer::bind(
             paths.socket(),
@@ -423,6 +427,7 @@ impl Server {
             control,
             notifier,
             instance_id: instance_id.to_owned(),
+            socket_dir: paths.socket_dir().to_path_buf(),
         })
     }
 
@@ -450,7 +455,8 @@ impl Server {
         self.application.is_finished() || self.control.is_finished()
     }
 
-    /// Closes both sockets and stops the notifier; the runtime is left to the caller.
+    /// Closes both sockets, removes their directory, and stops the notifier;
+    /// the runtime is left to the caller.
     ///
     /// # Errors
     ///
@@ -459,6 +465,7 @@ impl Server {
         self.notifier.abort();
         let control = self.control.shutdown().await;
         let application = self.application.shutdown().await;
+        let _removed = std::fs::remove_dir(&self.socket_dir);
         control.and(application)
     }
 }

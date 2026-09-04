@@ -70,6 +70,8 @@ struct StatusReport {
     pid: Option<u32>,
     instance_id: Option<String>,
     project_root: Option<PathBuf>,
+    socket: Option<PathBuf>,
+    control_socket: Option<PathBuf>,
     started_at_ms: Option<i64>,
     detail: Option<String>,
     project: Option<ActiveProjectStatus>,
@@ -84,6 +86,8 @@ impl StatusReport {
             pid: None,
             instance_id: None,
             project_root: None,
+            socket: None,
+            control_socket: None,
             started_at_ms: None,
             detail,
             project: None,
@@ -103,6 +107,8 @@ impl StatusReport {
             pid: Some(metadata.pid),
             instance_id: Some(metadata.instance_id),
             project_root: Some(metadata.project_root),
+            socket: Some(metadata.socket),
+            control_socket: Some(metadata.control_socket),
             started_at_ms: Some(metadata.started_at_ms),
             detail,
             project: None,
@@ -138,7 +144,11 @@ pub(super) fn run_status(shared: SharedArgs, json: bool) -> Result<u8, CliError>
                 .instance_id
                 .as_deref()
                 .ok_or_else(|| "running metadata has no instance id".to_owned())?;
-            let mut client = ControlClient::connect(paths.socket()).await?;
+            let socket = report
+                .socket
+                .as_deref()
+                .ok_or_else(|| "running metadata has no socket".to_owned())?;
+            let mut client = ControlClient::connect(socket).await?;
             client.verify_instance(instance_id)?;
             let project = client.active_project().await?;
             let status = client.runtime_status().await?;
@@ -197,6 +207,9 @@ fn print_status(report: &StatusReport) -> Result<(), CliError> {
     }
     if let Some(project_root) = &report.project_root {
         writeln!(stdout, "Workspace: {}", project_root.display())?;
+    }
+    if let Some(socket) = &report.socket {
+        writeln!(stdout, "Socket: {}", socket.display())?;
     }
     if let Some(project) = &report.project {
         writeln!(stdout, "Revision: {}", project.revision_id)?;
@@ -376,7 +389,7 @@ async fn probe_runtime(paths: &RuntimePaths) -> StatusReport {
     }
     let health = tokio::time::timeout(
         Duration::from_secs(1),
-        control_health(paths.control_socket(), &metadata.instance_id),
+        control_health(&metadata.control_socket, &metadata.instance_id),
     )
     .await;
     match health {
@@ -444,7 +457,11 @@ async fn stop(paths: &RuntimePaths) -> Result<u8, CliError> {
                 .instance_id
                 .as_deref()
                 .ok_or_else(|| usage_error("running metadata has no instance id"))?;
-            let mut client = ControlClient::connect(paths.control_socket())
+            let control_socket = report
+                .control_socket
+                .as_deref()
+                .ok_or_else(|| usage_error("running metadata has no control socket"))?;
+            let mut client = ControlClient::connect(control_socket)
                 .await
                 .map_err(session_backend_error)?;
             client
