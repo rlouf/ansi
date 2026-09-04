@@ -12,6 +12,7 @@
 #![warn(missing_docs)]
 
 mod bash;
+mod declarations;
 mod edit;
 mod files;
 mod search;
@@ -26,6 +27,7 @@ use ansi_substrate::hash_bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+pub use declarations::{declarations, ModelPresentation, RetryContract, ToolDeclaration};
 pub use search::{CommandOutput, CommandRunner, SystemCommandRunner};
 
 static NEXT_ARTIFACT_ID: AtomicU64 = AtomicU64::new(0);

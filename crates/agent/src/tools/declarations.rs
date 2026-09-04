@@ -1,7 +1,9 @@
-//! Declares the canonical native capability vocabulary.
+//! Declares the native capability vocabulary: the executor's workspace
+//! tools and the web tool that lives here because it reaches the network.
 
 use std::collections::BTreeMap;
 
+use ansi_executor::{ModelPresentation, RetryContract, ToolDeclaration};
 use serde_json::{json, Map, Value};
 
 use crate::{ArgumentAdapter, Capability, DeliverySemantics, Presentation, ToolProfile};
@@ -15,194 +17,11 @@ use crate::{ArgumentAdapter, Capability, DeliverySemantics, Presentation, ToolPr
 /// assert_eq!(capabilities.first().unwrap().id.as_str(), "zeta.ast_grep");
 /// ```
 pub fn native_capabilities() -> Vec<Capability> {
-    vec![
-        capability(
-            "zeta.ast_grep",
-            "Search code structurally with ast-grep. Use when looking for syntax patterns rather than plain text. Results include [path#tag] snapshot headers and numbered matched lines for grounded edits.",
-            object(json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["pattern", "lang"],
-                "properties": {
-                    "pattern": {
-                        "type": "string",
-                        "description": "ast-grep structural pattern, such as 'subprocess.Popen($$$ARGS)'.",
-                    },
-                    "lang": {
-                        "type": "string",
-                        "description": "Language for ast-grep parsing, such as python, rust, typescript, or tsx.",
-                    },
-                    "path": {
-                        "type": "string",
-                        "description": "File or directory to search. Defaults to the current working directory.",
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Maximum number of structural matches to return.",
-                    },
-                },
-            })),
-            None,
-        ),
-        capability(
-            "zeta.bash",
-            "Execute a shell command.",
-            object(json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["command"],
-                "properties": {
-                    "command": {"type": "string"},
-                    "timeout": {
-                        "type": "number",
-                        "minimum": 1,
-                        "maximum": 600.0,
-                        "description": "Seconds before the command is killed (default 120).",
-                    },
-                },
-            })),
-            Some(DeliverySemantics::UnsafeToRetry),
-        )
-        .presented_to(
-            ToolProfile::Codex,
-            Presentation {
-                model_name: "exec_command".to_owned(),
-                model_description: "Run a shell command.".to_owned(),
-                model_input_schema: object(json!({
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["cmd"],
-                    "properties": {"cmd": {"type": "string"}},
-                })),
-                argument_adapter: ArgumentAdapter::RenameField {
-                    from: "cmd".to_owned(),
-                    to: "command".to_owned(),
-                },
-            },
-        ),
-        capability(
-            "zeta.edit",
-            "Edit a file. Prefer tagged input from read: [path#tag] plus SWAP, DEL, INS.PRE, or INS.POST line operations.",
-            object(json!({
-                "type": "object",
-                "additionalProperties": false,
-                "anyOf": [
-                    {"required": ["input"]},
-                    {"required": ["location", "old", "new"]},
-                ],
-                "properties": {
-                    "input": {"type": "string", "minLength": 1},
-                    "location": {"type": "string", "minLength": 1},
-                    "old": {"type": "string", "minLength": 1},
-                    "new": {"type": "string"},
-                },
-            })),
-            Some(DeliverySemantics::IdempotentWithKey),
-        ),
-        capability(
-            "zeta.grep",
-            "Search file contents recursively. Use before read when looking for symbols, errors, strings, or definitions. Successful results include [path#tag] snapshot headers and numbered lines for grounded edits.",
-            object(json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["pattern"],
-                "properties": {
-                    "pattern": {
-                        "type": "string",
-                        "description": "Text or regular expression to search for.",
-                    },
-                    "path": {
-                        "type": "string",
-                        "description": "File or directory to search. Defaults to the current working directory.",
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Maximum number of matching lines to return.",
-                    },
-                },
-            })),
-            None,
-        ),
-        capability(
-            "zeta.ls",
-            "List files with type and byte sizes.",
-            object(json!({
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "path": {"type": "string", "description": "Directory or file to list."},
-                    "limit": {"type": "integer", "minimum": 1},
-                    "recursive": {
-                        "type": "boolean",
-                        "description": "List descendants recursively instead of only direct children.",
-                    },
-                    "min_size_bytes": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Only include files at least this large. Directories are omitted when set.",
-                    },
-                    "exclude": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Path/name patterns to omit, such as .git or dist.",
-                    },
-                },
-            })),
-            None,
-        ),
-        capability(
-            "zeta.patch",
-            "Apply a patch to files.",
-            object(json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["patch"],
-                "properties": {"patch": {"type": "string", "minLength": 1}},
-            })),
-            Some(DeliverySemantics::IdempotentWithKey),
-        )
-        .presented_to(
-            ToolProfile::Codex,
-            Presentation {
-                model_name: "apply_patch".to_owned(),
-                model_description: "Apply a patch to files.".to_owned(),
-                model_input_schema: object(json!({
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["patch"],
-                    "properties": {"patch": {"type": "string", "minLength": 1}},
-                })),
-                argument_adapter: ArgumentAdapter::Identity,
-            },
-        ),
-        capability(
-            "zeta.read",
-            "Read a UTF-8 text file. Returns a [path#tag] snapshot header and numbered lines.",
-            object(json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["path"],
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Local file path.",
-                    },
-                    "offset": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Number of leading lines to skip (0-based).",
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Maximum number of lines to return.",
-                    },
-                },
-            })),
-            None,
-        ),
+    let mut capabilities = Vec::new();
+    for declaration in ansi_executor::declarations() {
+        capabilities.push(workspace_capability(declaration));
+    }
+    capabilities.push(
         capability(
             "zeta.web_search",
             "Search public pages. Set query to search. Set url to open a page. Set pattern to find page text.",
@@ -264,21 +83,54 @@ pub fn native_capabilities() -> Vec<Capability> {
             })),
             None,
         ),
-        capability(
-            "zeta.write",
-            "Write content to a file.",
-            object(json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["path", "content"],
-                "properties": {
-                    "path": {"type": "string"},
-                    "content": {"type": "string"},
-                },
-            })),
-            Some(DeliverySemantics::IdempotentWithKey),
-        ),
-    ]
+    );
+    capabilities.sort_by(|left, right| left.id.as_str().cmp(right.id.as_str()));
+    capabilities
+}
+
+fn workspace_capability(declaration: ToolDeclaration) -> Capability {
+    let ToolDeclaration {
+        id,
+        description,
+        input_schema,
+        retry,
+        codex,
+    } = declaration;
+    let delivery_semantics = match retry {
+        Some(RetryContract::IdempotentWithKey) => Some(DeliverySemantics::IdempotentWithKey),
+        Some(RetryContract::UnsafeToRetry) => Some(DeliverySemantics::UnsafeToRetry),
+        None => None,
+    };
+    let mut presentations = BTreeMap::new();
+    if let Some(codex) = codex {
+        presentations.insert(ToolProfile::Codex, presentation(codex));
+    }
+    Capability {
+        id: id.parse().expect("workspace tool ids are valid"),
+        description,
+        input_schema,
+        delivery_semantics,
+        presentations,
+    }
+}
+
+fn presentation(presentation: ModelPresentation) -> Presentation {
+    let ModelPresentation {
+        name,
+        description,
+        input_schema,
+        renamed_field,
+    } = presentation;
+    let argument_adapter = match renamed_field {
+        Some((from, to)) => ArgumentAdapter::RenameField { from, to },
+        None => ArgumentAdapter::Identity,
+    };
+    Presentation {
+        model_name: name,
+        model_description: description,
+        model_input_schema: input_schema,
+        argument_adapter,
+    }
 }
 
 fn capability(

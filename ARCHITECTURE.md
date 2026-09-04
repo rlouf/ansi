@@ -123,8 +123,10 @@ ui ──────┼──▶ interpreter ──▶ transcript
 
 ## Where to add things
 
-- A tool: declare it in `crates/agent/src/tools/declarations.rs`, implement it
-  on the `Executor` trait, and route it in the agent's tool executor.
+- A workspace tool: declare it in `crates/executor/src/declarations.rs`,
+  implement it on the `Executor` trait, and route it in the agent's tool
+  executor. A tool that reaches the network instead of the workspace, like
+  web search, is declared and implemented in `crates/agent/src/tools/`.
 - An executor: implement `Executor` in its own module of `crates/executor`.
 - A model API: add a gateway in `crates/agent/src/model/`.
 - An agent: a Markdown file in the workspace's `agents/` directory; no code.
