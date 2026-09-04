@@ -84,6 +84,21 @@ pub(crate) fn resolve(
     })
 }
 
+/// Resolves the model an agent uses without preparing credentials.
+///
+/// The REPL header names the model before any request is made, and a
+/// missing Codex login must not hide it.
+pub(crate) fn selection(
+    agent: Option<&ModelSpec>,
+    project_root: &Path,
+) -> Result<ModelSelection, String> {
+    let resolved = match agent {
+        Some(profile) => named_profile(profile.profile(), project_root)?,
+        None => default_profile(project_root)?,
+    };
+    selection_from_profile(&resolved.profile)
+}
+
 /// Validates one explicit native model profile without contacting its endpoint.
 pub(crate) fn validate_profile(profile: &ModelSpec, project_root: &Path) -> Result<(), String> {
     let resolved = named_profile(profile.profile(), project_root)?;

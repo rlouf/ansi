@@ -614,3 +614,13 @@ fn an_attached_host_runs_its_turns_on_the_server() {
             .any(|content| content == "Served.")
     );
 }
+
+#[test]
+fn the_host_names_its_model_without_touching_the_provider() {
+    let fixture = Fixture::new(Vec::new());
+    let host = fixture.open(None);
+    assert_eq!(host.model_name().as_deref(), Some("scripted-model"));
+    assert_eq!(host.agent_slug(), "interactive");
+    host.shutdown().expect("clean shutdown");
+    fixture.requests();
+}

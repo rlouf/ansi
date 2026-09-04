@@ -218,9 +218,9 @@ impl InteractiveHost {
     /// a profile is configured.
     #[must_use]
     pub fn model_name(&self) -> Option<String> {
-        host_model::resolve(self.agent.model.as_ref(), &self.workspace, &self.session)
+        host_model::selection(self.agent.model.as_ref(), &self.workspace)
             .ok()
-            .map(|resolved| resolved.selection.name)
+            .map(|selection| selection.name)
     }
 
     /// Keeps a value alive for as long as the host, such as a temporary
