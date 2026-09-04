@@ -18,7 +18,7 @@ use crate::host::ProjectRevision;
 const CODEX_API: &str = "codex-responses";
 const CHAT_API: &str = "chat-completions";
 const DEFAULT_CODEX_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
-const PROJECT_CONFIG_FILE: &str = "zeta.toml";
+const PROJECT_CONFIG_FILE: &str = "ansi.toml";
 const VERIFY_FIRST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(10);
 const VERIFY_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const VERIFY_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -96,8 +96,8 @@ pub(crate) async fn check_project(revision: &ProjectRevision) -> Result<Vec<Stri
     let mut warnings = BTreeSet::new();
     let mut selections = BTreeMap::new();
     for agent in revision.agents().filter(|agent| agent.enabled) {
-        let resolved =
-            resolve(agent.model.as_ref(), revision.project_root(), "zeta-up").map_err(|error| {
+        let resolved = resolve(agent.model.as_ref(), revision.project_root(), "ansi-check")
+            .map_err(|error| {
                 format!("cannot resolve a model for agent {:?}: {error}", agent.slug)
             })?;
         let selection = resolved.selection;
@@ -159,7 +159,7 @@ async fn verify(selection: &ModelSelection) -> Result<(), String> {
         tool_choice: json!("none"),
         max_tokens: 16,
         selected_model: Some(selection.name.clone()),
-        session_id: Some("zeta-up".to_owned()),
+        session_id: Some("ansi-check".to_owned()),
         thinking: selection.thinking.clone(),
     };
     let request = ModelRequest {
@@ -167,7 +167,7 @@ async fn verify(selection: &ModelSelection) -> Result<(), String> {
         model: Some(selection.name.clone()),
         url: Some(selection.url.clone()),
         thinking: selection.thinking.clone(),
-        session_id: Some("zeta-up".to_owned()),
+        session_id: Some("ansi-check".to_owned()),
     };
     let mut observer = VerificationObserver;
     let abort = VerificationAbort;
@@ -300,7 +300,7 @@ fn model_config_path() -> Result<PathBuf, String> {
     let Some(home) = env::var_os("HOME") else {
         return Err("HOME is not set".to_owned());
     };
-    Ok(Path::new(&home).join(".zeta/models.toml"))
+    Ok(Path::new(&home).join(".ansi/models.toml"))
 }
 
 fn selection_from_profile(profile: &ModelProfile) -> Result<ModelSelection, String> {
@@ -462,8 +462,8 @@ mod tests {
             Some("fast"),
             project,
             local,
-            Path::new("/project/zeta.toml"),
-            Path::new("/home/.zeta/models.toml"),
+            Path::new("/project/ansi.toml"),
+            Path::new("/home/.ansi/models.toml"),
         )
         .expect("profile");
         assert_eq!(resolved.source, ProfileSource::Project);
@@ -480,8 +480,8 @@ mod tests {
             Some("fast-local"),
             Vec::new(),
             local,
-            Path::new("/project/zeta.toml"),
-            Path::new("/home/.zeta/models.toml"),
+            Path::new("/project/ansi.toml"),
+            Path::new("/home/.ansi/models.toml"),
         )
         .expect("profile");
         assert_eq!(resolved.source, ProfileSource::Local);

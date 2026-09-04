@@ -1,6 +1,6 @@
 [package]
 name = "ansi-journal"
-description = "Backend-neutral journal values, chaining, and verification for zeta."
+description = "Backend-neutral journal-v0 values, chaining, and verification."
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.91"

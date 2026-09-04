@@ -448,7 +448,7 @@ fn spawn_and_initialize_provider(
 
     let (sender, events) = mpsc::channel();
     let reader = thread::Builder::new()
-        .name("zeta-provider-stdout".to_owned())
+        .name("ansi-provider-stdout".to_owned())
         .spawn(move || {
             let mut reader = FrameReader::new(stdout);
             loop {
@@ -477,7 +477,7 @@ fn spawn_and_initialize_provider(
             reader.expect_err("the let-else observed a thread spawn error")
         ));
     };
-    let runtime = PeerIdentity::new("zeta", env!("CARGO_PKG_VERSION"));
+    let runtime = PeerIdentity::new("ansi", env!("CARGO_PKG_VERSION"));
     let session = Session::runtime(
         RuntimeConfig::new(runtime),
         ShutdownDirection::LocalSupervisesRemote,

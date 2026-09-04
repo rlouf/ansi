@@ -1,6 +1,6 @@
 [package]
 name = "ansi-manifest"
-description = "Agent declarations and manifest compilation for Zeta agent systems."
+description = "Agent declarations, skills, schedules, and project manifests."
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.91"

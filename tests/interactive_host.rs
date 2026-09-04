@@ -125,7 +125,7 @@ impl Fixture {
         fs::create_dir_all(&workspace).expect("workspace");
         let (url, server) = scripted_model(responses);
         fs::write(
-            workspace.join("zeta.toml"),
+            workspace.join("ansi.toml"),
             format!(
                 "[[models]]\nname = \"scripted\"\nmodel = \"scripted-model\"\nurl = \"{url}\"\ndefault = true\n"
             ),

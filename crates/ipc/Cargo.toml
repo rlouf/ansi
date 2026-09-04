@@ -1,6 +1,6 @@
 [package]
 name = "ansi-ipc"
-description = "Zeta JSON-RPC IPC messages, framing, and session state."
+description = "ipc-v0 JSON-RPC messages, framing, and session state."
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.91"

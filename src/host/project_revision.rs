@@ -15,7 +15,7 @@ use ansi_substrate::{canonical_json, hash_bytes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-const ACTIVE_PROJECT_SCHEMA: &str = "zeta.active_project";
+const ACTIVE_PROJECT_SCHEMA: &str = "ansi.active_project";
 const ACTIVE_PROJECT_VERSION: u64 = 4;
 const EXECUTOR_PROFILES_FILE: &str = "executors.yaml";
 const EXECUTOR_PROFILES_VERSION: u64 = 1;

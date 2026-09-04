@@ -720,7 +720,7 @@ impl Runtime {
         let actor_sender = sender.clone();
         let actor_progress = progress.clone();
         let thread = thread::Builder::new()
-            .name("zeta-dispatch".to_owned())
+            .name("ansi-dispatch".to_owned())
             .spawn(move || {
                 run_actor(
                     dispatch,
@@ -1601,7 +1601,7 @@ fn fill_agent_lane(
         let worker_claim = claim.clone();
         let retry_policy = task.retry_policy;
         let thread = match thread::Builder::new()
-            .name(format!("zeta-agent-{}", task.agent.slug))
+            .name(format!("ansi-agent-{}", task.agent.slug))
             .spawn(move || {
                 let execution = match panic::catch_unwind(AssertUnwindSafe(|| {
                     worker_runner(task, worker_cancellation)
@@ -1877,7 +1877,7 @@ fn fill_egress_lane(
         let worker_effect = effect.clone();
         let retry_policy = RetryPolicy::default();
         let thread = match thread::Builder::new()
-            .name(format!("zeta-egress-{}", task.connector_id))
+            .name(format!("ansi-egress-{}", task.connector_id))
             .spawn(move || {
                 let execution = match panic::catch_unwind(AssertUnwindSafe(|| {
                     worker_runner(task, worker_cancellation)
@@ -2394,7 +2394,7 @@ mod tests {
         let revision = project(temporary.path());
         let (ran_sender, ran) = mpsc::channel();
         let runtime = Runtime::start_interactive_with_test_agent_runner(
-            temporary.path().join("zeta.sqlite3"),
+            temporary.path().join("ansi.sqlite"),
             revision.clone(),
             Arc::new(move |task, _cancellation| {
                 let _sent = ran_sender.send(task.event.event_type.clone());
@@ -2439,7 +2439,7 @@ mod tests {
     fn ingress_wakes_and_routes_without_a_poll_interval() {
         let temporary = TempDir::new().expect("temporary directory");
         let runtime = Runtime::start_without_agents_for_test(
-            temporary.path().join("zeta.sqlite3"),
+            temporary.path().join("ansi.sqlite"),
             project(temporary.path()),
         )
         .expect("reactive runtime");
@@ -2456,7 +2456,7 @@ mod tests {
     #[test]
     fn agent_steps_receive_journal_identity_and_live_progress() {
         let temporary = TempDir::new().expect("temporary directory");
-        let database = temporary.path().join("zeta.sqlite3");
+        let database = temporary.path().join("ansi.sqlite");
         let (recorded_sender, recorded_receiver) = mpsc::channel();
         let trace_object = ansi_substrate::Object {
             kind: "test.agent_step".to_owned(),
@@ -2574,7 +2574,7 @@ mod tests {
         let barrier = Arc::new(Barrier::new(5));
         let runner_barrier = Arc::clone(&barrier);
         let runtime = Runtime::start_with_test_agent_runner(
-            temporary.path().join("zeta.sqlite3"),
+            temporary.path().join("ansi.sqlite"),
             project(temporary.path()),
             Arc::new(move |_task, _cancellation| {
                 runner_barrier.wait();
@@ -2604,7 +2604,7 @@ mod tests {
     #[test]
     fn queued_work_uses_its_recorded_revision_after_restart() {
         let temporary = TempDir::new().expect("temporary directory");
-        let database = temporary.path().join("zeta.sqlite3");
+        let database = temporary.path().join("ansi.sqlite");
         let initial = project(temporary.path());
         let runtime =
             Runtime::start_without_agents_for_test(&database, initial).expect("reactive runtime");
@@ -2655,7 +2655,7 @@ mod tests {
         )
         .expect("connector egress");
         let runtime = Runtime::start_with_test_agent_and_egress_runners(
-            temporary.path().join("zeta.sqlite3"),
+            temporary.path().join("ansi.sqlite"),
             revision,
             Arc::new(publishing_agent_runner),
             Arc::new(move |task, _cancellation| {
@@ -2714,7 +2714,7 @@ mod tests {
         )
         .expect("connector egress");
         let runtime = Runtime::start_with_test_agent_and_egress_runners(
-            temporary.path().join("zeta.sqlite3"),
+            temporary.path().join("ansi.sqlite"),
             revision,
             Arc::new(publishing_agent_runner),
             Arc::new({
@@ -2809,7 +2809,7 @@ mod tests {
         )
         .expect("agent source");
         fs::write(
-            temporary.path().join("zeta.toml"),
+            temporary.path().join("ansi.toml"),
             format!(
                 "[[models]]\nname = \"unit-model\"\nmodel = \"unit-model\"\nurl = \"http://{address}/v1/chat/completions\"\n"
             ),

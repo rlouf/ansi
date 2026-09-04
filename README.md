@@ -53,8 +53,8 @@ ansi builds with Rust 1.91 or newer.
 
 ### Connect a model
 
-Model profiles live in `zeta.toml` in the workspace, then in
-`~/.zeta/models.toml`. The default profile serves plain `ansi`; an agent may
+Model profiles live in `ansi.toml` in the workspace, then in
+`~/.ansi/models.toml`. The default profile serves plain `ansi`; an agent may
 name another one.
 
 ```toml

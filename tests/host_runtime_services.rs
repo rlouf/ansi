@@ -1669,7 +1669,7 @@ fn runtime_metadata_replaces_atomically_with_owner_only_permissions() {
         .expect("metadata must exist");
     assert_eq!(retained, stopping);
     assert_eq!(retained.schema_version, 1);
-    assert_eq!(retained.zeta_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(retained.ansi_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(retained.instance_id, "instance-stopping");
     assert_eq!(retained.pid, 42);
     assert_eq!(retained.mode, RuntimeOwnerMode::Foreground);

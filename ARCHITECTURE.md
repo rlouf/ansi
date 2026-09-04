@@ -107,6 +107,9 @@ ui ──────┼──▶ interpreter ──▶ transcript
 
 ## Format decisions
 
+- Journal event types, capability ids, object schemas, and scheduler event
+  types keep their `zeta.` names: they are vocabulary recorded in stored
+  journals and conformance vectors, not package names.
 - Spec contexts (`zeta-os 2026-08 cas object`, …) and spec names
   (`substrate-v0`, `journal-v0`, `ipc-v0`) are format identities and never
   change with package names. ansi-owned additions live in spec appendices.

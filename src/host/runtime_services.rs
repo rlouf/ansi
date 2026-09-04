@@ -178,7 +178,7 @@ pub struct RuntimeMetadata {
     /// Identifies the metadata document schema.
     pub schema_version: u64,
     /// Identifies the native Zeta build.
-    pub zeta_version: String,
+    pub ansi_version: String,
     /// Distinguishes this ownership lifetime from every prior process.
     pub instance_id: String,
     /// Records the owner process for inspection only.
@@ -212,7 +212,7 @@ impl RuntimeMetadata {
     ) -> Self {
         Self {
             schema_version: RUNTIME_METADATA_SCHEMA_VERSION,
-            zeta_version: env!("CARGO_PKG_VERSION").to_owned(),
+            ansi_version: env!("CARGO_PKG_VERSION").to_owned(),
             instance_id: instance_id.into(),
             pid,
             mode,

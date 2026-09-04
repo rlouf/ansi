@@ -539,7 +539,7 @@ async fn serve_local_connection(
     } = socket_config;
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
-    let runtime = PeerIdentity::new("zeta", env!("CARGO_PKG_VERSION"));
+    let runtime = PeerIdentity::new("ansi", env!("CARGO_PKG_VERSION"));
     let mut config = RuntimeConfig::new(runtime);
     config
         .config

@@ -121,7 +121,7 @@ impl Workspace {
 
     fn point_model_at(&self, endpoint: &str) {
         fs::write(
-            self.root.path().join("zeta.toml"),
+            self.root.path().join("ansi.toml"),
             format!(
                 "[[models]]\nname = \"scripted\"\nmodel = \"test-model\"\nurl = \"{endpoint}\"\ndefault = true\n"
             ),
@@ -232,7 +232,7 @@ fn help_exposes_one_session_surface() {
     assert!(stdout.contains("--jsonl"));
     assert!(stdout.contains("$HOME/.ansi/ansi.sqlite"));
     assert!(stdout.contains("Pass `-` to read the prompt from stdin"));
-    assert!(stdout.contains("zeta.toml"));
+    assert!(stdout.contains("ansi.toml"));
 }
 
 #[test]

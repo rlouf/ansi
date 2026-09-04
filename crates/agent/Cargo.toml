@@ -1,6 +1,6 @@
 [package]
 name = "ansi-agent"
-description = "Provider-neutral execution of one resolved Zeta agent invocation."
+description = "Provider-neutral execution of one resolved agent invocation."
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.91"
