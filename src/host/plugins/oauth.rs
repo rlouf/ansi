@@ -95,15 +95,24 @@ pub struct Authorized {
     pub scopes: Vec<String>,
 }
 
+/// The registration ansi ships for Google, so a person only signs in.
+///
+/// A desktop client's secret is not confidential in Google's model; the
+/// loopback redirect and PKCE are what bind the flow to this machine. Empty
+/// until the maintained client exists; then every install just signs in.
+const BUNDLED_GOOGLE_CLIENT: Option<(&str, Option<&str>)> = None;
+
 /// Finds the registration for a provider.
 ///
-/// The environment wins (`ANSI_GOOGLE_CLIENT_ID` and
-/// `ANSI_GOOGLE_CLIENT_SECRET` for Google), then `~/.ansi/oauth/google.json`
-/// holding `client_id` and `client_secret`.
+/// A contributor's override wins: the environment (`ANSI_GOOGLE_CLIENT_ID`
+/// and `ANSI_GOOGLE_CLIENT_SECRET` for Google), then
+/// `~/.ansi/oauth/google.json` holding `client_id` and `client_secret`.
+/// Otherwise the registration bundled with ansi is used.
 ///
 /// # Errors
 ///
-/// Returns [`OAuthError`] naming both places when neither has one.
+/// Returns [`OAuthError`] naming the override locations when nothing is
+/// bundled and no override is set.
 pub fn registration(provider: OAuthProvider) -> Result<Registration, OAuthError> {
     let (id_variable, secret_variable, file_name) = match provider {
         OAuthProvider::Google => (
@@ -131,11 +140,23 @@ pub fn registration(provider: OAuthProvider) -> Result<Registration, OAuthError>
             .map_err(|error| OAuthError::new(format!("{}: {error}", path.display())))?;
         return Ok(registration);
     }
+    let bundled = match provider {
+        OAuthProvider::Google => BUNDLED_GOOGLE_CLIENT,
+    };
+    if let Some((client_id, client_secret)) = bundled {
+        return Ok(Registration {
+            client_id: client_id.to_owned(),
+            client_secret: client_secret.map(str::to_owned),
+        });
+    }
     let location = path
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| format!("~/.ansi/oauth/{file_name}"));
     Err(OAuthError::new(format!(
-        "no OAuth client is registered; set {id_variable} and {secret_variable}, or write {location} with client_id and client_secret"
+        "this build of ansi ships no OAuth client for {}; set {id_variable} and {secret_variable}, or write {location} with client_id and client_secret",
+        match provider {
+            OAuthProvider::Google => "Google",
+        }
     )))
 }
 
