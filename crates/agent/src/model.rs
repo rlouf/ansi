@@ -6,6 +6,7 @@ use std::pin::Pin;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::capability::CapabilityId;
 use crate::error::AgentError;
 
 mod chat_completions;
@@ -99,6 +100,10 @@ pub enum Observation {
     ToolCallStarted {
         /// Names the tool as the model called it.
         name: String,
+        /// Identifies the canonical capability the name resolved to, absent
+        /// when the call named no known tool.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capability_id: Option<CapabilityId>,
         /// Carries the parsed arguments.
         input: Map<String, Value>,
     },
@@ -106,6 +111,10 @@ pub enum Observation {
     ToolCallFinished {
         /// Names the tool as the model called it.
         name: String,
+        /// Identifies the canonical capability that ran, absent when the
+        /// call was rejected before any capability ran.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capability_id: Option<CapabilityId>,
         /// Carries the tool's status word.
         status: String,
         /// Carries the tool's result object.

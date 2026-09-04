@@ -427,10 +427,12 @@ async fn runner_streams_http_reads_native_file_and_finishes() {
     let [
         Observation::ToolCallStarted {
             name: started,
+            capability_id: started_capability,
             input,
         },
         Observation::ToolCallFinished {
             name: finished,
+            capability_id: finished_capability,
             status,
             result: _,
         },
@@ -442,6 +444,14 @@ async fn runner_streams_http_reads_native_file_and_finishes() {
     };
     assert_eq!(started, "read");
     assert_eq!(finished, "read");
+    assert_eq!(
+        started_capability.as_ref().map(|id| id.as_str()),
+        Some("zeta.read")
+    );
+    assert_eq!(
+        finished_capability.as_ref().map(|id| id.as_str()),
+        Some("zeta.read")
+    );
     assert_eq!(status, "completed");
     assert!(input.contains_key("path"));
     assert_eq!(first, "The file says ");

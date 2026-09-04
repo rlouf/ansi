@@ -920,18 +920,28 @@ impl InteractiveHost {
                 "tool_call_id": call_id,
                 "name": name,
                 "status": "interrupted",
-                        "result": {
-                            "ok": false,
-                            "error": {
-                                "code": "interrupted",
-                                "message": "the session ended before this call returned; its outcome is unknown",
-                            },
-                        },
-                        "_timeline_type": "tool_result",
-                    })
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default(),
+                "result": {
+                    "ok": false,
+                    "error": {
+                        "code": "interrupted",
+                        "message": "the session ended before this call returned; its outcome is unknown",
+                    },
+                },
+                "_timeline_type": "tool_result",
+            })
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+            if let Some(capability_id) = call.payload.get("capability_id") {
+                payload.insert("capability_id".to_owned(), capability_id.clone());
+            }
+            let event = Event::from_draft(
+                &format!("interrupted_{}", Uuid::new_v4()),
+                now_ms()?,
+                DraftEvent {
+                    event_type: TOOL_FAILED_EVENT.to_owned(),
+                    source: "ansi".to_owned(),
+                    payload,
                     idempotency_key: None,
                     caused_by: Some(call.id.clone()),
                     session_id: call.session_id.clone(),

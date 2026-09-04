@@ -467,6 +467,7 @@
           {
             "kind": "tool_call_started",
             "name": "lookup",
+            "capability_id": "test.lookup",
             "input": {
               "key": "version"
             }
@@ -474,6 +475,7 @@
           {
             "kind": "tool_call_finished",
             "name": "lookup",
+            "capability_id": "test.lookup",
             "status": "completed",
             "result": {
               "ok": true,
@@ -1538,6 +1540,7 @@
           {
             "kind": "tool_call_started",
             "name": "wait_for",
+            "capability_id": "zeta.wait_for",
             "input": {
               "event_type": "review.completed",
               "fields": {
@@ -1548,6 +1551,7 @@
           {
             "kind": "tool_call_finished",
             "name": "wait_for",
+            "capability_id": "zeta.wait_for",
             "status": "completed",
             "result": {
               "ok": true,
@@ -2988,6 +2992,7 @@
           {
             "kind": "tool_call_started",
             "name": "exec_command",
+            "capability_id": "zeta.bash",
             "input": {
               "cmd": "pytest"
             }
@@ -2995,6 +3000,7 @@
           {
             "kind": "tool_call_finished",
             "name": "exec_command",
+            "capability_id": "zeta.bash",
             "status": "completed",
             "result": {
               "ok": true,
@@ -3789,6 +3795,7 @@
           {
             "kind": "tool_call_started",
             "name": "bash",
+            "capability_id": "zeta.bash",
             "input": {
               "command": "pytest"
             }
@@ -3796,6 +3803,7 @@
           {
             "kind": "tool_call_finished",
             "name": "bash",
+            "capability_id": "zeta.bash",
             "status": "completed",
             "result": {
               "ok": true,
@@ -4720,6 +4728,7 @@
           {
             "kind": "tool_call_started",
             "name": "publish_event",
+            "capability_id": "zeta.publish_event",
             "input": {
               "event_type": "issue.triaged",
               "payload": {
@@ -4731,6 +4740,7 @@
           {
             "kind": "tool_call_finished",
             "name": "publish_event",
+            "capability_id": "zeta.publish_event",
             "status": "failed",
             "result": {
               "ok": false,
@@ -4743,6 +4753,7 @@
           {
             "kind": "tool_call_started",
             "name": "publish_event",
+            "capability_id": "zeta.publish_event",
             "input": {
               "event_type": "issue.triaged",
               "payload": {
@@ -4754,6 +4765,7 @@
           {
             "kind": "tool_call_finished",
             "name": "publish_event",
+            "capability_id": "zeta.publish_event",
             "status": "failed",
             "result": {
               "ok": false,
@@ -4766,6 +4778,7 @@
           {
             "kind": "tool_call_started",
             "name": "publish_event",
+            "capability_id": "zeta.publish_event",
             "input": {
               "event_type": "issue.triaged",
               "payload": {
@@ -4777,6 +4790,7 @@
           {
             "kind": "tool_call_finished",
             "name": "publish_event",
+            "capability_id": "zeta.publish_event",
             "status": "completed",
             "result": {
               "ok": true,
@@ -4786,6 +4800,7 @@
           {
             "kind": "tool_call_started",
             "name": "cancel",
+            "capability_id": "zeta.cancel",
             "input": {
               "handle": "wait_0123456789abcdef01234567",
               "reason": "No longer needed."
@@ -4794,6 +4809,7 @@
           {
             "kind": "tool_call_finished",
             "name": "cancel",
+            "capability_id": "zeta.cancel",
             "status": "completed",
             "result": {
               "ok": true,
@@ -4804,6 +4820,7 @@
           {
             "kind": "tool_call_started",
             "name": "wait_for",
+            "capability_id": "zeta.wait_for",
             "input": {
               "event_type": "issue.updated",
               "deadline": "not-a-date"
@@ -4812,6 +4829,7 @@
           {
             "kind": "tool_call_finished",
             "name": "wait_for",
+            "capability_id": "zeta.wait_for",
             "status": "failed",
             "result": {
               "ok": false,
@@ -4824,6 +4842,7 @@
           {
             "kind": "tool_call_started",
             "name": "wait_for",
+            "capability_id": "zeta.wait_for",
             "input": {
               "event_type": "issue.updated",
               "deadline": "2030-01-02T03:04:05"
@@ -4832,6 +4851,7 @@
           {
             "kind": "tool_call_finished",
             "name": "wait_for",
+            "capability_id": "zeta.wait_for",
             "status": "failed",
             "result": {
               "ok": false,
@@ -4844,6 +4864,7 @@
           {
             "kind": "tool_call_started",
             "name": "wait_for",
+            "capability_id": "zeta.wait_for",
             "input": {
               "event_type": "issue.updated",
               "deadline": "2030-01-02T05:04:05+02:00"
@@ -4852,6 +4873,7 @@
           {
             "kind": "tool_call_finished",
             "name": "wait_for",
+            "capability_id": "zeta.wait_for",
             "status": "completed",
             "result": {
               "ok": true,

@@ -74,9 +74,14 @@ fn observed_deltas(observations: &[Observation]) -> (Vec<String>, Vec<String>) {
             Observation::TextDelta { text } => content.push(text.clone()),
             Observation::ReasoningDelta { text } => reasoning.push(text.clone()),
             Observation::Status { status: _, text: _ } => {}
-            Observation::ToolCallStarted { name: _, input: _ } => {}
+            Observation::ToolCallStarted {
+                name: _,
+                capability_id: _,
+                input: _,
+            } => {}
             Observation::ToolCallFinished {
                 name: _,
+                capability_id: _,
                 status: _,
                 result: _,
             } => {}

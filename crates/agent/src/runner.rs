@@ -361,8 +361,13 @@ impl<'a> AgentRunner<'a> {
             assistant_event_id,
         );
         let call_event_id = self.record_durable_draft(result, &call_event_id, call_draft)?;
+        let capability_id = match &validation {
+            Ok(validated) => Some(validated.route.id.clone()),
+            Err(_rejection) => None,
+        };
         self.observer.observe(Observation::ToolCallStarted {
             name: parsed.name.clone(),
+            capability_id,
             input: parsed.params.clone(),
         });
         projection
@@ -397,6 +402,7 @@ impl<'a> AgentRunner<'a> {
         let status = tool_result_status(&execution.tool_result);
         self.observer.observe(Observation::ToolCallFinished {
             name: parsed.name.clone(),
+            capability_id: execution.capability_id.clone(),
             status: status.to_owned(),
             result: execution.tool_result.clone(),
         });

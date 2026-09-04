@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use ansi_agent::CapabilityId;
 use ansi_dispatch::{Dispatch, DispatchError, QueueItem, SessionId};
 use ansi_journal::{Event, EventFilter};
 use ansi_substrate::Object;
@@ -366,6 +367,7 @@ pub(crate) fn recorded_output(event: &Event) -> Vec<RecordedOutput> {
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or("tool");
+    let capability_id = payload_capability_id(payload);
     if event.event_type == MODEL_CALL_EVENT {
         let content = payload.get("content").and_then(Value::as_str).unwrap_or("");
         if content.is_empty() {
@@ -379,7 +381,7 @@ pub(crate) fn recorded_output(event: &Event) -> Vec<RecordedOutput> {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        return match tool_started(name, &input) {
+        return match tool_started(capability_id.as_ref(), name, &input) {
             InterpreterEvent::ShellCommand(command) => vec![RecordedOutput::ShellCommand(command)],
             InterpreterEvent::ActionStarted(summary) => {
                 vec![RecordedOutput::ActionStarted(summary)]
@@ -394,7 +396,7 @@ pub(crate) fn recorded_output(event: &Event) -> Vec<RecordedOutput> {
             .cloned()
             .unwrap_or_default();
         let mut output = Vec::new();
-        for finished in tool_finished(name, &result) {
+        for finished in tool_finished(capability_id.as_ref(), name, &result) {
             match finished {
                 InterpreterEvent::CommandResult(result) => {
                     output.push(RecordedOutput::CommandResult(result));
@@ -416,8 +418,50 @@ pub(crate) fn recorded_output(event: &Event) -> Vec<RecordedOutput> {
     Vec::new()
 }
 
+/// Says what a tool call does to the workspace, decided once from the
+/// canonical capability id so that neither a model-facing alias nor a
+/// profile rename reaches the transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolKind {
+    Shell,
+    Read,
+    Write,
+    Edit,
+    List,
+    Search,
+    Other,
+}
+
+fn tool_kind(capability_id: Option<&CapabilityId>) -> ToolKind {
+    let Some(capability_id) = capability_id else {
+        return ToolKind::Other;
+    };
+    match capability_id.as_str() {
+        "zeta.bash" => ToolKind::Shell,
+        "zeta.read" => ToolKind::Read,
+        "zeta.write" => ToolKind::Write,
+        "zeta.edit" | "zeta.patch" => ToolKind::Edit,
+        "zeta.ls" => ToolKind::List,
+        "zeta.grep" | "zeta.ast_grep" => ToolKind::Search,
+        _other => ToolKind::Other,
+    }
+}
+
+/// Reads the canonical capability id a tool event carries, if the call
+/// resolved to one.
+fn payload_capability_id(payload: &Map<String, Value>) -> Option<CapabilityId> {
+    payload
+        .get("capability_id")
+        .and_then(Value::as_str)
+        .and_then(|id| id.parse().ok())
+}
+
 /// Renders an accepted tool call the way the REPL shows it live.
-pub(crate) fn tool_started(name: &str, input: &Map<String, Value>) -> InterpreterEvent {
+pub(crate) fn tool_started(
+    capability_id: Option<&CapabilityId>,
+    name: &str,
+    input: &Map<String, Value>,
+) -> InterpreterEvent {
     let text = |key: &str| {
         input
             .get(key)
@@ -425,38 +469,55 @@ pub(crate) fn tool_started(name: &str, input: &Map<String, Value>) -> Interprete
             .unwrap_or_default()
             .to_owned()
     };
-    match name {
-        "bash" | "exec_command" => InterpreterEvent::ShellCommand(text("command")),
-        "read" => InterpreterEvent::ActionStarted(ActionSummary::Read { path: text("path") }),
-        "write" => InterpreterEvent::ActionStarted(ActionSummary::Write { path: text("path") }),
-        "edit" | "patch" | "apply_patch" => {
+    match tool_kind(capability_id) {
+        ToolKind::Shell => InterpreterEvent::ShellCommand(text("command")),
+        ToolKind::Read => {
+            InterpreterEvent::ActionStarted(ActionSummary::Read { path: text("path") })
+        }
+        ToolKind::Write => {
+            InterpreterEvent::ActionStarted(ActionSummary::Write { path: text("path") })
+        }
+        ToolKind::Edit => {
             InterpreterEvent::ActionStarted(ActionSummary::Edit { path: text("path") })
         }
-        "ls" => InterpreterEvent::ActionStarted(ActionSummary::Glob {
+        ToolKind::List => InterpreterEvent::ActionStarted(ActionSummary::Glob {
             pattern: text("path"),
         }),
-        "grep" | "ast_grep" => InterpreterEvent::ActionStarted(ActionSummary::Search {
+        ToolKind::Search => InterpreterEvent::ActionStarted(ActionSummary::Search {
             pattern: text("pattern"),
         }),
-        other => InterpreterEvent::ActionStarted(ActionSummary::Capability {
-            tool: other.to_owned(),
+        ToolKind::Other => InterpreterEvent::ActionStarted(ActionSummary::Capability {
+            tool: name.to_owned(),
         }),
     }
 }
 
 /// Renders a returned tool call the way the REPL shows it live.
-pub(crate) fn tool_finished(name: &str, result: &Map<String, Value>) -> Vec<InterpreterEvent> {
+pub(crate) fn tool_finished(
+    capability_id: Option<&CapabilityId>,
+    name: &str,
+    result: &Map<String, Value>,
+) -> Vec<InterpreterEvent> {
     let ok = result.get("ok") == Some(&Value::Bool(true));
-    match name {
-        "bash" | "exec_command" => {
-            let Some(finished) = command_from_result(result) else {
-                return Vec::new();
-            };
-            vec![InterpreterEvent::CommandResult(compact_command_result(
-                &finished,
-            ))]
-        }
-        "write" | "edit" | "patch" | "apply_patch" if ok => {
+    let kind = tool_kind(capability_id);
+    if kind == ToolKind::Shell {
+        let Some(finished) = command_from_result(result) else {
+            return Vec::new();
+        };
+        return vec![InterpreterEvent::CommandResult(compact_command_result(
+            &finished,
+        ))];
+    }
+    if !ok {
+        let message = result
+            .get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("failed");
+        return vec![InterpreterEvent::Error(format!("{name}: {message}"))];
+    }
+    match kind {
+        ToolKind::Write | ToolKind::Edit => {
             let path = result
                 .get("metadata")
                 .and_then(|metadata| metadata.get("path"))
@@ -467,14 +528,8 @@ pub(crate) fn tool_finished(name: &str, result: &Map<String, Value>) -> Vec<Inte
             }
             vec![InterpreterEvent::FileEdited(PathBuf::from(path))]
         }
-        _other if ok => Vec::new(),
-        other => {
-            let message = result
-                .get("error")
-                .and_then(|error| error.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or("failed");
-            vec![InterpreterEvent::Error(format!("{other}: {message}"))]
+        ToolKind::Shell | ToolKind::Read | ToolKind::List | ToolKind::Search | ToolKind::Other => {
+            Vec::new()
         }
     }
 }
@@ -484,8 +539,8 @@ pub(crate) fn command_finished(event: &Event) -> Option<CommandFinished> {
     if event.event_type != TOOL_COMPLETED_EVENT && event.event_type != TOOL_FAILED_EVENT {
         return None;
     }
-    let name = event.payload.get("name").and_then(Value::as_str)?;
-    if name != "bash" && name != "exec_command" {
+    let capability_id = payload_capability_id(&event.payload);
+    if tool_kind(capability_id.as_ref()) != ToolKind::Shell {
         return None;
     }
     command_from_result(event.payload.get("result")?.as_object()?)
@@ -538,6 +593,10 @@ mod tests {
 
     use super::*;
 
+    fn id(capability_id: &str) -> CapabilityId {
+        capability_id.parse().unwrap()
+    }
+
     #[test]
     fn bash_results_become_command_results_and_edits_become_file_notices() {
         let bash = json!({
@@ -546,7 +605,11 @@ mod tests {
             "metadata": {"command": "false", "status": 1, "duration_ms": 3, "timed_out": false,
                          "stdout_truncated": false, "stderr_truncated": false},
         });
-        let events = tool_finished("bash", bash.as_object().unwrap());
+        let events = tool_finished(
+            Some(&id("zeta.bash")),
+            "exec_command",
+            bash.as_object().unwrap(),
+        );
         let [InterpreterEvent::CommandResult(result)] = events.as_slice() else {
             panic!("bash results must render as command results");
         };
@@ -554,13 +617,33 @@ mod tests {
 
         let edit = json!({"ok": true, "metadata": {"path": "src/lib.rs"}});
         assert_eq!(
-            tool_finished("edit", edit.as_object().unwrap()),
+            tool_finished(
+                Some(&id("zeta.patch")),
+                "apply_patch",
+                edit.as_object().unwrap()
+            ),
             vec![InterpreterEvent::FileEdited(PathBuf::from("src/lib.rs"))]
         );
         let failed = json!({"ok": false, "error": {"code": "missing", "message": "no file"}});
         assert_eq!(
-            tool_finished("read", failed.as_object().unwrap()),
+            tool_finished(Some(&id("zeta.read")), "read", failed.as_object().unwrap()),
             vec![InterpreterEvent::Error("read: no file".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_call_that_resolved_to_no_capability_renders_under_the_name_the_model_used() {
+        let input = json!({"command": "ls -la"}).as_object().cloned().unwrap();
+        assert_eq!(
+            tool_started(None, "bash", &input),
+            InterpreterEvent::ActionStarted(ActionSummary::Capability {
+                tool: "bash".to_owned()
+            })
+        );
+        let result = json!({"ok": false, "error": {"code": "unknown", "message": "no such tool"}});
+        assert_eq!(
+            tool_finished(None, "bash", result.as_object().unwrap()),
+            vec![InterpreterEvent::Error("bash: no such tool".to_owned())]
         );
     }
 
@@ -568,12 +651,12 @@ mod tests {
     fn started_tools_render_as_shell_commands_or_actions() {
         let input = json!({"command": "ls -la"}).as_object().cloned().unwrap();
         assert_eq!(
-            tool_started("bash", &input),
+            tool_started(Some(&id("zeta.bash")), "exec_command", &input),
             InterpreterEvent::ShellCommand("ls -la".to_owned())
         );
         let input = json!({"path": "README.md"}).as_object().cloned().unwrap();
         assert_eq!(
-            tool_started("read", &input),
+            tool_started(Some(&id("zeta.read")), "read", &input),
             InterpreterEvent::ActionStarted(ActionSummary::Read {
                 path: "README.md".to_owned()
             })
