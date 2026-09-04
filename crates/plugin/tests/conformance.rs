@@ -418,9 +418,9 @@ fn table_rendering_is_compact_and_paged() {
     });
     let rendered = render(&plan, &result).expect("renders");
     let expected = "\
-ID    DATE                  FROM                SUBJECT              MESSAGES  LABELIDS
-18c4  2026-09-02T10:00:00Z  ilvens@example.com  Updated pilot scope  2         INBOX,UNREAD
-18c5  2026-09-01T10:00:00Z  bob@example.com     Re: pilot            1
+ID    DATE                  FROM             SUBJECT              MESSAGES  LABELIDS
+18c4  2026-09-02T10:00:00Z  Ilvens           Updated pilot scope  2         INBOX,UNREAD
+18c5  2026-09-01T10:00:00Z  bob@example.com  Re: pilot            1
 next: --cursor page2
 ";
     assert_eq!(rendered.stdout, expected);
@@ -429,6 +429,21 @@ next: --cursor page2
     let rendered = render(&plan, &json!({"threads": []})).expect("renders");
     assert!(rendered.stdout.contains("(no results)"));
     assert!(!rendered.stdout.contains("next:"));
+}
+
+#[test]
+fn object_cells_show_their_name_before_their_email() {
+    let plan = planned(&["search", "x"]);
+    let result = json!({"threads": [
+        {"id": "1", "from": {"value": 2, "name": "High"}, "subject": [{"name": "a"}, {"name": "b"}]},
+        {"id": "2", "from": {"value": 2}, "subject": "plain"}
+    ]});
+    let rendered = render(&plan, &result).unwrap();
+    assert!(rendered.stdout.contains("1   \n") || rendered.stdout.contains("High"));
+    let lines: Vec<&str> = rendered.stdout.lines().collect();
+    assert!(lines[1].contains("High"), "{}", lines[1]);
+    assert!(lines[1].contains("a,b"), "{}", lines[1]);
+    assert!(lines[2].contains(" 1 "), "{}", lines[2]);
 }
 
 #[test]

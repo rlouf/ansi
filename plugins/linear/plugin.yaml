@@ -45,7 +45,8 @@ commands:
       fields: [id, title, status, assignee, priority, updatedAt, url]
     output:
       table: [id, title, status, assignee, priority, updatedAt]
-      rows: "."
+      rows: issues
+      cursor: cursor
 
   issue.get:
     tool: get_issue
@@ -96,7 +97,8 @@ commands:
       fields: [id, name, status, lead, targetDate, updatedAt, url]
     output:
       table: [id, name, status, lead, targetDate, updatedAt]
-      rows: "."
+      rows: projects
+      cursor: cursor
 
   project.get:
     tool: get_project
@@ -138,7 +140,8 @@ commands:
       fields: [id, title, project, updatedAt, url]
     output:
       table: [id, title, project, updatedAt]
-      rows: "."
+      rows: documents
+      cursor: cursor
 
   document.get:
     tool: get_document

@@ -294,9 +294,9 @@ fn cell_text(value: Option<&Value>) -> String {
                     Value::String(text) => single_line(text),
                     Value::Number(number) => number.to_string(),
                     Value::Bool(flag) => flag.to_string(),
-                    Value::Object(object) => match object.get("email") {
-                        Some(Value::String(email)) => single_line(email),
-                        Some(_) | None => return items.len().to_string(),
+                    Value::Object(object) => match object_name(object) {
+                        Some(label) => label,
+                        None => return items.len().to_string(),
                     },
                     Value::Null | Value::Array(_) => return items.len().to_string(),
                 };
@@ -304,11 +304,26 @@ fn cell_text(value: Option<&Value>) -> String {
             }
             parts.join(",")
         }
-        Some(Value::Object(object)) => match object.get("email") {
-            Some(Value::String(email)) => single_line(email),
-            Some(_) | None => object.len().to_string(),
-        },
+        Some(Value::Object(object)) => object_label(object),
     }
+}
+
+/// Shows an object by the field a person would name it by: its name,
+/// email, or title; otherwise by how many fields it has.
+fn object_label(object: &Map<String, Value>) -> String {
+    match object_name(object) {
+        Some(label) => label,
+        None => object.len().to_string(),
+    }
+}
+
+fn object_name(object: &Map<String, Value>) -> Option<String> {
+    for field in ["name", "email", "title", "displayName"] {
+        if let Some(Value::String(text)) = object.get(field) {
+            return Some(single_line(text));
+        }
+    }
+    None
 }
 
 fn single_line(text: &str) -> String {
