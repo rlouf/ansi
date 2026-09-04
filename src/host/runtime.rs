@@ -1348,7 +1348,7 @@ fn receive_until(receiver: &mpsc::Receiver<RuntimeCommand>, deadline_ms: i64) ->
         return Received::Deadline;
     };
     let remaining_ms = deadline_ms.saturating_sub(now_ms);
-    if remaining_ms == 0 {
+    if remaining_ms <= 0 {
         return Received::Deadline;
     }
     match receiver.recv_timeout(Duration::from_millis(remaining_ms as u64)) {
@@ -2431,6 +2431,35 @@ mod tests {
             ran.recv_timeout(Duration::from_secs(5))
                 .expect("the user turn runs"),
             "session.message.requested"
+        );
+        runtime.shutdown().expect("runtime shutdown");
+    }
+
+    #[test]
+    fn a_server_runtime_fires_schedules_on_its_own_deadline() {
+        let temporary = TempDir::new().expect("temporary directory");
+        let agents = temporary.path().join("agents");
+        fs::create_dir_all(&agents).expect("agents directory");
+        fs::write(
+            agents.join("worker.md"),
+            "---\nname: Worker\ndescription: Runs every minute.\nschedules:\n  - cron: '* * * * *'\n    timezone: UTC\n---\nWork.\n",
+        )
+        .expect("agent source");
+        let revision = ProjectRevision::load(temporary.path()).expect("project revision");
+        let (ran_sender, ran) = mpsc::channel();
+        let runtime = Runtime::start_with_test_agent_runner(
+            temporary.path().join("ansi.sqlite"),
+            revision,
+            Arc::new(move |task, _cancellation| {
+                let _sent = ran_sender.send(task.event.event_type.clone());
+                completed_agent_execution()
+            }),
+        )
+        .expect("server runtime");
+        assert_eq!(
+            ran.recv_timeout(Duration::from_secs(5))
+                .expect("the schedule fires without a command"),
+            "agent.worker.scheduled"
         );
         runtime.shutdown().expect("runtime shutdown");
     }
