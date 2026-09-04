@@ -54,7 +54,7 @@ commands:
     fixed: {view: THREAD_VIEW_MINIMAL}
     output: {table: [id, date, from, subject], rows: threads, cursor: nextPageToken}
   attachment.download:
-    http: {method: GET, url: https://gmail.googleapis.com/gmail/v1/users/me/messages/{message_id}/attachments/{attachment_id}}
+    http: {method: GET, url: "https://gmail.googleapis.com/gmail/v1/users/me/messages/{message_id}/attachments/{attachment_id}"}
     permission: read
     args:
       message_id: {positional: 1}

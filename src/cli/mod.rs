@@ -9,6 +9,7 @@ mod inspect;
 mod output;
 mod repl;
 mod serve;
+mod shim;
 
 pub use self::entry::run_coding_cli;
 

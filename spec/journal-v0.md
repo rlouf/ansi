@@ -263,6 +263,23 @@ peer's identity when it publishes the fact over ipc-v0.
 | `ansi.session.named` | `user` | `name` (string, or null to clear) | names a session for people; the latest fact on the session wins, names resolve after exact ids and before id prefixes, and naming is not activity for recency |
 | `ansi.shell.captured` | `user` | `command`, `status`, `content`, `_timeline_type: "user_message"` | a shell command the person ran in the REPL and showed to the model; it enters the timeline as a user message and consumes no turn |
 
+### Plugin facts, owned by ansi
+
+A plugin call is a command the shell ran through a plugin's shim. The
+source is the agent whose shell ran it (`agent:<slug>`) or `user` for a
+command the person ran with `!` or `!!`. `caused_by` names the
+`zeta.tool_call.started` event of the shell for an agent's call and is
+absent for a person's. The started event's id is
+`ansi.plugin.call.started:<call_id>`, and the terminal fact is caused by it.
+Credentials never appear in any payload; rendered output stays in the
+shell's captured result, not here.
+
+| type | source | payload | meaning |
+|---|---|---|---|
+| `ansi.plugin.call.started` | agent or `user` | `call_id`, `plugin`, `version`, `manifest` (content address), `account`, `command`, `permission`, and `tool` + `input` or `method` + `url` | a plugin command passed argument validation and policy and is being performed |
+| `ansi.plugin.call.completed` | agent or `user` | the started payload plus `duration_ms`, `result` (`stdout_chars`, and `file_bytes` + `file_path` for a file result) | the command produced a result |
+| `ansi.plugin.call.failed` | agent or `user` | the started payload plus `duration_ms`, `error` (`code`, `message`) | the backend or the renderer failed; `code` is one of the plugin error codes |
+
 ### Turn and run lifecycle, owned by dispatch
 
 Dispatch appends `runtime.queue_item.{available,claimed,completed,cancelled,

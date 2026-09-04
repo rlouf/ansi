@@ -643,7 +643,7 @@ fn resolved_state_dir(state_dir: &Path) -> PathBuf {
     }
 }
 
-fn runtime_dir() -> PathBuf {
+pub(crate) fn runtime_dir() -> PathBuf {
     for variable in ["XDG_RUNTIME_DIR", "TMPDIR"] {
         if let Some(directory) = std::env::var_os(variable)
             && !directory.is_empty()

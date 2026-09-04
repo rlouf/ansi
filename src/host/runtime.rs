@@ -21,6 +21,7 @@ use serde_json::{Map, Value};
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
+use crate::host::plugins::PluginBroker;
 use crate::host::timeline;
 use crate::host::{
     CancellationToken, ProjectRevision, ProjectRevisionStore, Scheduler, SystemClock, UuidIdSource,
@@ -485,7 +486,16 @@ impl AgentExecutor {
                 AttemptFailureCode::AgentExecutionFailed,
             ));
         };
-        let executor = ansi_agent::NativeToolExecutor::new(ansi_agent::SystemCommandRunner);
+        let broker = match plugin_broker(&task) {
+            Ok(broker) => broker,
+            Err(message) => {
+                return AgentExecution::Failed(AgentExecutionError::new(
+                    message,
+                    AttemptFailureCode::AgentExecutionFailed,
+                ));
+            }
+        };
+        let executor = ansi_agent::NativeToolExecutor::new(PluginShellRunner::new(broker));
         let mut executor = match web_search {
             Some(config) => match executor.with_web_search(config) {
                 Ok(executor) => executor,
@@ -2323,6 +2333,124 @@ fn next_event_id(prefix: &str) -> String {
 fn runtime_identity(now_ms: i64) -> RuntimeEventIdentity {
     RuntimeEventIdentity::new(next_event_id("runtime"), now_ms)
         .expect("generated runtime identities are non-empty")
+}
+
+/// Runs the model's shell with a plugin lease in its environment.
+///
+/// Without a broker it is the system runner. With one, every shell gets a
+/// fresh token bound to its tool-call event, and the token is revoked the
+/// moment the shell returns.
+struct PluginShellRunner {
+    broker: Option<PluginBroker>,
+    system: ansi_agent::SystemCommandRunner,
+}
+
+impl PluginShellRunner {
+    fn new(broker: Option<PluginBroker>) -> Self {
+        PluginShellRunner {
+            broker,
+            system: ansi_agent::SystemCommandRunner,
+        }
+    }
+}
+
+impl ansi_agent::CommandRunner for PluginShellRunner {
+    fn run(
+        &mut self,
+        program: &str,
+        arguments: &[String],
+        base_directory: &Path,
+        abort: &dyn ansi_agent::AbortSignal,
+    ) -> std::io::Result<ansi_agent::CommandOutput> {
+        self.system.run(program, arguments, base_directory, abort)
+    }
+
+    fn run_shell(
+        &mut self,
+        command: &str,
+        base_directory: &Path,
+        context: &ansi_agent::ShellContext,
+        timeout: std::time::Duration,
+        abort: &dyn ansi_agent::AbortSignal,
+    ) -> std::io::Result<ansi_agent::CommandOutput> {
+        let Some(broker) = &self.broker else {
+            return self
+                .system
+                .run_shell(command, base_directory, context, timeout, abort);
+        };
+        let lease = broker.lease(context.event_id.clone());
+        let mut leased = context.clone();
+        for (key, value) in lease.environment {
+            leased.environment.insert(key, value);
+        }
+        let output = self
+            .system
+            .run_shell(command, base_directory, &leased, timeout, abort);
+        broker.release(&lease.token);
+        output
+    }
+}
+
+/// Journals the broker's facts through the run's own event sink.
+struct SinkJournal {
+    sink: AgentEventSink,
+}
+
+impl crate::host::plugins::PluginJournal for SinkJournal {
+    fn record(&self, event_id: &str, draft: &DraftEvent) -> Result<(), String> {
+        self.sink
+            .record(event_id, draft)
+            .map(|_retained| ())
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// Starts a plugin broker for a run that may use plugins.
+///
+/// The built-in interactive agent may use every installed plugin for
+/// reading and writing; a declared agent uses none until its manifest says
+/// otherwise. A run with nothing granted gets no broker, no socket, and no
+/// variables in its shell.
+fn plugin_broker(task: &AgentTask) -> Result<Option<PluginBroker>, String> {
+    let Some(sink) = task.event_sink.clone() else {
+        return Ok(None);
+    };
+    let Some(plugins_dir) = crate::host::plugins::plugins_dir() else {
+        return Ok(None);
+    };
+    let plugins = crate::host::plugins::installed_plugins(&plugins_dir)
+        .map_err(|error| format!("plugin store: {error}"))?;
+    let mut grants = BTreeMap::new();
+    if task.agent.slug == crate::host::interactive::INTERACTIVE_AGENT {
+        for plugin in &plugins {
+            grants.insert(
+                plugin.manifest.name.as_str().to_owned(),
+                ansi_plugin::Grants::new([
+                    ansi_plugin::Permission::Read,
+                    ansi_plugin::Permission::Write,
+                ]),
+            );
+        }
+    }
+    if grants.is_empty() {
+        return Ok(None);
+    }
+    let shim_executable =
+        std::env::current_exe().map_err(|error| format!("plugin shim: {error}"))?;
+    let broker = PluginBroker::start(crate::host::plugins::BrokerConfig {
+        session_id: task.session_id.clone(),
+        source: ansi_plugin::Source::Model,
+        source_label: format!("agent:{}", task.agent.slug),
+        grants,
+        plugins,
+        backend: Arc::new(crate::host::plugins::McpBackend::default()),
+        tokens: Arc::new(crate::host::plugins::NoTokens),
+        journal: Arc::new(SinkJournal { sink }),
+        runtime_dir: crate::host::runtime_services::runtime_dir(),
+        shim_executable,
+    })
+    .map_err(|error| format!("plugin broker: {error}"))?;
+    Ok(Some(broker))
 }
 
 #[cfg(test)]

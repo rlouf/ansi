@@ -27,6 +27,7 @@ mod codex_auth;
 mod host_model;
 pub mod interactive;
 pub mod mcp;
+pub mod plugins;
 pub mod process_executor;
 pub mod project_revision;
 pub mod projection;

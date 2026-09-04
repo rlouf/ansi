@@ -11,6 +11,7 @@ use super::args::{Cli, Command};
 use super::inspect::{run_agents, run_events, run_queue, run_sessions};
 use super::repl::{CliSessionArgs, run_session};
 use super::serve::{run_serve, run_status, run_stop};
+use super::shim::run_plugin_shim;
 use super::{CliError, usage_error};
 
 /// Runs the `ansi` command line and returns the process exit code.
@@ -27,6 +28,13 @@ use super::{CliError, usage_error};
 #[must_use]
 pub fn run_coding_cli() -> ExitCode {
     let arguments = env::args_os().collect::<Vec<_>>();
+    if let Some(program) = plugin_program(&arguments) {
+        let mut argv = Vec::with_capacity(arguments.len().saturating_sub(1));
+        for argument in arguments.iter().skip(1) {
+            argv.push(argument.to_string_lossy().into_owned());
+        }
+        return run_plugin_shim(&program, argv);
+    }
     let literal_prompt = arguments.iter().any(|argument| argument == "--");
     let matches = Cli::command().get_matches_from(arguments);
     let cli = Cli::from_arg_matches(&matches).expect("clap matches must decode into the CLI");
@@ -39,6 +47,20 @@ pub fn run_coding_cli() -> ExitCode {
         }
     };
     ExitCode::from(exit_code)
+}
+
+/// Run under a plugin's name, the binary is that plugin's shim; under its
+/// own name it is `ansi`. A shell the broker equipped finds the plugin
+/// through a symlink, and a stale symlink in an ordinary terminal reports
+/// that plugins are only available inside ansi rather than starting a
+/// session by surprise.
+fn plugin_program(arguments: &[std::ffi::OsString]) -> Option<String> {
+    let program = arguments.first()?;
+    let program = std::path::Path::new(program).file_name()?.to_str()?;
+    if program == "ansi" || program.starts_with("ansi-") {
+        return None;
+    }
+    Some(program.to_owned())
 }
 
 /// A prompt one or two edits away from a command name is almost always a

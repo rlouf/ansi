@@ -407,7 +407,7 @@ fn rpc_error(error: &Value) -> McpError {
     McpError::new(code, message)
 }
 
-fn status_error(status: u16) -> McpError {
+pub(crate) fn status_error(status: u16) -> McpError {
     match status {
         401 => McpError::new(
             ErrorCode::AuthenticationRequired,

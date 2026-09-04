@@ -461,3 +461,16 @@ optional members beyond §7, each a non-empty string or `null`:
 
 The runtime also accepts `ansi.*` events through `events.publish`. They are
 facts, never queueable ingress (see the journal-v0 appendix).
+
+### `ansi.plugin.invoke`
+
+A plugin shim, the `ansi` binary run under a plugin's name inside a shell
+the broker equipped, sends one request over the Unix socket named by
+`ANSI_PLUGIN_SOCKET` and reads one reply. The framing is this
+specification's; the session rules of §§4–10 do not apply, since one
+connection carries exactly one exchange.
+
+Request params: `token` (the lease from `ANSI_PLUGIN_TOKEN`), `plugin` (the
+program name), `argv` (the arguments after it), `cwd` (where a file result
+is written). Result: `exit_code`, `stdout`, `stderr`, and optionally `file`
+(`path`, `bytes_base64`). A protocol-level failure is a JSON-RPC error.
