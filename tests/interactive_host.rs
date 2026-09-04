@@ -10,17 +10,19 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use ansi::host::{InteractiveAgent, InteractiveConfig, InteractiveHost};
 use ansi::interpreter::{
-    InterpreterCommand, InterpreterEvent, InterpreterInspection, InterpreterOutcome,
+    ActivityKind, InterpreterCommand, InterpreterEvent, InterpreterInspection, InterpreterOutcome,
     InterpreterRequest, SessionHost, ShellInput, StepBudget, TurnOutcome,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-/// Serves scripted SSE responses and returns every request body it saw.
-fn scripted_model(responses: Vec<String>) -> (String, JoinHandle<Vec<Value>>) {
+/// Serves scripted SSE responses, each held back for `delay`, and returns
+/// every request body it saw.
+fn scripted_model(responses: Vec<String>, delay: Duration) -> (String, JoinHandle<Vec<Value>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("model listener");
     let address = listener.local_addr().expect("model address");
     let server = thread::spawn(move || {
@@ -28,6 +30,7 @@ fn scripted_model(responses: Vec<String>) -> (String, JoinHandle<Vec<Value>>) {
         for response in responses {
             let (mut socket, _peer) = listener.accept().expect("model connection");
             requests.push(read_request(&mut socket));
+            thread::sleep(delay);
             let headers = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 response.len()
@@ -120,10 +123,14 @@ struct Fixture {
 
 impl Fixture {
     fn new(responses: Vec<String>) -> Self {
+        Self::with_delay(responses, Duration::ZERO)
+    }
+
+    fn with_delay(responses: Vec<String>, delay: Duration) -> Self {
         let root = TempDir::new().expect("temporary root");
         let workspace = root.path().join("workspace");
         fs::create_dir_all(&workspace).expect("workspace");
-        let (url, server) = scripted_model(responses);
+        let (url, server) = scripted_model(responses, delay);
         fs::write(
             workspace.join("ansi.toml"),
             format!(
@@ -613,6 +620,105 @@ fn an_attached_host_runs_its_turns_on_the_server() {
             .iter()
             .any(|content| content == "Served.")
     );
+}
+
+/// Checks the activity phases a slow turn with one tool call reports: a
+/// thinking phase that grows past a second, a running phase for the tool,
+/// thinking again, and a clean finish before the answer.
+fn assert_activity_phases(events: &[InterpreterEvent]) {
+    let mut open = 0_usize;
+    let mut slow_thinking = false;
+    let mut slow_running = false;
+    let mut thinking_after_tool = false;
+    let mut last_activity = None;
+    let mut answered_at = None;
+    for (index, event) in events.iter().enumerate() {
+        match event {
+            InterpreterEvent::Activity(activity) => {
+                if activity.elapsed_millis == 0 {
+                    open += 1;
+                }
+                match activity.kind {
+                    ActivityKind::Thinking { attempt: 1 } => {
+                        slow_thinking |= activity.elapsed_millis >= 1_000;
+                        thinking_after_tool |= slow_running;
+                    }
+                    ActivityKind::Thinking { attempt: _ } => {
+                        panic!("a single attempt never reports a retry: {activity:?}")
+                    }
+                    ActivityKind::Running => slow_running |= activity.elapsed_millis >= 1_000,
+                }
+                last_activity = Some(index);
+            }
+            InterpreterEvent::ActivityFinished(_activity) => {
+                open = open.checked_sub(1).expect("every finish closes a start");
+                last_activity = Some(index);
+            }
+            InterpreterEvent::AssistantDelta(_text) | InterpreterEvent::AssistantText(_text) => {
+                answered_at.get_or_insert(index);
+            }
+            _other => {}
+        }
+    }
+    assert_eq!(open, 0, "every activity finishes: {events:?}");
+    assert!(slow_thinking, "thinking is timed: {events:?}");
+    assert!(slow_running, "the tool call is timed: {events:?}");
+    assert!(
+        thinking_after_tool,
+        "thinking resumes after the tool: {events:?}"
+    );
+    let answered_at = answered_at.expect("the turn answers");
+    let last_activity = last_activity.expect("the turn reports activity");
+    assert!(
+        last_activity < answered_at,
+        "no activity is reported once the answer arrives: {events:?}"
+    );
+}
+
+fn slow_tool_turn() -> Vec<String> {
+    vec![
+        tool_call_stream("call-1", "bash", json!({"command": "sleep 1.2"})),
+        answer_stream(&["Done."]),
+    ]
+}
+
+#[test]
+fn a_local_turn_reports_its_thinking_and_running_phases() {
+    let fixture = Fixture::with_delay(slow_tool_turn(), Duration::from_millis(1_100));
+    let mut host = fixture.open(None);
+
+    let events = text(&mut host, "sleep a little");
+
+    assert_eq!(assistant_text(&events), "Done.");
+    assert_activity_phases(&events);
+    host.shutdown().expect("clean shutdown");
+    fixture.requests();
+}
+
+#[test]
+fn an_attached_turn_reports_its_thinking_and_running_phases() {
+    let fixture = Fixture::with_delay(slow_tool_turn(), Duration::from_millis(1_100));
+    let state_dir = fixture.root.path().join("state");
+    let server = ServedRuntime::start(&fixture.workspace(), &state_dir);
+    let mut host = InteractiveHost::attach(
+        InteractiveConfig {
+            workspace: fixture.workspace(),
+            database: state_dir.join("ansi.sqlite"),
+            agent: InteractiveAgent::BuiltIn { instructions: None },
+            session: None,
+            step_budget: StepBudget::Unlimited,
+        },
+        &server.socket,
+    )
+    .expect("the host attaches");
+
+    let events = text(&mut host, "sleep a little");
+
+    assert_eq!(assistant_text(&events), "Done.");
+    assert_activity_phases(&events);
+    host.shutdown().expect("detaching is clean");
+    drop(server);
+    fixture.requests();
 }
 
 #[test]

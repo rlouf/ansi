@@ -190,13 +190,16 @@ impl<W: Write> HumanTurnPresenter<W> {
         };
         match output {
             InterpreterEvent::TurnStarted { turn: _, input: _ }
-            | InterpreterEvent::ActionFinished(_)
-            | InterpreterEvent::TurnFinished {
+            | InterpreterEvent::ActionFinished(_) => Ok(()),
+            InterpreterEvent::TurnFinished {
                 turn: _,
                 outcome: _,
-                steps: _,
+                steps,
                 elapsed_millis: _,
-            } => Ok(()),
+            } => {
+                digest.model_steps = *steps;
+                Ok(())
+            }
             InterpreterEvent::AssistantText(_text) => {
                 digest.activities.clear();
                 self.renderer.render(output)
@@ -237,13 +240,12 @@ impl<W: Write> HumanTurnPresenter<W> {
                 self.renderer.render_transient_stack(&lines)
             }
             InterpreterEvent::Activity(activity) => {
-                digest.observe_activity_start(*activity);
-                digest.activities.observe(*activity, digest.model_steps);
+                digest.activities.observe(*activity);
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
             InterpreterEvent::ActivityFinished(activity) => {
-                digest.activities.finish(*activity, digest.model_steps);
+                digest.activities.finish(*activity);
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
@@ -294,7 +296,6 @@ struct TurnDigest {
     turn: u64,
     started: Instant,
     model_steps: usize,
-    model_attempts: usize,
     commands_run: usize,
     commands_failed: usize,
     edited_files: BTreeSet<PathBuf>,
@@ -307,7 +308,6 @@ impl TurnDigest {
             turn,
             started: Instant::now(),
             model_steps: 0,
-            model_attempts: 0,
             commands_run: 0,
             commands_failed: 0,
             edited_files: BTreeSet::new(),
@@ -315,26 +315,10 @@ impl TurnDigest {
         }
     }
 
-    fn observe_activity_start(&mut self, activity: InterpreterActivity) {
-        let ActivityKind::Thinking { attempt } = activity.kind else {
-            return;
-        };
-        if activity.elapsed_millis != 0 {
-            return;
-        }
-        self.model_attempts = self.model_attempts.saturating_add(1);
-        if attempt == 1 {
-            self.model_steps = self.model_steps.saturating_add(1);
-        }
-    }
-
     fn summary(&self, completion: TurnOutcome, elapsed_millis: u64, hint: &DetailHint) -> String {
         let mut segments = Vec::new();
         if self.model_steps != 0 {
             segments.push(counted(self.model_steps, "step", "steps"));
-        }
-        if self.model_attempts > self.model_steps {
-            segments.push(counted(self.model_attempts, "attempt", "attempts"));
         }
         if !self.edited_files.is_empty() {
             segments.push(counted(
@@ -421,12 +405,11 @@ impl ActivityStack {
         });
     }
 
-    fn observe(&mut self, activity: InterpreterActivity, model_step: usize) {
+    fn observe(&mut self, activity: InterpreterActivity) {
         match activity.kind {
             ActivityKind::Thinking { attempt } => {
                 self.active = Some(ActiveActivity::Thinking {
                     attempt,
-                    model_step,
                     elapsed_millis: activity.elapsed_millis,
                 });
             }
@@ -457,7 +440,6 @@ impl ActivityStack {
                     }
                     ActiveActivity::Thinking {
                         attempt: _attempt,
-                        model_step: _model_step,
                         elapsed_millis: _elapsed_millis,
                     } => {}
                 }
@@ -470,12 +452,11 @@ impl ActivityStack {
         }
     }
 
-    fn finish(&mut self, activity: InterpreterActivity, model_step: usize) {
+    fn finish(&mut self, activity: InterpreterActivity) {
         match activity.kind {
             ActivityKind::Thinking { attempt } => {
                 self.active = Some(ActiveActivity::Thinking {
                     attempt,
-                    model_step,
                     elapsed_millis: activity.elapsed_millis,
                 });
             }
@@ -505,7 +486,6 @@ impl ActivityStack {
             }
             ActiveActivity::Thinking {
                 attempt: _attempt,
-                model_step: _model_step,
                 elapsed_millis: _elapsed_millis,
             } => return,
         };
@@ -561,7 +541,6 @@ impl ActivityStack {
             }) => Some(DurableActivity::Status(active)),
             Some(ActiveActivity::Thinking {
                 attempt: _attempt,
-                model_step: _model_step,
                 elapsed_millis: _elapsed_millis,
             }) => None,
             None => None,
@@ -616,7 +595,6 @@ impl CompletedActivity {
 enum ActiveActivity {
     Thinking {
         attempt: usize,
-        model_step: usize,
         elapsed_millis: u64,
     },
     Status {
@@ -640,15 +618,13 @@ impl ActiveActivity {
         match self {
             Self::Thinking {
                 attempt: 1,
-                model_step,
                 elapsed_millis,
             } => {
                 let elapsed = activity_elapsed(*elapsed_millis);
-                format!("◌ thinking · step {model_step}{elapsed}")
+                format!("◌ thinking{elapsed}")
             }
             Self::Thinking {
                 attempt,
-                model_step: _model_step,
                 elapsed_millis,
             } => {
                 let elapsed = activity_elapsed(*elapsed_millis);
@@ -727,6 +703,12 @@ mod tests {
             InterpreterEvent::CommandResult(command_result(CommandOutcome::Succeeded)),
             InterpreterEvent::FileEdited(PathBuf::from("src/parser.rs")),
             InterpreterEvent::AssistantDelta(String::from("Fixed it.")),
+            InterpreterEvent::TurnFinished {
+                turn: 12,
+                outcome: TurnOutcome::Succeeded,
+                steps: 1,
+                elapsed_millis: 14,
+            },
         ];
         for event in &events {
             presenter.render(event).unwrap();
@@ -794,7 +776,7 @@ mod tests {
             output.contains(concat!(
                 "✓ read src/parser.rs\x1b[0m\r\n",
                 "\r\x1b[2K\x1b[2m   ✓ searched for parse_error\x1b[0m\r\n",
-                "\r\x1b[2K\x1b[2m   ◌ thinking · step 1 · 2s"
+                "\r\x1b[2K\x1b[2m   ◌ thinking · 2s"
             )),
             "{output:?}"
         );
@@ -877,7 +859,7 @@ mod tests {
         assert!(
             output.contains(concat!(
                 "✓ used capability project.lookup_ticket · 2s\x1b[0m\r\n",
-                "\r\x1b[2K\x1b[2m   ◌ thinking · step 1"
+                "\r\x1b[2K\x1b[2m   ◌ thinking"
             )),
             "{output:?}"
         );
@@ -1012,7 +994,6 @@ mod tests {
     fn cancellation_summary_reports_where_the_turn_stopped() {
         let mut digest = TurnDigest::new(12);
         digest.model_steps = 4;
-        digest.model_attempts = 4;
 
         assert_eq!(
             digest.summary(TurnOutcome::Cancelled, 11_000, &DetailHint::ReplShow),
@@ -1024,7 +1005,6 @@ mod tests {
     fn one_shot_summary_names_the_sessions_show_command() {
         let mut digest = TurnDigest::new(1);
         digest.model_steps = 3;
-        digest.model_attempts = 3;
         digest.commands_run = 1;
 
         assert_eq!(
@@ -1043,7 +1023,6 @@ mod tests {
     fn ephemeral_summary_omits_the_detail_hint() {
         let mut digest = TurnDigest::new(1);
         digest.model_steps = 1;
-        digest.model_attempts = 1;
 
         assert_eq!(
             digest.summary(TurnOutcome::Succeeded, 19, &DetailHint::Omitted),

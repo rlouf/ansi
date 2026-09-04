@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ansi_agent::{Observation, PromptEnvironment, PromptInput, ToolProfile, build_prompt};
-use ansi_dispatch::{Attempt, AttemptStatus, QueueItem, QueueItemId, SessionId};
+use ansi_dispatch::{Attempt, AttemptStatus, QueueItem, QueueItemId, QueueItemStatus, SessionId};
 use ansi_journal::{DraftEvent, Event};
 use ansi_manifest::{AgentSpec, parse_agent, parse_skill};
 use ansi_substrate::{Domain, derive};
@@ -35,11 +35,11 @@ use crate::host::timeline::{self, FORK_EVENT, SHELL_EVENT};
 use crate::host::{ProjectRevision, ProjectRevisionStore, Runtime, host_model};
 use crate::interpreter::RecordedOutput;
 use crate::interpreter::{
-    CommandFinished, CommandTermination, ContextPreview, DetachedHost, InterpreterCommand,
-    InterpreterError, InterpreterEvent, InterpreterHost, InterpreterInspection, InterpreterOutcome,
-    InterpreterRequest, InterpreterSessionSummary, RequestInspection, SessionHost, ShellInput,
-    SkillInspection, SkillSummary, StepBudget, TurnOutcome, TurnSummary, UserShellInvocation,
-    compact_command_result,
+    ActivityKind, CommandFinished, CommandTermination, ContextPreview, DetachedHost,
+    InterpreterActivity, InterpreterCommand, InterpreterError, InterpreterEvent, InterpreterHost,
+    InterpreterInspection, InterpreterOutcome, InterpreterRequest, InterpreterSessionSummary,
+    RequestInspection, SessionHost, ShellInput, SkillInspection, SkillSummary, StepBudget,
+    TurnOutcome, TurnSummary, UserShellInvocation, compact_command_result,
 };
 use crate::transcript::SessionError;
 
@@ -47,6 +47,7 @@ use crate::transcript::SessionError;
 pub const INTERACTIVE_AGENT: &str = "interactive";
 const DEFAULT_INSTRUCTIONS: &str = "You are an expert coding assistant working inside ansi, an interactive session in the user's workspace. Use the tools to read, search, edit, and run things rather than guessing. Read a file before editing it. Keep working until the task is complete, then finish with a concise summary and the checks you ran.";
 const PROGRESS_POLL: Duration = Duration::from_millis(50);
+const ATTEMPT_STARTED_EVENT: &str = "runtime.attempt.started";
 const CAPTURE_LIMIT: usize = 12_000;
 static SESSION_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -308,6 +309,8 @@ impl InteractiveHost {
         let queue_item_id = submitted.queue_item_id.clone();
         let mut streamed = false;
         let mut cancel_requested = false;
+        let mut activity = ActivityTracker::new();
+        activity.start(ActivityKind::Thinking { attempt: 1 }, emit);
         let attempt = loop {
             if self.cancellation.load(Ordering::SeqCst) && !cancel_requested {
                 cancel_requested = true;
@@ -324,6 +327,7 @@ impl InteractiveHost {
                         if let Observation::TextDelta { text: _ } = &observation {
                             streamed = true;
                         }
+                        activity.observe(&observation, emit);
                         for event in progress_events(observation) {
                             emit(event);
                         }
@@ -332,6 +336,7 @@ impl InteractiveHost {
                         if event.session_id.as_deref() != Some(self.session.as_str()) {
                             continue;
                         }
+                        activity.observe_event(&event, &queue_item_id, emit);
                         for output in recorded_output(&event) {
                             if let RecordedOutput::AssistantText(_text) = &output {
                                 streamed = true;
@@ -344,11 +349,13 @@ impl InteractiveHost {
             if reported {
                 continue;
             }
-            if let Some(attempt) = self.finished_attempt(&queue_item_id)? {
+            if let Some(attempt) = self.finished_turn(&queue_item_id)? {
                 break attempt;
             }
+            activity.tick(emit);
             std::thread::sleep(PROGRESS_POLL);
         };
+        activity.finish(emit);
         let run_id = attempt
             .run_id()
             .map(|run| run.as_str().to_owned())
@@ -396,10 +403,31 @@ impl InteractiveHost {
         Ok(InterpreterOutcome::Continue)
     }
 
-    fn finished_attempt(
+    /// Returns the turn's last attempt once its queue item is terminal. A
+    /// failed attempt that dispatch will retry leaves the turn open.
+    fn finished_turn(
         &self,
         queue_item_id: &QueueItemId,
     ) -> Result<Option<Attempt>, InterpreterError> {
+        let id = queue_item_id.clone();
+        let terminal = self
+            .backend
+            .query(move |dispatch| {
+                let items = dispatch.list_queue_items()?;
+                Ok(items.iter().any(|item| {
+                    item.id() == &id
+                        && matches!(
+                            item.status(),
+                            QueueItemStatus::Completed
+                                | QueueItemStatus::Cancelled
+                                | QueueItemStatus::DeadLettered
+                        )
+                }))
+            })
+            .map_err(|error| session_error(error.to_string()))?;
+        if !terminal {
+            return Ok(None);
+        }
         let queue_item_id = queue_item_id.clone();
         let attempts = self
             .backend
@@ -418,15 +446,7 @@ impl InteractiveHost {
                 latest = Some(attempt);
             }
         }
-        let Some(attempt) = latest else {
-            return Ok(None);
-        };
-        match attempt.status() {
-            AttemptStatus::Running => Ok(None),
-            AttemptStatus::Completed | AttemptStatus::Failed | AttemptStatus::Cancelled => {
-                Ok(Some(attempt))
-            }
-        }
+        Ok(latest)
     }
 
     fn run_events(&self, run_id: &str) -> Result<Vec<Event>, InterpreterError> {
@@ -1080,6 +1100,147 @@ pub(crate) fn discover_skills(workspace: &Path) -> Vec<SkillSummary> {
         }
     }
     skills
+}
+
+/// Follows a turn's phases so the REPL can show what it is waiting on and
+/// for how long. Both backends report the same boundaries, as observations
+/// in this process or as committed events from a server.
+struct ActivityTracker {
+    active: Option<ActiveActivity>,
+    running_tools: usize,
+    attempt: usize,
+}
+
+struct ActiveActivity {
+    kind: ActivityKind,
+    started: Instant,
+    reported_second: u64,
+}
+
+impl ActivityTracker {
+    fn new() -> Self {
+        Self {
+            active: None,
+            running_tools: 0,
+            attempt: 1,
+        }
+    }
+
+    fn start(&mut self, kind: ActivityKind, emit: &mut dyn FnMut(InterpreterEvent)) {
+        self.finish(emit);
+        self.active = Some(ActiveActivity {
+            kind,
+            started: Instant::now(),
+            reported_second: 0,
+        });
+        emit(InterpreterEvent::Activity(InterpreterActivity {
+            kind,
+            elapsed_millis: 0,
+        }));
+    }
+
+    fn finish(&mut self, emit: &mut dyn FnMut(InterpreterEvent)) {
+        let Some(active) = self.active.take() else {
+            return;
+        };
+        emit(InterpreterEvent::ActivityFinished(InterpreterActivity {
+            kind: active.kind,
+            elapsed_millis: elapsed_millis(active.started),
+        }));
+    }
+
+    /// Re-reports the active phase once per elapsed second.
+    fn tick(&mut self, emit: &mut dyn FnMut(InterpreterEvent)) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        let elapsed = elapsed_millis(active.started);
+        let second = elapsed / 1_000;
+        if second <= active.reported_second {
+            return;
+        }
+        active.reported_second = second;
+        emit(InterpreterEvent::Activity(InterpreterActivity {
+            kind: active.kind,
+            elapsed_millis: elapsed,
+        }));
+    }
+
+    fn observe(&mut self, observation: &Observation, emit: &mut dyn FnMut(InterpreterEvent)) {
+        match observation {
+            Observation::TextDelta { text } if !text.is_empty() => self.finish(emit),
+            Observation::ToolCallStarted { name: _, input: _ } => self.tool_started(emit),
+            Observation::ToolCallFinished {
+                name: _,
+                status: _,
+                result: _,
+            } => self.tool_finished(emit),
+            Observation::TextDelta { text: _ }
+            | Observation::ReasoningDelta { text: _ }
+            | Observation::Status { status: _, text: _ } => {}
+        }
+    }
+
+    fn observe_event(
+        &mut self,
+        event: &Event,
+        queue_item_id: &QueueItemId,
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) {
+        match event.event_type.as_str() {
+            TOOL_STARTED_EVENT => self.tool_started(emit),
+            TOOL_COMPLETED_EVENT | TOOL_FAILED_EVENT => self.tool_finished(emit),
+            MODEL_CALL_EVENT => {
+                let content = event
+                    .payload
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !content.is_empty() {
+                    self.finish(emit);
+                }
+            }
+            ATTEMPT_STARTED_EVENT => {
+                let same_item = event.payload.get("queue_item_id").and_then(Value::as_str)
+                    == Some(queue_item_id.as_str());
+                let attempt = event
+                    .payload
+                    .get("attempt_number")
+                    .and_then(Value::as_u64)
+                    .and_then(|number| usize::try_from(number).ok())
+                    .unwrap_or(1);
+                if same_item && attempt > self.attempt {
+                    self.attempt = attempt;
+                    self.running_tools = 0;
+                    self.start(ActivityKind::Thinking { attempt }, emit);
+                }
+            }
+            _other => {}
+        }
+    }
+
+    fn tool_started(&mut self, emit: &mut dyn FnMut(InterpreterEvent)) {
+        self.running_tools = self.running_tools.saturating_add(1);
+        if self.running_tools == 1 {
+            self.start(ActivityKind::Running, emit);
+        }
+    }
+
+    fn tool_finished(&mut self, emit: &mut dyn FnMut(InterpreterEvent)) {
+        self.running_tools = self.running_tools.saturating_sub(1);
+        if self.running_tools == 0 {
+            self.start(
+                ActivityKind::Thinking {
+                    attempt: self.attempt,
+                },
+                emit,
+            );
+        }
+    }
+}
+
+fn elapsed_millis(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Turns a live observation into the events the REPL renders.
