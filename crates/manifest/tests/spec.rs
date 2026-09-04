@@ -97,8 +97,10 @@ fn complete_agent_matches_python_declaration_behavior() {
         ingress,
         egress,
         locks,
+        plugins,
         extensions,
     } = spec;
+    assert!(plugins.is_empty());
 
     assert_eq!(slug, "slack-qa");
     assert_eq!(name, "Slack Q&A");

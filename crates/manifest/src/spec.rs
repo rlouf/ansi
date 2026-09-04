@@ -1,5 +1,6 @@
 //! Defines authored agent declaration values.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -307,6 +308,10 @@ pub struct AgentSpec {
     /// Lists runtime lock identities required by one invocation.
     #[serde(default)]
     pub locks: Vec<String>,
+    /// Grants external-service plugins by name, each with the classes the
+    /// agent may run: `read`, `write`. Absent means no plugin at all.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugins: BTreeMap<String, Vec<String>>,
     /// Preserves non-core frontmatter for later validation.
     pub extensions: Map<String, Value>,
 }

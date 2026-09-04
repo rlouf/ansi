@@ -106,6 +106,47 @@ declared agent sees the ones its `skills:` list names, or all of them when
 the list is absent. A name that matches no skill is an error when the
 workspace loads.
 
+### Plugins
+
+A plugin makes an external service available to the model as a program in
+its shell, backed by the service's MCP server. Install one and connect an
+account in the browser once:
+
+```console
+$ ansi plugins install gmail
+installed gmail in ~/.ansi/plugins/gmail
+gmail needs access to your Google account.
+Opening your browser to authorize…
+✓ Connected remi@example.com
+  Access: read
+```
+
+Inside a session the agent runs `gmail search 'from:ilvens newer_than:30d'`,
+`gmail thread get THREAD_ID`, or `gmail attachment download MESSAGE_ID
+ATTACHMENT_ID --output proposal.pdf` in its shell, and reads the plugin's
+skill for the rest. The program is not on your login shell's PATH; from the
+REPL, `!!gmail search 'is:unread'` runs it and shows the model the result,
+and `gmail --help` describes every command. The token stays in
+`~/.ansi/credentials`, attached by ansi after the command passes policy;
+the shell never sees it. `ansi plugins list`, `show`, `accounts`,
+`connect`, `disconnect`, and `remove` manage what is installed.
+
+The built-in agent may use every installed plugin. A declared agent names
+what it may use in its frontmatter, `read` by default:
+
+```yaml
+plugins:
+  gmail: [read, write]
+  linear: [read]
+```
+
+Commands that act toward other people, such as sending, are never run for
+the model; they return `approval_required` and the person runs the command
+from the REPL. The Gmail plugin that ships with ansi is read-only, and
+connecting it needs a Google OAuth client: set `ANSI_GOOGLE_CLIENT_ID` and
+`ANSI_GOOGLE_CLIENT_SECRET`, or write `~/.ansi/oauth/google.json` with
+`client_id` and `client_secret`, until a maintained registration ships.
+
 ### One-shot tasks and pipelines
 
 A prompt argument runs one turn and prints the answer:

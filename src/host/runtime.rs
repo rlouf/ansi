@@ -2405,6 +2405,46 @@ impl crate::host::plugins::PluginJournal for SinkJournal {
     }
 }
 
+/// Decides which installed plugins a run may use, and how.
+///
+/// The built-in interactive agent may read and write every installed
+/// plugin, since a person sits at the other end of it. A declared agent gets
+/// exactly the grants its manifest lists, and only for plugins that are
+/// installed; a granted plugin that is not installed is simply absent from
+/// its shell.
+fn plugin_grants(
+    agent: &AgentSpec,
+    plugins: &[crate::host::plugins::InstalledPlugin],
+) -> BTreeMap<String, ansi_plugin::Grants> {
+    let mut grants = BTreeMap::new();
+    for plugin in plugins {
+        let name = plugin.manifest.name.as_str();
+        if agent.slug == crate::host::interactive::INTERACTIVE_AGENT {
+            grants.insert(
+                name.to_owned(),
+                ansi_plugin::Grants::new([
+                    ansi_plugin::Permission::Read,
+                    ansi_plugin::Permission::Write,
+                ]),
+            );
+            continue;
+        }
+        let Some(classes) = agent.plugins.get(name) else {
+            continue;
+        };
+        let mut granted = Vec::new();
+        for class in classes {
+            match class.as_str() {
+                "read" => granted.push(ansi_plugin::Permission::Read),
+                "write" => granted.push(ansi_plugin::Permission::Write),
+                _ => {}
+            }
+        }
+        grants.insert(name.to_owned(), ansi_plugin::Grants::new(granted));
+    }
+    grants
+}
+
 /// Starts a plugin broker for a run that may use plugins.
 ///
 /// The built-in interactive agent may use every installed plugin for
@@ -2420,18 +2460,7 @@ fn plugin_broker(task: &AgentTask) -> Result<Option<PluginBroker>, String> {
     };
     let plugins = crate::host::plugins::installed_plugins(&plugins_dir)
         .map_err(|error| format!("plugin store: {error}"))?;
-    let mut grants = BTreeMap::new();
-    if task.agent.slug == crate::host::interactive::INTERACTIVE_AGENT {
-        for plugin in &plugins {
-            grants.insert(
-                plugin.manifest.name.as_str().to_owned(),
-                ansi_plugin::Grants::new([
-                    ansi_plugin::Permission::Read,
-                    ansi_plugin::Permission::Write,
-                ]),
-            );
-        }
-    }
+    let grants = plugin_grants(&task.agent, &plugins);
     if grants.is_empty() {
         return Ok(None);
     }
@@ -2467,6 +2496,43 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn plugin_grants_follow_the_agent_declaration() {
+        let manifest = ansi_plugin::parse_manifest(
+            b"name: gmail\nversion: 1\ndescription: Mail.\nserver: {transport: http, url: https://s.test/mcp}\nauth: {kind: oauth2, provider: google, scopes: [s], accounts: single}\ncommands:\n  search:\n    tool: search\n    permission: read\n    output: text\n",
+        )
+        .unwrap();
+        let installed = vec![crate::host::plugins::InstalledPlugin {
+            manifest,
+            directory: PathBuf::from("/plugins/gmail"),
+        }];
+        let interactive = crate::host::interactive::built_in_agent(
+            None,
+            crate::interpreter::StepBudget::default(),
+        )
+        .unwrap();
+        let grants = plugin_grants(&interactive, &installed);
+        assert!(grants["gmail"].covers(ansi_plugin::Permission::Read));
+        assert!(grants["gmail"].covers(ansi_plugin::Permission::Write));
+
+        let declared = ansi_manifest::parse_agent(
+            "worker",
+            b"---\nname: Worker\ndescription: Works.\nplugins: [gmail, linear]\n---\nWork.\n",
+        )
+        .unwrap();
+        let grants = plugin_grants(&declared, &installed);
+        assert_eq!(grants.len(), 1);
+        assert!(grants["gmail"].covers(ansi_plugin::Permission::Read));
+        assert!(!grants["gmail"].covers(ansi_plugin::Permission::Write));
+
+        let silent = ansi_manifest::parse_agent(
+            "quiet",
+            b"---\nname: Quiet\ndescription: Says nothing.\n---\nHush.\n",
+        )
+        .unwrap();
+        assert!(plugin_grants(&silent, &installed).is_empty());
+    }
 
     fn project(root: &Path) -> ProjectRevision {
         let agents = root.join("agents");
