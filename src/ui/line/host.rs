@@ -9,8 +9,6 @@ use std::io::{self, IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
-use nu_ansi_term::Color;
-
 use crate::interpreter::{
     HostError, HostProcessStatus, InterpreterHost, InterpreterInspection, UserShellInvocation,
 };
@@ -46,6 +44,11 @@ impl Default for TerminalHost {
     }
 }
 
+/// The dim attribute the renderer gives tool results and captured output.
+const MUTED: &str = "\x1b[2m";
+/// Restores the terminal's default attributes.
+const RESET: &str = "\x1b[0m";
+
 impl InterpreterHost for TerminalHost {
     fn shell_program(&self) -> PathBuf {
         configured_shell()
@@ -68,11 +71,11 @@ impl InterpreterHost for TerminalHost {
             }
         };
         if muted {
-            print!("{}", Color::DarkGray.prefix());
+            print!("{MUTED}");
         }
         let status = run_inherited_process(process, workspace_root, "start configured shell");
         if muted {
-            print!("{}", Color::DarkGray.suffix());
+            print!("{RESET}");
             let _flushed = io::stdout().flush();
         }
         Ok(process_status(status?))
