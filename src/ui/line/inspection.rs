@@ -153,31 +153,37 @@ fn render_context(context: &ContextPreview) -> String {
     )
 }
 
+/// Renders the skills as aligned columns: name, where it comes from, and
+/// what it is for. The file path is the model's business, not the reader's,
+/// so it stays out.
 fn render_skills(skills: &SkillInspection) -> String {
     let mut rendered = String::new();
-    rendered.push_str("Available skills:\n");
     if skills.available.is_empty() {
-        rendered.push_str("  (none)\n");
+        rendered.push_str("no skills\n");
+    }
+    let mut name_width = 0;
+    let mut scope_width = 0;
+    for skill in &skills.available {
+        name_width = name_width.max(skill.name.chars().count());
+        scope_width = scope_width.max(skill.scope.chars().count());
     }
     for skill in &skills.available {
         rendered.push_str(&format!(
-            "  ${} [{}] {}\n    {}\n",
+            "{:<name_width$}  {:<scope_width$}  {}\n",
             skill.name,
             skill.scope,
-            skill.description,
-            skill.path.display()
+            skill.description.trim()
         ));
     }
-    if !skills.available.is_empty() {
-        rendered.push_str("Read a skill's file with the read tool to use it.\n");
-    }
     if !skills.diagnostics.is_empty() {
-        rendered.push_str("Diagnostics:\n");
+        if !skills.available.is_empty() {
+            rendered.push('\n');
+        }
         for diagnostic in &skills.diagnostics {
-            rendered.push_str(&format!("  {diagnostic}\n"));
+            rendered.push_str(&format!("! {diagnostic}\n"));
         }
     }
-    rendered
+    rendered.trim_end().to_owned()
 }
 
 /// Renders one dispatched request; the tool definitions appear only inside
