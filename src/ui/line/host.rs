@@ -9,6 +9,8 @@ use std::io::{self, IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
+use nu_ansi_term::Color;
+
 use crate::interpreter::{
     HostError, HostProcessStatus, InterpreterHost, InterpreterInspection, UserShellInvocation,
 };
@@ -58,14 +60,22 @@ impl InterpreterHost for TerminalHost {
             "`!` requires an interactive terminal; use `!!command` to capture output",
         )?;
         let mut process = Command::new(configured_shell());
-        match invocation {
-            UserShellInvocation::Interactive => {}
+        let muted = match invocation {
+            UserShellInvocation::Interactive => false,
             UserShellInvocation::Command(command) => {
                 process.arg("-ic").arg(command);
+                true
             }
+        };
+        if muted {
+            print!("{}", Color::DarkGray.prefix());
         }
-        let status = run_inherited_process(process, workspace_root, "start configured shell")?;
-        Ok(process_status(status))
+        let status = run_inherited_process(process, workspace_root, "start configured shell");
+        if muted {
+            print!("{}", Color::DarkGray.suffix());
+            let _flushed = io::stdout().flush();
+        }
+        Ok(process_status(status?))
     }
 
     fn can_show_workspace_diff(&self) -> bool {
