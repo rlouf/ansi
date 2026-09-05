@@ -71,6 +71,7 @@ impl InterpreterHost for TerminalHost {
             }
         };
         if muted {
+            println!();
             print!("{MUTED}");
         }
         let status = run_inherited_process(process, workspace_root, "start configured shell");
