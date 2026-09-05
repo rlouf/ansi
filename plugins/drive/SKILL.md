@@ -1,6 +1,6 @@
 ---
 name: drive
-description: Search, read, and download files from the connected Google Drive with the `drive` program in the shell.
+description: Search, read, and download Google Drive files with the `drive` program.
 ---
 
 # Google Drive

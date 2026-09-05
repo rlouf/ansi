@@ -1,6 +1,6 @@
 ---
 name: linear
-description: Read issues, projects, documents, and teams from the connected Linear workspace with the `linear` program in the shell.
+description: Read Linear issues, projects, documents, and teams with the `linear` program.
 ---
 
 # Linear

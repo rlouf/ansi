@@ -1,6 +1,6 @@
 ---
 name: gmail
-description: Search and read the connected Gmail account and download attachments with the `gmail` program in the shell.
+description: Search and read Gmail and download attachments with the `gmail` program.
 ---
 
 # Gmail

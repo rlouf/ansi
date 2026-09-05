@@ -1,6 +1,6 @@
 ---
 name: granola
-description: Read meeting notes, summaries, and transcripts from the connected Granola account with the `granola` program in the shell.
+description: Read Granola meeting notes and transcripts with the `granola` program.
 ---
 
 # Granola
