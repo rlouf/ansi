@@ -14,9 +14,26 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Talks to each plugin's server over HTTP, one connection per account.
-#[derive(Default)]
+///
+/// The broker's threads are synchronous, so the backend owns one runtime
+/// for every connection and blocks on it.
 pub struct McpBackend {
+    runtime: tokio::runtime::Runtime,
     clients: Mutex<BTreeMap<String, McpClient>>,
+}
+
+impl Default for McpBackend {
+    fn default() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a tokio runtime can be built");
+        McpBackend {
+            runtime,
+            clients: Mutex::new(BTreeMap::new()),
+        }
+    }
 }
 
 impl McpBackend {
@@ -33,7 +50,11 @@ impl McpBackend {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !clients.contains_key(&key) {
-            let client = McpClient::connect(&manifest.server.url, &access.secret, &access.headers)?;
+            let client = self.runtime.block_on(McpClient::connect(
+                &manifest.server.url,
+                &access.secret,
+                &access.headers,
+            ))?;
             clients.insert(key.clone(), client);
         }
         let Some(client) = clients.get(&key) else {
@@ -71,7 +92,9 @@ impl PluginBackend for McpBackend {
         manifest: &PluginManifest,
         access: &AccessToken,
     ) -> Result<ToolCatalogue, PluginError> {
-        self.with_client(manifest, access, |client| Ok(client.list_tools()?))
+        self.with_client(manifest, access, |client| {
+            Ok(self.runtime.block_on(client.list_tools())?)
+        })
     }
 
     fn call_tool(
@@ -81,11 +104,9 @@ impl PluginBackend for McpBackend {
         name: &str,
         input: &Value,
     ) -> Result<Value, PluginError> {
-        self.with_client(
-            manifest,
-            access,
-            |client| Ok(client.call_tool(name, input)?),
-        )
+        self.with_client(manifest, access, |client| {
+            Ok(self.runtime.block_on(client.call_tool(name, input))?)
+        })
     }
 
     fn http_get(&self, access: &AccessToken, url: &str) -> Result<Value, PluginError> {

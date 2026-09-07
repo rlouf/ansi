@@ -385,13 +385,26 @@ fn connect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
             })?;
             let identity = match &manifest.auth.identity {
                 Some(identity) => {
-                    let client =
-                        McpClient::connect(&manifest.server.url, &authorized.access_token, &[])
-                            .map_err(|error| CliError::Session {
-                                message: error.to_string(),
-                            })?;
-                    let result = client
-                        .call_tool(&identity.tool, &serde_json::json!({}))
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| CliError::Session {
+                            message: error.to_string(),
+                        })?;
+                    let result = runtime
+                        .block_on(async {
+                            let client = McpClient::connect(
+                                &manifest.server.url,
+                                &authorized.access_token,
+                                &[],
+                            )
+                            .await?;
+                            let result = client
+                                .call_tool(&identity.tool, &serde_json::json!({}))
+                                .await;
+                            client.close().await;
+                            result
+                        })
                         .map_err(|error| CliError::Session {
                             message: error.to_string(),
                         })?;

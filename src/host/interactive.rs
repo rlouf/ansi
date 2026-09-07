@@ -526,9 +526,15 @@ impl InteractiveHost {
             }
             None => host.session = fresh_session_id(),
         }
-        let (plugins, plugin_facts) = start_plugin_broker(&host.session)?;
-        host.plugins = plugins;
-        host.plugin_facts = plugin_facts;
+        match start_plugin_broker(&host.session) {
+            Ok((plugins, plugin_facts)) => {
+                host.plugins = plugins;
+                host.plugin_facts = plugin_facts;
+            }
+            Err(error) => host.pending_notices.push(format!(
+                "plugins are unavailable this session: {error}; reinstall with ansi plugins install"
+            )),
+        }
         Ok(host)
     }
 
