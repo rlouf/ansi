@@ -165,16 +165,7 @@ fn assistant_stream(content: &str) -> String {
 }
 
 fn shell_answer_stream(content: &str) -> String {
-    assistant_stream(
-        &json!({
-            "outcome": "completed",
-            "result": "Request completed; verification is reported separately.",
-            "output": format!("{content}\n"),
-            "artifacts": [],
-            "verification": [],
-        })
-        .to_string(),
-    )
+    assistant_stream(&format!("{content}\n"))
 }
 
 fn tool_call_stream(id: &str, name: &str, arguments: Value) -> String {
@@ -2040,74 +2031,23 @@ ansi 'discard the answer and progress' > /dev/null 2> /dev/null
 }
 
 #[test]
-fn shell_job_status_reports_the_objective_independently_of_command_status() {
-    let cases = [
-        (
-            "Review the code",
-            vec!["false"],
-            "completed",
-            "Review complete with one finding",
-            "A finding",
-            Vec::<&str>::new(),
-            Vec::<&str>::new(),
-            0,
-        ),
+fn shell_runtime_completion_is_independent_of_command_exit_codes() {
+    for (objective, commands, answer) in [
+        ("Review the code", vec!["false"], "A finding"),
         (
             "Repair and verify the file",
             vec![
                 "false",
                 "printf repaired > target.txt; test \"$(cat target.txt)\" = repaired",
             ],
-            "completed",
-            "Repair verified",
             "Repaired",
-            vec!["target.txt"],
-            vec!["call:work-1"],
-            0,
         ),
         (
             "Repair the file",
             vec!["true"],
-            "failed",
-            "The requested repair was not made",
-            "",
-            Vec::new(),
-            Vec::new(),
-            1,
+            "I could not make the requested repair.",
         ),
-        (
-            "Repair and run the required remote checks",
-            vec!["true"],
-            "blocked",
-            "Required verification is unavailable",
-            "",
-            Vec::new(),
-            Vec::new(),
-            3,
-        ),
-        (
-            "Transform the input",
-            Vec::new(),
-            "completed",
-            "Filter artifact produced",
-            "exact artifact without newline",
-            Vec::new(),
-            Vec::new(),
-            0,
-        ),
-        (
-            "Stop this task",
-            Vec::new(),
-            "cancelled",
-            "The task was cancelled",
-            "",
-            Vec::new(),
-            Vec::new(),
-            130,
-        ),
-    ];
-    for (objective, commands, outcome, result, artifact, artifacts, verification, expected) in cases
-    {
+    ] {
         let mut responses = Vec::new();
         for (index, command) in commands.iter().enumerate() {
             responses.push(tool_call_stream(
@@ -2116,13 +2056,7 @@ fn shell_job_status_reports_the_objective_independently_of_command_status() {
                 json!({"command": command}),
             ));
         }
-        responses.push(assistant_stream(
-            &json!({
-                "outcome": outcome, "result": result, "output": artifact,
-                "artifacts": artifacts, "verification": verification,
-            })
-            .to_string(),
-        ));
+        responses.push(assistant_stream(answer));
         let request_count = responses.len();
         let server = FakeServer::new(responses);
         let workspace = Workspace::new(&server);
@@ -2130,7 +2064,6 @@ fn shell_job_status_reports_the_objective_independently_of_command_status() {
 source <("$ANSI_TEST_BINARY" init zsh) || exit 50
 ansi "$ANSI_TEST_OBJECTIVE" > artifact.txt 2> activity.txt
 result=$?
-ansi events --type ansi.shell.job.finished --session "$ANSI_SESSION" > jobs.jsonl || exit 51
 ansi history --json > commands.json || exit 56
 print -r -- "$result"
 "#;
@@ -2141,6 +2074,8 @@ print -r -- "$result"
             .env("ZDOTDIR", workspace.home.path())
             .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
             .env("ANSI_TEST_OBJECTIVE", objective)
+            .env_remove("ANSI_SESSION")
+            .env_remove("ANSI_SESSION_STORE")
             .env_remove("ANSI_AGENT_EXECUTION")
             .stdin(Stdio::null())
             .output()
@@ -2150,82 +2085,56 @@ print -r -- "$result"
             "{objective}: {}",
             stderr_of(&output)
         );
+        assert_eq!(stdout_of(&output).trim(), "0", "{objective}");
         assert_eq!(
-            stdout_of(&output).trim(),
-            expected.to_string(),
-            "{objective}"
-        );
-        assert_eq!(
-            fs::read_to_string(workspace.path().join("artifact.txt")).unwrap(),
-            artifact,
-            "{objective}"
+            fs::read(workspace.path().join("artifact.txt")).unwrap(),
+            answer.as_bytes()
         );
         let activity = fs::read_to_string(workspace.path().join("activity.txt")).unwrap();
-        if outcome == "completed" {
-            assert!(!activity.contains(result), "{objective}: {activity}");
-        } else {
-            assert!(activity.contains(result), "{objective}: {activity}");
+        assert!(!activity.contains(answer), "{objective}: {activity}");
+        let history: Value =
+            serde_json::from_slice(&fs::read(workspace.path().join("commands.json")).unwrap())
+                .unwrap();
+        let mut executed = Vec::new();
+        for record in history.as_array().unwrap() {
+            if record["actor"] == "agent" {
+                executed.push(record);
+            }
         }
-        assert!(
-            !activity.contains("Verification:"),
-            "{objective}: {activity}"
-        );
-        assert!(!activity.contains("Artifacts:"), "{objective}: {activity}");
-        let mut jobs = Vec::<Value>::new();
-        for line in fs::read_to_string(workspace.path().join("jobs.jsonl"))
-            .unwrap()
-            .lines()
-        {
-            jobs.push(serde_json::from_str(line).unwrap());
+        assert_eq!(executed.len(), commands.len());
+        for (record, command) in executed.iter().zip(&commands) {
+            assert_eq!(record["command"], *command);
+            assert_eq!(record["executed"], true);
+            assert_eq!(record["exit_code"], if *command == "false" { 1 } else { 0 });
         }
-        assert_eq!(jobs.len(), 1, "{objective}: {jobs:?}");
-        assert_eq!(jobs[0]["payload"]["outcome"], outcome, "{jobs:?}");
-        assert_eq!(jobs[0]["payload"]["result"], result, "{jobs:?}");
-        assert_eq!(jobs[0]["payload"]["artifacts"], json!(artifacts));
-        assert_eq!(jobs[0]["payload"]["verification"], json!(verification));
-        if artifacts.contains(&"target.txt") {
+        if commands.len() == 2 {
             assert_eq!(
                 fs::read_to_string(workspace.path().join("target.txt")).unwrap(),
                 "repaired"
             );
-            let commands: Value =
-                serde_json::from_slice(&fs::read(workspace.path().join("commands.json")).unwrap())
-                    .unwrap();
-            assert_eq!(commands[0]["exit_code"], 1);
-            assert_eq!(commands[1]["exit_code"], 0);
         }
-        assert!(
-            jobs[0]["run_id"].as_str().is_some_and(|id| !id.is_empty()),
-            "{jobs:?}"
-        );
-        assert!(
-            jobs[0]["turn_id"].as_str().is_some_and(|id| !id.is_empty()),
-            "{jobs:?}"
-        );
         server.finish(request_count);
     }
 }
 
 #[test]
-fn shell_jobs_reject_missing_completion_metadata_and_missing_artifacts() {
-    let cases = [
-        "I am done without a completion record".to_owned(),
-        json!({"outcome":"completed", "result":"Done", "artifacts":[], "verification":[]}).to_string(),
-        json!({"outcome":"completed", "result":"Done", "output":null, "artifacts":[], "verification":[]}).to_string(),
-        json!({"outcome":"completed", "result":"Done", "output":"answer", "artifacts":[], "verification":[" "]}).to_string(),
-    ];
-    for response in cases {
+fn shell_final_responses_are_literal_text_without_a_completion_envelope() {
+    for response in [
+        "An ordinary answer without a trailing newline".to_owned(),
+        "{ unfinished JSON is still ordinary output".to_owned(),
+        json!({"outcome": "blocked", "result": "Literal fields", "output": "Do not extract this", "artifacts": [], "verification": []}).to_string(),
+        "```json\n{\"answer\": \"évidence\"}\n```\n".to_owned(),
+    ] {
         let server = FakeServer::new(vec![
             assistant_stream(&response),
-            shell_answer_stream("Subsequent request works"),
+            assistant_stream("Subsequent request works"),
         ]);
         let workspace = Workspace::new(&server);
         let script = r#"
 source <("$ANSI_TEST_BINARY" init zsh) || exit 52
-ansi 'Return the requested artifact' > invalid.txt 2> failure.txt
+ansi 'Return the requested text literally' > first.txt 2> activity.txt
 first=$?
-ansi 'Try a new request' > valid.txt || exit 53
-ansi events --type ansi.shell.job.finished --session "$ANSI_SESSION" > jobs.jsonl || exit 54
+ansi 'Try a new request' > second.txt || exit 53
 print -r -- "$first"
 "#;
         let output = Command::new("zsh")
@@ -2234,47 +2143,108 @@ print -r -- "$first"
             .env("HOME", workspace.home.path())
             .env("ZDOTDIR", workspace.home.path())
             .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
+            .env_remove("ANSI_SESSION")
+            .env_remove("ANSI_SESSION_STORE")
             .env_remove("ANSI_AGENT_EXECUTION")
             .stdin(Stdio::null())
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", stderr_of(&output));
-        assert_eq!(stdout_of(&output).trim(), "1");
+        assert_eq!(stdout_of(&output).trim(), "0");
+        assert_eq!(fs::read(workspace.path().join("first.txt")).unwrap(), response.as_bytes());
+        assert_eq!(fs::read(workspace.path().join("second.txt")).unwrap(), b"Subsequent request works");
+        let activity = fs::read_to_string(workspace.path().join("activity.txt")).unwrap();
+        assert!(!activity.contains(&response), "{activity}");
+        let requests = server.finish(2);
+        let mut system = String::new();
+        for message in requests[0]["messages"].as_array().unwrap() {
+            if message["role"] == "system" {
+                system.push_str(message["content"].as_str().unwrap());
+            }
+        }
+        assert!(!system.contains("exactly one JSON object"), "{system}");
+        assert!(!system.contains("completed|failed|blocked|cancelled"), "{system}");
+        assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(requests[0]["tools"][0]["function"]["name"], "bash");
+    }
+}
+
+#[test]
+fn shell_runtime_failures_and_unfinished_turns_do_not_publish_partial_answers() {
+    for (failure, response, max_steps) in [
+        (
+            "malformed response",
+            String::from("data: {broken\n\ndata: [DONE]\n\n"),
+            "100",
+        ),
+        (
+            "incomplete transport",
+            assistant_stream("Partial transport answer").replace("data: [DONE]\n\n", ""),
+            "100",
+        ),
+        (
+            "incomplete completion",
+            assistant_stream("Partial length-limited answer")
+                .replace("\"finish_reason\":\"stop\"", "\"finish_reason\":\"length\""),
+            "100",
+        ),
+        (
+            "model call limit",
+            tool_call_stream("limited", "bash", json!({"command": "true"})),
+            "1",
+        ),
+    ] {
+        let server = FakeServer::new(vec![response, assistant_stream("Recovered")]);
+        let workspace = Workspace::new(&server);
+        let script = r#"
+source <("$ANSI_TEST_BINARY" init zsh) || exit 57
+ansi --max-steps "$ANSI_TEST_MAX_STEPS" 'Complete the work' > failed.txt 2> failure.txt
+first=$?
+ansi 'Try a new request' > recovered.txt || exit 58
+print -r -- "$first"
+"#;
+        let output = Command::new("zsh")
+            .args(["-fic", script])
+            .current_dir(workspace.path())
+            .env("HOME", workspace.home.path())
+            .env("ZDOTDIR", workspace.home.path())
+            .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
+            .env("ANSI_TEST_MAX_STEPS", max_steps)
+            .env_remove("ANSI_SESSION")
+            .env_remove("ANSI_SESSION_STORE")
+            .env_remove("ANSI_AGENT_EXECUTION")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{failure}: {}", stderr_of(&output));
+        assert_eq!(stdout_of(&output).trim(), "1", "{failure}");
         assert!(
-            fs::read(workspace.path().join("invalid.txt"))
+            fs::read(workspace.path().join("failed.txt"))
                 .unwrap()
-                .is_empty()
+                .is_empty(),
+            "{failure}"
         );
         assert_eq!(
-            fs::read_to_string(workspace.path().join("valid.txt")).unwrap(),
-            "Subsequent request works\n"
+            fs::read(workspace.path().join("recovered.txt")).unwrap(),
+            b"Recovered",
+            "{failure}"
         );
-        let mut jobs = Vec::<Value>::new();
-        for line in fs::read_to_string(workspace.path().join("jobs.jsonl"))
-            .unwrap()
-            .lines()
-        {
-            jobs.push(serde_json::from_str(line).unwrap());
-        }
-        assert_eq!(jobs.len(), 2, "{jobs:?}");
-        assert_eq!(jobs[0]["payload"]["outcome"], "failed", "{jobs:?}");
-        assert_eq!(jobs[1]["payload"]["outcome"], "completed", "{jobs:?}");
-        assert_eq!(jobs[0]["session_id"], jobs[1]["session_id"]);
-        assert_ne!(jobs[0]["run_id"], jobs[1]["run_id"]);
-        assert_ne!(jobs[0]["turn_id"], jobs[1]["turn_id"]);
+        let activity = fs::read_to_string(workspace.path().join("failure.txt")).unwrap();
+        assert!(
+            !activity.contains("Partial transport answer"),
+            "{failure}: {activity}"
+        );
+        assert!(
+            !activity.contains("Partial length-limited answer"),
+            "{failure}: {activity}"
+        );
         server.finish(2);
     }
 }
 
 #[test]
 fn shell_filter_accepts_file_evidence_and_an_explicit_empty_artifact() {
-    let server = FakeServer::new(vec![assistant_stream(
-        &json!({
-            "outcome":"completed", "result":"All input lines were removed as requested",
-            "output":"", "artifacts":[], "verification":[],
-        })
-        .to_string(),
-    )]);
+    let server = FakeServer::new(vec![assistant_stream("")]);
     let workspace = Workspace::new(&server);
     fs::write(
         workspace.path().join("input.txt"),

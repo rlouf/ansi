@@ -52,89 +52,7 @@ const PROGRESS_POLL: Duration = Duration::from_millis(50);
 const ATTEMPT_STARTED_EVENT: &str = "runtime.attempt.started";
 const CAPTURE_LIMIT: usize = 12_000;
 const SHELL_OBSERVATION_LIMIT: usize = 32_768;
-const SHELL_ARTIFACT_LIMIT: usize = 1024 * 1024;
 static SESSION_NONCE: AtomicU64 = AtomicU64::new(0);
-
-/// Separates fulfillment of an objective from the last command's exit status.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ShellJobOutcome {
-    /// The requested objective was fulfilled.
-    Completed,
-    /// The objective was not fulfilled.
-    Failed,
-    /// An unmet prerequisite prevented completion.
-    Blocked,
-    /// Execution was deliberately interrupted.
-    Cancelled,
-}
-
-/// Keeps an artifact separate from the model's inspectable completion claim.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ShellJobResult {
-    /// Governs client success independently of command exit codes.
-    pub outcome: ShellJobOutcome,
-    /// Explains why the requested objective reached this outcome.
-    pub result: String,
-    /// Preserves exact artifact bytes after UTF-8 decoding, apart from metadata.
-    pub output: String,
-    /// Makes produced artifacts addressable without embedding their contents.
-    pub artifacts: Vec<String>,
-    /// Retains model-reported evidence without claiming independent validation.
-    pub verification: Vec<String>,
-}
-
-impl ShellJobResult {
-    pub(crate) fn parse(text: &str) -> Result<Self, String> {
-        let result: Self = serde_json::from_str(text)
-            .map_err(|error| format!("Invalid shell completion metadata: {error}"))?;
-        if result.result.trim().is_empty() {
-            return Err("Shell completion metadata requires a nonempty result.".to_owned());
-        }
-        if result.output.len() > SHELL_ARTIFACT_LIMIT {
-            return Err("Shell artifact output exceeds the 1 MiB limit.".to_owned());
-        }
-        for reference in result.artifacts.iter().chain(&result.verification) {
-            if reference.trim().is_empty() {
-                return Err("Shell completion references cannot be blank.".to_owned());
-            }
-        }
-        Ok(result)
-    }
-
-    pub(crate) fn unsuccessful(outcome: ShellJobOutcome, detail: impl Into<String>) -> Self {
-        Self {
-            outcome,
-            result: detail.into(),
-            output: String::new(),
-            artifacts: Vec::new(),
-            verification: Vec::new(),
-        }
-    }
-
-    pub(crate) fn notice(&self) -> String {
-        let outcome = match self.outcome {
-            ShellJobOutcome::Completed => "completed",
-            ShellJobOutcome::Failed => "failed",
-            ShellJobOutcome::Blocked => "blocked",
-            ShellJobOutcome::Cancelled => "cancelled",
-        };
-        let mut notice = format!("{outcome}: {}", self.result);
-        if !self.artifacts.is_empty() {
-            notice.push_str(&format!("\nArtifacts: {}", self.artifacts.join(", ")));
-        }
-        if self.verification.is_empty() {
-            notice.push_str("\nVerification: unverified");
-        } else {
-            notice.push_str(&format!(
-                "\nVerification (model-reported): {}",
-                self.verification.join(", ")
-            ));
-        }
-        notice
-    }
-}
 
 /// Keeps executable history separate from proposals and unavailable outcomes.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -255,16 +173,9 @@ pub struct InteractiveHost {
     plugin_facts: PluginFacts,
     shell_directory: Option<PathBuf>,
     input_evidence: Option<String>,
-    last_shell_job_result: Option<ShellJobResult>,
 }
 
 impl InteractiveHost {
-    /// Exposes the validated outcome after the current shell turn has finished.
-    #[must_use]
-    pub fn last_shell_job_result(&self) -> Option<&ShellJobResult> {
-        self.last_shell_job_result.as_ref()
-    }
-
     /// Starts the runtime for one workspace and opens or resumes a session.
     ///
     /// # Errors
@@ -366,7 +277,6 @@ impl InteractiveHost {
             plugins: None,
             plugin_facts: mpsc::channel().1,
             shell_directory: None,
-            last_shell_job_result: None,
             input_evidence: None,
         };
         match session {
@@ -540,7 +450,6 @@ impl InteractiveHost {
         text: String,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
-        self.last_shell_job_result = None;
         let shell = self.shell_directory.is_some();
         let text = self.shell_prompt(text)?;
         let turn = self.next_turn();
@@ -652,43 +561,21 @@ impl InteractiveHost {
             }
             AttemptStatus::Running => TurnOutcome::Failed,
         };
-        if shell {
-            for event in &events {
-                if let Some(finished) = crate::host::projection::shell_job_event(event) {
-                    self.append_event(finished)?;
-                }
-            }
-            let run = run_id.clone();
-            let job = self.project(move |projection| projection.shell_job_result(&run))?;
-            let job = job.unwrap_or_else(|| {
-                let status = match attempt.status() {
-                    AttemptStatus::Cancelled => ShellJobOutcome::Cancelled,
-                    AttemptStatus::Completed | AttemptStatus::Failed | AttemptStatus::Running => {
-                        ShellJobOutcome::Failed
-                    }
-                };
-                ShellJobResult::unsuccessful(
-                    status,
-                    "No valid shell completion metadata was retained.",
-                )
+        if shell && outcome == TurnOutcome::Succeeded {
+            let answer = crate::host::projection::completed_answer(&events).and_then(|answer| {
+                answer.ok_or("The shell turn ended without a retained final answer.")
             });
-            outcome = match job.outcome {
-                ShellJobOutcome::Completed => TurnOutcome::Succeeded,
-                ShellJobOutcome::Cancelled => TurnOutcome::Cancelled,
-                ShellJobOutcome::Failed => TurnOutcome::Failed,
-                ShellJobOutcome::Blocked => TurnOutcome::Blocked,
-            };
-            match job.outcome {
-                ShellJobOutcome::Completed => {
-                    if !job.output.is_empty() {
-                        emit(InterpreterEvent::AssistantText(job.output.clone()));
+            match answer {
+                Ok(answer) => {
+                    if !answer.is_empty() {
+                        emit(InterpreterEvent::AssistantText(answer.to_owned()));
                     }
                 }
-                ShellJobOutcome::Failed | ShellJobOutcome::Blocked | ShellJobOutcome::Cancelled => {
-                    emit(InterpreterEvent::Notice(job.result.clone()));
+                Err(error) => {
+                    outcome = TurnOutcome::Failed;
+                    emit(InterpreterEvent::Error(error.to_owned()));
                 }
             }
-            self.last_shell_job_result = Some(job);
         }
         let mut steps = 0;
         for event in &events {
@@ -2036,22 +1923,6 @@ fn start_plugin_broker(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn shell_result_checks_the_decoded_artifact_size() {
-        let mut envelope = json!({
-            "outcome": "completed", "result": "Produced the requested artifact.",
-            "output": "é".repeat(SHELL_ARTIFACT_LIMIT / 2),
-            "artifacts": [], "verification": []
-        });
-        assert!(ShellJobResult::parse(&envelope.to_string()).is_ok());
-        envelope["output"] = json!("é".repeat(SHELL_ARTIFACT_LIMIT / 2 + 1));
-        assert!(
-            ShellJobResult::parse(&envelope.to_string())
-                .unwrap_err()
-                .contains("1 MiB")
-        );
-    }
 
     fn workspace_with_skill() -> tempfile::TempDir {
         let workspace = tempfile::tempdir().expect("workspace");

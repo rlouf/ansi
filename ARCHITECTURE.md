@@ -70,24 +70,24 @@ hide its later completion. The original Bash result remains attached to its
 real model call.
 
 The conversation's session ID is independent of a request's turn and run IDs.
-Shell requests end with a structured `ansi.shell.job.finished` fact carrying
-`completed`, `failed`, `blocked`, or `cancelled`, a result, and artifact/check
-references. The model's final message supplies a strict completion envelope;
-the runtime validates it against terminal execution state before publishing the
-job result. Missing or invalid metadata and incomplete model transport cannot
-become success. CLI status follows that result, with runtime, signal, and stream
-errors retaining precedence. No job table or child-session mechanism is needed
-for these foreground invocations.
+The existing `runtime.attempt.completed` record retains the final model answer
+and stop reason. Shell requests use that committed answer for live output and
+replay; there is no model-authored completion envelope or separate derived job
+result. Only a finished turn with an explicit final answer within the 1 MiB
+limit succeeds. Empty text is valid. Failed or cancelled attempts, incomplete
+transport, and exhausted step budgets remain unsuccessful for the client.
+The runtime's attempt lifecycle and retry policy keep their existing semantics;
+a completed attempt can report an early stop that the shell client treats as
+an incomplete turn. Exit zero reports normal turn completion, without claiming
+that the objective was achieved or verified.
 
-Live rendering withholds the terminal envelope until validation. When both
-streams are terminals, the final answer uses the indented stderr renderer;
-otherwise only its exact artifact text reaches stdout. Intermediate commentary
-is transient in a terminal and omitted from redirected stderr. Thinking, tools,
-and the usual status remain
-on stderr; unsuccessful jobs also show their reason.
-Completion metadata is reserved for inspection. Replay renders the validated
-result while the original model message remains in the raw journal. This makes model-reported
-claims and references inspectable without treating them as independent proof.
+Live rendering buffers terminal answer text until the runtime finishes. When
+both streams are terminals, the final answer uses the indented stderr renderer;
+otherwise its exact text reaches stdout. Intermediate commentary is transient
+in a terminal and omitted from redirected stderr. Thinking, tools, and status
+remain on stderr. Replay uses the same committed answer and retains command
+activity and runtime diagnostics. Human and agent command records remain
+structured independently of the final response format.
 
 Human submitted-line observations are JSON data above the instruction in the
 user message. They carry actor, cwd, timing, and the shell's submitted-line

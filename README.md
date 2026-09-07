@@ -109,7 +109,7 @@ ansi history --json
 ansi history --after 120
 ansi sessions show "$ANSI_SESSION" --last --output
 ansi events --session "$ANSI_SESSION"
-ansi events --type ansi.shell.job.finished --session "$ANSI_SESSION"
+ansi events --type runtime.attempt.completed --session "$ANSI_SESSION"
 ```
 
 Native history persistence and pruning remain controlled by zsh settings. ANSI
@@ -135,22 +135,19 @@ commands in memory and warn if an unavailable journal forces a drop.
 Capture IPC operations have a 250 ms deadline so a stalled served runtime
 cannot indefinitely hold up an ordinary shell command.
 
-Each job records `completed`, `failed`, `blocked`, or `cancelled`, with a concise
-result and references to artifacts and verification. Only `completed` returns
-0; `failed` returns 1, `blocked` returns 3, and `cancelled` returns 130. A review
-can complete with findings. A requested repair that was not made fails; missing
-required input, access, or verification blocks completion. A successful last
-command alone does not make a job successful.
+The final model response is the answer or artifact, with no required JSON
+wrapper. Redirected stdout preserves its exact text, including JSON, whitespace,
+and an intentionally empty answer. Intermediate model messages never enter the
+artifact. Runtime records retain the final answer and execution state for
+inspection and replay.
 
-The model reports this result in a final completion envelope, which the runtime
-validates and journals. Only its exact output field reaches redirected stdout.
-Successful calls show the answer and the usual status line; unsuccessful calls
-also show the reason on stderr. Completion metadata and verification references
-remain available through journal inspection. Missing or invalid metadata, a
-missing output field, or incomplete model transport fails explicitly. References
-are model-reported evidence, not independent proof of correctness; absent
-verification is marked unverified when inspecting the result. An explicitly
-empty output field can represent a valid empty artifact.
+A normally completed turn returns 0. Runtime failure, incomplete model transport,
+an exhausted step budget, or oversized output returns 1; Ctrl-C returns 130.
+Zero means the turn completed, not that a requested repair was independently
+verified. An explanation that a task could not be completed is still an answer.
+The exit status of the last Bash command does not determine the client's status.
+Objective-level outcomes and artifact/verification declarations are deferred
+beyond v0.
 
 Client usage errors return 2, handled HUP/TERM return 129/143, and a broken
 output pipe returns 141. Runtime and stream failures remain nonzero even if

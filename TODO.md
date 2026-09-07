@@ -29,10 +29,10 @@ behavior only when it is implemented and verified.
 - [x] Define client statuses for completion, usage/runtime failure,
   interruption, unsupported requests, and broken pipes. Do not use the last
   captured Bash command's status as the agent client's status.
-- [x] Define a structured terminal job outcome: `completed`, `failed`,
-  `blocked`, or `cancelled`, with a concise result and artifact/verification
-  references. Map only `completed` to zero; document non-zero mappings and
-  fail explicitly on missing or invalid completion metadata.
+- [x] Use the existing runtime completion record for the final answer and
+  client status. Accept plain text, JSON literals, and empty answers without a
+  model-authored envelope. Zero reports turn completion; objective fulfillment
+  and verification declarations are deferred beyond v0.
 - [x] Define bounded stdin, observation-context, and output-retention policies.
   Oversized explicit input must produce a clear error rather than silent loss.
 - [x] Extend existing fake-model/streaming fixtures so behavior tests require
@@ -125,16 +125,15 @@ behavior only when it is implemented and verified.
 - [x] Test runtime failure, interrupted execution, downstream early close,
   broken stdout/stderr, and client disconnect. Define cleanup and error
   reporting without leaving active work or a blocked shell unnoticed.
-- [x] Record the structured job outcome through the existing runtime/journal
-  path and derive the client status from it. Preserve runtime/stream failures
-  as failures even if answer text was produced. Keep metadata out of artifact
-  stdout and keep Bash as the only model action tool.
-- [x] Test successful review with findings, verified repair, unsuccessful
-  repair, blocked verification, filter completion, missing artifact, and
-  cancellation. Test recovery from a failed intermediate Bash command and a
-  successful last command that does not satisfy the objective. Completion must
-  describe the requested result and cite available checks, without claiming
-  that the model's declaration independently proves correctness.
+- [x] Read the committed runtime final answer for live output and replay;
+  remove the completion envelope and derived shell-job event. Preserve runtime,
+  transport, stream, cancellation, step-budget, and output-limit failures even
+  if answer text was produced. Keep Bash as the only model action tool.
+- [x] Test ordinary, JSON-looking, multiline, Unicode, and empty final answers,
+  exact artifact bytes, retained final answers, transient commentary, and failed
+  intermediate commands followed by normal completion. A plain explanation of
+  an unfulfilled objective may exit zero; do not infer success from the last
+  command or infer failure by parsing the model's prose.
 
 ## 5. Record human commands and preserve prompt roles
 
@@ -220,8 +219,8 @@ behavior only when it is implemented and verified.
   agent cwd, exports, aliases, and jobs do not persist across calls or mutate
   human state. Persistent execution within an agent job is a later feature;
   changing human shell state requires an explicit action in that shell.
-- [x] Document session versus job/turn identity and the structured completion
-  outcomes, including status mappings and objective-specific verification.
+- [x] Document session versus turn/run identity, plain final responses, and
+  runtime-based exit statuses without objective-verification claims.
   A completed review with findings is successful; an unfulfilled repair is not.
 - [x] Document native-history scope and preserve external history tools'
   policies without claiming their databases are populated by native import.
@@ -238,6 +237,23 @@ behavior only when it is implemented and verified.
   an unmet requirement complete merely because a narrower demo works.
 
 ### Validation evidence
+
+Plain-response simplification validation:
+
+- The complete workspace/all-target suite passed: 563 tests across 37 suites,
+  with isolated home, configuration, and state directories.
+- All 44 CLI tests passed, including native history recall and Ctrl-L, exact
+  final-only pipelines, literal JSON, empty answers, incomplete transport,
+  step-budget exhaustion, cancellation, and next-turn recovery.
+- Host and projection checks cover committed final-answer replay, intermediate
+  commentary, no derived shell-job facts, and the 1 MiB UTF-8 output boundary.
+  Command capture and CAS tests remain passing in the combined worktree.
+- Formatting and workspace/all-target/all-feature Clippy passed through
+  `uvx pre-commit run --all-files`. The commit was also tested independently
+  of the pending CAS work: library, CLI, and interactive-host tests passed.
+
+
+Earlier v0 validation:
 
 - `cargo test --workspace --all-targets`: 556 passed across 37 suites, none
   failed or ignored. The final run used a temporary HOME, ZDOTDIR, configuration,
@@ -261,6 +277,10 @@ behavior only when it is implemented and verified.
   Unix-socket behavior have portable code/tests but were not exercised on Linux.
 
 ## Release boundaries
+
+V0 uses ordinary final response text and runtime-based client statuses. It does
+not require model-authored objective outcomes, artifact lists, or verification
+references; those remain a later extension.
 
 V1 owns the job-control demo: `&`, `Stopped (tty input)`, `fg`, completion, and
 shared history. Background children, supervision, worktrees, and running-job

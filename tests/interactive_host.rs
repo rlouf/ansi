@@ -209,125 +209,114 @@ fn assistant_text(events: &[InterpreterEvent]) -> String {
 }
 
 fn shell_answer(output: &str) -> String {
-    answer_stream(&[&json!({
-        "outcome": "completed", "result": "The request is complete.",
-        "output": output, "artifacts": [], "verification": []
-    })
-    .to_string()])
+    answer_stream(&[output])
+}
+
+fn finished_outcome(events: &[InterpreterEvent]) -> TurnOutcome {
+    for event in events {
+        if let InterpreterEvent::TurnFinished { outcome, .. } = event {
+            return *outcome;
+        }
+    }
+    panic!("the turn did not finish");
 }
 
 #[test]
-fn shell_completion_is_validated_retained_and_rendered_without_its_envelope() {
-    for (outcome, expected) in [
-        ("completed", TurnOutcome::Succeeded),
-        ("failed", TurnOutcome::Failed),
-        ("blocked", TurnOutcome::Blocked),
-        ("cancelled", TurnOutcome::Cancelled),
+fn shell_final_text_is_retained_and_replayed_without_completion_metadata() {
+    for answer in [
+        "An ordinary answer.\nWith a second line and no final newline.",
+        r#"{"outcome":"failed","output":"literal JSON","extra":true}"#,
+        "```json\n{\"answer\":42}\n```",
+        "",
     ] {
-        let envelope = json!({
-            "outcome": outcome, "result": "Reviewed the requested changes.",
-            "output": "exact artifact", "artifacts": ["review.md"],
-            "verification": ["tool-call:check"]
-        });
-        let fixture = Fixture::new(vec![answer_stream(&[&envelope.to_string()])]);
+        let fixture = Fixture::new(vec![shell_answer(answer)]);
         let mut host = fixture.open(None);
         let session = host.session_name().to_owned();
         host.configure_shell(fixture.workspace(), None).unwrap();
-        let events = text(&mut host, "review the changes");
-        assert_eq!(
-            assistant_text(&events),
-            if outcome == "completed" {
-                "exact artifact"
-            } else {
-                ""
-            }
-        );
-        assert!(events.iter().any(|event| matches!(event, InterpreterEvent::TurnFinished { outcome, .. } if *outcome == expected)));
-        assert_eq!(
-            host.last_shell_job_result().unwrap().result,
-            "Reviewed the requested changes."
-        );
-        let mut notices = Vec::new();
+        let events = text(&mut host, "produce the artifact");
+        assert_eq!(assistant_text(&events), answer);
+        assert_eq!(finished_outcome(&events), TurnOutcome::Succeeded);
         for event in &events {
             if let InterpreterEvent::Notice(message) = event {
-                notices.push(message.as_str());
+                panic!("unexpected completion notice: {message}");
             }
-        }
-        if outcome == "completed" {
-            assert!(notices.is_empty(), "{notices:?}");
-        } else {
-            assert_eq!(notices, ["Reviewed the requested changes."]);
         }
         host.shutdown().unwrap();
         let dispatch = ansi_dispatch::Dispatch::open(fixture.database()).unwrap();
         let facts = dispatch
             .list_events(&ansi_journal::EventFilter::default())
             .unwrap();
-        let facts: Vec<_> = facts
-            .iter()
-            .filter(|event| event.event_type == "ansi.shell.job.finished")
-            .collect();
-        assert_eq!(facts.len(), 1);
-        assert_eq!(facts[0].payload, envelope.as_object().unwrap().clone());
-        assert_eq!(facts[0].session_id.as_deref(), Some(session.as_str()));
-        assert!(facts[0].run_id.as_ref().is_some_and(|id| !id.is_empty()));
-        assert!(facts[0].turn_id.as_ref().is_some_and(|id| !id.is_empty()));
+        let mut completed = 0;
+        for fact in facts {
+            assert_ne!(fact.event_type, "ansi.shell.job.finished");
+            if fact.event_type == "runtime.attempt.completed" {
+                completed += 1;
+                assert_eq!(fact.payload["result"]["final_answer"], answer);
+                assert_eq!(fact.payload["result"]["stop_reason"], "finished");
+                assert!(fact.payload["result"].get("shell_job_result").is_none());
+            }
+        }
+        assert_eq!(completed, 1);
         let replay = Projection::new(&dispatch)
             .turn_inspection(&session, 1)
             .unwrap()
             .unwrap();
-        let rendered = format!("{:?}", replay.output);
-        assert!(!rendered.contains("\\\"outcome\\\""));
-        assert!(rendered.contains("Reviewed the requested changes."));
-        assert!(rendered.contains("Artifacts: review.md"));
-        assert!(rendered.contains("Verification (model-reported): tool-call:check"));
-        assert!(
-            facts
-                .iter()
-                .all(|event| event.payload["verification"] == json!(["tool-call:check"]))
+        let expected = if answer.is_empty() {
+            Vec::new()
+        } else {
+            vec![ansi::interpreter::RecordedOutput::AssistantText(
+                answer.to_owned(),
+            )]
+        };
+        assert_eq!(replay.output, expected);
+        let requests = fixture.requests();
+        let instructions = system_prompt(&requests[0]);
+        assert!(!instructions.contains("Your final answer must be exactly one JSON object"));
+        assert!(!instructions.contains("verification"));
+    }
+}
+
+#[test]
+fn shell_incomplete_transport_does_not_publish_partial_final_text() {
+    for finish in ["length", "content_filter"] {
+        let response = shell_answer("partial answer").replace(
+            "\"finish_reason\":\"stop\"",
+            &format!("\"finish_reason\":\"{finish}\""),
         );
+        let fixture = Fixture::new(vec![response]);
+        let mut host = fixture.open(None);
+        host.configure_shell(fixture.workspace(), None).unwrap();
+        let events = text(&mut host, "produce the artifact");
+        assert!(assistant_text(&events).is_empty());
+        assert_eq!(finished_outcome(&events), TurnOutcome::Failed);
+        host.shutdown().unwrap();
         fixture.requests();
     }
 }
 
 #[test]
-fn shell_missing_or_invalid_completion_metadata_fails_without_publishing_text() {
-    let valid = json!({"outcome":"completed","result":"Done.","output":"artifact","artifacts":[],"verification":[]});
-    let mut invalid = vec![
-        "ordinary answer".to_owned(),
-        format!("```json\n{valid}\n```"),
-    ];
-    for field in ["outcome", "result", "output", "artifacts", "verification"] {
-        let mut value = valid.clone();
-        value.as_object_mut().unwrap().remove(field);
-        invalid.push(value.to_string());
-    }
-    for (field, replacement) in [
-        ("output", Value::Null),
-        ("result", json!(" ")),
-        ("outcome", json!("done")),
-        ("verification", json!([" "])),
+fn shell_answer_limit_counts_utf8_bytes_without_truncating_the_artifact() {
+    for (bytes, expected) in [
+        (1_048_576, TurnOutcome::Succeeded),
+        (1_048_578, TurnOutcome::Failed),
     ] {
-        let mut value = valid.clone();
-        value[field] = replacement;
-        invalid.push(value.to_string());
-    }
-    for answer in invalid {
-        let fixture = Fixture::new(vec![answer_stream(&[&answer])]);
+        let answer = "é".repeat(bytes / 2);
+        let mut chunks = Vec::new();
+        for chunk in answer.as_bytes().chunks(8192) {
+            chunks.push(std::str::from_utf8(chunk).unwrap());
+        }
+        let fixture = Fixture::new(vec![answer_stream(&chunks)]);
         let mut host = fixture.open(None);
         host.configure_shell(fixture.workspace(), None).unwrap();
         let events = text(&mut host, "produce the artifact");
-        assert!(assistant_text(&events).is_empty(), "{answer}");
-        assert!(events.iter().any(|event| matches!(
-            event,
-            InterpreterEvent::TurnFinished {
-                outcome: TurnOutcome::Failed,
-                ..
-            }
-        )));
+        assert_eq!(finished_outcome(&events), expected);
         assert_eq!(
-            host.last_shell_job_result().unwrap().outcome,
-            ansi::host::ShellJobOutcome::Failed
+            assistant_text(&events),
+            if expected == TurnOutcome::Succeeded {
+                answer
+            } else {
+                String::new()
+            }
         );
         host.shutdown().unwrap();
         fixture.requests();
@@ -335,27 +324,7 @@ fn shell_missing_or_invalid_completion_metadata_fails_without_publishing_text() 
 }
 
 #[test]
-fn shell_explicit_empty_artifact_can_complete_without_verification_claims() {
-    let fixture = Fixture::new(vec![shell_answer("")]);
-    let mut host = fixture.open(None);
-    host.configure_shell(fixture.workspace(), None).unwrap();
-    let events = text(&mut host, "check whether anything is needed");
-    assert_eq!(
-        host.last_shell_job_result().unwrap().outcome,
-        ansi::host::ShellJobOutcome::Completed
-    );
-    assert!(assistant_text(&events).is_empty());
-    assert!(
-        events
-            .iter()
-            .all(|event| !matches!(event, InterpreterEvent::Notice(_)))
-    );
-    host.shutdown().unwrap();
-    fixture.requests();
-}
-
-#[test]
-fn shell_keeps_interim_commentary_and_validates_only_the_terminal_answer() {
+fn shell_keeps_interim_commentary_and_returns_only_the_terminal_answer() {
     let tool = tool_call_stream("commentary-call", "bash", json!({"command": "false"})).replace(
         "\"role\":\"assistant\"",
         "\"role\":\"assistant\",\"content\":\"Checking the failure.\"",
@@ -370,10 +339,7 @@ fn shell_keeps_interim_commentary_and_validates_only_the_terminal_answer() {
         .position(|event| matches!(event, InterpreterEvent::ShellCommand(_)))
         .unwrap();
     assert!(commentary < command);
-    assert_eq!(
-        host.last_shell_job_result().unwrap().outcome,
-        ansi::host::ShellJobOutcome::Completed
-    );
+    assert_eq!(finished_outcome(&events), TurnOutcome::Succeeded);
     assert_eq!(
         assistant_text(&events),
         "Checking the failure.Explained the failure."
@@ -401,10 +367,7 @@ fn shell_model_call_limit_cannot_report_a_completed_job() {
     host.configure_shell(fixture.workspace(), None).unwrap();
     let events = text(&mut host, "repair and verify the problem");
     assert!(assistant_text(&events).is_empty());
-    assert_eq!(
-        host.last_shell_job_result().unwrap().outcome,
-        ansi::host::ShellJobOutcome::Failed
-    );
+    assert_eq!(finished_outcome(&events), TurnOutcome::Failed);
     host.shutdown().unwrap();
     fixture.requests();
 }
@@ -700,10 +663,6 @@ fn shell_cancellation_retains_executed_history_and_allows_the_next_turn() {
     })
     .unwrap();
     assert!(cancelled);
-    assert_eq!(
-        host.last_shell_job_result().unwrap().outcome,
-        ansi::host::ShellJobOutcome::Cancelled
-    );
     interrupt.join().unwrap();
     assert_eq!(assistant_text(&text(&mut host, "continue")), "Continuing.");
     host.shutdown().unwrap();
