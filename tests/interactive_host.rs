@@ -1856,6 +1856,8 @@ fn assert_activity_phases(events: &[InterpreterEvent]) {
     let mut slow_thinking = false;
     let mut slow_running = false;
     let mut thinking_after_tool = false;
+    let mut resumed_thinking_at = None;
+    let mut command_result_at = None;
     let mut last_activity = None;
     let mut answered_at = None;
     for (index, event) in events.iter().enumerate() {
@@ -1868,6 +1870,9 @@ fn assert_activity_phases(events: &[InterpreterEvent]) {
                     ActivityKind::Thinking { attempt: 1 } => {
                         slow_thinking |= activity.elapsed_millis >= 1_000;
                         thinking_after_tool |= slow_running;
+                        if slow_running {
+                            resumed_thinking_at.get_or_insert(index);
+                        }
                     }
                     ActivityKind::Thinking { attempt: _ } => {
                         panic!("a single attempt never reports a retry: {activity:?}")
@@ -1883,6 +1888,7 @@ fn assert_activity_phases(events: &[InterpreterEvent]) {
             InterpreterEvent::AssistantDelta(_text) | InterpreterEvent::AssistantText(_text) => {
                 answered_at.get_or_insert(index);
             }
+            InterpreterEvent::CommandResult(_) => command_result_at = Some(index),
             _other => {}
         }
     }
@@ -1893,6 +1899,13 @@ fn assert_activity_phases(events: &[InterpreterEvent]) {
         thinking_after_tool,
         "thinking resumes after the tool: {events:?}"
     );
+    let resumed_thinking_at = resumed_thinking_at.expect("thinking resumes after the command");
+    assert!(
+        command_result_at.expect("the command result is delivered") < resumed_thinking_at,
+        "the completed command is delivered before thinking resumes: {events:?}"
+    );
+    #[cfg(feature = "terminal")]
+    assert_completed_commands_above_thinking(&events[..=resumed_thinking_at], &["sleep 1.2"]);
     let answered_at = answered_at.expect("the turn answers");
     let last_activity = last_activity.expect("the turn reports activity");
     assert!(
@@ -1943,6 +1956,150 @@ fn an_attached_turn_reports_its_thinking_and_running_phases() {
 
     assert_eq!(assistant_text(&events), "Done.");
     assert_activity_phases(&events);
+    host.shutdown().expect("detaching is clean");
+    drop(server);
+    fixture.requests();
+}
+
+#[cfg(feature = "terminal")]
+fn assert_completed_commands_above_thinking(events: &[InterpreterEvent], commands: &[&str]) {
+    use ansi::ui::line::{HumanTurnPresenter, OutputStyle, PresentationMode};
+
+    let mut presenter = HumanTurnPresenter::new(Vec::new(), 1, OutputStyle::Ansi);
+    presenter
+        .begin_submission(1, PresentationMode::CompactAgentTurn)
+        .unwrap();
+    for event in events {
+        presenter.render(event).unwrap();
+    }
+    let output = String::from_utf8(presenter.into_inner().unwrap()).unwrap();
+    let first = format!("✓ ran · $ {}", commands[0]);
+    let start = output.rfind(&first).unwrap_or_else(|| {
+        panic!("the completed command remains in the rendered stack: {output:?}")
+    });
+    let mut rows = output[start..].split("\r\n");
+    for command in commands {
+        let row = rows.next().expect("each completed command has a row");
+        assert!(row.contains(&format!("✓ ran · $ {command}")), "{output:?}");
+    }
+    assert!(
+        rows.next().is_some_and(|row| row.contains("◌ thinking")),
+        "thinking is directly below the completed commands: {output:?}"
+    );
+    assert!(!output.contains("✓ ran · $ false"), "{output:?}");
+}
+
+#[cfg(feature = "terminal")]
+fn assert_successful_command_stack_survives_a_failure(events: &[InterpreterEvent]) {
+    use ansi::interpreter::CommandOutcome;
+    use ansi::ui::line::{HumanTurnPresenter, OutputStyle, PresentationMode};
+
+    let mut outcomes = Vec::new();
+    let mut two_completed = None;
+    let mut after_failure = None;
+    for (index, event) in events.iter().enumerate() {
+        match event {
+            InterpreterEvent::CommandResult(result) => outcomes.push(result.outcome),
+            InterpreterEvent::Activity(activity) => match activity.kind {
+                ActivityKind::Thinking { attempt: _ } => {
+                    if outcomes.len() == 2 {
+                        two_completed.get_or_insert(index);
+                    }
+                    if outcomes.len() == 3 {
+                        after_failure.get_or_insert(index);
+                    }
+                }
+                ActivityKind::Running => {}
+            },
+            _event => {}
+        }
+    }
+    assert_eq!(
+        outcomes,
+        [
+            CommandOutcome::Succeeded,
+            CommandOutcome::Succeeded,
+            CommandOutcome::Failed
+        ]
+    );
+    let two_completed = two_completed.expect("thinking resumes after two successful commands");
+    assert_completed_commands_above_thinking(&events[..=two_completed], &["true", "printf second"]);
+    let after_failure = after_failure.expect("thinking resumes after the failed command");
+    assert_completed_commands_above_thinking(&events[..=after_failure], &["true", "printf second"]);
+    let mut presenter = HumanTurnPresenter::new(Vec::new(), 1, OutputStyle::Ansi);
+    presenter
+        .begin_submission(1, PresentationMode::CompactAgentTurn)
+        .unwrap();
+    for event in &events[..=after_failure] {
+        presenter.render(event).unwrap();
+    }
+    let output = String::from_utf8(presenter.into_inner().unwrap()).unwrap();
+    assert!(output.contains("$ false"), "{output:?}");
+    assert!(output.contains("failed · exit 1"), "{output:?}");
+    assert!(!output.contains("✓ ran · $ false"), "{output:?}");
+}
+
+#[cfg(feature = "terminal")]
+fn stacked_command_turn() -> Vec<String> {
+    vec![
+        tool_call_stream("first", "bash", json!({"command": "true"})),
+        tool_call_stream("second", "bash", json!({"command": "printf second"})),
+        tool_call_stream("failed", "bash", json!({"command": "false"})),
+        answer_stream(&["Done."]),
+    ]
+}
+
+#[test]
+#[cfg(feature = "terminal")]
+fn a_local_shell_turn_keeps_completed_commands_stacked_above_thinking() {
+    let fixture = Fixture::new(stacked_command_turn());
+    let mut host = fixture.open(None);
+    host.configure_invocation(
+        InvocationContext::Shell {
+            cwd: fixture.workspace(),
+        },
+        None,
+    )
+    .unwrap();
+
+    let events = text(&mut host, "run the three commands");
+
+    assert_eq!(assistant_text(&events), "Done.");
+    assert_successful_command_stack_survives_a_failure(&events);
+    host.shutdown().expect("clean shutdown");
+    fixture.requests();
+}
+
+#[test]
+#[cfg(feature = "terminal")]
+fn an_attached_shell_turn_keeps_completed_commands_stacked_above_thinking() {
+    let fixture = Fixture::new(stacked_command_turn());
+    let state_dir = fixture.root.path().join("state");
+    let server = ServedRuntime::start(&fixture.workspace(), &state_dir);
+    let mut host = InteractiveHost::attach(
+        InteractiveConfig {
+            workspace: fixture.workspace(),
+            database: state_dir.join("ansi.sqlite"),
+            agent: InteractiveAgent::BuiltIn { instructions: None },
+            session: None,
+            name: None,
+            step_budget: StepBudget::Unlimited,
+        },
+        &server.socket,
+    )
+    .expect("the host attaches");
+    host.configure_invocation(
+        InvocationContext::Shell {
+            cwd: fixture.workspace(),
+        },
+        None,
+    )
+    .unwrap();
+
+    let events = text(&mut host, "run the three commands");
+
+    assert_eq!(assistant_text(&events), "Done.");
+    assert_successful_command_stack_survives_a_failure(&events);
     host.shutdown().expect("detaching is clean");
     drop(server);
     fixture.requests();

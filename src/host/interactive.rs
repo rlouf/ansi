@@ -668,19 +668,44 @@ impl InteractiveHost {
                 reported = true;
                 match update {
                     TurnProgress::Observation(observation) => {
-                        if let Observation::TextDelta { text: _ } = &observation {
-                            streamed = true;
+                        let completed_tool = match &observation {
+                            Observation::ToolCallFinished {
+                                name: _,
+                                capability_id: _,
+                                status: _,
+                                result: _,
+                            } => true,
+                            Observation::TextDelta { text: _ } => {
+                                streamed = true;
+                                false
+                            }
+                            Observation::ToolCallStarted {
+                                name: _,
+                                capability_id: _,
+                                input: _,
+                            }
+                            | Observation::ReasoningDelta { text: _ }
+                            | Observation::Status { status: _, text: _ } => false,
+                        };
+                        if !completed_tool {
+                            activity.observe(&observation, emit);
                         }
-                        activity.observe(&observation, emit);
                         for event in progress_events(observation) {
                             emit_shell_progress(event, shell, &mut pending_text, emit);
+                        }
+                        if completed_tool {
+                            activity.tool_finished(emit);
                         }
                     }
                     TurnProgress::Event(event) => {
                         if event.session_id.as_deref() != Some(self.session.as_str()) {
                             continue;
                         }
-                        activity.observe_event(&event, &queue_item_id, emit);
+                        let completed_tool = event.event_type == TOOL_COMPLETED_EVENT
+                            || event.event_type == TOOL_FAILED_EVENT;
+                        if !completed_tool {
+                            activity.observe_event(&event, &queue_item_id, emit);
+                        }
                         for output in recorded_output(&event) {
                             if let RecordedOutput::AssistantText(_text) = &output {
                                 streamed = true;
@@ -691,6 +716,9 @@ impl InteractiveHost {
                                 &mut pending_text,
                                 emit,
                             );
+                        }
+                        if completed_tool {
+                            activity.observe_event(&event, &queue_item_id, emit);
                         }
                     }
                 }

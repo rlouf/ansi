@@ -179,6 +179,10 @@ and an intentionally empty answer. Intermediate model messages never enter the
 artifact. Runtime records retain the final answer and execution state for
 inspection and replay.
 
+Shell prompts use the REPL's compact activity display, with completed commands
+stacked above the current thinking or running line. Tools and activity stay on
+stderr, leaving redirected stdout for the final answer.
+
 A normally completed turn returns 0. Runtime failure, incomplete model transport,
 an exhausted step budget, or oversized output returns 1; Ctrl-C returns 130.
 Zero means the turn completed, not that a requested repair was independently
