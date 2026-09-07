@@ -12,33 +12,25 @@ watching.
 
 ```console
 $ cd my-project
-$ ansi
-/home/me/my-project · gpt-5.6-sol
+$ cargo test 2>&1 | ansi 'Fix the failing parser tests'
+Fixed escaped delimiters and added a regression test.
 
-1 │ Find and fix the failing parser tests
+$ ansi 'Does the fix preserve escaped delimiters?'
+Yes. The added regression test exercises them.
 
+$ ansi history
 ...
 
-Fixed escaped delimiters and added regression coverage.
-
-✓ 4 steps · 1 file edited · 2 commands passed · 18s · /show 1 for details
-
-2 │ Does the fix preserve escaped delimiters?
-
-...
-
-Yes. I added coverage for escaped delimiters and the existing cases still pass.
-
-✓ 2 steps · 1 command passed · 6s · /show 2 for details
-
-^D
-
-$ ansi --continue 'Run the full test suite'
-...
+$ git diff
 ```
 
-`ansi --continue` resumes the most recently active session in the current
-workspace; `ansi --resume SESSION` picks one by name or id, and `ansi --choose`
+The next human prompt stays in zsh, and executed agent commands are available
+through the same native history as your commands. The existing standalone
+REPL is also available with `env -u ANSI_SESSION ansi`.
+
+Outside the integration, `ansi --continue` resumes the most recently active
+session in the current workspace; `ansi --resume SESSION` picks one by name or
+id, and `ansi --choose`
 offers a numbered list. `ansi --name NAME`
 names a new session, `/name NAME` names the current one, and `ansi sessions
 rename SESSION NAME` names any session. Inside the REPL, `/history`,
@@ -73,8 +65,15 @@ ansi history
 The shell stays in the same window. Each call continues its bound conversation;
 there is no second prompt or REPL banner. The current directory is sent on every
 request while the project root stays fixed. Thinking, tool activity, and status
-go to stderr; stdout contains only the final answer or artifact. Execution is
-YOLO. Ctrl-C cancels input collection or the active turn and returns to zsh.
+go to stderr; intermediate model messages are transient in a terminal and
+omitted when stderr is redirected. When both streams are terminals, the final
+answer is displayed on stderr with the same indentation as tool results.
+Otherwise stdout contains only the exact final answer or artifact. Execution
+is YOLO. Ctrl-C cancels input collection or the active turn and returns to zsh.
+
+The session remembers the conversation; each request is a distinct foreground
+job, represented by the runtime's existing turn and run IDs. Finishing a job
+leaves the session available for the next request.
 
 New interactive shells bind fresh, even with an inherited `ANSI_SESSION`.
 Re-sourcing is idempotent. To select an existing conversation explicitly, use
@@ -104,7 +103,8 @@ Up-arrow and Ctrl-R recall them; the journal retains attribution and cwd:
 ansi history --json
 ansi history --after 120
 ansi sessions show "$ANSI_SESSION" --last --output
-ansi events --session "$ANSI_SESSION" --json
+ansi events --session "$ANSI_SESSION"
+ansi events --type ansi.shell.job.finished --session "$ANSI_SESSION"
 ```
 
 Native history persistence and pruning remain controlled by zsh settings. ANSI
@@ -116,7 +116,9 @@ commands, installed service plugins remain leased CLIs, and enabled web access
 uses `ansi web search 'query'`, `ansi web open URL`, or `ansi web find URL PATTERN`
 inside the agent's shell. Each call runs a fresh `/bin/sh -c` with null stdin;
 exports, aliases, cwd changes, and jobs do not persist between calls or change
-the human shell. Existing plugin capability grants still apply.
+the human shell. Existing plugin capability grants still apply. Inside Bash,
+`ansi` resolves to the running binary and `ANSI_SESSION_STORE` selects the
+current journal for inspection; an explicit `--session-store` takes precedence.
 
 Input and the buffered final artifact each have a 1 MiB limit; exceeding a
 limit is an error. Recent human observations have a 32 KiB context limit, with
@@ -126,9 +128,26 @@ commands in memory and warn if an unavailable journal forces a drop.
 Capture IPC operations have a 250 ms deadline so a stalled served runtime
 cannot indefinitely hold up an ordinary shell command.
 
-Client status is 0 for a completed turn, 1 for a failed turn, 2 for invalid or
-unsupported usage, 130 for Ctrl-C, 129/143 for handled HUP/TERM, and 141 for a
-broken output pipe. Completion does not itself prove a repair passed tests.
+Each job records `completed`, `failed`, `blocked`, or `cancelled`, with a concise
+result and references to artifacts and verification. Only `completed` returns
+0; `failed` returns 1, `blocked` returns 3, and `cancelled` returns 130. A review
+can complete with findings. A requested repair that was not made fails; missing
+required input, access, or verification blocks completion. A successful last
+command alone does not make a job successful.
+
+The model reports this result in a final completion envelope, which the runtime
+validates and journals. Only its exact output field reaches redirected stdout.
+Successful calls show the answer and the usual status line; unsuccessful calls
+also show the reason on stderr. Completion metadata and verification references
+remain available through journal inspection. Missing or invalid metadata, a
+missing output field, or incomplete model transport fails explicitly. References
+are model-reported evidence, not independent proof of correctness; absent
+verification is marked unverified when inspecting the result. An explicitly
+empty output field can represent a valid empty artifact.
+
+Client usage errors return 2, handled HUP/TERM return 129/143, and a broken
+output pipe returns 141. Runtime and stream failures remain nonzero even if
+the model produced an answer.
 Uncatchable termination such as SIGKILL cannot perform client cancellation;
 daemon job ownership and supervision belong to v1. Without a controlling tty,
 the client cannot infer whether a surrounding script used `&`.

@@ -11,12 +11,15 @@ use std::path::PathBuf;
 
 use ansi_agent::CapabilityId;
 use ansi_dispatch::{Dispatch, DispatchError, QueueItem, SessionId};
-use ansi_journal::{Event, EventFilter};
+use ansi_journal::{DraftEvent, Event, EventFilter};
 use ansi_substrate::Object;
 use serde_json::{Map, Value};
 
-use crate::host::ShellCommandRecord;
-use crate::host::timeline::{NAME_EVENT, SHELL_BINDING_EVENT, SHELL_COMMAND_EVENT};
+use crate::host::timeline::{
+    NAME_EVENT, SHELL_BINDING_EVENT, SHELL_COMMAND_EVENT, SHELL_CONTEXT_EVENT,
+    SHELL_JOB_FINISHED_EVENT,
+};
+use crate::host::{ShellCommandRecord, ShellJobOutcome, ShellJobResult};
 use crate::interpreter::{
     ActionSummary, CommandFinished, CommandOutputInspection, CommandTermination, InterpreterEvent,
     RecordedOutput, RequestInspection, TurnInspection, TurnSummary, compact_command_result,
@@ -170,6 +173,47 @@ impl<'a> Projection<'a> {
         })
     }
 
+    /// Keeps a terminal result available while its derived journal fact is being appended.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when the journal cannot be read.
+    pub fn shell_job_result(&self, run: &str) -> Result<Option<ShellJobResult>, DispatchError> {
+        let events = self.run_events(run)?;
+        for event in &events {
+            if event.event_type != SHELL_JOB_FINISHED_EVENT {
+                continue;
+            }
+            let result = ShellJobResult::parse(&Value::Object(event.payload.clone()).to_string())
+                .unwrap_or_else(|error| {
+                    ShellJobResult::unsuccessful(ShellJobOutcome::Failed, error)
+                });
+            return Ok(Some(result));
+        }
+        for terminal in &events {
+            let Some(event) = shell_job_event(terminal) else {
+                continue;
+            };
+            let Some(session) = &terminal.session_id else {
+                continue;
+            };
+            for context in self.session_events(session)? {
+                if context.cursor >= terminal.cursor {
+                    break;
+                }
+                if context.event_type != SHELL_CONTEXT_EVENT {
+                    continue;
+                }
+                let result = ShellJobResult::parse(&Value::Object(event.payload).to_string())
+                    .unwrap_or_else(|error| {
+                        ShellJobResult::unsuccessful(ShellJobOutcome::Failed, error)
+                    });
+                return Ok(Some(result));
+            }
+        }
+        Ok(None)
+    }
+
     /// Returns every event on one session in cursor order.
     ///
     /// # Errors
@@ -214,8 +258,35 @@ impl<'a> Projection<'a> {
         let input = self.turn_input(&item)?;
         let mut output = Vec::new();
         if let Some(run) = self.turn_run(&item)? {
-            for event in self.run_events(&run)? {
+            let events = self.run_events(&run)?;
+            let result = self.shell_job_result(&run)?;
+            let mut shell = result.is_some();
+            let before = events.first().and_then(|event| event.cursor);
+            for context in self.session_events(session)? {
+                if context.cursor >= before {
+                    break;
+                }
+                if context.event_type == SHELL_CONTEXT_EVENT {
+                    shell = true;
+                    break;
+                }
+            }
+            let mut pending = Vec::new();
+            for event in events {
+                if shell && event.event_type == MODEL_CALL_EVENT {
+                    pending.extend(recorded_output(&event));
+                    continue;
+                }
+                if shell && event.event_type == TOOL_STARTED_EVENT {
+                    output.append(&mut pending);
+                }
                 output.extend(recorded_output(&event));
+            }
+            if let Some(result) = result {
+                if result.outcome == ShellJobOutcome::Completed && !result.output.is_empty() {
+                    output.push(RecordedOutput::AssistantText(result.output.clone()));
+                }
+                output.push(RecordedOutput::Notice(result.notice()));
             }
         }
         Ok(Some(TurnInspection {
@@ -414,6 +485,79 @@ impl<'a> Projection<'a> {
         }
         Ok(Some((prompt, components)))
     }
+}
+
+/// Uses one terminal fact to make runtime and client retries append the same result.
+pub(crate) fn shell_job_event(terminal: &Event) -> Option<Event> {
+    let run = terminal
+        .run_id
+        .as_ref()
+        .filter(|id| !id.trim().is_empty())?;
+    let session = terminal
+        .session_id
+        .as_ref()
+        .filter(|id| !id.trim().is_empty())?;
+    let turn = terminal
+        .turn_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| {
+            terminal
+                .payload
+                .get("queue_item_id")
+                .and_then(Value::as_str)
+        })
+        .filter(|id| !id.trim().is_empty())?;
+    if terminal.id.trim().is_empty() {
+        return None;
+    }
+    let result = match terminal.event_type.as_str() {
+        "runtime.attempt.completed" => {
+            match terminal
+                .payload
+                .get("result")
+                .and_then(|result| result.get("shell_job_result"))
+            {
+                Some(result) => {
+                    ShellJobResult::parse(&result.to_string()).unwrap_or_else(|error| {
+                        ShellJobResult::unsuccessful(ShellJobOutcome::Failed, error)
+                    })
+                }
+                None => ShellJobResult::unsuccessful(
+                    ShellJobOutcome::Failed,
+                    "Shell completion metadata is missing.",
+                ),
+            }
+        }
+        "runtime.attempt.failed" => ShellJobResult::unsuccessful(
+            ShellJobOutcome::Failed,
+            terminal
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|error| !error.trim().is_empty())
+                .unwrap_or("The shell job failed before completion."),
+        ),
+        "runtime.attempt.cancelled" => {
+            ShellJobResult::unsuccessful(ShellJobOutcome::Cancelled, "The shell job was cancelled.")
+        }
+        _other => return None,
+    };
+    let payload = serde_json::to_value(result).ok()?.as_object()?.clone();
+    Some(Event::from_draft(
+        &format!("shell-job-{run}"),
+        terminal.timestamp_ms,
+        DraftEvent {
+            event_type: SHELL_JOB_FINISHED_EVENT.to_owned(),
+            source: "ansi".to_owned(),
+            payload,
+            idempotency_key: Some(format!("{SHELL_JOB_FINISHED_EVENT}:{run}")),
+            caused_by: Some(terminal.id.clone()),
+            session_id: Some(session.clone()),
+            run_id: Some(run.clone()),
+            turn_id: Some(turn.to_owned()),
+        },
+    ))
 }
 
 /// Projects one journal event into the durable output a turn replay shows.
@@ -645,12 +789,250 @@ fn command_from_result(result: &Map<String, Value>) -> Option<CommandFinished> {
 
 #[cfg(test)]
 mod tests {
+    use ansi_dispatch::{RuntimeEventIdentity, SessionMessageIdentities, SessionMessageRequest};
+    use ansi_journal::DraftEvent;
     use serde_json::json;
 
     use super::*;
 
     fn id(capability_id: &str) -> CapabilityId {
         capability_id.parse().unwrap()
+    }
+
+    #[test]
+    fn shell_job_events_retain_declared_outcomes_and_retry_identity() {
+        for outcome in ["completed", "failed", "blocked", "cancelled"] {
+            let result = json!({
+                "outcome": outcome, "result": "Reviewed the changes.",
+                "output": "review artifact", "artifacts": ["review.md"],
+                "verification": ["tool-call:check"],
+            });
+            let terminal = terminal_event(
+                "runtime.attempt.completed",
+                json!({
+                    "queue_item_id": "queue-1", "result": {"shell_job_result": result},
+                }),
+            );
+
+            let event = shell_job_event(&terminal).unwrap();
+
+            assert_eq!(event.event_type, "ansi.shell.job.finished");
+            assert_eq!(event.payload, result.as_object().unwrap().clone());
+            assert_eq!(event.timestamp_ms, terminal.timestamp_ms);
+            assert_eq!(event.run_id, terminal.run_id);
+            assert_eq!(event.session_id, terminal.session_id);
+            assert_eq!(event.turn_id.as_deref(), Some("queue-1"));
+            assert_eq!(event.caused_by.as_deref(), Some(terminal.id.as_str()));
+            assert!(event.idempotency_key.is_some());
+            assert_eq!(shell_job_event(&terminal).unwrap(), event);
+
+            let mut dispatch = Dispatch::open_in_memory().unwrap();
+            dispatch.append_trusted_event(event.clone()).unwrap();
+            dispatch.append_trusted_event(event).unwrap();
+            assert_eq!(
+                dispatch.list_events(&EventFilter::default()).unwrap().len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn shell_job_events_fail_closed_and_runtime_termination_overrides_the_model() {
+        let completed = json!({
+            "outcome": "completed", "result": "Claimed success.",
+            "output": "must not escape", "artifacts": [], "verification": [],
+        });
+        for (event_type, payload, outcome) in [
+            ("runtime.attempt.completed", json!({}), "failed"),
+            (
+                "runtime.attempt.completed",
+                json!({"result": {"shell_job_result": {"outcome": "completed"}}}),
+                "failed",
+            ),
+            (
+                "runtime.attempt.failed",
+                json!({"error": "transport failed", "result": {"shell_job_result": completed}}),
+                "failed",
+            ),
+            (
+                "runtime.attempt.cancelled",
+                json!({"result": {"shell_job_result": completed}}),
+                "cancelled",
+            ),
+        ] {
+            let mut terminal = terminal_event(event_type, payload);
+            terminal.turn_id = Some("turn-1".to_owned());
+
+            let event = shell_job_event(&terminal).unwrap();
+
+            assert_eq!(event.payload["outcome"], outcome);
+            assert_eq!(event.payload["output"], "");
+            assert!(!event.payload["result"].as_str().unwrap().trim().is_empty());
+            assert_eq!(event.turn_id.as_deref(), Some("turn-1"));
+        }
+        let mut terminal = terminal_event(
+            "runtime.attempt.completed",
+            json!({"queue_item_id": "queue-1"}),
+        );
+        terminal.run_id = None;
+        assert!(shell_job_event(&terminal).is_none());
+        terminal.run_id = Some("run-1".to_owned());
+        terminal.session_id = None;
+        assert!(shell_job_event(&terminal).is_none());
+        terminal.session_id = Some("session-1".to_owned());
+        terminal.payload.remove("queue_item_id");
+        assert!(shell_job_event(&terminal).is_none());
+        terminal.turn_id = Some("turn-1".to_owned());
+        terminal.event_type = "runtime.attempt.started".to_owned();
+        assert!(shell_job_event(&terminal).is_none());
+    }
+
+    #[test]
+    fn shell_job_result_fallback_requires_context_before_the_terminal_event() {
+        let mut dispatch = Dispatch::open_in_memory().unwrap();
+        let result = json!({
+            "outcome": "completed", "result": "Finished.", "output": "artifact",
+            "artifacts": [], "verification": [],
+        });
+        let mut terminal = None;
+        for number in 1..=2 {
+            if number == 2 {
+                let mut context =
+                    terminal_event("ansi.shell.context", json!({"cwd": "/workspace"}));
+                context.id = "context-1".to_owned();
+                context.run_id = None;
+                dispatch.append_trusted_event(context).unwrap();
+            }
+            let run = format!("run-{number}");
+            let submitted = dispatch
+                .submit_session_message(
+                    &SessionMessageRequest::new(
+                        "review the changes",
+                        "interactive",
+                        "session-1".parse().unwrap(),
+                        "revision-1",
+                        run.parse().unwrap(),
+                    ),
+                    SessionMessageIdentities::new(
+                        RuntimeEventIdentity::new(format!("unused-{number}"), 1234).unwrap(),
+                        RuntimeEventIdentity::new(format!("input-{number}"), 1234).unwrap(),
+                        RuntimeEventIdentity::new(format!("available-{number}"), 1234).unwrap(),
+                    ),
+                )
+                .unwrap();
+            let mut event = terminal_event(
+                "runtime.attempt.completed",
+                json!({
+                    "attempt_id": format!("attempt-{number}"),
+                    "queue_item_id": submitted.queue_item_id().as_str(),
+                    "event_id": submitted.event_id(),
+                    "result": {"shell_job_result": result},
+                }),
+            );
+            event.id = format!("terminal-{number}");
+            event.run_id = Some(run);
+            let mut started = event.clone();
+            started.id = format!("started-{number}");
+            started.event_type = "runtime.attempt.started".to_owned();
+            dispatch.append_trusted_event(started).unwrap();
+            for (index, event_type, payload) in [
+                (
+                    0,
+                    MODEL_CALL_EVENT,
+                    json!({"content": "Checking the workspace."}),
+                ),
+                (
+                    1,
+                    TOOL_STARTED_EVENT,
+                    json!({"name": "Bash", "capability_id": "zeta.bash", "input": {"command": "pwd"}}),
+                ),
+                (2, MODEL_CALL_EVENT, json!({"content": result.to_string()})),
+            ] {
+                let mut output = event.clone();
+                output.id = format!("output-{number}-{index}");
+                output.event_type = event_type.to_owned();
+                output.payload = payload.as_object().unwrap().clone();
+                dispatch.append_trusted_event(output).unwrap();
+            }
+            dispatch.append_trusted_event(event.clone()).unwrap();
+            terminal = Some(event);
+            assert!(
+                Projection::new(&dispatch)
+                    .shell_job_result("run-1")
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let terminal = terminal.unwrap();
+        let fallback = Projection::new(&dispatch)
+            .shell_job_result("run-2")
+            .unwrap()
+            .unwrap();
+        assert_eq!(serde_json::to_value(&fallback).unwrap(), result);
+        let replay = Projection::new(&dispatch)
+            .turn_inspection("session-1", 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            replay.output,
+            [
+                RecordedOutput::AssistantText("Checking the workspace.".to_owned()),
+                RecordedOutput::ShellCommand("pwd".to_owned()),
+                RecordedOutput::AssistantText("artifact".to_owned()),
+                RecordedOutput::Notice(fallback.notice()),
+            ]
+        );
+        let ordinary = Projection::new(&dispatch)
+            .turn_inspection("session-1", 1)
+            .unwrap()
+            .unwrap();
+        assert!(
+            ordinary
+                .output
+                .contains(&RecordedOutput::AssistantText(result.to_string()))
+        );
+        assert!(
+            Projection::new(&dispatch)
+                .run_events("run-2")
+                .unwrap()
+                .iter()
+                .any(|event| event.payload.get("content") == Some(&json!(result.to_string())))
+        );
+        dispatch
+            .append_trusted_event(shell_job_event(&terminal).unwrap())
+            .unwrap();
+        assert_eq!(
+            Projection::new(&dispatch)
+                .shell_job_result("run-2")
+                .unwrap(),
+            Some(fallback)
+        );
+    }
+
+    fn terminal_event(event_type: &str, payload: Value) -> Event {
+        let mut fields = json!({
+            "attempt_id": "attempt-1", "queue_item_id": "queue-1",
+            "event_id": "input-1", "target_agent": "interactive", "attempt_number": 1,
+            "started_at": "2026-09-07T00:00:00Z",
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        fields.extend(payload.as_object().unwrap().clone());
+        Event::from_draft(
+            "terminal-1",
+            1234,
+            DraftEvent {
+                event_type: event_type.to_owned(),
+                source: "test".to_owned(),
+                payload: fields,
+                idempotency_key: None,
+                caused_by: None,
+                session_id: Some("session-1".to_owned()),
+                run_id: Some("run-1".to_owned()),
+                turn_id: None,
+            },
+        )
     }
 
     #[test]

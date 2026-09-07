@@ -164,6 +164,8 @@ pub enum TurnOutcome {
     Succeeded,
     /// The interpreter returned an error.
     Failed,
+    /// An unmet prerequisite prevented the request from completing.
+    Blocked,
     /// The user cancelled the request.
     Cancelled,
 }

@@ -188,6 +188,16 @@ impl<W: Write> ReplRenderer<W> {
         self.render_transient_stack_with_kind(lines, ActivityKind::Running)
     }
 
+    /// Aligns a shell answer with tool results without changing ordinary REPL text.
+    pub(crate) fn render_shell_answer(&mut self, text: &str) -> io::Result<()> {
+        let replaces_activity = self.transient_rows != 0;
+        self.clear_activity()?;
+        self.begin_output(OutputKind::Assistant, replaces_activity)?;
+        self.finish_stream()?;
+        self.render_block(text, LineKind::ShellAnswer)?;
+        self.writer.flush()
+    }
+
     fn render_transient_stack_with_kind(
         &mut self,
         lines: &[String],
@@ -372,7 +382,7 @@ impl<W: Write> ReplRenderer<W> {
     fn render_block(&mut self, text: &str, kind: LineKind) -> io::Result<()> {
         let indentation = self.indentation();
         let indentation = match kind {
-            LineKind::CommandOutput => format!("{indentation}  "),
+            LineKind::CommandOutput | LineKind::ShellAnswer => format!("{indentation}  "),
             LineKind::Assistant | LineKind::Tool | LineKind::Notice | LineKind::Error => {
                 indentation
             }
@@ -395,7 +405,9 @@ impl<W: Write> ReplRenderer<W> {
             (OutputStyle::Ansi, LineKind::Notice) => Some("\x1b[36m"),
             (OutputStyle::Ansi, LineKind::Error) => Some("\x1b[31m"),
             (OutputStyle::Ansi, LineKind::Assistant)
+            | (OutputStyle::Ansi, LineKind::ShellAnswer)
             | (OutputStyle::Plain, LineKind::Assistant)
+            | (OutputStyle::Plain, LineKind::ShellAnswer)
             | (OutputStyle::Plain, LineKind::Tool)
             | (OutputStyle::Plain, LineKind::CommandOutput)
             | (OutputStyle::Plain, LineKind::Notice)
@@ -432,6 +444,7 @@ impl DurableOutput<'_> {
 #[derive(Clone, Copy)]
 enum LineKind {
     Assistant,
+    ShellAnswer,
     Tool,
     CommandOutput,
     Notice,

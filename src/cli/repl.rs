@@ -15,7 +15,9 @@ use nix::poll::{PollFd, PollFlags, poll};
 
 use clap::Args;
 
-use crate::host::{InteractiveAgent, InteractiveConfig, InteractiveHost};
+use crate::host::{
+    InteractiveAgent, InteractiveConfig, InteractiveHost, ShellJobOutcome, ShellJobResult,
+};
 use crate::interpreter::{
     InterpreterEvent, InterpreterOutcome, InterpreterRequest, SessionHost, StepBudget, TurnOutcome,
 };
@@ -215,7 +217,7 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
         CliOutput::new(session.next_turn(), jsonl, hint)
     };
     let exit_code = match prompt {
-        Some(prompt) => run_one_shot(&mut backend, &mut session, &mut output, prompt)?,
+        Some(prompt) => run_one_shot(&mut backend, &mut session, &mut output, prompt, shell_bound)?,
         None => {
             run_interactive(&mut backend, &mut session, &mut output)?;
             0
@@ -461,10 +463,11 @@ pub(super) fn served_socket(database: &std::path::Path) -> Result<Option<PathBuf
 }
 
 fn run_one_shot(
-    backend: &mut dyn SessionHost,
+    backend: &mut InteractiveHost,
     session: &mut ReplSession,
     output: &mut CliOutput,
     prompt: String,
+    shell_bound: bool,
 ) -> Result<u8, CliError> {
     if output.is_human() {
         let mut stdout = io::stdout().lock();
@@ -480,15 +483,47 @@ fn run_one_shot(
         output,
     )?;
     session.set_next_turn(backend.next_turn());
-    let exit_code = match action.completion {
-        TurnOutcome::Succeeded => 0,
-        TurnOutcome::Failed => 1,
-        TurnOutcome::Cancelled => 130,
+    let exit_code = if shell_bound {
+        if action.action.is_err() {
+            1
+        } else {
+            shell_job_exit_code(backend.last_shell_job_result(), action.completion)?
+        }
+    } else {
+        match action.completion {
+            TurnOutcome::Succeeded => 0,
+            TurnOutcome::Failed => 1,
+            TurnOutcome::Blocked => 3,
+            TurnOutcome::Cancelled => 130,
+        }
     };
     output.finish()?;
     if output.is_human() {
         render_resume_guidance(backend.session_display_name());
     }
+    Ok(exit_code)
+}
+
+fn shell_job_exit_code(
+    result: Option<&ShellJobResult>,
+    completion: TurnOutcome,
+) -> Result<u8, CliError> {
+    let Some(result) = result else {
+        return Err(session_backend_error(
+            "shell turn finished without completion metadata",
+        ));
+    };
+    let exit_code = match result.outcome {
+        ShellJobOutcome::Completed => match completion {
+            TurnOutcome::Succeeded => 0,
+            TurnOutcome::Failed => 1,
+            TurnOutcome::Blocked => 3,
+            TurnOutcome::Cancelled => 130,
+        },
+        ShellJobOutcome::Failed => 1,
+        ShellJobOutcome::Blocked => 3,
+        ShellJobOutcome::Cancelled => 130,
+    };
     Ok(exit_code)
 }
 
@@ -738,6 +773,51 @@ mod tests {
     use std::time::Duration;
 
     use super::{MAX_STDIN_BYTES, read_prompt_input, resolve_prompt_input};
+
+    #[test]
+    fn shell_client_status_requires_explicit_job_completion() {
+        use crate::host::{ShellJobOutcome, ShellJobResult};
+        use crate::interpreter::TurnOutcome;
+
+        for (outcome, expected) in [
+            (ShellJobOutcome::Completed, 0),
+            (ShellJobOutcome::Failed, 1),
+            (ShellJobOutcome::Blocked, 3),
+            (ShellJobOutcome::Cancelled, 130),
+        ] {
+            let result = ShellJobResult {
+                outcome,
+                result: String::from("Recorded outcome."),
+                output: String::new(),
+                artifacts: Vec::new(),
+                verification: Vec::new(),
+            };
+            assert_eq!(
+                super::shell_job_exit_code(Some(&result), TurnOutcome::Succeeded).unwrap(),
+                expected
+            );
+        }
+        assert!(super::shell_job_exit_code(None, TurnOutcome::Succeeded).is_err());
+        let result = ShellJobResult {
+            outcome: ShellJobOutcome::Completed,
+            result: String::from("Claimed completed."),
+            output: String::new(),
+            artifacts: Vec::new(),
+            verification: Vec::new(),
+        };
+        assert_eq!(
+            super::shell_job_exit_code(Some(&result), TurnOutcome::Failed).unwrap(),
+            1
+        );
+        assert_eq!(
+            super::shell_job_exit_code(Some(&result), TurnOutcome::Blocked).unwrap(),
+            3
+        );
+        assert_eq!(
+            super::shell_job_exit_code(Some(&result), TurnOutcome::Cancelled).unwrap(),
+            130
+        );
+    }
 
     #[test]
     fn terminal_prompt_does_not_read_stdin() {

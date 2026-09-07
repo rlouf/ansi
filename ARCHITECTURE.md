@@ -69,6 +69,26 @@ latest lifecycle event supplies the import cursor, so a running record cannot
 hide its later completion. The original Bash result remains attached to its
 real model call.
 
+The conversation's session ID is independent of a request's turn and run IDs.
+Shell requests end with a structured `ansi.shell.job.finished` fact carrying
+`completed`, `failed`, `blocked`, or `cancelled`, a result, and artifact/check
+references. The model's final message supplies a strict completion envelope;
+the runtime validates it against terminal execution state before publishing the
+job result. Missing or invalid metadata and incomplete model transport cannot
+become success. CLI status follows that result, with runtime, signal, and stream
+errors retaining precedence. No job table or child-session mechanism is needed
+for these foreground invocations.
+
+Live rendering withholds the terminal envelope until validation. When both
+streams are terminals, the final answer uses the indented stderr renderer;
+otherwise only its exact artifact text reaches stdout. Intermediate commentary
+is transient in a terminal and omitted from redirected stderr. Thinking, tools,
+and the usual status remain
+on stderr; unsuccessful jobs also show their reason.
+Completion metadata is reserved for inspection. Replay renders the validated
+result while the original model message remains in the raw journal. This makes model-reported
+claims and references inspectable without treating them as independent proof.
+
 Human submitted-line observations are JSON data above the instruction in the
 user message. They carry actor, cwd, timing, and the shell's submitted-line
 status, without claiming output capture or per-pipeline-stage statuses. Recent

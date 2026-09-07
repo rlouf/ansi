@@ -126,6 +126,26 @@ impl<W: Write> HumanTurnPresenter<W> {
         self
     }
 
+    /// Keeps shell commentary visible during its tool without adding scrollback.
+    pub(crate) fn set_transient_commentary(&mut self, text: String) {
+        let Some(digest) = &mut self.digest else {
+            return;
+        };
+        digest.activities.commentary = if self.style == OutputStyle::Ansi && !text.is_empty() {
+            Some(text)
+        } else {
+            None
+        };
+    }
+
+    /// Aligns terminal answers with tool results while preserving stdout for pipelines.
+    pub(crate) fn render_shell_answer(&mut self, text: &str) -> io::Result<()> {
+        if let Some(digest) = &mut self.digest {
+            digest.activities.clear();
+        }
+        self.renderer.render_shell_answer(text)
+    }
+
     /// Separates a completed turn from the next shell prompt.
     pub(crate) fn blank_line(&mut self) -> io::Result<()> {
         self.renderer.blank_line()
@@ -393,6 +413,7 @@ impl TurnDigest {
         let marker = match completion {
             TurnOutcome::Succeeded => "✓ ",
             TurnOutcome::Failed => "✗ ",
+            TurnOutcome::Blocked => "○ blocked after ",
             TurnOutcome::Cancelled => "○ cancelled after ",
         };
         if let Some(hint) = hint.rendered(self.turn) {
@@ -406,6 +427,7 @@ struct ActivityStack {
     completed: VecDeque<CompletedActivity>,
     hidden: usize,
     active: Option<ActiveActivity>,
+    commentary: Option<String>,
 }
 
 impl ActivityStack {
@@ -414,6 +436,7 @@ impl ActivityStack {
             completed: VecDeque::new(),
             hidden: 0,
             active: None,
+            commentary: None,
         }
     }
 
@@ -421,6 +444,7 @@ impl ActivityStack {
         self.completed.clear();
         self.hidden = 0;
         self.active = None;
+        self.commentary = None;
     }
 
     fn push_completed(&mut self, activity: CompletedActivity) {
@@ -597,7 +621,8 @@ impl ActivityStack {
     }
 
     fn rendered(&self) -> Vec<String> {
-        let active_rows = usize::from(self.active.is_some());
+        let active_rows =
+            usize::from(self.active.is_some()) + usize::from(self.commentary.is_some());
         let visible_completed = if self.hidden == 0
             && self.completed.len().saturating_add(active_rows) <= MAX_TRANSIENT_ACTIVITY_ROWS
         {
@@ -621,6 +646,9 @@ impl ActivityStack {
                 continue;
             }
             lines.push(activity.rendered());
+        }
+        if let Some(commentary) = &self.commentary {
+            lines.push(format!("  {commentary}"));
         }
         if let Some(active) = &self.active {
             lines.push(active.rendered());
@@ -1047,6 +1075,16 @@ mod tests {
         assert_eq!(
             digest.summary(TurnOutcome::Cancelled, 11_000, &DetailHint::ReplShow),
             "○ cancelled after 4 steps · 11s · /show 12 for details"
+        );
+    }
+
+    #[test]
+    fn blocked_summary_distinguishes_an_unmet_prerequisite_from_failure() {
+        let mut digest = TurnDigest::new(1);
+        digest.model_steps = 2;
+        assert_eq!(
+            digest.summary(TurnOutcome::Blocked, 1_000, &DetailHint::Omitted),
+            "○ blocked after 2 steps · 1s"
         );
     }
 

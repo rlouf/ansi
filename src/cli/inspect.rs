@@ -496,6 +496,9 @@ pub(super) fn database_path(explicit: Option<PathBuf>) -> Result<PathBuf, CliErr
     if let Some(path) = explicit {
         return Ok(path);
     }
+    if let Some(path) = std::env::var_os("ANSI_SESSION_STORE") {
+        return Ok(PathBuf::from(path));
+    }
     let Some(home) = std::env::var_os("HOME") else {
         return Err(usage_error(
             "HOME is not set; pass --session-store to choose the runtime database",

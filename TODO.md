@@ -20,24 +20,24 @@ behavior only when it is implemented and verified.
 - [x] Map the smallest interfaces for shell binding, invocation context,
   submitted/completed command records, and history cursors.
   Reuse the existing CLI, host backend, journal, executor, and renderer.
-- [ ] Distinguish continuing session identity from each request's job/turn
+- [x] Distinguish continuing session identity from each request's job/turn
   identity using the existing run lifecycle. Do not introduce the v1 job table
   or child-session machinery to represent foreground work.
-- [ ] Define the public CLI grammar for `ansi init zsh`, explicit binding to
+- [x] Define the public CLI grammar for `ansi init zsh`, explicit binding to
   an existing session, `ansi 'prompt'`, and history inspection.
   Preserve quoted arguments and the literal-prompt `--` escape.
-- [ ] Define client statuses for completion, usage/runtime failure,
+- [x] Define client statuses for completion, usage/runtime failure,
   interruption, unsupported requests, and broken pipes. Do not use the last
   captured Bash command's status as the agent client's status.
-- [ ] Define a structured terminal job outcome: `completed`, `failed`,
+- [x] Define a structured terminal job outcome: `completed`, `failed`,
   `blocked`, or `cancelled`, with a concise result and artifact/verification
   references. Map only `completed` to zero; document non-zero mappings and
   fail explicitly on missing or invalid completion metadata.
-- [ ] Define bounded stdin, observation-context, and output-retention policies.
+- [x] Define bounded stdin, observation-context, and output-retention policies.
   Oversized explicit input must produce a clear error rather than silent loss.
-- [ ] Extend existing fake-model/streaming fixtures so behavior tests require
+- [x] Extend existing fake-model/streaming fixtures so behavior tests require
   no live provider, user credentials, or network service.
-- [ ] Isolate shell tests with temporary HOME, ZDOTDIR, history, state, and
+- [x] Isolate shell tests with temporary HOME, ZDOTDIR, history, state, and
   session storage. Use a controlling PTY where a test needs actual terminal
   behavior; clean up every owned process and file without touching dotfiles.
 - [x] Assign independent work to agents only after shared interfaces are
@@ -45,52 +45,52 @@ behavior only when it is implemented and verified.
 
 ## 2. Bind the existing shell to a continuing session
 
-- [ ] Add behavior tests for fresh initialization, explicit existing-session
+- [x] Add behavior tests for fresh initialization, explicit existing-session
   binding, idempotent re-sourcing, and two foreground prompts sharing context.
-- [ ] Verify those prompts have distinct job/turn identities in the same
+- [x] Verify those prompts have distinct job/turn identities in the same
   session. Completion, failure, blocking, and cancellation end the invocation
   while leaving the conversation available for another request.
-- [ ] Implement `source <(ansi init zsh)` in the current shell, with additive
+- [x] Implement `source <(ansi init zsh)` in the current shell, with additive
   hooks and a small invocation function. Initialization must not open a new
   shell, start a REPL, or run a model turn.
-- [ ] Keep binding and import state owned by the interactive shell. A new
+- [x] Keep binding and import state owned by the interactive shell. A new
   nested interactive shell binds fresh despite inherited `ANSI_SESSION`,
   unless the user explicitly selects an existing session.
-- [ ] Separately preserve invocation lineage through `ANSI_SESSION`.
+- [x] Separately preserve invocation lineage through `ANSI_SESSION`.
   `env -u ANSI_SESSION ansi '…'` starts without that inherited parent;
   integration must not silently restore it.
-- [ ] Identify registered human continuation explicitly. Do not infer it
+- [x] Identify registered human continuation explicitly. Do not infer it
   from a tty, inherited lineage alone, or the globally latest conversation.
-- [ ] Permit one active foreground turn per binding. Reject unsupported
+- [x] Permit one active foreground turn per binding. Reject unsupported
   background agent requests and model-originated delegation before enqueueing
   any work, including synchronous recursive submissions.
-- [ ] Test wrapper-preserved lineage, deliberate removal, separate terminals,
+- [x] Test wrapper-preserved lineage, deliberate removal, separate terminals,
   nested shells, concurrent submissions, and rejected recursion without a
   queued child or a deadlock. Ordinary shell jobs must remain usable.
-- [ ] Reuse existing local/attached runtime submission and resume behavior.
+- [x] Reuse existing local/attached runtime submission and resume behavior.
   A one-shot client's exit must not discard its bound conversation.
-- [ ] Send the actual invocation cwd to execution on every request, separately
+- [x] Send the actual invocation cwd to execution on every request, separately
   from the stable project root; test it by changing directory between turns.
 
 ## 3. Give the agent Bash-only actions
 
-- [ ] Supply each agent executor's own session identity as invocation
+- [x] Supply each agent executor's own session identity as invocation
   lineage, retaining the existing execution-environment behavior otherwise.
   Test lineage propagation without introducing an environment allowlist.
-- [ ] Keep agent tool stdin separate from the human terminal and prompt pipe;
+- [x] Keep agent tool stdin separate from the human terminal and prompt pipe;
   tools must not consume evidence input or block reading the user's tty.
-- [ ] Configure shell-bound sessions so the actual model action-tool schema
+- [x] Configure shell-bound sessions so the actual model action-tool schema
   exposes Bash alone, including when plugins or web search are configured.
-- [ ] Perform file reads and edits through real commands or scripts. Expose
+- [x] Perform file reads and edits through real commands or scripts. Expose
   every enabled non-shell capability through a real CLI/proxy first, including
   web search when enabled. Reuse existing capability implementations behind
   those commands; do not introduce a generic plugin framework.
-- [ ] Give enabled CLI proxies an argument grammar, stream contract, exit
+- [x] Give enabled CLI proxies an argument grammar, stream contract, exit
   status, existing grants, and the same recording path as commands.
-- [ ] Test a read, edit, failed command, multiline script, and each enabled
+- [x] Test a read, edit, failed command, multiline script, and each enabled
   proxy. Inspect the model request and verify there are no hidden native
   read/edit/search tools or fabricated command equivalents.
-- [ ] Record actual execution start and completion, cwd, command status,
+- [x] Record actual execution start and completion, cwd, command status,
   tool outcome, actor/session/job/call identity, executing shell/workspace
   context, and available output references.
   Distinguish a planned call, a spawn failure, an executed command, and an
@@ -99,29 +99,33 @@ behavior only when it is implemented and verified.
 
 ## 4. Make explicit prompts, pipes, and presentation work
 
-- [ ] Write tests for prompt-only, prompt plus pipe/file stdin, empty input,
+- [x] Write tests for prompt-only, prompt plus pipe/file stdin, empty input,
   multiline/unicode input, oversized input, and a pipe whose writer stays open.
-- [ ] Keep the argv instruction separate from tagged stdin evidence. Never
+- [x] Keep the argv instruction separate from tagged stdin evidence. Never
   read terminal stdin to EOF or silently ignore piped material with a prompt.
-- [ ] Make Ctrl-C cancel both input collection and an active turn. Test return
+- [x] Make Ctrl-C cancel both input collection and an active turn. Test return
   to a usable prompt and a subsequent successful request after cancellation.
-- [ ] Put the final answer/artifact on stdout and thinking, tool activity,
+- [x] Put the final answer/artifact on stdout and thinking, tool activity,
   progress, and status on stderr. Test independent redirection of both streams.
-- [ ] Reuse the existing REPL presentation for visible activity. Detect terminal
+- [x] Keep intermediate model messages transient and indented in a terminal,
+  and omit them from redirected stderr. When both streams are terminals, render
+  the final answer on stderr with tool-result indentation; otherwise preserve
+  its exact stdout bytes. Keep completion bookkeeping in journal inspection.
+- [x] Reuse the existing REPL presentation for visible activity. Detect terminal
   styling on the stream actually rendered; remove repeated REPL headers and
   resume hints from shell-bound calls.
-- [ ] Keep the blank line after the closing status and flush output before
+- [x] Keep the blank line after the closing status and flush output before
   handing control back to the shell prompt.
-- [ ] Test `git diff | ansi 'review this' > review.md` and verify that the file
+- [x] Test `git diff | ansi 'review this' > review.md` and verify that the file
   contains only the answer, with commentary and failures routed correctly.
-- [ ] Test runtime failure, interrupted execution, downstream early close,
+- [x] Test runtime failure, interrupted execution, downstream early close,
   broken stdout/stderr, and client disconnect. Define cleanup and error
   reporting without leaving active work or a blocked shell unnoticed.
-- [ ] Record the structured job outcome through the existing runtime/journal
+- [x] Record the structured job outcome through the existing runtime/journal
   path and derive the client status from it. Preserve runtime/stream failures
   as failures even if answer text was produced. Keep metadata out of artifact
   stdout and keep Bash as the only model action tool.
-- [ ] Test successful review with findings, verified repair, unsuccessful
+- [x] Test successful review with findings, verified repair, unsuccessful
   repair, blocked verification, filter completion, missing artifact, and
   cancellation. Test recovery from a failed intermediate Bash command and a
   successful last command that does not satisfy the objective. Completion must
@@ -130,47 +134,47 @@ behavior only when it is implemented and verified.
 
 ## 5. Record human commands and preserve prompt roles
 
-- [ ] Write hook tests for success/failure, empty submissions, editing Ctrl-C,
+- [x] Write hook tests for success/failure, empty submissions, editing Ctrl-C,
   redraws, multiline commands, pipelines, and ordinary background launches.
-- [ ] In `preexec`, record the submitted source, cwd, start time, actor, and
+- [x] In `preexec`, record the submitted source, cwd, start time, actor, and
   submission ID without triggering a model. In `precmd`, complete only an
   active submission, capturing status before doing integration work.
-- [ ] Preserve shell status and existing hooks. Keep capture additive, bounded,
+- [x] Preserve shell status and existing hooks. Keep capture additive, bounded,
   and quiet; an unavailable runtime must not make ordinary commands unusable
   or silently turn capture failures into user-command failures.
-- [ ] Record submitted-line outcomes honestly: do not invent per-stage exit
+- [x] Record submitted-line outcomes honestly: do not invent per-stage exit
   codes or treat a background launch status as eventual job completion.
-- [ ] Make completed observations available before the next agent submission,
+- [x] Make completed observations available before the next agent submission,
   with stable identities preventing duplicate ingestion.
-- [ ] Put human command observations above the instruction in the user turn,
+- [x] Put human command observations above the instruction in the user turn,
   structurally delimited with actor, command, cwd, status, and any available
   output. Escape content as data; never fabricate tool calls/results for it.
-- [ ] Keep agent command results attached to their actual Bash call IDs.
+- [x] Keep agent command results attached to their actual Bash call IDs.
   Reject out-of-scope child execution rather than synthesizing child results.
-- [ ] Bound recent context and retain addressable older records. Provide a
+- [x] Bound recent context and retain addressable older records. Provide a
   real CLI inspection surface usable by the human and through Bash, returning
   retained records with their provenance.
-- [ ] Test hostile delimiter/role text, multiple intervening commands, missing
+- [x] Test hostile delimiter/role text, multiple intervening commands, missing
   output, and on-demand history reads. Metadata alone must never imply the
   model received arbitrary terminal output.
 
 ## 6. Import agent executions into native zsh history
 
-- [ ] Write isolated terminal tests showing an executed command becomes
+- [x] Write isolated terminal tests showing an executed command becomes
   reachable through native up-arrow and Ctrl-R at the next human prompt.
-- [ ] Import from the parent shell with `builtin print -rS -- "$command"`.
+- [x] Import from the parent shell with `builtin print -rS -- "$command"`.
   Never execute imported text or fake another run by replaying execution hooks.
-- [ ] Import actual executions, including unsuccessful commands
+- [x] Import actual executions, including unsuccessful commands
   and multiline/heredoc source. Preserve exact source without provenance
   suffixes; keep attribution and cwd in the journal.
-- [ ] Skip pending and unexecuted records without blocking later eligible
+- [x] Skip pending and unexecuted records without blocking later eligible
   imports once their execution state is known.
-- [ ] Advance a per-shell import cursor after successful insertion. Deduplicate
+- [x] Advance a per-shell import cursor after successful insertion. Deduplicate
   by execution ID, not source text; repeated executions of the same command
   remain distinct journal records.
-- [ ] Test repeated hooks, partial import failure, reconnect, re-sourcing, and
+- [x] Test repeated hooks, partial import failure, reconnect, re-sourcing, and
   stale cursors without lost eligible records or duplicate import.
-- [ ] Leave native history persistence/pruning to the user's zsh settings.
+- [x] Leave native history persistence/pruning to the user's zsh settings.
   Preserve existing widgets and keybindings; add no Atuin-specific code,
   exporters, or other history-product adapters.
 
@@ -202,31 +206,54 @@ behavior only when it is implemented and verified.
 
 ## 8. Finish documentation and acceptance
 
-- [ ] Update CLI help, README, and architecture documentation for the delivered
+- [x] Update CLI help, README, and architecture documentation for the delivered
   behavior. Document setup, explicit binding, invocation lineage, pipes,
   inspection, and cancellation. State that explicit spawn-environment control,
   redaction, and `forget` are all deferred to v3.
-- [ ] Document the limits: human command output requires explicit input;
+- [x] Document the limits: human command output requires explicit input;
   execution uses isolated shell calls with existing environment behavior;
   agent cwd, exports, aliases, and jobs do not persist across calls or mutate
   human state. Persistent execution within an agent job is a later feature;
   changing human shell state requires an explicit action in that shell.
-- [ ] Document session versus job/turn identity and the structured completion
+- [x] Document session versus job/turn identity and the structured completion
   outcomes, including status mappings and objective-specific verification.
   A completed review with findings is successful; an unfulfilled repair is not.
-- [ ] Document native-history scope and preserve external history tools'
+- [x] Document native-history scope and preserve external history tools'
   policies without claiming their databases are populated by native import.
-- [ ] Run the end-to-end v0 demo with a continuing conversation, human command
+- [x] Run the end-to-end v0 demo with a continuing conversation, human command
   observations, piped evidence, a real file change through Bash, separate
   output streams, native recall, and cancellation followed by another turn.
-- [ ] Run the relevant focused tests at each slice, then the complete
+- [x] Run the relevant focused tests at each slice, then the complete
   `cargo test --workspace --all-targets` suite and required repository checks.
   After documentation updates, run `uvx pre-commit run --all-files` and resolve
   failures. Record test coverage and any environment-specific limits.
-- [ ] Review the diff for unrequested changes, leaked fixtures/secrets, stray
+- [x] Review the diff for unrequested changes, leaked fixtures/secrets, stray
   processes, and accidental modifications to personal history or dotfiles.
-- [ ] Report the completed checklist with validation evidence. Do not mark
+- [x] Report the completed checklist with validation evidence. Do not mark
   an unmet requirement complete merely because a narrower demo works.
+
+### Validation evidence
+
+- `cargo test --workspace --all-targets`: 556 passed across 37 suites, none
+  failed or ignored. The final run used a temporary HOME, ZDOTDIR, configuration,
+  and state directory, with the existing Cargo/Rustup toolchain paths preserved.
+  In-process host fixtures read the home plugin store; an ordinary-HOME run
+  encountered an incompatible installed plugin manifest. Personal configuration
+  was left untouched. The web fixture now makes accepted sockets blocking
+  explicitly so its request reads do not race on macOS.
+- `uvx pre-commit run --all-files`: formatting and workspace/all-target/all-feature
+  clippy passed. Focused provider tests also passed, including documentation tests.
+- Twelve real controlling-PTY checks passed in isolated zsh sessions: native
+  recall, preserved editing behavior, piped evidence, blocking/cancellation
+  statuses, recovery to another prompt, and early background rejection.
+- CLI regressions cover exact final-only pipeline output after multiple model
+  messages and tool calls; terminal renderer tests cover transient commentary,
+  matching indentation, plain styling, and every stdout/stderr terminal combination.
+- Installer coverage includes sixteen isolated cases and a real source-build
+  installation into temporary startup and install paths. No personal dotfiles
+  or history files were modified, and no test processes remain.
+- Validation ran on macOS with zsh. The Linux PTY command branch and saturated
+  Unix-socket behavior have portable code/tests but were not exercised on Linux.
 
 ## Release boundaries
 
