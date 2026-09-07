@@ -198,7 +198,9 @@ impl McpClient {
     /// Returns [`McpError`] as [`McpClient::connect`] does, with
     /// `invalid_arguments` for a JSON-RPC invalid-params error and
     /// `connector_unavailable` carrying the text when the tool reports an
-    /// error result.
+    /// error result. An error result whose text opens with the
+    /// invalid-params code, as servers on the TypeScript SDK write theirs,
+    /// is `invalid_arguments` too.
     pub async fn call_tool(&self, name: &str, arguments: &Value) -> Result<Value, McpError> {
         let mut params = CallToolRequestParams::new(name.to_owned());
         params.arguments = arguments.as_object().cloned();
@@ -236,7 +238,12 @@ fn tool_result(result: CallToolResult) -> Result<Value, McpError> {
         } else {
             texts.join("\n")
         };
-        return Err(McpError::new(ErrorCode::ConnectorUnavailable, message));
+        let code = if message.starts_with("MCP error -32602") {
+            ErrorCode::InvalidArguments
+        } else {
+            ErrorCode::ConnectorUnavailable
+        };
+        return Err(McpError::new(code, message));
     }
     if let Some(structured) = structured_content {
         return Ok(structured);

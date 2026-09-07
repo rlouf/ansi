@@ -433,6 +433,28 @@ async fn call_tool_reports_an_error_result() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_result_opening_with_the_invalid_params_code_is_invalid_arguments() {
+    let server = FakeServer::start(|request| match handshake(request) {
+        Some(reply) => reply,
+        None => Reply::result(
+            request,
+            json!({"isError": true, "content": [{"type": "text", "text": "MCP error -32602: Invalid enum value"}]}),
+        ),
+    });
+
+    let client = McpClient::connect(&server.url, "secret-token", &[])
+        .await
+        .expect("connect");
+    let error = client
+        .call_tool("search", &json!({}))
+        .await
+        .expect_err("the tool refused the arguments");
+
+    assert_eq!(error.code, ErrorCode::InvalidArguments);
+    assert_eq!(error.message, "MCP error -32602: Invalid enum value");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn responses_may_arrive_as_an_event_stream() {
     let server = FakeServer::start(|request| {
         if let Some(reply) = handshake(request) {
