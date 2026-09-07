@@ -9,10 +9,13 @@ use clap::{Args, Subcommand};
 
 use super::{CliError, usage_error};
 use crate::host::McpClient;
+use crate::host::plugins::authorize::GOOGLE_IDENTITY_SCOPES;
 use crate::host::plugins::{
-    CredentialStore, InstalledPlugin, StoredCredential, authorize_discovered, installed_plugins,
-    oauth, plugins_dir, read_plugin, store::MANIFEST_FILE,
+    CredentialStore, InstalledPlugin, ProviderKey, StoredCredential, authorize, google_identity,
+    google_registration, installed_plugins, open_in_browser, plugins_dir, read_plugin,
+    store::MANIFEST_FILE,
 };
+use oauth2::TokenResponse;
 
 /// The plugins that ship with ansi.
 const BUNDLED: &[(&str, &str, &str)] = &[
@@ -134,23 +137,28 @@ fn installed(name: &str) -> Result<InstalledPlugin, CliError> {
     })
 }
 
-fn list(json: bool) -> Result<u8, CliError> {
-    let plugins = installed_plugins(&directory()?).map_err(|error| CliError::Session {
+fn key_of(manifest: &ansi_plugin::PluginManifest) -> ProviderKey {
+    ProviderKey::of(manifest.auth.provider, &manifest.server.url)
+}
+
+fn session_error(error: impl std::fmt::Display) -> CliError {
+    CliError::Session {
         message: error.to_string(),
-    })?;
+    }
+}
+
+fn list(json: bool) -> Result<u8, CliError> {
+    let plugins = installed_plugins(&directory()?).map_err(session_error)?;
     let store = credentials()?;
     let mut rows = Vec::with_capacity(plugins.len());
     for plugin in &plugins {
-        let accounts =
-            store
-                .accounts(&plugin.manifest.name)
-                .map_err(|error| CliError::Session {
-                    message: error.to_string(),
-                })?;
+        let key = key_of(&plugin.manifest);
+        let accounts = store.accounts(&key).map_err(session_error)?;
         rows.push(serde_json::json!({
             "name": plugin.manifest.name.as_str(),
             "version": plugin.manifest.version,
             "description": plugin.manifest.description,
+            "provider": key.as_str(),
             "accounts": accounts,
         }));
     }
@@ -185,11 +193,8 @@ fn list(json: bool) -> Result<u8, CliError> {
 fn show(name: &str, json: bool) -> Result<u8, CliError> {
     let plugin = installed(name)?;
     let manifest = &plugin.manifest;
-    let accounts = credentials()?
-        .accounts(&manifest.name)
-        .map_err(|error| CliError::Session {
-            message: error.to_string(),
-        })?;
+    let key = key_of(manifest);
+    let accounts = credentials()?.accounts(&key).map_err(session_error)?;
     let mut commands = Vec::new();
     for (command, spec) in &manifest.commands {
         commands.push(serde_json::json!({
@@ -205,6 +210,7 @@ fn show(name: &str, json: bool) -> Result<u8, CliError> {
                 "version": manifest.version,
                 "description": manifest.description,
                 "server": manifest.server.url,
+                "provider": key.as_str(),
                 "scopes": manifest.auth.scopes,
                 "skill": plugin.skill_path(),
                 "commands": commands,
@@ -217,6 +223,7 @@ fn show(name: &str, json: bool) -> Result<u8, CliError> {
     writeln!(stdout, "{}  {}", manifest.name, manifest.description)?;
     writeln!(stdout, "version   {}", manifest.version)?;
     writeln!(stdout, "server    {}", manifest.server.url)?;
+    writeln!(stdout, "provider  {key}")?;
     writeln!(stdout, "directory {}", plugin.directory.display())?;
     match accounts.as_slice() {
         [] => writeln!(
@@ -243,9 +250,7 @@ fn install(source: &str, no_connect: bool) -> Result<u8, CliError> {
     let root = directory()?;
     let source_path = Path::new(source);
     let (name, manifest_text, skill) = if source_path.join(MANIFEST_FILE).is_file() {
-        let plugin = read_plugin(source_path).map_err(|error| CliError::Session {
-            message: error.to_string(),
-        })?;
+        let plugin = read_plugin(source_path).map_err(session_error)?;
         let manifest_text = fs::read_to_string(source_path.join(MANIFEST_FILE))?;
         let skill = match plugin.skill_path() {
             Some(path) => Some((
@@ -292,50 +297,94 @@ fn install(source: &str, no_connect: bool) -> Result<u8, CliError> {
     if let Some((file_name, text)) = skill {
         fs::write(target.join(file_name), text)?;
     }
-    let plugin = read_plugin(&target).map_err(|error| CliError::Session {
-        message: error.to_string(),
-    })?;
+    let plugin = read_plugin(&target).map_err(session_error)?;
     println!("installed {} in {}", plugin.manifest.name, target.display());
     if no_connect {
         return Ok(0);
     }
-    let accounts = credentials()?
-        .accounts(&plugin.manifest.name)
-        .map_err(|error| CliError::Session {
-            message: error.to_string(),
-        })?;
-    if !accounts.is_empty() {
-        println!("already connected: {}", accounts.join(", "));
-        return Ok(0);
+    let key = key_of(&plugin.manifest);
+    let accounts = credentials()?.accounts(&key).map_err(session_error)?;
+    if let Some(account) = accounts.first() {
+        let record = credentials()?.read(&key, account).map_err(session_error)?;
+        let covered = record
+            .map(|record| {
+                let granted = record.granted_scopes();
+                plugin
+                    .manifest
+                    .auth
+                    .scopes
+                    .iter()
+                    .all(|scope| granted.contains(scope))
+            })
+            .unwrap_or(false);
+        if covered {
+            println!("already connected as {account}");
+            return Ok(0);
+        }
+        println!("{account} is connected but has not granted what {name} needs");
     }
     connect(&name, None)
 }
 
 fn remove(name: &str) -> Result<u8, CliError> {
     let plugin = installed(name)?;
-    let store = credentials()?;
-    let accounts = store
-        .accounts(&plugin.manifest.name)
-        .map_err(|error| CliError::Session {
-            message: error.to_string(),
-        })?;
-    for account in &accounts {
-        store
-            .remove(&plugin.manifest.name, account)
-            .map_err(|error| CliError::Session {
-                message: error.to_string(),
-            })?;
-    }
     fs::remove_dir_all(&plugin.directory)?;
-    println!("removed {}", plugin.manifest.name);
+    let key = key_of(&plugin.manifest);
+    println!(
+        "removed {}; its {key} account stays connected for other plugins, or run: ansi plugins disconnect {}",
+        plugin.manifest.name, plugin.manifest.name
+    );
     Ok(0)
 }
 
+/// Connects an account, or reauthorizes the connected one so it also
+/// grants what this plugin needs. Google's installed-app flow has no
+/// incremental consent, so the request carries the union of the scopes
+/// already granted and the plugin's, and the account is checked before the
+/// record is replaced.
 fn connect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
     let plugin = installed(name)?;
     let manifest = &plugin.manifest;
     let AuthKind::Oauth2 = manifest.auth.kind;
     let provider = manifest.auth.provider;
+    let key = key_of(manifest);
+    let store = credentials()?;
+    let connected = store.accounts(&key).map_err(session_error)?;
+    let target = match (account, connected.as_slice()) {
+        (Some(named), _) => Some(named.to_owned()),
+        (None, []) => None,
+        (None, [only]) => Some(only.clone()),
+        (None, several) => {
+            return Err(usage_error(format!(
+                "{key} has several accounts; pass --account with one of: {}",
+                several.join(", ")
+            )));
+        }
+    };
+    let existing = match &target {
+        Some(account) => store.read(&key, account).map_err(session_error)?,
+        None => None,
+    };
+    let mut scopes = manifest.auth.scopes.clone();
+    if let Some(record) = &existing {
+        for scope in record.granted_scopes() {
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+        }
+    }
+    let registration = match provider {
+        OAuthProvider::Google => {
+            for scope in GOOGLE_IDENTITY_SCOPES {
+                if !scopes.iter().any(|granted| granted == scope) {
+                    scopes.push(scope.to_owned());
+                }
+            }
+            Some(google_registration().map_err(session_error)?)
+        }
+        OAuthProvider::Mcp => existing.as_ref().map(|record| record.registration.clone()),
+    };
+
     let mut stderr = io::stderr().lock();
     let _written = writeln!(
         stderr,
@@ -343,118 +392,81 @@ fn connect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
         manifest.name,
         provider_name(provider)
     );
-    let (authorized, registration, token_url, identity) = match provider {
-        OAuthProvider::Google => {
-            let registration =
-                oauth::registration(provider).map_err(|error| CliError::Session {
-                    message: error.to_string(),
-                })?;
-            let Some(endpoints) = oauth::Endpoints::of(provider) else {
-                return Err(CliError::Session {
-                    message: format!("{} has no fixed endpoints", manifest.name),
-                });
-            };
-            let authorized = oauth::authorize(
-                &endpoints,
-                &registration,
-                &manifest.auth.scopes,
-                &oauth::open_in_browser,
-                &mut stderr,
-            )
-            .map_err(|error| CliError::Session {
-                message: error.to_string(),
-            })?;
-            let identity =
-                oauth::identity(&endpoints, &authorized.access_token).map_err(|error| {
-                    CliError::Session {
-                        message: error.to_string(),
-                    }
-                })?;
-            (authorized, registration, endpoints.token_url, identity)
-        }
-        OAuthProvider::Mcp => {
-            let (authorized, discovered) = authorize_discovered(
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(session_error)?;
+    let (authorized, identity) = runtime
+        .block_on(async {
+            let authorized = authorize(
+                provider,
                 &manifest.server.url,
-                &manifest.auth.scopes,
-                None,
-                &oauth::open_in_browser,
+                registration.as_ref(),
+                &scopes,
+                &open_in_browser,
                 &mut stderr,
             )
-            .map_err(|error| CliError::Session {
-                message: error.to_string(),
-            })?;
-            let identity = match &manifest.auth.identity {
-                Some(identity) => {
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|error| CliError::Session {
-                            message: error.to_string(),
-                        })?;
-                    let result = runtime
-                        .block_on(async {
-                            let client = McpClient::connect(
-                                &manifest.server.url,
-                                &authorized.access_token,
-                                &[],
-                            )
-                            .await?;
-                            let result = client
-                                .call_tool(&identity.tool, &serde_json::json!({}))
-                                .await;
-                            client.close().await;
-                            result
-                        })
-                        .map_err(|error| CliError::Session {
-                            message: error.to_string(),
-                        })?;
+            .await
+            .map_err(|error| error.to_string())?;
+            let Some(token) = authorized.credentials.token_response.as_ref() else {
+                return Err("the flow produced no token".to_owned());
+            };
+            let bearer = token.access_token().secret().clone();
+            let identity = match (provider, &manifest.auth.identity) {
+                (OAuthProvider::Google, _) => google_identity(&bearer)
+                    .await
+                    .map_err(|error| error.to_string())?,
+                (OAuthProvider::Mcp, Some(identity)) => {
+                    let client = McpClient::connect(&manifest.server.url, &bearer, &[])
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let result = client
+                        .call_tool(&identity.tool, &serde_json::json!({}))
+                        .await;
+                    client.close().await;
+                    let result = result.map_err(|error| error.to_string())?;
                     match result.get(&identity.field) {
                         Some(serde_json::Value::String(account)) => account.clone(),
                         Some(_) | None => {
-                            return Err(CliError::Session {
-                                message: format!(
-                                    "{} did not name the account: {} has no {} field",
-                                    manifest.name, identity.tool, identity.field
-                                ),
-                            });
+                            return Err(format!(
+                                "{} did not name the account: {} has no {} field",
+                                manifest.name, identity.tool, identity.field
+                            ));
                         }
                     }
                 }
-                None => "default".to_owned(),
+                (OAuthProvider::Mcp, None) => "default".to_owned(),
             };
-            (
-                authorized,
-                discovered.registration,
-                discovered.token_url,
-                identity,
-            )
-        }
-    };
-    if let Some(expected) = account
-        && expected != identity
+            Ok::<_, String>((authorized, identity))
+        })
+        .map_err(session_error)?;
+    if let Some(expected) = &target
+        && expected != &identity
     {
         return Err(CliError::Session {
             message: format!("you authorized {identity}, not {expected}; nothing was saved"),
         });
     }
-    let credential = StoredCredential {
+    let record = StoredCredential {
         account: identity.clone(),
         provider,
-        registration,
-        token_url,
-        access_token: authorized.access_token,
-        refresh_token: authorized.refresh_token,
-        expires_at: authorized.expires_at,
-        scopes: authorized.scopes,
+        server: manifest.server.url.clone(),
+        registration: authorized.registration,
+        credentials: serde_json::to_value(&authorized.credentials).map_err(session_error)?,
     };
-    credentials()?
-        .write(&manifest.name, &credential)
-        .map_err(|error| CliError::Session {
-            message: error.to_string(),
-        })?;
+    store.write(&key, &record).map_err(session_error)?;
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "✓ Connected {identity}")?;
     writeln!(stdout, "  Access: {}", access_summary(manifest))?;
+    let mut siblings = Vec::new();
+    for other in installed_plugins(&directory()?).map_err(session_error)? {
+        if other.manifest.name != manifest.name && key_of(&other.manifest) == key {
+            siblings.push(other.manifest.name.as_str().to_owned());
+        }
+    }
+    if !siblings.is_empty() {
+        writeln!(stdout, "  Shared with: {}", siblings.join(", "))?;
+    }
     if let Some((command, _spec)) = manifest.commands.iter().next() {
         writeln!(
             stdout,
@@ -468,34 +480,26 @@ fn connect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
 
 fn disconnect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
     let plugin = installed(name)?;
+    let key = key_of(&plugin.manifest);
     let store = credentials()?;
-    let accounts = store
-        .accounts(&plugin.manifest.name)
-        .map_err(|error| CliError::Session {
-            message: error.to_string(),
-        })?;
+    let accounts = store.accounts(&key).map_err(session_error)?;
     let account = match (account, accounts.as_slice()) {
         (Some(named), _) => named.to_owned(),
         (None, []) => {
-            println!("{} has no connected account", plugin.manifest.name);
+            println!("{key} has no connected account");
             return Ok(0);
         }
         (None, [only]) => only.clone(),
         (None, several) => {
             return Err(usage_error(format!(
-                "{} has several accounts; pass --account with one of: {}",
-                plugin.manifest.name,
+                "{key} has several accounts; pass --account with one of: {}",
                 several.join(", ")
             )));
         }
     };
-    let removed = store
-        .remove(&plugin.manifest.name, &account)
-        .map_err(|error| CliError::Session {
-            message: error.to_string(),
-        })?;
+    let removed = store.remove(&key, &account).map_err(session_error)?;
     if removed {
-        println!("disconnected {account}");
+        println!("disconnected {account} from {key}");
     } else {
         println!("{account} was not connected");
     }
@@ -504,11 +508,8 @@ fn disconnect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
 
 fn accounts(name: &str, json: bool) -> Result<u8, CliError> {
     let plugin = installed(name)?;
-    let accounts = credentials()?
-        .accounts(&plugin.manifest.name)
-        .map_err(|error| CliError::Session {
-            message: error.to_string(),
-        })?;
+    let key = key_of(&plugin.manifest);
+    let accounts = credentials()?.accounts(&key).map_err(session_error)?;
     if json {
         println!("{}", serde_json::json!(accounts));
         return Ok(0);

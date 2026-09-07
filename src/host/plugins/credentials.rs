@@ -1,24 +1,76 @@
-//! Where a plugin's connected accounts and their tokens are kept.
+//! Where connected accounts and their tokens are kept.
 //!
-//! One file per account under `~/.ansi/credentials/<plugin>/`, readable by
-//! its owner only, rewritten atomically under a lock so a REPL and a server
-//! refreshing the same token do not race. The token is attached to a
-//! request by the broker and never handed to a shell.
+//! One file per provider and account under `~/.ansi/credentials/`, readable
+//! by its owner only. The file is the store behind rmcp's authorization
+//! manager, which loads, refreshes, and saves tokens through it; the file
+//! lock is the manager's refresh guard, so a REPL and a server refreshing
+//! the same rotating token never both exchange it.
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use ansi_plugin::{ErrorCode, OAuthProvider, PluginError, PluginManifest, PluginName};
+use ansi_plugin::{ErrorCode, OAuthProvider, PluginError, PluginManifest};
+use async_trait::async_trait;
 use fs2::FileExt;
+use rmcp::transport::auth::{
+    AuthError, AuthorizationManager, CredentialRefreshGuard, CredentialStore as RmcpStore,
+    OAuthClientConfig, StoredCredentials,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
+use super::authorize::{PLACEHOLDER_REDIRECT, Registration, google_metadata};
 use super::broker::{AccessToken, TokenSource};
-use super::oauth::{self, Registration};
 
-const EXPIRY_MARGIN_SECONDS: u64 = 300;
+/// Names the party an account belongs to: `google`, or the host of a server
+/// that authorizes on its own.
+///
+/// # Examples
+///
+/// ```
+/// use ansi_plugin::OAuthProvider;
+/// use ansi::host::plugins::ProviderKey;
+///
+/// assert_eq!(ProviderKey::of(OAuthProvider::Google, "https://x").as_str(), "google");
+/// assert_eq!(
+///     ProviderKey::of(OAuthProvider::Mcp, "https://mcp.linear.app/mcp").as_str(),
+///     "mcp.linear.app"
+/// );
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ProviderKey(String);
+
+impl ProviderKey {
+    /// Derives the key for a plugin's provider and server.
+    pub fn of(provider: OAuthProvider, server_url: &str) -> Self {
+        match provider {
+            OAuthProvider::Google => ProviderKey("google".to_owned()),
+            OAuthProvider::Mcp => ProviderKey(host_of(server_url)),
+        }
+    }
+
+    /// Returns the key as text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ProviderKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+fn host_of(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = host.rsplit('@').next().unwrap_or(host);
+    host.to_ascii_lowercase()
+}
 
 /// One connected account.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,21 +79,36 @@ pub struct StoredCredential {
     pub account: String,
     /// The provider.
     pub provider: OAuthProvider,
-    /// The registration the tokens were issued to, needed to refresh.
+    /// The server the authorization was made against.
+    pub server: String,
+    /// The client the tokens were issued to.
     pub registration: Registration,
-    /// The token endpoint to refresh at.
-    pub token_url: String,
-    /// The bearer.
-    pub access_token: String,
-    /// The refresh token, when one was issued.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refresh_token: Option<String>,
-    /// When the bearer expires, as seconds since the Unix epoch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<u64>,
-    /// The scopes granted.
-    #[serde(default)]
-    pub scopes: Vec<String>,
+    /// The tokens and grants, in rmcp's own shape.
+    pub credentials: Value,
+}
+
+impl StoredCredential {
+    /// Returns the tokens as rmcp reads them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the deserialization message when the record is malformed.
+    pub fn rmcp_credentials(&self) -> Result<StoredCredentials, String> {
+        serde_json::from_value(self.credentials.clone()).map_err(|error| error.to_string())
+    }
+
+    /// Returns the scopes the provider granted.
+    pub fn granted_scopes(&self) -> Vec<String> {
+        let mut scopes = Vec::new();
+        if let Some(Value::Array(granted)) = self.credentials.get("granted_scopes") {
+            for scope in granted {
+                if let Value::String(scope) = scope {
+                    scopes.push(scope.clone());
+                }
+            }
+        }
+        scopes
+    }
 }
 
 /// Why a credential could not be read or written.
@@ -91,13 +158,13 @@ impl CredentialStore {
         ))
     }
 
-    /// Lists the accounts connected for a plugin, sorted.
+    /// Lists the accounts connected for a provider, sorted.
     ///
     /// # Errors
     ///
-    /// Returns [`CredentialError`] when the plugin's directory cannot be read.
-    pub fn accounts(&self, plugin: &PluginName) -> Result<Vec<String>, CredentialError> {
-        let directory = self.root.join(plugin.as_str());
+    /// Returns [`CredentialError`] when the provider's directory cannot be read.
+    pub fn accounts(&self, provider: &ProviderKey) -> Result<Vec<String>, CredentialError> {
+        let directory = self.root.join(provider.as_str());
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -114,13 +181,16 @@ impl CredentialStore {
             let Some(account) = name.strip_suffix(".json") else {
                 continue;
             };
+            if account.starts_with('.') {
+                continue;
+            }
             accounts.push(decode_account(account));
         }
         accounts.sort();
         Ok(accounts)
     }
 
-    /// Reads one account's credential.
+    /// Reads one account's record.
     ///
     /// # Errors
     ///
@@ -128,21 +198,13 @@ impl CredentialStore {
     /// parsed.
     pub fn read(
         &self,
-        plugin: &PluginName,
+        provider: &ProviderKey,
         account: &str,
     ) -> Result<Option<StoredCredential>, CredentialError> {
-        let path = self.path(plugin, account);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(CredentialError::new(&path, error.to_string())),
-        };
-        let credential = serde_json::from_slice(&bytes)
-            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
-        Ok(Some(credential))
+        read_record(&self.path(provider, account))
     }
 
-    /// Writes one account's credential, owner-readable only.
+    /// Writes one account's record, owner-readable only.
     ///
     /// # Errors
     ///
@@ -150,10 +212,10 @@ impl CredentialStore {
     /// written.
     pub fn write(
         &self,
-        plugin: &PluginName,
+        provider: &ProviderKey,
         credential: &StoredCredential,
     ) -> Result<(), CredentialError> {
-        let path = self.path(plugin, &credential.account);
+        let path = self.path(provider, &credential.account);
         let Some(directory) = path.parent() else {
             return Err(CredentialError::new(&path, "has no parent directory"));
         };
@@ -163,35 +225,18 @@ impl CredentialStore {
             .map_err(|error| CredentialError::new(&self.root, error.to_string()))?;
         fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
             .map_err(|error| CredentialError::new(directory, error.to_string()))?;
-        let text = serde_json::to_string_pretty(credential)
-            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
-        let temporary = directory.join(format!(
-            ".{}.tmp",
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("credential")
-        ));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temporary)
-            .map_err(|error| CredentialError::new(&temporary, error.to_string()))?;
-        file.write_all(text.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|error| CredentialError::new(&temporary, error.to_string()))?;
-        fs::rename(&temporary, &path)
-            .map_err(|error| CredentialError::new(&path, error.to_string()))
+        write_record(&path, credential)
     }
 
-    /// Removes one account's credential and reports whether it existed.
+    /// Removes one account's record and reports whether it existed.
     ///
     /// # Errors
     ///
     /// Returns [`CredentialError`] when the file exists but cannot be removed.
-    pub fn remove(&self, plugin: &PluginName, account: &str) -> Result<bool, CredentialError> {
-        let path = self.path(plugin, account);
+    pub fn remove(&self, provider: &ProviderKey, account: &str) -> Result<bool, CredentialError> {
+        let path = self.path(provider, account);
+        let lock = lock_path(&path);
+        let _removed_lock = fs::remove_file(lock);
         match fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -199,153 +244,351 @@ impl CredentialStore {
         }
     }
 
-    fn path(&self, plugin: &PluginName, account: &str) -> PathBuf {
-        self.root
-            .join(plugin.as_str())
-            .join(format!("{}.json", encode_account(account)))
+    /// Returns the store rmcp's manager reads and writes for one account.
+    pub fn file_store(&self, provider: &ProviderKey, account: &str) -> FileCredentialStore {
+        FileCredentialStore {
+            path: self.path(provider, account),
+        }
     }
 
-    fn lock(&self, plugin: &PluginName, account: &str) -> Result<File, CredentialError> {
-        let path = self
-            .root
-            .join(plugin.as_str())
-            .join(format!(".{}.lock", encode_account(account)));
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
-        file.lock_exclusive()
-            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
-        Ok(file)
-    }
-
-    /// Returns a usable bearer for the account, refreshing it when it is
-    /// about to expire.
+    /// Chooses the account a command runs as: the named one, or the only one.
     ///
     /// # Errors
     ///
-    /// Returns [`PluginError`] with `authentication_required` when nothing is
-    /// connected or the refresh was refused, `account_ambiguous` when several
-    /// accounts are connected and none was named, and `not_found` when the
-    /// named account is not connected.
-    pub fn bearer(
+    /// Returns `authentication_required` when nothing is connected,
+    /// `account_ambiguous` when several are and none was named, and
+    /// `not_found` when the named account is not connected.
+    pub fn resolve_account(
         &self,
         manifest: &PluginManifest,
+        provider: &ProviderKey,
         account: Option<&str>,
-    ) -> Result<AccessToken, PluginError> {
+    ) -> Result<String, PluginError> {
         let plugin = &manifest.name;
-        let accounts = self.accounts(plugin).map_err(|error| {
+        let accounts = self.accounts(provider).map_err(|error| {
             PluginError::new(ErrorCode::ConnectorUnavailable, error.to_string())
         })?;
-        let account = match account {
+        match account {
             Some(named) => {
-                if !accounts.iter().any(|known| known == named) {
-                    return Err(PluginError::new(
-                        ErrorCode::NotFound,
-                        format!(
-                            "{named} is not connected for {plugin}; run: ansi plugins connect {plugin} --account {named}"
-                        ),
-                    ));
+                if accounts.iter().any(|known| known == named) {
+                    return Ok(named.to_owned());
                 }
-                named.to_owned()
+                Err(PluginError::new(
+                    ErrorCode::NotFound,
+                    format!(
+                        "{named} is not connected for {plugin}; run: ansi plugins connect {plugin} --account {named}"
+                    ),
+                ))
             }
             None => match accounts.as_slice() {
-                [] => {
-                    return Err(PluginError::new(
-                        ErrorCode::AuthenticationRequired,
-                        format!("{plugin} is not connected; run: ansi plugins connect {plugin}"),
-                    ));
-                }
-                [only] => only.clone(),
-                several => {
-                    return Err(PluginError::new(
-                        ErrorCode::AccountAmbiguous,
-                        format!(
-                            "{plugin} has several accounts; pass --account with one of: {}",
-                            several.join(", ")
-                        ),
-                    ));
-                }
+                [] => Err(PluginError::new(
+                    ErrorCode::AuthenticationRequired,
+                    format!("{plugin} is not connected; run: ansi plugins connect {plugin}"),
+                )),
+                [only] => Ok(only.clone()),
+                several => Err(PluginError::new(
+                    ErrorCode::AccountAmbiguous,
+                    format!(
+                        "{plugin} has several accounts; pass --account with one of: {}",
+                        several.join(", ")
+                    ),
+                )),
             },
-        };
-        let _lock = self.lock(plugin, &account).map_err(|error| {
-            PluginError::new(ErrorCode::ConnectorUnavailable, error.to_string())
-        })?;
-        let Some(credential) = self.read(plugin, &account).map_err(|error| {
+        }
+    }
+
+    /// Builds the authorization manager for one connected account.
+    ///
+    /// The manager reads the account's file, refreshes through it under the
+    /// file lock, and is ready to hand out bearers or to back an authorized
+    /// transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns `authentication_required` when the account is not connected
+    /// and `connector_unavailable` when its record or the server's metadata
+    /// cannot be read.
+    pub async fn manager(
+        &self,
+        provider: OAuthProvider,
+        key: &ProviderKey,
+        account: &str,
+        server_url: &str,
+    ) -> Result<AuthorizationManager, PluginError> {
+        let Some(record) = self.read(key, account).map_err(|error| {
             PluginError::new(ErrorCode::ConnectorUnavailable, error.to_string())
         })?
         else {
             return Err(PluginError::new(
                 ErrorCode::AuthenticationRequired,
-                format!("{plugin} is not connected; run: ansi plugins connect {plugin}"),
+                format!("{account} is not connected for {key}"),
             ));
         };
-        let credential = if is_expiring(credential.expires_at) {
-            self.refreshed(plugin, credential)?
-        } else {
-            credential
-        };
-        Ok(AccessToken {
-            account: credential.account,
-            secret: credential.access_token,
-            headers: Vec::new(),
-        })
-    }
-
-    fn refreshed(
-        &self,
-        plugin: &PluginName,
-        credential: StoredCredential,
-    ) -> Result<StoredCredential, PluginError> {
-        let Some(refresh_token) = credential.refresh_token.as_deref() else {
-            return Err(PluginError::new(
-                ErrorCode::AuthenticationRequired,
-                format!(
-                    "{plugin}'s token expired and cannot be refreshed; run: ansi plugins connect {plugin}"
-                ),
-            ));
-        };
-        let authorized = oauth::refresh(&credential.token_url, &credential.registration, refresh_token)
+        let mut manager = AuthorizationManager::new(server_url)
+            .await
             .map_err(|error| {
-                PluginError::new(
-                    ErrorCode::AuthenticationRequired,
-                    format!("{plugin}'s token could not be refreshed ({error}); run: ansi plugins connect {plugin}"),
-                )
+                PluginError::new(ErrorCode::ConnectorUnavailable, error.to_string())
             })?;
-        let mut credential = credential;
-        credential.access_token = authorized.access_token;
-        credential.expires_at = authorized.expires_at;
-        if let Some(refresh_token) = authorized.refresh_token {
-            credential.refresh_token = Some(refresh_token);
+        manager.set_credential_store(self.file_store(key, account));
+        match provider {
+            OAuthProvider::Google => manager.set_metadata(google_metadata()),
+            OAuthProvider::Mcp => {
+                let resolution = manager.resolve_metadata().await.map_err(|error| {
+                    PluginError::new(
+                        ErrorCode::ConnectorUnavailable,
+                        format!("discovery failed: {error}"),
+                    )
+                })?;
+                manager.set_metadata(resolution.metadata);
+            }
         }
-        if !authorized.scopes.is_empty() {
-            credential.scopes = authorized.scopes;
+        manager.set_allow_missing_issuer(true);
+        let mut config =
+            OAuthClientConfig::new(&record.registration.client_id, PLACEHOLDER_REDIRECT);
+        if let Some(secret) = &record.registration.client_secret {
+            config = config.with_client_secret(secret);
         }
-        self.write(plugin, &credential).map_err(|error| {
+        manager.configure_client(config).map_err(|error| {
             PluginError::new(ErrorCode::ConnectorUnavailable, error.to_string())
         })?;
-        Ok(credential)
+        let loaded = manager.initialize_from_store().await.map_err(|error| {
+            PluginError::new(ErrorCode::ConnectorUnavailable, error.to_string())
+        })?;
+        if !loaded {
+            return Err(PluginError::new(
+                ErrorCode::AuthenticationRequired,
+                format!("{account} has no usable tokens for {key}; run: ansi plugins connect"),
+            ));
+        }
+        Ok(manager)
+    }
+
+    fn path(&self, provider: &ProviderKey, account: &str) -> PathBuf {
+        self.root
+            .join(provider.as_str())
+            .join(format!("{}.json", encode_account(account)))
+    }
+}
+
+/// The store rmcp's manager uses for one account: the record file, with
+/// the lock file beside it as the refresh guard.
+#[derive(Clone, Debug)]
+pub struct FileCredentialStore {
+    path: PathBuf,
+}
+
+impl FileCredentialStore {
+    fn record(&self) -> Result<Option<StoredCredential>, AuthError> {
+        read_record(&self.path).map_err(|error| AuthError::CredentialStoreError(error.to_string()))
+    }
+}
+
+#[async_trait]
+impl RmcpStore for FileCredentialStore {
+    async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
+        let store = self.clone();
+        let record = tokio::task::spawn_blocking(move || store.record())
+            .await
+            .map_err(|error| AuthError::CredentialStoreError(error.to_string()))??;
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        let credentials = record
+            .rmcp_credentials()
+            .map_err(AuthError::CredentialStoreError)?;
+        Ok(Some(credentials))
+    }
+
+    async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let Some(mut record) = store.record()? else {
+                return Err(AuthError::CredentialStoreError(format!(
+                    "{} is not connected; nothing to save into",
+                    store.path.display()
+                )));
+            };
+            record.credentials = serde_json::to_value(&credentials)
+                .map_err(|error| AuthError::CredentialStoreError(error.to_string()))?;
+            write_record(&store.path, &record)
+                .map_err(|error| AuthError::CredentialStoreError(error.to_string()))
+        })
+        .await
+        .map_err(|error| AuthError::CredentialStoreError(error.to_string()))?
+    }
+
+    async fn clear(&self) -> Result<(), AuthError> {
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(AuthError::CredentialStoreError(error.to_string())),
+        })
+        .await
+        .map_err(|error| AuthError::CredentialStoreError(error.to_string()))?
+    }
+
+    async fn acquire_refresh_guard(&self) -> Result<Option<CredentialRefreshGuard>, AuthError> {
+        let lock = lock_path(&self.path);
+        let file = tokio::task::spawn_blocking(move || {
+            let Some(directory) = lock.parent() else {
+                return Err(AuthError::CredentialStoreError(
+                    "the credential has no directory".to_owned(),
+                ));
+            };
+            fs::create_dir_all(directory)
+                .map_err(|error| AuthError::CredentialStoreError(error.to_string()))?;
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&lock)
+                .map_err(|error| AuthError::CredentialStoreError(error.to_string()))?;
+            file.lock_exclusive()
+                .map_err(|error| AuthError::CredentialStoreError(error.to_string()))?;
+            Ok(file)
+        })
+        .await
+        .map_err(|error| AuthError::CredentialStoreError(error.to_string()))??;
+        Ok(Some(CredentialRefreshGuard::new(HeldLock(file))))
+    }
+}
+
+struct HeldLock(File);
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        let _unlocked = FileExt::unlock(&self.0);
+    }
+}
+
+/// A store that keeps credentials in memory while a flow completes, before
+/// the account is known and the record can be written.
+#[derive(Clone, Debug, Default)]
+pub struct PendingCredentialStore {
+    credentials: Arc<Mutex<Option<StoredCredentials>>>,
+}
+
+impl PendingCredentialStore {
+    /// Takes what the flow saved.
+    pub fn take(&self) -> Option<StoredCredentials> {
+        self.credentials
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
+
+#[async_trait]
+impl RmcpStore for PendingCredentialStore {
+    async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
+        Ok(self
+            .credentials
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone())
+    }
+
+    async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
+        *self
+            .credentials
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(credentials);
+        Ok(())
+    }
+
+    async fn clear(&self) -> Result<(), AuthError> {
+        self.credentials
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        Ok(())
     }
 }
 
 impl TokenSource for CredentialStore {
+    /// Hands the broker a bearer for the account, refreshing under the file
+    /// lock when it is about to expire.
     fn access_token(
         &self,
         manifest: &PluginManifest,
         account: Option<&str>,
     ) -> Result<AccessToken, PluginError> {
-        self.bearer(manifest, account)
+        let provider = manifest.auth.provider;
+        let key = ProviderKey::of(provider, &manifest.server.url);
+        let account = self.resolve_account(manifest, &key, account)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| {
+                PluginError::new(ErrorCode::ConnectorUnavailable, error.to_string())
+            })?;
+        let secret = runtime.block_on(async {
+            let manager = self
+                .manager(provider, &key, &account, &manifest.server.url)
+                .await?;
+            manager.get_access_token().await.map_err(|error| match error {
+                AuthError::AuthorizationRequired => PluginError::new(
+                    ErrorCode::AuthenticationRequired,
+                    format!(
+                        "{}'s token expired and could not be refreshed; run: ansi plugins connect {}",
+                        manifest.name, manifest.name
+                    ),
+                ),
+                other => PluginError::new(ErrorCode::ConnectorUnavailable, other.to_string()),
+            })
+        })?;
+        Ok(AccessToken {
+            account,
+            secret,
+            headers: Vec::new(),
+        })
     }
 }
 
-fn is_expiring(expires_at: Option<u64>) -> bool {
-    let Some(expires_at) = expires_at else {
-        return false;
+fn read_record(path: &Path) -> Result<Option<StoredCredential>, CredentialError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(CredentialError::new(path, error.to_string())),
     };
-    oauth::unix_now() + EXPIRY_MARGIN_SECONDS >= expires_at
+    let record = serde_json::from_slice(&bytes)
+        .map_err(|error| CredentialError::new(path, error.to_string()))?;
+    Ok(Some(record))
+}
+
+fn write_record(path: &Path, credential: &StoredCredential) -> Result<(), CredentialError> {
+    let Some(directory) = path.parent() else {
+        return Err(CredentialError::new(path, "has no parent directory"));
+    };
+    let text = serde_json::to_string_pretty(credential)
+        .map_err(|error| CredentialError::new(path, error.to_string()))?;
+    let temporary = directory.join(format!(
+        ".{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("credential")
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temporary)
+        .map_err(|error| CredentialError::new(&temporary, error.to_string()))?;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|error| CredentialError::new(&temporary, error.to_string()))?;
+    fs::rename(&temporary, path).map_err(|error| CredentialError::new(path, error.to_string()))
+}
+
+fn lock_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("credential");
+    path.with_file_name(format!(".{name}.lock"))
 }
 
 fn encode_account(account: &str) -> String {

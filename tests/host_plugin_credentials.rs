@@ -3,401 +3,402 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use ansi::host::plugins::oauth::{
-    self, Authorized, Endpoints, Registration, form_encode, parse_query,
+use ansi::host::plugins::{
+    CredentialStore, ProviderKey, Registration, StoredCredential, TokenSource,
 };
-use ansi::host::plugins::{CredentialStore, StoredCredential, TokenSource};
-use ansi_plugin::{ErrorCode, OAuthProvider, PluginName, parse_manifest};
+use ansi_plugin::{ErrorCode, OAuthProvider, parse_manifest};
+use rmcp::transport::auth::CredentialStore as RmcpStore;
+use serde_json::json;
 
-const GMAIL: &str = r#"
-name: gmail
+const LINEAR: &str = r#"
+name: linear
 version: 2
-description: Search and read Gmail.
-server: {transport: http, url: https://gmailmcp.example.test/mcp/v1}
-auth: {provider: google, scopes: [https://www.googleapis.com/auth/gmail.readonly]}
+description: Read Linear.
+server: {transport: http, url: https://mcp.linear.example.test/mcp}
+auth: {provider: mcp, scopes: [read]}
 commands:
-  search:
-    tool: search_threads
+  issues:
+    tool: list_issues
     permission: read
-    args:
-      - {field: query, positional: true}
     output: text
 "#;
 
+#[derive(Clone, Debug)]
 struct Request {
     path: String,
-    headers: Vec<(String, String)>,
-    body: String,
 }
 
-/// One HTTP/1.1 server answering each request with a fixed JSON body.
-fn serve(responses: Vec<(u16, String)>) -> (String, Arc<Mutex<Vec<Request>>>) {
+/// A fake authorization server whose token endpoint rotates refresh tokens
+/// and rejects one that was already used, the way Google's does.
+fn serve() -> (String, Arc<Mutex<Vec<Request>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&requests);
+    let issued = Arc::new(Mutex::new(vec!["rt-1".to_owned()]));
+    let routes_base = base.clone();
     thread::spawn(move || {
-        for (status, body) in responses {
+        loop {
             let Ok((mut stream, _)) = listener.accept() else {
                 return;
             };
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut request_line = String::new();
-            reader.read_line(&mut request_line).unwrap();
-            let path = request_line
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or("")
-                .to_owned();
-            let mut headers = Vec::new();
+            if reader.read_line(&mut request_line).is_err() || request_line.is_empty() {
+                continue;
+            }
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("").to_owned();
+            let path = parts.next().unwrap_or("").to_owned();
             let mut length = 0;
             loop {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
-                let line = line.trim_end().to_owned();
+                let line = line.trim_end();
                 if line.is_empty() {
                     break;
                 }
-                if let Some((name, value)) = line.split_once(':') {
-                    if name.eq_ignore_ascii_case("content-length") {
-                        length = value.trim().parse().unwrap_or(0);
-                    }
-                    headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap_or(0);
                 }
             }
-            let mut request_body = vec![0; length];
-            reader.read_exact(&mut request_body).unwrap();
-            seen.lock().unwrap().push(Request {
-                path,
-                headers,
-                body: String::from_utf8_lossy(&request_body).into_owned(),
-            });
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let body = String::from_utf8_lossy(&body).into_owned();
+            seen.lock().unwrap().push(Request { path: path.clone() });
+            let path_only = path.split('?').next().unwrap_or(&path);
+            let (status, reply) = match (method.as_str(), path_only) {
+                ("POST", "/mcp") => (401, json!({"error": "unauthorized"}).to_string()),
+                ("GET", "/.well-known/oauth-protected-resource") => (
+                    200,
+                    json!({
+                        "resource": format!("{routes_base}/mcp"),
+                        "authorization_servers": [routes_base],
+                    })
+                    .to_string(),
+                ),
+                ("GET", "/.well-known/oauth-authorization-server") => (
+                    200,
+                    json!({
+                        "issuer": routes_base,
+                        "authorization_endpoint": format!("{routes_base}/authorize"),
+                        "token_endpoint": format!("{routes_base}/token"),
+                        "registration_endpoint": format!("{routes_base}/register"),
+                        "response_types_supported": ["code"],
+                        "grant_types_supported": ["authorization_code", "refresh_token"],
+                        "code_challenge_methods_supported": ["S256"],
+                        "token_endpoint_auth_methods_supported": ["none"],
+                        "scopes_supported": ["read"],
+                    })
+                    .to_string(),
+                ),
+                ("POST", "/token") => {
+                    let form = ansi::host::plugins::authorize::parse_query(&body);
+                    let mut presented = None;
+                    for (key, value) in &form {
+                        if key == "refresh_token" {
+                            presented = Some(value.clone());
+                        }
+                    }
+                    let mut issued = issued.lock().unwrap();
+                    let current = issued.last().cloned().unwrap();
+                    if presented.as_deref() == Some(current.as_str()) {
+                        let next = format!("rt-{}", issued.len() + 1);
+                        issued.push(next.clone());
+                        (
+                            200,
+                            json!({
+                                "access_token": format!("at-{}", issued.len()),
+                                "refresh_token": next,
+                                "token_type": "bearer",
+                                "expires_in": 3600,
+                                "scope": "read",
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        (
+                            400,
+                            json!({"error": "invalid_grant", "error_description": "refresh token reused"})
+                                .to_string(),
+                        )
+                    }
+                }
+                _ => (404, json!({"error": "not found"}).to_string()),
+            };
             let response = format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
             );
             stream.write_all(response.as_bytes()).unwrap();
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
     });
-    (format!("http://{address}"), requests)
+    (base, requests)
 }
 
-fn credential(account: &str, expires_at: Option<u64>, token_url: &str) -> StoredCredential {
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn record(account: &str, server: &str, issuer: &str, received_at: u64) -> StoredCredential {
     StoredCredential {
         account: account.to_owned(),
-        provider: OAuthProvider::Google,
+        provider: OAuthProvider::Mcp,
+        server: server.to_owned(),
         registration: Registration {
-            client_id: "client".to_owned(),
-            client_secret: Some("shh".to_owned()),
+            client_id: "dyn-client".to_owned(),
+            client_secret: None,
         },
-        token_url: token_url.to_owned(),
-        access_token: format!("access-{account}"),
-        refresh_token: Some(format!("refresh-{account}")),
-        expires_at,
-        scopes: vec!["https://www.googleapis.com/auth/gmail.readonly".to_owned()],
+        credentials: json!({
+            "client_id": "dyn-client",
+            "token_response": {
+                "access_token": "at-1",
+                "token_type": "bearer",
+                "expires_in": 3600,
+                "refresh_token": "rt-1",
+                "scope": "read",
+            },
+            "granted_scopes": ["read"],
+            "token_received_at": received_at,
+            "issuer": issuer,
+        }),
     }
 }
 
-fn gmail() -> PluginName {
-    PluginName::new("gmail").unwrap()
+fn key() -> ProviderKey {
+    ProviderKey::of(OAuthProvider::Mcp, "https://mcp.linear.example.test/mcp")
+}
+
+fn rmcp_credentials(
+    access: &str,
+    refresh: &str,
+    received_at: u64,
+) -> rmcp::transport::auth::StoredCredentials {
+    serde_json::from_value(json!({
+        "client_id": "dyn-client",
+        "token_response": {
+            "access_token": access,
+            "token_type": "bearer",
+            "expires_in": 3600,
+            "refresh_token": refresh,
+            "scope": "read",
+        },
+        "granted_scopes": ["read"],
+        "token_received_at": received_at,
+        "issuer": "https://s",
+    }))
+    .unwrap()
 }
 
 #[test]
-fn credentials_are_written_owner_only_and_read_back() {
+fn provider_keys_name_google_or_the_server_host() {
+    assert_eq!(
+        ProviderKey::of(OAuthProvider::Google, "https://anything").as_str(),
+        "google"
+    );
+    assert_eq!(
+        ProviderKey::of(OAuthProvider::Mcp, "https://MCP.Linear.app/mcp?x=1").as_str(),
+        "mcp.linear.app"
+    );
+    assert_eq!(
+        ProviderKey::of(OAuthProvider::Mcp, "https://user@host.test:8443/mcp").as_str(),
+        "host.test:8443"
+    );
+}
+
+#[test]
+fn records_are_written_owner_only_and_listed_per_provider() {
     let root = tempfile::tempdir().unwrap();
     let store = CredentialStore::new(root.path().join("credentials"));
-    let plugin = gmail();
-    assert_eq!(store.accounts(&plugin).unwrap(), Vec::<String>::new());
+    let key = key();
+    assert_eq!(store.accounts(&key).unwrap(), Vec::<String>::new());
     store
-        .write(&plugin, &credential("remi@example.test", None, "https://t"))
+        .write(
+            &key,
+            &record("remi@example.test", "https://s", "https://s", now()),
+        )
         .unwrap();
     store
         .write(
-            &plugin,
-            &credential("other+tag@example.test", None, "https://t"),
+            &key,
+            &record("other+tag@example.test", "https://s", "https://s", now()),
         )
         .unwrap();
     assert_eq!(
-        store.accounts(&plugin).unwrap(),
+        store.accounts(&key).unwrap(),
         vec!["other+tag@example.test", "remi@example.test"]
     );
-    let read = store.read(&plugin, "remi@example.test").unwrap().unwrap();
-    assert_eq!(read.access_token, "access-remi@example.test");
-    let path = root.path().join("credentials/gmail/remi@example.test.json");
+    let read = store.read(&key, "remi@example.test").unwrap().unwrap();
+    assert_eq!(read.granted_scopes(), vec!["read"]);
+    assert_eq!(read.rmcp_credentials().unwrap().client_id, "dyn-client");
+    let path = root
+        .path()
+        .join("credentials/mcp.linear.example.test/remi@example.test.json");
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
-    let directory_mode = std::fs::metadata(root.path().join("credentials/gmail"))
+    let directory_mode = std::fs::metadata(root.path().join("credentials/mcp.linear.example.test"))
         .unwrap()
         .permissions()
         .mode()
         & 0o777;
     assert_eq!(directory_mode, 0o700);
-    assert!(store.remove(&plugin, "remi@example.test").unwrap());
-    assert!(!store.remove(&plugin, "remi@example.test").unwrap());
+    assert!(store.remove(&key, "remi@example.test").unwrap());
+    assert!(!store.remove(&key, "remi@example.test").unwrap());
     assert_eq!(
-        store.accounts(&plugin).unwrap(),
+        store.accounts(&key).unwrap(),
         vec!["other+tag@example.test"]
     );
+    let google = ProviderKey::of(OAuthProvider::Google, "https://x");
+    assert_eq!(store.accounts(&google).unwrap(), Vec::<String>::new());
 }
 
 #[test]
-fn the_token_source_resolves_the_only_account_or_asks_for_one() {
+fn the_account_a_command_runs_as_is_the_named_or_only_one() {
     let root = tempfile::tempdir().unwrap();
     let store = CredentialStore::new(root.path());
-    let manifest = parse_manifest(GMAIL.as_bytes()).unwrap();
-    let plugin = gmail();
-    let error = store.access_token(&manifest, None).unwrap_err();
+    let manifest = parse_manifest(LINEAR.as_bytes()).unwrap();
+    let key = key();
+    let error = store.resolve_account(&manifest, &key, None).unwrap_err();
     assert_eq!(error.code, ErrorCode::AuthenticationRequired);
-    assert!(error.message.contains("ansi plugins connect gmail"));
-
-    let far = oauth::unix_now() + 3_600;
+    assert!(error.message.contains("ansi plugins connect linear"));
     store
         .write(
-            &plugin,
-            &credential("a@example.test", Some(far), "https://t"),
+            &key,
+            &record("a@example.test", "https://s", "https://s", now()),
         )
         .unwrap();
-    let token = store.access_token(&manifest, None).unwrap();
-    assert_eq!(token.account, "a@example.test");
-    assert_eq!(token.secret, "access-a@example.test");
-
+    assert_eq!(
+        store.resolve_account(&manifest, &key, None).unwrap(),
+        "a@example.test"
+    );
     store
         .write(
-            &plugin,
-            &credential("b@example.test", Some(far), "https://t"),
+            &key,
+            &record("b@example.test", "https://s", "https://s", now()),
         )
         .unwrap();
-    let error = store.access_token(&manifest, None).unwrap_err();
+    let error = store.resolve_account(&manifest, &key, None).unwrap_err();
     assert_eq!(error.code, ErrorCode::AccountAmbiguous);
     assert!(error.message.contains("a@example.test, b@example.test"));
-    let token = store
-        .access_token(&manifest, Some("b@example.test"))
-        .unwrap();
-    assert_eq!(token.secret, "access-b@example.test");
+    assert_eq!(
+        store
+            .resolve_account(&manifest, &key, Some("b@example.test"))
+            .unwrap(),
+        "b@example.test"
+    );
     let error = store
-        .access_token(&manifest, Some("nobody@example.test"))
+        .resolve_account(&manifest, &key, Some("nobody@example.test"))
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::NotFound);
 }
 
-#[test]
-fn an_expiring_token_is_refreshed_and_rewritten() {
-    let (url, requests) = serve(vec![(
-        200,
-        r#"{"access_token": "fresh", "expires_in": 3600, "scope": "https://www.googleapis.com/auth/gmail.readonly"}"#.to_owned(),
-    )]);
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_file_store_round_trips_through_rmcp_and_refuses_to_save_into_nothing() {
     let root = tempfile::tempdir().unwrap();
     let store = CredentialStore::new(root.path());
-    let manifest = parse_manifest(GMAIL.as_bytes()).unwrap();
-    let plugin = gmail();
-    let soon = oauth::unix_now() + 60;
+    let key = key();
+    let file = store.file_store(&key, "a@example.test");
+    assert!(file.load().await.unwrap().is_none());
+    let error = file
+        .save(rmcp_credentials("at-x", "rt-x", 10))
+        .await
+        .expect_err("nothing to save into");
+    assert!(error.to_string().contains("not connected"));
+
     store
         .write(
-            &plugin,
-            &credential("a@example.test", Some(soon), &format!("{url}/token")),
+            &key,
+            &record("a@example.test", "https://s", "https://s", now()),
         )
         .unwrap();
-    let token = store.access_token(&manifest, None).unwrap();
-    assert_eq!(token.secret, "fresh");
-    let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].path, "/token");
-    let form = parse_query(&requests[0].body);
-    assert!(form.contains(&("grant_type".to_owned(), "refresh_token".to_owned())));
-    assert!(form.contains(&(
-        "refresh_token".to_owned(),
-        "refresh-a@example.test".to_owned()
-    )));
-    assert!(form.contains(&("client_id".to_owned(), "client".to_owned())));
-    let stored = store.read(&plugin, "a@example.test").unwrap().unwrap();
-    assert_eq!(stored.access_token, "fresh");
-    assert!(stored.expires_at.unwrap() > soon);
-    assert_eq!(
-        stored.refresh_token.as_deref(),
-        Some("refresh-a@example.test")
-    );
+    let loaded = file.load().await.unwrap().unwrap();
+    assert_eq!(loaded.client_id, "dyn-client");
+    assert_eq!(loaded.granted_scopes, vec!["read"]);
+    file.save(rmcp_credentials("at-2", "rt-2", 20))
+        .await
+        .unwrap();
+    let record = store.read(&key, "a@example.test").unwrap().unwrap();
+    assert_eq!(record.credentials["token_response"]["access_token"], "at-2");
+    assert_eq!(record.registration.client_id, "dyn-client");
+    let guard = file.acquire_refresh_guard().await.unwrap();
+    assert!(guard.is_some());
+    drop(guard);
+    file.clear().await.unwrap();
+    assert!(store.read(&key, "a@example.test").unwrap().is_none());
 }
 
 #[test]
-fn a_refused_refresh_asks_to_connect_again() {
-    let (url, _requests) = serve(vec![(
-        400,
-        r#"{"error": "invalid_grant", "error_description": "Token has been revoked."}"#.to_owned(),
-    )]);
+fn two_processes_refreshing_one_rotating_token_both_succeed() {
+    let (base, requests) = serve();
     let root = tempfile::tempdir().unwrap();
     let store = CredentialStore::new(root.path());
-    let manifest = parse_manifest(GMAIL.as_bytes()).unwrap();
+    let server = format!("{base}/mcp");
+    let key = ProviderKey::of(OAuthProvider::Mcp, &server);
+    let expired = now() - 7200;
     store
-        .write(
-            &gmail(),
-            &credential("a@example.test", Some(1), &format!("{url}/token")),
-        )
+        .write(&key, &record("a@example.test", &server, &base, expired))
         .unwrap();
-    let error = store.access_token(&manifest, None).unwrap_err();
-    assert_eq!(error.code, ErrorCode::AuthenticationRequired);
-    assert!(error.message.contains("revoked"));
-    assert!(error.message.contains("ansi plugins connect gmail"));
-}
+    let manifest_text = LINEAR.replace("https://mcp.linear.example.test/mcp", &server);
+    let manifest = parse_manifest(manifest_text.as_bytes()).unwrap();
 
-#[test]
-fn the_authorization_code_flow_completes_over_the_loopback() {
-    let (url, requests) = serve(vec![
-        (
-            200,
-            r#"{"access_token": "at", "refresh_token": "rt", "expires_in": 3599, "scope": "s1 s2"}"#.to_owned(),
-        ),
-        (200, r#"{"emailAddress": "remi@example.test"}"#.to_owned()),
-    ]);
-    let endpoints = Endpoints {
-        authorize_url: "https://auth.example.test/authorize".to_owned(),
-        token_url: format!("{url}/token"),
-        identity_url: format!("{url}/profile"),
-        identity_field: "emailAddress".to_owned(),
-    };
-    let registration = Registration {
-        client_id: "client".to_owned(),
-        client_secret: None,
-    };
-    let opened = Mutex::new(None);
-    let open_browser = |authorize: &str| {
-        let (_base, query) = authorize.split_once('?').unwrap();
-        let mut redirect = None;
-        let mut state = None;
-        let mut challenge = None;
-        for (key, value) in parse_query(query) {
-            match key.as_str() {
-                "redirect_uri" => redirect = Some(value),
-                "state" => state = Some(value),
-                "code_challenge" => challenge = Some(value),
-                _ => {}
-            }
-        }
-        *opened.lock().unwrap() = Some(challenge.unwrap());
-        let redirect = redirect.unwrap();
-        let state = state.unwrap();
-        thread::spawn(move || {
-            let target = format!("{redirect}?state={state}&code=the-code");
-            let (_scheme, rest) = target.split_once("://").unwrap();
-            let (host, path) = rest.split_once('/').unwrap();
-            let mut stream = std::net::TcpStream::connect(host).unwrap();
-            write!(stream, "GET /{path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
-            let mut response = String::new();
-            let _ = stream.read_to_string(&mut response);
-            assert!(response.starts_with("HTTP/1.1 200"));
-            assert!(response.contains("return to the terminal"));
-        });
-        true
-    };
-    let mut prompt = Vec::new();
-    let scopes = vec!["s1".to_owned(), "s2".to_owned()];
-    let authorized = oauth::authorize(
-        &endpoints,
-        &registration,
-        &scopes,
-        &open_browser,
-        &mut prompt,
-    )
-    .unwrap();
-    assert_eq!(
-        authorized,
-        Authorized {
-            access_token: "at".to_owned(),
-            refresh_token: Some("rt".to_owned()),
-            expires_at: authorized.expires_at,
-            scopes: scopes.clone(),
-        }
-    );
-    assert!(authorized.expires_at.unwrap() > oauth::unix_now() + 3_000);
-    assert!(String::from_utf8_lossy(&prompt).contains("Opening your browser"));
-
-    let identity = oauth::identity(&endpoints, &authorized.access_token).unwrap();
-    assert_eq!(identity, "remi@example.test");
-
-    let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    let form = parse_query(&requests[0].body);
-    assert!(form.contains(&("code".to_owned(), "the-code".to_owned())));
-    assert!(form.contains(&("grant_type".to_owned(), "authorization_code".to_owned())));
-    let mut verifier = None;
-    for (key, value) in &form {
-        if key == "code_verifier" {
-            verifier = Some(value.clone());
-        }
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let store = store.clone();
+        let manifest = manifest.clone();
+        workers.push(thread::spawn(move || {
+            store
+                .access_token(&manifest, None)
+                .map(|token| token.secret)
+        }));
     }
-    let verifier = verifier.expect("the exchange carries the verifier");
-    let expected =
-        base64_url(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref());
-    assert_eq!(opened.lock().unwrap().as_deref(), Some(expected.as_str()));
-    let authorization = requests[1]
-        .headers
+    let mut secrets = Vec::new();
+    for worker in workers {
+        secrets.push(worker.join().unwrap().expect("each process refreshes"));
+    }
+    secrets.sort();
+    assert_eq!(secrets, vec!["at-2", "at-3"]);
+    let record = store.read(&key, "a@example.test").unwrap().unwrap();
+    assert_eq!(
+        record.credentials["token_response"]["refresh_token"],
+        "rt-3"
+    );
+    let refreshes = requests
+        .lock()
+        .unwrap()
         .iter()
-        .find(|(name, _)| name == "authorization")
-        .map(|(_, value)| value.clone());
-    assert_eq!(authorization.as_deref(), Some("Bearer at"));
+        .filter(|request| request.path == "/token")
+        .count();
+    assert_eq!(refreshes, 2);
 }
 
 #[test]
-fn a_mismatched_state_is_refused() {
-    let endpoints = Endpoints {
-        authorize_url: "https://auth.example.test/authorize".to_owned(),
-        token_url: "http://127.0.0.1:1/token".to_owned(),
-        identity_url: "http://127.0.0.1:1/profile".to_owned(),
-        identity_field: "emailAddress".to_owned(),
-    };
-    let registration = Registration {
-        client_id: "client".to_owned(),
-        client_secret: None,
-    };
-    let open_browser = |authorize: &str| {
-        let (_base, query) = authorize.split_once('?').unwrap();
-        let mut redirect = None;
-        for (key, value) in parse_query(query) {
-            if key == "redirect_uri" {
-                redirect = Some(value);
-            }
-        }
-        let redirect = redirect.unwrap();
-        thread::spawn(move || {
-            let (_scheme, rest) = redirect.split_once("://").unwrap();
-            let (host, path) = rest.split_once('/').unwrap();
-            let mut stream = std::net::TcpStream::connect(host).unwrap();
-            write!(
-                stream,
-                "GET /{path}?state=wrong&code=c HTTP/1.1\r\nHost: {host}\r\n\r\n"
-            )
-            .unwrap();
-            let mut response = String::new();
-            let _ = stream.read_to_string(&mut response);
-        });
-        false
-    };
-    let mut prompt = Vec::new();
-    let error =
-        oauth::authorize(&endpoints, &registration, &[], &open_browser, &mut prompt).unwrap_err();
-    assert!(error.to_string().contains("state"));
-    assert!(String::from_utf8_lossy(&prompt).contains("Open this URL"));
-}
-
-#[test]
-fn form_encoding_round_trips() {
-    let encoded = form_encode(&[("scope", "a b/c"), ("x", "é&=")]);
-    assert_eq!(encoded, "scope=a%20b%2Fc&x=%C3%A9%26%3D");
-    assert_eq!(
-        parse_query(&encoded),
-        vec![
-            ("scope".to_owned(), "a b/c".to_owned()),
-            ("x".to_owned(), "é&=".to_owned())
-        ]
-    );
-    assert_eq!(
-        parse_query("a=1+2"),
-        vec![("a".to_owned(), "1 2".to_owned())]
-    );
-}
-
-fn base64_url(bytes: &[u8]) -> String {
-    use base64::Engine;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+fn a_fresh_token_is_handed_out_without_a_refresh() {
+    let (base, requests) = serve();
+    let root = tempfile::tempdir().unwrap();
+    let store = CredentialStore::new(root.path());
+    let server = format!("{base}/mcp");
+    let key = ProviderKey::of(OAuthProvider::Mcp, &server);
+    store
+        .write(&key, &record("a@example.test", &server, &base, now()))
+        .unwrap();
+    let manifest_text = LINEAR.replace("https://mcp.linear.example.test/mcp", &server);
+    let manifest = parse_manifest(manifest_text.as_bytes()).unwrap();
+    let token = store.access_token(&manifest, None).unwrap();
+    assert_eq!(token.account, "a@example.test");
+    assert_eq!(token.secret, "at-1");
+    let refreshes = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request.path == "/token")
+        .count();
+    assert_eq!(refreshes, 0);
 }

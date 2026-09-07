@@ -323,6 +323,32 @@ fn schema_violations_are_invalid_arguments_before_any_call() {
 }
 
 #[test]
+fn loopback_servers_may_use_plain_http() {
+    for url in [
+        "http://127.0.0.1:8080/mcp",
+        "http://localhost/mcp",
+        "http://[::1]:9/mcp",
+    ] {
+        let source = GMAIL.replace(
+            "url: https://gmailmcp.googleapis.com/mcp/v1",
+            &format!("url: {url}"),
+        );
+        assert!(parse_manifest(source.as_bytes()).is_ok(), "{url}");
+    }
+    for url in [
+        "http://example.test/mcp",
+        "http://127.0.0.1.evil.test/mcp",
+        "ftp://localhost/x",
+    ] {
+        let source = GMAIL.replace(
+            "url: https://gmailmcp.googleapis.com/mcp/v1",
+            &format!("url: {url}"),
+        );
+        assert!(parse_manifest(source.as_bytes()).is_err(), "{url}");
+    }
+}
+
+#[test]
 fn a_flag_defaults_to_the_field_in_kebab_case() {
     assert_eq!(ansi_plugin::kebab_case("pageSize"), "page-size");
     assert_eq!(

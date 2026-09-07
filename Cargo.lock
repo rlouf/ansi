@@ -45,6 +45,7 @@ dependencies = [
  "ansi-manifest",
  "ansi-plugin",
  "ansi-substrate",
+ "async-trait",
  "base64 0.22.1",
  "blake3",
  "chrono",

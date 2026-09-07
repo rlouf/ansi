@@ -3,8 +3,10 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use ansi::host::plugins::oauth::{Registration, parse_query};
-use ansi::host::plugins::{authorize_discovered, discover};
+use ansi::host::plugins::authorize::{Offline, authorize_fixed, identity_at, parse_query};
+use ansi::host::plugins::{Registration, authorize, discover};
+use ansi_plugin::OAuthProvider;
+use oauth2::TokenResponse;
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]
@@ -35,6 +37,7 @@ fn serve(register: bool) -> (String, Arc<Mutex<Vec<Request>>>) {
             let method = parts.next().unwrap_or("").to_owned();
             let path = parts.next().unwrap_or("").to_owned();
             let mut length = 0;
+            let mut bearer = None;
             loop {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
@@ -42,22 +45,25 @@ fn serve(register: bool) -> (String, Arc<Mutex<Vec<Request>>>) {
                 if line.is_empty() {
                     break;
                 }
-                if let Some((name, value)) = line.split_once(':')
-                    && name.eq_ignore_ascii_case("content-length")
-                {
-                    length = value.trim().parse().unwrap_or(0);
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                    if name.eq_ignore_ascii_case("authorization") {
+                        bearer = Some(value.trim().to_owned());
+                    }
                 }
             }
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
             let body = String::from_utf8_lossy(&body).into_owned();
-            let request = Request {
+            seen.lock().unwrap().push(Request {
                 method: method.clone(),
                 path: path.clone(),
                 body: body.clone(),
-            };
-            seen.lock().unwrap().push(request);
-            let (status, headers, reply) = route(&routes_base, register, &method, &path, &body);
+            });
+            let (status, headers, reply) =
+                route(&routes_base, register, &method, &path, &body, bearer);
             let mut response = format!(
                 "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
                 reply.len()
@@ -81,6 +87,7 @@ fn route(
     method: &str,
     path: &str,
     body: &str,
+    bearer: Option<String>,
 ) -> (u16, Vec<String>, String) {
     let path_only = path.split('?').next().unwrap_or(path);
     match (method, path_only) {
@@ -143,6 +150,17 @@ fn route(
             })
             .to_string(),
         ),
+        ("GET", "/userinfo") => {
+            if bearer.as_deref() == Some("Bearer at-1") {
+                (
+                    200,
+                    Vec::new(),
+                    json!({"email": "remi@example.test"}).to_string(),
+                )
+            } else {
+                (401, Vec::new(), json!({"error": "bad token"}).to_string())
+            }
+        }
         _ => (404, Vec::new(), json!({"error": "not found"}).to_string()),
     }
 }
@@ -179,10 +197,12 @@ fn complete_redirect(authorize_url: &str) -> bool {
     true
 }
 
-#[test]
-fn discovery_reads_the_server_metadata() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discovery_reads_the_server_metadata() {
     let (base, _requests) = serve(true);
-    let metadata = discover(&format!("{base}/mcp")).expect("discovery succeeds");
+    let metadata = discover(&format!("{base}/mcp"))
+        .await
+        .expect("discovery succeeds");
     assert_eq!(metadata.authorization_url, format!("{base}/authorize"));
     assert_eq!(metadata.token_url, format!("{base}/token"));
     assert_eq!(
@@ -192,37 +212,34 @@ fn discovery_reads_the_server_metadata() {
     assert_eq!(metadata.scopes_supported, vec!["read", "write"]);
 }
 
-#[test]
-fn a_client_registers_itself_and_completes_the_flow() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_registers_itself_and_completes_the_flow() {
     let (base, requests) = serve(true);
     let mut prompt = Vec::new();
     let scopes = vec!["read".to_owned()];
-    let (authorized, discovered) = authorize_discovered(
+    let authorized = authorize(
+        OAuthProvider::Mcp,
         &format!("{base}/mcp"),
-        &scopes,
         None,
+        &scopes,
         &complete_redirect,
         &mut prompt,
     )
+    .await
     .expect("the flow completes");
-    assert_eq!(authorized.access_token, "at-1");
-    assert_eq!(authorized.refresh_token.as_deref(), Some("rt-1"));
-    assert_eq!(authorized.scopes, vec!["read"]);
-    assert_eq!(discovered.token_url, format!("{base}/token"));
-    assert_eq!(discovered.registration.client_id, "dyn-client");
-    assert_eq!(discovered.registration.client_secret, None);
+    let token = authorized.credentials.token_response.as_ref().unwrap();
+    assert_eq!(token.access_token().secret(), "at-1");
+    assert_eq!(token.refresh_token().unwrap().secret(), "rt-1");
+    assert_eq!(authorized.credentials.granted_scopes, vec!["read"]);
+    assert_eq!(authorized.credentials.client_id, "dyn-client");
+    assert_eq!(authorized.registration.client_id, "dyn-client");
+    assert_eq!(authorized.registration.client_secret, None);
 
     let requests = requests.lock().unwrap();
-    let mut registration = None;
-    let mut exchange = None;
-    for request in requests.iter() {
-        match request.path.as_str() {
-            "/register" => registration = Some(request.clone()),
-            "/token" => exchange = Some(request.clone()),
-            _ => {}
-        }
-    }
-    let registration = registration.expect("the client registered");
+    let registration = requests
+        .iter()
+        .find(|request| request.path == "/register")
+        .expect("the client registered");
     assert_eq!(registration.method, "POST");
     let document: Value = serde_json::from_str(&registration.body).unwrap();
     assert_eq!(document["client_name"], "ansi");
@@ -232,7 +249,10 @@ fn a_client_registers_itself_and_completes_the_flow() {
             .unwrap()
             .starts_with("http://127.0.0.1:")
     );
-    let exchange = exchange.expect("the code was exchanged");
+    let exchange = requests
+        .iter()
+        .find(|request| request.path == "/token")
+        .expect("the code was exchanged");
     let form = parse_query(&exchange.body);
     assert!(form.contains(&("grant_type".to_owned(), "authorization_code".to_owned())));
     assert!(form.contains(&("code".to_owned(), "the-code".to_owned())));
@@ -241,23 +261,24 @@ fn a_client_registers_itself_and_completes_the_flow() {
     assert!(String::from_utf8_lossy(&prompt).contains("Opening your browser"));
 }
 
-#[test]
-fn a_supplied_registration_skips_dynamic_registration() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_supplied_registration_skips_dynamic_registration() {
     let (base, requests) = serve(false);
     let registration = Registration {
         client_id: "pre-registered".to_owned(),
         client_secret: Some("shh".to_owned()),
     };
-    let (authorized, discovered) = authorize_discovered(
+    let authorized = authorize(
+        OAuthProvider::Mcp,
         &format!("{base}/mcp"),
-        &["read".to_owned()],
         Some(&registration),
+        &["read".to_owned()],
         &complete_redirect,
         &mut Vec::new(),
     )
+    .await
     .expect("the flow completes");
-    assert_eq!(authorized.access_token, "at-1");
-    assert_eq!(discovered.registration, registration);
+    assert_eq!(authorized.registration, registration);
     let requests = requests.lock().unwrap();
     assert!(requests.iter().all(|request| request.path != "/register"));
     let exchange = requests
@@ -266,18 +287,73 @@ fn a_supplied_registration_skips_dynamic_registration() {
         .unwrap();
     let form = parse_query(&exchange.body);
     assert!(form.contains(&("client_id".to_owned(), "pre-registered".to_owned())));
+    assert!(form.contains(&("client_secret".to_owned(), "shh".to_owned())));
 }
 
-#[test]
-fn a_server_without_registration_needs_a_supplied_client() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_without_registration_needs_a_supplied_client() {
     let (base, _requests) = serve(false);
-    let error = authorize_discovered(
+    let error = authorize(
+        OAuthProvider::Mcp,
         &format!("{base}/mcp"),
-        &["read".to_owned()],
         None,
+        &["read".to_owned()],
         &|_url| panic!("the browser must not open"),
         &mut Vec::new(),
     )
+    .await
     .expect_err("registration is impossible");
     assert!(error.to_string().contains("registered"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixed_endpoints_ask_for_offline_access_and_name_the_account() {
+    let (base, requests) = serve(false);
+    let metadata = serde_json::from_value(json!({
+        "authorization_endpoint": format!("{base}/authorize"),
+        "token_endpoint": format!("{base}/token"),
+        "issuer": base,
+        "response_types_supported": ["code"],
+        "code_challenge_methods_supported": ["S256"],
+    }))
+    .unwrap();
+    let registration = Registration {
+        client_id: "google-client".to_owned(),
+        client_secret: Some("not-really-secret".to_owned()),
+    };
+    let opened = Mutex::new(String::new());
+    let open = |url: &str| {
+        *opened.lock().unwrap() = url.to_owned();
+        complete_redirect(url)
+    };
+    let authorized = authorize_fixed(
+        metadata,
+        Offline::Requested,
+        &format!("{base}/mcp"),
+        Some(&registration),
+        &[
+            "openid".to_owned(),
+            "email".to_owned(),
+            "scope-a".to_owned(),
+        ],
+        &open,
+        &mut Vec::new(),
+    )
+    .await
+    .expect("the flow completes");
+    let url = opened.lock().unwrap().clone();
+    assert!(url.contains("access_type=offline"), "{url}");
+    assert!(url.contains("prompt=consent"), "{url}");
+    assert!(url.contains("scope-a"), "{url}");
+    let token = authorized.credentials.token_response.as_ref().unwrap();
+    let identity = identity_at(
+        &format!("{base}/userinfo"),
+        "email",
+        token.access_token().secret(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(identity, "remi@example.test");
+    let requests = requests.lock().unwrap();
+    assert!(requests.iter().all(|request| request.path != "/register"));
 }

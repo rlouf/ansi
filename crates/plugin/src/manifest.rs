@@ -366,7 +366,7 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         }
     }
     let ServerDocument { transport, url } = server;
-    if !url.starts_with("https://") {
+    if !is_secure_url(&url) {
         return Err(ManifestError::new(Some("server.url"), "must use https"));
     }
     let server = ServerSpec { transport, url };
@@ -485,7 +485,7 @@ fn validate_command(name: &str, document: CommandDocument) -> Result<CommandSpec
                     "only GET is supported",
                 ));
             }
-            if !url.starts_with("https://") {
+            if !is_secure_url(&url) {
                 return Err(ManifestError::new(
                     Some(&format!("{prefix}.http.url")),
                     "must use https",
@@ -718,6 +718,24 @@ fn validate_command(name: &str, document: CommandDocument) -> Result<CommandSpec
         args: validated_args,
         output,
     })
+}
+
+/// Accepts `https://` anywhere and plain `http://` for a loopback host only,
+/// which is where a server under development or test lives.
+fn is_secure_url(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = host
+        .strip_prefix('[')
+        .map(|rest| rest.split(']').next().unwrap_or(rest))
+        .unwrap_or_else(|| host.split(':').next().unwrap_or(host));
+    host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
 /// Turns a field name into its default flag: `pageSize` becomes
