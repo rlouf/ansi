@@ -61,9 +61,29 @@ plugins and enabled web access use leased CLI proxies through the existing
 broker. Model subprocesses receive their session identity and an execution
 marker, so recursive invocations can be rejected before queueing in v0.
 
-`ansi.shell.command` facts describe execution independently of model tool
-proposals. A post-spawn callback distinguishes a running command from a spawn
-failure; completion records status, cwd, actor, identity, and interruption.
+`ansi.shell.command` facts reference immutable `ansi.shell_command.v1` CAS
+objects, captured independently of model requests or prompt selection. Both
+human hooks and agent execution use `append_session_event` at the host boundary;
+the general journal and CAS crates keep their existing interfaces. Objects carry
+source, cwd, actor, execution/session identity, available run/call identity, and
+lifecycle status. Human capture writes one completed object with both timestamps;
+agent start and completion are separate objects sharing an execution ID.
+Journal cursors order events; prompt observations retain the original object
+references. Cursor and object address are projected fields, not object contents.
+
+Object persistence precedes journal append. A failed append can leave an
+unreferenced immutable object; a successful event never precedes its object.
+Retries preserve event identity, and history reads reject missing or invalid
+references. This keeps the storage change local to the host while making history
+inspection depend on the CAS as well as the journal. Earlier inline command
+records are not migrated.
+
+Agent completion also stores `ansi.shell_output.v1` objects, linked from the
+command record, with up to 12,000 characters of each stream and truncation flags.
+Human commands have no output object unless output was actually captured.
+`ansi history --object ADDRESS` dereferences either record type without a model.
+A post-spawn callback distinguishes a running command from a spawn failure;
+completion records status, cwd, actor, identity, and interruption.
 Recovery marks abandoned executions as unknown without replaying them. The
 latest lifecycle event supplies the import cursor, so a running record cannot
 hide its later completion. The original Bash result remains attached to its
@@ -93,16 +113,31 @@ Human submitted-line observations are JSON data above the instruction in the
 user message. They carry actor, cwd, timing, and the shell's submitted-line
 status, without claiming output capture or per-pipeline-stage statuses. Recent
 observations are bounded to 32 KiB, with omitted records still addressable in
-the journal. Piped evidence is a separate field. These observations never
+the CAS through history inspection. Piped evidence is a separate field. These observations never
 become synthetic model tool calls or results.
 
-`clear` and the `clear-screen` ZLE widget rotate the shell binding to a fresh
-session in the current directory. Earlier journal records and native history
-remain available. Active and queued human command records retain the session
-in which they started, so a compound line can switch conversations before its
-eventual exit status is recorded. Rotation requires completed capture retries
-and history import; failures leave the old binding available. The ZLE wrapper
-delegates to the existing widget and preserves the editing buffer.
+`preexec` stores submission metadata in shell variables without starting a
+capture process. `precmd` reads the exit status first and writes the completed
+human record in one CLI call. No pending buffer or capture retry loop remains;
+a failed capture warns and drops that record, and exiting before `precmd` leaves
+no durable human execution record.
+
+History import runs only after an ANSI request, using one shell-owned flag and
+the existing cursor/deduplication state. The CLI creates a per-binding notice
+before submitting a configured foreground request, so administrative calls do
+not need to be classified again by the shell function. The function sets the
+flag when it returns; the notice also reaches the parent when an output pipeline
+runs the function in a subshell. Successful import clears the flag and removes
+the notice using a zsh builtin; failed imports retain the flag for retry. Normal
+prompts only check the flag and notice, without opening the store for import.
+
+Explicit `ansi --new` rotates the binding in the owning shell without a model
+call; an optional prompt starts a turn in the new conversation. The internal
+reset operation validates arguments through the existing CLI parser before
+binding. Pending history import finishes first; a failed rebind leaves the old
+session usable. An active human submission retains its starting session even
+when it contains a reset. Earlier records and native history remain available.
+ANSI does not replace `clear`, any ZLE widget, or any keybinding.
 
 Execution still uses a fresh `/bin/sh -c` for each call, with null stdin and
 the existing environment behavior. Agent shell state does not persist across

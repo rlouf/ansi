@@ -83,10 +83,11 @@ its full session ID:
 source <(ansi init zsh --session session-ID)
 ```
 
-`clear` and Ctrl-L clear the terminal and start a fresh conversation in the
-current directory. Earlier sessions and native shell history remain available.
-Ctrl-L preserves the text you are editing and delegates to the existing
-`clear-screen` widget. Use `command clear` to clear the screen alone.
+Use `ansi --new` to start a fresh conversation in the current directory without
+calling the model, or `ansi --new 'prompt'` to start it with a request. Run this
+in the owning shell, outside a pipeline or subshell. Earlier sessions and native
+shell history remain available. `clear` and Ctrl-L keep their normal behavior
+and do not change the conversation.
 
 The shell function supplies explicit continuation metadata. Ordinary binary
 invocations inherit lineage through `ANSI_SESSION`; delegation is rejected in
@@ -96,25 +97,55 @@ background submissions are rejected before work is queued. Only one foreground
 client may hold a bound session at once. Shell jobs unrelated to ANSI keep their
 normal behavior.
 
-The integration records human command text, cwd, timing, and submitted-line
-status. It does **not** capture terminal output: pipe or redirect evidence into
-the next request explicitly. Human observations precede the instruction as
-tagged user data. Agent command outputs stay attached to their actual Bash calls.
+The integration keeps human command text, cwd, and start time in memory during
+execution, then records them with the end time and submitted-line status in one
+capture call when the shell returns to its prompt.
+
+The integration does **not** capture terminal output. Shell hooks see the
+command line and its exit status; the bytes a command prints go directly to the
+terminal, and only the terminal emulator or a PTY placed in front of the shell
+can read them. ANSI does not put itself in that path. Pipe or redirect evidence
+into the next request explicitly:
+
+```zsh
+cargo test 2>&1 | ansi 'Why do these tests fail?'
+```
+
+Human observations precede the instruction as tagged user data. Agent command
+outputs stay attached to their actual Bash calls.
 Commands actually executed by the agent, including failed commands and
-multiline scripts, are inserted into native zsh history at the next prompt.
+multiline scripts, are inserted into native zsh history at the next prompt after
+an ANSI turn. Ordinary commands and inspection calls do not poll agent history;
+output pipelines and unsuccessful turns still trigger import.
 Up-arrow and Ctrl-R recall them; the journal retains attribution and cwd:
 
 ```zsh
 ansi history --json
 ansi history --after 120
+ansi history --object b3:... # use an object_id or output_object_id from history
 ansi sessions show "$ANSI_SESSION" --last --output
 ansi events --session "$ANSI_SESSION"
 ansi events --type runtime.attempt.completed --session "$ANSI_SESSION"
 ```
 
+Human and agent commands become immutable CAS records as they are captured,
+before a subsequent prompt selects them as context. Human commands have one
+completed record containing both timestamps; agent start and completion have
+separate records linked by execution ID. Repeated identical commands remain
+distinct executions. Journal events reference those records, and `ansi history --json`
+includes their `object_id` values. `ansi history --object ADDRESS` returns the
+original record as JSON without running a model or requiring a current session.
+Agent records also reference captured output, bounded to 12,000 characters per
+stream with explicit truncation flags. Human terminal output is still supplied
+through explicit input.
+
+This development storage format does not migrate earlier inline command
+records. Start a new interactive shell after upgrading from an earlier build;
+its fresh binding uses the new format.
+
 Native history persistence and pruning remain controlled by zsh settings. ANSI
-wraps `clear-screen` to start a fresh conversation and preserves its original
-behavior. Other widgets, keybindings, and hooks remain in place. ANSI does not
+leaves widgets and keybindings untouched and adds its capture hooks alongside
+existing hooks. ANSI does not
 replay execution hooks or write to Atuin's database. Other history products
 retain their own policies.
 
@@ -130,8 +161,10 @@ current journal for inspection; an explicit `--session-store` takes precedence.
 Input and the buffered final artifact each have a 1 MiB limit; exceeding a
 limit is an error. Recent human observations have a 32 KiB context limit, with
 omissions reported and older records retained for inspection. Bash retains up
-to 12,000 characters per output stream. Capture retries keep at most 32 human
-commands in memory and warn if an unavailable journal forces a drop.
+to 12,000 characters per output stream. Human capture has no retry buffer: a
+failed write warns and drops that record. A shell that exits before returning
+to its prompt does not persist its last command. Commands inside one submitted
+compound line are not captured individually before an ANSI call in that line.
 Capture IPC operations have a 250 ms deadline so a stalled served runtime
 cannot indefinitely hold up an ordinary shell command.
 
@@ -157,8 +190,7 @@ daemon job ownership and supervision belong to v1. Without a controlling tty,
 the client cannot infer whether a surrounding script used `&`.
 
 V1 adds background jobs, tty stops, `fg`, completion/join, and worktrees. V2 adds
-bare prompts, rewriting, and cyan tint; the `clear-screen` wrapper is the sole
-v0 ZLE customization. V3 owns
+bare prompts, rewriting, and cyan tint. V0 does not customize ZLE. V3 owns
 explicit spawn-environment control, redaction before persistence, and
 forgetting/retention. These are outside v0.
 

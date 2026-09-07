@@ -220,6 +220,11 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
             run_queue(shared, args.json)
         }
         None => {
+            if session.persistence.new_session {
+                return Err(usage_error(
+                    "--new requires the ansi function in an integrated interactive zsh",
+                ));
+            }
             let _guard = shell_turn_lock(&session, &shared)?;
             run_session(session, shared)
         }
@@ -229,6 +234,7 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
 fn reject_run_options(args: &CliSessionArgs) -> Result<(), CliError> {
     let persistence = &args.persistence;
     if args.prompt.is_some()
+        || persistence.new_session
         || persistence.resume.is_some()
         || persistence.continue_session
         || persistence.ephemeral
@@ -340,12 +346,33 @@ fn shell_records(
 }
 
 fn run_history(args: HistoryArgs, shared: SharedArgs) -> Result<u8, CliError> {
+    let database = super::inspect::database_path(shared.session_store)?;
+    if let Some(address) = args.object {
+        if !database.exists() {
+            return Err(usage_error(
+                "runtime database does not exist; initialize a shell first",
+            ));
+        }
+        let dispatch = Dispatch::open(&database).map_err(session_backend_error)?;
+        let object = dispatch
+            .trace_object(&address)
+            .map_err(session_backend_error)?
+            .ok_or_else(|| usage_error(format!("no retained history object at {address}")))?;
+        if object.schema != "ansi.shell_command.v1" && object.schema != "ansi.shell_output.v1" {
+            return Err(usage_error(
+                "the object is not a shell command or output record",
+            ));
+        }
+        let mut output = io::stdout().lock();
+        serde_json::to_writer_pretty(&mut output, &object).map_err(session_backend_error)?;
+        writeln!(output)?;
+        return Ok(0);
+    }
     let session = args
         .session
         .or_else(|| env::var("ANSI_SESSION").ok())
         .filter(|session| !session.is_empty())
         .ok_or_else(|| usage_error("pass --session or initialize this shell with ansi init zsh"))?;
-    let database = super::inspect::database_path(shared.session_store)?;
     let records = shell_records(&database, &session, args.after)?;
     let mut output = io::stdout().lock();
     if args.json {
@@ -381,9 +408,7 @@ fn append_shell_event(database: &Path, event: ansi_journal::Event) -> Result<(),
         backend.append(event).map_err(session_backend_error)?;
     } else {
         let mut dispatch = Dispatch::open(database).map_err(session_backend_error)?;
-        dispatch
-            .append_trusted_event(event)
-            .map_err(session_backend_error)?;
+        crate::host::append_session_event(&mut dispatch, event).map_err(session_backend_error)?;
     }
     Ok(())
 }
@@ -398,6 +423,45 @@ fn run_shell_control(command: &str, arguments: &[std::ffi::OsString]) -> Result<
         );
     }
     match (command, values.as_slice()) {
+        ("__shell-new", arguments) => {
+            let mut argv = vec!["ansi"];
+            argv.extend_from_slice(arguments);
+            let matches = Cli::command()
+                .try_get_matches_from(argv)
+                .map_err(|error| usage_error(error.to_string()))?;
+            let cli =
+                Cli::from_arg_matches(&matches).map_err(|error| usage_error(error.to_string()))?;
+            protect_root_command_typos(&cli, arguments.contains(&"--"))?;
+            if cli.command.is_some() {
+                reject_run_options(&cli.session)?;
+            }
+            if !cli.session.persistence.new_session || cli.session.shell_session.is_none() {
+                return Err(usage_error("session rotation requires an integrated shell"));
+            }
+            let has_prompt = cli.session.prompt.is_some();
+            if !has_prompt
+                && (cli.session.max_steps.is_some()
+                    || cli.session.agent.is_some()
+                    || cli.session.instructions.is_some()
+                    || cli.session.jsonl
+                    || cli.session.persistence.local
+                    || cli.session.persistence.attach.is_some())
+            {
+                return Err(usage_error("turn options with --new require a prompt"));
+            }
+            let _guard = shell_turn_lock(&cli.session, &cli.shared)?;
+            let database = super::inspect::database_path(cli.shared.session_store)?;
+            let workspace = super::inspect::canonical_workspace(cli.shared.workspace.as_deref())?;
+            run_shell_control(
+                "__shell-bind",
+                &[
+                    database.into_os_string(),
+                    workspace.into_os_string(),
+                    std::ffi::OsString::new(),
+                ],
+            )?;
+            println!("ansi_new_prompt={}", u8::from(has_prompt));
+        }
         ("__shell-bind", [database, workspace, selected]) => {
             let database = Path::new(database);
             let mut workspace = std::fs::canonicalize(workspace)?;
@@ -466,9 +530,13 @@ fn run_shell_control(command: &str, arguments: &[std::ffi::OsString]) -> Result<
             };
             let record = ShellCommandRecord {
                 cursor: 0,
+                object_id: None,
                 id: (*id).to_owned(),
                 actor: "human".to_owned(),
                 session: (*session).to_owned(),
+                run_id: None,
+                tool_call_id: None,
+                output_object_id: None,
                 command,
                 cwd: PathBuf::from(cwd),
                 started_ms: started
@@ -527,65 +595,55 @@ eval "$_ansi_binding"
 unset _ansi_binding
 typeset -g _ANSI_EXE=@EXECUTABLE@ _ANSI_DATABASE=@DATABASE@ _ANSI_OWNER=$$
 typeset -gx ANSI_SESSION=$_ANSI_SESSION
-typeset -gi _ANSI_CURSOR=0 _ANSI_SEQUENCE=0 _ANSI_ACTIVE=0 _ANSI_WARNED=0 _ANSI_STARTED=0
+typeset -gi _ANSI_CURSOR=0 _ANSI_SEQUENCE=0 _ANSI_ACTIVE=0 _ANSI_WARNED=0 _ANSI_STARTED=0 _ANSI_IMPORT_NEEDED=0
 typeset -g _ANSI_COMMAND='' _ANSI_CWD='' _ANSI_ID='' _ANSI_COMMAND_SESSION=''
+typeset -g _ANSI_IMPORT_NOTICE="$_ANSI_DATABASE.shell-$_ANSI_BINDING.history"
 typeset -gA _ANSI_IMPORTED=()
-typeset -ga _ANSI_PENDING=()
 zmodload zsh/datetime
+zmodload -F zsh/files b:zf_rm
 autoload -Uz add-zsh-hook
 
 ansi() {
-  _ansi_flush_commands
-  command "$_ANSI_EXE" --shell-session "$_ANSI_SESSION" --shell-workspace "$_ANSI_WORKSPACE" --session-store "$_ANSI_DATABASE" "$@"
-}
-
-clear() {
-  command clear "$@" || return $?
-  _ansi_new_session
+  local -a ansi_arguments=( "$@" )
+  local ansi_argument
+  local -i ansi_new=0 ansi_new_prompt=0 ansi_help=0 ansi_index=0 ansi_status=0
+  for ansi_argument in "$@"; do
+    (( ++ansi_index ))
+    case $ansi_argument in
+      --) break ;;
+      --new) ansi_new=$ansi_index ;;
+      --help|-h|--version|-V) ansi_help=1 ;;
+    esac
+  done
+  if (( ansi_new && ! ansi_help )); then
+    _ansi_new_session "$@" || return $?
+    ansi_arguments[$ansi_new]=()
+    (( ansi_new_prompt )) || return 0
+  fi
+  command "$_ANSI_EXE" --shell-session "$_ANSI_SESSION" --shell-workspace "$_ANSI_WORKSPACE" --session-store "$_ANSI_DATABASE" --shell-history-notice "$_ANSI_IMPORT_NOTICE" "${ansi_arguments[@]}" || ansi_status=$?
+  [[ -f $_ANSI_IMPORT_NOTICE ]] && _ANSI_IMPORT_NEEDED=1
+  return $ansi_status
 }
 
 _ansi_new_session() {
-  _ansi_flush_commands
-  if (( ${#_ANSI_PENDING} )); then
-    builtin print -ru2 -- 'ansi: session unchanged because command capture is pending'
-    return 1
+  if (( ZSH_SUBSHELL )); then
+    builtin print -ru2 -- 'ansi: --new must run in the owning shell, outside a pipeline or subshell'
+    return 2
   fi
-  _ansi_import_history || {
-    builtin print -ru2 -- 'ansi: session unchanged because history import is incomplete'
-    return 1
-  }
+  if (( _ANSI_IMPORT_NEEDED )) || [[ -f $_ANSI_IMPORT_NOTICE ]]; then
+    _ansi_import_history || return $?
+  fi
   local ansi_binding
-  ansi_binding=$(command "$_ANSI_EXE" __shell-bind "$_ANSI_DATABASE" "$PWD" '') || return $?
+  ansi_binding=$(command "$_ANSI_EXE" __shell-new --shell-session "$_ANSI_SESSION" --shell-workspace "$_ANSI_WORKSPACE" --session-store "$_ANSI_DATABASE" "$@") || return $?
   eval "$ansi_binding"
   ANSI_SESSION=$_ANSI_SESSION
-  _ANSI_CURSOR=0 _ANSI_SEQUENCE=0 _ANSI_WARNED=0
+  _ANSI_IMPORT_NOTICE="$_ANSI_DATABASE.shell-$_ANSI_BINDING.history"
+  _ANSI_CURSOR=0 _ANSI_SEQUENCE=0 _ANSI_WARNED=0 _ANSI_IMPORT_NEEDED=0
   _ANSI_IMPORTED=()
-}
-
-_ansi_clear_screen() {
-  zle _ansi_original_clear_screen || return $?
-  _ansi_new_session || {
-    zle -M 'ansi: could not start a fresh session; the current session is unchanged'
-    return 1
-  }
-  zle .reset-prompt
 }
 
 _ansi_record() {
   builtin print -rn -- "$1" | command "$_ANSI_EXE" __shell-record "$_ANSI_DATABASE" "$7" "$4" "$2" "$3" "$5" "$6" 2>/dev/null
-}
-
-_ansi_flush_commands() {
-  while (( ${#_ANSI_PENDING} >= 7 )); do
-    _ansi_record "${(@)_ANSI_PENDING[1,7]}" || {
-      (( _ANSI_WARNED )) || builtin print -ru2 -- 'ansi: command capture is unavailable; retrying at the next prompt'
-      _ANSI_WARNED=1
-      return 0
-    }
-    _ANSI_PENDING[1,7]=()
-    _ANSI_WARNED=0
-  done
-  return 0
 }
 
 _ansi_preexec() {
@@ -603,10 +661,6 @@ _ansi_preexec() {
   _ANSI_ID="$_ANSI_BINDING:$_ANSI_SEQUENCE"
   _ANSI_COMMAND_SESSION=$_ANSI_SESSION
   _ANSI_ACTIVE=1
-  _ansi_record "$_ANSI_COMMAND" "$_ANSI_CWD" "$_ANSI_STARTED" "$_ANSI_ID" - - "$_ANSI_COMMAND_SESSION" || {
-    (( _ANSI_WARNED )) || builtin print -ru2 -- 'ansi: command capture is unavailable; ordinary shell commands still run'
-    _ANSI_WARNED=1
-  }
   return 0
 }
 
@@ -624,33 +678,39 @@ _ansi_import_history() {
     }
     _ANSI_CURSOR=$cursor
   done < <(command "$_ANSI_EXE" __shell-history "$_ANSI_DATABASE" "$_ANSI_SESSION" "$_ANSI_CURSOR" 2>/dev/null)
-  if (( ! complete && ! _ANSI_WARNED )); then
-    builtin print -ru2 -- 'ansi: history import is unavailable; retrying at the next prompt'
-    _ANSI_WARNED=1
+  if (( complete )); then
+    builtin zf_rm -f -- "$_ANSI_IMPORT_NOTICE" || return 1
+    _ANSI_IMPORT_NEEDED=0
+    return 0
   fi
-  (( complete ))
+  builtin print -ru2 -- 'ansi: history import is incomplete; retrying at the next prompt'
+  _ANSI_IMPORT_NEEDED=1
+  return 1
 }
 
 _ansi_precmd() {
   local ansi_status=$?
   local -i ansi_finished=$(( EPOCHREALTIME * 1000 ))
   if (( _ANSI_ACTIVE )); then
-    if (( ${#_ANSI_PENDING} >= 224 )); then
-      builtin print -ru2 -- 'ansi: capture retry buffer is full; dropping the oldest unrecorded command'
-      _ANSI_PENDING[1,7]=()
-    fi
-    _ANSI_PENDING+=( "$_ANSI_COMMAND" "$_ANSI_CWD" "$_ANSI_STARTED" "$_ANSI_ID" "$ansi_status" "$ansi_finished" "$_ANSI_COMMAND_SESSION" )
     _ANSI_ACTIVE=0
+    if _ansi_record "$_ANSI_COMMAND" "$_ANSI_CWD" "$_ANSI_STARTED" "$_ANSI_ID" "$ansi_status" "$ansi_finished" "$_ANSI_COMMAND_SESSION"; then
+      _ANSI_WARNED=0
+    else
+      (( _ANSI_WARNED )) || builtin print -ru2 -- 'ansi: command capture is unavailable; the command was not recorded'
+      _ANSI_WARNED=1
+    fi
   fi
-  _ansi_flush_commands
-  _ansi_import_history
+  if (( _ANSI_IMPORT_NEEDED )) || [[ -f $_ANSI_IMPORT_NOTICE ]]; then
+    _ansi_import_history
+  fi
   return 0
+}
+
+_ansi_exit() {
+  (( ZSH_SUBSHELL )) || builtin zf_rm -f -- "$_ANSI_IMPORT_NOTICE"
 }
 
 add-zsh-hook preexec _ansi_preexec
 add-zsh-hook precmd _ansi_precmd
-if [[ $(zle -l -L clear-screen) != 'zle -N clear-screen _ansi_clear_screen' ]]; then
-  zle -A clear-screen _ansi_original_clear_screen
-fi
-zle -N clear-screen _ansi_clear_screen
+add-zsh-hook zshexit _ansi_exit
 "#;

@@ -264,7 +264,8 @@ impl Backend {
     pub fn append(&self, event: Event) -> Result<(), BackendError> {
         match self {
             Self::Local(runtime) => {
-                runtime.mutate(move |dispatch| dispatch.append_trusted_event(event))??;
+                runtime
+                    .mutate(move |dispatch| crate::host::append_session_event(dispatch, event))??;
                 Ok(())
             }
             Self::Remote {

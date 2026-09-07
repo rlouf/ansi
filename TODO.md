@@ -20,6 +20,10 @@ behavior only when it is implemented and verified.
 - [x] Map the smallest interfaces for shell binding, invocation context,
   submitted/completed command records, and history cursors.
   Reuse the existing CLI, host backend, journal, executor, and renderer.
+- [x] Define a shared CAS command-record contract for human and agent execution
+  using the existing object store and journal. Human capture writes one completed
+  record with start/end metadata; agent lifecycle records remain separate and
+  immutable, linked by execution ID and referenced by journal events.
 - [x] Distinguish continuing session identity from each request's job/turn
   identity using the existing run lifecycle. Do not introduce the v1 job table
   or child-session machinery to represent foreground work.
@@ -71,13 +75,16 @@ behavior only when it is implemented and verified.
   A one-shot client's exit must not discard its bound conversation.
 - [x] Send the actual invocation cwd to execution on every request, separately
   from the stable project root; test it by changing directory between turns.
-- [x] Start a fresh conversation on successful `clear` and Ctrl-L, preserving
-  previous sessions, native history, and the editing buffer. Keep active command
-  records attached to their starting session through compound lines. Preserve
-  the old binding and retry state when capture, import, or rebinding fails.
+- [x] Rotate explicitly with `ansi --new`, optionally followed by a prompt.
+  Keep `clear`, Ctrl-L, and all ZLE widgets untouched. Preserve previous sessions,
+  native history, and an active compound line's starting session. Validate reset
+  arguments first and preserve the old binding when import or rebinding fails.
 
 ## 3. Give the agent Bash-only actions
 
+- [x] Persist agent command records through the same CAS contract as human
+  commands, retaining actual job/call identity and available output references.
+  Preserve the distinction between unexecuted calls and executed actions.
 - [x] Supply each agent executor's own session identity as invocation
   lineage, retaining the existing execution-environment behavior otherwise.
   Test lineage propagation without introducing an environment allowlist.
@@ -137,18 +144,31 @@ behavior only when it is implemented and verified.
 
 ## 5. Record human commands and preserve prompt roles
 
+- [x] Persist one completed human CAS record from `precmd`, with both timestamps
+  and a journal reference, even when no agent prompt follows. Remove the capture
+  retry buffer; failed writes warn and drop the record. An exit before `precmd`
+  leaves no record. Successful events must reference durable objects.
+- [x] Test capture without any model invocation, exact source/cwd/timing/status,
+  zero capture calls in `preexec`, one in `precmd`, and no calls on idle prompts.
+  Cover write failure and recovery on the next command. Retain lower-level CAS
+  lifecycle, execution identity, idempotence, and missing-object checks.
+- [x] Build bounded prompt observations from the retained command records and
+  preserve their CAS references. Test dereferencing original executions omitted
+  from a prompt, correct human user-turn provenance, and real agent call IDs.
+  Automatic human terminal-output capture remains out of scope.
 - [x] Write hook tests for success/failure, empty submissions, editing Ctrl-C,
   redraws, multiline commands, pipelines, and ordinary background launches.
-- [x] In `preexec`, record the submitted source, cwd, start time, actor, and
-  submission ID without triggering a model. In `precmd`, complete only an
-  active submission, capturing status before doing integration work.
+- [x] In `preexec`, keep submitted source, cwd, start time, actor, and submission
+  ID in memory. In `precmd`, capture status first and persist only an active
+  submission, clearing the active marker without queueing a retry.
 - [x] Preserve shell status and existing hooks. Keep capture additive, bounded,
   and quiet; an unavailable runtime must not make ordinary commands unusable
   or silently turn capture failures into user-command failures.
 - [x] Record submitted-line outcomes honestly: do not invent per-stage exit
   codes or treat a background launch status as eventual job completion.
-- [x] Make completed observations available before the next agent submission,
-  with stable identities preventing duplicate ingestion.
+- [x] Make completed observations available before the next separately submitted
+  agent request, with stable identities preventing duplicate ingestion. Keep
+  the submitted line as the capture unit, including compound lines.
 - [x] Put human command observations above the instruction in the user turn,
   structurally delimited with actor, command, cwd, status, and any available
   output. Escape content as data; never fabricate tool calls/results for it.
@@ -163,10 +183,16 @@ behavior only when it is implemented and verified.
 
 ## 6. Import agent executions into native zsh history
 
+- [x] Resolve CAS-backed command records for history inspection and native
+  import. Verify exact executed source and existing execution-ID deduplication
+  survive the storage change, including repeated source and capture retries.
 - [x] Write isolated terminal tests showing an executed command becomes
   reachable through native up-arrow and Ctrl-R at the next human prompt.
 - [x] Import from the parent shell with `builtin print -rS -- "$command"`.
   Never execute imported text or fake another run by replaying execution hooks.
+- [x] Import only after an ANSI turn, using one flag and a per-binding notice for
+  pipeline subshells. Skip ordinary prompts, inspection, help, and initialization.
+  Cover successful/failed turns, piped output, and incomplete-import retry.
 - [x] Import actual executions, including unsuccessful commands
   and multiline/heredoc source. Preserve exact source without provenance
   suffixes; keep attribution and cwd in the journal.
@@ -178,9 +204,8 @@ behavior only when it is implemented and verified.
 - [x] Test repeated hooks, partial import failure, reconnect, re-sourcing, and
   stale cursors without lost eligible records or duplicate import.
 - [x] Leave native history persistence/pruning to the user's zsh settings.
-  Preserve existing widgets and keybindings, with the explicitly requested
-  `clear-screen` wrapper delegating to the existing widget. Add no Atuin-specific
-  code, exporters, or other history-product adapters.
+  Preserve existing widgets and keybindings without wrapping `clear-screen`.
+  Add no Atuin-specific code, exporters, or other history-product adapters.
 
 ## 7. Install from source with shell integration
 
@@ -210,6 +235,9 @@ behavior only when it is implemented and verified.
 
 ## 8. Finish documentation and acceptance
 
+- [x] Document and verify the capture-to-CAS path, journal lifecycle references,
+  shared human/agent record contract, and prompt references. Add validation
+  evidence for this storage change; earlier checks do not establish it works.
 - [x] Update CLI help, README, and architecture documentation for the delivered
   behavior. Document setup, explicit binding, invocation lineage, pipes,
   inspection, and cancellation. State that explicit spawn-environment control,
@@ -238,6 +266,23 @@ behavior only when it is implemented and verified.
 
 ### Validation evidence
 
+Shell hook simplification and explicit rotation validation:
+
+- All 566 workspace/all-target tests passed across 37 suites, including all
+  47 CLI tests, with isolated home, configuration, and state directories.
+- The new capture regression first failed against eager `preexec` recording,
+  then passed with zero capture calls in `preexec`, one at completion, and no
+  ordinary-prompt history polling. Failed writes are dropped without retry.
+- Direct requests, input/output pipelines, and a turn that exhausts its step
+  budget import executed commands once. Inspection and help skip import;
+  incomplete imports retain their cursor and recover without duplicate recall.
+- A controlling-PTY test verifies Ctrl-L preserves the binding, original
+  `clear-screen` widget, keybinding, and editing buffer. Other tests verify
+  conversation continuity across `clear`, explicit reset with/without a prompt,
+  compound-line attribution, retained history, and validation before rebinding.
+- Formatting and workspace/all-target/all-feature Clippy passed through
+  `uvx pre-commit run --all-files`.
+
 Plain-response simplification validation:
 
 - The complete workspace/all-target suite passed: 563 tests across 37 suites,
@@ -252,6 +297,24 @@ Plain-response simplification validation:
   `uvx pre-commit run --all-files`. The commit was also tested independently
   of the pending CAS work: library, CLI, and interactive-host tests passed.
 
+
+CAS capture validation:
+
+- All 21 focused shell tests passed, including capture before any model call,
+  local and IPC persistence, immutable lifecycle states, execution-ID retry
+  behavior, object/journal write failures, and missing-object errors.
+- Human prompt observations retain CAS references; records omitted by the
+  context budget remain readable with `ansi history --object`. Agent output
+  references resolve, retain real call/run identity, and mark truncation at
+  12,000 characters per stream. Native import and cancellation/recovery checks
+  passed with the storage change.
+- The complete workspace/all-target suite passed: 564 tests across 37 suites,
+  using temporary home,
+  configuration, and state directories. The ordinary-home focused run encountered
+  the already-known incompatible installed plugin manifest; personal configuration
+  was left unchanged.
+- The new host append API's documentation example passed. `uvx pre-commit run
+  --all-files` passed formatting and workspace/all-target/all-feature Clippy.
 
 Earlier v0 validation:
 
@@ -282,6 +345,10 @@ V0 uses ordinary final response text and runtime-based client statuses. It does
 not require model-authored objective outcomes, artifact lists, or verification
 references; those remain a later extension.
 
+V0 includes immutable human and agent command records in the CAS at capture
+time, referenced by the journal and subsequent prompt observations. This adds
+no automatic human terminal-output capture or new storage service.
+
 V1 owns the job-control demo: `&`, `Stopped (tty input)`, `fg`, completion, and
 shared history. Background children, supervision, worktrees, and running-job
 attachment are outside this v0 implementation.
@@ -290,8 +357,8 @@ V2 owns recognizing bare agent prompts, rewriting
 them into canonical invocations, and showing the live cyan instruction tint.
 Its executable history stores the canonical source that ran and retains the
 original bare wording as provenance; replay after command-resolution changes
-must still invoke ANSI. V0 does not add bare-prompt rewriting. Its sole ZLE
-customization is the explicitly requested `clear-screen` session reset.
+must still invoke ANSI. V0 does not customize ZLE or add bare-prompt rewriting.
+Session rotation is explicit through `ansi --new`.
 
 V3 owns explicit spawn-environment control, redaction before persistence, and
 `ansi forget`, including session retirement, derived-content cleanup, and

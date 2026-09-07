@@ -70,11 +70,20 @@ pub(super) struct CliSessionArgs {
     pub(super) shell_session: Option<String>,
     #[arg(long, hide = true, requires = "shell_session")]
     pub(super) shell_workspace: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "shell_session")]
+    pub(super) shell_history_notice: Option<PathBuf>,
 }
 
 /// Which session the run opens.
 #[derive(Debug, Args)]
 pub(super) struct PersistenceArgs {
+    #[arg(
+        long = "new",
+        conflicts_with_all = ["resume", "continue_session", "choose", "ephemeral", "name"],
+        help_heading = "Sessions",
+        help = "Start a fresh conversation in the integrated zsh; optionally provide a prompt"
+    )]
+    pub(super) new_session: bool,
     #[arg(
         long,
         value_name = "SESSION",
@@ -174,6 +183,7 @@ enum RuntimeChoice {
 
 pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError> {
     let shell_bound = args.shell_session.is_some();
+    let shell_history_notice = args.shell_history_notice.clone();
     let cancelled = Arc::new(AtomicBool::new(false));
     let received = Arc::new(AtomicUsize::new(0));
     let input_signal =
@@ -215,7 +225,12 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
         CliOutput::new(session.next_turn(), jsonl, hint)
     };
     let exit_code = match prompt {
-        Some(prompt) => run_one_shot(&mut backend, &mut session, &mut output, prompt, shell_bound)?,
+        Some(prompt) => {
+            if let Some(notice) = shell_history_notice {
+                std::fs::File::create(notice)?;
+            }
+            run_one_shot(&mut backend, &mut session, &mut output, prompt, shell_bound)?
+        }
         None => {
             run_interactive(&mut backend, &mut session, &mut output)?;
             0
@@ -242,6 +257,7 @@ fn resolve_launch(
         jsonl,
         shell_session,
         shell_workspace,
+        shell_history_notice: _shell_history_notice,
     } = args;
     if persistence.ephemeral && shared.session_store.is_some() {
         return Err(usage_error("--ephemeral conflicts with --session-store"));

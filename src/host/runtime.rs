@@ -1494,9 +1494,12 @@ fn ingest_and_route(
     draft: DraftEvent,
 ) -> Result<IngressResult, RuntimeError> {
     let event = Event::from_draft(&next_event_id("evt"), current_time_ms()?, draft);
-    let outcome = dispatch
-        .ingest_event(event)
-        .map_err(|error| RuntimeError::new(error.to_string()))?;
+    let outcome = if event.event_type == timeline::SHELL_COMMAND_EVENT {
+        crate::host::append_session_event(dispatch, event)
+    } else {
+        dispatch.ingest_event(event)
+    }
+    .map_err(|error| RuntimeError::new(error.to_string()))?;
     let _routed = route_unrouted(dispatch, routes)?;
     let route_count = dispatch
         .list_queue_items()
@@ -1518,9 +1521,8 @@ fn record_agent_draft(
 ) -> Result<String, String> {
     let timestamp_ms = current_time_ms().map_err(|error| error.to_string())?;
     let event = Event::from_draft(event_id, timestamp_ms, draft);
-    let outcome = dispatch
-        .append_trusted_event(event)
-        .map_err(|error| error.to_string())?;
+    let outcome =
+        crate::host::append_session_event(dispatch, event).map_err(|error| error.to_string())?;
     Ok(outcome.event.id)
 }
 
@@ -2503,12 +2505,16 @@ impl ansi_agent::CommandRunner for PluginShellRunner {
         }
         let mut record = crate::host::ShellCommandRecord {
             cursor: 0,
+            object_id: None,
             id: context
                 .event_id
                 .clone()
                 .unwrap_or_else(|| format!("shell-{}", Uuid::new_v4())),
             actor: "agent".to_owned(),
             session: self.session.clone(),
+            run_id: Some(self.run.clone()),
+            tool_call_id: context.event_id.clone(),
+            output_object_id: None,
             command: command.to_owned(),
             cwd: base_directory.to_path_buf(),
             started_ms: Utc::now().timestamp_millis(),
@@ -2517,12 +2523,12 @@ impl ansi_agent::CommandRunner for PluginShellRunner {
             outcome: "pending".to_owned(),
             executed: false,
         };
-        record_shell_command(self.sink.as_ref(), &self.run, &record)?;
+        record_shell_command(self.sink.as_ref(), &self.run, &record, None)?;
         let mut started = || {
             record.executed = true;
             record.started_ms = Utc::now().timestamp_millis();
             record.outcome = "running".to_owned();
-            record_shell_command(self.sink.as_ref(), &self.run, &record)
+            record_shell_command(self.sink.as_ref(), &self.run, &record, None)
         };
         let output = self.system.run_shell_observed(
             command,
@@ -2557,7 +2563,7 @@ impl ansi_agent::CommandRunner for PluginShellRunner {
                 .to_owned();
             }
         }
-        record_shell_command(self.sink.as_ref(), &self.run, &record)?;
+        record_shell_command(self.sink.as_ref(), &self.run, &record, output.as_ref().ok())?;
         output
     }
 }
@@ -2566,11 +2572,32 @@ fn record_shell_command(
     sink: Option<&AgentEventSink>,
     run: &str,
     record: &crate::host::ShellCommandRecord,
+    output: Option<&ansi_agent::CommandOutput>,
 ) -> std::io::Result<()> {
     let Some(sink) = sink else {
         return Ok(());
     };
-    let event = crate::host::shell_command_event(&record.session, record);
+    let mut event = crate::host::shell_command_event(&record.session, record);
+    if let Some(output) = output {
+        let mut evidence = Map::new();
+        for (name, content) in [("stdout", &output.stdout), ("stderr", &output.stderr)] {
+            let mut characters = content.chars();
+            let mut text = String::new();
+            for character in characters.by_ref().take(12_000) {
+                text.push(character);
+            }
+            evidence.insert(name.to_owned(), Value::String(text));
+            evidence.insert(
+                format!("{name}_truncated"),
+                Value::Bool(characters.next().is_some()),
+            );
+        }
+        evidence.insert("duration_ms".to_owned(), Value::from(output.duration_ms));
+        evidence.insert("timed_out".to_owned(), Value::Bool(output.timed_out));
+        event
+            .payload
+            .insert("output".to_owned(), Value::Object(evidence));
+    }
     let draft = DraftEvent {
         event_type: event.event_type,
         source: event.source,

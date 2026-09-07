@@ -84,11 +84,30 @@ impl<'a> Projection<'a> {
             if event.event_type != SHELL_COMMAND_EVENT {
                 continue;
             }
-            let Ok(mut record) =
-                serde_json::from_value::<ShellCommandRecord>(Value::Object(event.payload))
-            else {
-                continue;
+            let invalid = |field| DispatchError::CorruptJournal {
+                cursor: event.cursor,
+                field,
             };
+            let address = event
+                .payload
+                .get("object_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("shell_command.object_id"))?;
+            let object = self
+                .dispatch
+                .trace_object(address)?
+                .ok_or_else(|| invalid("shell_command.object_id"))?;
+            if object.kind != "shell_command" || object.schema != "ansi.shell_command.v1" {
+                return Err(invalid("shell_command.schema"));
+            }
+            let mut record: ShellCommandRecord = serde_json::from_value(Value::Object(object.data))
+                .map_err(|_error| invalid("shell_command.data"))?;
+            if record.session != session
+                || event.payload.get("id").and_then(Value::as_str) != Some(record.id.as_str())
+            {
+                return Err(invalid("shell_command.identity"));
+            }
+            record.object_id = Some(address.to_owned());
             record.cursor = event.cursor.unwrap_or(0);
             records.insert(record.id.clone(), record);
         }

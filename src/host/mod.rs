@@ -41,8 +41,8 @@ pub use backend::{Backend, BackendError, ProgressSource, SubmittedTurn, TurnProg
 pub use codex_auth::{CodexAuthError, CredentialStore, codex_credentials};
 pub use interactive::{
     INTERACTIVE_AGENT, InteractiveAgent, InteractiveConfig, InteractiveHost, ShellCommandRecord,
-    instructions_with_skills, session_name_event, shell_binding_event, shell_command_event,
-    validate_session_name,
+    append_session_event, instructions_with_skills, session_name_event, shell_binding_event,
+    shell_command_event, validate_session_name,
 };
 pub use mcp::{McpClient, McpError};
 pub use process_executor::{ProcessExecutor, ProcessExecutorConfig, ProcessLaunch};

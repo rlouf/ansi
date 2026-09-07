@@ -19,10 +19,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::host::plugins::{BrokerConfig, McpBackend, NoTokens, PluginBroker, PluginJournal};
 use ansi_agent::{Observation, PromptEnvironment, PromptInput, ToolProfile, build_prompt};
-use ansi_dispatch::{Attempt, AttemptStatus, QueueItem, QueueItemId, QueueItemStatus, SessionId};
-use ansi_journal::{DraftEvent, Event};
+use ansi_dispatch::{
+    Attempt, AttemptStatus, Dispatch, DispatchError, QueueItem, QueueItemId, QueueItemStatus,
+    SessionId,
+};
+use ansi_journal::{AppendOutcome, DraftEvent, Event};
 use ansi_manifest::{AgentSpec, parse_agent, parse_skill};
-use ansi_substrate::{Domain, derive};
+use ansi_substrate::{Domain, Object, derive};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -58,13 +61,26 @@ static SESSION_NONCE: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ShellCommandRecord {
     /// Orders the latest retained state for incremental history import.
+    #[serde(default)]
     pub cursor: u64,
+    /// Addresses the immutable lifecycle state independently of prompt retention.
+    #[serde(default)]
+    pub object_id: Option<String>,
     /// Identifies one execution across lifecycle updates.
     pub id: String,
     /// Attributes the command to the human or agent.
     pub actor: String,
     /// Identifies the owning conversation.
     pub session: String,
+    /// Preserves the agent execution's owning run when one exists.
+    #[serde(default)]
+    pub run_id: Option<String>,
+    /// Links agent execution to the actual tool call, never a synthetic human call.
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    /// Addresses captured output without embedding it in every history observation.
+    #[serde(default)]
+    pub output_object_id: Option<String>,
     /// Preserves the source actually submitted for execution.
     pub command: String,
     /// Preserves the execution directory independently of the project root.
@@ -124,6 +140,119 @@ pub fn shell_command_event(session: &str, record: &ShellCommandRecord) -> Event 
             turn_id: None,
         },
     )
+}
+
+/// Makes command capture durable before any prompt chooses to include it.
+///
+/// Command events reference immutable CAS records; other session facts retain
+/// their existing journal representation. Objects are committed before events,
+/// so a failed journal append can leave an unreferenced object, never a dangling
+/// reference. Retries preserve the caller's event and execution identities.
+///
+/// # Examples
+///
+/// ```
+/// let mut dispatch = ansi_dispatch::Dispatch::open_in_memory()?;
+/// let event = ansi::host::shell_binding_event("session", std::path::Path::new("."), 1);
+/// ansi::host::append_session_event(&mut dispatch, event)?;
+/// # Ok::<(), ansi_dispatch::DispatchError>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns [`DispatchError`] for malformed command records, unavailable output
+/// references, or failed object or journal persistence.
+pub fn append_session_event(
+    dispatch: &mut Dispatch,
+    mut event: Event,
+) -> Result<AppendOutcome, DispatchError> {
+    if event.event_type != timeline::SHELL_COMMAND_EVENT {
+        return dispatch.append_trusted_event(event);
+    }
+    let invalid = |field| DispatchError::InvalidLifecycleEvent {
+        event_id: event.id.clone(),
+        field,
+    };
+    let mut record: ShellCommandRecord =
+        serde_json::from_value(Value::Object(event.payload.clone()))
+            .map_err(|_error| invalid("command_record"))?;
+    if record.id.is_empty() || record.outcome.is_empty() {
+        return Err(invalid("execution_identity"));
+    }
+    if event.session_id.as_deref() != Some(record.session.as_str()) {
+        return Err(invalid("session_id"));
+    }
+    if let Some(run_id) = &event.run_id {
+        record.run_id = Some(run_id.clone());
+    }
+    if record.actor == "agent" && record.tool_call_id.is_none() {
+        record.tool_call_id = event.caused_by.clone();
+    }
+    let mut objects = Vec::new();
+    if let Some(output) = event.payload.get("output") {
+        let output = Object {
+            kind: "shell_output".to_owned(),
+            schema: "ansi.shell_output.v1".to_owned(),
+            data: output
+                .as_object()
+                .cloned()
+                .ok_or_else(|| invalid("output"))?,
+            links: Vec::new(),
+        };
+        let address = output
+            .content_address()
+            .map_err(|_error| invalid("output"))?
+            .to_string();
+        record.output_object_id = Some(address.clone());
+        objects.push((address, output));
+    } else if let Some(address) = &record.output_object_id {
+        let output = dispatch
+            .trace_object(address)?
+            .ok_or_else(|| invalid("output_object_id"))?;
+        if output.schema != "ansi.shell_output.v1" || output.kind != "shell_output" {
+            return Err(invalid("output_object_id"));
+        }
+    }
+    record.cursor = 0;
+    record.object_id = None;
+    let mut data = serde_json::to_value(&record)
+        .map_err(|_error| invalid("command_record"))?
+        .as_object()
+        .cloned()
+        .ok_or_else(|| invalid("command_record"))?;
+    data.remove("cursor");
+    data.remove("object_id");
+    let mut links = Vec::new();
+    if let Some(address) = &record.output_object_id {
+        links.push(address.clone());
+    }
+    let object = Object {
+        kind: "shell_command".to_owned(),
+        schema: "ansi.shell_command.v1".to_owned(),
+        data,
+        links,
+    };
+    let address = object
+        .content_address()
+        .map_err(|_error| invalid("command_record"))?
+        .to_string();
+    objects.push((address.clone(), object));
+    let mut references = Vec::new();
+    for (address, object) in &objects {
+        references.push((address.as_str(), object));
+    }
+    dispatch.persist_trace(&references, &[])?;
+    event.payload = json!({
+        "id": record.id,
+        "actor": record.actor,
+        "session": record.session,
+        "outcome": record.outcome,
+        "object_id": address,
+    })
+    .as_object()
+    .cloned()
+    .ok_or_else(|| invalid("command_record"))?;
+    dispatch.append_trusted_event(event)
 }
 
 /// Selects which agent an interactive session runs as.

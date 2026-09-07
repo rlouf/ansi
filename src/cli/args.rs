@@ -104,6 +104,8 @@ pub(super) struct InitArgs {
 
 #[derive(Debug, Args)]
 pub(super) struct HistoryArgs {
+    #[arg(long, value_name = "OBJECT_ID", conflicts_with_all = ["session", "after"], help = "Read an immutable command or output record by its CAS address")]
+    pub(super) object: Option<String>,
     #[arg(
         long,
         value_name = "SESSION",
