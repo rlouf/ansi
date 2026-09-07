@@ -18,6 +18,9 @@ pub(crate) const FORK_EVENT: &str = "ansi.session.forked";
 pub(crate) const SHELL_EVENT: &str = "ansi.shell.captured";
 /// The fact that names a session, or clears its name with a null payload.
 pub(crate) const NAME_EVENT: &str = "ansi.session.named";
+pub(crate) const SHELL_BINDING_EVENT: &str = "ansi.shell.bound";
+pub(crate) const SHELL_COMMAND_EVENT: &str = "ansi.shell.command";
+pub(crate) const SHELL_CONTEXT_EVENT: &str = "ansi.shell.context";
 const AGENT_EVENT_PREFIX: &str = "zeta.";
 const ANSI_EVENT_PREFIX: &str = "ansi.";
 const RUNTIME_EVENT_PREFIX: &str = "runtime.";

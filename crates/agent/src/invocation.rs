@@ -41,6 +41,17 @@ pub struct PromptEnvironment {
     pub calendar_date: String,
 }
 
+/// Keeps runtime orchestration out of command-only action surfaces.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeControls {
+    /// Exposes the runtime's authored event operations.
+    #[default]
+    Enabled,
+    /// Exposes only the invocation's explicitly granted capabilities.
+    Disabled,
+}
+
 /// Contains every resolved value needed to execute one invocation.
 ///
 /// The value is portable and carries no provider client, store, process, or
@@ -61,6 +72,8 @@ pub struct AgentInvocation {
     pub allowed_capabilities: Vec<CapabilityId>,
     /// Selects the resolved model presentation of those capabilities.
     pub tool_profile: ToolProfile,
+    /// Selects whether the runtime adds its orchestration tools.
+    pub runtime_controls: RuntimeControls,
     /// Bounds model requests while allowing a final pending tool batch.
     pub max_model_calls: usize,
     /// Selects the resolved provider model name.
@@ -118,6 +131,7 @@ impl Default for AgentInvocation {
             system_prompt: None,
             allowed_capabilities: Vec::new(),
             tool_profile: ToolProfile::Native,
+            runtime_controls: RuntimeControls::Enabled,
             max_model_calls: default_max_model_calls(),
             model_name: None,
             model_url: None,

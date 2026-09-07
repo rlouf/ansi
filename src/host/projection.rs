@@ -15,7 +15,8 @@ use ansi_journal::{Event, EventFilter};
 use ansi_substrate::Object;
 use serde_json::{Map, Value};
 
-use crate::host::timeline::NAME_EVENT;
+use crate::host::ShellCommandRecord;
+use crate::host::timeline::{NAME_EVENT, SHELL_BINDING_EVENT, SHELL_COMMAND_EVENT};
 use crate::interpreter::{
     ActionSummary, CommandFinished, CommandOutputInspection, CommandTermination, InterpreterEvent,
     RecordedOutput, RequestInspection, TurnInspection, TurnSummary, compact_command_result,
@@ -42,6 +43,61 @@ impl<'a> Projection<'a> {
     #[must_use]
     pub fn new(dispatch: &'a Dispatch) -> Self {
         Self { dispatch }
+    }
+
+    /// Resolves initialized shells before any model turn has been submitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when the journal cannot be read.
+    pub fn shell_bindings(&self) -> Result<BTreeMap<String, PathBuf>, DispatchError> {
+        let mut bindings = BTreeMap::new();
+        for event in self.dispatch.list_events(&EventFilter::default())? {
+            if event.event_type != SHELL_BINDING_EVENT {
+                continue;
+            }
+            let Some(session) = event.session_id else {
+                continue;
+            };
+            let Some(workspace) = event.payload.get("workspace").and_then(Value::as_str) else {
+                continue;
+            };
+            bindings.insert(session, PathBuf::from(workspace));
+        }
+        Ok(bindings)
+    }
+
+    /// Returns each execution's latest state after an import cursor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when the journal cannot be read.
+    pub fn shell_commands(
+        &self,
+        session: &str,
+        after: u64,
+    ) -> Result<Vec<ShellCommandRecord>, DispatchError> {
+        let mut records = BTreeMap::new();
+        for event in self.session_events(session)? {
+            if event.event_type != SHELL_COMMAND_EVENT {
+                continue;
+            }
+            let Ok(mut record) =
+                serde_json::from_value::<ShellCommandRecord>(Value::Object(event.payload))
+            else {
+                continue;
+            };
+            record.cursor = event.cursor.unwrap_or(0);
+            records.insert(record.id.clone(), record);
+        }
+        let mut result = Vec::new();
+        for record in records.into_values() {
+            if record.cursor > after {
+                result.push(record);
+            }
+        }
+        result.sort_by_key(|record| record.cursor);
+        Ok(result)
     }
 
     /// Returns a session's turns: its queue items in the order they were queued.

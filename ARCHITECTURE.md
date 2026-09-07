@@ -46,6 +46,41 @@ spec/                the specifications and their conformance vectors
 
 ## Layers
 
+### Foreground shell sessions
+
+A shell binding is an `ansi.shell.bound` journal fact, independent of queued
+model work. It lets an interactive zsh own a durable conversation before its
+first prompt. Each foreground invocation supplies its current directory while
+retaining the bound project revision and session identity. The local and IPC
+backends use the same submission path.
+
+Shell turns expose Bash alone. Runtime publish/wait/cancel controls remain
+available to other agent invocations but are explicitly disabled for this
+surface. Files are read and edited through real shell commands; installed
+plugins and enabled web access use leased CLI proxies through the existing
+broker. Model subprocesses receive their session identity and an execution
+marker, so recursive invocations can be rejected before queueing in v0.
+
+`ansi.shell.command` facts describe execution independently of model tool
+proposals. A post-spawn callback distinguishes a running command from a spawn
+failure; completion records status, cwd, actor, identity, and interruption.
+Recovery marks abandoned executions as unknown without replaying them. The
+latest lifecycle event supplies the import cursor, so a running record cannot
+hide its later completion. The original Bash result remains attached to its
+real model call.
+
+Human submitted-line observations are JSON data above the instruction in the
+user message. They carry actor, cwd, timing, and the shell's submitted-line
+status, without claiming output capture or per-pipeline-stage statuses. Recent
+observations are bounded to 32 KiB, with omitted records still addressable in
+the journal. Piped evidence is a separate field. These observations never
+become synthetic model tool calls or results.
+
+Execution still uses a fresh `/bin/sh -c` for each call, with null stdin and
+the existing environment behavior. Agent shell state does not persist across
+calls or alter the human's shell. Explicit spawn-environment control, durable
+redaction, and forgetting/retention are v3 work.
+
 Dependencies point down. Nothing below `host` imports it.
 
 ```text

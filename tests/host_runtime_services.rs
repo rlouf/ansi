@@ -749,6 +749,7 @@ fn prepared_agent_preserves_the_verified_authored_projection() {
         system_prompt,
         allowed_capabilities,
         tool_profile,
+        runtime_controls,
         max_model_calls,
         model_name,
         model_url,
@@ -789,6 +790,7 @@ fn prepared_agent_preserves_the_verified_authored_projection() {
     }
     assert_eq!(allowed_ids, ids);
     assert_eq!(tool_profile, ToolProfile::Codex);
+    assert_eq!(runtime_controls, ansi_agent::RuntimeControls::Enabled);
     assert_eq!(max_model_calls, 7);
     assert_eq!(model_name.as_deref(), Some("project-model"));
     assert_eq!(

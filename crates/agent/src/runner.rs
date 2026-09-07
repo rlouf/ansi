@@ -930,6 +930,9 @@ impl CapabilitySet {
                 declaration.model_description.as_str(),
             )?;
         }
+        if invocation.runtime_controls == crate::RuntimeControls::Disabled {
+            return Ok(set);
+        }
         if !invocation.publishable_events.is_empty() && invocation.source_queue_item_id.is_some() {
             set.add_internal(
                 "publish_event",

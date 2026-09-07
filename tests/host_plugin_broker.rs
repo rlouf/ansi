@@ -154,6 +154,7 @@ struct Fixture {
     journal: Arc<MemoryJournal>,
     plugins: Vec<InstalledPlugin>,
     runtime_dir: PathBuf,
+    web_search: Option<ansi_agent::WebSearchConfig>,
 }
 
 impl Fixture {
@@ -174,6 +175,7 @@ impl Fixture {
             journal: Arc::new(MemoryJournal::default()),
             plugins,
             runtime_dir,
+            web_search: None,
             _root: root,
         }
     }
@@ -198,6 +200,7 @@ impl Fixture {
             source_label,
             grants: granted,
             plugins: self.plugins.clone(),
+            web_search: self.web_search.clone(),
             backend: Arc::clone(&self.backend) as Arc<dyn PluginBackend>,
             tokens,
             journal: Arc::clone(&self.journal) as Arc<dyn PluginJournal>,

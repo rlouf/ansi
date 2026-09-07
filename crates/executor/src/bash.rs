@@ -20,13 +20,12 @@ pub(crate) fn bash<C: CommandRunner>(
     abort: &dyn AbortSignal,
 ) -> Result<Map<String, Value>, ExecutionError> {
     let command = string_param(params, "command");
-    let command = command.trim();
-    if command.is_empty() {
+    if command.trim().is_empty() {
         return Ok(error_result("missing-command", "missing command"));
     }
     let timeout = timeout_seconds(params.get("timeout"));
     let output = match commands.run_shell(
-        command,
+        &command,
         base_directory,
         context,
         Duration::from_secs_f64(timeout),
@@ -34,11 +33,11 @@ pub(crate) fn bash<C: CommandRunner>(
     ) {
         Ok(output) => output,
         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-            return Err(ExecutionError::new(error.to_string()))
+            return Err(ExecutionError::new(error.to_string()));
         }
         Err(error) => return Ok(error_result("bash-failed", error.to_string())),
     };
-    Ok(render_output(command, timeout, output))
+    Ok(render_output(&command, timeout, output))
 }
 
 fn timeout_seconds(value: Option<&Value>) -> f64 {

@@ -2029,6 +2029,7 @@ impl PreparedAgent {
             system_prompt: Some(self.agent_description.clone()),
             allowed_capabilities,
             tool_profile: self.tool_profile,
+            runtime_controls: ansi_agent::RuntimeControls::Enabled,
             max_model_calls,
             model_name: self.model_name.clone(),
             model_url: self.model_url.clone(),

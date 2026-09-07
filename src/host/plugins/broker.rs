@@ -19,6 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ansi_agent::{
+    AbortReason, AbortSignal, CapabilityExecutor, CapabilityInvocation, NativeToolExecutor,
+};
 use ansi_journal::DraftEvent;
 use ansi_plugin::{
     BackendCall, Decision, ErrorCode, Grants, ParsedArgv, Plan, Planned, PluginError,
@@ -39,6 +42,8 @@ pub const CALL_STARTED_EVENT: &str = "ansi.plugin.call.started";
 pub const CALL_COMPLETED_EVENT: &str = "ansi.plugin.call.completed";
 /// The journal fact recorded when a plugin call fails.
 pub const CALL_FAILED_EVENT: &str = "ansi.plugin.call.failed";
+/// Identifies the built-in web command on the existing leased broker connection.
+pub const WEB_SEARCH_PROGRAM: &str = "ansi-web-search";
 
 /// A credential the broker attaches to a backend call.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,6 +151,8 @@ pub struct BrokerConfig {
     pub grants: BTreeMap<String, Grants>,
     /// The installed plugins.
     pub plugins: Vec<InstalledPlugin>,
+    /// Keeps enabled web-search credentials in the broker instead of the shell.
+    pub web_search: Option<ansi_agent::WebSearchConfig>,
     /// The backend that performs calls.
     pub backend: Arc<dyn PluginBackend>,
     /// The credential source.
@@ -237,6 +244,9 @@ impl PluginBroker {
                 continue;
             }
             std::os::unix::fs::symlink(&config.shim_executable, bin_dir.join(name))?;
+        }
+        if config.web_search.is_some() {
+            std::os::unix::fs::symlink(&config.shim_executable, bin_dir.join("ansi"))?;
         }
         let socket_path = root.join("broker.sock");
         let listener = UnixListener::bind(&socket_path)?;
@@ -378,6 +388,12 @@ impl Inner {
                 }
             }
         };
+        if plugin == WEB_SEARCH_PROGRAM {
+            return match self.invoke_web(request, event_id.as_deref()) {
+                Ok(reply) => reply,
+                Err(error) => failure(&error),
+            };
+        }
         let mut installed = None;
         for candidate in &self.config.plugins {
             if candidate.manifest.name.as_str() == plugin {
@@ -517,6 +533,117 @@ impl Inner {
         }
     }
 
+    fn invoke_web(
+        &self,
+        request: &InvokeRequest,
+        event_id: Option<&str>,
+    ) -> Result<InvokeReply, PluginError> {
+        let Some(config) = &self.config.web_search else {
+            return Err(PluginError::new(
+                ErrorCode::PermissionDenied,
+                "web search is unavailable in this shell",
+            ));
+        };
+        let [input] = request.argv.as_slice() else {
+            return Err(PluginError::new(
+                ErrorCode::InvalidArguments,
+                "web search expects one JSON argument object",
+            ));
+        };
+        let params: Map<String, Value> = serde_json::from_str(input)
+            .map_err(|error| PluginError::new(ErrorCode::InvalidArguments, error.to_string()))?;
+        let call_id = format!("web_{}", Uuid::new_v4().simple());
+        let started_event_id = format!("ansi.web.call.started:{call_id}");
+        let mut payload = Map::new();
+        payload.insert("call_id".to_owned(), Value::String(call_id.clone()));
+        payload.insert(
+            "capability".to_owned(),
+            Value::String("zeta.web_search".to_owned()),
+        );
+        payload.insert("input".to_owned(), Value::Object(params.clone()));
+        self.record(
+            &started_event_id,
+            "ansi.web.call.started",
+            payload.clone(),
+            event_id,
+        )
+        .map_err(|error| PluginError::new(ErrorCode::ConnectorUnavailable, error))?;
+        let invocation = CapabilityInvocation {
+            capability_id: "zeta.web_search"
+                .parse()
+                .expect("valid built-in capability"),
+            params,
+            base_directory: Some(request.cwd.clone()),
+            effect_key: None,
+            event_id: Some(started_event_id.clone()),
+        };
+        let started = Instant::now();
+        let result = (|| {
+            let mut executor = NativeToolExecutor::default()
+                .with_web_search(config.clone())
+                .map_err(|error| error.to_string())?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?;
+            runtime
+                .block_on(executor.execute(
+                    &invocation,
+                    &WebAbort {
+                        inner: self,
+                        token: &request.token,
+                    },
+                ))
+                .map_err(|error| error.to_string())
+        })();
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                let mut result = Map::new();
+                result.insert("ok".to_owned(), Value::Bool(false));
+                result.insert(
+                    "error".to_owned(),
+                    json!({"code": "web-search-failed", "message": error}),
+                );
+                result
+            }
+        };
+        let success = result.get("ok").and_then(Value::as_bool) == Some(true);
+        payload.insert("ok".to_owned(), Value::Bool(success));
+        payload.insert(
+            "duration_ms".to_owned(),
+            Value::from(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+        );
+        let event_type = if success {
+            "ansi.web.call.completed"
+        } else {
+            "ansi.web.call.failed"
+        };
+        self.record(
+            &format!("{event_type}:{call_id}"),
+            event_type,
+            payload,
+            Some(&started_event_id),
+        )
+        .map_err(|error| PluginError::new(ErrorCode::ConnectorUnavailable, error))?;
+        let output = format!("{}\n", Value::Object(result));
+        Ok(if success {
+            InvokeReply {
+                exit_code: 0,
+                stdout: output,
+                stderr: String::new(),
+                file: None,
+            }
+        } else {
+            InvokeReply {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: output,
+                file: None,
+            }
+        })
+    }
+
     fn catalogue(
         &self,
         manifest: &PluginManifest,
@@ -596,6 +723,29 @@ impl Inner {
             payload,
             Some(started_event_id),
         );
+    }
+}
+
+struct WebAbort<'a> {
+    inner: &'a Inner,
+    token: &'a str,
+}
+
+impl AbortSignal for WebAbort<'_> {
+    fn reason(&self) -> Option<AbortReason> {
+        if self.inner.stopping.load(Ordering::SeqCst) {
+            return Some(AbortReason::Cancelled);
+        }
+        let leases = self
+            .inner
+            .leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if leases.contains_key(self.token) {
+            None
+        } else {
+            Some(AbortReason::Cancelled)
+        }
     }
 }
 

@@ -24,6 +24,7 @@ use ansi_journal::{DraftEvent, Event};
 use ansi_manifest::{AgentSpec, parse_agent, parse_skill};
 use ansi_substrate::{Domain, derive};
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -50,7 +51,80 @@ const DEFAULT_INSTRUCTIONS: &str = "You are an expert coding assistant working i
 const PROGRESS_POLL: Duration = Duration::from_millis(50);
 const ATTEMPT_STARTED_EVENT: &str = "runtime.attempt.started";
 const CAPTURE_LIMIT: usize = 12_000;
+const SHELL_OBSERVATION_LIMIT: usize = 32_768;
 static SESSION_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// Keeps executable history separate from proposals and unavailable outcomes.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ShellCommandRecord {
+    /// Orders the latest retained state for incremental history import.
+    pub cursor: u64,
+    /// Identifies one execution across lifecycle updates.
+    pub id: String,
+    /// Attributes the command to the human or agent.
+    pub actor: String,
+    /// Identifies the owning conversation.
+    pub session: String,
+    /// Preserves the source actually submitted for execution.
+    pub command: String,
+    /// Preserves the execution directory independently of the project root.
+    pub cwd: PathBuf,
+    /// Records when the execution was requested.
+    pub started_ms: i64,
+    /// Records completion when an outcome is available.
+    pub completed_ms: Option<i64>,
+    /// Preserves the shell status independently of the agent turn outcome.
+    pub exit_code: Option<i32>,
+    /// Distinguishes pending, running, completed, and interrupted execution.
+    pub outcome: String,
+    /// Prevents proposals and spawn failures from entering executable recall.
+    pub executed: bool,
+}
+
+/// Makes a shell binding resumable before its first model turn.
+#[must_use]
+pub fn shell_binding_event(session: &str, workspace: &Path, now: i64) -> Event {
+    let workspace = fs::canonicalize(workspace).unwrap_or_else(|_error| workspace.to_path_buf());
+    Event::from_draft(
+        &format!("shell-bind-{session}"),
+        now,
+        DraftEvent {
+            event_type: timeline::SHELL_BINDING_EVENT.to_owned(),
+            source: "shell".to_owned(),
+            payload: json!({"workspace": workspace})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            idempotency_key: Some(format!("shell-bind:{session}")),
+            caused_by: None,
+            session_id: Some(session.to_owned()),
+            run_id: None,
+            turn_id: None,
+        },
+    )
+}
+
+/// Preserves one command lifecycle state without fabricating a model tool call.
+#[must_use]
+pub fn shell_command_event(session: &str, record: &ShellCommandRecord) -> Event {
+    Event::from_draft(
+        &format!("shell-command-{}-{}", record.id, record.outcome),
+        record.completed_ms.unwrap_or(record.started_ms),
+        DraftEvent {
+            event_type: timeline::SHELL_COMMAND_EVENT.to_owned(),
+            source: record.actor.clone(),
+            payload: serde_json::to_value(record)
+                .ok()
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default(),
+            idempotency_key: Some(format!("shell-command:{}:{}", record.id, record.outcome)),
+            caused_by: None,
+            session_id: Some(session.to_owned()),
+            run_id: None,
+            turn_id: None,
+        },
+    )
+}
 
 /// Selects which agent an interactive session runs as.
 #[derive(Clone, Debug)]
@@ -97,6 +171,8 @@ pub struct InteractiveHost {
     guard: Option<tempfile::TempDir>,
     plugins: Option<PluginBroker>,
     plugin_facts: PluginFacts,
+    shell_directory: Option<PathBuf>,
+    input_evidence: Option<String>,
 }
 
 impl InteractiveHost {
@@ -200,6 +276,8 @@ impl InteractiveHost {
             guard: None,
             plugins: None,
             plugin_facts: mpsc::channel().1,
+            shell_directory: None,
+            input_evidence: None,
         };
         match session {
             Some(selector) => {
@@ -221,6 +299,37 @@ impl InteractiveHost {
     pub fn with_host(mut self, host: impl InterpreterHost + 'static) -> Self {
         self.host = Box::new(host);
         self
+    }
+
+    /// Selects shell execution without moving the conversation's project root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InterpreterError`] when the invocation directory is unavailable.
+    pub fn configure_shell(
+        &mut self,
+        cwd: PathBuf,
+        input: Option<String>,
+    ) -> Result<(), InterpreterError> {
+        let cwd = fs::canonicalize(&cwd).map_err(|error| {
+            session_error(format!(
+                "cannot resolve shell directory {}: {error}",
+                cwd.display()
+            ))
+        })?;
+        if !cwd.is_dir() {
+            return Err(session_error(
+                "the shell execution directory is not a directory",
+            ));
+        }
+        self.shell_directory = Some(cwd);
+        self.set_input_evidence(input);
+        Ok(())
+    }
+
+    /// Keeps piped material distinct from the person's instruction.
+    pub fn set_input_evidence(&mut self, input: Option<String>) {
+        self.input_evidence = input;
     }
 
     /// Returns the workspace the session works in.
@@ -341,6 +450,7 @@ impl InteractiveHost {
         text: String,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
+        let text = self.shell_prompt(text)?;
         let turn = self.next_turn();
         let started = Instant::now();
         emit(InterpreterEvent::TurnStarted {
@@ -712,6 +822,17 @@ impl InteractiveHost {
                 current: session == self.session,
             });
         }
+        for (session, workspace) in self.project(|projection| projection.shell_bindings())? {
+            if workspace != self.workspace || sessions.iter().any(|summary| summary.id == session) {
+                continue;
+            }
+            sessions.push(InterpreterSessionSummary {
+                name: names.remove(&session),
+                current: session == self.session,
+                id: session,
+                preview: None,
+            });
+        }
         if !sessions.iter().any(|summary| summary.current) {
             sessions.push(InterpreterSessionSummary {
                 id: self.session.clone(),
@@ -721,6 +842,76 @@ impl InteractiveHost {
             });
         }
         Ok(sessions)
+    }
+
+    fn shell_prompt(&mut self, instruction: String) -> Result<String, InterpreterError> {
+        let mut observations = Vec::new();
+        let mut omitted = 0;
+        if let Some(cwd) = &self.shell_directory {
+            let event = Event::from_draft(
+                &format!("shell-context-{}", Uuid::new_v4()),
+                now_ms()?,
+                DraftEvent {
+                    event_type: timeline::SHELL_CONTEXT_EVENT.to_owned(),
+                    source: "shell".to_owned(),
+                    payload: json!({"cwd": cwd}).as_object().cloned().unwrap_or_default(),
+                    idempotency_key: None,
+                    caused_by: None,
+                    session_id: Some(self.session.clone()),
+                    run_id: None,
+                    turn_id: None,
+                },
+            );
+            self.append_event(event)?;
+            let session = self.session.clone();
+            let records = self.project(move |projection| {
+                let mut after = 0;
+                for event in projection.session_events(&session)? {
+                    if timeline::user_message(&event).is_some() {
+                        after = event.cursor.unwrap_or(after);
+                    }
+                }
+                projection.shell_commands(&session, after)
+            })?;
+            let mut bytes = 0;
+            for record in records.into_iter().rev() {
+                if record.actor != "human" || record.completed_ms.is_none() {
+                    continue;
+                }
+                let value = serde_json::to_value(&record)
+                    .map_err(|error| session_error(error.to_string()))?;
+                let size = value.to_string().len();
+                if bytes + size > SHELL_OBSERVATION_LIMIT {
+                    omitted += 1;
+                    continue;
+                }
+                observations.push(value);
+                bytes += size;
+            }
+            observations.reverse();
+        }
+        let input = self.input_evidence.take();
+        if observations.is_empty() && input.is_none() && omitted == 0 {
+            return Ok(instruction);
+        }
+        let mut message = String::from("{\"observations\":");
+        message.push_str(
+            &serde_json::to_string(&observations)
+                .map_err(|error| session_error(error.to_string()))?,
+        );
+        message.push_str(&format!(",\"observations_omitted\":{omitted}"));
+        message.push_str(",\"stdin\":");
+        let input = input.map(|content| json!({"source": "stdin", "content": content}));
+        message.push_str(
+            &serde_json::to_string(&input).map_err(|error| session_error(error.to_string()))?,
+        );
+        message.push_str(",\"instruction\":");
+        message.push_str(
+            &serde_json::to_string(&instruction)
+                .map_err(|error| session_error(error.to_string()))?,
+        );
+        message.push('}');
+        Ok(message)
     }
 
     fn belongs_to_workspace(&self, item: &QueueItem) -> Result<bool, InterpreterError> {
@@ -943,12 +1134,24 @@ impl InteractiveHost {
                 started.remove(call_id);
             }
         }
-        if started.is_empty() {
-            return Ok(());
-        }
         let session_active = self.session_is_running()?;
         if session_active {
             return Ok(());
+        }
+        let session = self.session.clone();
+        let records = self.project(move |projection| projection.shell_commands(&session, 0))?;
+        for mut record in records {
+            if record.actor != "agent" || record.completed_ms.is_some() {
+                continue;
+            }
+            record.completed_ms = Some(now_ms()?);
+            record.outcome = if record.executed {
+                "unknown"
+            } else {
+                "not_executed"
+            }
+            .to_owned();
+            self.append_event(shell_command_event(&self.session, &record))?;
         }
         for (call_id, call) in started {
             let name = call
@@ -1653,6 +1856,7 @@ fn start_plugin_broker(
         session_id: session.to_owned(),
         source: ansi_plugin::Source::Human,
         source_label: "user".to_owned(),
+        web_search: None,
         grants,
         plugins,
         backend: Arc::new(McpBackend::default()),

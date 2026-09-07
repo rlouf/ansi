@@ -19,7 +19,7 @@ pub use capability::{
 };
 pub use control::AgentProposal;
 pub use error::{AgentError, AgentErrorKind, AgentRunAborted, AgentRunError};
-pub use invocation::{AgentInvocation, PromptEnvironment};
+pub use invocation::{AgentInvocation, PromptEnvironment, RuntimeControls};
 pub use model::{
     chat_completions_request, codex_request_headers, decode_chat_completions_stream,
     decode_responses_stream, http_error_detail, model_stream_timeout, parse_sse_lines,
