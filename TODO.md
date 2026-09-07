@@ -71,6 +71,10 @@ behavior only when it is implemented and verified.
   A one-shot client's exit must not discard its bound conversation.
 - [x] Send the actual invocation cwd to execution on every request, separately
   from the stable project root; test it by changing directory between turns.
+- [x] Start a fresh conversation on successful `clear` and Ctrl-L, preserving
+  previous sessions, native history, and the editing buffer. Keep active command
+  records attached to their starting session through compound lines. Preserve
+  the old binding and retry state when capture, import, or rebinding fails.
 
 ## 3. Give the agent Bash-only actions
 
@@ -175,8 +179,9 @@ behavior only when it is implemented and verified.
 - [x] Test repeated hooks, partial import failure, reconnect, re-sourcing, and
   stale cursors without lost eligible records or duplicate import.
 - [x] Leave native history persistence/pruning to the user's zsh settings.
-  Preserve existing widgets and keybindings; add no Atuin-specific code,
-  exporters, or other history-product adapters.
+  Preserve existing widgets and keybindings, with the explicitly requested
+  `clear-screen` wrapper delegating to the existing widget. Add no Atuin-specific
+  code, exporters, or other history-product adapters.
 
 ## 7. Install from source with shell integration
 
@@ -261,11 +266,12 @@ V1 owns the job-control demo: `&`, `Stopped (tty input)`, `fg`, completion, and
 shared history. Background children, supervision, worktrees, and running-job
 attachment are outside this v0 implementation.
 
-V2 is entirely custom ZLE behavior: recognizing bare agent prompts, rewriting
+V2 owns recognizing bare agent prompts, rewriting
 them into canonical invocations, and showing the live cyan instruction tint.
 Its executable history stores the canonical source that ran and retains the
 original bare wording as provenance; replay after command-resolution changes
-must still invoke ANSI. V0 does not add bare-prompt rewriting.
+must still invoke ANSI. V0 does not add bare-prompt rewriting. Its sole ZLE
+customization is the explicitly requested `clear-screen` session reset.
 
 V3 owns explicit spawn-environment control, redaction before persistence, and
 `ansi forget`, including session retirement, derived-content cleanup, and

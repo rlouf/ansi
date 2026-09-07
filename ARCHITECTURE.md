@@ -96,6 +96,14 @@ observations are bounded to 32 KiB, with omitted records still addressable in
 the journal. Piped evidence is a separate field. These observations never
 become synthetic model tool calls or results.
 
+`clear` and the `clear-screen` ZLE widget rotate the shell binding to a fresh
+session in the current directory. Earlier journal records and native history
+remain available. Active and queued human command records retain the session
+in which they started, so a compound line can switch conversations before its
+eventual exit status is recorded. Rotation requires completed capture retries
+and history import; failures leave the old binding available. The ZLE wrapper
+delegates to the existing widget and preserves the editing buffer.
+
 Execution still uses a fresh `/bin/sh -c` for each call, with null stdin and
 the existing environment behavior. Agent shell state does not persist across
 calls or alter the human's shell. Explicit spawn-environment control, durable

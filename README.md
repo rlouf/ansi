@@ -83,6 +83,11 @@ its full session ID:
 source <(ansi init zsh --session session-ID)
 ```
 
+`clear` and Ctrl-L clear the terminal and start a fresh conversation in the
+current directory. Earlier sessions and native shell history remain available.
+Ctrl-L preserves the text you are editing and delegates to the existing
+`clear-screen` widget. Use `command clear` to clear the screen alone.
+
 The shell function supplies explicit continuation metadata. Ordinary binary
 invocations inherit lineage through `ANSI_SESSION`; delegation is rejected in
 v0. `env -u ANSI_SESSION ansi 'A separate request'` removes that parent and
@@ -108,8 +113,10 @@ ansi events --type ansi.shell.job.finished --session "$ANSI_SESSION"
 ```
 
 Native history persistence and pruning remain controlled by zsh settings. ANSI
-does not replace widgets, keybindings, or other hooks, replay execution hooks,
-or write to Atuin's database. Other history products retain their own policies.
+wraps `clear-screen` to start a fresh conversation and preserves its original
+behavior. Other widgets, keybindings, and hooks remain in place. ANSI does not
+replay execution hooks or write to Atuin's database. Other history products
+retain their own policies.
 
 Shell-bound model turns have one action tool: Bash. File operations are real
 commands, installed service plugins remain leased CLIs, and enabled web access
@@ -152,8 +159,9 @@ Uncatchable termination such as SIGKILL cannot perform client cancellation;
 daemon job ownership and supervision belong to v1. Without a controlling tty,
 the client cannot infer whether a surrounding script used `&`.
 
-V1 adds background jobs, tty stops, `fg`, completion/join, and worktrees. V2 is
-the entire custom ZLE layer: bare prompts, rewriting, and cyan tint. V3 owns
+V1 adds background jobs, tty stops, `fg`, completion/join, and worktrees. V2 adds
+bare prompts, rewriting, and cyan tint; the `clear-screen` wrapper is the sole
+v0 ZLE customization. V3 owns
 explicit spawn-environment control, redaction before persistence, and
 forgetting/retention. These are outside v0.
 

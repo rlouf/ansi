@@ -753,6 +753,237 @@ fn dash_prompt_reads_stdin_as_the_prompt() {
 }
 
 #[test]
+#[cfg(unix)]
+fn shell_clear_starts_a_fresh_conversation_at_current_cwd_and_keeps_old_history() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let source = "printf '%s\\n' CLEAR_OLD_AGENT_COMMAND";
+    let server = FakeServer::new(vec![
+        tool_call_stream("before-clear", "bash", json!({"command": source})),
+        shell_answer_stream("CLEAR_OLD_ANSWER"),
+        shell_answer_stream("CLEAR_NEW_ANSWER"),
+    ]);
+    let workspace = Workspace::new(&server);
+    let nested = workspace.path().join("nested workspace");
+    fs::create_dir(&nested).unwrap();
+    fs::copy(workspace.path().join("ansi.toml"), nested.join("ansi.toml")).unwrap();
+    let bin = workspace.path().join("fixture bin");
+    fs::create_dir(&bin).unwrap();
+    let clear = bin.join("clear");
+    fs::write(
+        &clear,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ANSI_TEST_CLEAR_ARGS\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&clear, fs::Permissions::from_mode(0o755)).unwrap();
+    let script = r#"
+HISTSIZE=1000
+probe_root=$PWD
+source <("$ANSI_TEST_BINARY" --session-store "$probe_root/custom journal.sqlite" init zsh)
+probe_old_session=$ANSI_SESSION
+probe_old_binding=$_ANSI_BINDING
+probe_database=$_ANSI_DATABASE
+builtin print -rS -- 'printf CLEAR_OLD_HUMAN_COMMAND; false'
+_ansi_preexec 'printf CLEAR_OLD_HUMAN_COMMAND; false'
+printf CLEAR_OLD_HUMAN_COMMAND >/dev/null
+false
+_ansi_precmd
+ansi 'CLEAR_OLD_REQUEST' > old.answer || exit 31
+cd 'nested workspace' || exit 32
+_ansi_preexec "clear -x; ansi 'CLEAR_NEW_REQUEST'; false"
+clear -x; ansi 'CLEAR_NEW_REQUEST' > new.answer || exit 33
+[[ $ANSI_SESSION != $probe_old_session && $_ANSI_BINDING != $probe_old_binding ]] || exit 34
+[[ $_ANSI_SESSION == $ANSI_SESSION && $_ANSI_WORKSPACE == $PWD && $_ANSI_DATABASE == $probe_database ]] || exit 35
+[[ $_ANSI_CURSOR == 0 && $_ANSI_SEQUENCE == 0 && $_ANSI_ACTIVE == 1 && ${#_ANSI_IMPORTED} == 0 && ${#_ANSI_PENDING} == 0 ]] || exit 36
+false
+_ansi_precmd
+probe_new_session=$ANSI_SESSION
+_ansi_precmd
+_ansi_precmd
+source <("$ANSI_TEST_BINARY" --session-store "$probe_database" init zsh)
+[[ $ANSI_SESSION == $probe_new_session ]] || exit 37
+command "$ANSI_TEST_BINARY" --session-store "$probe_database" history --session "$probe_old_session" --json > "$probe_root/old.history" || exit 38
+ansi history --json > "$probe_root/new.history" || exit 39
+fc -l -n 1 > "$probe_root/native.history"
+builtin print -rl -- "$probe_old_session" "$probe_new_session" > "$probe_root/sessions.txt"
+"#;
+    let output = Command::new("zsh")
+        .args(["-fic", script])
+        .current_dir(workspace.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", workspace.home.path())
+        .env("ZDOTDIR", workspace.home.path())
+        .env("HISTFILE", workspace.home.path().join("history"))
+        .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
+        .env("ANSI_TEST_CLEAR_ARGS", workspace.path().join("clear.args"))
+        .env_remove("ANSI_SESSION")
+        .env_remove("ANSI_SESSION_STORE")
+        .env_remove("ANSI_AGENT_EXECUTION")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "status {:?}: {}",
+        output.status.code(),
+        stderr_of(&output)
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("clear.args")).unwrap(),
+        "-x\n"
+    );
+    assert_eq!(
+        fs::read_to_string(nested.join("new.answer")).unwrap(),
+        "CLEAR_NEW_ANSWER\n"
+    );
+    let sessions = fs::read_to_string(workspace.path().join("sessions.txt")).unwrap();
+    let sessions: Vec<_> = sessions.lines().collect();
+    assert_ne!(sessions[0], sessions[1]);
+    let records: Value =
+        serde_json::from_slice(&fs::read(workspace.path().join("old.history")).unwrap()).unwrap();
+    let records = records.as_array().unwrap();
+    assert_eq!(records.len(), 3, "{records:?}");
+    assert_eq!(
+        records[0]["command"],
+        "printf CLEAR_OLD_HUMAN_COMMAND; false"
+    );
+    assert_eq!(records[0]["exit_code"], 1);
+    assert_eq!(records[1]["command"], source);
+    assert_eq!(
+        records[2]["command"],
+        "clear -x; ansi 'CLEAR_NEW_REQUEST'; false"
+    );
+    assert_eq!(records[2]["exit_code"], 1);
+    for record in records {
+        assert_eq!(record["session"], sessions[0]);
+        assert!(record["completed_ms"].is_number(), "{record}");
+    }
+    let new_records: Value =
+        serde_json::from_slice(&fs::read(workspace.path().join("new.history")).unwrap()).unwrap();
+    assert_eq!(new_records, json!([]));
+    let native = fs::read_to_string(workspace.path().join("native.history")).unwrap();
+    assert_eq!(
+        native.matches("CLEAR_OLD_HUMAN_COMMAND").count(),
+        1,
+        "{native}"
+    );
+    assert_eq!(native.matches(source).count(), 1, "{native}");
+    let requests = server.finish(3);
+    let fresh = requests[2].to_string();
+    assert!(fresh.contains("CLEAR_NEW_REQUEST"), "{fresh}");
+    assert!(!fresh.contains("CLEAR_OLD_"), "{fresh}");
+}
+
+#[test]
+#[cfg(unix)]
+fn shell_clear_preserves_the_binding_and_retry_metadata_when_reset_fails() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for failure in ["clear", "capture", "import", "bind"] {
+        let workspace = Workspace::without_model();
+        let bin = workspace.path().join("fixture bin");
+        fs::create_dir(&bin).unwrap();
+        let clear = bin.join("clear");
+        fs::write(&clear, "#!/bin/sh\nexit \"${ANSI_TEST_CLEAR_STATUS:-0}\"\n").unwrap();
+        fs::set_permissions(&clear, fs::Permissions::from_mode(0o755)).unwrap();
+        let proxy = bin.join("ansi-proxy");
+        fs::write(
+            &proxy,
+            r#"#!/bin/sh
+case "$ANSI_TEST_FAILURE:$1" in
+    capture:__shell-record|import:__shell-history|bind:__shell-bind) exit 72 ;;
+esac
+exec "$ANSI_TEST_BINARY" "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&proxy, fs::Permissions::from_mode(0o755)).unwrap();
+        let script = r#"
+HISTSIZE=1000
+source <("$ANSI_TEST_BINARY" init zsh)
+probe_old_session=$ANSI_SESSION
+probe_old_binding=$_ANSI_BINDING
+probe_old_workspace=$_ANSI_WORKSPACE
+builtin print -rS -- 'printf PRESERVED_NATIVE_HISTORY'
+if [[ $ANSI_TEST_FAILURE == capture ]]; then
+  _ansi_preexec $'printf RETRY_SOURCE\n(exit 13)'
+  _ANSI_EXE=$ANSI_TEST_PROXY
+  (exit 13)
+  _ansi_precmd
+  (( ${#_ANSI_PENDING} == 7 )) || exit 31
+  builtin printf '%s\0' "${_ANSI_PENDING[@]}" > pending.before
+else
+  _ANSI_EXE=$ANSI_TEST_PROXY
+fi
+if [[ $ANSI_TEST_FAILURE == clear ]]; then
+  export ANSI_TEST_CLEAR_STATUS=17
+fi
+clear >/dev/null
+probe_clear_status=$?
+[[ $ANSI_SESSION == $probe_old_session && $_ANSI_SESSION == $probe_old_session && $_ANSI_BINDING == $probe_old_binding && $_ANSI_WORKSPACE == $probe_old_workspace ]] || exit 32
+if [[ $ANSI_TEST_FAILURE == clear ]]; then
+  [[ $probe_clear_status == 17 ]] || exit 33
+fi
+if [[ $ANSI_TEST_FAILURE == capture ]]; then
+  builtin printf '%s\0' "${_ANSI_PENDING[@]}" > pending.after
+  command cmp pending.before pending.after || exit 34
+fi
+_ANSI_EXE=$ANSI_TEST_BINARY
+export ANSI_TEST_CLEAR_STATUS=0
+clear >/dev/null
+[[ $ANSI_SESSION != $probe_old_session && $_ANSI_BINDING != $probe_old_binding && ${#_ANSI_PENDING} == 0 ]] || exit 35
+command "$ANSI_TEST_BINARY" --session-store "$_ANSI_DATABASE" history --session "$probe_old_session" --json > old.history || exit 36
+ansi history --json > new.history || exit 37
+fc -l -n 1 > native.history
+"#;
+        let output = Command::new("zsh")
+            .args(["-fic", script])
+            .current_dir(workspace.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", workspace.home.path())
+            .env("ZDOTDIR", workspace.home.path())
+            .env("HISTFILE", workspace.home.path().join("history"))
+            .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
+            .env("ANSI_TEST_PROXY", &proxy)
+            .env("ANSI_TEST_FAILURE", failure)
+            .env_remove("ANSI_SESSION")
+            .env_remove("ANSI_SESSION_STORE")
+            .env_remove("ANSI_AGENT_EXECUTION")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{failure}: status {:?}: {}",
+            output.status.code(),
+            stderr_of(&output)
+        );
+        let old: Value =
+            serde_json::from_slice(&fs::read(workspace.path().join("old.history")).unwrap())
+                .unwrap();
+        if failure == "capture" {
+            assert_eq!(old.as_array().unwrap().len(), 1, "{old}");
+            assert_eq!(old[0]["command"], "printf RETRY_SOURCE\n(exit 13)");
+            assert_eq!(old[0]["exit_code"], 13);
+            assert!(old[0]["started_ms"].is_number(), "{old}");
+            assert!(old[0]["completed_ms"].is_number(), "{old}");
+        } else {
+            assert_eq!(old, json!([]), "{failure}");
+        }
+        let new: Value =
+            serde_json::from_slice(&fs::read(workspace.path().join("new.history")).unwrap())
+                .unwrap();
+        assert_eq!(new, json!([]), "{failure}");
+        let native = fs::read_to_string(workspace.path().join("native.history")).unwrap();
+        assert_eq!(
+            native.matches("PRESERVED_NATIVE_HISTORY").count(),
+            1,
+            "{failure}: {native}"
+        );
+    }
+}
+
+#[test]
 fn json_mode_emits_structured_events_for_tool_calls() {
     let server = FakeServer::new(vec![
         tool_call_stream("call_1", "read", json!({"path": "input.txt"})),
@@ -1466,7 +1697,7 @@ printf 'PASS all %s installer cases\n' "$case_count"
 
 #[test]
 #[cfg(unix)]
-fn shell_native_history_recall_and_existing_zle_widgets_work_in_a_terminal() {
+fn shell_native_history_recall_and_ctrl_l_preserve_existing_zle_widgets_and_input() {
     use std::io;
     use std::os::unix::process::CommandExt as _;
     use std::process::{Child, ChildStdin};
@@ -1612,8 +1843,11 @@ fn shell_native_history_recall_and_existing_zle_widgets_work_in_a_terminal() {
         "HISTSIZE=1000; SAVEHIST=1000; bindkey -e; ",
         "_probe_widget() { BUFFER='print -r -- CUSTOM_WIDGET_OK'; zle accept-line; }; ",
         "zle -N _probe_widget; bindkey '^X^T' _probe_widget; ",
+        "_probe_clear() { (( ++probe_clear_calls )); zle .clear-screen; }; ",
+        "zle -N clear-screen _probe_clear; probe_clear_calls=0; probe_clear_key=$(bindkey '^L'); ",
         "probe_search=$(bindkey '^R'); source <(\"$ANSI_TEST_BINARY\" init zsh); ",
         "[[ $(bindkey '^R') == $probe_search ]] || exit 31; ",
+        "[[ $(bindkey '^L') == $probe_clear_key ]] || exit 32; ",
         "print -r -- __ANSI_PID__$$\n",
     );
     let offset = terminal.send(setup.as_bytes());
@@ -1643,6 +1877,21 @@ fn shell_native_history_recall_and_existing_zle_widgets_work_in_a_terminal() {
     let offset = terminal.send(b"\x18\x14");
     let output = terminal.until(prompt, offset);
     assert!(output.contains("CUSTOM_WIDGET_OK\r\n"), "{output:?}");
+
+    let offset = terminal.send(b"probe_before_clear=$ANSI_SESSION; probe_before_binding=$_ANSI_BINDING; probe_clear_calls=0; source <(\"$ANSI_TEST_BINARY\" init zsh); print -r -- CTRL_L_SETUP_DONE\n");
+    terminal.until(b"\r\nCTRL_L_SETUP_DONE\r\n", offset);
+    let offset = terminal.send(b"print -r -- KEPT_BUFFER_ALUE\x1b[D\x1b[D\x1b[D\x1b[D\x0cV\n");
+    let output = terminal.until(b"\r\nKEPT_BUFFER_VALUE\r\n", offset);
+    assert!(output.contains("\r\nKEPT_BUFFER_VALUE\r\n"), "{output:?}");
+    let offset = terminal.send(b"[[ $ANSI_SESSION != $probe_before_clear && $_ANSI_BINDING != $probe_before_binding && $probe_clear_calls == 1 && $(bindkey '^L') == $probe_clear_key ]] && print -r -- CTRL_L_RESET_OK; probe_after_clear=$ANSI_SESSION; source <(\"$ANSI_TEST_BINARY\" init zsh); print -r -- CTRL_L_CHECK_DONE\n");
+    let output = terminal.until(b"\r\nCTRL_L_CHECK_DONE\r\n", offset);
+    assert!(output.contains("CTRL_L_RESET_OK\r\n"), "{output:?}");
+    let offset = terminal.send(b"\n[[ $ANSI_SESSION == $probe_after_clear && $probe_clear_calls == 1 ]] && print -r -- CTRL_L_STABLE_OK; print -r -- CTRL_L_STABLE_DONE\n");
+    let output = terminal.until(b"\r\nCTRL_L_STABLE_DONE\r\n", offset);
+    assert!(output.contains("CTRL_L_STABLE_OK\r\n"), "{output:?}");
+    let offset = terminal.send(b"\x12AGENT_NATIVE_RECALL\n");
+    let output = terminal.until(b"\r\nAGENT_NATIVE_RECALL\r\n", offset);
+    assert!(output.contains("\r\nAGENT_NATIVE_RECALL\r\n"), "{output:?}");
     server.finish(2);
 }
 

@@ -514,7 +514,7 @@ fn run_shell_control(command: &str, arguments: &[std::ffi::OsString]) -> Result<
     Ok(0)
 }
 
-const ZSH_INTEGRATION: &str = r#"# ANSI foreground shell integration. Custom ZLE belongs to v2.
+const ZSH_INTEGRATION: &str = r#"# ANSI foreground shell integration.
 [[ -n ${ZSH_VERSION-} && -o interactive ]] || return 0
 if [[ ${_ANSI_OWNER-} == $$ && -n ${_ANSI_SESSION-} ]]; then
   if [[ -z @SESSION@ || @SESSION@ == $_ANSI_SESSION ]]; then
@@ -528,7 +528,7 @@ unset _ansi_binding
 typeset -g _ANSI_EXE=@EXECUTABLE@ _ANSI_DATABASE=@DATABASE@ _ANSI_OWNER=$$
 typeset -gx ANSI_SESSION=$_ANSI_SESSION
 typeset -gi _ANSI_CURSOR=0 _ANSI_SEQUENCE=0 _ANSI_ACTIVE=0 _ANSI_WARNED=0 _ANSI_STARTED=0
-typeset -g _ANSI_COMMAND='' _ANSI_CWD='' _ANSI_ID=''
+typeset -g _ANSI_COMMAND='' _ANSI_CWD='' _ANSI_ID='' _ANSI_COMMAND_SESSION=''
 typeset -gA _ANSI_IMPORTED=()
 typeset -ga _ANSI_PENDING=()
 zmodload zsh/datetime
@@ -539,18 +539,50 @@ ansi() {
   command "$_ANSI_EXE" --shell-session "$_ANSI_SESSION" --shell-workspace "$_ANSI_WORKSPACE" --session-store "$_ANSI_DATABASE" "$@"
 }
 
+clear() {
+  command clear "$@" || return $?
+  _ansi_new_session
+}
+
+_ansi_new_session() {
+  _ansi_flush_commands
+  if (( ${#_ANSI_PENDING} )); then
+    builtin print -ru2 -- 'ansi: session unchanged because command capture is pending'
+    return 1
+  fi
+  _ansi_import_history || {
+    builtin print -ru2 -- 'ansi: session unchanged because history import is incomplete'
+    return 1
+  }
+  local ansi_binding
+  ansi_binding=$(command "$_ANSI_EXE" __shell-bind "$_ANSI_DATABASE" "$PWD" '') || return $?
+  eval "$ansi_binding"
+  ANSI_SESSION=$_ANSI_SESSION
+  _ANSI_CURSOR=0 _ANSI_SEQUENCE=0 _ANSI_WARNED=0
+  _ANSI_IMPORTED=()
+}
+
+_ansi_clear_screen() {
+  zle _ansi_original_clear_screen || return $?
+  _ansi_new_session || {
+    zle -M 'ansi: could not start a fresh session; the current session is unchanged'
+    return 1
+  }
+  zle .reset-prompt
+}
+
 _ansi_record() {
-  builtin print -rn -- "$1" | command "$_ANSI_EXE" __shell-record "$_ANSI_DATABASE" "$_ANSI_SESSION" "$4" "$2" "$3" "$5" "$6" 2>/dev/null
+  builtin print -rn -- "$1" | command "$_ANSI_EXE" __shell-record "$_ANSI_DATABASE" "$7" "$4" "$2" "$3" "$5" "$6" 2>/dev/null
 }
 
 _ansi_flush_commands() {
-  while (( ${#_ANSI_PENDING} >= 6 )); do
-    _ansi_record "${(@)_ANSI_PENDING[1,6]}" || {
+  while (( ${#_ANSI_PENDING} >= 7 )); do
+    _ansi_record "${(@)_ANSI_PENDING[1,7]}" || {
       (( _ANSI_WARNED )) || builtin print -ru2 -- 'ansi: command capture is unavailable; retrying at the next prompt'
       _ANSI_WARNED=1
       return 0
     }
-    _ANSI_PENDING[1,6]=()
+    _ANSI_PENDING[1,7]=()
     _ANSI_WARNED=0
   done
   return 0
@@ -569,8 +601,9 @@ _ansi_preexec() {
   _ANSI_STARTED=$(( EPOCHREALTIME * 1000 ))
   (( ++_ANSI_SEQUENCE ))
   _ANSI_ID="$_ANSI_BINDING:$_ANSI_SEQUENCE"
+  _ANSI_COMMAND_SESSION=$_ANSI_SESSION
   _ANSI_ACTIVE=1
-  _ansi_record "$_ANSI_COMMAND" "$_ANSI_CWD" "$_ANSI_STARTED" "$_ANSI_ID" - - || {
+  _ansi_record "$_ANSI_COMMAND" "$_ANSI_CWD" "$_ANSI_STARTED" "$_ANSI_ID" - - "$_ANSI_COMMAND_SESSION" || {
     (( _ANSI_WARNED )) || builtin print -ru2 -- 'ansi: command capture is unavailable; ordinary shell commands still run'
     _ANSI_WARNED=1
   }
@@ -595,18 +628,18 @@ _ansi_import_history() {
     builtin print -ru2 -- 'ansi: history import is unavailable; retrying at the next prompt'
     _ANSI_WARNED=1
   fi
-  return 0
+  (( complete ))
 }
 
 _ansi_precmd() {
   local ansi_status=$?
   local -i ansi_finished=$(( EPOCHREALTIME * 1000 ))
   if (( _ANSI_ACTIVE )); then
-    if (( ${#_ANSI_PENDING} >= 192 )); then
+    if (( ${#_ANSI_PENDING} >= 224 )); then
       builtin print -ru2 -- 'ansi: capture retry buffer is full; dropping the oldest unrecorded command'
-      _ANSI_PENDING[1,6]=()
+      _ANSI_PENDING[1,7]=()
     fi
-    _ANSI_PENDING+=( "$_ANSI_COMMAND" "$_ANSI_CWD" "$_ANSI_STARTED" "$_ANSI_ID" "$ansi_status" "$ansi_finished" )
+    _ANSI_PENDING+=( "$_ANSI_COMMAND" "$_ANSI_CWD" "$_ANSI_STARTED" "$_ANSI_ID" "$ansi_status" "$ansi_finished" "$_ANSI_COMMAND_SESSION" )
     _ANSI_ACTIVE=0
   fi
   _ansi_flush_commands
@@ -616,4 +649,8 @@ _ansi_precmd() {
 
 add-zsh-hook preexec _ansi_preexec
 add-zsh-hook precmd _ansi_precmd
+if [[ $(zle -l -L clear-screen) != 'zle -N clear-screen _ansi_clear_screen' ]]; then
+  zle -A clear-screen _ansi_original_clear_screen
+fi
+zle -N clear-screen _ansi_clear_screen
 "#;
