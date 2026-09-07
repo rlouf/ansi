@@ -126,18 +126,6 @@ impl<W: Write> HumanTurnPresenter<W> {
         self
     }
 
-    /// Keeps shell commentary visible during its tool without adding scrollback.
-    pub(crate) fn set_transient_commentary(&mut self, text: String) {
-        let Some(digest) = &mut self.digest else {
-            return;
-        };
-        digest.activities.commentary = if self.style == OutputStyle::Ansi && !text.is_empty() {
-            Some(text)
-        } else {
-            None
-        };
-    }
-
     /// Aligns terminal answers with tool results while preserving stdout for pipelines.
     pub(crate) fn render_shell_answer(&mut self, text: &str) -> io::Result<()> {
         if let Some(digest) = &mut self.digest {
@@ -427,7 +415,6 @@ struct ActivityStack {
     completed: VecDeque<CompletedActivity>,
     hidden: usize,
     active: Option<ActiveActivity>,
-    commentary: Option<String>,
 }
 
 impl ActivityStack {
@@ -436,7 +423,6 @@ impl ActivityStack {
             completed: VecDeque::new(),
             hidden: 0,
             active: None,
-            commentary: None,
         }
     }
 
@@ -444,7 +430,6 @@ impl ActivityStack {
         self.completed.clear();
         self.hidden = 0;
         self.active = None;
-        self.commentary = None;
     }
 
     fn push_completed(&mut self, activity: CompletedActivity) {
@@ -621,8 +606,7 @@ impl ActivityStack {
     }
 
     fn rendered(&self) -> Vec<String> {
-        let active_rows =
-            usize::from(self.active.is_some()) + usize::from(self.commentary.is_some());
+        let active_rows = usize::from(self.active.is_some());
         let visible_completed = if self.hidden == 0
             && self.completed.len().saturating_add(active_rows) <= MAX_TRANSIENT_ACTIVITY_ROWS
         {
@@ -646,9 +630,6 @@ impl ActivityStack {
                 continue;
             }
             lines.push(activity.rendered());
-        }
-        if let Some(commentary) = &self.commentary {
-            lines.push(format!("  {commentary}"));
         }
         if let Some(active) = &self.active {
             lines.push(active.rendered());

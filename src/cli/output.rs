@@ -194,8 +194,7 @@ impl<T: Write, W: Write> ShellOutput<T, W> {
             | InterpreterEvent::ActionStarted(_)
             | InterpreterEvent::Status(_)
             | InterpreterEvent::Inspection(_) => {
-                self.trace
-                    .set_transient_commentary(std::mem::take(&mut self.assistant));
+                self.assistant.clear();
                 self.trace.render(event)
             }
             InterpreterEvent::TurnStarted { turn: _, input: _ }
@@ -538,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_commentary_is_transient_during_its_tool_and_cleared_before_the_next_action() {
+    fn shell_activity_omits_intermediate_assistant_messages() {
         let mut output = ShellOutput::new(
             Vec::new(),
             Vec::new(),
@@ -555,6 +554,8 @@ mod tests {
                 kind: crate::interpreter::ActivityKind::Running,
                 elapsed_millis: 1_000,
             }),
+            InterpreterEvent::AssistantDelta(String::from("I'll check ")),
+            InterpreterEvent::AssistantDelta(String::from("the length.")),
             InterpreterEvent::ShellCommand(String::from("wc summary.md")),
             InterpreterEvent::AssistantText(String::from("Final artifact")),
         ] {
@@ -564,15 +565,12 @@ mod tests {
         let (trace, artifact) = output.into_inner().unwrap();
         let trace = String::from_utf8(trace).unwrap();
         assert_eq!(artifact, b"Final artifact");
-        assert!(trace.matches("I'll inspect it.").count() >= 2, "{trace:?}");
-        assert!(
-            trace.contains("\x1b[2m    I'll inspect it.\x1b[0m"),
-            "{trace:?}"
-        );
-        assert!(!trace.contains("I'll inspect it.\n"), "{trace:?}");
-        let (_earlier, next_action) = trace.split_once("wc summary.md").unwrap();
-        assert!(!next_action.contains("I'll inspect it."), "{trace:?}");
-        assert!(next_action.contains("\r\x1b[2K"), "{trace:?}");
+        assert!(!trace.contains("I'll inspect it."), "{trace:?}");
+        assert!(!trace.contains("I'll check"), "{trace:?}");
+        assert!(!trace.contains("the length."), "{trace:?}");
+        assert!(trace.contains("$ cat summary.md"), "{trace:?}");
+        assert!(trace.contains("$ wc summary.md"), "{trace:?}");
+        assert!(trace.contains("\r\x1b[2K"), "{trace:?}");
         assert!(!trace.contains("Final artifact"), "{trace:?}");
     }
 
@@ -611,8 +609,8 @@ mod tests {
         let trace = String::from_utf8(trace).unwrap();
         assert!(trace.contains("thinking"), "{trace:?}");
         assert!(trace.contains('\u{1b}'), "{trace:?}");
-        let (_earlier, closing) = trace.rsplit_once("Checking the file.").unwrap();
-        assert!(closing.contains("\r\x1b[2K\x1b[1A\r\x1b[2K"), "{trace:?}");
+        assert!(!trace.contains("Checking the file."), "{trace:?}");
+        assert!(trace.contains("$ cat file"), "{trace:?}");
         assert!(trace.ends_with("\n\n"), "{trace:?}");
         assert!(!trace.contains("for details"), "{trace:?}");
         assert_eq!(artifact, b"answer");
@@ -664,11 +662,20 @@ mod tests {
             output.begin_submission(1).unwrap();
             let answer = "First line\n\nDeuxième line";
             output
+                .render(&InterpreterEvent::AssistantText(String::from(
+                    "I'll inspect it.",
+                )))
+                .unwrap();
+            output
+                .render(&InterpreterEvent::ShellCommand(String::from("cat file")))
+                .unwrap();
+            output
                 .render(&InterpreterEvent::AssistantText(answer.to_owned()))
                 .unwrap();
             output.finish_turn(TurnOutcome::Succeeded).unwrap();
             let (trace, artifact) = output.into_inner().unwrap();
             let trace = String::from_utf8(trace).unwrap();
+            assert!(!trace.contains("I'll inspect it."), "{trace:?}");
             if stdout_terminal && stderr_terminal {
                 assert!(artifact.is_empty());
                 assert!(

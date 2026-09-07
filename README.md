@@ -65,8 +65,8 @@ ansi history
 The shell stays in the same window. Each call continues its bound conversation;
 there is no second prompt or REPL banner. The current directory is sent on every
 request while the project root stays fixed. Thinking, tool activity, and status
-go to stderr; intermediate model messages are transient in a terminal and
-omitted when stderr is redirected. When both streams are terminals, the final
+go to stderr; intermediate model messages are omitted from both streams.
+When both streams are terminals, the final
 answer is displayed on stderr with the same indentation as tool results.
 Otherwise stdout contains only the exact final answer or artifact. Execution
 is YOLO. Ctrl-C cancels input collection or the active turn and returns to zsh.
