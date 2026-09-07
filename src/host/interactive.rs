@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::host::plugins::{LeaseRequest, PluginJournal, PluginService, ServiceConfig, ShellLease};
+use crate::host::plugins::{
+    LazyPluginService, LeaseRequest, PluginJournal, ServiceConfig, ShellLease,
+};
 use ansi_agent::{Observation, PromptEnvironment, PromptInput, ToolProfile, build_prompt};
 use ansi_dispatch::{
     Attempt, AttemptStatus, Dispatch, DispatchError, QueueItem, QueueItemId, QueueItemStatus,
@@ -359,7 +361,7 @@ pub struct InteractiveHost {
     skills: SkillCatalog,
     pending_notices: Vec<String>,
     guard: Option<tempfile::TempDir>,
-    plugins: Option<Arc<PluginService>>,
+    plugins: Option<Arc<LazyPluginService>>,
     plugin_facts: PluginFacts,
     invocation: InvocationContext,
     input_evidence: Option<String>,
@@ -1047,8 +1049,8 @@ impl InteractiveHost {
     /// approval. A plugin store that cannot be read is reported once and
     /// leaves the shell without plugins.
     fn plugin_lease(&mut self) -> Option<ShellLease> {
-        let service = self.plugins.as_ref()?;
-        let installed = match service.installed() {
+        let plugins = self.plugins.as_ref()?;
+        let installed = match plugins.installed() {
             Ok(installed) => installed,
             Err(error) => {
                 self.pending_notices.push(format!(
@@ -1079,7 +1081,11 @@ impl InteractiveHost {
             event_id: None,
             journal: Arc::clone(&self.plugin_journal),
         };
-        match service.lease(request) {
+        let leased = plugins
+            .service()
+            .map_err(|error| error.to_string())
+            .and_then(|service| service.lease(request).map_err(|error| error.to_string()));
+        match leased {
             Ok(lease) => Some(lease),
             Err(error) => {
                 self.pending_notices
@@ -1470,7 +1476,9 @@ impl InteractiveHost {
                 let status = self
                     .host
                     .run_shell(&invocation, &self.workspace, &environment);
-                if let (Some(service), Some(lease)) = (&self.plugins, &lease) {
+                if let (Some(plugins), Some(lease)) = (&self.plugins, &lease)
+                    && let Some(service) = plugins.started()
+                {
                     service.release(&lease.token);
                 }
                 self.append_plugin_facts()?;
@@ -1491,7 +1499,9 @@ impl InteractiveHost {
                     .map(|lease| lease.environment.clone())
                     .unwrap_or_default();
                 let finished = run_captured(&command, &self.workspace, &environment);
-                if let (Some(service), Some(lease)) = (&self.plugins, &lease) {
+                if let (Some(plugins), Some(lease)) = (&self.plugins, &lease)
+                    && let Some(service) = plugins.started()
+                {
                     service.release(&lease.token);
                 }
                 self.append_plugin_facts()?;
@@ -2275,12 +2285,12 @@ impl PluginJournal for ChannelJournal {
     }
 }
 
-/// Starts a plugin service for a REPL attached to a server, which is
+/// Prepares a plugin service for a REPL attached to a server, which is
 /// another process and cannot share the server's.
-fn own_plugin_service() -> Result<Arc<PluginService>, InterpreterError> {
+fn own_plugin_service() -> Result<Arc<LazyPluginService>, InterpreterError> {
     let config = ServiceConfig::for_this_process()
         .map_err(|error| session_error(format!("plugin service: {error}")))?;
-    PluginService::start(config).map_err(|error| session_error(format!("plugin service: {error}")))
+    Ok(Arc::new(LazyPluginService::new(config)))
 }
 
 #[cfg(test)]

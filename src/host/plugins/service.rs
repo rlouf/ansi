@@ -15,7 +15,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -58,6 +58,10 @@ pub const WEB_FAILED_EVENT: &str = "ansi.web.call.failed";
 const WEB_PROGRAM: &str = "web";
 const WEB_CAPABILITY: &str = "zeta.web_search";
 
+/// Roots are named by process and ordinal, which keeps the socket path
+/// short enough for a Unix socket even under a long temporary directory.
+const ROOT_PREFIX: &str = "ansi-plugins-";
+static NEXT_ROOT: AtomicU64 = AtomicU64::new(1);
 const CATALOGUE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -278,13 +282,15 @@ impl PluginService {
     /// Returns [`ServiceError`] when the directories, the socket, or the
     /// runtime cannot be created.
     pub fn start(config: ServiceConfig) -> Result<Arc<Self>, ServiceError> {
-        let key = Uuid::new_v4().simple().to_string();
+        sweep_stale_roots(&config.runtime_dir);
+        let ordinal = NEXT_ROOT.fetch_add(1, Ordering::SeqCst);
         let root = config
             .runtime_dir
-            .join(format!("ansi-plugins-{}", &key[..12]));
+            .join(format!("{ROOT_PREFIX}{}-{ordinal}", std::process::id()));
         fs::create_dir_all(&root)?;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
         let socket_path = root.join("service.sock");
+        let _stale = fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -324,7 +330,7 @@ impl PluginService {
     ///
     /// Returns [`PluginStoreError`] when a manifest cannot be read.
     pub fn installed(&self) -> Result<Vec<InstalledPlugin>, PluginStoreError> {
-        self.inner.installed()
+        installed_under(&self.inner.config)
     }
 
     /// Issues a lease for one shell.
@@ -389,6 +395,112 @@ impl PluginService {
     }
 }
 
+/// A service that binds its socket on the first lease.
+///
+/// A process that never runs a plugin, such as a one-shot prompt or a
+/// test, then never pays for a socket, a runtime, or a listener thread.
+pub struct LazyPluginService {
+    config: ServiceConfig,
+    started: Mutex<Option<Arc<PluginService>>>,
+}
+
+impl LazyPluginService {
+    /// Remembers where the service will live once it is needed.
+    pub fn new(config: ServiceConfig) -> Self {
+        LazyPluginService {
+            config,
+            started: Mutex::new(None),
+        }
+    }
+
+    /// Reads the installed plugins without starting the service.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginStoreError`] when a manifest cannot be read.
+    pub fn installed(&self) -> Result<Vec<InstalledPlugin>, PluginStoreError> {
+        installed_under(&self.config)
+    }
+
+    /// Returns the running service, starting it the first time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] when the service cannot start; the next
+    /// call tries again.
+    pub fn service(&self) -> Result<Arc<PluginService>, ServiceError> {
+        let mut started = self
+            .started
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(service) = &*started {
+            return Ok(Arc::clone(service));
+        }
+        let service = PluginService::start(self.config.clone())?;
+        *started = Some(Arc::clone(&service));
+        Ok(service)
+    }
+
+    /// Returns the service if it has started.
+    pub fn started(&self) -> Option<Arc<PluginService>> {
+        self.started
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl fmt::Debug for LazyPluginService {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LazyPluginService")
+            .field("started", &self.started().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+fn installed_under(config: &ServiceConfig) -> Result<Vec<InstalledPlugin>, PluginStoreError> {
+    match &config.plugins_dir {
+        Some(directory) => installed_plugins(directory),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Removes the roots left by services whose process died without
+/// dropping them, which a signal does. A root names its process, so a
+/// live one is left alone, as is anything whose name does not parse.
+fn sweep_stale_roots(runtime_dir: &Path) {
+    let Ok(entries) = fs::read_dir(runtime_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix(ROOT_PREFIX) else {
+            continue;
+        };
+        let Some((pid, _key)) = rest.split_once('-') else {
+            continue;
+        };
+        let Ok(pid) = pid.parse::<i32>() else {
+            continue;
+        };
+        if process_is_dead(pid) {
+            let _removed = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn process_is_dead(pid: i32) -> bool {
+    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) {
+        Ok(()) => false,
+        Err(nix::errno::Errno::ESRCH) => true,
+        Err(_other) => false,
+    }
+}
+
 impl Drop for PluginService {
     /// Stops from any thread, including one running another tokio runtime,
     /// which forbids waiting for this one to wind down.
@@ -439,10 +551,7 @@ fn answer(inner: &Inner, handle: &tokio::runtime::Handle, stream: UnixStream) {
 
 impl Inner {
     fn installed(&self) -> Result<Vec<InstalledPlugin>, PluginStoreError> {
-        match &self.config.plugins_dir {
-            Some(directory) => installed_plugins(directory),
-            None => Ok(Vec::new()),
-        }
+        installed_under(&self.config)
     }
 
     /// Lays out, once per grant set, the directory of symlinks a shell with

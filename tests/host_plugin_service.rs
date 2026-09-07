@@ -10,8 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ansi::host::plugins::{
     CALL_COMPLETED_EVENT, CALL_FAILED_EVENT, CALL_STARTED_EVENT, CredentialStore, InvokeRequest,
-    LeaseRequest, PluginJournal, PluginService, ProviderKey, Registration, ServiceConfig,
-    StoredCredential, WEB_COMPLETED_EVENT, WEB_STARTED_EVENT,
+    LazyPluginService, LeaseRequest, PluginJournal, PluginService, ProviderKey, Registration,
+    ServiceConfig, StoredCredential, WEB_COMPLETED_EVENT, WEB_STARTED_EVENT,
 };
 use ansi_agent::{AbortReason, AbortSignal, CommandRunner, ShellContext, SystemCommandRunner};
 use ansi_journal::DraftEvent;
@@ -957,4 +957,55 @@ fn web_cancels_an_in_flight_search_when_its_shell_lease_ends() {
     assert!(reply.stderr.contains("aborted"), "{}", reply.stderr);
     caller.join().unwrap();
     server.join().unwrap();
+}
+
+fn service_roots(runtime_dir: &std::path::Path) -> Vec<String> {
+    let mut roots = Vec::new();
+    for entry in fs::read_dir(runtime_dir).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("ansi-plugins-") {
+            roots.push(name);
+        }
+    }
+    roots.sort();
+    roots
+}
+
+#[test]
+fn a_lazy_service_binds_nothing_until_it_is_asked_for() {
+    let fixture = Fixture::new();
+    let runtime_dir = fixture.config.runtime_dir.clone();
+    let lazy = LazyPluginService::new(fixture.config.clone());
+    let installed = lazy.installed().unwrap();
+    assert_eq!(installed.len(), 1);
+    assert!(lazy.started().is_none());
+    assert!(service_roots(&runtime_dir).is_empty());
+
+    let first = lazy.service().unwrap();
+    let second = lazy.service().unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(service_roots(&runtime_dir).len(), 1);
+    assert!(lazy.started().is_some());
+}
+
+#[test]
+fn starting_sweeps_the_roots_of_dead_processes_and_keeps_the_rest() {
+    let fixture = Fixture::new();
+    let runtime_dir = fixture.config.runtime_dir.clone();
+    let dead = format!("ansi-plugins-{}-1", i32::MAX - 1);
+    let live = format!("ansi-plugins-{}-999", std::process::id());
+    let unnamed = "ansi-plugins-8fe56205b470".to_owned();
+    for name in [&dead, &live, &unnamed] {
+        fs::create_dir_all(runtime_dir.join(name)).unwrap();
+        fs::write(runtime_dir.join(name).join("service.sock"), "").unwrap();
+    }
+
+    let service = fixture.service();
+    let roots = service_roots(&runtime_dir);
+    assert!(!roots.contains(&dead), "{roots:?}");
+    assert!(roots.contains(&live), "{roots:?}");
+    assert!(roots.contains(&unnamed), "{roots:?}");
+    assert_eq!(roots.len(), 3, "{roots:?}");
+    drop(service);
+    assert_eq!(service_roots(&runtime_dir).len(), 2);
 }

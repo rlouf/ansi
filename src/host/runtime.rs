@@ -21,7 +21,7 @@ use serde_json::{Map, Value};
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
-use crate::host::plugins::{LeaseRequest, PluginService, ServiceConfig};
+use crate::host::plugins::{LazyPluginService, LeaseRequest, PluginService, ServiceConfig};
 use crate::host::{
     CancellationToken, ProjectRevision, ProjectRevisionStore, Scheduler, SystemClock, UuidIdSource,
     attempt_completion, host_model,
@@ -91,7 +91,7 @@ struct AgentTask {
     /// Sends durable agent steps and live observations to the runtime actor.
     pub event_sink: Option<AgentEventSink>,
     /// Serves plugins to the run's shell.
-    pub plugins: Option<Arc<PluginService>>,
+    pub plugins: Option<Arc<LazyPluginService>>,
 }
 
 /// Reports one transient observation from an active agent run.
@@ -756,12 +756,12 @@ pub struct Runtime {
     wake: RuntimeWake,
     progress: broadcast::Sender<AgentProgress>,
     thread: Mutex<Option<thread::JoinHandle<()>>>,
-    plugins: Arc<PluginService>,
+    plugins: Arc<LazyPluginService>,
 }
 
 impl Runtime {
     /// Returns the plugin service this runtime serves its shells with.
-    pub fn plugins(&self) -> Arc<PluginService> {
+    pub fn plugins(&self) -> Arc<LazyPluginService> {
         Arc::clone(&self.plugins)
     }
 
@@ -825,11 +825,8 @@ impl Runtime {
             .map_err(|error| RuntimeError::new(format!("cannot open native dispatch: {error}")))?;
         recover_interrupted_jobs(&mut dispatch)?;
         let plugins = ServiceConfig::for_this_process()
-            .map_err(|error| RuntimeError::new(format!("plugin service: {error}")))
-            .and_then(|config| {
-                PluginService::start(config)
-                    .map_err(|error| RuntimeError::new(format!("plugin service: {error}")))
-            })?;
+            .map_err(|error| RuntimeError::new(format!("plugin service: {error}")))?;
+        let plugins = Arc::new(LazyPluginService::new(plugins));
         let (sender, receiver) = mpsc::channel();
         let (wake, _initial_receiver) = RuntimeWake::new();
         let (progress, _initial_progress_receiver) = broadcast::channel(256);
@@ -1148,7 +1145,7 @@ struct ActorState {
     active_egress: BTreeMap<String, ActiveEgress>,
     egress: Option<EgressServices>,
     lanes: Lanes,
-    plugins: Arc<PluginService>,
+    plugins: Arc<LazyPluginService>,
     executors: BTreeMap<String, ExecutorLease>,
     stopping: Option<mpsc::Sender<Result<(), RuntimeError>>>,
 }
@@ -1280,7 +1277,7 @@ fn run_actor(
     agent_runner: Option<Arc<AgentRunner>>,
     egress: Option<EgressServices>,
     lanes: Lanes,
-    plugins: Arc<PluginService>,
+    plugins: Arc<LazyPluginService>,
 ) {
     let now_ms = current_time_ms().unwrap_or(0);
     let mut state = ActorState {
@@ -4704,21 +4701,27 @@ fn plugin_grants(
 ///
 /// The built-in interactive agent may use every installed plugin for
 /// reading and writing; a declared agent uses none until its manifest says
-/// otherwise. A run with nothing granted and no web access gets no lease
-/// and no variables in its shell. A plugin store that cannot be read counts
-/// as nothing installed; the shell then simply lacks the programs.
+/// otherwise. A run with nothing granted and no web access gets no lease,
+/// no variables in its shell, and no service started. A plugin store that
+/// cannot be read fails the run rather than quietly running it without
+/// the programs its agent was promised.
 fn plugin_lease_request(
     task: &AgentTask,
     web_search: Option<ansi_agent::WebSearchConfig>,
 ) -> Result<Option<(Arc<PluginService>, LeaseRequest)>, String> {
-    let (Some(service), Some(sink)) = (task.plugins.clone(), task.event_sink.clone()) else {
+    let (Some(plugins), Some(sink)) = (task.plugins.clone(), task.event_sink.clone()) else {
         return Ok(None);
     };
-    let installed = service.installed().unwrap_or_default();
+    let installed = plugins
+        .installed()
+        .map_err(|error| format!("the installed plugins cannot be read: {error}"))?;
     let grants = plugin_grants(&task.agent, &installed);
     if grants.is_empty() && web_search.is_none() {
         return Ok(None);
     }
+    let service = plugins
+        .service()
+        .map_err(|error| format!("the plugin service cannot start: {error}"))?;
     let request = LeaseRequest {
         session_id: task.session_id.clone(),
         source: ansi_plugin::Source::Model,
@@ -5680,6 +5683,69 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         runtime.shutdown().expect("runtime shutdown");
+    }
+
+    #[test]
+    fn a_plugin_store_that_cannot_be_read_fails_the_run() {
+        let temporary = TempDir::new().expect("temporary directory");
+        let agents = temporary.path().join("agents");
+        fs::create_dir(&agents).expect("agents directory");
+        fs::write(
+            agents.join("worker.md"),
+            "---\nname: Worker\ndescription: Routes events.\naccepts: [example.created]\nmodel: unit-model\n---\nWork.\n",
+        )
+        .expect("agent source");
+        fs::write(
+            temporary.path().join("ansi.toml"),
+            "[[models]]\nname = \"unit-model\"\nmodel = \"unit-model\"\nurl = \"http://127.0.0.1:9/v1/chat/completions\"\n",
+        )
+        .expect("project model configuration");
+        let revision = ProjectRevision::load(temporary.path()).expect("project revision");
+        let plugins_dir = temporary.path().join("plugins");
+        fs::create_dir_all(plugins_dir.join("broken")).expect("plugin directory");
+        fs::write(plugins_dir.join("broken").join("plugin.yaml"), "name: [\n")
+            .expect("broken manifest");
+        let (sender, _receiver) = mpsc::channel();
+        let task = AgentTask {
+            queue_item_id: "queue-1".to_owned(),
+            project_root: temporary.path().to_path_buf(),
+            invocation: InvocationContext::Standalone {
+                cwd: temporary.path().to_path_buf(),
+            },
+            timeline: Vec::new(),
+            agent: revision.agent("worker").expect("worker").clone(),
+            event: Event {
+                id: "event-1".to_owned(),
+                event_type: "example.created".to_owned(),
+                source: "test".to_owned(),
+                payload: Map::new(),
+                idempotency_key: None,
+                caused_by: None,
+                session_id: None,
+                run_id: None,
+                turn_id: None,
+                timestamp_ms: 1,
+                cursor: None,
+            },
+            session_id: "agent/worker/event-1".to_owned(),
+            run_id: "run-1".to_owned(),
+            retry_policy: RetryPolicy::default(),
+            event_sink: Some(AgentEventSink { sender }),
+            plugins: Some(Arc::new(LazyPluginService::new(ServiceConfig {
+                plugins_dir: Some(plugins_dir),
+                credentials: None,
+                cache_dir: None,
+                runtime_dir: temporary.path().join("run"),
+                shim_executable: std::env::current_exe().expect("this executable"),
+            }))),
+        };
+        let Err(error) = plugin_lease_request(&task, None) else {
+            panic!("the store is broken");
+        };
+        assert!(
+            error.starts_with("the installed plugins cannot be read: "),
+            "{error}"
+        );
     }
 
     #[test]
