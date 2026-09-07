@@ -182,6 +182,8 @@ inspection and replay.
 Shell prompts use the REPL's compact activity display, with completed commands
 stacked above the current thinking or running line. Tools and activity stay on
 stderr, leaving redirected stdout for the final answer.
+In terminals, failures stay in that stack as `✗ failed · $ command`.
+Detailed turn inspection retains the captured output.
 
 A normally completed turn returns 0. Runtime failure, incomplete model transport,
 an exhausted step budget, or oversized output returns 1; Ctrl-C returns 130.

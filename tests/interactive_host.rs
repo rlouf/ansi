@@ -1905,7 +1905,7 @@ fn assert_activity_phases(events: &[InterpreterEvent]) {
         "the completed command is delivered before thinking resumes: {events:?}"
     );
     #[cfg(feature = "terminal")]
-    assert_completed_commands_above_thinking(&events[..=resumed_thinking_at], &["sleep 1.2"]);
+    assert_command_rows_above_thinking(&events[..=resumed_thinking_at], &["✓ ran · $ sleep 1.2"]);
     let answered_at = answered_at.expect("the turn answers");
     let last_activity = last_activity.expect("the turn reports activity");
     assert!(
@@ -1962,7 +1962,7 @@ fn an_attached_turn_reports_its_thinking_and_running_phases() {
 }
 
 #[cfg(feature = "terminal")]
-fn assert_completed_commands_above_thinking(events: &[InterpreterEvent], commands: &[&str]) {
+fn assert_command_rows_above_thinking(events: &[InterpreterEvent], labels: &[&str]) {
     use ansi::ui::line::{HumanTurnPresenter, OutputStyle, PresentationMode};
 
     let mut presenter = HumanTurnPresenter::new(Vec::new(), 1, OutputStyle::Ansi);
@@ -1973,27 +1973,25 @@ fn assert_completed_commands_above_thinking(events: &[InterpreterEvent], command
         presenter.render(event).unwrap();
     }
     let output = String::from_utf8(presenter.into_inner().unwrap()).unwrap();
-    let first = format!("✓ ran · $ {}", commands[0]);
-    let start = output.rfind(&first).unwrap_or_else(|| {
+    let start = output.rfind(labels[0]).unwrap_or_else(|| {
         panic!("the completed command remains in the rendered stack: {output:?}")
     });
     let mut rows = output[start..].split("\r\n");
-    for command in commands {
+    for label in labels {
         let row = rows.next().expect("each completed command has a row");
-        assert!(row.contains(&format!("✓ ran · $ {command}")), "{output:?}");
+        assert!(row.contains(label), "{output:?}");
     }
     assert!(
         rows.next().is_some_and(|row| row.contains("◌ thinking")),
         "thinking is directly below the completed commands: {output:?}"
     );
     assert!(!output.contains("✓ ran · $ false"), "{output:?}");
+    assert!(!output.contains("failed · exit 1"), "{output:?}");
 }
 
 #[cfg(feature = "terminal")]
 fn assert_successful_command_stack_survives_a_failure(events: &[InterpreterEvent]) {
     use ansi::interpreter::CommandOutcome;
-    use ansi::ui::line::{HumanTurnPresenter, OutputStyle, PresentationMode};
-
     let mut outcomes = Vec::new();
     let mut two_completed = None;
     let mut after_failure = None;
@@ -2023,20 +2021,19 @@ fn assert_successful_command_stack_survives_a_failure(events: &[InterpreterEvent
         ]
     );
     let two_completed = two_completed.expect("thinking resumes after two successful commands");
-    assert_completed_commands_above_thinking(&events[..=two_completed], &["true", "printf second"]);
+    assert_command_rows_above_thinking(
+        &events[..=two_completed],
+        &["✓ ran · $ true", "✓ ran · $ printf second"],
+    );
     let after_failure = after_failure.expect("thinking resumes after the failed command");
-    assert_completed_commands_above_thinking(&events[..=after_failure], &["true", "printf second"]);
-    let mut presenter = HumanTurnPresenter::new(Vec::new(), 1, OutputStyle::Ansi);
-    presenter
-        .begin_submission(1, PresentationMode::CompactAgentTurn)
-        .unwrap();
-    for event in &events[..=after_failure] {
-        presenter.render(event).unwrap();
-    }
-    let output = String::from_utf8(presenter.into_inner().unwrap()).unwrap();
-    assert!(output.contains("$ false"), "{output:?}");
-    assert!(output.contains("failed · exit 1"), "{output:?}");
-    assert!(!output.contains("✓ ran · $ false"), "{output:?}");
+    assert_command_rows_above_thinking(
+        &events[..=after_failure],
+        &[
+            "✓ ran · $ true",
+            "✓ ran · $ printf second",
+            "✗ failed · $ false",
+        ],
+    );
 }
 
 #[cfg(feature = "terminal")]
