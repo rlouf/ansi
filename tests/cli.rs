@@ -1252,3 +1252,200 @@ fn status_follows_a_symlinked_state_directory() {
         stdout_of(&output)
     );
 }
+
+#[test]
+fn installer_preserves_zsh_configuration_and_rejects_incomplete_installations() {
+    let root = TempDir::new().unwrap();
+    let installer = Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh");
+    let script = r###"set -eu
+installer=$1
+probe_dir=$2
+probe_zsh=$(command -v zsh)
+case_count=0
+fail() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
+pass() { case_count=$((case_count + 1)); printf 'PASS %s\n' "$*"; }
+prepare() {
+    case_dir="$probe_dir/$1"
+    checkout="$case_dir/source checkout"
+    caller="$case_dir/another directory"
+    probe_home="$case_dir/user home"
+    cargo_home="$case_dir/cargo home"
+    stub_bin="$case_dir/stub bin"
+    mkdir -p "$checkout" "$caller" "$probe_home" "$stub_bin"
+    cp "$installer" "$checkout/install.sh"
+    printf '[package]\nname="ansi"\n' > "$checkout/Cargo.toml"
+    printf 'version = 4\n' > "$checkout/Cargo.lock"
+    printf 'export KEEP=unchanged' > "$probe_home/.zshrc"
+    cp "$probe_home/.zshrc" "$case_dir/original.zshrc"
+    : > "$case_dir/cargo.log"
+    : > "$case_dir/init.log"
+    cat > "$stub_bin/rustc" <<'RUST'
+#!/bin/sh
+printf 'rustc %s (fixture)\n' "${STUB_RUST_VERSION:-1.91.0}"
+RUST
+    cat > "$stub_bin/cargo" <<'CARGO'
+#!/bin/sh
+set -eu
+printf '%s\n' "$@" >> "$STUB_CARGO_LOG"
+[ "${STUB_CARGO_FAIL:-0}" = 0 ] || exit 43
+root=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --root ]; then root=$2; shift; fi
+    shift
+done
+[ -n "$root" ] || exit 44
+mkdir -p "$root/bin"
+cp "$STUB_ANSI_TEMPLATE" "$root/bin/ansi"
+chmod +x "$root/bin/ansi"
+CARGO
+    cat > "$case_dir/ansi-template" <<'ANSI'
+#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$STUB_INIT_LOG"
+[ "$#" = 2 ] && [ "$1" = init ] && [ "$2" = zsh ] || exit 70
+[ "${STUB_INIT_FAIL:-0}" = 0 ] || exit 71
+[ "${STUB_INIT_EMPTY:-0}" = 0 ] || exit 0
+if [ "${STUB_INIT_BROKEN:-0}" = 1 ]; then
+    printf 'if then\n'
+else
+    printf '# installed integration fixture\nANSI_INSTALL_PROBE=ready\n'
+fi
+ANSI
+    chmod +x "$stub_bin/cargo" "$stub_bin/rustc" "$case_dir/ansi-template"
+}
+run_installer() {
+    (cd "$caller" && env \
+        HOME="$probe_home" SHELL="$probe_zsh" CARGO_HOME="$cargo_home" \
+        CARGO_INSTALL_ROOT= ZDOTDIR= PATH="$stub_bin:/usr/bin:/bin" \
+        STUB_CARGO_LOG="$case_dir/cargo.log" STUB_INIT_LOG="$case_dir/init.log" \
+        STUB_ANSI_TEMPLATE="$case_dir/ansi-template" \
+        "$@" /bin/sh "$checkout/install.sh") > "$case_dir/run.log" 2>&1
+}
+unchanged() { cmp -s "$probe_home/.zshrc" "$case_dir/original.zshrc" || fail 'startup file changed after failure'; }
+no_build() { [ ! -s "$case_dir/cargo.log" ] || fail 'Cargo ran before prerequisite rejection'; }
+expect_failure() { if run_installer "$@"; then fail 'installer unexpectedly succeeded'; fi; unchanged; }
+prepare 'basic with spaces'
+run_installer || { cat "$case_dir/run.log"; fail 'basic install'; }
+[ -x "$cargo_home/bin/ansi" ] || fail 'missing installed executable'
+grep -Fx -- --locked "$case_dir/cargo.log" >/dev/null || fail 'missing locked build'
+grep -Fx -- "$(CDPATH= cd -P -- "$checkout" && pwd)" "$case_dir/cargo.log" >/dev/null || fail 'source resolved from caller cwd'
+grep -Fx -- "$cargo_home" "$case_dir/cargo.log" >/dev/null || fail 'wrong Cargo root'
+grep -Fx 'init zsh' "$case_dir/init.log" >/dev/null || fail 'binary not verified'
+[ "$(grep -c '^# >>> ansi shell integration >>>$' "$probe_home/.zshrc")" = 1 ] || fail 'missing managed block'
+cp "$probe_home/.zshrc" "$case_dir/first.zshrc"
+run_installer || fail 'second install'
+cmp -s "$probe_home/.zshrc" "$case_dir/first.zshrc" || fail 'non-idempotent startup edit'
+env HOME="$probe_home" ZDOTDIR="$probe_home" PATH=/usr/bin:/bin \
+    STUB_INIT_LOG="$case_dir/init.log" "$probe_zsh" -f -c \
+    'source "$HOME/.zshrc" && source "$HOME/.zshrc" && [[ $ANSI_INSTALL_PROBE = ready && $KEEP = unchanged && $path[1] == "$1/bin" ]] && [[ $(print -rl -- "$path[@]" | /usr/bin/grep -Fxc -- "$1/bin") = 1 ]]' \
+    installer-test "$cargo_home" || fail 'startup source/path behavior'
+pass 'locked checkout install, spaces, preserved content, repeat install and PATH idempotence'
+prepare 'wrong shell'
+expect_failure SHELL=/bin/bash
+no_build
+pass 'non-zsh target rejected before build or edit'
+prepare 'missing shell'
+expect_failure SHELL=
+no_build
+pass 'missing target shell rejected before build or edit'
+prepare 'missing cargo'
+expect_failure PATH="$case_dir/without-cargo"
+no_build
+pass 'missing Cargo rejected before build or edit'
+prepare 'missing rustc'
+rm "$stub_bin/rustc"
+expect_failure PATH="$stub_bin"
+no_build
+pass 'missing rustc rejected before build or edit'
+prepare 'old Rust'
+expect_failure STUB_RUST_VERSION=1.90.9
+no_build
+pass 'Rust older than 1.91 rejected before build or edit'
+prepare 'future Rust'
+run_installer STUB_RUST_VERSION=2.0.0 || fail 'future Rust rejected'
+pass 'future Rust major accepted'
+prepare 'Cargo failure'
+expect_failure STUB_CARGO_FAIL=1
+pass 'build failure leaves startup unchanged'
+prepare 'init failure'
+expect_failure STUB_INIT_FAIL=1
+pass 'installed init failure leaves startup unchanged'
+prepare 'empty init'
+expect_failure STUB_INIT_EMPTY=1
+pass 'empty init leaves startup unchanged'
+prepare 'invalid init'
+expect_failure STUB_INIT_BROKEN=1
+pass 'invalid init syntax leaves startup unchanged'
+prepare 'custom roots'
+config_dir="$case_dir/zsh config"
+install_root="$case_dir/install root's \\path"
+mkdir -p "$config_dir"
+printf 'export CUSTOM=preserved\n' > "$config_dir/.zshrc"
+run_installer ZDOTDIR="$config_dir" CARGO_INSTALL_ROOT="$install_root" || { cat "$case_dir/run.log"; fail 'custom roots'; }
+unchanged
+[ -x "$install_root/bin/ansi" ] || fail 'install root precedence'
+env HOME="$probe_home" ZDOTDIR="$config_dir" PATH=/usr/bin:/bin \
+    STUB_INIT_LOG="$case_dir/init.log" "$probe_zsh" -f -c \
+    'source "$ZDOTDIR/.zshrc" && [[ $ANSI_INSTALL_PROBE = ready && $CUSTOM = preserved && $path[1] == "$1/bin" ]]' \
+    installer-test "$install_root" || fail 'quoted custom root initializer'
+pass 'ZDOTDIR and CARGO_INSTALL_ROOT preserve spaces, apostrophe and backslash'
+prepare 'symlink startup'
+config_target="$case_dir/config target.zsh"
+mv "$probe_home/.zshrc" "$config_target"
+chmod 640 "$config_target"
+ln -s '../config target.zsh' "$probe_home/.zshrc"
+run_installer || { cat "$case_dir/run.log"; fail 'symlink startup'; }
+[ -L "$probe_home/.zshrc" ] || fail 'startup symlink replaced'
+grep -Fx 'export KEEP=unchanged' "$config_target" >/dev/null || fail 'symlink content lost'
+[ "$(ls -l "$config_target" | cut -c 1-10)" = '-rw-r-----' ] || fail 'file permissions changed'
+pass 'symlinked startup target and its permissions preserved'
+prepare 'malformed block'
+printf '\n# >>> ansi shell integration >>>\nmissing end\n' >> "$probe_home/.zshrc"
+cp "$probe_home/.zshrc" "$case_dir/original.zshrc"
+expect_failure
+no_build
+pass 'malformed managed block rejected before build or edit'
+prepare 'fresh home'
+rm "$probe_home/.zshrc"
+run_installer CARGO_HOME= || fail 'fresh home install'
+[ -x "$probe_home/.cargo/bin/ansi" ] || fail 'default install root'
+[ "$(head -n 1 "$probe_home/.zshrc")" = '# >>> ansi shell integration >>>' ] || fail 'fresh startup file'
+pass 'fresh startup file and default HOME/.cargo install root'
+prepare 'updated root'
+run_installer || fail 'initial root install'
+printf '\nexport AFTER_BLOCK=preserved\n' >> "$probe_home/.zshrc"
+new_root="$case_dir/new install root"
+run_installer CARGO_INSTALL_ROOT="$new_root" || fail 'changed install root'
+[ "$(grep -c '^# >>> ansi shell integration >>>$' "$probe_home/.zshrc")" = 1 ] || fail 'updated root duplicated block'
+grep -Fx 'export AFTER_BLOCK=preserved' "$probe_home/.zshrc" >/dev/null || fail 'content after block lost'
+grep -F "$new_root/bin/ansi" "$probe_home/.zshrc" >/dev/null || fail 'new binary path missing'
+if grep -F "$cargo_home/bin/ansi" "$probe_home/.zshrc" >/dev/null; then fail 'old binary path retained'; fi
+pass 'root change replaces one block and preserves following content'
+printf 'PASS all %s installer cases\n' "$case_count"
+"###;
+    let output = Command::new("/bin/sh")
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var_os("PATH").expect("the test has a PATH"),
+        )
+        .env("HOME", root.path())
+        .env("ZDOTDIR", root.path())
+        .env("HISTFILE", root.path().join("history"))
+        .env("TMPDIR", root.path())
+        .arg("-c")
+        .arg(script)
+        .arg("ansi-installer-fixture")
+        .arg(installer)
+        .arg(root.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("the isolated installer fixtures run");
+    assert!(
+        output.status.success(),
+        "installer fixtures failed:\nstdout: {}\nstderr: {}",
+        stdout_of(&output),
+        stderr_of(&output)
+    );
+    assert!(stdout_of(&output).contains("PASS all 16 installer cases"));
+}

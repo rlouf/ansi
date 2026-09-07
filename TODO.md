@@ -176,28 +176,28 @@ behavior only when it is implemented and verified.
 
 ## 7. Install from source with shell integration
 
-- [ ] Add an executable `install.sh` that builds and installs ANSI from the
+- [x] Add an executable `install.sh` that builds and installs ANSI from the
   checkout using Cargo and the lockfile, until GitHub release binaries exist.
   Resolve the source directory relative to the script so invocation works
   from another directory.
-- [ ] Require a zsh setup and return a clear error for unsupported shells
+- [x] Require a zsh setup and return a clear error for unsupported shells
   before building or changing startup files. Check the target user's shell,
   not merely the interpreter executing `install.sh`.
-- [ ] Check build prerequisites and report actionable failures. Document the
+- [x] Check build prerequisites and report actionable failures. Document the
   required Rust version; install into a user-writable location without sudo.
-- [ ] Verify the installed binary provides working `ansi init zsh` output
+- [x] Verify the installed binary provides working `ansi init zsh` output
   before enabling integration. Do not report a complete installation when
   the shell integration is unavailable.
-- [ ] Configure the installed binary's PATH and load its zsh integration in
+- [x] Configure the installed binary's PATH and load its zsh integration in
   the appropriate `.zshrc`, respecting `ZDOTDIR` and quoted paths. Preserve
   existing configuration and make repeated installs idempotent.
-- [ ] Tell the user how to activate integration in the current shell or open
+- [x] Tell the user how to activate integration in the current shell or open
   a new zsh session. Installation must not start a model turn.
-- [ ] Test with temporary install roots and startup files: unsupported shell,
+- [x] Test with temporary install roots and startup files: unsupported shell,
   missing prerequisites, failed build/init, successful installation, repeated
   installation, custom `ZDOTDIR`, and paths with spaces. Failed build/init must
   leave startup configuration unchanged.
-- [ ] Document `./install.sh` as the source-install path and include a real
+- [x] Document `./install.sh` as the source-install path and include a real
   build/install smoke test in an isolated location after integration exists.
 
 ## 8. Finish documentation and acceptance
