@@ -550,7 +550,7 @@ inspection, waits, and attachment do not create additional joins.
 ### `ansi.plugin.invoke`
 
 A plugin shim, the `ansi` binary run under a plugin's name inside a shell
-the broker equipped, sends one request over the Unix socket named by
+the plugin service equipped, sends one request over the Unix socket named by
 `ANSI_PLUGIN_SOCKET` and reads one reply. The framing is this
 specification's; the session rules of §§4–10 do not apply, since one
 connection carries exactly one exchange.

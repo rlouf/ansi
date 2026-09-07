@@ -390,6 +390,14 @@ and `gmail --help` describes every command. The token stays in
 the shell never sees it. `ansi plugins list`, `show`, `accounts`,
 `connect`, `disconnect`, and `remove` manage what is installed.
 
+One plugin service per `ansi` process serves every shell in it. It keeps
+the connection to each server open across turns and caches the server's
+tool catalogue for a day, so a command pays a handshake once. Credentials
+belong to the provider, not the plugin: Gmail and Drive share one Google
+connection, and connecting the second asks Google again for both sets of
+scopes. Plugins on servers of their own, like Linear and Granola, are
+connected one by one.
+
 The built-in agent may use every installed plugin. A declared agent names
 what it may use in its frontmatter, `read` by default:
 
