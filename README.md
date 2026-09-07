@@ -1,6 +1,6 @@
 # ansi
 
-**The inspectable agent REPL.**
+**An agent is a job.**
 
 ansi lets you work with an agent in your terminal, steer it turn by turn, and
 return to the same session later. Every turn, model call, and tool call is
@@ -49,10 +49,92 @@ rename SESSION NAME` names any session. Inside the REPL, `/history`,
 ### Install
 
 ```bash
-cargo install --path .
+./install.sh
 ```
 
-ansi builds with Rust 1.91 or newer.
+The source installer requires Cargo, Rust 1.91 or newer, and zsh as the target
+shell (`$SHELL`). It builds this checkout with the lockfile, installs without
+sudo, and adds an idempotent PATH/integration block to `${ZDOTDIR:-$HOME}/.zshrc`.
+It respects `CARGO_INSTALL_ROOT`, then `CARGO_HOME`, then `~/.cargo` for the
+installation root. Existing startup content is preserved, including a symlinked
+`.zshrc`. A failed build or initializer check leaves startup configuration alone.
+
+Open a new zsh after installation. To opt in from the current interactive zsh
+when the binary is already on PATH:
+
+```zsh
+source <(ansi init zsh)
+ansi 'Explain this repository'
+git diff | ansi 'Review this change' > review.md
+ansi 'Fix the issue you found'
+ansi history
+```
+
+The shell stays in the same window. Each call continues its bound conversation;
+there is no second prompt or REPL banner. The current directory is sent on every
+request while the project root stays fixed. Thinking, tool activity, and status
+go to stderr; stdout contains only the final answer or artifact. Execution is
+YOLO. Ctrl-C cancels input collection or the active turn and returns to zsh.
+
+New interactive shells bind fresh, even with an inherited `ANSI_SESSION`.
+Re-sourcing is idempotent. To select an existing conversation explicitly, use
+its full session ID:
+
+```zsh
+source <(ansi init zsh --session session-ID)
+```
+
+The shell function supplies explicit continuation metadata. Ordinary binary
+invocations inherit lineage through `ANSI_SESSION`; delegation is rejected in
+v0. `env -u ANSI_SESSION ansi 'A separate request'` removes that parent and
+starts an independent one-shot request. Agent-originated recursion and terminal
+background submissions are rejected before work is queued. Only one foreground
+client may hold a bound session at once. Shell jobs unrelated to ANSI keep their
+normal behavior.
+
+The integration records human command text, cwd, timing, and submitted-line
+status. It does **not** capture terminal output: pipe or redirect evidence into
+the next request explicitly. Human observations precede the instruction as
+tagged user data. Agent command outputs stay attached to their actual Bash calls.
+Commands actually executed by the agent, including failed commands and
+multiline scripts, are inserted into native zsh history at the next prompt.
+Up-arrow and Ctrl-R recall them; the journal retains attribution and cwd:
+
+```zsh
+ansi history --json
+ansi history --after 120
+ansi sessions show "$ANSI_SESSION" --last --output
+ansi events --session "$ANSI_SESSION" --json
+```
+
+Native history persistence and pruning remain controlled by zsh settings. ANSI
+does not replace widgets, keybindings, or other hooks, replay execution hooks,
+or write to Atuin's database. Other history products retain their own policies.
+
+Shell-bound model turns have one action tool: Bash. File operations are real
+commands, installed service plugins remain leased CLIs, and enabled web access
+uses `ansi web search 'query'`, `ansi web open URL`, or `ansi web find URL PATTERN`
+inside the agent's shell. Each call runs a fresh `/bin/sh -c` with null stdin;
+exports, aliases, cwd changes, and jobs do not persist between calls or change
+the human shell. Existing plugin capability grants still apply.
+
+Input and the buffered final artifact each have a 1 MiB limit; exceeding a
+limit is an error. Recent human observations have a 32 KiB context limit, with
+omissions reported and older records retained for inspection. Bash retains up
+to 12,000 characters per output stream. Capture retries keep at most 32 human
+commands in memory and warn if an unavailable journal forces a drop.
+
+Client status is 0 for a completed turn, 1 for a failed turn, 2 for invalid or
+unsupported usage, 130 for Ctrl-C, 129/143 for handled HUP/TERM, and 141 for a
+broken output pipe. Completion does not itself prove a repair passed tests.
+Uncatchable termination such as SIGKILL cannot perform client cancellation;
+daemon job ownership and supervision belong to v1. Without a controlling tty,
+the client cannot infer whether a surrounding script used `&`.
+
+V1 adds background jobs, tty stops, `fg`, completion/join, and worktrees. V2 is
+the entire custom ZLE layer: bare prompts, rewriting, and cyan tint. V3 owns
+explicit spawn-environment control, redaction before persistence, and
+forgetting/retention. These are outside v0.
 
 ### Connect a model
 
@@ -80,7 +162,7 @@ expires; run `codex login` once.
 
 ### Agents
 
-Plain `ansi` runs the built-in `interactive` agent with every workspace tool:
+Outside the shell integration, plain `ansi` starts the existing REPL with every workspace tool:
 `read`, `write`, `ls`, `edit`, `patch`, `grep`, `ast_grep`, `bash`, and
 `web_search` on a Codex model. A workspace may declare its own agents as
 Markdown files with YAML frontmatter under `agents/`:
@@ -155,13 +237,16 @@ A prompt argument runs one turn and prints the answer:
 
 ```bash
 ansi 'Explain this repository'
-git diff | ansi -            # `-` reads the prompt from stdin
+git diff | ansi 'Review this' > review.md
+cat prompt.txt | ansi -     # `-` reads the instruction from stdin
 ansi --jsonl 'Run the tests' # newline-delimited runtime events
 ansi --max-steps 3 'Try once or twice'
 ```
 
-When stdout is not a terminal only the answer is printed; the trace goes to
-stderr. `--ephemeral` keeps the run's sessions in a temporary database.
+For one-shot requests, stdout contains the answer and stderr carries the trace.
+With an explicit prompt, redirected stdin is separate evidence; with `-` or no
+prompt, redirected stdin supplies the instruction. Outside a bound shell,
+`--ephemeral` keeps the run's sessions in a temporary database.
 
 ### Work in the REPL
 

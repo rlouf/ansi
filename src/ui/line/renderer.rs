@@ -236,6 +236,13 @@ impl<W: Write> ReplRenderer<W> {
         self.writer.flush()
     }
 
+    /// Separates a completed turn from the next shell prompt.
+    pub(crate) fn blank_line(&mut self) -> io::Result<()> {
+        self.flush()?;
+        self.writer.write_all(b"\n")?;
+        self.writer.flush()
+    }
+
     /// Finishes pending streamed text and returns the underlying writer.
     ///
     /// # Errors

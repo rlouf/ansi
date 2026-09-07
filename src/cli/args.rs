@@ -13,7 +13,7 @@ use super::serve::ServeArgs;
 #[command(
     name = "ansi",
     version,
-    about = "An inspectable agent REPL over a durable runtime",
+    about = "An inspectable agent in your shell, backed by a durable runtime",
     long_about = "ansi is a terminal agent for interactive and one-shot work.\n\nRun it without a prompt to start an interactive session in the current workspace, or provide a prompt for one submission. Every turn is recorded in the shared runtime database, so a session can be resumed, inspected turn by turn, and forked.",
     after_long_help = "Examples:\n  ansi\n  ansi 'Explain this repository'\n  ansi --continue\n  ansi --resume SESSION\n  ansi --agent map 'Refresh the map'\n\nModels:\n  Model profiles are read from ansi.toml in the workspace, then ~/.ansi/models.toml.\n\nEnvironment:\n  XDG_STATE_HOME    Holds interactive input history at $XDG_STATE_HOME/ansi/history [default: ~/.local/state]\n\nRun `ansi <COMMAND> --help` for command-specific workflows.",
     override_usage = "ansi [OPTIONS]\n       ansi [OPTIONS] 'PROMPT'\n       ansi <COMMAND> [OPTIONS]",
@@ -50,6 +50,12 @@ pub(super) struct SharedArgs {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum Command {
+    #[command(about = "Emit integration for the current interactive zsh")]
+    Init(InitArgs),
+    #[command(about = "Inspect recorded human and agent commands without running a turn")]
+    History(HistoryArgs),
+    #[command(about = "Search and read the web through the current agent command's lease")]
+    Web(super::shim::WebArgs),
     #[command(
         about = "Generate a shell completion script",
         long_about = "Generate ansi command and option completions for a supported shell.",
@@ -82,6 +88,39 @@ pub(super) enum Command {
         after_long_help = "Examples:\n  ansi plugins install gmail\n  ansi plugins list\n  ansi plugins show gmail\n  ansi plugins connect gmail --account other@example.com\n  ansi plugins disconnect gmail\n  ansi plugins remove gmail"
     )]
     Plugins(super::plugins::PluginsArgs),
+}
+
+#[derive(Debug, Args)]
+pub(super) struct InitArgs {
+    #[arg(value_name = "SHELL", value_parser = ["zsh"])]
+    pub(super) shell: String,
+    #[arg(
+        long,
+        value_name = "SESSION",
+        help = "Explicitly bind this shell to an existing session"
+    )]
+    pub(super) session: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub(super) struct HistoryArgs {
+    #[arg(
+        long,
+        value_name = "SESSION",
+        help = "Session to inspect; defaults to ANSI_SESSION"
+    )]
+    pub(super) session: Option<String>,
+    #[arg(
+        long,
+        default_value_t = 0,
+        help = "Return records after this journal cursor"
+    )]
+    pub(super) after: u64,
+    #[arg(
+        long,
+        help = "Print records as JSON, including provenance and execution identity"
+    )]
+    pub(super) json: bool,
 }
 
 /// A command whose only option is JSON output.

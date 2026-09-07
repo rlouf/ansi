@@ -21,6 +21,8 @@ use std::io::{self, IsTerminal};
 /// Reports a failed command-line invocation.
 #[derive(Debug)]
 pub enum CliError {
+    /// Reports a downstream reader that closed its stream.
+    BrokenPipe,
     /// Reports a terminal, file, or process failure.
     Io {
         /// Stores the diagnostic.
@@ -41,6 +43,7 @@ pub enum CliError {
 impl CliError {
     const fn exit_code(&self) -> u8 {
         match self {
+            Self::BrokenPipe => 141,
             Self::Usage { message: _message } => 2,
             Self::Io { message: _message } | Self::Session { message: _message } => 1,
         }
@@ -50,6 +53,7 @@ impl CliError {
 impl fmt::Display for CliError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::BrokenPipe => formatter.write_str("downstream pipe closed"),
             Self::Io { message } => write!(formatter, "terminal I/O failed: {message}"),
             Self::Session { message } | Self::Usage { message } => formatter.write_str(message),
         }
@@ -60,6 +64,9 @@ impl Error for CliError {}
 
 impl From<io::Error> for CliError {
     fn from(error: io::Error) -> Self {
+        if error.kind() == io::ErrorKind::BrokenPipe {
+            return Self::BrokenPipe;
+        }
         Self::Io {
             message: error.to_string(),
         }

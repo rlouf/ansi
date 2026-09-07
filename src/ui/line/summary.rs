@@ -76,6 +76,9 @@ pub struct HumanTurnPresenter<W> {
     mode: PresentationMode,
     digest: Option<TurnDigest>,
     hint: DetailHint,
+    style: OutputStyle,
+    durable_plain_activity: bool,
+    plain_activity: Option<ActivityKind>,
 }
 
 impl<W: Write> HumanTurnPresenter<W> {
@@ -87,6 +90,9 @@ impl<W: Write> HumanTurnPresenter<W> {
             mode: PresentationMode::Detailed,
             digest: None,
             hint: DetailHint::ReplShow,
+            style,
+            durable_plain_activity: false,
+            plain_activity: None,
         }
     }
 
@@ -114,6 +120,17 @@ impl<W: Write> HumanTurnPresenter<W> {
         self
     }
 
+    /// Keeps shell activity inspectable when stderr is redirected.
+    pub(crate) fn with_durable_plain_activity(mut self) -> Self {
+        self.durable_plain_activity = self.style == OutputStyle::Plain;
+        self
+    }
+
+    /// Separates a completed turn from the next shell prompt.
+    pub(crate) fn blank_line(&mut self) -> io::Result<()> {
+        self.renderer.blank_line()
+    }
+
     /// Starts rendering one submission under its turn number.
     ///
     /// # Errors
@@ -122,6 +139,7 @@ impl<W: Write> HumanTurnPresenter<W> {
     pub fn begin_submission(&mut self, turn: u64, mode: PresentationMode) -> io::Result<()> {
         self.renderer.set_turn(turn)?;
         self.mode = mode;
+        self.plain_activity = None;
         self.digest = match mode {
             PresentationMode::CompactAgentTurn => Some(TurnDigest::new(turn)),
             PresentationMode::Detailed => None,
@@ -213,6 +231,9 @@ impl<W: Write> HumanTurnPresenter<W> {
             }
             InterpreterEvent::ShellCommand(command) => {
                 digest.activities.start_command(command.clone());
+                if self.durable_plain_activity {
+                    self.renderer.render(output)?;
+                }
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
@@ -224,6 +245,9 @@ impl<W: Write> HumanTurnPresenter<W> {
                     | CommandOutcome::TimedOut
                     | CommandOutcome::Signalled => true,
                 };
+                if self.durable_plain_activity {
+                    self.renderer.render(output)?;
+                }
                 if !failed {
                     digest.activities.finish_command(result.duration_millis);
                     let lines = digest.activities.rendered();
@@ -231,36 +255,59 @@ impl<W: Write> HumanTurnPresenter<W> {
                 }
                 digest.commands_failed = digest.commands_failed.saturating_add(1);
                 let command = digest.activities.take_command();
-                if let Some(command) = command {
-                    self.renderer
-                        .render(&InterpreterEvent::ShellCommand(command))?;
+                if !self.durable_plain_activity {
+                    if let Some(command) = command {
+                        self.renderer
+                            .render(&InterpreterEvent::ShellCommand(command))?;
+                    }
+                    self.renderer.render(output)?;
                 }
-                self.renderer.render(output)?;
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
             InterpreterEvent::Activity(activity) => {
                 digest.activities.observe(*activity);
+                if self.durable_plain_activity && self.plain_activity != Some(activity.kind) {
+                    let status = match activity.kind {
+                        ActivityKind::Thinking { attempt: 1 } => String::from("◌ thinking…"),
+                        ActivityKind::Thinking { attempt } => {
+                            format!("◌ thinking · attempt {attempt}…")
+                        }
+                        ActivityKind::Running => String::from("◌ running…"),
+                    };
+                    self.renderer.render(&InterpreterEvent::Status(status))?;
+                    self.plain_activity = Some(activity.kind);
+                }
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
             InterpreterEvent::ActivityFinished(activity) => {
                 digest.activities.finish(*activity);
+                self.plain_activity = None;
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
             InterpreterEvent::FileEdited(path) => {
                 digest.edited_files.insert(path.clone());
+                if self.durable_plain_activity {
+                    self.renderer.render(output)?;
+                }
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
             InterpreterEvent::ActionStarted(summary) => {
                 digest.activities.start_action(summary);
+                if self.durable_plain_activity {
+                    self.renderer.render(output)?;
+                }
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
             InterpreterEvent::Status(status) => {
                 digest.activities.start_status(status.clone());
+                if self.durable_plain_activity {
+                    self.renderer.render(output)?;
+                }
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
@@ -275,6 +322,8 @@ impl<W: Write> HumanTurnPresenter<W> {
             InterpreterEvent::Error(_error) => {
                 let activity = digest.activities.take_durable_active();
                 match activity {
+                    Some(DurableActivity::Command(_)) | Some(DurableActivity::Status(_))
+                        if self.durable_plain_activity => {}
                     Some(DurableActivity::Command(command)) => {
                         self.renderer
                             .render(&InterpreterEvent::ShellCommand(command))?;

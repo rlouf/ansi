@@ -4,9 +4,14 @@
 //! selected session, and then either submits one prompt or reads events from
 //! the terminal until the person quits.
 
-use std::io::{self, IsTerminal, Read as _, Write as _};
+use std::io::{self, IsTerminal, Read, Write as _};
 use std::num::NonZeroUsize;
+use std::os::fd::AsFd;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use nix::poll::{PollFd, PollFlags, poll};
 
 use clap::Args;
 
@@ -28,7 +33,7 @@ pub(super) struct CliSessionArgs {
     #[arg(
         value_name = "PROMPT",
         help = "Prompt to run; omit for interactive mode",
-        long_help = "Prompt to run; omit for interactive mode.\n\nA given prompt is sent as is and stdin is never read, so a pipe that stays open cannot block the run. Pass `-` to read the prompt from stdin. Without a prompt, redirected stdin is read in full as one prompt."
+        long_help = "Prompt to run; omit for interactive mode.\n\nA given prompt is the instruction; redirected stdin is collected separately as evidence (up to 1 MiB). Terminal stdin is never collected. Pass `-` or omit the prompt to use redirected stdin as the instruction. Ctrl-C cancels input collection."
     )]
     pub(super) prompt: Option<String>,
     #[arg(
@@ -61,6 +66,10 @@ pub(super) struct CliSessionArgs {
         help = "Emit versioned newline-delimited runtime events"
     )]
     pub(super) jsonl: bool,
+    #[arg(long, hide = true, requires = "shell_workspace")]
+    pub(super) shell_session: Option<String>,
+    #[arg(long, hide = true, requires = "shell_session")]
+    pub(super) shell_workspace: Option<PathBuf>,
 }
 
 /// Which session the run opens.
@@ -140,6 +149,8 @@ impl PersistenceArgs {
 /// Everything resolved from the command line before the host exists.
 struct SessionLaunch {
     prompt: Option<String>,
+    input: Option<String>,
+    shell_cwd: Option<PathBuf>,
     workspace: PathBuf,
     database: PathBuf,
     ephemeral: Option<tempfile::TempDir>,
@@ -162,16 +173,34 @@ enum RuntimeChoice {
 }
 
 pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError> {
-    let launch = resolve_launch(args, shared)?;
+    let shell_bound = args.shell_session.is_some();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let received = Arc::new(AtomicUsize::new(0));
+    let input_signal =
+        CancellationSignal::register(Arc::clone(&cancelled), Arc::clone(&received), shell_bound)?;
+    let launch = match resolve_launch(args, shared, &cancelled) {
+        Ok(launch) => launch,
+        Err(_error) if cancelled.load(Ordering::SeqCst) => {
+            return Ok(interruption_exit_code(&received));
+        }
+        Err(error) => return Err(error),
+    };
+    if cancelled.load(Ordering::SeqCst) {
+        return Ok(interruption_exit_code(&received));
+    }
     let jsonl = launch.jsonl;
     let prompt = launch.prompt.clone();
     let persistent = launch.ephemeral.is_none();
     let (mut backend, header) = open_host(launch)?;
-    let _signal =
-        signal_hook::flag::register(signal_hook::consts::SIGINT, backend.cancellation_flag())
-            .map_err(|error| CliError::Io {
-                message: format!("could not install cancellation handler: {error}"),
-            })?;
+    let _signal = CancellationSignal::register(
+        backend.cancellation_flag(),
+        Arc::clone(&received),
+        shell_bound,
+    )?;
+    drop(input_signal);
+    if cancelled.load(Ordering::SeqCst) {
+        return Ok(interruption_exit_code(&received));
+    }
     let hint = match (&prompt, persistent) {
         (None, _persistent) => DetailHint::ReplShow,
         (Some(_prompt), false) => DetailHint::Omitted,
@@ -180,7 +209,11 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
         },
     };
     let mut session = ReplSession::new(header, backend.next_turn());
-    let mut output = CliOutput::new(session.next_turn(), jsonl, hint);
+    let mut output = if shell_bound {
+        CliOutput::shell(session.next_turn(), jsonl)
+    } else {
+        CliOutput::new(session.next_turn(), jsonl, hint)
+    };
     let exit_code = match prompt {
         Some(prompt) => run_one_shot(&mut backend, &mut session, &mut output, prompt)?,
         None => {
@@ -189,10 +222,17 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
         }
     };
     output.finish()?;
+    if received.load(Ordering::SeqCst) != 0 {
+        return Ok(interruption_exit_code(&received));
+    }
     Ok(exit_code)
 }
 
-fn resolve_launch(args: CliSessionArgs, shared: SharedArgs) -> Result<SessionLaunch, CliError> {
+fn resolve_launch(
+    args: CliSessionArgs,
+    shared: SharedArgs,
+    cancelled: &AtomicBool,
+) -> Result<SessionLaunch, CliError> {
     let CliSessionArgs {
         prompt,
         max_steps,
@@ -200,6 +240,8 @@ fn resolve_launch(args: CliSessionArgs, shared: SharedArgs) -> Result<SessionLau
         instructions,
         persistence,
         jsonl,
+        shell_session,
+        shell_workspace,
     } = args;
     if persistence.ephemeral && shared.session_store.is_some() {
         return Err(usage_error("--ephemeral conflicts with --session-store"));
@@ -207,8 +249,56 @@ fn resolve_launch(args: CliSessionArgs, shared: SharedArgs) -> Result<SessionLau
     if let Some(workspace) = &shared.workspace {
         require_workspace_directory(workspace)?;
     }
-    let prompt = one_shot_prompt(prompt)?;
-    let mut session = persistence.request();
+    if std::env::var_os("ANSI_AGENT_EXECUTION").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return Err(usage_error("agent delegation is not supported in v0"));
+    }
+    let shell_cwd = match (&shell_session, &shell_workspace) {
+        (Some(session), Some(_workspace)) => {
+            if std::env::var("ANSI_SESSION").ok().as_deref() != Some(session) {
+                return Err(usage_error("shell session does not match ANSI_SESSION"));
+            }
+            if prompt.is_none() {
+                return Err(usage_error("provide a quoted prompt: ansi 'prompt'"));
+            }
+            if persistence.ephemeral
+                || persistence.continue_session
+                || persistence.resume.is_some()
+                || persistence.name.is_some()
+                || persistence.choose
+            {
+                return Err(usage_error(
+                    "shell-bound prompts cannot select another session",
+                ));
+            }
+            Some(std::env::current_dir()?)
+        }
+        (None, None) => {
+            if let Some(session) = std::env::var_os("ANSI_SESSION")
+                && !session.is_empty()
+            {
+                return Err(usage_error(
+                    "agent delegation is not supported in v0; unset ANSI_SESSION to start independently",
+                ));
+            }
+            None
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(usage_error(
+                "shell binding requires both a session and workspace",
+            ));
+        }
+    };
+    let input = resolve_prompt_input(prompt, io::stdin().is_terminal(), || {
+        read_prompt_input(&mut io::stdin().lock(), cancelled)
+    })?;
+    let PromptInput {
+        prompt,
+        evidence: input,
+    } = input;
+    let mut session = match shell_session {
+        Some(session) => SessionRequest::Resume(session),
+        None => persistence.request(),
+    };
     let name = persistence.name.clone();
     let runtime = match (persistence.local, persistence.attach.clone()) {
         (true, _attach) => RuntimeChoice::Local,
@@ -259,7 +349,11 @@ fn resolve_launch(args: CliSessionArgs, shared: SharedArgs) -> Result<SessionLau
     };
     Ok(SessionLaunch {
         prompt,
-        workspace: shared.workspace.unwrap_or_else(|| PathBuf::from(".")),
+        input,
+        shell_cwd,
+        workspace: shell_workspace
+            .or(shared.workspace)
+            .unwrap_or_else(|| PathBuf::from(".")),
         database,
         ephemeral,
         agent,
@@ -275,6 +369,8 @@ fn resolve_launch(args: CliSessionArgs, shared: SharedArgs) -> Result<SessionLau
 fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, String), CliError> {
     let SessionLaunch {
         prompt: _prompt,
+        input,
+        shell_cwd,
         workspace,
         database,
         ephemeral,
@@ -320,6 +416,12 @@ fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, String), CliErro
             ));
         }
     }
+    match shell_cwd {
+        Some(cwd) => host
+            .configure_shell(cwd, input)
+            .map_err(session_backend_error)?,
+        None => host.set_input_evidence(input),
+    }
     let mut header = host.workspace().display().to_string();
     if let Some(model) = host.model_name() {
         header.push_str(&format!(" · {model}"));
@@ -334,7 +436,7 @@ fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, String), CliErro
 }
 
 /// Returns the server socket when a server serves this database.
-fn served_socket(database: &std::path::Path) -> Result<Option<PathBuf>, CliError> {
+pub(super) fn served_socket(database: &std::path::Path) -> Result<Option<PathBuf>, CliError> {
     let state_dir = database
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."));
@@ -378,9 +480,10 @@ fn run_one_shot(
         output,
     )?;
     session.set_next_turn(backend.next_turn());
-    let exit_code = match &action {
-        Ok(InterpreterOutcome::Continue | InterpreterOutcome::SessionChanged(_)) => 0,
-        Err(_error) => 1,
+    let exit_code = match action.completion {
+        TurnOutcome::Succeeded => 0,
+        TurnOutcome::Failed => 1,
+        TurnOutcome::Cancelled => 130,
     };
     output.finish()?;
     if output.is_human() {
@@ -425,7 +528,7 @@ fn run_interactive(
                     output,
                 )?;
                 session.set_next_turn(backend.next_turn());
-                if let Ok(InterpreterOutcome::SessionChanged(_name)) = &action {
+                if let Ok(InterpreterOutcome::SessionChanged(_name)) = &action.action {
                     session.set_context(backend.session_display_name());
                 }
             }
@@ -448,31 +551,129 @@ fn render_resume_guidance(session: &str) {
     println!("\nSession {session}.\nResume it with: ansi --resume {session}");
 }
 
-/// Resolves the one-shot prompt from the argument and, only when asked, stdin.
-///
-/// A given prompt never touches stdin: reading a pipe that a caller keeps
-/// open would block forever. Stdin is the prompt only when the argument is
-/// `-` or absent, and then an empty stdin is a usage error rather than an
-/// empty submission.
-fn one_shot_prompt(prompt: Option<String>) -> Result<Option<String>, CliError> {
+const MAX_STDIN_BYTES: usize = 1024 * 1024;
+
+struct PromptInput {
+    prompt: Option<String>,
+    evidence: Option<String>,
+}
+
+fn resolve_prompt_input(
+    prompt: Option<String>,
+    terminal: bool,
+    read: impl FnOnce() -> io::Result<String>,
+) -> Result<PromptInput, CliError> {
+    if terminal {
+        if prompt.as_deref() == Some("-") {
+            return Err(usage_error("prompt `-` requires redirected stdin"));
+        }
+        return Ok(PromptInput {
+            prompt,
+            evidence: None,
+        });
+    }
+    let input = read()?;
     match prompt.as_deref() {
-        Some("-") => {}
-        Some(_prompt) => return Ok(prompt),
-        None => {
-            if io::stdin().is_terminal() {
-                return Ok(None);
+        Some("-") | None => {
+            if input.trim().is_empty() {
+                return Err(usage_error("stdin is empty; provide a prompt"));
             }
+            Ok(PromptInput {
+                prompt: Some(input),
+                evidence: None,
+            })
+        }
+        Some(_prompt) => Ok(PromptInput {
+            prompt,
+            evidence: if input.is_empty() { None } else { Some(input) },
+        }),
+    }
+}
+
+fn read_prompt_input(
+    reader: &mut (impl Read + AsFd),
+    cancelled: &AtomicBool,
+) -> io::Result<String> {
+    let mut input = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "input collection cancelled",
+            ));
+        }
+        let mut descriptors = [PollFd::new(reader.as_fd(), PollFlags::POLLIN)];
+        match poll(&mut descriptors, 50_u16) {
+            Ok(0) => continue,
+            Ok(_ready) => {}
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(error) => return Err(io::Error::from_raw_os_error(error as i32)),
+        }
+        let length = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(length) => length,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if input.len().saturating_add(length) > MAX_STDIN_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stdin exceeds the 1 MiB input limit",
+            ));
+        }
+        input.extend_from_slice(&buffer[..length]);
+    }
+    String::from_utf8(input).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn interruption_exit_code(received: &AtomicUsize) -> u8 {
+    match received.load(Ordering::SeqCst) {
+        0 => 130,
+        signal => u8::try_from(128 + signal).unwrap_or(130),
+    }
+}
+
+struct CancellationSignal {
+    registrations: Vec<signal_hook::SigId>,
+}
+
+impl CancellationSignal {
+    fn register(
+        cancelled: Arc<AtomicBool>,
+        received: Arc<AtomicUsize>,
+        shell_bound: bool,
+    ) -> io::Result<Self> {
+        let mut registration = Self {
+            registrations: Vec::new(),
+        };
+        let mut signals = vec![signal_hook::consts::SIGINT];
+        if shell_bound {
+            signals.push(signal_hook::consts::SIGHUP);
+            signals.push(signal_hook::consts::SIGTERM);
+        }
+        for signal in signals {
+            registration
+                .registrations
+                .push(signal_hook::flag::register_usize(
+                    signal,
+                    Arc::clone(&received),
+                    signal as usize,
+                )?);
+            registration
+                .registrations
+                .push(signal_hook::flag::register(signal, Arc::clone(&cancelled))?);
+        }
+        Ok(registration)
+    }
+}
+
+impl Drop for CancellationSignal {
+    fn drop(&mut self) {
+        for registration in &self.registrations {
+            signal_hook::low_level::unregister(*registration);
         }
     }
-    let mut context = String::new();
-    io::stdin().read_to_string(&mut context)?;
-    if context.trim().is_empty() {
-        return Err(usage_error(match prompt {
-            Some(_dash) => "prompt `-` reads stdin, but stdin is empty",
-            None => "no prompt given and stdin is empty",
-        }));
-    }
-    Ok(Some(context))
 }
 
 fn require_workspace_directory(workspace: &std::path::Path) -> Result<(), CliError> {
@@ -525,5 +726,94 @@ fn default_runtime_database() -> Result<PathBuf, CliError> {
 fn terminal_input_error(error: impl std::fmt::Display) -> CliError {
     CliError::Io {
         message: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Write as _};
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::{MAX_STDIN_BYTES, read_prompt_input, resolve_prompt_input};
+
+    #[test]
+    fn terminal_prompt_does_not_read_stdin() {
+        let input = resolve_prompt_input(Some(String::from("review this")), true, || {
+            panic!("terminal stdin must not be collected")
+        })
+        .unwrap();
+        assert_eq!(input.prompt.as_deref(), Some("review this"));
+        assert_eq!(input.evidence, None);
+    }
+
+    #[test]
+    fn explicit_instruction_and_pipe_evidence_stay_separate() {
+        let input = resolve_prompt_input(Some(String::from("review this")), false, || {
+            Ok(String::from("first line\n第二行\n"))
+        })
+        .unwrap();
+        assert_eq!(input.prompt.as_deref(), Some("review this"));
+        assert_eq!(input.evidence.as_deref(), Some("first line\n第二行\n"));
+    }
+
+    #[test]
+    fn explicit_instruction_accepts_empty_redirected_input() {
+        let input =
+            resolve_prompt_input(Some(String::from("hello")), false, || Ok(String::new())).unwrap();
+        assert_eq!(input.prompt.as_deref(), Some("hello"));
+        assert_eq!(input.evidence, None);
+    }
+
+    #[test]
+    fn stdin_prompt_requires_nonempty_redirected_input() {
+        assert!(resolve_prompt_input(None, false, || Ok(String::new())).is_err());
+        assert!(
+            resolve_prompt_input(Some(String::from("-")), false, || {
+                Ok(String::from(" \n"))
+            })
+            .is_err()
+        );
+        assert!(
+            resolve_prompt_input(Some(String::from("-")), true, || {
+                panic!("terminal stdin must not be collected")
+            })
+            .is_err()
+        );
+        let input = resolve_prompt_input(None, false, || Ok(String::from("hello\n"))).unwrap();
+        assert_eq!(input.prompt.as_deref(), Some("hello\n"));
+        assert_eq!(input.evidence, None);
+    }
+
+    #[test]
+    fn bounded_input_keeps_complete_unicode_and_rejects_excess() {
+        let input = "é".repeat(MAX_STDIN_BYTES / 2);
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(input.as_bytes()).unwrap();
+        std::io::Seek::rewind(&mut file).unwrap();
+        let cancelled = AtomicBool::new(false);
+        assert_eq!(read_prompt_input(&mut file, &cancelled).unwrap(), input);
+        file.write_all(b"x").unwrap();
+        std::io::Seek::rewind(&mut file).unwrap();
+        assert_eq!(
+            read_prompt_input(&mut file, &cancelled).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn open_input_pipe_can_be_cancelled_before_eof() {
+        let (mut reader, _writer) = UnixStream::pair().unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancellation = Arc::clone(&cancelled);
+        let worker = std::thread::spawn(move || read_prompt_input(&mut reader, &cancellation));
+        std::thread::sleep(Duration::from_millis(80));
+        cancelled.store(true, Ordering::SeqCst);
+        assert_eq!(
+            worker.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
     }
 }
