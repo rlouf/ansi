@@ -337,25 +337,41 @@ fn validate_events_list(params: &Map<String, Value>) -> Result<(), IpcError> {
 fn validate_session_start(params: &Map<String, Value>) -> Result<(), IpcError> {
     validate_keys(
         params,
-        &["message", "idempotency_key", "agent", "session_id"],
+        &[
+            "message",
+            "idempotency_key",
+            "agent",
+            "session_id",
+            "context",
+        ],
         &["message"],
     )?;
     required_string(params, "message")?;
     optional_string(params, "idempotency_key")?;
     optional_string(params, "agent")?;
     optional_string(params, "session_id")?;
+    if let Some(context) = params.get("context") {
+        if !context.is_object() {
+            return invalid_params("`context` must be an object");
+        }
+    }
     Ok(())
 }
 
 fn validate_session_send(params: &Map<String, Value>) -> Result<(), IpcError> {
     validate_keys(
         params,
-        &["session_id", "message", "idempotency_key"],
+        &["session_id", "message", "idempotency_key", "context"],
         &["session_id", "message"],
     )?;
     required_string(params, "session_id")?;
     required_string(params, "message")?;
     optional_string(params, "idempotency_key")?;
+    if let Some(context) = params.get("context") {
+        if !context.is_object() {
+            return invalid_params("`context` must be an object");
+        }
+    }
     Ok(())
 }
 

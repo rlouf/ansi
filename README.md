@@ -71,6 +71,11 @@ answer is displayed on stderr with the same indentation as tool results.
 Otherwise stdout contains only the exact final answer or artifact. Execution
 is YOLO. Ctrl-C cancels input collection or the active turn and returns to zsh.
 
+Each turn records its own client mode and execution directory. A session can be
+resumed from the standalone REPL with its ordinary tools and agent directory,
+then continued from zsh with Bash-only actions and the shell's current directory.
+Conversation history stays shared; execution and replay use each turn's context.
+
 The session remembers the conversation; each request is a distinct foreground
 job, represented by the runtime's existing turn and run IDs. Finishing a job
 leaves the session available for the next request.

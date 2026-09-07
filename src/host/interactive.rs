@@ -57,6 +57,46 @@ const CAPTURE_LIMIT: usize = 12_000;
 const SHELL_OBSERVATION_LIMIT: usize = 32_768;
 static SESSION_NONCE: AtomicU64 = AtomicU64::new(0);
 
+/// Pins execution and presentation policy to one submitted turn.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum InvocationContext {
+    /// Uses the agent's declared tools and ordinary transcript presentation.
+    Standalone {
+        /// Preserves the resolved agent directory when the turn is queued.
+        cwd: PathBuf,
+    },
+    /// Uses Bash-only actions and a final answer suitable for shell pipelines.
+    Shell {
+        /// Preserves the invoking shell's directory independently of the project.
+        cwd: PathBuf,
+    },
+}
+
+impl InvocationContext {
+    pub(crate) fn cwd(&self) -> &Path {
+        match self {
+            Self::Standalone { cwd } | Self::Shell { cwd } => cwd,
+        }
+    }
+
+    pub(crate) fn is_shell(&self) -> bool {
+        matches!(self, Self::Shell { .. })
+    }
+
+    pub(crate) fn from_value(value: Option<&Value>) -> Result<Option<Self>, String> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let context: Self = serde_json::from_value(value.clone())
+            .map_err(|error| format!("invalid invocation context: {error}"))?;
+        if !context.cwd().is_absolute() {
+            return Err("invocation cwd must be absolute".to_owned());
+        }
+        Ok(Some(context))
+    }
+}
+
 /// Keeps executable history separate from proposals and unavailable outcomes.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ShellCommandRecord {
@@ -300,7 +340,7 @@ pub struct InteractiveHost {
     guard: Option<tempfile::TempDir>,
     plugins: Option<PluginBroker>,
     plugin_facts: PluginFacts,
-    shell_directory: Option<PathBuf>,
+    invocation: InvocationContext,
     input_evidence: Option<String>,
 }
 
@@ -390,6 +430,9 @@ impl InteractiveHost {
             ),
         };
         let mut host = Self {
+            invocation: InvocationContext::Standalone {
+                cwd: super::runtime::agent_base_directory(&agent, &workspace),
+            },
             backend,
             revision,
             revisions,
@@ -405,7 +448,6 @@ impl InteractiveHost {
             guard: None,
             plugins: None,
             plugin_facts: mpsc::channel().1,
-            shell_directory: None,
             input_evidence: None,
         };
         match session {
@@ -430,28 +472,31 @@ impl InteractiveHost {
         self
     }
 
-    /// Selects shell execution without moving the conversation's project root.
+    /// Selects this client's turn policy without moving the session's project root.
     ///
     /// # Errors
     ///
     /// Returns [`InterpreterError`] when the invocation directory is unavailable.
-    pub fn configure_shell(
+    pub fn configure_invocation(
         &mut self,
-        cwd: PathBuf,
+        mut context: InvocationContext,
         input: Option<String>,
     ) -> Result<(), InterpreterError> {
-        let cwd = fs::canonicalize(&cwd).map_err(|error| {
+        let cwd = context.cwd();
+        let cwd = fs::canonicalize(cwd).map_err(|error| {
             session_error(format!(
-                "cannot resolve shell directory {}: {error}",
+                "cannot resolve invocation directory {}: {error}",
                 cwd.display()
             ))
         })?;
         if !cwd.is_dir() {
-            return Err(session_error(
-                "the shell execution directory is not a directory",
-            ));
+            return Err(session_error("the invocation directory is not a directory"));
         }
-        self.shell_directory = Some(cwd);
+        match &mut context {
+            InvocationContext::Standalone { cwd: directory }
+            | InvocationContext::Shell { cwd: directory } => *directory = cwd,
+        }
+        self.invocation = context;
         self.set_input_evidence(input);
         Ok(())
     }
@@ -579,7 +624,7 @@ impl InteractiveHost {
         text: String,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
-        let shell = self.shell_directory.is_some();
+        let shell = self.invocation.is_shell();
         let text = self.shell_prompt(text)?;
         let turn = self.next_turn();
         let started = Instant::now();
@@ -596,6 +641,7 @@ impl InteractiveHost {
                 &self.agent.slug,
                 &self.session,
                 self.revision.revision_id(),
+                &self.invocation,
             )
             .map_err(|error| session_error(error.to_string()))?;
         let queue_item_id = submitted.queue_item_id.clone();
@@ -999,22 +1045,7 @@ impl InteractiveHost {
     fn shell_prompt(&mut self, instruction: String) -> Result<String, InterpreterError> {
         let mut observations = Vec::new();
         let mut omitted = 0;
-        if let Some(cwd) = &self.shell_directory {
-            let event = Event::from_draft(
-                &format!("shell-context-{}", Uuid::new_v4()),
-                now_ms()?,
-                DraftEvent {
-                    event_type: timeline::SHELL_CONTEXT_EVENT.to_owned(),
-                    source: "shell".to_owned(),
-                    payload: json!({"cwd": cwd}).as_object().cloned().unwrap_or_default(),
-                    idempotency_key: None,
-                    caused_by: None,
-                    session_id: Some(self.session.clone()),
-                    run_id: None,
-                    turn_id: None,
-                },
-            );
-            self.append_event(event)?;
+        if self.invocation.is_shell() {
             let session = self.session.clone();
             let records = self.project(move |projection| {
                 let mut after = 0;
@@ -2052,6 +2083,33 @@ fn start_plugin_broker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invocation_context_requires_an_explicit_mode_and_absolute_directory() {
+        assert_eq!(InvocationContext::from_value(None), Ok(None));
+        for value in [
+            json!(null),
+            json!({}),
+            json!({"cwd": "/workspace"}),
+            json!({"mode": "shell", "cwd": "relative"}),
+            json!({"mode": "unknown", "cwd": "/workspace"}),
+            json!({"mode": "shell", "cwd": "/workspace", "extra": true}),
+        ] {
+            assert!(
+                InvocationContext::from_value(Some(&value)).is_err(),
+                "{value}"
+            );
+        }
+        for mode in ["shell", "standalone"] {
+            let context = InvocationContext::from_value(Some(&json!({
+                "mode": mode, "cwd": "/workspace",
+            })))
+            .unwrap()
+            .unwrap();
+            assert_eq!(context.is_shell(), mode == "shell");
+            assert_eq!(context.cwd(), Path::new("/workspace"));
+        }
+    }
 
     fn workspace_with_skill() -> tempfile::TempDir {
         let workspace = tempfile::tempdir().expect("workspace");

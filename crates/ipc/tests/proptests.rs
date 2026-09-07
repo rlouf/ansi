@@ -50,6 +50,47 @@ fn response_error(actions: &[Action]) -> &ErrorObject {
     &response.error
 }
 
+#[test]
+fn session_requests_accept_opaque_context_objects_and_reject_other_types() {
+    for method in ["session.start", "session.send"] {
+        for context in [
+            json!({"vendor": {"mode": "shell"}}),
+            json!(null),
+            json!("shell"),
+            json!([]),
+        ] {
+            let params = InitializeParams {
+                protocol_versions: vec![0],
+                peer: PeerIdentity::new("client", "0"),
+                roles: vec![Role::Client],
+                event_types: None,
+                methods: None,
+                heartbeat_seconds: Some(10.0),
+                max_in_flight: Some(64),
+            };
+            let mut peer = Session::peer(params, ShutdownDirection::RemoteSupervisesLocal);
+            let mut runtime = Session::runtime(
+                RuntimeConfig::new(PeerIdentity::new("runtime", "0")),
+                ShutdownDirection::LocalSupervisesRemote,
+            );
+            establish(&mut peer, &mut runtime);
+            let actions = runtime.receive(Message::Request(Request::new(
+                RequestId::from(2_i64),
+                method,
+                json!({"message": "hello", "session_id": "session-1", "context": context})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )));
+            if context.is_object() {
+                assert!(matches!(only_action(actions), Action::HandleRequest(_)));
+            } else {
+                assert_eq!(response_error(&actions).code, -32602);
+            }
+        }
+    }
+}
+
 fn stable_error_code(error: &ErrorObject) -> Option<&str> {
     error
         .data

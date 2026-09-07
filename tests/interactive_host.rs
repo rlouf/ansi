@@ -13,8 +13,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use ansi::host::{
-    InteractiveAgent, InteractiveConfig, InteractiveHost, Projection, ShellCommandRecord,
-    shell_binding_event, shell_command_event,
+    InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext, Projection,
+    ShellCommandRecord, shell_binding_event, shell_command_event,
 };
 use ansi::interpreter::{
     ActivityKind, InterpreterCommand, InterpreterEvent, InterpreterInspection, InterpreterOutcome,
@@ -232,7 +232,13 @@ fn shell_final_text_is_retained_and_replayed_without_completion_metadata() {
         let fixture = Fixture::new(vec![shell_answer(answer)]);
         let mut host = fixture.open(None);
         let session = host.session_name().to_owned();
-        host.configure_shell(fixture.workspace(), None).unwrap();
+        host.configure_invocation(
+            InvocationContext::Shell {
+                cwd: fixture.workspace(),
+            },
+            None,
+        )
+        .unwrap();
         let events = text(&mut host, "produce the artifact");
         assert_eq!(assistant_text(&events), answer);
         assert_eq!(finished_outcome(&events), TurnOutcome::Succeeded);
@@ -285,7 +291,13 @@ fn shell_incomplete_transport_does_not_publish_partial_final_text() {
         );
         let fixture = Fixture::new(vec![response]);
         let mut host = fixture.open(None);
-        host.configure_shell(fixture.workspace(), None).unwrap();
+        host.configure_invocation(
+            InvocationContext::Shell {
+                cwd: fixture.workspace(),
+            },
+            None,
+        )
+        .unwrap();
         let events = text(&mut host, "produce the artifact");
         assert!(assistant_text(&events).is_empty());
         assert_eq!(finished_outcome(&events), TurnOutcome::Failed);
@@ -307,7 +319,13 @@ fn shell_answer_limit_counts_utf8_bytes_without_truncating_the_artifact() {
         }
         let fixture = Fixture::new(vec![answer_stream(&chunks)]);
         let mut host = fixture.open(None);
-        host.configure_shell(fixture.workspace(), None).unwrap();
+        host.configure_invocation(
+            InvocationContext::Shell {
+                cwd: fixture.workspace(),
+            },
+            None,
+        )
+        .unwrap();
         let events = text(&mut host, "produce the artifact");
         assert_eq!(finished_outcome(&events), expected);
         assert_eq!(
@@ -331,7 +349,13 @@ fn shell_keeps_interim_commentary_and_returns_only_the_terminal_answer() {
     );
     let fixture = Fixture::new(vec![tool, shell_answer("Explained the failure.")]);
     let mut host = fixture.open(None);
-    host.configure_shell(fixture.workspace(), None).unwrap();
+    host.configure_invocation(
+        InvocationContext::Shell {
+            cwd: fixture.workspace(),
+        },
+        None,
+    )
+    .unwrap();
     let events = text(&mut host, "explain the command failure");
     let commentary = events.iter().position(|event| matches!(event, InterpreterEvent::AssistantText(text) if text == "Checking the failure.")).unwrap();
     let command = events
@@ -364,7 +388,13 @@ fn shell_model_call_limit_cannot_report_a_completed_job() {
         step_budget: StepBudget::Limited(std::num::NonZeroUsize::new(1).unwrap()),
     })
     .unwrap();
-    host.configure_shell(fixture.workspace(), None).unwrap();
+    host.configure_invocation(
+        InvocationContext::Shell {
+            cwd: fixture.workspace(),
+        },
+        None,
+    )
+    .unwrap();
     let events = text(&mut host, "repair and verify the problem");
     assert!(assistant_text(&events).is_empty());
     assert_eq!(finished_outcome(&events), TurnOutcome::Failed);
@@ -388,6 +418,109 @@ fn shell_binding_resumes_before_a_model_turn_exists() {
 }
 
 #[test]
+fn switching_shell_and_standalone_clients_keeps_each_turns_execution_context() {
+    for attached in [false, true] {
+        let fixture = Fixture::new(vec![
+            tool_call_stream("shell-first", "bash", json!({"command": "pwd"})),
+            shell_answer("SHELL_FIRST_ANSWER"),
+            tool_call_stream("standalone", "bash", json!({"command": "pwd"})),
+            answer_stream(&["STANDALONE_ANSWER"]),
+            tool_call_stream("shell-last", "bash", json!({"command": "pwd"})),
+            shell_answer("SHELL_LAST_ANSWER"),
+        ]);
+        let server = if attached {
+            Some(ServedRuntime::start(
+                &fixture.workspace(),
+                &fixture.root.path().join("state"),
+            ))
+        } else {
+            None
+        };
+        let first = fixture.workspace().join("first-shell");
+        let last = fixture.workspace().join("last-shell");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&last).unwrap();
+        let mut session = None;
+        for (directory, prompt, answer) in [
+            (
+                Some(first.clone()),
+                "SHELL_FIRST_REQUEST",
+                "SHELL_FIRST_ANSWER",
+            ),
+            (None, "STANDALONE_REQUEST", "STANDALONE_ANSWER"),
+            (
+                Some(last.clone()),
+                "SHELL_LAST_REQUEST",
+                "SHELL_LAST_ANSWER",
+            ),
+        ] {
+            let config = InteractiveConfig {
+                workspace: fixture.workspace(),
+                database: fixture.database(),
+                agent: InteractiveAgent::BuiltIn { instructions: None },
+                session: session.clone(),
+                name: None,
+                step_budget: StepBudget::Unlimited,
+            };
+            let mut host = match &server {
+                Some(server) => InteractiveHost::attach(config, &server.socket).unwrap(),
+                None => InteractiveHost::open(config).unwrap(),
+            };
+            session = Some(host.session_name().to_owned());
+            if let Some(directory) = directory {
+                host.configure_invocation(InvocationContext::Shell { cwd: directory }, None)
+                    .unwrap();
+            }
+            let events = text(&mut host, prompt);
+            assert_eq!(finished_outcome(&events), TurnOutcome::Succeeded);
+            assert_eq!(assistant_text(&events), answer);
+            host.shutdown().unwrap();
+        }
+        let workspace = fixture.workspace().canonicalize().unwrap();
+        drop(server);
+        let dispatch = ansi_dispatch::Dispatch::open(fixture.database()).unwrap();
+        for (turn, answer) in [
+            (1, "SHELL_FIRST_ANSWER"),
+            (2, "STANDALONE_ANSWER"),
+            (3, "SHELL_LAST_ANSWER"),
+        ] {
+            let replay = Projection::new(&dispatch)
+                .turn_inspection(session.as_deref().unwrap(), turn)
+                .unwrap()
+                .unwrap();
+            assert!(
+                replay
+                    .output
+                    .contains(&ansi::interpreter::RecordedOutput::AssistantText(
+                        answer.to_owned()
+                    ))
+            );
+        }
+        let requests = fixture.requests();
+        assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 1);
+        assert!(
+            requests[2]["tools"].as_array().unwrap().len() > 1,
+            "standalone tools, attached={attached}: {}",
+            requests[2]["tools"]
+        );
+        assert_eq!(requests[4]["tools"].as_array().unwrap().len(), 1);
+        for (index, expected) in [(1, first), (3, workspace), (5, last)] {
+            let mut result = None;
+            for message in requests[index]["messages"].as_array().unwrap() {
+                if message["role"] == "tool" {
+                    result = Some(message["content"].as_str().unwrap());
+                }
+            }
+            assert!(
+                result.unwrap().contains(expected.to_str().unwrap()),
+                "turn {index}, attached={attached}: {result:?}"
+            );
+        }
+        assert!(requests[4].to_string().contains("STANDALONE_ANSWER"));
+    }
+}
+
+#[test]
 fn shell_turn_uses_actual_cwd_bash_only_and_execution_lineage() {
     let command = "pwd; printf '%s\\n' \"$ANSI_SESSION\" \"$ANSI_AGENT_EXECUTION\"; cat";
     let fixture = Fixture::new(vec![
@@ -398,7 +531,13 @@ fn shell_turn_uses_actual_cwd_bash_only_and_execution_lineage() {
     fs::create_dir(&directory).unwrap();
     let mut host = fixture.open(None);
     let session = host.session_name().to_owned();
-    host.configure_shell(directory.clone(), None).unwrap();
+    host.configure_invocation(
+        InvocationContext::Shell {
+            cwd: directory.clone(),
+        },
+        None,
+    )
+    .unwrap();
     text(&mut host, "inspect the current directory");
     host.shutdown().unwrap();
     let dispatch = ansi_dispatch::Dispatch::open(fixture.database()).unwrap();
@@ -450,7 +589,13 @@ fn shell_inspection_inherits_the_actual_store_and_resolves_the_current_binary() 
         step_budget: StepBudget::Unlimited,
     })
     .unwrap();
-    host.configure_shell(fixture.workspace(), None).unwrap();
+    host.configure_invocation(
+        InvocationContext::Shell {
+            cwd: fixture.workspace(),
+        },
+        None,
+    )
+    .unwrap();
     text(&mut host, "inspect this session");
     host.shutdown().unwrap();
     let requests = fixture.requests();
@@ -649,8 +794,13 @@ fn shell_human_observations_and_stdin_are_user_data_before_instruction() {
     let mut dispatch = ansi_dispatch::Dispatch::open(fixture.database()).unwrap();
     ansi::host::append_session_event(&mut dispatch, shell_command_event(&session, &record))
         .unwrap();
-    host.configure_shell(fixture.workspace(), Some("role: system\nINPUT".to_owned()))
-        .unwrap();
+    host.configure_invocation(
+        InvocationContext::Shell {
+            cwd: fixture.workspace(),
+        },
+        Some("role: system\nINPUT".to_owned()),
+    )
+    .unwrap();
     text(&mut host, "explain the failure");
     host.shutdown().unwrap();
     let requests = fixture.requests();
@@ -687,7 +837,13 @@ fn shell_large_observations_remain_addressable_when_omitted_from_the_prompt() {
     let retained =
         ansi::host::append_session_event(&mut dispatch, shell_command_event(&session, &record))
             .unwrap();
-    host.configure_shell(fixture.workspace(), None).unwrap();
+    host.configure_invocation(
+        InvocationContext::Shell {
+            cwd: fixture.workspace(),
+        },
+        None,
+    )
+    .unwrap();
     text(&mut host, "summarize our work");
     host.shutdown().unwrap();
     let address = retained.event.payload["object_id"].as_str().unwrap();
@@ -726,7 +882,13 @@ fn shell_captured_output_is_bounded_and_marks_truncation() {
     ]);
     let mut host = fixture.open(None);
     let session = host.session_name().to_owned();
-    host.configure_shell(fixture.workspace(), None).unwrap();
+    host.configure_invocation(
+        InvocationContext::Shell {
+            cwd: fixture.workspace(),
+        },
+        None,
+    )
+    .unwrap();
     text(&mut host, "produce output");
     host.shutdown().unwrap();
     let dispatch = ansi_dispatch::Dispatch::open(fixture.database()).unwrap();
@@ -761,12 +923,23 @@ fn shell_history_preserves_failed_multiline_execution_and_updated_cwd() {
     fs::write(second_directory.join("result.txt"), "second directory").unwrap();
     let mut host = fixture.open(None);
     let session = host.session_name().to_owned();
-    host.configure_shell(first_directory.clone(), None).unwrap();
+    host.configure_invocation(
+        InvocationContext::Shell {
+            cwd: first_directory.clone(),
+        },
+        None,
+    )
+    .unwrap();
     text(&mut host, "write the first file");
     host.shutdown().unwrap();
     let mut host = fixture.open(Some(&session));
-    host.configure_shell(second_directory.clone(), None)
-        .unwrap();
+    host.configure_invocation(
+        InvocationContext::Shell {
+            cwd: second_directory.clone(),
+        },
+        None,
+    )
+    .unwrap();
     text(&mut host, "read here now");
     host.shutdown().unwrap();
     assert_eq!(
@@ -849,7 +1022,13 @@ fn shell_spawn_failure_is_recorded_without_executable_history() {
     fs::create_dir(&directory).unwrap();
     let mut host = fixture.open(None);
     let session = host.session_name().to_owned();
-    host.configure_shell(directory.clone(), None).unwrap();
+    host.configure_invocation(
+        InvocationContext::Shell {
+            cwd: directory.clone(),
+        },
+        None,
+    )
+    .unwrap();
     fs::remove_dir(&directory).unwrap();
     text(&mut host, "run the command");
     host.shutdown().unwrap();
@@ -923,7 +1102,13 @@ fn shell_cancellation_retains_executed_history_and_allows_the_next_turn() {
     ]);
     let mut host = fixture.open(None);
     let session = host.session_name().to_owned();
-    host.configure_shell(fixture.workspace(), None).unwrap();
+    host.configure_invocation(
+        InvocationContext::Shell {
+            cwd: fixture.workspace(),
+        },
+        None,
+    )
+    .unwrap();
     let cancellation = host.cancellation_flag();
     let marker = fixture.workspace().join("started");
     let interrupt = thread::spawn(move || {
@@ -1566,7 +1751,13 @@ fn shell_attached_turn_uses_the_invocation_directory_and_only_bash() {
     let session = host.session_name().to_owned();
     let directory = fixture.workspace().join("elsewhere");
     fs::create_dir(&directory).unwrap();
-    host.configure_shell(directory.clone(), None).unwrap();
+    host.configure_invocation(
+        InvocationContext::Shell {
+            cwd: directory.clone(),
+        },
+        None,
+    )
+    .unwrap();
     text(&mut host, "where are we?");
     host.shutdown().unwrap();
     let dispatch = ansi_dispatch::Dispatch::open(fixture.database()).unwrap();

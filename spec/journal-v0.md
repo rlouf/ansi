@@ -244,7 +244,7 @@ that appends them.
 
 | type | source | payload | appended by |
 |---|---|---|---|
-| `session.message.requested` | `user` | `message`, `agent_id`, `session_id`, `run_id` | dispatch, for a direct user turn; binds one queue item on the session in the same transaction |
+| `session.message.requested` | `user` | `message`, `agent_id`, `session_id`, `run_id`, optional `context` | dispatch, for a direct user turn; binds one queue item and its host-owned invocation context on the session in the same transaction |
 | `agent.<slug>.scheduled` | `scheduler` | `date` (calendar date), `timestamp` (RFC 3339 occurrence) | the host's scheduler, as ordinary application ingress; idempotency key `schedule:<slug>:<cron>:<timestamp>` |
 | any declared application type | connector or caller identity | the declared schema | `ingest_event`; routed by the manifest's `accepts` declarations |
 

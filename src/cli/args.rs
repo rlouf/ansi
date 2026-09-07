@@ -1,12 +1,12 @@
 //! Declares the root command tree and the arguments shared across subcommands.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 use clap_complete::Shell;
 
 use super::inspect::{EventsArgs, SessionsArgs};
-use super::repl::CliSessionArgs;
 use super::serve::ServeArgs;
 
 #[derive(Debug, Parser)]
@@ -147,4 +147,114 @@ pub(super) struct CompletionArgs {
         help = "Shell whose completion script to generate"
     )]
     pub(super) shell: Shell,
+}
+
+/// Everything the root command accepts when it runs a session.
+#[derive(Debug, Args)]
+pub(super) struct CliSessionArgs {
+    #[arg(
+        value_name = "PROMPT",
+        help = "Prompt to run; omit for interactive mode",
+        long_help = "Prompt to run; omit for interactive mode.\n\nA given prompt is the instruction; redirected stdin is collected separately as evidence (up to 1 MiB). Terminal stdin is never collected. Pass `-` or omit the prompt to use redirected stdin as the instruction. Ctrl-C cancels input collection."
+    )]
+    pub(super) prompt: Option<String>,
+    #[arg(
+        long,
+        value_name = "N",
+        help_heading = "Agent behavior",
+        help = "Limit model calls for one submission; unlimited when omitted"
+    )]
+    pub(super) max_steps: Option<NonZeroUsize>,
+    #[arg(
+        long,
+        value_name = "SLUG",
+        help_heading = "Agent behavior",
+        help = "Run as an agent declared in the workspace's agents directory"
+    )]
+    pub(super) agent: Option<String>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "agent",
+        help_heading = "Agent behavior",
+        help = "Replace the built-in agent's instructions with the file's contents"
+    )]
+    pub(super) instructions: Option<PathBuf>,
+    #[command(flatten)]
+    pub(super) persistence: PersistenceArgs,
+    #[arg(
+        long = "jsonl",
+        help_heading = "Output",
+        help = "Emit versioned newline-delimited runtime events"
+    )]
+    pub(super) jsonl: bool,
+    #[arg(long, hide = true, requires = "shell_workspace")]
+    pub(super) shell_session: Option<String>,
+    #[arg(long, hide = true, requires = "shell_session")]
+    pub(super) shell_workspace: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "shell_session")]
+    pub(super) shell_history_notice: Option<PathBuf>,
+}
+
+/// Which session the run opens.
+#[derive(Debug, Args)]
+pub(super) struct PersistenceArgs {
+    #[arg(
+        long = "new",
+        conflicts_with_all = ["resume", "continue_session", "choose", "ephemeral", "name"],
+        help_heading = "Sessions",
+        help = "Start a fresh conversation in the integrated zsh; optionally provide a prompt"
+    )]
+    pub(super) new_session: bool,
+    #[arg(
+        long,
+        value_name = "SESSION",
+        conflicts_with_all = ["ephemeral", "continue_session"],
+        help_heading = "Sessions",
+        help = "Resume a session by its full or short ID"
+    )]
+    pub(super) resume: Option<String>,
+    #[arg(
+        long = "continue",
+        conflicts_with_all = ["ephemeral", "resume"],
+        help_heading = "Sessions",
+        help = "Resume the most recently active session in this workspace"
+    )]
+    pub(super) continue_session: bool,
+    #[arg(
+        long,
+        conflicts_with_all = ["ephemeral", "resume", "continue_session", "name", "jsonl"],
+        help_heading = "Sessions",
+        help = "Pick a session from a numbered list before starting"
+    )]
+    pub(super) choose: bool,
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with_all = ["ephemeral", "resume", "continue_session"],
+        help_heading = "Sessions",
+        help = "Name the new session so it can be resumed by name"
+    )]
+    pub(super) name: Option<String>,
+    #[arg(
+        long,
+        conflicts_with_all = ["session_store", "resume", "continue_session", "name", "choose"],
+        help_heading = "Sessions",
+        help = "Keep this run's sessions in a temporary database that is discarded on exit"
+    )]
+    pub(super) ephemeral: bool,
+    #[arg(
+        long,
+        conflicts_with = "attach",
+        help_heading = "Runtime",
+        help = "Run the runtime in this process even if a server is serving the database"
+    )]
+    pub(super) local: bool,
+    #[arg(
+        long,
+        value_name = "SOCKET",
+        help_heading = "Runtime",
+        help = "Attach to the server listening on this socket instead of the default"
+    )]
+    pub(super) attach: Option<PathBuf>,
 }

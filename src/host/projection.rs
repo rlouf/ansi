@@ -15,10 +15,8 @@ use ansi_journal::{Event, EventFilter};
 use ansi_substrate::Object;
 use serde_json::{Map, Value};
 
-use crate::host::ShellCommandRecord;
-use crate::host::timeline::{
-    NAME_EVENT, SHELL_BINDING_EVENT, SHELL_COMMAND_EVENT, SHELL_CONTEXT_EVENT,
-};
+use crate::host::timeline::{NAME_EVENT, SHELL_BINDING_EVENT, SHELL_COMMAND_EVENT};
+use crate::host::{InvocationContext, ShellCommandRecord};
 use crate::interpreter::{
     ActionSummary, CommandFinished, CommandOutputInspection, CommandTermination, InterpreterEvent,
     RecordedOutput, RequestInspection, TurnInspection, TurnSummary, compact_command_result,
@@ -236,17 +234,19 @@ impl<'a> Projection<'a> {
         let mut output = Vec::new();
         if let Some(run) = self.turn_run(&item)? {
             let events = self.run_events(&run)?;
-            let mut shell = false;
-            let before = events.first().and_then(|event| event.cursor);
-            for context in self.session_events(session)? {
-                if context.cursor >= before {
-                    break;
+            let requested = self.dispatch.get_event(item.event_id())?;
+            let context = InvocationContext::from_value(requested.as_ref().and_then(|event| {
+                if event.event_type == "session.message.requested" {
+                    event.payload.get("context")
+                } else {
+                    None
                 }
-                if context.event_type == SHELL_CONTEXT_EVENT {
-                    shell = true;
-                    break;
-                }
-            }
+            }))
+            .map_err(|_error| DispatchError::CorruptJournal {
+                cursor: requested.as_ref().and_then(|event| event.cursor),
+                field: "invocation context",
+            })?;
+            let shell = context.is_some_and(|context| context.is_shell());
             let mut pending = Vec::new();
             for event in &events {
                 if shell && event.event_type == MODEL_CALL_EVENT {
@@ -821,24 +821,30 @@ mod tests {
             (2, "runtime.attempt.completed"),
             (3, "runtime.attempt.failed"),
             (4, "runtime.attempt.cancelled"),
+            (5, "runtime.attempt.completed"),
         ] {
-            if number == 2 {
-                let mut context =
-                    terminal_event("ansi.shell.context", json!({"cwd": "/workspace"}));
-                context.id = "context-1".to_owned();
-                context.run_id = None;
-                dispatch.append_trusted_event(context).unwrap();
-            }
             let run = format!("run-{number}");
+            let mut request = SessionMessageRequest::new(
+                "review the changes",
+                "interactive",
+                "session-1".parse().unwrap(),
+                "revision-1",
+                run.parse().unwrap(),
+            );
+            if number != 1 {
+                request = request.with_context(
+                    json!({
+                        "mode": if number == 5 { "standalone" } else { "shell" },
+                        "cwd": "/workspace",
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                );
+            }
             let submitted = dispatch
                 .submit_session_message(
-                    &SessionMessageRequest::new(
-                        "review the changes",
-                        "interactive",
-                        "session-1".parse().unwrap(),
-                        "revision-1",
-                        run.parse().unwrap(),
-                    ),
+                    &request,
                     SessionMessageIdentities::new(
                         RuntimeEventIdentity::new(format!("unused-{number}"), 1234).unwrap(),
                         RuntimeEventIdentity::new(format!("input-{number}"), 1234).unwrap(),
@@ -898,13 +904,15 @@ mod tests {
                 RecordedOutput::AssistantText("artifact".to_owned()),
             ]
         );
-        let ordinary = Projection::new(&dispatch)
-            .turn_inspection("session-1", 1)
-            .unwrap()
-            .unwrap();
-        assert!(ordinary.output.contains(&RecordedOutput::AssistantText(
-            "uncommitted model text".to_owned()
-        )));
+        for number in [1, 5] {
+            let ordinary = Projection::new(&dispatch)
+                .turn_inspection("session-1", number)
+                .unwrap()
+                .unwrap();
+            assert!(ordinary.output.contains(&RecordedOutput::AssistantText(
+                "uncommitted model text".to_owned()
+            )));
+        }
         assert!(
             Projection::new(&dispatch)
                 .run_events("run-2")

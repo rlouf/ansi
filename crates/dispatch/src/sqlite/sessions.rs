@@ -183,6 +183,9 @@ fn session_message_requested_event(
 ) -> Event {
     let mut payload = Map::new();
     payload.insert("message".to_owned(), Value::String(request.message.clone()));
+    if let Some(context) = &request.context {
+        payload.insert("context".to_owned(), Value::Object(context.clone()));
+    }
     payload.insert(
         "agent_id".to_owned(),
         Value::String(request.agent_id.clone()),

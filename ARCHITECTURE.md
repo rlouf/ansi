@@ -54,6 +54,29 @@ first prompt. Each foreground invocation supplies its current directory while
 retaining the bound project revision and session identity. The local and IPC
 backends use the same submission path.
 
+The session owns conversation identity and project binding. A host-owned
+`InvocationContext` selects `shell` or `standalone` mode and an execution cwd
+for each requested turn. Mode selects tools, runtime controls, command recording,
+and response presentation; cwd only selects the execution directory. Standalone
+clients resolve the agent's declared base directory, while shell clients supply
+their actual directory.
+
+The context travels with the message through local submission or IPC
+`session.start/send`. Dispatch stores the opaque object on
+`session.message.requested` atomically with the queue binding. Execution,
+retries, recovery, and replay read that turn's snapshot. The host rejects invalid
+context before queueing. Events without context use ordinary agent behavior;
+historical `ansi.shell.context` facts no longer select mode or cwd, and older
+records are not migrated.
+
+CLI arguments live in `cli/args.rs`. `cli/entry.rs` resolves launches, collects
+stdin, opens hosts, wires cancellation, and submits one-shot prompts as literal
+`InterpreterRequest::Text`. `cli/repl.rs` owns the terminal loop, slash-command
+parsing path, and `ReplSession` state. Both use `SessionHost` and the shared
+submission and activity presentation in `cli/output.rs`. Keeping launch code in
+the existing entry module makes it larger, but gives the REPL a narrow ownership
+boundary without adding another execution or presentation layer.
+
 Shell turns expose Bash alone. Runtime publish/wait/cancel controls remain
 available to other agent invocations but are explicitly disabled for this
 surface. Files are read and edited through real shell commands; installed

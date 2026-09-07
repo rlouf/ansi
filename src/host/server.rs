@@ -236,6 +236,7 @@ impl ApplicationState {
             session,
             revision.revision_id().to_owned(),
             optional_string(&params, "idempotency_key")?,
+            params.get("context").cloned(),
         )
     }
 
@@ -271,6 +272,7 @@ impl ApplicationState {
             session,
             revision.revision_id().to_owned(),
             optional_string(&params, "idempotency_key")?,
+            params.get("context").cloned(),
         )
     }
 
@@ -281,6 +283,7 @@ impl ApplicationState {
         session: String,
         revision_id: String,
         idempotency_key: Option<String>,
+        context: Option<Value>,
     ) -> Result<Value, ErrorObject> {
         let session_id =
             SessionId::from_str(&session).map_err(|_error| invalid_parameter("session_id"))?;
@@ -288,6 +291,11 @@ impl ApplicationState {
             .map_err(|error| application_error("run_identity", error))?;
         let mut request =
             SessionMessageRequest::new(message, agent, session_id, revision_id, run_id);
+        super::InvocationContext::from_value(context.as_ref())
+            .map_err(|error| application_error("invalid_invocation_context", error))?;
+        if let Some(Value::Object(context)) = context {
+            request = request.with_context(context);
+        }
         if let Some(key) = idempotency_key {
             request = request.with_idempotency_key(key);
         }

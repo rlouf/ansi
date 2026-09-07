@@ -3605,6 +3605,12 @@ fn direct_session_message_cancels_wait_and_binds_queue_atomically() {
         "revision-2",
         RunId::from_str("run-direct").unwrap(),
     )
+    .with_context(
+        json!({"mode": "shell", "cwd": "/workspace"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    )
     .with_idempotency_key("session.message:session-direct:request-1");
 
     let submitted = dispatch
@@ -3650,6 +3656,7 @@ fn direct_session_message_cancels_wait_and_binds_queue_atomically() {
             "agent_id": "worker",
             "session_id": "session-direct",
             "run_id": "run-direct",
+            "context": {"mode": "shell", "cwd": "/workspace"},
         })
     );
     assert_eq!(
@@ -3682,6 +3689,22 @@ fn direct_session_message_cancels_wait_and_binds_queue_atomically() {
     assert!(!repeated.changed());
     assert_eq!(repeated.event_id(), "direct-message-requested");
     assert_eq!(repeated.events().len(), 2);
+    let changed_context = request.clone().with_context(
+        json!({"mode": "standalone", "cwd": "/elsewhere"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    assert!(dispatch
+        .submit_session_message(
+            &changed_context,
+            SessionMessageIdentities::new(
+                RuntimeEventIdentity::new("context-conflict-cancelled", 400).unwrap(),
+                RuntimeEventIdentity::new("context-conflict-requested", 401).unwrap(),
+                RuntimeEventIdentity::new("context-conflict-available", 402).unwrap(),
+            ),
+        )
+        .is_err());
     assert_eq!(
         dispatch.list_events(&EventFilter::default()).unwrap().len(),
         4

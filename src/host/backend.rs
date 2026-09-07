@@ -149,7 +149,18 @@ impl Backend {
         agent: &str,
         session: &str,
         revision_id: &str,
+        context: &super::InvocationContext,
     ) -> Result<SubmittedTurn, BackendError> {
+        if !context.cwd().is_absolute() {
+            return Err(BackendError("invocation cwd must be absolute".to_owned()));
+        }
+        let context =
+            serde_json::to_value(context).map_err(|error| BackendError(error.to_string()))?;
+        let Value::Object(context) = context else {
+            return Err(BackendError(
+                "invocation context must be an object".to_owned(),
+            ));
+        };
         match self {
             Self::Local(runtime) => {
                 let run_id = format!("run-{}", Uuid::new_v4());
@@ -159,7 +170,8 @@ impl Backend {
                     parse_id::<SessionId>(session)?,
                     revision_id,
                     parse_id::<RunId>(&run_id)?,
-                );
+                )
+                .with_context(context);
                 let now = now_ms()?;
                 let identities = SessionMessageIdentities::new(
                     runtime_identity(now)?,
@@ -189,6 +201,7 @@ impl Backend {
                 };
                 let mut params = Map::new();
                 params.insert("message".to_owned(), Value::String(message.to_owned()));
+                params.insert("context".to_owned(), Value::Object(context));
                 params.insert("session_id".to_owned(), Value::String(session.to_owned()));
                 let method = if started {
                     "session.send"

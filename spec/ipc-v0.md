@@ -462,6 +462,19 @@ optional members beyond §7, each a non-empty string or `null`:
 The runtime also accepts `ansi.*` events through `events.publish`. They are
 facts, never queueable ingress (see the journal-v0 appendix).
 
+`session.start` and `session.send` additionally accept an optional `context`
+object. Dispatch persists it unchanged on the requested-message event in the
+same transaction as the queue binding; retries with the same idempotency key
+must retain the same context. IPC validates the object shape, while the host
+validates its contents before queueing.
+
+The ansi host accepts `{"mode":"shell","cwd":"/absolute/path"}` or
+`{"mode":"standalone","cwd":"/absolute/path"}`. Both fields are required;
+unknown fields, unknown modes, relative paths, and `null` are rejected. Mode
+selects tool policy and response presentation independently of cwd. When
+context is absent, the host uses ordinary agent behavior and the queued
+revision's agent directory. It never inherits mode from earlier turns.
+
 ### `ansi.plugin.invoke`
 
 A plugin shim, the `ansi` binary run under a plugin's name inside a shell

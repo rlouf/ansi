@@ -75,6 +75,14 @@ behavior only when it is implemented and verified.
   A one-shot client's exit must not discard its bound conversation.
 - [x] Send the actual invocation cwd to execution on every request, separately
   from the stable project root; test it by changing directory between turns.
+- [x] Persist explicit shell/standalone mode and cwd on each requested turn,
+  atomically with its queue binding, through both local and IPC submission.
+  Keep dispatch/IPC context opaque; validate it in the host. Test client switching,
+  turn-specific replay, queued context across restart/retry, and idempotency
+  conflicts when context changes. Do not infer mode from historical shell events.
+- [x] Keep shared launch/input/cancellation and one-shot orchestration in the
+  CLI entry module, arguments in the argument module, and terminal editing and
+  REPL state in the REPL module. Reuse the same host and activity presenter.
 - [x] Rotate explicitly with `ansi --new`, optionally followed by a prompt.
   Keep `clear`, Ctrl-L, and all ZLE widgets untouched. Preserve previous sessions,
   native history, and an active compound line's starting session. Validate reset
@@ -265,6 +273,19 @@ behavior only when it is implemented and verified.
   an unmet requirement complete merely because a narrower demo works.
 
 ### Validation evidence
+
+Shell and REPL separation validation:
+
+- All 570 workspace/all-target tests passed across 37 suites, including all
+  47 CLI tests, with isolated home, configuration, and state directories.
+- A shell → standalone → shell regression first reproduced the inherited
+  Bash-only tool schema, then passed for local and attached hosts. Live output,
+  actual command directories, conversation continuity, and replay are checked.
+- Queued turns retain their own context after later submissions, restart, and
+  retry. IPC accepts opaque objects; the host rejects malformed invocation
+  fields, and dispatch rejects changed context under the same idempotency key.
+- The embedded zsh integration remains byte-for-byte unchanged. Formatting and
+  workspace/all-target/all-feature Clippy pass through pre-commit.
 
 Shell hook simplification and explicit rotation validation:
 
