@@ -49,16 +49,18 @@ pub enum ArgKind {
 }
 
 /// One declared argument.
+///
+/// An argument is named for the tool input field, or URL placeholder, its
+/// value is written to. It is given by position, in the order declared, or
+/// by a long flag, which defaults to the field name in kebab case.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArgSpec {
-    /// The name in the manifest.
-    pub name: String,
-    /// The 1-based position for a positional argument.
-    pub positional: Option<u32>,
-    /// The long flag name for a flag argument.
+    /// The tool input field or URL placeholder the value is written to.
+    pub field: String,
+    /// Whether the value is given by position rather than by flag.
+    pub positional: bool,
+    /// The long flag, for an argument given by flag.
     pub flag: Option<String>,
-    /// The input field the value is written to.
-    pub target: String,
     /// The value used when the argument is absent.
     pub default: Option<Value>,
     /// The largest accepted integer.
@@ -82,6 +84,9 @@ pub enum Encoding {
 }
 
 /// The fields a conversation renderer reads from each message.
+///
+/// Every field is named by the manifest; nothing here belongs to one
+/// service.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadSpec {
@@ -92,40 +97,15 @@ pub struct ThreadSpec {
     /// The attachment list field of a message.
     pub attachments: String,
     /// The message id field.
-    #[serde(default = "default_id")]
     pub id: String,
     /// The date field.
-    #[serde(default = "default_date")]
     pub date: String,
     /// The sender field.
-    #[serde(default = "default_from")]
     pub from: String,
     /// The recipient list field.
-    #[serde(default = "default_to")]
     pub to: String,
     /// The subject field.
-    #[serde(default = "default_subject")]
     pub subject: String,
-}
-
-fn default_id() -> String {
-    "id".to_owned()
-}
-
-fn default_date() -> String {
-    "date".to_owned()
-}
-
-fn default_from() -> String {
-    "sender".to_owned()
-}
-
-fn default_to() -> String {
-    "toRecipients".to_owned()
-}
-
-fn default_subject() -> String {
-    "subject".to_owned()
 }
 
 /// How a result is shown by default.
@@ -206,16 +186,16 @@ pub enum ParsedArgv {
 /// ```
 /// # let source = br#"
 /// # name: echo
-/// # version: 1
+/// # version: 2
 /// # description: Echoes.
 /// # server: {transport: http, url: https://example.test/mcp}
-/// # auth: {kind: oauth2, provider: google, scopes: [read], accounts: single}
+/// # auth: {provider: google, scopes: [read]}
 /// # commands:
 /// #   say:
 /// #     tool: say
 /// #     permission: read
 /// #     args:
-/// #       text: {positional: 1}
+/// #       - {field: text, positional: true}
 /// #     output: text
 /// # "#;
 /// let manifest = ansi_plugin::parse_manifest(source).unwrap();
@@ -274,8 +254,15 @@ fn insert_leaf(tree: &mut BTreeMap<String, Command>, segments: &[&str], leaf: Co
 fn leaf_command(name: &str, spec: &CommandSpec) -> Command {
     let leaf_name = name.rsplit('.').next().unwrap_or(name).to_owned();
     let mut command = Command::new(leaf_name);
+    let mut position = 0;
     for arg in &spec.args {
-        command = command.arg(clap_arg(arg));
+        let index = if arg.positional {
+            position += 1;
+            Some(position)
+        } else {
+            None
+        };
+        command = command.arg(clap_arg(arg, index));
     }
     command = command
         .arg(
@@ -306,16 +293,21 @@ fn output_flag_id(flag: &str) -> String {
     format!("output-file:{flag}")
 }
 
-fn clap_arg(spec: &ArgSpec) -> Arg {
-    let mut arg = Arg::new(spec.name.clone());
-    match (&spec.positional, &spec.flag) {
+fn clap_arg(spec: &ArgSpec, position: Option<usize>) -> Arg {
+    let mut arg = Arg::new(spec.field.clone());
+    let value_name = match spec.kind {
+        ArgKind::Int => "N".to_owned(),
+        ArgKind::File => "PATH".to_owned(),
+        ArgKind::String | ArgKind::Bool => spec.field.to_ascii_uppercase(),
+    };
+    match (position, &spec.flag) {
         (Some(position), _) => {
             arg = arg
-                .index(*position as usize)
-                .value_name(spec.name.to_ascii_uppercase());
+                .index(position)
+                .value_name(spec.field.to_ascii_uppercase());
         }
         (None, Some(flag)) => {
-            arg = arg.long(flag.clone());
+            arg = arg.long(flag.clone()).value_name(value_name);
         }
         (None, None) => {}
     }
@@ -326,14 +318,6 @@ fn clap_arg(spec: &ArgSpec) -> Arg {
         ArgKind::String | ArgKind::Int | ArgKind::File => {
             if spec.repeatable {
                 arg = arg.action(ArgAction::Append);
-            }
-            arg = arg.value_name(match spec.kind {
-                ArgKind::Int => "N",
-                ArgKind::File => "PATH",
-                ArgKind::String | ArgKind::Bool => "TEXT",
-            });
-            if spec.positional.is_some() {
-                arg = arg.value_name(spec.name.to_ascii_uppercase());
             }
             arg = arg.required(spec.required);
         }
@@ -363,16 +347,16 @@ fn clap_arg(spec: &ArgSpec) -> Arg {
 /// ```
 /// # let source = br#"
 /// # name: echo
-/// # version: 1
+/// # version: 2
 /// # description: Echoes.
 /// # server: {transport: http, url: https://example.test/mcp}
-/// # auth: {kind: oauth2, provider: google, scopes: [read], accounts: single}
+/// # auth: {provider: google, scopes: [read]}
 /// # commands:
 /// #   say:
 /// #     tool: say
 /// #     permission: read
 /// #     args:
-/// #       text: {positional: 1}
+/// #       - {field: text, positional: true}
 /// #     output: text
 /// # "#;
 /// use ansi_plugin::ParsedArgv;
@@ -426,7 +410,7 @@ pub fn parse_argv(manifest: &PluginManifest, argv: &[String]) -> Result<ParsedAr
     for arg in &spec.args {
         let value = read_value(arg, current)?;
         if let Some(value) = value {
-            values.insert(arg.target.clone(), value);
+            values.insert(arg.field.clone(), value);
         }
     }
     let format = if current.get_flag("json") {
@@ -458,28 +442,28 @@ pub fn parse_argv(manifest: &PluginManifest, argv: &[String]) -> Result<ParsedAr
 fn read_value(spec: &ArgSpec, matches: &clap::ArgMatches) -> Result<Option<Value>, PluginError> {
     match spec.kind {
         ArgKind::Bool => {
-            if matches.get_flag(&spec.name) {
+            if matches.get_flag(&spec.field) {
                 return Ok(Some(Value::Bool(true)));
             }
             Ok(None)
         }
         ArgKind::Int => {
             let mut numbers = Vec::new();
-            let Some(texts) = matches.get_many::<String>(&spec.name) else {
+            let Some(texts) = matches.get_many::<String>(&spec.field) else {
                 return Ok(None);
             };
             for text in texts {
                 let number: i64 = text.parse().map_err(|_| {
                     PluginError::new(
                         ErrorCode::InvalidArguments,
-                        format!("{} must be an integer, not {text}", spec.name),
+                        format!("{} must be an integer, not {text}", spec.field),
                     )
                 })?;
                 if let Some(max) = spec.max {
                     if number > max {
                         return Err(PluginError::new(
                             ErrorCode::InvalidArguments,
-                            format!("{} must be at most {max}", spec.name),
+                            format!("{} must be at most {max}", spec.field),
                         ));
                     }
                 }
@@ -491,7 +475,7 @@ fn read_value(spec: &ArgSpec, matches: &clap::ArgMatches) -> Result<Option<Value
             Ok(numbers.pop())
         }
         ArgKind::String | ArgKind::File => {
-            let Some(texts) = matches.get_many::<String>(&spec.name) else {
+            let Some(texts) = matches.get_many::<String>(&spec.field) else {
                 return Ok(None);
             };
             let mut strings = Vec::new();

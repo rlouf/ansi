@@ -12,16 +12,16 @@ use ansi_plugin::{ErrorCode, OAuthProvider, PluginName, parse_manifest};
 
 const GMAIL: &str = r#"
 name: gmail
-version: 1
+version: 2
 description: Search and read Gmail.
 server: {transport: http, url: https://gmailmcp.example.test/mcp/v1}
-auth: {kind: oauth2, provider: google, scopes: [https://www.googleapis.com/auth/gmail.readonly], accounts: multiple}
+auth: {provider: google, scopes: [https://www.googleapis.com/auth/gmail.readonly]}
 commands:
   search:
     tool: search_threads
     permission: read
     args:
-      query: {positional: 1}
+      - {field: query, positional: true}
     output: text
 "#;
 

@@ -4730,7 +4730,7 @@ mod tests {
     #[test]
     fn plugin_grants_follow_the_agent_declaration() {
         let manifest = ansi_plugin::parse_manifest(
-            b"name: gmail\nversion: 1\ndescription: Mail.\nserver: {transport: http, url: https://s.test/mcp}\nauth: {kind: oauth2, provider: google, scopes: [s], accounts: single}\ncommands:\n  search:\n    tool: search\n    permission: read\n    output: text\n",
+            b"name: gmail\nversion: 2\ndescription: Mail.\nserver: {transport: http, url: https://s.test/mcp}\nauth: {provider: google, scopes: [s]}\ncommands:\n  search:\n    tool: search\n    permission: read\n    output: text\n",
         )
         .unwrap();
         let installed = vec![crate::host::plugins::InstalledPlugin {

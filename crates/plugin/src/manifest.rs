@@ -12,6 +12,9 @@ use crate::command::{
 };
 use crate::permission::Permission;
 
+/// The manifest format this crate reads.
+pub const MANIFEST_VERSION: u32 = 2;
+
 /// Why a manifest document is not a valid plugin declaration.
 ///
 /// # Examples
@@ -146,8 +149,6 @@ pub struct AuthSpec {
     pub provider: OAuthProvider,
     /// The scopes the read commands need, requested at connect time.
     pub scopes: Vec<String>,
-    /// Whether more than one account may be connected.
-    pub accounts: Accounts,
     /// A tool whose result names the connected account, when the provider
     /// offers no identity endpoint of its own.
     pub identity: Option<IdentitySpec>,
@@ -175,21 +176,12 @@ pub enum OAuthProvider {
 }
 
 /// The authentication kinds a plugin may declare.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthKind {
+    #[default]
     /// OAuth 2.0 authorization code with PKCE, run by the host.
     Oauth2,
-}
-
-/// How many accounts a plugin may hold at once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Accounts {
-    /// One account; `--account` is never needed.
-    Single,
-    /// Several; `--account` is required once more than one is connected.
-    Multiple,
 }
 
 /// A validated plugin declaration.
@@ -199,16 +191,16 @@ pub enum Accounts {
 /// ```
 /// let source = br#"
 /// name: echo
-/// version: 1
+/// version: 2
 /// description: Echoes.
 /// server: {transport: http, url: https://example.test/mcp}
-/// auth: {kind: oauth2, provider: google, scopes: [read], accounts: single}
+/// auth: {provider: google, scopes: [read]}
 /// commands:
 ///   say:
 ///     tool: say
 ///     permission: read
 ///     args:
-///       text: {positional: 1}
+///       - {field: text, positional: true}
 ///     output: text
 /// "#;
 /// let manifest = ansi_plugin::parse_manifest(source).unwrap();
@@ -257,10 +249,10 @@ struct ServerDocument {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AuthDocument {
+    #[serde(default)]
     kind: AuthKind,
     provider: OAuthProvider,
     scopes: Vec<String>,
-    accounts: Accounts,
     identity: Option<IdentitySpec>,
 }
 
@@ -272,7 +264,7 @@ struct CommandDocument {
     http: Option<HttpDocument>,
     permission: Permission,
     #[serde(default)]
-    args: BTreeMap<String, ArgDocument>,
+    args: Vec<ArgDocument>,
     output: OutputDocument,
 }
 
@@ -286,9 +278,10 @@ struct HttpDocument {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ArgDocument {
-    positional: Option<u32>,
+    field: String,
+    #[serde(default)]
+    positional: bool,
     flag: Option<String>,
-    maps: Option<String>,
     default: Option<Value>,
     max: Option<i64>,
     kind: Option<ArgKind>,
@@ -355,8 +348,11 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
     } = document;
 
     let name = PluginName::new(name)?;
-    if version == 0 {
-        return Err(ManifestError::new(Some("version"), "must be at least 1"));
+    if version != MANIFEST_VERSION {
+        return Err(ManifestError::new(
+            Some("version"),
+            format!("must be {MANIFEST_VERSION}"),
+        ));
     }
     if description.trim().is_empty() {
         return Err(ManifestError::new(Some("description"), "must not be empty"));
@@ -378,7 +374,6 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         kind,
         provider,
         scopes,
-        accounts,
         identity,
     } = auth;
     if let Some(identity) = &identity {
@@ -399,7 +394,6 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         kind,
         provider,
         scopes,
-        accounts,
         identity,
     };
     if commands.is_empty() {
@@ -513,106 +507,93 @@ fn validate_command(name: &str, document: CommandDocument) -> Result<CommandSpec
         }
     };
 
-    let mut positions = BTreeSet::new();
+    let mut fields = BTreeSet::new();
     let mut flags = BTreeSet::new();
-    let mut targets = BTreeSet::new();
     let mut validated_args = Vec::new();
-    for (arg_name, document) in args {
-        let field = format!("{prefix}.args.{arg_name}");
+    for document in args {
         let ArgDocument {
+            field: arg_field,
             positional,
             flag,
-            maps,
             default,
             max,
             kind,
             required,
             repeatable,
         } = document;
+        let location = format!("{prefix}.args.{arg_field}");
+        if arg_field.is_empty() {
+            return Err(ManifestError::new(
+                Some(&format!("{prefix}.args")),
+                "an argument must name its field",
+            ));
+        }
+        if !fields.insert(arg_field.clone()) {
+            return Err(ManifestError::new(
+                Some(&location),
+                "the field is declared twice",
+            ));
+        }
         let kind = kind.unwrap_or(ArgKind::String);
-        if let Some(flag) = &flag {
-            if flag.is_empty() || flag.starts_with('-') {
+        let flag = if positional {
+            if flag.is_some() {
                 return Err(ManifestError::new(
-                    Some(&field),
-                    "flag must be a bare name without dashes",
+                    Some(&location),
+                    "a positional argument has no flag",
                 ));
             }
-            if flag == "json" || flag == "account" || flag == "help" {
+            if repeatable {
                 return Err(ManifestError::new(
-                    Some(&field),
-                    format!("--{flag} is provided by the runtime"),
+                    Some(&location),
+                    "positional arguments cannot repeat",
                 ));
             }
+            match kind {
+                ArgKind::Bool => {
+                    return Err(ManifestError::new(
+                        Some(&location),
+                        "positional arguments cannot be booleans",
+                    ));
+                }
+                ArgKind::String | ArgKind::Int | ArgKind::File => {}
+            }
+            None
+        } else {
+            let flag = flag.unwrap_or_else(|| kebab_case(&arg_field));
+            validate_flag(&location, &flag)?;
             if !flags.insert(flag.clone()) {
                 return Err(ManifestError::new(
-                    Some(&field),
-                    format!("flag {flag} is declared twice"),
+                    Some(&location),
+                    format!("--{flag} is declared twice"),
                 ));
             }
-        }
-        match (positional, &flag) {
-            (Some(position), None) => {
-                if position == 0 {
-                    return Err(ManifestError::new(Some(&field), "positions start at 1"));
-                }
-                if !positions.insert(position) {
-                    return Err(ManifestError::new(
-                        Some(&field),
-                        format!("position {position} is declared twice"),
-                    ));
-                }
-                if repeatable {
-                    return Err(ManifestError::new(
-                        Some(&field),
-                        "positional arguments cannot repeat",
-                    ));
-                }
-                match kind {
-                    ArgKind::Bool => {
-                        return Err(ManifestError::new(
-                            Some(&field),
-                            "positional arguments cannot be booleans",
-                        ));
-                    }
-                    ArgKind::String | ArgKind::Int | ArgKind::File => {}
-                }
-            }
-            (None, Some(_)) => {}
-            (Some(_), Some(_)) => {
-                return Err(ManifestError::new(
-                    Some(&field),
-                    "is both positional and a flag",
-                ));
-            }
-            (None, None) => {
-                return Err(ManifestError::new(
-                    Some(&field),
-                    "must be positional or declare a flag",
-                ));
-            }
-        }
+            Some(flag)
+        };
         match (kind, &default) {
             (ArgKind::Int, Some(Value::Number(number))) => {
                 if number.as_i64().is_none() {
                     return Err(ManifestError::new(
-                        Some(&field),
+                        Some(&location),
                         "default must be an integer",
                     ));
                 }
             }
             (ArgKind::Int, Some(_)) => {
                 return Err(ManifestError::new(
-                    Some(&field),
+                    Some(&location),
                     "default must be an integer",
                 ));
             }
             (ArgKind::String | ArgKind::File, Some(Value::String(_))) => {}
             (ArgKind::String | ArgKind::File, Some(_)) => {
-                return Err(ManifestError::new(Some(&field), "default must be a string"));
+                return Err(ManifestError::new(
+                    Some(&location),
+                    "default must be a string",
+                ));
             }
             (ArgKind::Bool, Some(_)) => {
                 return Err(ManifestError::new(
-                    Some(&field),
+                    Some(&location),
                     "booleans default to false",
                 ));
             }
@@ -623,28 +604,17 @@ fn validate_command(name: &str, document: CommandDocument) -> Result<CommandSpec
                 ArgKind::Int => {}
                 ArgKind::String | ArgKind::Bool | ArgKind::File => {
                     return Err(ManifestError::new(
-                        Some(&field),
+                        Some(&location),
                         "max applies to integers only",
                     ));
                 }
             }
         }
-        let target = maps.clone().unwrap_or_else(|| arg_name.clone());
-        if !targets.insert(target.clone()) {
-            return Err(ManifestError::new(
-                Some(&field),
-                format!("two arguments map onto {target}"),
-            ));
-        }
-        let required = match required {
-            Some(required) => required,
-            None => positional.is_some(),
-        };
+        let required = required.unwrap_or(positional);
         validated_args.push(ArgSpec {
-            name: arg_name,
+            field: arg_field,
             positional,
             flag,
-            target,
             default,
             max,
             kind,
@@ -652,20 +622,7 @@ fn validate_command(name: &str, document: CommandDocument) -> Result<CommandSpec
             repeatable,
         });
     }
-    let count = positions.len() as u32;
-    if let Some(last) = positions.iter().next_back() {
-        if *last != count {
-            return Err(ManifestError::new(
-                Some(&format!("{prefix}.args")),
-                "positions must be contiguous from 1",
-            ));
-        }
-    }
-    validated_args.sort_by(|left, right| {
-        left.positional
-            .cmp(&right.positional)
-            .then_with(|| left.name.cmp(&right.name))
-    });
+    let targets = fields;
 
     match &backend {
         Backend::Tool { fixed, .. } => {
@@ -761,6 +718,57 @@ fn validate_command(name: &str, document: CommandDocument) -> Result<CommandSpec
         args: validated_args,
         output,
     })
+}
+
+/// Turns a field name into its default flag: `pageSize` becomes
+/// `page-size`, `file_id` becomes `file-id`.
+pub fn kebab_case(field: &str) -> String {
+    let mut output = String::with_capacity(field.len() + 2);
+    let mut previous_lower = false;
+    for character in field.chars() {
+        if character == '_' {
+            output.push('-');
+            previous_lower = false;
+            continue;
+        }
+        if character.is_ascii_uppercase() {
+            if previous_lower {
+                output.push('-');
+            }
+            output.push(character.to_ascii_lowercase());
+            previous_lower = false;
+            continue;
+        }
+        output.push(character);
+        previous_lower = character.is_ascii_lowercase() || character.is_ascii_digit();
+    }
+    output
+}
+
+fn validate_flag(location: &str, flag: &str) -> Result<(), ManifestError> {
+    if flag.is_empty() || flag.starts_with('-') {
+        return Err(ManifestError::new(
+            Some(location),
+            "flag must be a bare name without dashes",
+        ));
+    }
+    for character in flag.chars() {
+        let allowed =
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-';
+        if !allowed {
+            return Err(ManifestError::new(
+                Some(location),
+                format!("--{flag} must use lowercase letters, digits, and hyphens"),
+            ));
+        }
+    }
+    if flag == "json" || flag == "account" || flag == "help" {
+        return Err(ManifestError::new(
+            Some(location),
+            format!("--{flag} is provided by the runtime"),
+        ));
+    }
+    Ok(())
 }
 
 /// Returns the `{name}` placeholders of a URL template in order.

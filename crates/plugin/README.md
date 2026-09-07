@@ -39,29 +39,33 @@ let rendered = ansi_plugin::render(&plan, &result)?;
 
 ```yaml
 name: gmail
-version: 1
+version: 2
 description: Search and read Gmail, download attachments.
 skill: SKILL.md
 server: {transport: http, url: https://gmailmcp.googleapis.com/mcp/v1}
-auth: {kind: oauth2, provider: google, scopes: [https://www.googleapis.com/auth/gmail.readonly], accounts: multiple}
+auth: {provider: google, scopes: [https://www.googleapis.com/auth/gmail.readonly]}
 commands:
   search:
     tool: search_threads
     permission: read
     args:
-      query: {positional: 1}
-      limit: {flag: limit, maps: pageSize, default: 20, max: 50, kind: int}
+      - {field: query, positional: true}
+      - {field: pageSize, flag: limit, kind: int, default: 20, max: 50}
+      - {field: pageToken, flag: cursor}
     fixed: {view: THREAD_VIEW_MINIMAL}
     output: {table: [id, date, from, subject], rows: threads, cursor: nextPageToken}
   attachment.download:
-    http: {method: GET, url: "https://gmail.googleapis.com/gmail/v1/users/me/messages/{message_id}/attachments/{attachment_id}"}
+    http: {method: GET, url: "https://gmail.googleapis.com/gmail/v1/users/me/messages/{messageId}/attachments/{id}"}
     permission: read
     args:
-      message_id: {positional: 1}
-      attachment_id: {positional: 2}
+      - {field: messageId, positional: true}
+      - {field: id, positional: true}
     output: {file: data, encoding: base64url, flag: output}
 ```
 
-Dotted command names become nested subcommands: `thread.get` is run as
-`gmail thread get`. `--json` and `--account` are accepted by every command
-and are not declared.
+An argument is named for the tool's input field or the URL placeholder it
+fills. Positional arguments take their order from the list; a flag argument
+is `--<field>` in kebab case unless `flag` names it. Dotted command names
+become nested subcommands: `thread.get` is run as `gmail thread get`.
+`--json` and `--account` are accepted by every command and are not
+declared. `version` is `2`.

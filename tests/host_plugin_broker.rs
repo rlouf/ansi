@@ -22,31 +22,31 @@ use serde_json::{Value, json};
 
 const GMAIL: &str = r#"
 name: gmail
-version: 1
+version: 2
 description: Search and read Gmail, download attachments.
 server: {transport: http, url: https://gmailmcp.example.test/mcp/v1}
-auth: {kind: oauth2, provider: google, scopes: [https://www.googleapis.com/auth/gmail.readonly], accounts: multiple}
+auth: {provider: google, scopes: [https://www.googleapis.com/auth/gmail.readonly]}
 commands:
   search:
     tool: search_threads
     permission: read
     args:
-      query: {positional: 1}
-      limit: {flag: limit, maps: pageSize, default: 20, max: 50, kind: int}
+      - {field: query, positional: true}
+      - {field: pageSize, flag: limit, default: 20, max: 50, kind: int}
     fixed: {view: THREAD_VIEW_MINIMAL}
     output: {table: [id, subject], rows: threads, cursor: nextPageToken}
   attachment.download:
-    http: {method: GET, url: "https://gmail.example.test/v1/users/me/messages/{message_id}/attachments/{attachment_id}"}
+    http: {method: GET, url: "https://gmail.example.test/v1/users/me/messages/{messageId}/attachments/{id}"}
     permission: read
     args:
-      message_id: {positional: 1}
-      attachment_id: {positional: 2}
+      - {field: messageId, positional: true}
+      - {field: id, positional: true}
     output: {file: data, encoding: base64url, flag: output}
   draft.send:
     tool: send_draft
     permission: sensitive
     args:
-      draft_id: {positional: 1, maps: draftId}
+      - {field: draftId, positional: true}
     output: {fields: [id]}
 "#;
 

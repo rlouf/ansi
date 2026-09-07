@@ -1,5 +1,5 @@
 name: linear
-version: 1
+version: 2
 description: Read issues, projects, documents, and teams in Linear.
 skill: SKILL.md
 
@@ -8,39 +8,28 @@ server:
   url: https://mcp.linear.app/mcp
 
 auth:
-  kind: oauth2
   provider: mcp
   scopes:
     - read
-  accounts: single
 
 commands:
   issues:
     tool: list_issues
     permission: read
     args:
-      query:
-        flag: query
-      assignee:
-        flag: assignee
-      state:
-        flag: state
-      project:
-        flag: project
-      team:
-        flag: team
-      label:
-        flag: label
-      updated-after:
+      - field: query
+      - field: assignee
+      - field: state
+      - field: project
+      - field: team
+      - field: label
+      - field: updatedAt
         flag: updated-after
-        maps: updatedAt
-      limit:
-        flag: limit
+      - field: limit
         kind: int
         default: 25
         max: 250
-      cursor:
-        flag: cursor
+      - field: cursor
     fixed:
       fields: [id, title, status, assignee, priority, updatedAt, url]
     output:
@@ -52,11 +41,10 @@ commands:
     tool: get_issue
     permission: read
     args:
-      id:
-        positional: 1
-      relations:
+      - field: id
+        positional: true
+      - field: includeRelations
         flag: relations
-        maps: includeRelations
         kind: bool
     output: text
 
@@ -64,35 +52,27 @@ commands:
     tool: list_comments
     permission: read
     args:
-      id:
-        positional: 1
-        maps: issueId
-      limit:
-        flag: limit
+      - field: issueId
+        positional: true
+      - field: limit
         kind: int
         default: 50
         max: 250
-      cursor:
-        flag: cursor
+      - field: cursor
     output: text
 
   projects:
     tool: list_projects
     permission: read
     args:
-      query:
-        flag: query
-      team:
-        flag: team
-      state:
-        flag: state
-      limit:
-        flag: limit
+      - field: query
+      - field: team
+      - field: state
+      - field: limit
         kind: int
         default: 25
         max: 50
-      cursor:
-        flag: cursor
+      - field: cursor
     fixed:
       fields: [id, name, status, lead, targetDate, updatedAt, url]
     output:
@@ -104,11 +84,10 @@ commands:
     tool: get_project
     permission: read
     args:
-      query:
-        positional: 1
-      milestones:
+      - field: query
+        positional: true
+      - field: includeMilestones
         flag: milestones
-        maps: includeMilestones
         kind: bool
     output: text
 
@@ -116,26 +95,21 @@ commands:
     tool: list_teams
     permission: read
     args:
-      query:
-        flag: query
+      - field: query
     output: text
 
   documents:
     tool: list_documents
     permission: read
     args:
-      query:
-        flag: query
-      project:
+      - field: query
+      - field: projectId
         flag: project
-        maps: projectId
-      limit:
-        flag: limit
+      - field: limit
         kind: int
         default: 25
         max: 250
-      cursor:
-        flag: cursor
+      - field: cursor
     fixed:
       fields: [id, title, project, updatedAt, url]
     output:
@@ -147,6 +121,6 @@ commands:
     tool: get_document
     permission: read
     args:
-      id:
-        positional: 1
+      - field: id
+        positional: true
     output: text

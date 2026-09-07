@@ -30,8 +30,8 @@ pub use invocation::{
     BackendCall, ErrorCode, Format, Plan, Planned, PluginError, Rendered, RenderedFile,
 };
 pub use manifest::{
-    parse_manifest, Accounts, AuthKind, AuthSpec, IdentitySpec, ManifestError, OAuthProvider,
-    PluginManifest, PluginName, ServerSpec, Transport,
+    kebab_case, parse_manifest, AuthKind, AuthSpec, IdentitySpec, ManifestError, OAuthProvider,
+    PluginManifest, PluginName, ServerSpec, Transport, MANIFEST_VERSION,
 };
 pub use permission::{decide, Decision, Grants, Permission, Source};
 pub use projection::render;
@@ -53,16 +53,16 @@ pub use projection::render;
 /// ```
 /// # let source = br#"
 /// # name: echo
-/// # version: 1
+/// # version: 2
 /// # description: Echoes.
 /// # server: {transport: http, url: https://example.test/mcp}
-/// # auth: {kind: oauth2, provider: google, scopes: [read], accounts: single}
+/// # auth: {provider: google, scopes: [read]}
 /// # commands:
 /// #   say:
 /// #     tool: say
 /// #     permission: read
 /// #     args:
-/// #       text: {positional: 1}
+/// #       - {field: text, positional: true}
 /// #     output: text
 /// # "#;
 /// use ansi_plugin::{plan, BackendCall, Planned, ToolCatalogue, ToolSpec};

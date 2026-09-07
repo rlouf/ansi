@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 const GMAIL: &str = r#"
 name: gmail
-version: 1
+version: 2
 description: Search and read Gmail, download attachments.
 skill: SKILL.md
 
@@ -17,19 +17,17 @@ server:
   url: https://gmailmcp.googleapis.com/mcp/v1
 
 auth:
-  kind: oauth2
   provider: google
   scopes: [https://www.googleapis.com/auth/gmail.readonly]
-  accounts: multiple
 
 commands:
   search:
     tool: search_threads
     permission: read
     args:
-      query:  {positional: 1}
-      limit:  {flag: limit, maps: pageSize, default: 20, max: 50, kind: int}
-      cursor: {flag: cursor, maps: pageToken}
+      - {field: query, positional: true}
+      - {field: pageSize, flag: limit, default: 20, max: 50, kind: int}
+      - {field: pageToken, flag: cursor}
     fixed: {view: THREAD_VIEW_MINIMAL}
     output:
       table: [id, date, from, subject, messages, labelIds]
@@ -40,42 +38,42 @@ commands:
     tool: get_thread
     permission: read
     args:
-      thread_id: {positional: 1, maps: threadId}
+      - {field: threadId, positional: true}
     fixed: {messageFormat: FULL_CONTENT}
     output:
-      thread: {messages: messages, body: plaintextBody, attachments: attachments}
+      thread: {messages: messages, id: id, date: date, from: sender, to: toRecipients, subject: subject, body: plaintextBody, attachments: attachments}
 
   message.get:
     tool: get_message
     permission: read
     args:
-      message_id: {positional: 1, maps: messageId}
+      - {field: messageId, positional: true}
     fixed: {messageFormat: FULL_CONTENT}
     output:
-      thread: {messages: ".", body: plaintextBody, attachments: attachments}
+      thread: {messages: ".", id: id, date: date, from: sender, to: toRecipients, subject: subject, body: plaintextBody, attachments: attachments}
 
   attachment.download:
     http:
       method: GET
-      url: https://gmail.googleapis.com/gmail/v1/users/me/messages/{message_id}/attachments/{attachment_id}
+      url: "https://gmail.googleapis.com/gmail/v1/users/me/messages/{messageId}/attachments/{id}"
     permission: read
     args:
-      message_id:    {positional: 1}
-      attachment_id: {positional: 2}
+      - {field: messageId, positional: true}
+      - {field: id, positional: true}
     output: {file: data, encoding: base64url, flag: output}
 
   read:
     tool: read_file_content
     permission: read
     args:
-      file_id: {positional: 1, maps: fileId}
+      - {field: fileId, positional: true}
     output: {text: fileContent}
 
   draft.send:
     tool: send_draft
     permission: sensitive
     args:
-      draft_id: {positional: 1, maps: draftId}
+      - {field: draftId, positional: true}
     output: {fields: [id, threadId]}
 "#;
 
@@ -325,6 +323,35 @@ fn schema_violations_are_invalid_arguments_before_any_call() {
 }
 
 #[test]
+fn a_flag_defaults_to_the_field_in_kebab_case() {
+    assert_eq!(ansi_plugin::kebab_case("pageSize"), "page-size");
+    assert_eq!(
+        ansi_plugin::kebab_case("includeComments"),
+        "include-comments"
+    );
+    assert_eq!(ansi_plugin::kebab_case("file_id"), "file-id");
+    assert_eq!(ansi_plugin::kebab_case("query"), "query");
+    assert_eq!(ansi_plugin::kebab_case("apiV2Key"), "api-v2-key");
+    let source = GMAIL.replace(
+        "      - {field: pageToken, flag: cursor}",
+        "      - {field: pageToken}",
+    );
+    let manifest = parse_manifest(source.as_bytes()).unwrap();
+    let Planned::Call(plan) = plan(
+        &manifest,
+        &catalogue(),
+        &argv(&["search", "x", "--page-token", "t"]),
+    )
+    .unwrap() else {
+        panic!("expected a call");
+    };
+    let BackendCall::Tool { input, .. } = &plan.call else {
+        panic!("expected a tool call");
+    };
+    assert_eq!(input["pageToken"], "t");
+}
+
+#[test]
 fn help_is_text_not_an_error() {
     let manifest = parse_manifest(GMAIL.as_bytes()).expect("gmail manifest parses");
     let Planned::Help(text) = plan(&manifest, &catalogue(), &argv(&["--help"])).unwrap() else {
@@ -467,9 +494,10 @@ fn a_root_level_list_renders_as_a_table() {
 
 #[test]
 fn a_discovered_provider_may_name_its_identity_tool() {
+    let scopes = "scopes: [https://www.googleapis.com/auth/gmail.readonly]";
     let source = GMAIL.replace("provider: google", "provider: mcp").replace(
-        "accounts: multiple",
-        "accounts: multiple\n  identity: {tool: get_account_info, field: email}",
+        scopes,
+        "scopes: [mcp]\n  identity: {tool: get_account_info, field: email}",
     );
     let manifest = parse_manifest(source.as_bytes()).expect("parses");
     assert_eq!(manifest.auth.provider, ansi_plugin::OAuthProvider::Mcp);
@@ -477,8 +505,8 @@ fn a_discovered_provider_may_name_its_identity_tool() {
     assert_eq!(identity.tool, "get_account_info");
     assert_eq!(identity.field, "email");
     let broken = GMAIL.replace(
-        "accounts: multiple",
-        "accounts: multiple\n  identity: {tool: '', field: email}",
+        scopes,
+        "scopes: [mcp]\n  identity: {tool: '', field: email}",
     );
     assert!(parse_manifest(broken.as_bytes())
         .unwrap_err()
@@ -653,7 +681,7 @@ fn manifest_validation_rejects_inconsistent_declarations() {
 
     let cases: Vec<(String, &str)> = vec![
         (variant("name: gmail", "name: Gmail"), "name"),
-        (variant("version: 1", "version: 0"), "version"),
+        (variant("version: 2", "version: 1"), "must be 2"),
         (
             variant(
                 "url: https://gmailmcp.googleapis.com/mcp/v1",
@@ -670,17 +698,38 @@ fn manifest_validation_rejects_inconsistent_declarations() {
         ),
         (
             variant(
-                "      query:  {positional: 1}",
-                "      query:  {positional: 2}",
+                "      - {field: pageToken, flag: cursor}",
+                "      - {field: query, flag: cursor}",
             ),
-            "contiguous",
+            "declared twice",
         ),
         (
             variant(
-                "      cursor: {flag: cursor, maps: pageToken}",
-                "      cursor: {flag: json}",
+                "      - {field: pageToken, flag: cursor}",
+                "      - {field: pageToken, flag: json}",
             ),
             "provided by the runtime",
+        ),
+        (
+            variant(
+                "      - {field: pageToken, flag: cursor}",
+                "      - {field: pageToken, flag: limit}",
+            ),
+            "--limit is declared twice",
+        ),
+        (
+            variant(
+                "      - {field: query, positional: true}",
+                "      - {field: query, positional: true, flag: q}",
+            ),
+            "no flag",
+        ),
+        (
+            variant(
+                "      - {field: threadId, positional: true}",
+                "      - {field: threadId, positional: true, kind: bool}",
+            ),
+            "booleans",
         ),
         (
             variant(
@@ -690,7 +739,7 @@ fn manifest_validation_rejects_inconsistent_declarations() {
             "collides",
         ),
         (
-            variant("attachments/{attachment_id}", "attachments/{nope}"),
+            variant("attachments/{id}", "attachments/{nope}"),
             "not an argument",
         ),
         (

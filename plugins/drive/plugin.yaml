@@ -1,5 +1,5 @@
 name: drive
-version: 1
+version: 2
 description: Search and read Google Drive files, download their content.
 skill: SKILL.md
 
@@ -8,28 +8,24 @@ server:
   url: https://drivemcp.googleapis.com/mcp/v1
 
 auth:
-  kind: oauth2
   provider: google
   scopes:
     - https://www.googleapis.com/auth/drive.readonly
-  accounts: multiple
 
 commands:
   search:
     tool: search_files
     permission: read
     args:
-      query:
-        positional: 1
-      limit:
+      - field: query
+        positional: true
+      - field: pageSize
         flag: limit
-        maps: pageSize
         kind: int
         default: 10
         max: 50
-      cursor:
+      - field: pageToken
         flag: cursor
-        maps: pageToken
     fixed:
       excludeContentSnippets: true
     output:
@@ -41,15 +37,13 @@ commands:
     tool: list_recent_files
     permission: read
     args:
-      limit:
+      - field: pageSize
         flag: limit
-        maps: pageSize
         kind: int
         default: 10
         max: 50
-      cursor:
+      - field: pageToken
         flag: cursor
-        maps: pageToken
     fixed:
       excludeContentSnippets: true
     output:
@@ -61,9 +55,8 @@ commands:
     tool: get_file_metadata
     permission: read
     args:
-      file_id:
-        positional: 1
-        maps: fileId
+      - field: fileId
+        positional: true
     fixed:
       excludeContentSnippets: true
     output:
@@ -73,12 +66,10 @@ commands:
     tool: read_file_content
     permission: read
     args:
-      file_id:
-        positional: 1
-        maps: fileId
-      comments:
+      - field: fileId
+        positional: true
+      - field: includeComments
         flag: comments
-        maps: includeComments
         kind: bool
     output:
       text: fileContent
@@ -87,12 +78,10 @@ commands:
     tool: download_file_content
     permission: read
     args:
-      file_id:
-        positional: 1
-        maps: fileId
-      export:
+      - field: fileId
+        positional: true
+      - field: exportMimeType
         flag: export
-        maps: exportMimeType
     output:
       file: content
       encoding: base64
