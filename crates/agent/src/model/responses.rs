@@ -321,12 +321,25 @@ impl ResponsesAccumulator {
                 "model stream failed: stream ended before response.completed",
             ));
         };
+        let mut has_final_answer = false;
+        for item in &self.items {
+            if item.get("type").and_then(Value::as_str) == Some("message")
+                && item.get("phase").and_then(Value::as_str) == Some("final_answer")
+            {
+                has_final_answer = true;
+                break;
+            }
+        }
         let mut content = String::new();
         for item in &self.items {
             let Some(item) = item.as_object() else {
                 continue;
             };
             if item.get("type").and_then(Value::as_str) != Some("message") {
+                continue;
+            }
+            if has_final_answer && item.get("phase").and_then(Value::as_str) != Some("final_answer")
+            {
                 continue;
             }
             let Some(parts) = item.get("content").and_then(Value::as_array) else {
@@ -342,7 +355,7 @@ impl ResponsesAccumulator {
                 content.push_str(part.get("text").and_then(Value::as_str).unwrap_or(""));
             }
         }
-        if content.is_empty() {
+        if content.is_empty() && !has_final_answer {
             content = self.content.concat();
         }
         let content = if content.is_empty() && !self.tool_calls.is_empty() {
@@ -367,12 +380,11 @@ impl ResponsesAccumulator {
         if !self.items.is_empty() {
             message.insert(RESPONSES_ITEMS_FIELD.to_owned(), Value::Array(self.items));
         }
-        let finish_reason = if status == "incomplete" {
-            "length"
-        } else if message.contains_key("tool_calls") {
-            "tool_calls"
-        } else {
-            "stop"
+        let finish_reason = match status.as_str() {
+            "completed" if message.contains_key("tool_calls") => "tool_calls",
+            "completed" => "stop",
+            "incomplete" => "length",
+            status => status,
         };
         let mut response = Map::new();
         response.insert(

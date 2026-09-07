@@ -160,6 +160,11 @@ tool_profile = "codex"
 reuses the Codex CLI login in `~/.codex/auth.json` and refreshes it when it
 expires; run `codex login` once.
 
+Provider responses must finish normally. Truncated, token-limited, filtered,
+or cancelled responses fail the turn even when partial answer text arrived.
+Codex responses with separate commentary and final-answer phases use only
+the final-answer phase as the completed answer.
+
 ### Agents
 
 Outside the shell integration, plain `ansi` starts the existing REPL with every workspace tool:
