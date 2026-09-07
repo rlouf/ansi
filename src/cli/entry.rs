@@ -375,7 +375,9 @@ fn append_shell_event(database: &Path, event: ansi_journal::Event) -> Result<(),
         std::fs::create_dir_all(parent)?;
     }
     if let Some(socket) = super::repl::served_socket(database)? {
-        let backend = Backend::attach(&socket, database).map_err(session_backend_error)?;
+        let backend =
+            Backend::attach_with_timeout(&socket, database, std::time::Duration::from_millis(250))
+                .map_err(session_backend_error)?;
         backend.append(event).map_err(session_backend_error)?;
     } else {
         let mut dispatch = Dispatch::open(database).map_err(session_backend_error)?;

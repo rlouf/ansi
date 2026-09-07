@@ -100,6 +100,22 @@ impl Backend {
         })
     }
 
+    /// Keeps metadata capture from waiting as long as an interactive client.
+    pub(crate) fn attach_with_timeout(
+        socket: &Path,
+        database: &Path,
+        timeout: std::time::Duration,
+    ) -> Result<Self, BackendError> {
+        let client = IpcClient::connect_with_timeout(socket, timeout)?;
+        let instance_id = client.instance_id().unwrap_or("unknown").to_owned();
+        let dispatch = Dispatch::open(database)?;
+        Ok(Self::Remote {
+            client,
+            dispatch,
+            instance_id,
+        })
+    }
+
     /// Runs one read against the journal.
     ///
     /// # Errors

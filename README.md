@@ -123,6 +123,8 @@ limit is an error. Recent human observations have a 32 KiB context limit, with
 omissions reported and older records retained for inspection. Bash retains up
 to 12,000 characters per output stream. Capture retries keep at most 32 human
 commands in memory and warn if an unavailable journal forces a drop.
+Capture IPC operations have a 250 ms deadline so a stalled served runtime
+cannot indefinitely hold up an ordinary shell command.
 
 Client status is 0 for a completed turn, 1 for a failed turn, 2 for invalid or
 unsupported usage, 130 for Ctrl-C, 129/143 for handled HUP/TERM, and 141 for a
