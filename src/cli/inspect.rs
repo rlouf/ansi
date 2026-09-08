@@ -17,7 +17,7 @@ use crate::host::{
     Project, ProjectRevisionStore, Projection, session_name_event, validate_session_name,
 };
 use crate::interpreter::InterpreterInspection;
-use crate::ui::line::render_inspection;
+use crate::ui::render_inspection;
 
 use super::args::SharedArgs;
 use super::{CliError, session_backend_error, usage_error};

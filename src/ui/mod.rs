@@ -1,3 +1,13 @@
-//! Provides user-interface adapters for the interpreter.
+//! The terminal presentation of a turn: the activity a shell turn draws on
+//! stderr while the model works, and the rendering of a recorded turn.
 
-pub mod line;
+mod inspection;
+mod renderer;
+mod summary;
+
+pub use crate::interpreter::{
+    ActivityKind, CommandOutcome, CommandResult, InterpreterActivity, InterpreterEvent, TurnOutcome,
+};
+pub use inspection::render_inspection;
+pub use renderer::{OutputStyle, ReplRenderer};
+pub use summary::{DetailHint, HumanTurnPresenter, PresentationMode};

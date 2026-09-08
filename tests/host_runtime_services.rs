@@ -792,7 +792,8 @@ fn prepared_agent_preserves_the_verified_authored_projection() {
         "https://project.example/v1/responses",
         "codex-responses",
     );
-    let declarations = "model: fast\npublishes: [work.completed, audit.signal]\nbase_dir: agent-work\n";
+    let declarations =
+        "model: fast\npublishes: [work.completed, audit.signal]\nbase_dir: agent-work\n";
     let (project, execution) = manifest_pair(declarations, events, capabilities, Some(model));
 
     verify_execution_manifest(&execution, &project)

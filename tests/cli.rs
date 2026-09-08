@@ -458,6 +458,7 @@ source <("$ANSI_TEST_BINARY" init zsh)
 command "$ANSI_TEST_BINARY" plugins install linear --no-connect >/dev/null || exit 30
 linear --help >/dev/null 2>&1 && exit 31
 ansi 'say hello' >/dev/null || exit 32
+_ansi_precmd
 [[ -n $ANSI_PLUGIN_TOKEN && -n $_ANSI_LEASE ]] || exit 33
 linear --help
 print -r -- "lease=$_ANSI_LEASE"
@@ -623,6 +624,7 @@ fn a_persons_plugin_call_at_the_prompt_is_journaled_as_user() {
     let script = r#"
 source <("$ANSI_TEST_BINARY" init zsh)
 ansi 'say hello' >/dev/null || exit 32
+_ansi_precmd
 mailbox search pilot || exit 34
 print -r -- '=== events'
 ansi events || exit 35
@@ -3838,30 +3840,6 @@ fn native_jobs_stop_for_tty_input_resume_and_preserve_real_exit_status() {
         let offset = terminal.send(b"(sleep 0.05; exit 23) & probe_pid=$!; wait \"$probe_pid\"; probe_status=$?; printf '\\nWAIT_EXIT=%s\\n' \"$probe_status\"\n");
         terminal.until(b"\r\nWAIT_EXIT=23\r\n", offset);
     }
-}
-
-#[test]
-#[cfg(unix)]
-fn dumb_terminal_repl_accepts_lines_without_terminal_controls() {
-    use terminal_fixture::ScriptTerminal;
-
-    let server = FakeServer::new(Vec::new());
-    let workspace = Workspace::new(&server);
-    let mut terminal = ScriptTerminal::new(&workspace, "zsh");
-    let offset =
-        terminal.send(b"stty rows 60 cols 120; PROMPT='READY '; printf '\\nDUMB_SETUP\\n'\n");
-    terminal.until(b"\r\nDUMB_SETUP\r\n", offset);
-    let offset = terminal.send(b"printf '\\nREPL_START\\n'; TERM=dumb \"$ANSI_TEST_BINARY\"\n");
-    let started = terminal.until("1 │ ".as_bytes(), offset);
-    let started = started.split_once("\r\nREPL_START\r\n").unwrap().1;
-    assert!(!started.contains('\u{1b}'), "{started:?}");
-    let offset = terminal.send(b"/help\n");
-    let help = terminal.until("1 │ ".as_bytes(), offset);
-    assert!(!help.contains('\u{1b}'), "{help:?}");
-    assert!(help.contains("/help"), "{help}");
-    let offset = terminal.send(b"/quit\n");
-    terminal.until(b"READY ", offset);
-    server.finish(0);
 }
 
 #[test]

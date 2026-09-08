@@ -8,7 +8,6 @@ mod entry;
 mod inspect;
 mod output;
 mod plugins;
-mod repl;
 mod serve;
 mod shim;
 

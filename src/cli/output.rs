@@ -18,9 +18,7 @@ use crate::interpreter::{
     ActivityKind, CommandOutcome, InterpreterActivity, InterpreterError, InterpreterEvent,
     InterpreterOutcome, InterpreterRequest, SessionHost, TurnOutcome,
 };
-use crate::ui::line::{
-    DetailHint, HumanTurnPresenter, OutputStyle, PresentationMode, ReplRenderer,
-};
+use crate::ui::{DetailHint, HumanTurnPresenter, OutputStyle, PresentationMode, ReplRenderer};
 
 use super::CliError;
 
@@ -470,7 +468,6 @@ pub(super) fn submit_interpreter_request(
 fn presentation_mode(request: &InterpreterRequest) -> PresentationMode {
     match request {
         InterpreterRequest::Text(_text) => PresentationMode::CompactAgentTurn,
-        InterpreterRequest::Shell(_command) => PresentationMode::Detailed,
         InterpreterRequest::Command(_command) => PresentationMode::Detailed,
     }
 }
@@ -565,7 +562,7 @@ mod tests {
     };
     use crate::interpreter::{
         ActionSummary, InterpreterCommand, InterpreterError, InterpreterEvent, InterpreterOutcome,
-        InterpreterRequest, ShellInput,
+        InterpreterRequest,
     };
 
     fn screen(bytes: &[u8]) -> String {
@@ -610,7 +607,7 @@ mod tests {
                 b"earlier shell output\n$ ansi task".to_vec(),
                 Vec::new(),
                 1,
-                crate::ui::line::OutputStyle::Ansi,
+                crate::ui::OutputStyle::Ansi,
                 terminal_answer,
                 true,
             );
@@ -692,7 +689,7 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 1,
-                crate::ui::line::OutputStyle::Ansi,
+                crate::ui::OutputStyle::Ansi,
                 true,
                 true,
             );
@@ -727,7 +724,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             1,
-            crate::ui::line::OutputStyle::Ansi,
+            crate::ui::OutputStyle::Ansi,
             true,
             true,
         );
@@ -760,7 +757,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             1,
-            crate::ui::line::OutputStyle::Plain,
+            crate::ui::OutputStyle::Plain,
             false,
             false,
         );
@@ -797,7 +794,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             1,
-            crate::ui::line::OutputStyle::Ansi,
+            crate::ui::OutputStyle::Ansi,
             false,
             false,
         );
@@ -835,7 +832,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             1,
-            crate::ui::line::OutputStyle::Ansi,
+            crate::ui::OutputStyle::Ansi,
             false,
             false,
         );
@@ -878,7 +875,7 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 1,
-                crate::ui::line::OutputStyle::Plain,
+                crate::ui::OutputStyle::Plain,
                 false,
                 false,
             );
@@ -900,11 +897,11 @@ mod tests {
     #[test]
     fn final_shell_answer_uses_indented_stderr_only_when_both_streams_are_terminals() {
         for (stdout_terminal, stderr_terminal, stderr_style) in [
-            (true, true, crate::ui::line::OutputStyle::Ansi),
-            (true, true, crate::ui::line::OutputStyle::Plain),
-            (true, false, crate::ui::line::OutputStyle::Plain),
-            (false, true, crate::ui::line::OutputStyle::Ansi),
-            (false, false, crate::ui::line::OutputStyle::Plain),
+            (true, true, crate::ui::OutputStyle::Ansi),
+            (true, true, crate::ui::OutputStyle::Plain),
+            (true, false, crate::ui::OutputStyle::Plain),
+            (false, true, crate::ui::OutputStyle::Ansi),
+            (false, false, crate::ui::OutputStyle::Plain),
         ] {
             let mut output = ShellOutput::new(
                 Vec::new(),
@@ -954,7 +951,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             1,
-            crate::ui::line::OutputStyle::Plain,
+            crate::ui::OutputStyle::Plain,
             false,
             false,
         );
@@ -983,7 +980,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             1,
-            crate::ui::line::OutputStyle::Plain,
+            crate::ui::OutputStyle::Plain,
             false,
             false,
         );
@@ -1032,7 +1029,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             1,
-            crate::ui::line::OutputStyle::Plain,
+            crate::ui::OutputStyle::Plain,
             false,
             false,
         );
@@ -1099,10 +1096,10 @@ mod tests {
                 cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             };
             let mut output = super::CliOutput::Raw {
-                trace: crate::ui::line::ReplRenderer::new(
+                trace: crate::ui::ReplRenderer::new(
                     std::io::stderr(),
                     1,
-                    crate::ui::line::OutputStyle::Plain,
+                    crate::ui::OutputStyle::Plain,
                 ),
                 assistant: String::new(),
             };
@@ -1158,13 +1155,7 @@ mod tests {
             PresentationMode::CompactAgentTurn
         );
         assert_eq!(
-            presentation_mode(&InterpreterRequest::Shell(ShellInput::Captured(
-                String::from("cargo test")
-            ))),
-            PresentationMode::Detailed
-        );
-        assert_eq!(
-            presentation_mode(&InterpreterRequest::Command(InterpreterCommand::Show(1))),
+            presentation_mode(&InterpreterRequest::Command(InterpreterCommand::Skills)),
             PresentationMode::Detailed
         );
     }

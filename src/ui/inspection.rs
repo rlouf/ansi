@@ -7,9 +7,8 @@
 use std::path::Path;
 
 use crate::interpreter::{
-    CommandFinished, CommandOutputInspection, ContextPreview, InterpreterInspection,
-    InterpreterSessionSummary, RecordedOutput, RequestInspection, SkillInspection, TurnInspection,
-    TurnSummary, compact_command_result,
+    CommandFinished, CommandOutputInspection, InterpreterInspection, RecordedOutput,
+    RequestInspection, SkillInspection, TurnInspection, TurnSummary, compact_command_result,
 };
 
 /// Renders one inspection payload as the text shown in a terminal.
@@ -18,7 +17,7 @@ use crate::interpreter::{
 ///
 /// ```
 /// use ansi::interpreter::InterpreterInspection;
-/// use ansi::ui::line::render_inspection;
+/// use ansi::ui::render_inspection;
 ///
 /// let rendered = render_inspection(&InterpreterInspection::History(Vec::new()));
 /// assert_eq!(rendered, "no submitted turns");
@@ -29,11 +28,8 @@ pub fn render_inspection(inspection: &InterpreterInspection) -> String {
         InterpreterInspection::History(turns) => render_history(turns),
         InterpreterInspection::Turn(turn) => render_turn(turn),
         InterpreterInspection::CommandOutput(output) => render_command_output(output),
-        InterpreterInspection::Context(context) => render_context(context),
         InterpreterInspection::Skills(skills) => render_skills(skills),
         InterpreterInspection::Request(request) => render_request(request),
-        InterpreterInspection::RequestDiff { before, after } => render_request_diff(before, after),
-        InterpreterInspection::Sessions(sessions) => render_sessions(sessions),
     }
 }
 
@@ -143,16 +139,6 @@ fn render_command_status(command: &CommandFinished) -> String {
     compact_command_result(command).summary()
 }
 
-fn render_context(context: &ContextPreview) -> String {
-    format!(
-        "next model request prefix (before the next user input)\n\nestimated input tokens: ~{}\n\nsystem prompt:\n{}\n\nmessages:\n{}\n\ntool definitions:\n{}",
-        context.estimated_input_tokens,
-        context.system_prompt,
-        pretty_json(&context.messages),
-        pretty_json(&context.tools),
-    )
-}
-
 /// Renders the skills as aligned columns: name, where it comes from, and
 /// what it is for. The file path is the model's business, not the reader's,
 /// so it stays out.
@@ -200,63 +186,6 @@ fn render_request(request: &RequestInspection) -> String {
         pretty_json(&request.messages),
         pretty_json(&request.payload),
     )
-}
-
-fn render_request_diff(before: &RequestInspection, after: &RequestInspection) -> String {
-    let mut rendered = format!(
-        "model request diff: turn {} -> turn {}\n\n{}\n{}\n",
-        before.turn,
-        after.turn,
-        request_component_change("system prompt", &before.system_prompt, &after.system_prompt),
-        request_component_change(
-            "conversation",
-            &pretty_json(&before.messages),
-            &pretty_json(&after.messages),
-        ),
-    );
-    rendered.push_str(&request_component_change(
-        "tool definitions",
-        &pretty_json(&before.tools),
-        &pretty_json(&after.tools),
-    ));
-    rendered.push('\n');
-    rendered.push_str(&request_component_change(
-        "provider payload",
-        &pretty_json(&before.payload),
-        &pretty_json(&after.payload),
-    ));
-    rendered
-}
-
-fn request_component_change(name: &str, before: &str, after: &str) -> String {
-    if before == after {
-        return format!("{name}: unchanged");
-    }
-    format!("{name}: changed\n\n--- before\n{before}\n\n+++ after\n{after}")
-}
-
-fn render_sessions(sessions: &[InterpreterSessionSummary]) -> String {
-    let mut rendered = String::new();
-    for session in sessions {
-        let mut line = match &session.name {
-            Some(name) => format!("{name} ({})", short_session_id(&session.id)),
-            None => session.id.clone(),
-        };
-        if session.current {
-            line.push_str(" (current)");
-        }
-        if let Some(preview) = &session.preview {
-            line.push_str(" — ");
-            line.push_str(preview);
-        }
-        rendered.push_str(&line);
-        rendered.push('\n');
-    }
-    rendered.trim_end().to_owned()
-}
-
-fn short_session_id(id: &str) -> &str {
-    id.get(..12).unwrap_or(id)
 }
 
 fn pretty_json(value: &(impl serde::Serialize + ?Sized)) -> String {

@@ -14,8 +14,6 @@ use crate::host::RuntimeError;
 const USER_MESSAGE_EVENT: &str = "session.message.requested";
 /// Marks the first event of a forked session; its payload names the parent.
 pub(crate) const FORK_EVENT: &str = "ansi.session.forked";
-/// Records a shell command the person ran and showed to the model.
-pub(crate) const SHELL_EVENT: &str = "ansi.shell.captured";
 /// The fact that names a session, or clears its name with a null payload.
 pub(crate) const NAME_EVENT: &str = "ansi.session.named";
 pub(crate) const SHELL_BINDING_EVENT: &str = "ansi.shell.bound";

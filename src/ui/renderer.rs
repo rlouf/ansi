@@ -45,7 +45,7 @@ impl OutputStyle {
     /// # Examples
     ///
     /// ```
-    /// use ansi::ui::line::OutputStyle;
+    /// use ansi::ui::OutputStyle;
     ///
     /// let style = OutputStyle::detect(&std::io::stdout());
     /// let _ = style;
@@ -151,7 +151,7 @@ impl<W: Write> ReplRenderer<W> {
     /// # Examples
     ///
     /// ```
-    /// use ansi::ui::line::{OutputStyle, InterpreterEvent, ReplRenderer};
+    /// use ansi::ui::{OutputStyle, InterpreterEvent, ReplRenderer};
     ///
     /// let mut renderer = ReplRenderer::new(Vec::new(), 12, OutputStyle::Plain);
     /// renderer.render(&InterpreterEvent::AssistantText("Done.".into()))?;

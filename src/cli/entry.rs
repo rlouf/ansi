@@ -19,7 +19,6 @@ use super::args::{
 use super::inspect::{run_agents, run_events, run_queue, run_sessions};
 use super::output::{CliOutput, submit_interpreter_request};
 use super::plugins::run_plugins;
-use super::repl::run_interactive;
 use super::serve::{run_restart, run_serve, run_status, run_stop};
 use super::shim::run_plugin_shim;
 use super::{CliError, session_backend_error, usage_error};
@@ -28,7 +27,7 @@ use crate::host::{
     ShellCommandRecord, shell_binding_event, shell_command_event,
 };
 use crate::interpreter::{InterpreterRequest, SessionHost, StepBudget, TurnOutcome};
-use crate::ui::line::{DetailHint, TerminalHost};
+use crate::ui::DetailHint;
 use ansi_dispatch::Dispatch;
 
 /// Runs the `ansi` command line and returns the process exit code.
@@ -1294,7 +1293,6 @@ ansi() {
   fi
   command "$_ANSI_EXE" --shell-session "$_ANSI_SESSION" --shell-workspace "$_ANSI_WORKSPACE" "${ansi_store[@]}" --shell-history-notice "$_ANSI_IMPORT_NOTICE" "${ansi_arguments[@]}" || ansi_status=$?
   [[ -f $_ANSI_IMPORT_NOTICE ]] && _ANSI_IMPORT_NEEDED=1
-  (( ansi_help || ZSH_SUBSHELL || _ANSI_LEASED )) || _ansi_lease
   return $ansi_status
 }
 
@@ -1404,6 +1402,7 @@ _ansi_precmd() {
   if (( _ANSI_IMPORT_NEEDED )) || [[ -f $_ANSI_IMPORT_NOTICE ]]; then
     _ansi_import_history
   fi
+  (( ZSH_SUBSHELL || _ANSI_LEASED )) || _ansi_lease
   return 0
 }
 
@@ -1480,7 +1479,11 @@ fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError>
         return Ok(interruption_exit_code(&received));
     }
     let jsonl = launch.jsonl;
-    let prompt = launch.prompt.clone();
+    let Some(prompt) = launch.prompt.clone() else {
+        return Err(usage_error(
+            "provide a quoted prompt: ansi 'prompt'; or load the shell integration with eval \"$(ansi init zsh)\"",
+        ));
+    };
     let persistent = launch.ephemeral.is_none();
     let database = launch.database.clone();
     let (mut backend, header) = open_host(launch)?;
@@ -1503,12 +1506,12 @@ fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError>
     if cancelled.load(Ordering::SeqCst) {
         return Ok(interruption_exit_code(&received));
     }
-    let hint = match (&prompt, persistent) {
-        (None, _persistent) => DetailHint::ReplShow,
-        (Some(_prompt), false) => DetailHint::Omitted,
-        (Some(_prompt), true) => DetailHint::SessionsShow {
+    let hint = if persistent {
+        DetailHint::SessionsShow {
             session: backend.session_name().to_owned(),
-        },
+        }
+    } else {
+        DetailHint::Omitted
     };
     let next_turn = backend.next_turn();
     let mut output = if shell_bound {
@@ -1516,18 +1519,10 @@ fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError>
     } else {
         CliOutput::new(next_turn, jsonl, hint)
     };
-    let exit_code = match prompt {
-        Some(prompt) => {
-            if let Some(notice) = shell_history_notice {
-                std::fs::File::create(notice)?;
-            }
-            run_one_shot(&mut backend, &header, &mut output, prompt, shell_bound)?
-        }
-        None => {
-            run_interactive(&mut backend, header, &mut output)?;
-            0
-        }
-    };
+    if let Some(notice) = shell_history_notice {
+        std::fs::File::create(notice)?;
+    }
+    let exit_code = run_one_shot(&mut backend, &header, &mut output, prompt, shell_bound)?;
     output.finish()?;
     if received.load(Ordering::SeqCst) != 0 {
         return Ok(interruption_exit_code(&received));
@@ -1727,9 +1722,7 @@ fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, String), CliErro
         Some(socket) => InteractiveHost::attach(config, socket),
         None => InteractiveHost::open(config),
     };
-    let mut host = host
-        .map_err(session_backend_error)?
-        .with_host(TerminalHost::new());
+    let mut host = host.map_err(session_backend_error)?;
     if let SessionRequest::Continue = session {
         let resumed = host.resume_latest().map_err(session_backend_error)?;
         if resumed.is_none() {

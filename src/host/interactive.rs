@@ -11,16 +11,12 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::host::plugins::{
-    LazyPluginService, LeaseRequest, PluginJournal, ServiceConfig, ShellLease,
-};
-use ansi_agent::{Observation, PromptEnvironment, PromptInput, build_prompt};
+use ansi_agent::Observation;
 use ansi_dispatch::{
     Attempt, AttemptStatus, Dispatch, DispatchError, QueueItem, QueueItemId, QueueItemStatus,
     SessionId,
@@ -28,9 +24,8 @@ use ansi_dispatch::{
 use ansi_journal::{AppendOutcome, DraftEvent, Event};
 use ansi_manifest::{AgentSpec, parse_agent, parse_skill};
 use ansi_substrate::{Domain, Object, derive};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::host::backend::{Backend, TurnProgress};
@@ -38,15 +33,13 @@ use crate::host::projection::{
     MODEL_CALL_EVENT, Projection, TOOL_COMPLETED_EVENT, TOOL_FAILED_EVENT, TOOL_STARTED_EVENT,
     recorded_output, tool_finished, tool_started,
 };
-use crate::host::timeline::{self, FORK_EVENT, NAME_EVENT, SHELL_EVENT};
+use crate::host::timeline::{self, FORK_EVENT, NAME_EVENT};
 use crate::host::{ProjectRevision, ProjectRevisionStore, Runtime, host_model};
 use crate::interpreter::RecordedOutput;
 use crate::interpreter::{
-    ActivityKind, CommandFinished, CommandTermination, ContextPreview, DetachedHost,
-    InterpreterActivity, InterpreterCommand, InterpreterError, InterpreterEvent, InterpreterHost,
+    ActivityKind, InterpreterActivity, InterpreterCommand, InterpreterError, InterpreterEvent,
     InterpreterInspection, InterpreterOutcome, InterpreterRequest, InterpreterSessionSummary,
-    RequestInspection, SessionHost, ShellInput, SkillInspection, SkillSummary, StepBudget,
-    TurnOutcome, TurnSummary, UserShellInvocation, compact_command_result,
+    SessionHost, SkillInspection, SkillSummary, StepBudget, TurnOutcome,
 };
 use crate::transcript::SessionError;
 
@@ -55,7 +48,6 @@ pub const INTERACTIVE_AGENT: &str = "interactive";
 const DEFAULT_INSTRUCTIONS: &str = "You are an expert coding assistant working inside ansi, an interactive session in the user's workspace. Use the tools to read, search, edit, and run things rather than guessing. Read a file before editing it. Keep working until the task is complete, then finish with a concise summary and the checks you ran.";
 const PROGRESS_POLL: Duration = Duration::from_millis(50);
 const ATTEMPT_STARTED_EVENT: &str = "runtime.attempt.started";
-const CAPTURE_LIMIT: usize = 12_000;
 const SHELL_OBSERVATION_LIMIT: usize = 32_768;
 static SESSION_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -357,16 +349,12 @@ pub struct InteractiveHost {
     name: Option<String>,
     pending_name: Option<String>,
     cancellation: Arc<AtomicBool>,
-    host: Box<dyn InterpreterHost>,
     skills: SkillCatalog,
     pending_notices: Vec<String>,
     guard: Option<tempfile::TempDir>,
-    plugins: Option<Arc<LazyPluginService>>,
-    plugin_facts: PluginFacts,
     invocation: InvocationContext,
     input_evidence: Option<String>,
     question_poll: Option<QuestionPoll>,
-    plugin_journal: Arc<dyn PluginJournal>,
 }
 
 type QuestionPoll = Box<dyn FnMut(&str) -> Result<(), InterpreterError>>;
@@ -492,7 +480,6 @@ impl InteractiveHost {
                     .map_err(|error| session_error(error.to_string()))?,
             ),
         };
-        let (plugin_sender, plugin_facts) = mpsc::channel();
         let mut host = Self {
             invocation: match retained_job {
                 Some(job) => InvocationContext::Job {
@@ -512,15 +499,9 @@ impl InteractiveHost {
             name: None,
             pending_name,
             cancellation: Arc::new(AtomicBool::new(false)),
-            host: Box::new(DetachedHost),
             skills,
             pending_notices: Vec::new(),
             guard: None,
-            plugins: None,
-            plugin_facts,
-            plugin_journal: Arc::new(ChannelJournal {
-                sender: Mutex::new(plugin_sender),
-            }),
             input_evidence: None,
             question_poll: None,
         };
@@ -533,25 +514,7 @@ impl InteractiveHost {
             }
             None => host.session = fresh_session_id(),
         }
-        host.plugins = match &host.backend {
-            Backend::Local(runtime) => Some(runtime.plugins()),
-            Backend::Remote { .. } => match own_plugin_service() {
-                Ok(service) => Some(service),
-                Err(error) => {
-                    host.pending_notices
-                        .push(format!("plugins are unavailable this session: {error}"));
-                    None
-                }
-            },
-        };
         Ok(host)
-    }
-
-    /// Replaces the terminal-facing host used for shells and diffs.
-    #[must_use]
-    pub fn with_host(mut self, host: impl InterpreterHost + 'static) -> Self {
-        self.host = Box::new(host);
-        self
     }
 
     /// Selects this client's turn policy without moving the session's project root.
@@ -1043,70 +1006,6 @@ impl InteractiveHost {
             .map_err(|error| session_error(error.to_string()))
     }
 
-    /// Leases the session's plugins to a person's shell.
-    ///
-    /// A person may run every installed plugin; their command is its own
-    /// approval. A plugin store that cannot be read is reported once and
-    /// leaves the shell without plugins.
-    fn plugin_lease(&mut self) -> Option<ShellLease> {
-        let plugins = self.plugins.as_ref()?;
-        let installed = match plugins.installed() {
-            Ok(installed) => installed,
-            Err(error) => {
-                self.pending_notices.push(format!(
-                    "plugins are unavailable: {error}; reinstall with ansi plugins install"
-                ));
-                return None;
-            }
-        };
-        if installed.is_empty() {
-            return None;
-        }
-        let mut grants = BTreeMap::new();
-        for plugin in &installed {
-            grants.insert(
-                plugin.manifest.name.as_str().to_owned(),
-                ansi_plugin::Grants::new([
-                    ansi_plugin::Permission::Read,
-                    ansi_plugin::Permission::Write,
-                ]),
-            );
-        }
-        let request = LeaseRequest {
-            session_id: self.session.clone(),
-            source: ansi_plugin::Source::Human,
-            source_label: "user".to_owned(),
-            grants,
-            web_search: None,
-            event_id: None,
-            journal: Arc::clone(&self.plugin_journal),
-        };
-        let leased = plugins
-            .service()
-            .map_err(|error| error.to_string())
-            .and_then(|service| service.lease(request).map_err(|error| error.to_string()));
-        match leased {
-            Ok(lease) => Some(lease),
-            Err(error) => {
-                self.pending_notices
-                    .push(format!("plugins are unavailable: {error}"));
-                None
-            }
-        }
-    }
-
-    /// Appends the plugin calls a person's shell made, once it has returned.
-    ///
-    /// The service journals from its own thread through a channel; the facts
-    /// reach the journal here, on the session's thread, in order.
-    fn append_plugin_facts(&self) -> Result<(), InterpreterError> {
-        while let Ok((event_id, draft)) = self.plugin_facts.try_recv() {
-            let event = Event::from_draft(&event_id, now_ms()?, draft);
-            self.append_event(event)?;
-        }
-        Ok(())
-    }
-
     /// Returns this session's turns: its queue items in the order they were queued.
     fn turns(&self, session: &str) -> Result<Vec<QueueItem>, InterpreterError> {
         let session = session.to_owned();
@@ -1126,129 +1025,6 @@ impl InteractiveHost {
     fn selected_turn(&self, number: u64) -> Result<Option<QueueItem>, InterpreterError> {
         let session = self.session.clone();
         self.project(move |projection| projection.turn(&session, number))
-    }
-
-    fn history(&self) -> Result<Vec<TurnSummary>, InterpreterError> {
-        let session = self.session.clone();
-        self.project(move |projection| projection.history(&session))
-    }
-
-    fn show(
-        &self,
-        number: u64,
-        emit: &mut dyn FnMut(InterpreterEvent),
-    ) -> Result<(), InterpreterError> {
-        let session = self.session.clone();
-        let turn = self.project(move |projection| projection.turn_inspection(&session, number))?;
-        let Some(turn) = turn else {
-            emit(InterpreterEvent::Error(format!(
-                "turn {number} does not exist"
-            )));
-            return Ok(());
-        };
-        self.emit_inspection(InterpreterInspection::Turn(Box::new(turn)), emit)
-    }
-
-    fn output(
-        &self,
-        number: u64,
-        emit: &mut dyn FnMut(InterpreterEvent),
-    ) -> Result<(), InterpreterError> {
-        let session = self.session.clone();
-        let output = self.project(move |projection| projection.command_output(&session, number))?;
-        let Some(output) = output else {
-            emit(InterpreterEvent::Error(format!(
-                "turn {number} does not exist"
-            )));
-            return Ok(());
-        };
-        self.emit_inspection(InterpreterInspection::CommandOutput(Box::new(output)), emit)
-    }
-
-    fn request(
-        &self,
-        turn: Option<u64>,
-        emit: &mut dyn FnMut(InterpreterEvent),
-    ) -> Result<Option<RequestInspection>, InterpreterError> {
-        let number = match turn {
-            Some(number) => number,
-            None => self.next_turn().saturating_sub(1),
-        };
-        let model = host_model::resolve(self.agent.model.as_ref(), &self.workspace, &self.session)
-            .map(|resolved| resolved.selection)
-            .ok();
-        let provider = model
-            .as_ref()
-            .map(|model| model.api.clone())
-            .unwrap_or_default();
-        let model = model.map(|model| model.name).unwrap_or_default();
-        let session = self.session.clone();
-        let request = self
-            .project(move |projection| projection.request(&session, number, &provider, &model))?;
-        if request.is_none() {
-            emit(InterpreterEvent::Error(match turn {
-                Some(turn) => format!("turn {turn} has no model request"),
-                None => "no model request has been sent".to_owned(),
-            }));
-        }
-        Ok(request)
-    }
-
-    fn context(&self) -> Result<ContextPreview, InterpreterError> {
-        let session = self.session.clone();
-        let timeline = self
-            .backend
-            .query(move |dispatch| {
-                Ok(timeline::session_timeline(
-                    dispatch,
-                    &session,
-                    Some(u64::MAX),
-                ))
-            })
-            .map_err(|error| session_error(error.to_string()))?
-            .map_err(|error| session_error(error.to_string()))?;
-        let bash = ansi_agent::bash_capability();
-        let tools = vec![json!({
-            "type": "function",
-            "function": {
-                "name": bash.id.model_name(),
-                "description": bash.description,
-                "parameters": bash.input_schema,
-            },
-        })];
-        let input = PromptInput {
-            timeline,
-            system: Some(instructions_with_skills(&self.agent, &self.workspace)),
-            tools,
-            ..PromptInput::default()
-        };
-        let environment = PromptEnvironment {
-            working_directory: self.workspace.display().to_string(),
-            calendar_date: Utc::now().date_naive().to_string(),
-        };
-        let prompt =
-            build_prompt(&input, &environment).map_err(|error| session_error(error.to_string()))?;
-        let mut messages = Vec::new();
-        let mut characters = 0;
-        let mut system_prompt = String::new();
-        for message in prompt.model_input.messages {
-            characters += Value::Object(message.clone()).to_string().chars().count();
-            if message.get("role").and_then(Value::as_str) == Some("system") {
-                system_prompt = message
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                continue;
-            }
-            messages.push(Value::Object(message));
-        }
-        Ok(ContextPreview {
-            system_prompt,
-            messages,
-            tools: prompt.model_input.tools,
-            estimated_input_tokens: characters.div_ceil(4),
-        })
     }
 
     fn sessions(&self) -> Result<Vec<InterpreterSessionSummary>, InterpreterError> {
@@ -1389,17 +1165,6 @@ impl InteractiveHost {
         }
     }
 
-    fn switch(&mut self, selector: &str) -> Result<InterpreterOutcome, InterpreterError> {
-        let session = self.resolve_session(selector)?;
-        if session == self.session {
-            return Ok(InterpreterOutcome::Continue);
-        }
-        self.session = session.clone();
-        self.name = self.current_name()?;
-        self.recover_interrupted_calls()?;
-        Ok(InterpreterOutcome::SessionChanged(session))
-    }
-
     fn fork(
         &mut self,
         number: u64,
@@ -1453,90 +1218,6 @@ impl InteractiveHost {
         self.backend
             .query(move |dispatch| dispatch.get_event(&id))
             .map_err(|error| session_error(error.to_string()))
-    }
-
-    fn shell(
-        &mut self,
-        input: ShellInput,
-        emit: &mut dyn FnMut(InterpreterEvent),
-    ) -> Result<InterpreterOutcome, InterpreterError> {
-        match input {
-            ShellInput::Inherited(invocation) => {
-                let lease = self.plugin_lease();
-                let environment = lease
-                    .as_ref()
-                    .map(|lease| lease.environment.clone())
-                    .unwrap_or_default();
-                let status = self
-                    .host
-                    .run_shell(&invocation, &self.workspace, &environment);
-                if let (Some(plugins), Some(lease)) = (&self.plugins, &lease)
-                    && let Some(service) = plugins.started()
-                {
-                    service.release(&lease.token);
-                }
-                self.append_plugin_facts()?;
-                let status = status?;
-                let process = match &invocation {
-                    UserShellInvocation::Interactive => "shell".to_owned(),
-                    UserShellInvocation::Command(command) => command.clone(),
-                };
-                if let Some(message) = status.failure_message(&process) {
-                    emit(InterpreterEvent::Error(message));
-                }
-            }
-            ShellInput::Captured(command) => {
-                emit(InterpreterEvent::ShellCommand(command.clone()));
-                let lease = self.plugin_lease();
-                let environment = lease
-                    .as_ref()
-                    .map(|lease| lease.environment.clone())
-                    .unwrap_or_default();
-                let finished = run_captured(&command, &self.workspace, &environment);
-                if let (Some(plugins), Some(lease)) = (&self.plugins, &lease)
-                    && let Some(service) = plugins.started()
-                {
-                    service.release(&lease.token);
-                }
-                self.append_plugin_facts()?;
-                emit(InterpreterEvent::CommandResult(compact_command_result(
-                    &finished,
-                )));
-                let event = Event::from_draft(
-                    &format!("shell_{}", Uuid::new_v4()),
-                    now_ms()?,
-                    DraftEvent {
-                        event_type: SHELL_EVENT.to_owned(),
-                        source: "user".to_owned(),
-                        payload: shell_payload(&finished),
-                        idempotency_key: None,
-                        caused_by: None,
-                        session_id: Some(self.session.clone()),
-                        run_id: None,
-                        turn_id: None,
-                    },
-                );
-                self.append_event(event)?;
-            }
-        }
-        Ok(InterpreterOutcome::Continue)
-    }
-
-    fn diff(
-        &mut self,
-        emit: &mut dyn FnMut(InterpreterEvent),
-    ) -> Result<InterpreterOutcome, InterpreterError> {
-        if !self.host.can_show_workspace_diff() {
-            emit(InterpreterEvent::Notice(
-                "the workspace diff needs a terminal".to_owned(),
-            ));
-            return Ok(InterpreterOutcome::Continue);
-        }
-        let status = self.host.show_workspace_diff(&self.workspace)?;
-        if let Some(message) = status.failure_message("git diff") {
-            emit(InterpreterEvent::Error(message));
-        }
-        Ok(InterpreterOutcome::Continue)
     }
 
     fn emit_inspection(
@@ -1655,91 +1336,17 @@ impl SessionHost for InteractiveHost {
         }
         match request {
             InterpreterRequest::Text(text) => self.text(text, emit),
-            InterpreterRequest::Shell(input) => self.shell(input, emit),
-            InterpreterRequest::Command(command) => match command {
-                InterpreterCommand::History => {
-                    let history = self.history()?;
-                    self.emit_inspection(InterpreterInspection::History(history), emit)?;
-                    Ok(InterpreterOutcome::Continue)
-                }
-                InterpreterCommand::Show(number) => {
-                    self.show(number, emit)?;
-                    Ok(InterpreterOutcome::Continue)
-                }
-                InterpreterCommand::Output(number) => {
-                    self.output(number, emit)?;
-                    Ok(InterpreterOutcome::Continue)
-                }
-                InterpreterCommand::Fork(number) => self.fork(number, emit),
-                InterpreterCommand::Sessions => {
-                    let sessions = self.sessions()?;
-                    self.emit_inspection(InterpreterInspection::Sessions(sessions), emit)?;
-                    Ok(InterpreterOutcome::Continue)
-                }
-                InterpreterCommand::Switch(selector) => match self.switch(&selector) {
-                    Ok(outcome) => Ok(outcome),
-                    Err(InterpreterError::Session(error)) => {
-                        emit(InterpreterEvent::Error(error.to_string()));
-                        Ok(InterpreterOutcome::Continue)
-                    }
-                    Err(error) => Err(error),
-                },
-                InterpreterCommand::Name(name) => match self.rename(name.as_deref()) {
-                    Ok(()) => {
-                        let notice = match &self.name {
-                            Some(name) => format!("session named {name}"),
-                            None => "session name cleared".to_owned(),
-                        };
-                        emit(InterpreterEvent::Notice(notice));
-                        Ok(InterpreterOutcome::SessionChanged(self.session.clone()))
-                    }
-                    Err(InterpreterError::Session(error)) => {
-                        emit(InterpreterEvent::Error(error.to_string()));
-                        Ok(InterpreterOutcome::Continue)
-                    }
-                    Err(error) => Err(error),
-                },
-                InterpreterCommand::Context => {
-                    let preview = self.context()?;
-                    self.emit_inspection(InterpreterInspection::Context(Box::new(preview)), emit)?;
-                    Ok(InterpreterOutcome::Continue)
-                }
-                InterpreterCommand::Skills => {
-                    let inspection = SkillInspection {
-                        available: self.skills.skills.clone(),
-                        diagnostics: self.skills.diagnostics.clone(),
-                    };
-                    self.emit_inspection(
-                        InterpreterInspection::Skills(Box::new(inspection)),
-                        emit,
-                    )?;
-                    Ok(InterpreterOutcome::Continue)
-                }
-                InterpreterCommand::Request(turn) => {
-                    if let Some(request) = self.request(turn, emit)? {
-                        self.emit_inspection(
-                            InterpreterInspection::Request(Box::new(request)),
-                            emit,
-                        )?;
-                    }
-                    Ok(InterpreterOutcome::Continue)
-                }
-                InterpreterCommand::RequestDiff { before, after } => {
-                    let earlier = self.request(Some(before), emit)?;
-                    let later = self.request(Some(after), emit)?;
-                    if let (Some(earlier), Some(later)) = (earlier, later) {
-                        self.emit_inspection(
-                            InterpreterInspection::RequestDiff {
-                                before: Box::new(earlier),
-                                after: Box::new(later),
-                            },
-                            emit,
-                        )?;
-                    }
-                    Ok(InterpreterOutcome::Continue)
-                }
-                InterpreterCommand::Diff => self.diff(emit),
-            },
+            InterpreterRequest::Command(InterpreterCommand::Fork(number)) => {
+                self.fork(number, emit)
+            }
+            InterpreterRequest::Command(InterpreterCommand::Skills) => {
+                let inspection = SkillInspection {
+                    available: self.skills.skills.clone(),
+                    diagnostics: self.skills.diagnostics.clone(),
+                };
+                self.emit_inspection(InterpreterInspection::Skills(Box::new(inspection)), emit)?;
+                Ok(InterpreterOutcome::Continue)
+            }
         }
     }
 
@@ -2155,81 +1762,6 @@ fn progress_events(observation: Observation) -> Vec<InterpreterEvent> {
     }
 }
 
-/// Runs a captured shell command for the person, not the model.
-fn run_captured(
-    command: &str,
-    workspace: &Path,
-    environment: &BTreeMap<String, String>,
-) -> CommandFinished {
-    let started = Instant::now();
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .current_dir(workspace)
-        .envs(environment)
-        .output();
-    let duration_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    match output {
-        Ok(output) => {
-            let (stdout, stdout_truncated) = bounded(&String::from_utf8_lossy(&output.stdout));
-            let (stderr, stderr_truncated) = bounded(&String::from_utf8_lossy(&output.stderr));
-            let termination = match output.status.code() {
-                Some(code) => CommandTermination::Exited { code },
-                None => CommandTermination::Signaled {
-                    signal: std::os::unix::process::ExitStatusExt::signal(&output.status),
-                },
-            };
-            CommandFinished {
-                command: command.to_owned(),
-                termination,
-                duration_millis,
-                stdout,
-                stdout_truncated,
-                stderr,
-                stderr_truncated,
-            }
-        }
-        Err(error) => CommandFinished {
-            command: command.to_owned(),
-            termination: CommandTermination::Exited { code: -1 },
-            duration_millis,
-            stdout: String::new(),
-            stdout_truncated: false,
-            stderr: error.to_string(),
-            stderr_truncated: false,
-        },
-    }
-}
-
-fn bounded(text: &str) -> (String, bool) {
-    ansi_agent::bounded_output(text, CAPTURE_LIMIT)
-}
-
-/// Renders a captured shell run as a user message for the model's timeline.
-fn shell_payload(finished: &CommandFinished) -> Map<String, Value> {
-    let status = match finished.termination {
-        CommandTermination::Exited { code } => format!("exit status {code}"),
-        CommandTermination::Signaled { signal: _ } => "terminated by signal".to_owned(),
-        CommandTermination::TimedOut => "timed out".to_owned(),
-    };
-    let mut content = format!("I ran `{}` in the workspace ({status}).", finished.command);
-    if !finished.stdout.is_empty() {
-        content.push_str(&format!("\n\nstdout:\n{}", finished.stdout));
-    }
-    if !finished.stderr.is_empty() {
-        content.push_str(&format!("\n\nstderr:\n{}", finished.stderr));
-    }
-    json!({
-        "command": finished.command,
-        "status": status,
-        "content": content,
-        "_timeline_type": "user_message",
-    })
-    .as_object()
-    .cloned()
-    .unwrap_or_default()
-}
-
 fn fresh_session_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2257,34 +1789,6 @@ where
 
 fn session_error(message: impl Into<String>) -> InterpreterError {
     SessionError::io(message).into()
-}
-
-/// The facts a person's shell produced, waiting for the session's thread.
-type PluginFacts = mpsc::Receiver<(String, DraftEvent)>;
-
-/// Hands the service's facts to the session's thread.
-struct ChannelJournal {
-    sender: Mutex<mpsc::Sender<(String, DraftEvent)>>,
-}
-
-impl PluginJournal for ChannelJournal {
-    fn record(&self, event_id: &str, draft: &DraftEvent) -> Result<(), String> {
-        let sender = self
-            .sender
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        sender
-            .send((event_id.to_owned(), draft.clone()))
-            .map_err(|_error| "the session is gone".to_owned())
-    }
-}
-
-/// Prepares a plugin service for a REPL attached to a server, which is
-/// another process and cannot share the server's.
-fn own_plugin_service() -> Result<Arc<LazyPluginService>, InterpreterError> {
-    let config = ServiceConfig::for_this_process()
-        .map_err(|error| session_error(format!("plugin service: {error}")))?;
-    Ok(Arc::new(LazyPluginService::new(config)))
 }
 
 #[cfg(test)]

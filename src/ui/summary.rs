@@ -61,7 +61,7 @@ impl DetailHint {
 /// # Examples
 ///
 /// ```
-/// use ansi::ui::line::{
+/// use ansi::ui::{
 ///     HumanTurnPresenter, InterpreterEvent, OutputStyle, PresentationMode, TurnOutcome,
 /// };
 ///
@@ -102,7 +102,7 @@ impl<W: Write> HumanTurnPresenter<W> {
     /// # Examples
     ///
     /// ```
-    /// use ansi::ui::line::{
+    /// use ansi::ui::{
     ///     DetailHint, HumanTurnPresenter, InterpreterEvent, OutputStyle, PresentationMode,
     ///     TurnOutcome,
     /// };
@@ -772,7 +772,7 @@ fn counted(count: usize, singular: &str, plural: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::line::{CommandResult, InterpreterEvent};
+    use crate::ui::{CommandResult, InterpreterEvent};
 
     fn command_result(outcome: CommandOutcome) -> CommandResult {
         CommandResult {

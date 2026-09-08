@@ -118,21 +118,10 @@ pub enum InterpreterInspection {
     Turn(Box<TurnInspection>),
     /// Preserves full captured command output for one selected turn.
     CommandOutput(Box<CommandOutputInspection>),
-    /// Describes the prefix for the next model request.
-    Context(Box<ContextPreview>),
     /// Describes the skill catalog and active manifests.
     Skills(Box<SkillInspection>),
     /// Preserves one exact dispatched model request.
     Request(Box<RequestInspection>),
-    /// Preserves two exact requests selected for comparison.
-    RequestDiff {
-        /// Stores the earlier request.
-        before: Box<RequestInspection>,
-        /// Stores the later request.
-        after: Box<RequestInspection>,
-    },
-    /// Lists sessions visible in the current workspace.
-    Sessions(Vec<InterpreterSessionSummary>),
 }
 
 /// Identifies a transient operation occupying the interpreter.

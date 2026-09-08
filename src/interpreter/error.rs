@@ -5,7 +5,6 @@ use std::fmt;
 
 use crate::transcript::SessionError;
 
-use super::HostError;
 use super::TurnOutcome;
 
 /// Reports a failed interpreter operation.
@@ -54,14 +53,6 @@ impl Error for InterpreterError {
 impl From<SessionError> for InterpreterError {
     fn from(error: SessionError) -> Self {
         Self::Session(error)
-    }
-}
-
-impl From<HostError> for InterpreterError {
-    fn from(error: HostError) -> Self {
-        Self::UserShell {
-            message: error.to_string(),
-        }
     }
 }
 

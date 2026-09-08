@@ -41,7 +41,6 @@ const EGRESS_WORKER_NAME: &str = "native-egress";
 const SCHEDULE_TICK_INTERVAL_MS: i64 = 30_000;
 static JOB_EXECUTABLE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-#[cfg(feature = "terminal")]
 pub(crate) fn configure_job_executable(executable: PathBuf) {
     let _configured = JOB_EXECUTABLE.set(executable);
 }
