@@ -6,7 +6,8 @@
 
 use std::io::{self, IsTerminal, Write};
 use std::os::fd::AsFd;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nix::poll::{PollFd, PollFlags, poll};
 use nix::sys::stat::{SFlag, fstat};
@@ -43,7 +44,9 @@ impl CliOutput {
         if stdout.is_terminal() {
             let style = OutputStyle::detect(&stdout);
             return Self::Human(
-                HumanTurnPresenter::new(stdout, turn, style).with_detail_hint(hint),
+                HumanTurnPresenter::new(stdout, turn, style)
+                    .with_terminal(&io::stdout(), Arc::default())
+                    .with_detail_hint(hint),
             );
         }
         Self::Raw {
@@ -61,14 +64,17 @@ impl CliOutput {
         let stdout_terminal = stdout.is_terminal();
         let stderr_terminal = stderr.is_terminal();
         let style = OutputStyle::detect(&stderr);
-        Self::Shell(ShellOutput::new(
-            stderr,
-            stdout,
-            turn,
-            style,
-            stdout_terminal,
-            stderr_terminal,
-        ))
+        Self::Shell(
+            ShellOutput::new(
+                stderr,
+                stdout,
+                turn,
+                style,
+                stdout_terminal,
+                stderr_terminal,
+            )
+            .with_terminal(&io::stderr(), Arc::default()),
+        )
     }
 
     pub(super) fn job(turn: u64, json: bool) -> Self {
@@ -80,14 +86,18 @@ impl CliOutput {
         let stdout_terminal = stdout.is_terminal();
         let stderr_terminal = stderr.is_terminal();
         let style = OutputStyle::detect(&stderr);
-        Self::Job(ShellOutput::new(
-            JobOutput(stderr, "ANSI_CAPTURE_STDERR"),
-            JobOutput(stdout, "ANSI_CAPTURE_STDOUT"),
-            turn,
-            style,
-            stdout_terminal,
-            stderr_terminal,
-        ))
+        let invalidated = Arc::default();
+        Self::Job(
+            ShellOutput::new(
+                JobOutput(stderr, "ANSI_CAPTURE_STDERR", Arc::clone(&invalidated)),
+                JobOutput(stdout, "ANSI_CAPTURE_STDOUT", Arc::clone(&invalidated)),
+                turn,
+                style,
+                stdout_terminal,
+                stderr_terminal,
+            )
+            .with_terminal(&io::stderr(), invalidated),
+        )
     }
 
     pub(super) fn is_human(&self) -> bool {
@@ -174,12 +184,13 @@ impl CliOutput {
 
 const MAX_ASSISTANT_BYTES: usize = 1024 * 1024;
 
-pub(super) struct JobOutput<W>(W, &'static str);
+pub(super) struct JobOutput<W>(W, &'static str, Arc<AtomicBool>);
 
 impl<W: Write + IsTerminal + AsFd> Write for JobOutput<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if super::entry::background_process() {
             if self.0.is_terminal() {
+                self.2.store(true, Ordering::SeqCst);
                 return Ok(bytes.len());
             }
             if let Ok(path) = std::env::var(self.1)
@@ -224,6 +235,11 @@ impl<T: Write, W: Write> ShellOutput<T, W> {
             assistant: String::new(),
             terminal_answer: stdout_terminal && stderr_terminal,
         }
+    }
+
+    fn with_terminal(mut self, stream: &impl AsFd, invalidated: Arc<AtomicBool>) -> Self {
+        self.trace = self.trace.with_terminal(stream, invalidated);
+        self
     }
 
     fn begin_submission(&mut self, turn: u64) -> io::Result<()> {

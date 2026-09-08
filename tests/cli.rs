@@ -3201,6 +3201,200 @@ fn native_jobs_stop_for_tty_input_resume_and_preserve_real_exit_status() {
 
 #[test]
 #[cfg(unix)]
+fn dumb_terminal_repl_accepts_lines_without_terminal_controls() {
+    use terminal_fixture::ScriptTerminal;
+
+    let server = FakeServer::new(Vec::new());
+    let workspace = Workspace::new(&server);
+    let mut terminal = ScriptTerminal::new(&workspace, "zsh");
+    let offset =
+        terminal.send(b"stty rows 60 cols 120; PROMPT='READY '; printf '\\nDUMB_SETUP\\n'\n");
+    terminal.until(b"\r\nDUMB_SETUP\r\n", offset);
+    let offset = terminal.send(b"printf '\\nREPL_START\\n'; TERM=dumb \"$ANSI_TEST_BINARY\"\n");
+    let started = terminal.until("1 │ ".as_bytes(), offset);
+    let started = started.split_once("\r\nREPL_START\r\n").unwrap().1;
+    assert!(!started.contains('\u{1b}'), "{started:?}");
+    let offset = terminal.send(b"/help\n");
+    let help = terminal.until("1 │ ".as_bytes(), offset);
+    assert!(!help.contains('\u{1b}'), "{help:?}");
+    assert!(help.contains("/help"), "{help}");
+    let offset = terminal.send(b"/quit\n");
+    terminal.until(b"READY ", offset);
+    server.finish(0);
+}
+
+#[test]
+#[cfg(unix)]
+fn shell_terminal_capabilities_follow_stderr_and_preserve_the_final_activity() {
+    use terminal_fixture::ScriptTerminal;
+
+    for (term, no_color, redraw) in [
+        ("xterm-256color", "", true),
+        ("xterm-256color", "1", true),
+        ("dumb", "", false),
+    ] {
+        let server = FakeServer::new(vec![
+            tool_call_stream(
+                "visible-command",
+                "bash",
+                json!({"command": "printf captured"}),
+            ),
+            assistant_stream("EXACT_ARTIFACT"),
+        ]);
+        let workspace = Workspace::new(&server);
+        let mut terminal = ScriptTerminal::new(&workspace, "zsh");
+        let offset = terminal.send(b"stty rows 60 cols 120; PROMPT='READY '; source <(\"$ANSI_TEST_BINARY\" init zsh); printf '\\nCAP_SETUP\\n'\n");
+        terminal.until(b"\r\nCAP_SETUP\r\n", offset);
+        let command = format!(
+            "printf '\\nBEFORE_ACTIVITY\\n'; TERM={term} NO_COLOR={no_color} ansi 'run the command' > answer; printf '\\nAFTER_ACTIVITY\\n'\n"
+        );
+        let offset = terminal.send(command.as_bytes());
+        let output = terminal.until(b"\r\nAFTER_ACTIVITY\r\n", offset);
+        let output = output.split_once("\r\nBEFORE_ACTIVITY\r\n").unwrap().1;
+        let output = output.split_once("\r\nAFTER_ACTIVITY\r\n").unwrap().0;
+        assert_eq!(
+            fs::read(workspace.path().join("answer")).unwrap(),
+            b"EXACT_ARTIFACT"
+        );
+        assert!(!output.contains("EXACT_ARTIFACT"), "{output:?}");
+        if redraw {
+            assert!(output.contains("\x1b[2K"), "{output:?}");
+            let mut screen = vt100::Parser::new(60, 120, 0);
+            screen.process(output.as_bytes());
+            let screen = screen.screen().contents();
+            assert!(screen.contains("✓ ran · $ printf captured"), "{screen}");
+            assert!(!screen.contains("thinking"), "{screen}");
+            assert!(!screen.contains("running"), "{screen}");
+        } else {
+            assert!(!output.contains('\u{1b}'), "{output:?}");
+            assert!(output.contains("$ printf captured"), "{output:?}");
+        }
+        if !no_color.is_empty() {
+            assert!(
+                !output.contains("\x1b[31m") && !output.contains("\x1b[36m"),
+                "{output:?}"
+            );
+        }
+        server.finish(2);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn resized_shell_activity_preserves_prior_output_with_stdout_redirected() {
+    use terminal_fixture::ScriptTerminal;
+
+    let release_directory = tempfile::tempdir().unwrap();
+    let release = release_directory.path().join("release");
+    let wait_command = format!(
+        "wait_for_release={}; until test -f \"$wait_for_release\"; do sleep 0.02; done",
+        shell_words::quote(release.to_str().unwrap())
+    );
+    let server = FakeServer::new(vec![
+        tool_call_stream("resize-command", "bash", json!({"command": wait_command})),
+        assistant_stream("RESIZE_ARTIFACT"),
+    ]);
+    let workspace = Workspace::new(&server);
+    let mut terminal = ScriptTerminal::new(&workspace, "zsh");
+    let offset = terminal.send(b"stty rows 80 cols 120; PROMPT='READY '; tty > terminal-path; source <(\"$ANSI_TEST_BINARY\" init zsh); printf '\\nRESIZE_SETUP\\n'\n");
+    terminal.until(b"\r\nRESIZE_SETUP\r\n", offset);
+    let tty = fs::read_to_string(workspace.path().join("terminal-path")).unwrap();
+    let tty = fs::File::open(tty.trim()).unwrap();
+    let offset = terminal.send(b"printf '\\nKEEP_THIS_LINE\\n'; ansi 'wait while I resize' > answer; printf '\\nRESIZE_DONE\\n'\n");
+    let before = terminal.until(b"wait_for_release=", offset);
+    let mut screen = vt100::Parser::new(80, 120, 0);
+    screen.process(before.as_bytes());
+    for columns in [45, 160] {
+        let offset = terminal.send(b"");
+        rustix::termios::tcsetwinsize(
+            &tty,
+            rustix::termios::Winsize {
+                ws_row: 80,
+                ws_col: columns,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .unwrap();
+        screen.screen_mut().set_size(80, columns);
+        let resized = terminal.until(b"\x1b[0m", offset);
+        let first_row = resized.split_once("\x1b[0m").unwrap().0;
+        assert!(!first_row.contains("\x1b[1A"), "{resized:?}");
+        screen.process(resized.as_bytes());
+        assert!(
+            screen.screen().contents().contains("\nKEEP_THIS_LINE\n"),
+            "{}",
+            screen.screen().contents()
+        );
+    }
+    let offset = terminal.send(b"");
+    fs::write(&release, "ready").unwrap();
+    let output = terminal.until(b"\r\nRESIZE_DONE\r\n", offset);
+    screen.process(output.as_bytes());
+    let screen = screen.screen().contents();
+    assert!(screen.contains("\nKEEP_THIS_LINE\n"), "{screen}");
+    assert!(screen.contains("✓ ran · $ wait_for_release="), "{screen}");
+    assert_eq!(
+        fs::read(workspace.path().join("answer")).unwrap(),
+        b"RESIZE_ARTIFACT"
+    );
+    assert!(!screen.contains("RESIZE_ARTIFACT"), "{screen}");
+    server.finish(2);
+}
+
+#[test]
+#[cfg(unix)]
+fn foregrounded_job_redraw_preserves_human_output_after_suspension() {
+    use terminal_fixture::ScriptTerminal;
+
+    let release = tempfile::tempdir().unwrap();
+    let release = release.path().join("release");
+    let wait_command = format!(
+        "wait_for_release={}; until test -f \"$wait_for_release\"; do sleep 0.02; done",
+        shell_words::quote(release.to_str().unwrap())
+    );
+    let server = FakeServer::new(vec![
+        tool_call_stream(
+            "first-command",
+            "bash",
+            json!({"command": "printf completed-first"}),
+        ),
+        tool_call_stream("wait-command", "bash", json!({"command": wait_command})),
+        assistant_stream("JOB_FINAL_ANSWER"),
+    ]);
+    let workspace = Workspace::new(&server);
+    workspace.init_git();
+    let mut terminal = ScriptTerminal::new(&workspace, "zsh");
+    let offset = terminal.send(b"stty rows 80 cols 120; PROMPT='READY '; source <(\"$ANSI_TEST_BINARY\" init zsh); printf '\\nRESUME_SETUP\\n'\n");
+    terminal.until(b"\r\nRESUME_SETUP\r\n", offset);
+    let offset = terminal.send(b"ansi 'wait for a release' & printf '\\nJOB_LAUNCHED\\n'\n");
+    terminal.until(b"\r\nJOB_LAUNCHED\r\n", offset);
+    let offset = terminal.send(b"fg %1\n");
+    let before = terminal.until(b"wait_for_release=", offset);
+    assert!(!before.contains("JOB_FINAL_ANSWER"), "{before}");
+    let offset = terminal.send(b"\x1a");
+    terminal.until(b"READY ", offset);
+    let offset = terminal.send(b"printf '\\nHUMAN_OUTPUT_MUST_SURVIVE\\n'; fg %1\n");
+    let resumed = terminal.until(b"\r\nHUMAN_OUTPUT_MUST_SURVIVE\r\n", offset);
+    fs::write(&release, "ready").unwrap();
+    let output = terminal.until(b"JOB_FINAL_ANSWER", offset);
+    assert!(output.contains(&resumed), "{output}");
+    let offset = terminal.send(b"printf '\\nRESUME_DONE\\n'\n");
+    terminal.until(b"\r\nRESUME_DONE\r\n", offset);
+    let mut screen = vt100::Parser::new(80, 120, 0);
+    screen.process(output.as_bytes());
+    let screen = screen.screen().contents();
+    assert!(screen.contains("\nHUMAN_OUTPUT_MUST_SURVIVE\n"), "{screen}");
+    assert!(
+        screen.contains("✓ ran · $ printf completed-first"),
+        "{screen}"
+    );
+    assert!(screen.contains("JOB_FINAL_ANSWER"), "{screen}");
+    server.finish(3);
+}
+
+#[test]
+#[cfg(unix)]
 fn shell_native_history_recall_and_ctrl_l_preserve_existing_zle_widgets_and_input() {
     use nix::unistd::{Pid, getpgid};
     use terminal_fixture::ScriptTerminal;

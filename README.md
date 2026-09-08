@@ -192,6 +192,13 @@ above the final answer; the active thinking or running row disappears. Attached
 jobs use the same presentation. The stack remains bounded to five rows while
 working, and detailed turn inspection retains the full captured output.
 
+A nonempty `NO_COLOR` disables colors while keeping compact redraw and text
+attributes. `TERM=dumb` uses plain output and simple line input in the REPL.
+Redraw follows the size of the output terminal, including terminal stderr when
+stdout is redirected. After a resize or resume, rendering starts below the
+current cursor to protect shell output. An older activity frame may remain in
+scrollback because its position is no longer safe to erase.
+
 A normally completed turn returns 0. Runtime failure, incomplete model transport,
 an exhausted step budget, or oversized output returns 1; Ctrl-C returns 130.
 Zero means the turn completed, not that a requested repair was independently

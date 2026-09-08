@@ -14,7 +14,7 @@ and pass the relevant checks before continuing.
 - [x] Keep the final visible completed activity tail above shell/job answers,
   preserve its compaction boundary, and remove unfinished activity. Keep
   intermediate messages omitted and redirected stdout byte-exact.
-- [ ] Separate color from redraw, respect terminal capabilities, and invalidate
+- [x] Separate color from redraw, respect terminal capabilities, and invalidate
   stale screen positions after resize or background/foreground transitions.
 - [ ] Add native zsh job completion and unambiguous short job IDs without
   starting a runtime during completion or changing native history/widgets.

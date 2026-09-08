@@ -14,8 +14,8 @@ use reedline::{
 };
 
 use super::{
-    InterruptContext, ReplEvent, ReplInput, ReplSession, ReplSubmission, interrupt_event,
-    magic_command_completions, parse_event,
+    InterruptContext, OutputStyle, ReplEvent, ReplInput, ReplSession, ReplSubmission,
+    interrupt_event, magic_command_completions, parse_event,
 };
 
 /// Reads edited terminal input without owning any runtime behavior.
@@ -31,9 +31,9 @@ pub struct TerminalRepl {
 impl TerminalRepl {
     /// Creates a reedline editor with persistent history and bracketed paste.
     ///
-    /// ANSI prompt styling is automatically disabled when standard output is
-    /// not a terminal. Ctrl-O delegates the current buffer to `$VISUAL` or
-    /// `$EDITOR` when either variable is configured.
+    /// Prompt colors respect `NO_COLOR`; `TERM=dumb` uses plain line input.
+    /// Ctrl-O delegates the current buffer to `$VISUAL` or `$EDITOR` when either
+    /// variable is configured.
     ///
     /// # Examples
     ///
@@ -51,7 +51,8 @@ impl TerminalRepl {
     /// Creates an editor that also completes selected `$skill-name` mentions.
     #[must_use]
     pub fn with_skill_names(skill_names: &[String]) -> Self {
-        let ansi = io::stdout().is_terminal();
+        let style = OutputStyle::detect(&io::stdout());
+        let ansi = style != OutputStyle::Plain;
         let interactive = io::stdin().is_terminal() && ansi;
         let (editor, editor_file) = if interactive {
             let mut commands = magic_command_completions();
@@ -60,7 +61,7 @@ impl TerminalRepl {
             }
             let mut editor = Reedline::create()
                 .use_bracketed_paste(true)
-                .with_ansi_colors(ansi)
+                .with_ansi_colors(style == OutputStyle::Ansi)
                 .with_completer(Box::new(DefaultCompleter::new_with_wordlen(commands, 1)));
             if let Some(history) = persistent_history() {
                 editor = editor.with_history(Box::new(history));
@@ -96,7 +97,7 @@ impl TerminalRepl {
     /// Returns an I/O error if reedline cannot read the terminal or write the
     /// session header.
     pub fn read_event(&mut self, session: &ReplSession) -> io::Result<ReplEvent> {
-        if self.editor.is_none() {
+        if self.editor.is_none() && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
             if self.piped_consumed {
                 return Ok(ReplEvent::QuitRequested);
             }
@@ -119,7 +120,7 @@ impl TerminalRepl {
         }
         self.prompt_displayed = true;
         let Some(editor) = self.editor.as_mut() else {
-            return Err(io::Error::other("interactive editor disappeared"));
+            return read_plain_event(session);
         };
         let prompt = TurnPrompt::new(session.next_turn());
         loop {
@@ -150,6 +151,22 @@ impl TerminalRepl {
         output.flush()?;
         self.displayed_header = Some(header);
         Ok(true)
+    }
+}
+
+fn read_plain_event(session: &ReplSession) -> io::Result<ReplEvent> {
+    loop {
+        write!(io::stdout(), "{} │ ", session.next_turn())?;
+        io::stdout().flush()?;
+        let mut input = String::new();
+        if io::stdin().read_line(&mut input)? == 0 {
+            return Ok(ReplEvent::QuitRequested);
+        }
+        match parse_event(&input, session.next_turn()) {
+            Ok(Some(event)) => return Ok(event),
+            Ok(None) => {}
+            Err(error) => return Ok(ReplEvent::ParseError(error)),
+        }
     }
 }
 
