@@ -730,6 +730,7 @@ fn help_exposes_one_session_surface() {
     assert!(stdout.contains("--ephemeral"));
     assert!(stdout.contains("--max-steps"));
     assert!(stdout.contains("--agent <SLUG>"));
+    assert!(stdout.contains("--model <PROFILE>"));
     assert!(stdout.contains("--instructions <PATH>"));
     assert!(stdout.contains("--jsonl"));
     assert!(stdout.contains("$HOME/.ansi/ansi.sqlite"));
@@ -2209,6 +2210,119 @@ fn declared_agents_run_with_their_own_instructions() {
 }
 
 #[test]
+fn explicit_model_profile_overrides_default_locally_and_through_the_daemon() {
+    for shell in [false, true] {
+        let server = FakeServer::new(vec![assistant_stream("Selected.")]);
+        let workspace = Workspace::without_model();
+        workspace.point_model_at("http://127.0.0.1:1/v1/chat/completions");
+        fs::create_dir_all(workspace.home.path().join(".ansi")).unwrap();
+        fs::write(
+            workspace.home.path().join(".ansi/models.toml"),
+            format!(
+                "[[models]]\nname = \"chosen\"\nmodel = \"selected-model\"\nurl = \"{}\"\n",
+                server.endpoint
+            ),
+        )
+        .unwrap();
+        fs::write(
+            workspace.path().join("instructions.md"),
+            "KEEP_THESE_INSTRUCTIONS",
+        )
+        .unwrap();
+        let output = if shell {
+            Command::new("zsh")
+                .args(["-fic", "source <(\"$ANSI_TEST_BINARY\" init zsh); ansi 'respond briefly' --model chosen --instructions instructions.md"])
+                .current_dir(workspace.path())
+                .env("HOME", workspace.home.path())
+                .env("ZDOTDIR", workspace.home.path())
+                .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
+                .env_remove("ANSI_SESSION")
+                .env_remove("ANSI_SESSION_STORE")
+                .env_remove("ANSI_AGENT_EXECUTION")
+                .env_remove("ANSI_EXECUTOR_LEASE")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+        } else {
+            workspace
+                .command()
+                .args([
+                    "--ephemeral",
+                    "respond briefly",
+                    "--model",
+                    "chosen",
+                    "--instructions",
+                    "instructions.md",
+                ])
+                .output()
+                .unwrap()
+        };
+        assert!(output.status.success(), "{}", stderr_of(&output));
+        assert!(stdout_of(&output).contains("Selected."));
+        let requests = server.finish(1);
+        assert_eq!(requests[0]["model"], "selected-model");
+        assert!(
+            requests[0]["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("KEEP_THESE_INSTRUCTIONS")
+        );
+    }
+}
+
+#[test]
+fn explicit_model_profile_overrides_declared_agent_without_editing_its_file() {
+    let server = FakeServer::new(vec![assistant_stream("Mapped.")]);
+    let workspace = Workspace::new(&server);
+    fs::create_dir(workspace.path().join("agents")).unwrap();
+    let source = "---\nname: Map\ndescription: Maps the workspace.\nmodel: unavailable\n---\nYou draw maps.\n";
+    let path = workspace.path().join("agents/map.md");
+    fs::write(&path, source).unwrap();
+    let output = workspace
+        .command()
+        .args([
+            "--ephemeral",
+            "--agent",
+            "map",
+            "draw",
+            "--model",
+            "scripted",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let requests = server.finish(1);
+    assert_eq!(requests[0]["model"], "test-model");
+    assert!(
+        requests[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("You draw maps.")
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
+}
+
+#[test]
+fn explicit_model_profile_rejects_unknown_profiles_and_administrative_commands() {
+    let workspace = Workspace::without_model();
+    let output = workspace
+        .command()
+        .args(["--ephemeral", "respond briefly", "--model", "missing"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(stderr_of(&output).contains("missing"));
+    assert!(stderr_of(&output).contains("not configured"));
+    let output = workspace
+        .command()
+        .args(["--model", "missing", "agents"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr_of(&output).contains("administrative command"));
+}
+
+#[test]
 fn sessions_agents_events_and_queue_read_the_shared_database() {
     let server = FakeServer::new(vec![
         tool_call_stream("call_1", "bash", json!({"command": "printf listed"})),
@@ -3643,6 +3757,7 @@ fn model_children_cannot_silently_override_their_pinned_agent() {
     let workspace = Workspace::without_model();
     for arguments in [
         ["--agent", "worker"],
+        ["--model", "chosen"],
         ["--instructions", "instructions.md"],
         ["--max-steps", "2"],
     ] {

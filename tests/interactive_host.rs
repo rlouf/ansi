@@ -158,6 +158,7 @@ impl Fixture {
 
     fn open_named(&self, session: Option<&str>, name: Option<&str>) -> InteractiveHost {
         InteractiveHost::open(InteractiveConfig {
+            model: None,
             workspace: self.workspace(),
             database: self.database(),
             agent: InteractiveAgent::BuiltIn { instructions: None },
@@ -372,6 +373,7 @@ fn shell_model_call_limit_cannot_report_a_completed_job() {
         json!({"command": "true"}),
     )]);
     let mut host = InteractiveHost::open(InteractiveConfig {
+        model: None,
         workspace: fixture.workspace(),
         database: fixture.database(),
         agent: InteractiveAgent::BuiltIn { instructions: None },
@@ -448,6 +450,7 @@ fn switching_shell_and_standalone_clients_keeps_each_turns_execution_context() {
             ),
         ] {
             let config = InteractiveConfig {
+                model: None,
                 workspace: fixture.workspace(),
                 database: fixture.database(),
                 agent: InteractiveAgent::BuiltIn { instructions: None },
@@ -590,6 +593,7 @@ fn shell_inspection_inherits_the_actual_store_and_resolves_the_current_binary() 
         .path()
         .join("custom 'store with spaces/ansi.sqlite");
     let mut host = InteractiveHost::open(InteractiveConfig {
+        model: None,
         workspace: fixture.workspace(),
         database: database.clone(),
         agent: InteractiveAgent::BuiltIn { instructions: None },
@@ -1276,6 +1280,7 @@ fn resuming_a_session_continues_its_turn_numbering() {
 fn a_missing_session_is_reported_when_resuming() {
     let fixture = Fixture::new(Vec::new());
     let error = InteractiveHost::open(InteractiveConfig {
+        model: None,
         workspace: fixture.workspace(),
         database: fixture.database(),
         agent: InteractiveAgent::BuiltIn { instructions: None },
@@ -1419,6 +1424,7 @@ fn shell_attached_turn_uses_the_invocation_directory_and_only_bash() {
     let server = ServedRuntime::start(&fixture.workspace(), &state_dir);
     let mut host = InteractiveHost::attach(
         InteractiveConfig {
+            model: None,
             workspace: fixture.workspace(),
             database: state_dir.join("ansi.sqlite"),
             agent: InteractiveAgent::BuiltIn { instructions: None },
@@ -1475,6 +1481,7 @@ fn an_attached_host_runs_its_turns_on_the_server() {
     let server = ServedRuntime::start(&fixture.workspace(), &state_dir);
     let mut host = InteractiveHost::attach(
         InteractiveConfig {
+            model: None,
             workspace: fixture.workspace(),
             database: state_dir.join("ansi.sqlite"),
             agent: InteractiveAgent::BuiltIn { instructions: None },
@@ -1603,6 +1610,7 @@ fn an_attached_turn_reports_its_thinking_and_running_phases() {
     let server = ServedRuntime::start(&fixture.workspace(), &state_dir);
     let mut host = InteractiveHost::attach(
         InteractiveConfig {
+            model: None,
             workspace: fixture.workspace(),
             database: state_dir.join("ansi.sqlite"),
             agent: InteractiveAgent::BuiltIn { instructions: None },
@@ -1733,6 +1741,7 @@ fn an_attached_shell_turn_keeps_completed_commands_stacked_above_thinking() {
     let server = ServedRuntime::start(&fixture.workspace(), &state_dir);
     let mut host = InteractiveHost::attach(
         InteractiveConfig {
+            model: None,
             workspace: fixture.workspace(),
             database: state_dir.join("ansi.sqlite"),
             agent: InteractiveAgent::BuiltIn { instructions: None },
@@ -1860,6 +1869,7 @@ fn declared_agents_see_the_skills_they_declare() {
     );
     for slug in ["map", "plain"] {
         let mut host = InteractiveHost::open(InteractiveConfig {
+            model: None,
             workspace: workspace.clone(),
             database: fixture.database(),
             agent: InteractiveAgent::Declared(slug.to_owned()),
@@ -1888,6 +1898,7 @@ fn a_declared_agent_naming_an_unknown_skill_is_refused() {
         "---\nname: Map\ndescription: Maps.\ntools: [read]\nskills: [nope]\n---\nDraw maps.\n",
     );
     let error = InteractiveHost::open(InteractiveConfig {
+        model: None,
         workspace,
         database: fixture.database(),
         agent: InteractiveAgent::Declared("map".to_owned()),

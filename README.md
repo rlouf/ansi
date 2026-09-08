@@ -323,7 +323,19 @@ Persistent executor shells and non-YOLO prompt staging remain later work.
 
 Model profiles live in `ansi.toml` in the workspace, then in
 `~/.ansi/models.toml`. The default profile serves plain `ansi`; an agent may
-name another one.
+name another one. `--model PROFILE` overrides either selection for the
+invocation (and subsequent turns in the same REPL process):
+
+```sh
+ansi 'Explain this project' --model qwen
+ansi --agent map --model qwen 'Map the dependencies'
+```
+
+The argument is a profile name, not a provider model ID. Project profiles
+take precedence over user profiles with the same name. The override is
+archived with the invocation's agent definition; it does not edit agent
+files or change the configured default. Model-delegated children inherit
+their parent's selection and cannot override it.
 
 ```toml
 [[models]]

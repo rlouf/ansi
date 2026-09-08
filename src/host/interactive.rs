@@ -330,6 +330,8 @@ pub struct InteractiveConfig {
     pub database: PathBuf,
     /// The agent the session runs as.
     pub agent: InteractiveAgent,
+    /// Overrides the selected agent's model profile for this host's turns.
+    pub model: Option<ansi_manifest::ModelSpec>,
     /// Resumes an existing session instead of starting a fresh one.
     pub session: Option<String>,
     /// Names the session with its first turn.
@@ -391,6 +393,7 @@ impl InteractiveHost {
             workspace,
             database,
             agent,
+            model,
             session,
             name,
             step_budget,
@@ -421,6 +424,11 @@ impl InteractiveHost {
             ))
         })?;
         let skills = discover_skills(&workspace);
+        if retained_job.is_some() && model.is_some() {
+            return Err(session_error(
+                "cannot override a retained job's pinned model",
+            ));
+        }
         let (revision, agent) = if let Some(job) = &retained_job {
             let revisions = ProjectRevisionStore::new(
                 database
@@ -441,6 +449,7 @@ impl InteractiveHost {
             match agent {
                 InteractiveAgent::BuiltIn { instructions } => {
                     let spec = built_in_agent(instructions.as_deref(), step_budget)?;
+                    let spec = agent_with_model(spec, model.as_ref())?;
                     let mut agents = BTreeMap::new();
                     agents.insert(spec.slug.clone(), spec.clone());
                     let revision = ProjectRevision::from_agents(&workspace, agents)
@@ -448,15 +457,19 @@ impl InteractiveHost {
                     (revision, spec)
                 }
                 InteractiveAgent::Declared(slug) => {
-                    let revision = ProjectRevision::load(&workspace)
+                    let mut agents = ProjectRevision::load_agents(&workspace)
                         .map_err(|error| session_error(error.to_string()))?;
-                    let Some(spec) = revision.agent(&slug).cloned() else {
+                    let Some(spec) = agents.remove(&slug) else {
                         return Err(SessionError::not_found(format!(
                             "agent {slug} is not declared in {}",
                             workspace.join("agents").display()
                         ))
                         .into());
                     };
+                    let spec = agent_with_model(spec, model.as_ref())?;
+                    agents.insert(slug, spec.clone());
+                    let revision = ProjectRevision::from_agents(&workspace, agents)
+                        .map_err(|error| session_error(error.to_string()))?;
                     (revision, spec)
                 }
             }
@@ -1449,6 +1462,35 @@ pub(crate) fn built_in_agent(
     );
     parse_agent(INTERACTIVE_AGENT, source.as_bytes())
         .map_err(|error| session_error(format!("cannot build the interactive agent: {error}")))
+}
+
+fn agent_with_model(
+    agent: AgentSpec,
+    model: Option<&ansi_manifest::ModelSpec>,
+) -> Result<AgentSpec, InterpreterError> {
+    let Some(model) = model else {
+        return Ok(agent);
+    };
+    let mut lines = agent.source.split_inclusive('\n');
+    let _delimiter = lines.next();
+    let mut metadata = String::new();
+    for line in lines {
+        if line.trim() == "---" {
+            break;
+        }
+        metadata.push_str(line);
+    }
+    let mut metadata: yaml_serde::Mapping = yaml_serde::from_str(&metadata)
+        .map_err(|error| session_error(format!("cannot read agent metadata: {error}")))?;
+    metadata.insert(
+        yaml_serde::Value::String("model".to_owned()),
+        yaml_serde::Value::String(model.profile().to_owned()),
+    );
+    let metadata = yaml_serde::to_string(&metadata)
+        .map_err(|error| session_error(format!("cannot write agent metadata: {error}")))?;
+    let source = format!("---\n{metadata}---\n{}", agent.instructions);
+    parse_agent(&agent.slug, source.as_bytes())
+        .map_err(|error| session_error(format!("cannot override the agent model: {error}")))
 }
 
 /// The skills a workspace offers, and what discovery had to skip.

@@ -214,6 +214,13 @@ pub(super) struct CliSessionArgs {
     pub(super) agent: Option<String>,
     #[arg(
         long,
+        value_name = "PROFILE",
+        help_heading = "Agent behavior",
+        help = "Override the agent or default model with a named profile from ansi.toml or ~/.ansi/models.toml"
+    )]
+    pub(super) model: Option<String>,
+    #[arg(
+        long,
         value_name = "PATH",
         conflicts_with = "agent",
         help_heading = "Agent behavior",

@@ -284,6 +284,7 @@ fn reject_run_options(args: &CliSessionArgs) -> Result<(), CliError> {
         || args.max_steps.is_some()
         || args.jsonl
         || args.agent.is_some()
+        || args.model.is_some()
         || args.instructions.is_some()
     {
         return Err(usage_error(
@@ -387,10 +388,13 @@ fn job_call(
 
 fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError> {
     if env::var_os("ANSI_EXECUTOR_LEASE").is_some()
-        && (args.agent.is_some() || args.instructions.is_some() || args.max_steps.is_some())
+        && (args.agent.is_some()
+            || args.model.is_some()
+            || args.instructions.is_some()
+            || args.max_steps.is_some())
     {
         return Err(usage_error(
-            "model children inherit their parent's pinned agent, instructions, and step budget",
+            "model children inherit their parent's pinned agent, model, instructions, and step budget",
         ));
     }
     if env::var_os("ANSI_AGENT_EXECUTION").is_some() && env::var_os("ANSI_EXECUTOR_LEASE").is_none()
@@ -742,6 +746,7 @@ fn follow_job_client(
         .ok_or_else(|| usage_error("the runtime returned no job ID"))?;
     let mut host = InteractiveHost::attach(
         InteractiveConfig {
+            model: None,
             workspace: PathBuf::from(
                 job["workspace"]["directory"]
                     .as_str()
@@ -1052,6 +1057,7 @@ fn run_shell_control(command: &str, arguments: &[std::ffi::OsString]) -> Result<
             if !has_prompt
                 && (cli.session.max_steps.is_some()
                     || cli.session.agent.is_some()
+                    || cli.session.model.is_some()
                     || cli.session.instructions.is_some()
                     || cli.session.jsonl
                     || cli.session.persistence.local
@@ -1444,6 +1450,7 @@ struct SessionLaunch {
     database: PathBuf,
     ephemeral: Option<tempfile::TempDir>,
     agent: InteractiveAgent,
+    model: Option<ansi_manifest::ModelSpec>,
     session: SessionRequest,
     name: Option<String>,
     step_budget: StepBudget,
@@ -1545,6 +1552,7 @@ fn resolve_launch(
         prompt,
         max_steps,
         agent,
+        model,
         instructions,
         persistence,
         jsonl,
@@ -1668,6 +1676,7 @@ fn resolve_launch(
         database,
         ephemeral,
         agent,
+        model: model.map(ansi_manifest::ModelSpec::new),
         session,
         name,
         step_budget,
@@ -1686,6 +1695,7 @@ fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, String), CliErro
         database,
         ephemeral,
         agent,
+        model,
         session,
         name,
         step_budget,
@@ -1714,6 +1724,7 @@ fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, String), CliErro
         workspace,
         database,
         agent,
+        model,
         session: resume,
         name,
         step_budget,
