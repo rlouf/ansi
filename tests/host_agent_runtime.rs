@@ -1,21 +1,18 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixListener as StdUnixListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ansi::host::{
-    CallbackDraftRecorder, CallbackObserver, CancellationToken, ExecutorSelection,
-    InvocationInputs, LocalSocketConfig, LocalSocketServer, ProcessExecutor, ProcessLaunch,
-    Scheduler, SystemClock, UuidIdSource, prepare_agent,
+    CallbackDraftRecorder, CallbackObserver, CancellationToken, LocalSocketConfig,
+    LocalSocketServer, Scheduler, SystemClock, UuidIdSource,
 };
 use ansi_agent::{
-    AgentInvocation, AgentRunResult, AgentRunner, Capability, HttpModelGateway,
-    HttpModelGatewayConfig, ModelHttpEndpoint, ModelTransportTimeouts, NativeToolExecutor,
-    Observation, PromptEnvironment, PromptTransform, RunStopReason, ToolProfile,
-    native_capabilities, resolve_capabilities,
+    AgentInvocation, AgentRunResult, AgentRunner, HttpModelGateway, HttpModelGatewayConfig,
+    ModelHttpEndpoint, ModelTransportTimeouts, Observation, PromptEnvironment, RunStopReason,
+    ShellExecutor, bash_capability,
 };
 use ansi_dispatch::{Dispatch, QueueItemStatus, RuntimeEventIdentity, route_event};
 use ansi_ipc::{
@@ -24,9 +21,8 @@ use ansi_ipc::{
 };
 use ansi_journal::{DraftEvent, Event, EventFilter};
 use ansi_manifest::{
-    AgentProjectInput, CapabilitySpec, EventRegistry, ExecutorProviderSpec,
-    ImplementationFingerprint, ModelSelectionSpec, compile_project, execution_manifest,
-    parse_agent, project_manifest, verify_execution_manifest,
+    AgentProjectInput, EventRegistry, ExecutorProviderSpec, ImplementationFingerprint,
+    compile_project, parse_agent, project_manifest,
 };
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
@@ -319,15 +315,9 @@ fn invocation(capability_id: &str, base_directory: &Path) -> AgentInvocation {
     }
 }
 
-fn resolved_native(capability_id: &str) -> Vec<ansi_agent::ResolvedCapability> {
-    let mut declarations = Vec::new();
-    for capability in native_capabilities() {
-        if capability.id.as_str() == capability_id {
-            declarations.push(capability);
-        }
-    }
-    assert_eq!(declarations.len(), 1, "the native capability must exist");
-    resolve_capabilities(&declarations, ToolProfile::Native)
+fn resolved_native(capability_id: &str) -> Vec<ansi_agent::Capability> {
+    assert_eq!(capability_id, "zeta.bash", "bash is the only native tool");
+    vec![bash_capability()]
 }
 
 fn event_types(result: &AgentRunResult) -> Vec<String> {
@@ -354,13 +344,6 @@ fn tool_result_from_request(request: &Value) -> Value {
     panic!("the follow-up model request must contain a tool result")
 }
 
-fn fixture_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("capability_provider.py")
-}
-
 fn authored_implementation(byte: u8) -> ImplementationFingerprint {
     let byte = format!("{byte:02x}");
     let hash = format!("b3:{}", byte.repeat(32));
@@ -373,14 +356,14 @@ async fn runner_streams_http_reads_native_file_and_finishes() {
     let source = temp.path().join("input.txt");
     fs::write(&source, "ready\n").expect("the source fixture must be writable");
     let responses = vec![
-        tool_call_stream("call-read", "read", json!({"path": "input.txt"})),
+        tool_call_stream("call-read", "bash", json!({"command": "cat input.txt"})),
         answer_stream(&["The file says ", "ready."]),
     ];
     let (url, server) = scripted_chat_server(responses).await;
-    let capabilities = resolved_native("zeta.read");
-    let invocation = invocation("zeta.read", temp.path());
+    let capabilities = resolved_native("zeta.bash");
+    let invocation = invocation("zeta.bash", temp.path());
     let mut gateway = model_gateway(url);
-    let mut executor = NativeToolExecutor::default();
+    let mut executor = ShellExecutor::default();
     let observations = Arc::new(Mutex::new(Vec::new()));
     let captured_observations = Arc::clone(&observations);
     let mut observer = CallbackObserver::new(move |observation: Observation| {
@@ -442,37 +425,40 @@ async fn runner_streams_http_reads_native_file_and_finishes() {
     else {
         panic!("the run must report the tool call and both answer fragments: {observed:?}");
     };
-    assert_eq!(started, "read");
-    assert_eq!(finished, "read");
+    assert_eq!(started, "bash");
+    assert_eq!(finished, "bash");
     assert_eq!(
         started_capability.as_ref().map(|id| id.as_str()),
-        Some("zeta.read")
+        Some("zeta.bash")
     );
     assert_eq!(
         finished_capability.as_ref().map(|id| id.as_str()),
-        Some("zeta.read")
+        Some("zeta.bash")
     );
     assert_eq!(status, "completed");
-    assert!(input.contains_key("path"));
+    assert!(input.contains_key("command"));
     assert_eq!(first, "The file says ");
     assert_eq!(second, "ready.");
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0]["tools"].as_array().map(Vec::len), Some(1));
-    assert_eq!(requests[0]["tools"][0]["function"]["name"], "read");
+    assert_eq!(requests[0]["tools"][0]["function"]["name"], "bash");
     let tool_result = tool_result_from_request(&requests[1]);
     assert_eq!(tool_result["ok"], true);
     assert!(
         tool_result["content"][0]["text"]
             .as_str()
             .expect("the native read must return text")
-            .contains("1:ready\n")
+            .contains("ready")
     );
     assert_eq!(
         event_types(&result),
         [
             "zeta.model_call.completed",
             "zeta.tool_call.started",
+            "runtime.effect.planned",
+            "runtime.effect.started",
             "zeta.tool_call.completed",
+            "runtime.effect.completed",
             "zeta.model_call.completed",
         ],
     );
@@ -493,17 +479,17 @@ async fn runner_records_effect_barriers_around_native_write() {
     let responses = vec![
         tool_call_stream(
             "call-write",
-            "write",
-            json!({"path": "output.txt", "content": "durable\n"}),
+            "bash",
+            json!({"command": "printf 'durable\\n' > output.txt"}),
         ),
         answer_stream(&["Written."]),
     ];
     let (url, server) = scripted_chat_server(responses).await;
-    let capabilities = resolved_native("zeta.write");
-    let mut invocation = invocation("zeta.write", temp.path());
+    let capabilities = resolved_native("zeta.bash");
+    let mut invocation = invocation("zeta.bash", temp.path());
     invocation.effect_scope = Some("attempt-e2e".to_owned());
     let mut gateway = model_gateway(url);
-    let mut executor = NativeToolExecutor::default();
+    let mut executor = ShellExecutor::default();
     let mut observer = CallbackObserver::new(|_observation: Observation| {});
     let recorded_states = Arc::new(Mutex::new(Vec::new()));
     let captured_states = Arc::clone(&recorded_states);
@@ -568,257 +554,12 @@ async fn runner_records_effect_barriers_around_native_write() {
             Some(expected) => assert_eq!(key, expected),
             None => effect_key = Some(key.to_owned()),
         }
-        assert_eq!(event.payload["operation"], "zeta.write");
-        assert_eq!(event.payload["semantics"], "idempotent_with_key");
+        assert_eq!(event.payload["operation"], "zeta.bash");
+        assert_eq!(event.payload["semantics"], "unsafe_to_retry");
         assert_eq!(event.payload["scope"], "attempt-e2e");
         assert_eq!(event.caused_by.as_deref(), Some("call-write"));
     }
     assert_eq!(effect_count, 3);
-}
-
-#[tokio::test]
-async fn runner_calls_fake_ipc_provider_and_returns_result_to_model() {
-    let temp = TempDir::new().expect("temporary directory");
-    let marker = temp.path().join("provider-runs");
-    let responses = vec![
-        tool_call_stream("call-deliver", "deliver", json!({"text": "from-model"})),
-        answer_stream(&["Delivered."]),
-    ];
-    let (url, server) = scripted_chat_server(responses).await;
-    let capability = Capability {
-        id: "test.deliver"
-            .parse()
-            .expect("the provider capability id must be valid"),
-        description: "Returns the supplied text through IPC.".to_owned(),
-        input_schema: object(json!({
-            "type": "object",
-            "required": ["text"],
-            "properties": {"text": {"type": "string"}},
-            "additionalProperties": false,
-        })),
-        delivery_semantics: None,
-        presentations: Default::default(),
-    };
-    let capabilities = resolve_capabilities(&[capability], ToolProfile::Native);
-    let invocation = invocation("test.deliver", temp.path());
-    let launch = ProcessLaunch {
-        extension_id: "test.reference".to_owned(),
-        argv: vec![
-            "python3".to_owned(),
-            fixture_path().display().to_string(),
-            marker.display().to_string(),
-        ],
-        working_directory: None,
-        environment: BTreeMap::new(),
-    };
-    let mut gateway = model_gateway(url);
-    let mut executor = ProcessExecutor::new(launch).expect("the process launch must be valid");
-    let mut observer = CallbackObserver::new(|_observation: Observation| {});
-    let mut recorder = CallbackDraftRecorder::new(|event_id: &str, _draft: &DraftEvent| {
-        Ok::<String, String>(event_id.to_owned())
-    });
-    let mut ids = UuidIdSource::new("event");
-    let abort = CancellationToken::new();
-    let clock = SystemClock;
-
-    let result = AgentRunner::new(
-        &capabilities,
-        &mut gateway,
-        &mut executor,
-        &mut observer,
-        &mut recorder,
-        &mut ids,
-        &abort,
-        &clock,
-    )
-    .run(&invocation)
-    .await
-    .expect("the agent run must succeed");
-    let requests = server.await.expect("the model fixture must finish");
-
-    assert_eq!(result.final_answer, "Delivered.");
-    assert_eq!(requests.len(), 2);
-    let tool_result = tool_result_from_request(&requests[1]);
-    assert_eq!(tool_result["ok"], true);
-    assert_eq!(tool_result["delivered"], "from-model");
-    assert_eq!(tool_result["effect_key"], Value::Null);
-    assert_eq!(tool_result["base_dir"], temp.path().display().to_string(),);
-    assert_eq!(executor.initialization_count(), 1);
-    assert!(executor.is_running());
-    assert_eq!(
-        fs::read_to_string(marker).expect("the provider marker must be readable"),
-        "1",
-    );
-    executor.shutdown().expect("the provider must shut down");
-    assert!(!executor.is_running());
-}
-
-#[tokio::test]
-async fn compiled_authored_agent_routes_an_alias_to_the_canonical_executor_capability() {
-    let temp = TempDir::new().expect("temporary directory");
-    let marker = temp.path().join("authored-provider-runs");
-    let responses = vec![
-        tool_call_stream("call-ship", "ship", json!({"text": "from-authored-agent"})),
-        answer_stream(&["Delivered through the authored route."]),
-    ];
-    let (url, server) = scripted_chat_server(responses).await;
-    let source = b"---\nname: Worker\ndescription: Delivers work through the scripted provider.\nexecutor:\n  provider: scripted\n  config:\n    route: canonical\ntools: [ship]\n---\nUse the delivery capability.\n";
-    let agent = parse_agent("worker", source).expect("the authored agent must parse");
-    let provider_implementation = authored_implementation(2);
-    let capability = CapabilitySpec {
-        id: "test.deliver"
-            .parse()
-            .expect("the authored capability id must be valid"),
-        name: "ship".to_owned(),
-        description: "Delivers the supplied text.".to_owned(),
-        input_schema: object(json!({
-            "type": "object",
-            "required": ["text"],
-            "properties": {"text": {"type": "string"}},
-            "additionalProperties": false,
-        })),
-        delivery_semantics: None,
-        owner: None,
-        implementation: authored_implementation(3),
-    };
-    let project = compile_project(AgentProjectInput {
-        agents: vec![agent],
-        events: EventRegistry::new(),
-        skill_resources: Vec::new(),
-        skill_specs: Vec::new(),
-        connectors: Vec::new(),
-        capabilities: vec![capability],
-        executor_providers: vec![ExecutorProviderSpec {
-            id: "scripted".to_owned(),
-            implementation: provider_implementation.clone(),
-        }],
-        model: Some(ModelSelectionSpec {
-            profile: "integration".to_owned(),
-            model: "unit-model".to_owned(),
-            url: url.clone(),
-            thinking: None,
-            api: "chat-completions".to_owned(),
-            tool_profile: "native".to_owned(),
-            implementation: authored_implementation(4),
-        }),
-        runtime_fingerprint: authored_implementation(1),
-    })
-    .expect("the authored project must compile");
-    let project_manifest = project_manifest(&project).expect("the project manifest must build");
-    let execution = execution_manifest(&project, &project_manifest.id, "worker")
-        .expect("the execution manifest must build");
-    verify_execution_manifest(&execution, &project_manifest)
-        .expect("the authored execution projection must verify");
-    let prepared =
-        prepare_agent(&project_manifest, &execution).expect("the authored agent must prepare");
-    let ExecutorSelection {
-        provider_id,
-        implementation,
-        config,
-    } = prepared.executor_selection();
-    assert_eq!(provider_id, "scripted");
-    assert_eq!(implementation, &provider_implementation);
-    assert_eq!(config, &object(json!({"route": "canonical"})));
-
-    let invocation = prepared
-        .invocation(InvocationInputs {
-            objective: "Deliver one message.".to_owned(),
-            timeline: Vec::new(),
-            context: "Integration fixture.".to_owned(),
-            project_directory: temp.path().to_path_buf(),
-            home_directory: None,
-            base_directory_override: None,
-            calendar_date: "2026-08-12".to_owned(),
-            model_session_id: Some("model-session-authored".to_owned()),
-            max_model_calls: 3,
-            max_tokens: 128,
-            tool_choice: Value::String("auto".to_owned()),
-            source_queue_item_id: None,
-            effect_scope: None,
-            source_session_id: Some("source-session-authored".to_owned()),
-            caused_by: Some("event-authored".to_owned()),
-            event_source: "agent:worker".to_owned(),
-            session_id: Some("session-authored".to_owned()),
-            run_id: Some("run-authored".to_owned()),
-            turn_id: Some("turn-authored".to_owned()),
-            prompt_transform: PromptTransform::None,
-            compaction_threshold_tokens: None,
-            deadline_ms: None,
-        })
-        .expect("the prepared invocation must resolve");
-    assert_eq!(
-        invocation.system_prompt.as_deref(),
-        Some("Delivers work through the scripted provider.")
-    );
-    assert_eq!(invocation.source_agent_id.as_deref(), Some("worker"));
-    assert_eq!(
-        invocation.base_directory.as_deref(),
-        Some(temp.path().display().to_string().as_str())
-    );
-    assert_eq!(prepared.capabilities().len(), 1);
-    assert_eq!(prepared.capabilities()[0].model_name, "ship");
-    assert_eq!(
-        prepared.capabilities()[0].canonical.id.as_str(),
-        "test.deliver"
-    );
-
-    let launch = ProcessLaunch {
-        extension_id: provider_id.clone(),
-        argv: vec![
-            "python3".to_owned(),
-            fixture_path().display().to_string(),
-            marker.display().to_string(),
-        ],
-        working_directory: None,
-        environment: BTreeMap::new(),
-    };
-    let mut gateway = model_gateway(url);
-    let mut executor = ProcessExecutor::new(launch).expect("the process launch must be valid");
-    let mut observer = CallbackObserver::new(|_observation: Observation| {});
-    let mut recorder = CallbackDraftRecorder::new(|event_id: &str, _draft: &DraftEvent| {
-        Ok::<String, String>(event_id.to_owned())
-    });
-    let mut ids = UuidIdSource::new("event");
-    let abort = CancellationToken::new();
-    let clock = SystemClock;
-
-    let result = AgentRunner::new(
-        prepared.capabilities(),
-        &mut gateway,
-        &mut executor,
-        &mut observer,
-        &mut recorder,
-        &mut ids,
-        &abort,
-        &clock,
-    )
-    .run(&invocation)
-    .await
-    .expect("the prepared authored agent must run");
-    let requests = server.await.expect("the model fixture must finish");
-
-    assert_eq!(result.final_answer, "Delivered through the authored route.");
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0]["tools"].as_array().map(Vec::len), Some(1));
-    assert_eq!(requests[0]["tools"][0]["function"]["name"], "ship");
-    let tool_result = tool_result_from_request(&requests[1]);
-    assert_eq!(tool_result["ok"], true);
-    assert_eq!(tool_result["delivered"], "from-authored-agent");
-    assert_eq!(tool_result["base_dir"], temp.path().display().to_string());
-    let mut routed_call = None;
-    for event in &result.events {
-        if event.event_type == "zeta.tool_call.started" {
-            routed_call = Some(event);
-            break;
-        }
-    }
-    let Some(routed_call) = routed_call else {
-        panic!("the run must record its routed tool call")
-    };
-    assert_eq!(routed_call.payload["name"], "ship");
-    assert_eq!(routed_call.payload["capability_id"], "test.deliver");
-    assert_eq!(executor.initialization_count(), 1);
-    executor.shutdown().expect("the provider must shut down");
 }
 
 #[test]

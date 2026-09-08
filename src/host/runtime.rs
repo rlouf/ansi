@@ -432,10 +432,7 @@ impl AgentExecutor {
             },
             run: task.run_id.clone(),
         };
-        let mut capabilities = ansi_agent::resolve_capabilities(
-            &ansi_agent::native_capabilities(),
-            model.tool_profile,
-        );
+        let capabilities = vec![ansi_agent::bash_capability()];
         let web_search = if model.api == "codex-responses" {
             match ansi_agent::WebSearchConfig::from_responses_endpoint(
                 &model.url,
@@ -485,10 +482,9 @@ impl AgentExecutor {
         for event_type in &task.agent.publishes {
             publishable_events.insert(event_type.clone(), Value::Null);
         }
-        capabilities.retain(|capability| capability.canonical.id.as_str() == "zeta.bash");
         let allowed_capabilities = capabilities
             .iter()
-            .map(|capability| capability.canonical.id.clone())
+            .map(|capability| capability.id.clone())
             .collect();
         let mut system_prompt =
             crate::host::instructions_with_skills(&task.agent, &task.project_root);
@@ -506,7 +502,6 @@ impl AgentExecutor {
             context,
             system_prompt: Some(system_prompt),
             allowed_capabilities,
-            tool_profile: model.tool_profile,
             runtime_controls: match &task.invocation {
                 InvocationContext::Shell { .. } | InvocationContext::Job { .. } => {
                     ansi_agent::RuntimeControls::Disabled
@@ -573,7 +568,7 @@ impl AgentExecutor {
                 ));
             }
         };
-        let mut executor = ansi_agent::NativeToolExecutor::new(commands);
+        let mut executor = ansi_agent::ShellExecutor::new(commands);
         let mut observer = RuntimeAgentObserver::new(&task);
         let mut recorder = RuntimeDraftRecorder::new(task.event_sink.clone());
         let mut ids = UuidIdSource::new("agent");
@@ -4093,16 +4088,6 @@ impl PluginShellRunner {
 }
 
 impl ansi_agent::CommandRunner for PluginShellRunner {
-    fn run(
-        &mut self,
-        program: &str,
-        arguments: &[String],
-        base_directory: &Path,
-        abort: &dyn ansi_agent::AbortSignal,
-    ) -> std::io::Result<ansi_agent::CommandOutput> {
-        self.system.run(program, arguments, base_directory, abort)
-    }
-
     fn run_shell(
         &mut self,
         command: &str,

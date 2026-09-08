@@ -13,9 +13,8 @@ mod trace;
 
 pub use ansi_executor::{CommandOutput, CommandRunner, ShellContext, SystemCommandRunner};
 pub use capability::{
-    resolve_capabilities, ArgumentAdapter, Capability, CapabilityExecutor, CapabilityFuture,
-    CapabilityId, CapabilityInvocation, DeliverySemantics, DraftRecorder, IdSource, Presentation,
-    ResolvedCapability, ToolProfile,
+    Capability, CapabilityExecutor, CapabilityFuture, CapabilityId, CapabilityInvocation,
+    DeliverySemantics, DraftRecorder, IdSource,
 };
 pub use control::AgentProposal;
 pub use error::{AgentError, AgentErrorKind, AgentRunAborted, AgentRunError};
@@ -31,7 +30,5 @@ pub use model::{
 pub use prompt::{build_prompt, PromptBuild, PromptComponent, PromptInput, PromptTransform};
 pub use result::{AgentRunResult, RunStopReason, StepName};
 pub use runner::AgentRunner;
-pub use tools::{
-    bounded_output, native_capabilities, NativeToolExecutor, WebSearchClient, WebSearchConfig,
-};
+pub use tools::{bash_capability, bounded_output, ShellExecutor, WebSearchClient, WebSearchConfig};
 pub use trace::{AddressedDerivation, AddressedObject, PromptTrace, TraceBatch};

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::host::plugins::{
     LazyPluginService, LeaseRequest, PluginJournal, ServiceConfig, ShellLease,
 };
-use ansi_agent::{Observation, PromptEnvironment, PromptInput, ToolProfile, build_prompt};
+use ansi_agent::{Observation, PromptEnvironment, PromptInput, build_prompt};
 use ansi_dispatch::{
     Attempt, AttemptStatus, Dispatch, DispatchError, QueueItem, QueueItemId, QueueItemStatus,
     SessionId,
@@ -1207,21 +1207,15 @@ impl InteractiveHost {
             })
             .map_err(|error| session_error(error.to_string()))?
             .map_err(|error| session_error(error.to_string()))?;
-        let tool_profile =
-            host_model::resolve(self.agent.model.as_ref(), &self.workspace, &self.session)
-                .map(|resolved| resolved.selection.tool_profile)
-                .unwrap_or(ToolProfile::Native);
-        let mut tools = Vec::new();
-        for capability in tool_profile.resolve(&ansi_agent::native_capabilities()) {
-            tools.push(json!({
-                "type": "function",
-                "function": {
-                    "name": capability.model_name,
-                    "description": capability.model_description,
-                    "parameters": capability.model_input_schema,
-                },
-            }));
-        }
+        let bash = ansi_agent::bash_capability();
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": bash.id.model_name(),
+                "description": bash.description,
+                "parameters": bash.input_schema,
+            },
+        })];
         let input = PromptInput {
             timeline,
             system: Some(instructions_with_skills(&self.agent, &self.workspace)),

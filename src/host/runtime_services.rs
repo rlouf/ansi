@@ -1,6 +1,6 @@
 //! Concrete runtime services for native invocation composition.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -12,16 +12,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ansi_agent::{
-    AbortReason, AbortSignal, AgentError, AgentInvocation, AgentObserver, Capability, Clock,
-    DeliverySemantics as AgentDeliverySemantics, DraftRecorder, IdSource, Observation,
-    PromptEnvironment, PromptTransform, ResolvedCapability, ToolProfile,
+    AbortReason, AbortSignal, AgentError, AgentInvocation, AgentObserver, Clock, DraftRecorder,
+    IdSource, Observation, PromptEnvironment, PromptTransform,
 };
 use ansi_dispatch::{Dispatch, DispatchError};
 use ansi_journal::{DraftEvent, Event, EventFilter};
 use ansi_manifest::{
-    AgentSpec, DeliverySemantics as AuthoredDeliverySemantics, ExecutionManifest,
-    ExecutionManifestId, ImplementationFingerprint, ProjectManifest, ProjectRevisionId,
-    ScheduleEntry, scheduled_event_type, verify_execution_manifest, verify_project_manifest,
+    AgentSpec, ExecutionManifest, ExecutionManifestId, ImplementationFingerprint, ProjectManifest,
+    ProjectRevisionId, ScheduleEntry, scheduled_event_type, verify_execution_manifest,
+    verify_project_manifest,
 };
 use chrono::{DateTime, LocalResult, SecondsFormat, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
@@ -2095,7 +2094,6 @@ pub struct InvocationInputs {
 /// ```
 /// # fn inspect(agent: &ansi::host::PreparedAgent) {
 /// assert!(!agent.agent_slug().is_empty());
-/// let _capabilities: &[ansi_agent::ResolvedCapability] = agent.capabilities();
 /// # }
 /// ```
 #[derive(Clone, Debug, PartialEq)]
@@ -2104,12 +2102,10 @@ pub struct PreparedAgent {
     project_revision_id: ProjectRevisionId,
     agent_slug: String,
     agent_description: String,
-    capabilities: Vec<ResolvedCapability>,
     model_name: Option<String>,
     model_url: Option<String>,
     model_api: String,
     thinking: Option<String>,
-    tool_profile: ToolProfile,
     publishable_events: Map<String, Value>,
     executor_selection: ExecutorSelection,
     authored_base_directory: Option<PathBuf>,
@@ -2166,19 +2162,6 @@ impl PreparedAgent {
     /// ```
     pub fn agent_description(&self) -> &str {
         &self.agent_description
-    }
-
-    /// Returns resolved capabilities in authored grant order.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # fn inspect(agent: &ansi::host::PreparedAgent) {
-    /// let _capabilities: &[ansi_agent::ResolvedCapability] = agent.capabilities();
-    /// # }
-    /// ```
-    pub fn capabilities(&self) -> &[ResolvedCapability] {
-        &self.capabilities
     }
 
     /// Returns the selected executor provider and authored configuration.
@@ -2247,17 +2230,13 @@ impl PreparedAgent {
             base_directory_override,
             self.authored_base_directory.as_deref(),
         )?;
-        let mut allowed_capabilities = Vec::with_capacity(self.capabilities.len());
-        for capability in &self.capabilities {
-            allowed_capabilities.push(capability.canonical.id.clone());
-        }
+        let allowed_capabilities = vec![ansi_agent::bash_capability().id];
         Ok(AgentInvocation {
             objective,
             timeline,
             context,
             system_prompt: Some(self.agent_description.clone()),
             allowed_capabilities,
-            tool_profile: self.tool_profile,
             runtime_controls: ansi_agent::RuntimeControls::Enabled,
             max_model_calls,
             model_name: self.model_name.clone(),
@@ -2316,20 +2295,17 @@ pub fn prepare_agent(
         PrepareAgentError::new(PrepareAgentErrorKind::InvalidManifest, error.to_string())
     })?;
     let (model_name, model_url) = resolved_model_endpoint(execution);
-    let (model_api, thinking, tool_profile) = resolved_model_contract(execution)?;
-    let capabilities = resolved_capabilities(execution, tool_profile)?;
+    let (model_api, thinking) = resolved_model_contract(execution);
     let publishable_events = publishable_events(execution)?;
     Ok(PreparedAgent {
         execution_manifest_id: execution.id,
         project_revision_id: execution.project_revision,
         agent_slug: execution.agent.slug.clone(),
         agent_description: execution.agent.description.clone(),
-        capabilities,
         model_name,
         model_url,
         model_api,
         thinking,
-        tool_profile,
         publishable_events,
         executor_selection: ExecutorSelection {
             provider_id: execution.executor_provider.id.clone(),
@@ -2347,79 +2323,11 @@ fn resolved_model_endpoint(execution: &ExecutionManifest) -> (Option<String>, Op
     (model_name, model_url)
 }
 
-fn resolved_model_contract(
-    execution: &ExecutionManifest,
-) -> Result<(String, Option<String>, ToolProfile), PrepareAgentError> {
+fn resolved_model_contract(execution: &ExecutionManifest) -> (String, Option<String>) {
     let Some(model) = &execution.model else {
-        return Ok(("chat-completions".to_owned(), None, ToolProfile::Native));
+        return ("chat-completions".to_owned(), None);
     };
-    let profile = match model.tool_profile.as_str() {
-        "native" => ToolProfile::Native,
-        "codex" => ToolProfile::Codex,
-        value => {
-            return Err(PrepareAgentError::new(
-                PrepareAgentErrorKind::InvalidManifest,
-                format!("unsupported verified tool profile {value:?}"),
-            ));
-        }
-    };
-    Ok((model.api.clone(), model.thinking.clone(), profile))
-}
-
-fn resolved_capabilities(
-    execution: &ExecutionManifest,
-    profile: ToolProfile,
-) -> Result<Vec<ResolvedCapability>, PrepareAgentError> {
-    let mut resolved = Vec::with_capacity(execution.agent.tools.len());
-    let mut names = BTreeSet::new();
-    let mut native_presentations = BTreeMap::new();
-    for capability in ansi_agent::native_capabilities() {
-        native_presentations.insert(capability.id.to_string(), capability.presentations);
-    }
-    for id in &execution.agent.tools {
-        let Some(authored) = execution.capabilities.get(id) else {
-            return Err(PrepareAgentError::new(
-                PrepareAgentErrorKind::InvalidManifest,
-                format!("verified execution manifest omits capability {id:?}"),
-            ));
-        };
-        let id = authored.id.as_str().parse().map_err(|error: AgentError| {
-            PrepareAgentError::new(PrepareAgentErrorKind::InvalidCapability, error.to_string())
-        })?;
-        let capability = Capability {
-            id,
-            description: authored.description.clone(),
-            input_schema: authored.input_schema.clone(),
-            delivery_semantics: authored.delivery_semantics.map(delivery_semantics),
-            presentations: native_presentations
-                .get(authored.id.as_str())
-                .cloned()
-                .unwrap_or_default(),
-        };
-        let capability = profile.resolve_capability(&capability, &authored.name);
-        if !names.insert(capability.model_name.clone()) {
-            return Err(PrepareAgentError::new(
-                PrepareAgentErrorKind::DuplicateToolName,
-                format!(
-                    "multiple capabilities resolve to model-facing name {:?}",
-                    capability.model_name
-                ),
-            ));
-        }
-        resolved.push(capability);
-    }
-    Ok(resolved)
-}
-
-fn delivery_semantics(value: AuthoredDeliverySemantics) -> AgentDeliverySemantics {
-    match value {
-        AuthoredDeliverySemantics::IdempotentWithKey => AgentDeliverySemantics::IdempotentWithKey,
-        AuthoredDeliverySemantics::ConnectorDeduplicated => {
-            AgentDeliverySemantics::ConnectorDeduplicated
-        }
-        AuthoredDeliverySemantics::AtLeastOnce => AgentDeliverySemantics::AtLeastOnce,
-        AuthoredDeliverySemantics::UnsafeToRetry => AgentDeliverySemantics::UnsafeToRetry,
-    }
+    (model.api.clone(), model.thinking.clone())
 }
 
 fn publishable_events(

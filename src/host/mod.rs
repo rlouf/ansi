@@ -28,7 +28,6 @@ mod host_model;
 pub mod interactive;
 pub mod mcp;
 pub mod plugins;
-pub mod process_executor;
 pub mod project_revision;
 pub mod projection;
 pub mod remote;
@@ -45,7 +44,6 @@ pub use interactive::{
     shell_binding_event, shell_command_event, validate_session_name,
 };
 pub use mcp::{McpClient, McpError};
-pub use process_executor::{ProcessExecutor, ProcessExecutorConfig, ProcessLaunch};
 pub use project_revision::{
     ActiveAgent, ActiveProjectStatus, ExecutorProfile, ExecutorReuse, Project, ProjectError,
     ProjectRevision, ProjectRevisionStore,

@@ -732,7 +732,6 @@ impl ProjectRevision {
     }
 
     fn validate_provider_references(&self, path: &Path) -> Result<(), ProjectError> {
-        let native = ansi_agent::native_capabilities();
         for agent in self.agents.values().filter(|agent| agent.enabled) {
             let Some(executor_profile) = self.executor_profiles.get(&agent.executor.provider)
             else {
@@ -789,21 +788,6 @@ impl ProjectRevision {
                     path.display(),
                     agent.slug
                 )));
-            }
-            if agent.tools_inherit {
-                continue;
-            }
-            for tool in &agent.tools {
-                let selected_native = native.iter().any(|capability| {
-                    capability.id.as_str() == tool || capability.id.model_name() == tool
-                });
-                if !selected_native {
-                    return Err(ProjectError::new(format!(
-                        "active project '{}' has agent {:?} with unavailable tool {tool:?}",
-                        path.display(),
-                        agent.slug
-                    )));
-                }
             }
         }
         Ok(())
@@ -1177,22 +1161,6 @@ mod tests {
 
         let error = ProjectRevision::load(temporary.path()).expect_err("project must fail");
         assert!(error.to_string().contains("no enabled agents"));
-    }
-
-    #[test]
-    fn load_rejects_an_unavailable_explicit_tool() {
-        let temporary = TempDir::new().expect("temporary directory");
-        let agents = temporary.path().join("agents");
-        fs::create_dir(&agents).expect("agents directory");
-        fs::write(
-            agents.join("worker.md"),
-            "---\nname: Worker\ndescription: Runs one tool.\ntools: [missing]\n---\nRun.\n",
-        )
-        .expect("agent source");
-
-        let error = ProjectRevision::load(temporary.path()).expect_err("tool must fail");
-
-        assert!(error.to_string().contains("unavailable tool \"missing\""));
     }
 
     #[test]

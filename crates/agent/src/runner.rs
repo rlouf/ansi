@@ -10,8 +10,8 @@ use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::capability::{
-    ArgumentAdapter, Capability, CapabilityExecutor, CapabilityId, CapabilityInvocation,
-    DeliverySemantics, DraftRecorder, IdSource, ResolvedCapability,
+    Capability, CapabilityExecutor, CapabilityId, CapabilityInvocation, DeliverySemantics,
+    DraftRecorder, IdSource,
 };
 use crate::control::AgentProposal;
 use crate::error::{AgentError, AgentRunAborted, AgentRunError};
@@ -25,7 +25,7 @@ use crate::trace::{PromptTrace, TraceBatch};
 
 /// Owns borrowed runtime services for one provider-neutral invocation.
 pub struct AgentRunner<'a> {
-    capabilities: &'a [ResolvedCapability],
+    capabilities: &'a [Capability],
     model_gateway: &'a mut dyn ModelGateway,
     tool_executor: &'a mut dyn CapabilityExecutor,
     observer: &'a mut dyn AgentObserver,
@@ -39,7 +39,7 @@ impl<'a> AgentRunner<'a> {
     /// Creates a runner around caller-owned runtime services.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        capabilities: &'a [ResolvedCapability],
+        capabilities: &'a [Capability],
         model_gateway: &'a mut dyn ModelGateway,
         tool_executor: &'a mut dyn CapabilityExecutor,
         observer: &'a mut dyn AgentObserver,
@@ -485,7 +485,7 @@ impl<'a> AgentRunner<'a> {
     ) -> Result<ToolExecution, AgentRunError> {
         match &route.kind {
             RouteKind::External(capability) => {
-                let capability = &capability.canonical;
+                let capability = capability.as_ref();
                 let effect = effect_identity(invocation, capability, parsed, canonical_params)?;
                 if let Some(effect) = &effect {
                     self.record_effect(
@@ -856,14 +856,12 @@ struct CapabilitySet {
 
 struct Route {
     id: CapabilityId,
-    model_schema: Map<String, Value>,
-    canonical_schema: Map<String, Value>,
-    argument_adapter: ArgumentAdapter,
+    schema: Map<String, Value>,
     kind: RouteKind,
 }
 
 enum RouteKind {
-    External(Box<ResolvedCapability>),
+    External(Box<Capability>),
     Publish,
     Wait,
     Cancel,
@@ -871,27 +869,22 @@ enum RouteKind {
 }
 
 impl CapabilitySet {
-    fn new(
-        invocation: &AgentInvocation,
-        declarations: &[ResolvedCapability],
-    ) -> Result<Self, AgentError> {
+    fn new(invocation: &AgentInvocation, declarations: &[Capability]) -> Result<Self, AgentError> {
         let mut by_id = HashMap::new();
         let mut declared_names = HashMap::new();
         let mut declared_ids = HashSet::new();
         for declaration in declarations {
-            if by_id
-                .insert(declaration.canonical.id.as_str(), declaration)
-                .is_some()
-            {
+            if by_id.insert(declaration.id.as_str(), declaration).is_some() {
                 return Err(AgentError::invocation(format!(
                     "duplicate capability id: {}",
-                    declaration.canonical.id
+                    declaration.id
                 )));
             }
-            let name = declaration.model_name.clone();
-            let count = declared_names.entry(name).or_insert(0);
+            let count = declared_names
+                .entry(declaration.id.model_name().to_owned())
+                .or_insert(0);
             *count += 1;
-            declared_ids.insert(declaration.canonical.id.to_string());
+            declared_ids.insert(declaration.id.to_string());
         }
         let mut set = CapabilitySet {
             routes: HashMap::new(),
@@ -906,7 +899,7 @@ impl CapabilitySet {
                     "unknown capability grant: {id}"
                 )));
             };
-            let kind = match declaration.canonical.id.as_str() {
+            let kind = match declaration.id.as_str() {
                 "zeta.query_content"
                 | "zeta.transform_content"
                 | "zeta.finish"
@@ -919,15 +912,13 @@ impl CapabilitySet {
                 _ => RouteKind::External(Box::new((*declaration).clone())),
             };
             set.add_route(
-                declaration.model_name.as_str(),
+                declaration.id.model_name(),
                 Route {
-                    id: declaration.canonical.id.clone(),
-                    model_schema: declaration.model_input_schema.clone(),
-                    canonical_schema: declaration.canonical.input_schema.clone(),
-                    argument_adapter: declaration.argument_adapter.clone(),
+                    id: declaration.id.clone(),
+                    schema: declaration.input_schema.clone(),
                     kind,
                 },
-                declaration.model_description.as_str(),
+                declaration.description.as_str(),
             )?;
         }
         if invocation.runtime_controls == crate::RuntimeControls::Disabled {
@@ -1001,17 +992,7 @@ impl CapabilitySet {
         kind: RouteKind,
     ) -> Result<(), AgentError> {
         let id = id.parse::<CapabilityId>()?;
-        self.add_route(
-            name,
-            Route {
-                id,
-                model_schema: schema.clone(),
-                canonical_schema: schema,
-                argument_adapter: ArgumentAdapter::Identity,
-                kind,
-            },
-            description,
-        )
+        self.add_route(name, Route { id, schema, kind }, description)
     }
 
     fn add_route(&mut self, name: &str, route: Route, description: &str) -> Result<(), AgentError> {
@@ -1026,7 +1007,7 @@ impl CapabilitySet {
                 "function": {
                     "name": name,
                     "description": description,
-                    "parameters": route.model_schema,
+                    "parameters": route.schema,
                 },
         }));
         self.routes.insert(name.to_owned(), route);
@@ -1053,32 +1034,13 @@ impl CapabilitySet {
                 format!("unknown tool: {}", parsed.name),
             ));
         };
-        if let Some(message) =
-            schema_error(&Value::Object(parsed.params.clone()), &route.model_schema)
-        {
+        if let Some(message) = schema_error(&Value::Object(parsed.params.clone()), &route.schema) {
             return Err((
                 "invalid-tool-args".to_owned(),
                 format!("model arguments: {message}"),
             ));
         }
-        let canonical_params = match route.argument_adapter.adapt(&parsed.params) {
-            Ok(params) => params,
-            Err(error) => {
-                return Err((
-                    "invalid-tool-args".to_owned(),
-                    format!("could not adapt model arguments: {error}"),
-                ));
-            }
-        };
-        if let Some(message) = schema_error(
-            &Value::Object(canonical_params.clone()),
-            &route.canonical_schema,
-        ) {
-            return Err((
-                "invalid-tool-args".to_owned(),
-                format!("canonical arguments: {message}"),
-            ));
-        }
+        let canonical_params = parsed.params.clone();
         Ok(ValidatedRoute {
             route,
             canonical_params,

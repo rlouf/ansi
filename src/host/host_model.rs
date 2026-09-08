@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use ansi_agent::{
     AbortSignal, AgentObserver, HttpModelGateway, HttpModelGatewayConfig, ModelGateway,
-    ModelHttpEndpoint, ModelInput, ModelRequest, ModelTransportTimeouts, Observation, ToolProfile,
+    ModelHttpEndpoint, ModelInput, ModelRequest, ModelTransportTimeouts, Observation,
 };
 use ansi_manifest::ModelSpec;
 use serde_json::{Map, Value, json};
@@ -30,7 +30,6 @@ pub(crate) struct ModelSelection {
     pub url: String,
     pub api: String,
     pub thinking: Option<String>,
-    pub tool_profile: ToolProfile,
     pub headers: BTreeMap<String, String>,
 }
 
@@ -42,7 +41,6 @@ struct ModelProfile {
     thinking: Option<String>,
     api: Option<String>,
     default: bool,
-    tool_profile: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -140,12 +138,11 @@ pub(crate) async fn check_project(revision: &ProjectRevision) -> Result<Vec<Stri
 
 fn selection_key(selection: &ModelSelection) -> String {
     format!(
-        "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{:?}",
+        "{}\u{0}{}\u{0}{}\u{0}{}",
         selection.name,
         selection.url,
         selection.api,
         selection.thinking.as_deref().unwrap_or_default(),
-        selection.tool_profile,
     )
 }
 
@@ -333,21 +330,11 @@ fn selection_from_profile(profile: &ModelProfile) -> Result<ModelSelection, Stri
         None if api == CODEX_API => DEFAULT_CODEX_URL.to_owned(),
         None => "http://127.0.0.1:8080/v1/chat/completions".to_owned(),
     };
-    let tool_profile = match profile.tool_profile.as_deref().unwrap_or("native") {
-        "native" => ToolProfile::Native,
-        "codex" => ToolProfile::Codex,
-        value => {
-            return Err(format!(
-                "model profile {name:?} has unknown tool profile {value:?}"
-            ));
-        }
-    };
     Ok(ModelSelection {
         name: model.to_owned(),
         url,
         api: api.to_owned(),
         thinking: profile.thinking.clone(),
-        tool_profile,
         headers: BTreeMap::new(),
     })
 }
@@ -392,7 +379,6 @@ fn parse_profiles(source: &str) -> Result<Vec<ModelProfile>, String> {
             "url" => profile.url = Some(value),
             "thinking" => profile.thinking = Some(value),
             "api" => profile.api = Some(value),
-            "tool_profile" => profile.tool_profile = Some(value),
             "default" => {
                 profile.default = match value.as_str() {
                     "true" => true,

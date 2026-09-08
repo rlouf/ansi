@@ -12,7 +12,16 @@ const DEFAULT_TIMEOUT_SECONDS: f64 = 120.0;
 const MAX_TIMEOUT_SECONDS: f64 = 600.0;
 const MAX_OUTPUT_CHARS: usize = 12_000;
 
-pub(crate) fn bash<C: CommandRunner>(
+/// Runs the `bash` tool: one command line with an optional timeout in
+/// seconds, returning the result object the model reads.
+///
+/// Tool-level failures, a missing command, a non-zero exit, or a timeout,
+/// are reported inside the result so the model can react.
+///
+/// # Errors
+///
+/// Returns [`ExecutionError`] when the run was aborted.
+pub fn bash<C: CommandRunner + ?Sized>(
     params: &Map<String, Value>,
     base_directory: &Path,
     context: &ShellContext,
@@ -139,7 +148,7 @@ fn failure_summary(text: &str) -> String {
         "Unexpected",
         "No such file",
         "not found",
-        "/bin/sh:",
+        "bash:",
     ];
     for line in text.lines().rev() {
         let line = line.trim();

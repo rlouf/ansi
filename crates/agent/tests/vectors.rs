@@ -10,12 +10,11 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use ansi_agent::{
-    build_prompt, native_capabilities, resolve_capabilities, AbortReason, AbortSignal,
-    AgentErrorKind, AgentInvocation, AgentObserver, AgentProposal, AgentRunError, AgentRunResult,
-    AgentRunner, ArgumentAdapter, Capability, CapabilityExecutor, CapabilityInvocation, Clock,
-    DeliverySemantics, DraftRecorder, IdSource, ModelGateway, ModelInput, ModelOutput,
-    ModelRequest, Observation, PromptEnvironment, PromptInput, PromptTransform, RunStopReason,
-    StepName, ToolProfile,
+    build_prompt, AbortReason, AbortSignal, AgentErrorKind, AgentInvocation, AgentObserver,
+    AgentProposal, AgentRunError, AgentRunResult, AgentRunner, Capability, CapabilityExecutor,
+    CapabilityInvocation, Clock, DeliverySemantics, DraftRecorder, IdSource, ModelGateway,
+    ModelInput, ModelOutput, ModelRequest, Observation, PromptEnvironment, PromptInput,
+    PromptTransform, RunStopReason, StepName,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -429,7 +428,6 @@ fn capability(schema: Value, delivery_semantics: Option<DeliverySemantics>) -> C
         description: "Look up a value.".to_owned(),
         input_schema: schema.as_object().unwrap().clone(),
         delivery_semantics,
-        presentations: Default::default(),
     }
 }
 
@@ -478,9 +476,8 @@ fn scripted_run(
     let mut ids = ScriptedIds { values };
     let abort = FixedAbort { reason: None };
     let clock = FixedClock;
-    let capabilities = resolve_capabilities(capabilities, invocation.tool_profile);
     let runner = AgentRunner::new(
-        &capabilities,
+        capabilities,
         &mut gateway,
         &mut executor,
         &mut observer,
@@ -520,109 +517,6 @@ fn prompt_input_defaults_match_the_model_request_defaults() {
 
     assert_eq!(input.tool_choice, json!("auto"));
     assert_eq!(input.max_tokens, 8_192);
-}
-
-#[test]
-fn native_profile_preserves_an_explicit_model_name() {
-    let capability = capability(json!({"type": "object"}), None);
-
-    let resolved = ToolProfile::Native.resolve_capability(&capability, "find_customer");
-
-    assert_eq!(resolved.canonical, capability);
-    assert_eq!(resolved.model_name, "find_customer");
-    assert_eq!(resolved.model_description, "Look up a value.");
-    assert_eq!(
-        resolved.model_input_schema,
-        json!({"type": "object"}).as_object().unwrap().clone()
-    );
-    assert_eq!(resolved.argument_adapter, ArgumentAdapter::Identity);
-}
-
-#[test]
-fn codex_profile_preserves_an_explicit_model_name_for_ordinary_capabilities() {
-    let capability = capability(json!({"type": "object"}), None);
-
-    let resolved = ToolProfile::Codex.resolve_capability(&capability, "find_customer");
-
-    assert_eq!(resolved.canonical, capability);
-    assert_eq!(resolved.model_name, "find_customer");
-    assert_eq!(resolved.model_description, "Look up a value.");
-    assert_eq!(
-        resolved.model_input_schema,
-        json!({"type": "object"}).as_object().unwrap().clone()
-    );
-    assert_eq!(resolved.argument_adapter, ArgumentAdapter::Identity);
-}
-
-#[test]
-fn codex_profile_uses_the_presentations_declared_on_native_capabilities() {
-    let mut bash = None;
-    let mut patch = None;
-    for capability in native_capabilities() {
-        if capability.id.as_str() == "zeta.bash" {
-            bash = Some(capability);
-        } else if capability.id.as_str() == "zeta.patch" {
-            patch = Some(capability);
-        }
-    }
-    let bash = bash.expect("bash is declared");
-    let patch = patch.expect("patch is declared");
-
-    let bash = ToolProfile::Codex.resolve_capability(&bash, "run_shell");
-    let patch = ToolProfile::Codex.resolve_capability(&patch, "modify_files");
-
-    assert_eq!(bash.canonical.id.as_str(), "zeta.bash");
-    assert_eq!(bash.model_name, "exec_command");
-    assert_eq!(bash.model_description, "Run a shell command.");
-    assert_eq!(bash.model_input_schema["required"], json!(["cmd"]));
-    assert_eq!(
-        bash.argument_adapter,
-        ArgumentAdapter::RenameField {
-            from: "cmd".to_owned(),
-            to: "command".to_owned(),
-        }
-    );
-    assert_eq!(
-        Value::Object(
-            bash.argument_adapter
-                .adapt(json!({"cmd": "pwd"}).as_object().unwrap())
-                .unwrap()
-        ),
-        json!({"command": "pwd"})
-    );
-    assert_eq!(patch.canonical.id.as_str(), "zeta.patch");
-    assert_eq!(patch.model_name, "apply_patch");
-    assert_eq!(patch.model_description, "Apply a patch to files.");
-    assert_eq!(patch.model_input_schema["required"], json!(["patch"]));
-    assert_eq!(patch.argument_adapter, ArgumentAdapter::Identity);
-    assert_eq!(
-        Value::Object(
-            patch
-                .argument_adapter
-                .adapt(json!({"patch": "*** Begin Patch"}).as_object().unwrap())
-                .unwrap()
-        ),
-        json!({"patch": "*** Begin Patch"})
-    );
-}
-
-#[test]
-fn codex_profile_leaves_a_capability_without_a_presentation_alone() {
-    let mut bash = capability(
-        json!({
-            "type": "object",
-            "required": ["command"],
-            "properties": {"command": {"type": "string"}},
-            "additionalProperties": false,
-        }),
-        Some(DeliverySemantics::UnsafeToRetry),
-    );
-    bash.id = "zeta.bash".parse().unwrap();
-
-    let resolved = ToolProfile::Codex.resolve_capability(&bash, "run_shell");
-
-    assert_eq!(resolved.model_name, "run_shell");
-    assert_eq!(resolved.argument_adapter, ArgumentAdapter::Identity);
 }
 
 #[test]
@@ -731,7 +625,6 @@ fn shared_invocation_vectors_match_python_ground_truth() {
             reason: Rc::clone(&reason),
         };
         let clock = FixedClock;
-        let capabilities = resolve_capabilities(&capabilities, invocation.tool_profile);
         let runner = AgentRunner::new(
             &capabilities,
             &mut gateway,
@@ -1262,7 +1155,7 @@ fn recorder_failure_stops_before_an_effect_crosses_its_barrier() {
         json!({"type": "object"}),
         Some(DeliverySemantics::IdempotentWithKey),
     );
-    let capabilities = resolve_capabilities(&[capability], ToolProfile::Native);
+    let capabilities = [capability];
     let mut gateway = ScriptedGateway {
         script: VecDeque::from([model_turn(json!({
             "tool_calls": [tool_call("call-1", "lookup", "{}")],
@@ -1308,13 +1201,10 @@ fn cancellation_during_an_unsafe_tool_records_ambiguity_before_aborting() {
     invocation
         .allowed_capabilities
         .push("test.lookup".parse().unwrap());
-    let capabilities = resolve_capabilities(
-        &[capability(
-            json!({"type": "object"}),
-            Some(DeliverySemantics::UnsafeToRetry),
-        )],
-        ToolProfile::Native,
-    );
+    let capabilities = [capability(
+        json!({"type": "object"}),
+        Some(DeliverySemantics::UnsafeToRetry),
+    )];
     let reason = Rc::new(Cell::new(None));
     let mut gateway = ScriptedGateway {
         script: VecDeque::from([
@@ -1394,13 +1284,10 @@ fn deadline_during_a_retry_safe_tool_records_failure_before_aborting() {
     invocation
         .allowed_capabilities
         .push("test.lookup".parse().unwrap());
-    let capabilities = resolve_capabilities(
-        &[capability(
-            json!({"type": "object"}),
-            Some(DeliverySemantics::IdempotentWithKey),
-        )],
-        ToolProfile::Native,
-    );
+    let capabilities = [capability(
+        json!({"type": "object"}),
+        Some(DeliverySemantics::IdempotentWithKey),
+    )];
     let mut gateway = ScriptedGateway {
         script: VecDeque::from([
             model_turn(json!({

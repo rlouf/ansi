@@ -1,37 +1,23 @@
-//! The boundary where an agent's workspace effects happen.
+//! The one place an agent's actions happen: a shell.
 //!
-//! An agent decides which tool to call; an [`Executor`] performs the call
-//! against one target. [`LocalExecutor`] performs it on the local filesystem
-//! and shell. A sandboxed executor is a second implementation of the same
-//! trait, which is why the trait exists at all: the agent never touches a
-//! filesystem itself.
-//!
-//! Requests and results are the JSON objects the tools declare to the model,
-//! so an executor can be swapped without changing what the model sees.
+//! A model's only tool is a command line. [`bash`] runs one in a directory
+//! and an environment through a [`CommandRunner`], bounds what it captures,
+//! and renders the result object the model reads. A sandbox is a wrapper
+//! command the runner prefixes, not a second implementation.
 
 #![warn(missing_docs)]
 
 mod bash;
-mod declarations;
-mod edit;
-mod files;
-mod search;
+mod process;
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use ansi_substrate::hash_bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-pub use declarations::{declarations, ModelPresentation, RetryContract, ToolDeclaration};
-pub use search::{CommandOutput, CommandRunner, SystemCommandRunner};
-
-static NEXT_ARTIFACT_ID: AtomicU64 = AtomicU64::new(0);
+pub use bash::bash;
+pub use process::{CommandOutput, CommandRunner, SystemCommandRunner};
 
 /// Names a cooperative reason to stop work.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -115,155 +101,6 @@ pub struct ShellContext {
     pub explicit_timeout: bool,
 }
 
-/// Performs workspace tool calls against one target.
-///
-/// Every method takes the tool's declared parameters and the directory the
-/// call is relative to, and returns the tool's declared result object. The
-/// search and shell tools also take an abort signal because they run
-/// subprocesses that must be interruptible.
-pub trait Executor {
-    /// Reads a bounded slice of one file.
-    fn read(&mut self, params: &Map<String, Value>, base_directory: &Path) -> Map<String, Value>;
-    /// Creates or overwrites one file.
-    fn write(&mut self, params: &Map<String, Value>, base_directory: &Path) -> Map<String, Value>;
-    /// Lists one directory.
-    fn list(&mut self, params: &Map<String, Value>, base_directory: &Path) -> Map<String, Value>;
-    /// Replaces one unique text span in one file.
-    fn edit(&mut self, params: &Map<String, Value>, base_directory: &Path) -> Map<String, Value>;
-    /// Applies one multi-file patch.
-    fn patch(&mut self, params: &Map<String, Value>, base_directory: &Path) -> Map<String, Value>;
-    /// Searches file contents.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecutionError`] when the run aborts or the search process
-    /// cannot start.
-    fn grep(
-        &mut self,
-        params: &Map<String, Value>,
-        base_directory: &Path,
-        abort: &dyn AbortSignal,
-    ) -> Result<Map<String, Value>, ExecutionError>;
-    /// Searches code structurally.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecutionError`] when the run aborts or the search process
-    /// cannot start.
-    fn ast_grep(
-        &mut self,
-        params: &Map<String, Value>,
-        base_directory: &Path,
-        abort: &dyn AbortSignal,
-    ) -> Result<Map<String, Value>, ExecutionError>;
-    /// Runs one shell command.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecutionError`] when the run aborts or the shell cannot be
-    /// started, observed, or stopped.
-    fn bash(
-        &mut self,
-        params: &Map<String, Value>,
-        base_directory: &Path,
-        context: &ShellContext,
-        abort: &dyn AbortSignal,
-    ) -> Result<Map<String, Value>, ExecutionError>;
-}
-
-/// Performs tool calls on the local filesystem and shell.
-///
-/// # Examples
-///
-/// ```
-/// use std::path::Path;
-/// use ansi_executor::{Executor, LocalExecutor};
-///
-/// let directory = tempfile::tempdir()?;
-/// let mut executor = LocalExecutor::default();
-/// let params = serde_json::json!({"path": "note.txt", "content": "hello\n"});
-/// let result = executor.write(params.as_object().unwrap(), directory.path());
-/// assert_eq!(result["ok"], true);
-/// assert!(Path::new(directory.path()).join("note.txt").exists());
-/// # Ok::<(), std::io::Error>(())
-/// ```
-pub struct LocalExecutor<C = SystemCommandRunner> {
-    commands: C,
-}
-
-impl Default for LocalExecutor<SystemCommandRunner> {
-    fn default() -> Self {
-        LocalExecutor::new(SystemCommandRunner)
-    }
-}
-
-impl<C> LocalExecutor<C> {
-    /// Creates an executor with one explicit subprocess boundary.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let executor = ansi_executor::LocalExecutor::new(ansi_executor::SystemCommandRunner);
-    /// drop(executor);
-    /// ```
-    pub fn new(commands: C) -> Self {
-        LocalExecutor { commands }
-    }
-}
-
-impl<C> Executor for LocalExecutor<C>
-where
-    C: CommandRunner,
-{
-    fn read(&mut self, params: &Map<String, Value>, base_directory: &Path) -> Map<String, Value> {
-        files::read(params, base_directory)
-    }
-
-    fn write(&mut self, params: &Map<String, Value>, base_directory: &Path) -> Map<String, Value> {
-        files::write(params, base_directory)
-    }
-
-    fn list(&mut self, params: &Map<String, Value>, base_directory: &Path) -> Map<String, Value> {
-        files::list(params, base_directory)
-    }
-
-    fn edit(&mut self, params: &Map<String, Value>, base_directory: &Path) -> Map<String, Value> {
-        edit::edit(params, base_directory)
-    }
-
-    fn patch(&mut self, params: &Map<String, Value>, base_directory: &Path) -> Map<String, Value> {
-        edit::patch(params, base_directory)
-    }
-
-    fn grep(
-        &mut self,
-        params: &Map<String, Value>,
-        base_directory: &Path,
-        abort: &dyn AbortSignal,
-    ) -> Result<Map<String, Value>, ExecutionError> {
-        search::grep(params, base_directory, &mut self.commands, abort)
-    }
-
-    fn ast_grep(
-        &mut self,
-        params: &Map<String, Value>,
-        base_directory: &Path,
-        abort: &dyn AbortSignal,
-    ) -> Result<Map<String, Value>, ExecutionError> {
-        search::ast_grep(params, base_directory, &mut self.commands, abort)
-    }
-
-    fn bash(
-        &mut self,
-        params: &Map<String, Value>,
-        base_directory: &Path,
-        context: &ShellContext,
-        abort: &dyn AbortSignal,
-    ) -> Result<Map<String, Value>, ExecutionError> {
-        bash::bash(params, base_directory, context, &mut self.commands, abort)
-    }
-}
-
 /// Bounds text by preserving equal head and tail portions.
 ///
 /// # Examples
@@ -306,25 +143,6 @@ pub fn error_result(code: &str, message: impl Into<String>) -> Map<String, Value
     }))
 }
 
-fn resolve_path(path: &str, base_directory: &Path) -> PathBuf {
-    let path = PathBuf::from(path);
-    if path.is_absolute() {
-        path
-    } else {
-        base_directory.join(path)
-    }
-}
-
-fn content_hash(bytes: &[u8]) -> String {
-    hash_bytes(bytes).to_string()
-}
-
-fn short_tag(hash: &str) -> &str {
-    hash.strip_prefix("b3:")
-        .and_then(|digest| digest.get(..8))
-        .unwrap_or("")
-}
-
 fn object(value: Value) -> Map<String, Value> {
     let Value::Object(value) = value else {
         unreachable!("tool result must be a JSON object")
@@ -338,43 +156,4 @@ fn string_param(params: &Map<String, Value>, name: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned()
-}
-
-fn integer_param(params: &Map<String, Value>, name: &str, default: usize) -> usize {
-    params
-        .get(name)
-        .and_then(Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
-        .unwrap_or(default)
-}
-
-fn write_artifact(prefix: &str, content: &str) -> Result<PathBuf, std::io::Error> {
-    loop {
-        let id = NEXT_ARTIFACT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{id}.patch", std::process::id()));
-        let opened = OpenOptions::new().write(true).create_new(true).open(&path);
-        match opened {
-            Ok(mut file) => {
-                file.write_all(content.as_bytes())?;
-                return Ok(path);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-fn change_hashes(path: &Path, content: &str) -> Map<String, Value> {
-    let mut hashes = Map::new();
-    if let Ok(bytes) = fs::read(path) {
-        hashes.insert(
-            "before_hash".to_owned(),
-            Value::String(content_hash(&bytes)),
-        );
-    }
-    hashes.insert(
-        "after_hash".to_owned(),
-        Value::String(content_hash(content.as_bytes())),
-    );
-    hashes
 }

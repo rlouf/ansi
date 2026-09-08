@@ -18,9 +18,8 @@ use ansi::host::{
 };
 use ansi_agent::{
     AbortReason, AbortSignal, AgentErrorKind, AgentInvocation, AgentObserver, AgentProposal,
-    AgentRunResult, ArgumentAdapter, Capability, Clock,
-    DeliverySemantics as AgentDeliverySemantics, DraftRecorder, IdSource, Observation,
-    PromptEnvironment, PromptTransform, ResolvedCapability, RunStopReason, ToolProfile,
+    AgentRunResult, Clock, DraftRecorder, IdSource, Observation, PromptEnvironment,
+    PromptTransform, RunStopReason,
 };
 use ansi_dispatch::{
     AttemptCompletionDisposition, AttemptControl, ClaimToken, Dispatch, EventPattern,
@@ -815,52 +814,6 @@ fn prepared_agent_preserves_the_verified_authored_projection() {
     assert_eq!(provider_implementation, &implementation(2));
     assert_eq!(config, &object(json!({"mode": "fixture"})));
 
-    let mut ids = Vec::new();
-    let mut names = Vec::new();
-    let mut semantics = Vec::new();
-    for ResolvedCapability {
-        canonical,
-        model_name,
-        model_description,
-        model_input_schema,
-        argument_adapter,
-    } in prepared.capabilities()
-    {
-        let Capability {
-            id,
-            description,
-            input_schema,
-            delivery_semantics,
-            presentations,
-        } = canonical;
-        assert!(presentations.is_empty());
-        ids.push(id.as_str());
-        names.push(model_name.as_str());
-        semantics.push(*delivery_semantics);
-        assert_eq!(model_description, description);
-        assert_eq!(model_input_schema, input_schema);
-        assert_eq!(argument_adapter, &ArgumentAdapter::Identity);
-    }
-    assert_eq!(
-        ids,
-        [
-            "provider.unsafe",
-            "provider.deduplicated",
-            "provider.idempotent",
-            "provider.at_least_once",
-        ]
-    );
-    assert_eq!(names, ["unsafe-call", "deliver", "retry-safe", "replay"]);
-    assert_eq!(
-        semantics,
-        [
-            Some(AgentDeliverySemantics::UnsafeToRetry),
-            Some(AgentDeliverySemantics::ConnectorDeduplicated),
-            Some(AgentDeliverySemantics::IdempotentWithKey),
-            Some(AgentDeliverySemantics::AtLeastOnce),
-        ]
-    );
-
     let project_directory = PathBuf::from("/projects/zeta");
     let invocation = prepared
         .invocation(invocation_inputs(project_directory.clone()))
@@ -871,7 +824,6 @@ fn prepared_agent_preserves_the_verified_authored_projection() {
         context,
         system_prompt,
         allowed_capabilities,
-        tool_profile,
         runtime_controls,
         max_model_calls,
         model_name,
@@ -911,8 +863,7 @@ fn prepared_agent_preserves_the_verified_authored_projection() {
     for id in &allowed_capabilities {
         allowed_ids.push(id.as_str());
     }
-    assert_eq!(allowed_ids, ids);
-    assert_eq!(tool_profile, ToolProfile::Codex);
+    assert_eq!(allowed_ids, ["zeta.bash"]);
     assert_eq!(runtime_controls, ansi_agent::RuntimeControls::Enabled);
     assert_eq!(max_model_calls, 7);
     assert_eq!(model_name.as_deref(), Some("project-model"));
@@ -992,45 +943,6 @@ fn preparation_rejects_tampered_execution_and_project_manifests() {
 }
 
 #[test]
-fn preparation_rejects_model_facing_alias_collisions_after_profile_adaptation() {
-    let bash = capability_with_schema(
-        "zeta.bash",
-        "shell",
-        None,
-        object(json!({
-            "type": "object",
-            "required": ["command"],
-            "properties": {"command": {"type": "string"}},
-            "additionalProperties": false,
-        })),
-    );
-    let command = capability("provider.command", "exec_command", None);
-    let model = selected_model(
-        "codex-model",
-        "https://model.example/v1/responses",
-        "codex-responses",
-        "codex",
-    );
-    let declarations = "tools: [shell, exec_command]\n";
-    let (project, execution) = manifest_pair(
-        declarations,
-        EventRegistry::new(),
-        vec![bash, command],
-        Some(model),
-    );
-
-    let error = match prepare_agent(&project, &execution) {
-        Ok(prepared) => panic!(
-            "ambiguous aliases unexpectedly prepared for {}",
-            prepared.agent_slug()
-        ),
-        Err(error) => error,
-    };
-
-    assert_eq!(error.kind(), PrepareAgentErrorKind::DuplicateToolName);
-}
-
-#[test]
 fn model_profile_uses_the_project_model_selection() {
     let project_model = selected_model(
         "project-model",
@@ -1057,7 +969,6 @@ fn model_profile_uses_the_project_model_selection() {
     );
     assert_eq!(invocation.model_api.as_deref(), Some("codex-responses"));
     assert_eq!(invocation.thinking.as_deref(), Some("high"));
-    assert_eq!(invocation.tool_profile, ToolProfile::Codex);
 
     let (project, execution) =
         manifest_pair("", EventRegistry::new(), Vec::new(), Some(project_model));
@@ -1073,7 +984,6 @@ fn model_profile_uses_the_project_model_selection() {
     );
     assert_eq!(invocation.model_api.as_deref(), Some("codex-responses"));
     assert_eq!(invocation.thinking.as_deref(), Some("high"));
-    assert_eq!(invocation.tool_profile, ToolProfile::Codex);
 }
 
 #[test]
@@ -1089,7 +999,6 @@ fn model_profile_uses_native_chat_defaults_without_a_project_model() {
     assert_eq!(invocation.model_url, None);
     assert_eq!(invocation.model_api.as_deref(), Some("chat-completions"));
     assert_eq!(invocation.thinking, None);
-    assert_eq!(invocation.tool_profile, ToolProfile::Native);
 
     let (project, execution) = manifest_pair("", EventRegistry::new(), Vec::new(), None);
     let prepared = prepare_agent(&project, &execution).expect("the default model must prepare");
@@ -1101,7 +1010,6 @@ fn model_profile_uses_native_chat_defaults_without_a_project_model() {
     assert_eq!(invocation.model_url, None);
     assert_eq!(invocation.model_api.as_deref(), Some("chat-completions"));
     assert_eq!(invocation.thinking, None);
-    assert_eq!(invocation.tool_profile, ToolProfile::Native);
 }
 
 #[test]

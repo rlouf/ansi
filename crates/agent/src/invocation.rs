@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::capability::{CapabilityId, ToolProfile};
+use crate::capability::CapabilityId;
 use crate::prompt::PromptTransform;
 
 fn default_max_model_calls() -> usize {
@@ -70,8 +70,6 @@ pub struct AgentInvocation {
     pub system_prompt: Option<String>,
     /// Grants canonical capability ids in caller order.
     pub allowed_capabilities: Vec<CapabilityId>,
-    /// Selects the resolved model presentation of those capabilities.
-    pub tool_profile: ToolProfile,
     /// Selects whether the runtime adds its orchestration tools.
     pub runtime_controls: RuntimeControls,
     /// Bounds model requests while allowing a final pending tool batch.
@@ -130,7 +128,6 @@ impl Default for AgentInvocation {
             context: String::new(),
             system_prompt: None,
             allowed_capabilities: Vec::new(),
-            tool_profile: ToolProfile::Native,
             runtime_controls: RuntimeControls::Enabled,
             max_model_calls: default_max_model_calls(),
             model_name: None,

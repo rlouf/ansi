@@ -1,6 +1,5 @@
-//! Shared Python and Rust native-tool conformance vectors.
+//! Shared Python and Rust conformance vectors for the one tool, `bash`.
 
-use std::collections::VecDeque;
 use std::fs;
 use std::future::Future;
 use std::io;
@@ -12,9 +11,8 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use ansi_agent::{
-    bounded_output, native_capabilities, AbortReason, AbortSignal, CapabilityExecutor,
-    CapabilityInvocation, CommandOutput, CommandRunner, NativeToolExecutor, ShellContext,
-    SystemCommandRunner,
+    bash_capability, bounded_output, AbortReason, AbortSignal, CapabilityExecutor,
+    CapabilityInvocation, CommandRunner, ShellContext, ShellExecutor, SystemCommandRunner,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -45,25 +43,8 @@ struct BashOutputBound {
 struct ToolCase {
     name: String,
     capability: String,
-    fixture: ToolFixture,
     input: Map<String, Value>,
     expected: Value,
-    #[serde(default)]
-    expected_artifact: Option<String>,
-    #[serde(default)]
-    expected_files: Map<String, Value>,
-}
-
-#[derive(Default, Deserialize)]
-struct ToolFixture {
-    #[serde(default)]
-    command: Option<String>,
-    #[serde(default)]
-    command_output: Option<String>,
-    #[serde(default)]
-    directories: Vec<String>,
-    #[serde(default)]
-    files: Map<String, Value>,
 }
 
 struct TempWorkspace {
@@ -85,46 +66,6 @@ impl TempWorkspace {
 impl Drop for TempWorkspace {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.path).unwrap();
-    }
-}
-
-struct FixtureCommands {
-    fallback_grep: bool,
-    outputs: VecDeque<CommandOutput>,
-}
-
-impl CommandRunner for FixtureCommands {
-    fn run(
-        &mut self,
-        program: &str,
-        _arguments: &[String],
-        _base_directory: &Path,
-        _abort: &dyn AbortSignal,
-    ) -> io::Result<CommandOutput> {
-        if program == "rg" && self.fallback_grep {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "fixture fallback"));
-        }
-        let Some(output) = self.outputs.pop_front() else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("unexpected fixture command: {program}"),
-            ));
-        };
-        Ok(output)
-    }
-
-    fn run_shell(
-        &mut self,
-        command: &str,
-        _base_directory: &Path,
-        _context: &ShellContext,
-        _timeout: Duration,
-        _abort: &dyn AbortSignal,
-    ) -> io::Result<CommandOutput> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("unexpected fixture shell command: {command}"),
-        ))
     }
 }
 
@@ -176,98 +117,8 @@ fn vectors() -> ToolVectors {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
-fn materialize_fixture(case: &ToolCase, workspace: &Path) {
-    for directory in &case.fixture.directories {
-        fs::create_dir_all(workspace.join(directory)).unwrap();
-    }
-    for (path, value) in &case.fixture.files {
-        let path = workspace.join(path);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, value.as_str().unwrap()).unwrap();
-    }
-}
-
-fn fixture_commands(case: &ToolCase, workspace: &Path) -> FixtureCommands {
-    let mut outputs = VecDeque::new();
-    if let Some(output) = &case.fixture.command_output {
-        outputs.push_back(CommandOutput {
-            status: 0,
-            stdout: output.replace("<workspace>", &workspace.display().to_string()),
-            stderr: String::new(),
-            timed_out: false,
-            duration_ms: 0,
-        });
-    }
-    FixtureCommands {
-        fallback_grep: case.fixture.command.as_deref() == Some("fallback"),
-        outputs,
-    }
-}
-
-fn normalize(value: Value, workspace: &Path) -> Value {
-    let marker = "<workspace>";
-    let workspace = workspace.display().to_string();
-    match value {
-        Value::Null => Value::Null,
-        Value::Bool(value) => Value::Bool(value),
-        Value::Number(value) => Value::Number(value),
-        Value::String(value) => Value::String(value.replace(&workspace, marker)),
-        Value::Array(values) => {
-            let mut normalized = Vec::with_capacity(values.len());
-            for value in values {
-                normalized.push(normalize(value, Path::new(&workspace)));
-            }
-            Value::Array(normalized)
-        }
-        Value::Object(values) => {
-            let mut normalized = Map::new();
-            for (key, value) in values {
-                let key = key.replace(&workspace, marker);
-                normalized.insert(key, normalize(value, Path::new(&workspace)));
-            }
-            Value::Object(normalized)
-        }
-    }
-}
-
-fn normalize_artifact(actual: &mut Value, expected_artifact: &Option<String>, workspace: &Path) {
-    let Some(expected_artifact) = expected_artifact else {
-        return;
-    };
-    let metadata = actual
-        .as_object_mut()
-        .unwrap()
-        .get_mut("metadata")
-        .unwrap()
-        .as_object_mut()
-        .unwrap();
-    let artifact = metadata.get("artifact").unwrap().as_str().unwrap();
-    let artifact = PathBuf::from(artifact);
-    let artifact_text = fs::read_to_string(&artifact).unwrap();
-    fs::remove_file(artifact).unwrap();
-    metadata.insert(
-        "artifact".to_owned(),
-        Value::String("<artifact>".to_owned()),
-    );
-    assert_eq!(
-        normalize(Value::String(artifact_text), workspace),
-        Value::String(expected_artifact.clone())
-    );
-}
-
-fn verify_files(case: &ToolCase, workspace: &Path) {
-    for (path, expected) in &case.expected_files {
-        assert_eq!(
-            fs::read_to_string(workspace.join(path)).unwrap(),
-            expected.as_str().unwrap(),
-            "file output for {}",
-            case.name
-        );
-    }
-}
-
 fn execute_system(capability: &str, params: Map<String, Value>, workspace: &Path) -> Value {
-    let mut executor = NativeToolExecutor::default();
+    let mut executor = ShellExecutor::default();
     let invocation = CapabilityInvocation {
         capability_id: capability.parse().unwrap(),
         params,
@@ -293,103 +144,13 @@ fn normalize_duration(actual: &mut Value) {
     );
 }
 
-fn is_local_case(case: &ToolCase) -> bool {
-    if case.capability == "zeta.bash" || case.capability == "zeta.web_search" {
-        return false;
-    }
-    let Some(path) = case.input.get("path").and_then(Value::as_str) else {
-        return true;
-    };
-    !path.starts_with("http://") && !path.starts_with("https://")
-}
-
 #[test]
-fn native_capability_declarations_match_python_ground_truth() {
+fn the_bash_declaration_matches_python_ground_truth() {
     let vectors = vectors();
-    let mut expected: Vec<Value> = vectors
-        .capabilities
-        .into_iter()
-        .filter(|capability| capability["id"] != "zeta.web_search")
-        .collect();
-    let read = expected
-        .iter_mut()
-        .find(|capability| capability["id"] == "zeta.read")
-        .expect("read capability vector");
-    read["description"] = Value::String(
-        "Read a UTF-8 text file. Returns a [path#tag] snapshot header and numbered lines."
-            .to_owned(),
-    );
-    read["input_schema"]["properties"]["path"]["description"] =
-        Value::String("Local file path.".to_owned());
     assert_eq!(
-        Value::Array(
-            native_capabilities()
-                .into_iter()
-                .filter(|capability| capability.id.as_str() != "zeta.web_search")
-                .map(|capability| serde_json::to_value(capability).unwrap())
-                .collect(),
-        ),
-        Value::Array(expected)
+        vectors.capabilities,
+        vec![serde_json::to_value(bash_capability()).unwrap()]
     );
-}
-
-#[test]
-fn local_native_tool_vectors_match_python_ground_truth() {
-    let vectors = vectors();
-    let mut exercised = Vec::new();
-    for case in &vectors.cases {
-        if !is_local_case(case) {
-            continue;
-        }
-        let workspace = TempWorkspace::new();
-        materialize_fixture(case, &workspace.path);
-        let commands = fixture_commands(case, &workspace.path);
-        let mut executor = NativeToolExecutor::new(commands);
-        let invocation = CapabilityInvocation {
-            capability_id: case.capability.parse().unwrap(),
-            params: case.input.clone(),
-            base_directory: Some(workspace.path.display().to_string()),
-            effect_key: None,
-            event_id: None,
-        };
-        let mut actual =
-            Value::Object(block_on(executor.execute(&invocation, &ActiveAbort)).unwrap());
-        normalize_artifact(&mut actual, &case.expected_artifact, &workspace.path);
-        assert_eq!(
-            normalize(actual, &workspace.path),
-            case.expected,
-            "native tool case {}",
-            case.name
-        );
-        verify_files(case, &workspace.path);
-        exercised.push(case.name.as_str());
-    }
-    assert_eq!(
-        exercised,
-        vec![
-            "read_utf8_lines",
-            "write_existing_file",
-            "edit_exact_replacement",
-            "patch_updates_file",
-            "list_directory",
-            "grep_limited_matches",
-            "ast_grep_structural_match",
-        ]
-    );
-}
-
-#[test]
-fn url_reads_are_not_supported() {
-    let workspace = TempWorkspace::new();
-    let actual = execute_system(
-        "zeta.read",
-        object(json!({"path": "https://example.com"})),
-        &workspace.path,
-    );
-
-    assert_eq!(actual["ok"], false);
-    assert_eq!(actual["error"]["code"], "read-failed");
-    assert_eq!(actual["error"]["message"], "URL reads are not supported");
 }
 
 #[test]
@@ -413,6 +174,43 @@ fn bash_vector_matches_python_ground_truth() {
     let mut actual = execute_system(&case.capability, case.input.clone(), &workspace.path);
     normalize_duration(&mut actual);
     assert_eq!(actual, case.expected);
+}
+
+#[test]
+fn bash_runs_bash_not_sh() {
+    let workspace = TempWorkspace::new();
+    let result = execute_system(
+        "zeta.bash",
+        object(json!({"command": "[[ -n $BASH_VERSION ]] && echo \"${BASH_VERSION%%.*}\""})),
+        &workspace.path,
+    );
+    assert_eq!(result["ok"], true, "{result}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("stdout:\n"), "{text}");
+}
+
+#[test]
+fn a_missing_command_is_a_tool_error_not_a_crash() {
+    let workspace = TempWorkspace::new();
+    let result = execute_system(
+        "zeta.bash",
+        object(json!({"command": "  "})),
+        &workspace.path,
+    );
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["error"]["code"], "missing-command");
+}
+
+#[test]
+fn only_bash_is_executed() {
+    let workspace = TempWorkspace::new();
+    let result = execute_system(
+        "zeta.read",
+        object(json!({"path": "input.txt"})),
+        &workspace.path,
+    );
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["error"]["code"], "unknown-native-tool");
 }
 
 #[test]
@@ -461,7 +259,7 @@ fn bash_timeout_kills_the_descendant_process_group() {
 #[test]
 fn bash_cancellation_kills_the_descendant_process_group() {
     let workspace = TempWorkspace::new();
-    let mut executor = NativeToolExecutor::default();
+    let mut executor = ShellExecutor::default();
     let invocation = CapabilityInvocation {
         capability_id: "zeta.bash".parse().unwrap(),
         params: object(json!({
@@ -489,7 +287,7 @@ fn bash_cancellation_kills_the_descendant_process_group() {
 
 #[cfg(unix)]
 #[test]
-fn command_cancellation_kills_the_descendant_process_group() {
+fn shell_cancellation_kills_the_descendant_process_group() {
     let workspace = TempWorkspace::new();
     let mut runner = SystemCommandRunner;
     let abort = SharedAbort::default();
@@ -498,12 +296,14 @@ fn command_cancellation_kills_the_descendant_process_group() {
         std::thread::sleep(Duration::from_millis(50));
         trigger.cancel();
     });
-    let arguments = vec![
-        "-c".to_owned(),
-        "(sleep 1; printf survived > descendant.txt) & wait".to_owned(),
-    ];
 
-    let error = match runner.run("/bin/sh", &arguments, &workspace.path, &abort) {
+    let error = match runner.run_shell(
+        "(sleep 1; printf survived > descendant.txt) & wait",
+        &workspace.path,
+        &ShellContext::default(),
+        Duration::from_secs(5),
+        &abort,
+    ) {
         Ok(_output) => panic!("the cancelled command must stop"),
         Err(error) => error,
     };
