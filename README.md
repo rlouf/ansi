@@ -25,16 +25,14 @@ $ git diff
 ```
 
 The next human prompt stays in zsh, and executed agent commands are available
-through the same native history as your commands. The existing standalone
-REPL is also available with `env -u ANSI_SESSION ansi`.
+through the same native history as your commands.
 
-Outside the integration, `ansi --continue` resumes the most recently active
-session in the current workspace; `ansi --resume SESSION` picks one by name or
-id, and `ansi --choose`
-offers a numbered list. `ansi --name NAME`
-names a new session, `/name NAME` names the current one, and `ansi sessions
-rename SESSION NAME` names any session. Inside the REPL, `/history`,
-`/show N`, `/output N`, and `/request N` replay any turn from the journal.
+`ansi --continue` resumes the most recently active session in the current
+workspace; `ansi --resume SESSION` picks one by name or id, and `ansi --choose`
+offers a numbered list. `ansi --name NAME` names a new session and `ansi
+sessions rename SESSION NAME` names any session. `ansi sessions show SESSION
+--turn N` replays a turn from the journal, and `--request` on it shows the exact
+request that turn sent.
 
 ## Get started
 
@@ -65,7 +63,7 @@ ansi history
 ```
 
 The shell stays in the same window. Each call continues its bound conversation;
-there is no second prompt or REPL banner. The current directory is sent on every
+there is no second prompt. The current directory is sent on every
 request while the project root stays fixed. Thinking, tool activity, and status
 go to stderr; intermediate model messages are omitted from both streams.
 When both streams are terminals, the final
@@ -73,10 +71,8 @@ answer is displayed on stderr with the same indentation as tool results.
 Otherwise stdout contains only the exact final answer or artifact. Execution
 is YOLO. Ctrl-C cancels input collection or the active turn and returns to zsh.
 
-Each turn records its own client mode and execution directory. A session can be
-resumed from the standalone REPL with its ordinary tools and agent directory,
-then continued from zsh with Bash-only actions and the shell's current directory.
-Conversation history stays shared; execution and replay use each turn's context.
+Each turn records its own execution directory. Conversation history stays
+shared; execution and replay use each turn's context.
 
 The session remembers the conversation; each request is a distinct foreground
 job, represented by the runtime's existing turn and run IDs. Finishing a job
@@ -185,7 +181,7 @@ and an intentionally empty answer. Intermediate model messages never enter the
 artifact. Runtime records retain the final answer and execution state for
 inspection and replay.
 
-Shell prompts use the REPL's compact activity display, with completed commands
+Shell turns use a compact activity display, with completed commands
 stacked above the current thinking or running line. Tools and activity stay on
 stderr, leaving redirected stdout for the final answer.
 In terminals, failures stay in that stack as `✗ failed · $ command`.
@@ -340,7 +336,6 @@ default = true
 name = "codex"
 model = "gpt-5.1-codex"
 api = "codex-responses"
-tool_profile = "codex"
 ```
 
 `api` is `chat-completions` (the default) or `codex-responses`. A Codex profile
@@ -354,10 +349,12 @@ the final-answer phase as the completed answer.
 
 ### Agents
 
-Outside the shell integration, plain `ansi` starts the existing REPL with every workspace tool:
-`read`, `write`, `ls`, `edit`, `patch`, `grep`, `ast_grep`, `bash`, and
-`web_search` on a Codex model. A workspace may declare its own agents as
-Markdown files with YAML frontmatter under `agents/`:
+Every turn has one action tool, Bash: the model reads, searches, edits, and runs
+by writing shell commands. It runs `/bin/bash --noprofile --norc -c`, without
+your dotfiles, in the turn's directory, with bounded capture and a timeout. Web
+access and installed plugins reach it as programs on the shell's PATH, not as
+extra tools. A workspace may declare its own agents as Markdown files with YAML
+frontmatter under `agents/`:
 
 ```markdown
 ---
@@ -398,9 +395,9 @@ Opening your browser to authorize…
 Inside a session the agent runs `gmail search 'from:ilvens newer_than:30d'`,
 `gmail thread get THREAD_ID`, or `gmail attachment download MESSAGE_ID
 ATTACHMENT_ID --output proposal.pdf` in its shell, and reads the plugin's
-skill for the rest. The program is not on your login shell's PATH; from the
-REPL, `!!gmail search 'is:unread'` runs it and shows the model the result,
-and `gmail --help` describes every command. The token stays in
+skill for the rest. At your own zsh prompt the same programs are available once
+a runtime is serving the session, so `gmail search 'is:unread'` runs as you, and
+`gmail --help` describes every command. The token stays in
 `~/.ansi/credentials`, attached by ansi after the command passes policy;
 the shell never sees it. `ansi plugins list`, `show`, `accounts`,
 `connect`, `disconnect`, and `remove` manage what is installed.
@@ -423,8 +420,8 @@ plugins:
 ```
 
 Commands that act toward other people, such as sending, are never run for
-the model; they return `approval_required` and the person runs the command
-from the REPL. Four read-only plugins ship with ansi: `gmail`, `drive`,
+the model; they return `approval_required` with the line to run, and the person
+runs it at their own prompt. Four read-only plugins ship with ansi: `gmail`, `drive`,
 `linear`, and `granola`. Linear and Granola connect with a browser sign-in
 and nothing else, because their servers register clients dynamically.
 Connecting Gmail or Drive needs a Google OAuth client: set `ANSI_GOOGLE_CLIENT_ID` and
@@ -447,27 +444,6 @@ For one-shot requests, stdout contains the answer and stderr carries the trace.
 With an explicit prompt, redirected stdin is separate evidence; with `-` or no
 prompt, redirected stdin supplies the instruction. Outside a bound shell,
 `--ephemeral` keeps the run's sessions in a temporary database.
-
-### Work in the REPL
-
-```text
-!command    run through $SHELL with inherited terminal I/O
-!!command   run captured; the output enters the model's context
-!           open an interactive $SHELL subprocess
-```
-
-`/help` lists the commands. `/history` lists the numbered turns and `/show N`
-replays one, `/output N` displays complete captured command output, `/context`
-prints the next prompt, `/request N` shows the exact request a turn sent and
-`/request diff A B` compares two, `/diff` shows the worktree without consuming
-a turn, and `/skills` lists the discovered skills. `/sessions`, `/switch`,
-`/name`, and `/fork N` manage sessions: a fork is a new session that inherits
-the parent's turns up to `N`. Ctrl-C cancels the turn; Ctrl-D or `/quit` exits.
-
-Input history persists under `$XDG_STATE_HOME/ansi/history`. `/history`,
-`/context`, and `/request` use `$PAGER` when configured, and `/diff` delegates
-to Git. Generate completion scripts with `ansi completions bash` or
-`ansi completions zsh`.
 
 ### Sessions
 
@@ -497,8 +473,8 @@ runs the workspace's declared agents on their schedules. Stop it with Ctrl-C or
 `ansi stop` from another terminal.
 
 A server keeps a separate lane for interactive turns, served before scheduled
-work, so a person's turn never waits behind a batch. A REPL running its own
-runtime claims interactive turns only and never fires schedules.
+work, so a person's turn never waits behind a batch. A foreground runtime
+claims interactive turns only and never fires schedules.
 
 Integrated shell turns automatically start or attach to a detached runtime.
 That automatic host handles explicit sessions without firing project schedules;
@@ -511,7 +487,7 @@ workspace's schedules without interrupting existing session work.
 While a server is running, plain `ansi` attaches to it: turns are submitted to
 the server over its Unix socket and followed through its event notifications,
 while history and inspection read the shared database directly. `--local`
-insists on running the runtime in the REPL's own process, which is refused
+insists on running the runtime in this process, which is refused
 while a server holds the database; `--attach SOCKET` names a server explicitly.
 
 ## How it works
@@ -520,10 +496,10 @@ The runtime is the one zeta built: a journal-v0 store in SQLite with queues,
 attempts, and claims (`crates/dispatch`), a provider-neutral agent runner
 (`crates/agent`), agent manifests (`crates/manifest`), and an ipc-v0 transport
 (`crates/ipc`), all over content-addressed substrate identities
-(`crates/substrate`). ansi adds the REPL, the interactive host that runs a
-session on that runtime in the same process, and the `Executor` boundary
-(`crates/executor`) where a tool call's effects happen, so a sandbox can
-replace the local filesystem without touching the agent.
+(`crates/substrate`). ansi adds the interactive host that runs a session on
+that runtime in the same process, and the shell boundary (`crates/executor`)
+where the one action, a bash command, runs with bounded capture, so a sandbox
+is a wrapper command rather than a change to the agent.
 
 The specifications and their conformance vectors are under `spec/`.
 

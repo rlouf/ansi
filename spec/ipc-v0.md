@@ -489,7 +489,8 @@ The ansi host accepts `{"mode":"shell","cwd":"/absolute/path"}` or
 `{"mode":"standalone","cwd":"/absolute/path"}`. Shell context also accepts
 `strict_filter`, a boolean defaulting to false. Mode and cwd are required;
 unknown fields, unknown modes, relative paths, and `null` are rejected. Mode
-selects tool policy and response presentation independently of cwd. When
+selects response presentation and runtime-control policy independently of cwd; the
+action tool is Bash in every mode. When
 context is absent, the host uses ordinary agent behavior and the queued
 revision's agent directory. It never inherits mode from earlier turns.
 

@@ -2,7 +2,7 @@
 
 The runtime host: everything that runs agents inside an operating-system
 process. It owns the dispatch actor and its lanes, the scheduler, the
-interactive host a REPL talks to, the server that answers ipc-v0 clients,
+interactive host the shell talks to, the server that answers ipc-v0 clients,
 project revisions, the Codex login store, and the process executor for
 provider processes.
 

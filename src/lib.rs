@@ -1,23 +1,20 @@
 #![warn(missing_docs)]
-//! An inspectable agent REPL over a durable runtime.
+//! An inspectable agent over a durable runtime, driven from the shell.
 //!
-//! The binary is the product: `ansi` opens a session in the current
-//! workspace, every turn becomes a queue item on a session in the shared
-//! journal, and the REPL can show any turn, request, or session exactly as it
+//! The binary is the product: `ansi` runs one turn in the current workspace,
+//! every turn becomes a queue item on a session in the shared journal, and
+//! `ansi sessions show` replays any turn, request, or session exactly as it
 //! was. The runtime that runs the turns also runs scheduled and event-driven
 //! agents, in this process or behind `ansi serve`.
 //!
 //! The crate exposes the layers that shape that product: [`interpreter`] is
 //! the boundary a user interface talks to, [`host`] runs sessions on the
-//! runtime, and [`ui`] is the terminal.
+//! runtime, and [`ui`] renders a turn in the terminal.
 
-#[cfg(feature = "terminal")]
 mod cli;
 pub mod host;
 pub mod interpreter;
 mod transcript;
-#[cfg(feature = "terminal")]
 pub mod ui;
 
-#[cfg(feature = "terminal")]
 pub use crate::cli::run_coding_cli;
