@@ -20,9 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ansi_agent::{
-    AbortReason, AbortSignal, CapabilityExecutor, CapabilityInvocation, NativeToolExecutor,
-};
+use ansi_agent::{AbortReason, AbortSignal, WebSearchClient};
 use ansi_journal::DraftEvent;
 use ansi_plugin::{
     BackendCall, Decision, ErrorCode, Grants, ParsedArgv, Plan, Planned, PluginError,
@@ -812,23 +810,14 @@ impl Inner {
         {
             return failure(&PluginError::new(ErrorCode::ConnectorUnavailable, message));
         }
-        let invocation = CapabilityInvocation {
-            capability_id: WEB_CAPABILITY
-                .parse()
-                .expect("the built-in capability id is valid"),
-            params,
-            base_directory: Some(request.cwd.clone()),
-            effect_key: None,
-            event_id: Some(started_event_id.clone()),
-        };
         let started = Instant::now();
         let abort = WebAbort {
             inner: self,
             token: &request.token,
         };
-        let result = match NativeToolExecutor::default().with_web_search(config.clone()) {
-            Ok(mut executor) => executor
-                .execute(&invocation, &abort)
+        let result = match WebSearchClient::new(config.clone()) {
+            Ok(client) => client
+                .execute(&params, &abort)
                 .await
                 .map_err(|error| error.to_string()),
             Err(error) => Err(error.to_string()),

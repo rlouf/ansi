@@ -157,6 +157,8 @@ pub(super) fn ensure_job_runtime(workspace: &Path, database: &Path) -> Result<Pa
                     .arg(paths.dispatch())
                     .env_remove("ANSI_SESSION")
                     .env_remove("ANSI_AGENT_EXECUTION")
+                    .env_remove("ANSI_PLUGIN_SOCKET")
+                    .env_remove("ANSI_PLUGIN_TOKEN")
                     .stdin(std::process::Stdio::null())
                     .stdout(log.try_clone()?)
                     .stderr(log)

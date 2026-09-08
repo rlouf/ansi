@@ -31,5 +31,7 @@ pub use model::{
 pub use prompt::{build_prompt, PromptBuild, PromptComponent, PromptInput, PromptTransform};
 pub use result::{AgentRunResult, RunStopReason, StepName};
 pub use runner::AgentRunner;
-pub use tools::{bounded_output, native_capabilities, NativeToolExecutor, WebSearchConfig};
+pub use tools::{
+    bounded_output, native_capabilities, NativeToolExecutor, WebSearchClient, WebSearchConfig,
+};
 pub use trace::{AddressedDerivation, AddressedObject, PromptTrace, TraceBatch};

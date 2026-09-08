@@ -508,13 +508,22 @@ fn switching_shell_and_standalone_clients_keeps_each_turns_execution_context() {
             );
         }
         let requests = fixture.requests();
-        assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 1);
-        assert!(
-            requests[2]["tools"].as_array().unwrap().len() > 1,
-            "standalone tools, attached={attached}: {}",
-            requests[2]["tools"]
-        );
-        assert_eq!(requests[4]["tools"].as_array().unwrap().len(), 1);
+        for index in [0, 2, 4] {
+            let mut names = Vec::new();
+            for tool in requests[index]["tools"].as_array().unwrap() {
+                names.push(tool["function"]["name"].as_str().unwrap().to_owned());
+            }
+            assert_eq!(
+                names[0], "bash",
+                "turn {index}, attached={attached}: {names:?}"
+            );
+            for name in &names {
+                assert!(
+                    ["bash", "publish_event", "wait_for", "cancel"].contains(&name.as_str()),
+                    "turn {index}, attached={attached}: {names:?}"
+                );
+            }
+        }
         for (index, expected) in [(1, first), (3, workspace), (5, last)] {
             let mut result = None;
             for message in requests[index]["messages"].as_array().unwrap() {

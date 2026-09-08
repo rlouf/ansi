@@ -16,7 +16,7 @@ use crate::{AbortSignal, AgentError, CapabilityExecutor, CapabilityFuture, Capab
 
 pub use ansi_executor::{bounded_output, error_result};
 pub use declarations::native_capabilities;
-pub use web::WebSearchConfig;
+pub use web::{WebSearchClient, WebSearchConfig};
 
 /// Executes native capabilities through one executor.
 ///

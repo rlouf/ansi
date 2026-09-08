@@ -180,6 +180,10 @@ impl CommandRunner for SystemCommandRunner {
     }
 }
 
+/// Runs one command line under bash, the dialect models write, without the
+/// user's dotfiles. Plugin credentials the host process holds for its own
+/// shells never reach the child unless the context sets them, since the
+/// child may be a model's shell that was granted nothing.
 fn run_shell_command(
     source: &str,
     base_directory: &Path,
@@ -188,8 +192,18 @@ fn run_shell_command(
     abort: &dyn AbortSignal,
     started: &mut dyn FnMut() -> io::Result<()>,
 ) -> io::Result<CommandOutput> {
-    let mut command = Command::new("/bin/sh");
-    command.arg("-c").arg(source).current_dir(base_directory);
+    let mut command = Command::new("/bin/bash");
+    command
+        .arg("--noprofile")
+        .arg("--norc")
+        .arg("-c")
+        .arg(source)
+        .current_dir(base_directory);
+    for (key, _value) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("ANSI_PLUGIN_") {
+            command.env_remove(key);
+        }
+    }
     for (key, value) in &context.environment {
         command.env(key, value);
     }

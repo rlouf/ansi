@@ -63,13 +63,18 @@ impl WebSearchConfig {
 }
 
 /// Sends one standalone Codex search request.
-pub(super) struct WebSearchClient {
+pub struct WebSearchClient {
     config: WebSearchConfig,
     client: reqwest::Client,
 }
 
 impl WebSearchClient {
-    pub(super) fn new(config: WebSearchConfig) -> Result<Self, AgentError> {
+    /// Builds a client for one run's configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] when the HTTP client cannot be built.
+    pub fn new(config: WebSearchConfig) -> Result<Self, AgentError> {
         let client = reqwest::Client::builder()
             .connect_timeout(SEARCH_TIMEOUT)
             .build()
@@ -77,7 +82,14 @@ impl WebSearchClient {
         Ok(WebSearchClient { config, client })
     }
 
-    pub(super) async fn execute(
+    /// Runs one `search`, `open`, or `find` command and returns the tool
+    /// result object; provider failures are reported inside it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] when the call is aborted or the transport
+    /// fails before a response.
+    pub async fn execute(
         &self,
         params: &Map<String, Value>,
         abort: &dyn AbortSignal,

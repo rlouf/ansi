@@ -1706,7 +1706,7 @@ ansi queue --json
 #[test]
 fn json_mode_emits_structured_events_for_tool_calls() {
     let server = FakeServer::new(vec![
-        tool_call_stream("call_1", "read", json!({"path": "input.txt"})),
+        tool_call_stream("call_1", "bash", json!({"command": "cat input.txt"})),
         tool_call_stream("call_2", "bash", json!({"command": "true"})),
         assistant_stream("Hello."),
     ]);
@@ -1734,9 +1734,11 @@ fn json_mode_emits_structured_events_for_tool_calls() {
         kinds[0].1,
         json!({"kind": "turn_started", "turn": 1, "input": "read input.txt then run true"})
     );
-    assert!(kinds.iter().any(|(kind, event)| {
-        kind == "action_started" && event["action"] == json!({"kind": "read", "path": "input.txt"})
-    }));
+    assert!(
+        kinds
+            .iter()
+            .any(|(kind, event)| kind == "shell_command" && event["command"] == "cat input.txt")
+    );
     assert!(
         kinds
             .iter()
@@ -1756,6 +1758,36 @@ fn json_mode_emits_structured_events_for_tool_calls() {
     assert_eq!(finished["outcome"], "succeeded");
     assert_eq!(finished["steps"], 3);
     server.finish(3);
+}
+
+#[test]
+fn a_model_shell_never_inherits_a_persons_plugin_lease() {
+    let server = FakeServer::new(vec![
+        tool_call_stream(
+            "call_1",
+            "bash",
+            json!({"command": "test \"${ANSI_PLUGIN_SOCKET:-}\" != leaked && test \"${ANSI_PLUGIN_TOKEN:-}\" != leaked"}),
+        ),
+        assistant_stream("Clean."),
+    ]);
+    let workspace = Workspace::new(&server);
+    let output = workspace
+        .command()
+        .env("ANSI_PLUGIN_SOCKET", "leaked")
+        .env("ANSI_PLUGIN_TOKEN", "leaked")
+        .args(["--ephemeral", "--jsonl", "check the environment"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "stderr: {}", stderr_of(&output));
+    let mut outcomes = Vec::new();
+    for line in stdout_of(&output).lines() {
+        let event: Value = serde_json::from_str(line).unwrap();
+        if event["event"]["kind"] == "command_result" {
+            outcomes.push(event["event"]["outcome"].as_str().unwrap().to_owned());
+        }
+    }
+    assert_eq!(outcomes, vec!["succeeded"]);
+    server.finish(2);
 }
 
 #[test]
@@ -1932,7 +1964,7 @@ fn declared_agents_run_with_their_own_instructions() {
     fs::create_dir(workspace.path().join("agents")).unwrap();
     fs::write(
         workspace.path().join("agents/map.md"),
-        "---\nname: Map\ndescription: Maps the workspace.\ntools: [read]\n---\nYou draw maps.\n",
+        "---\nname: Map\ndescription: Maps the workspace.\n---\nYou draw maps.\n",
     )
     .unwrap();
     let output = workspace
@@ -1950,8 +1982,8 @@ fn declared_agents_run_with_their_own_instructions() {
         .iter()
         .filter_map(|tool| tool["function"]["name"].as_str())
         .collect();
-    assert!(tools.contains(&"read"), "{tools:?}");
-    assert!(!tools.contains(&"bash"), "{tools:?}");
+    assert_eq!(tools[0], "bash", "{tools:?}");
+    assert!(!tools.contains(&"read"), "{tools:?}");
 }
 
 #[test]
