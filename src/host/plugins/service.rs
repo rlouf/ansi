@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -200,6 +200,29 @@ impl WebArgs {
     }
 }
 
+/// A lease held for another process: the runtime writes the secret to a
+/// private file and hands the file's path over, since secrets never travel
+/// in protocol messages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedLease {
+    /// The public name the owner releases the lease by.
+    pub id: String,
+    /// The owner-only file holding the socket, the token, and the shim
+    /// directory as JSON.
+    pub path: PathBuf,
+}
+
+struct Owner {
+    id: String,
+    pid: u32,
+    path: PathBuf,
+}
+
+struct Leased {
+    request: LeaseRequest,
+    owner: Option<Owner>,
+}
+
 /// What a shell receives: a token and the environment that carries it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellLease {
@@ -246,7 +269,7 @@ struct Inner {
     config: ServiceConfig,
     root: PathBuf,
     socket_path: PathBuf,
-    leases: Mutex<BTreeMap<String, LeaseRequest>>,
+    leases: Mutex<BTreeMap<String, Leased>>,
     shim_dirs: Mutex<BTreeMap<String, PathBuf>>,
     connections: tokio::sync::Mutex<BTreeMap<String, Arc<Connection>>>,
     catalogues: Mutex<BTreeMap<String, CachedCatalogue>>,
@@ -342,11 +365,59 @@ impl PluginService {
     /// Returns the error when a granted plugin is named `web` while web
     /// access is on, or when the shim directory cannot be laid out.
     pub fn lease(&self, request: LeaseRequest) -> io::Result<ShellLease> {
+        let (lease, _bin_dir) = self.issue(request, None)?;
+        Ok(lease)
+    }
+
+    /// Issues a lease to a shell in another process, which reads the token
+    /// from a file only its user can open. The lease ends when it is
+    /// released by id or when the owning process is gone.
+    ///
+    /// # Errors
+    ///
+    /// As [`PluginService::lease`], and when the lease file cannot be
+    /// written.
+    pub fn lease_owned(&self, request: LeaseRequest, pid: u32) -> io::Result<OwnedLease> {
+        let id = Uuid::new_v4().simple().to_string();
+        let path = self.inner.root.join(format!("lease-{id}.json"));
+        let owner = Owner {
+            id: id.clone(),
+            pid,
+            path: path.clone(),
+        };
+        let (lease, bin_dir) = self.issue(request, Some(owner))?;
+        let contents = json!({
+            "socket": self.inner.socket_path,
+            "token": lease.token,
+            "path": bin_dir,
+        });
+        let written = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                file.write_all(contents.to_string().as_bytes())
+            });
+        if let Err(error) = written {
+            self.release(&lease.token);
+            return Err(error);
+        }
+        Ok(OwnedLease { id, path })
+    }
+
+    fn issue(
+        &self,
+        request: LeaseRequest,
+        owner: Option<Owner>,
+    ) -> io::Result<(ShellLease, PathBuf)> {
         if request.web_search.is_some() && request.grants.contains_key(WEB_PROGRAM) {
             return Err(io::Error::other(
                 "plugin web conflicts with built-in web access",
             ));
         }
+        self.inner.sweep_dead_owners();
         let bin_dir = self
             .inner
             .shim_dir(&request.grants, request.web_search.is_some())?;
@@ -356,7 +427,7 @@ impl PluginService {
             .leases
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        leases.insert(token.clone(), request);
+        leases.insert(token.clone(), Leased { request, owner });
         let mut environment = BTreeMap::new();
         let path = match std::env::var("PATH") {
             Ok(existing) if !existing.is_empty() => format!("{}:{existing}", bin_dir.display()),
@@ -368,7 +439,32 @@ impl PluginService {
             self.inner.socket_path.display().to_string(),
         );
         environment.insert(TOKEN_VARIABLE.to_owned(), token.clone());
-        Ok(ShellLease { token, environment })
+        Ok((ShellLease { token, environment }, bin_dir))
+    }
+
+    /// Ends an owned lease by its public id and removes its file.
+    pub fn release_owned(&self, id: &str) {
+        let mut leases = self
+            .inner
+            .leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut token = None;
+        for (candidate, leased) in leases.iter() {
+            if leased.owner.as_ref().is_some_and(|owner| owner.id == id) {
+                token = Some(candidate.clone());
+                break;
+            }
+        }
+        let Some(token) = token else {
+            return;
+        };
+        if let Some(Leased {
+            owner: Some(owner), ..
+        }) = leases.remove(&token)
+        {
+            let _removed = fs::remove_file(owner.path);
+        }
     }
 
     /// Revokes a lease once its shell has returned.
@@ -378,7 +474,12 @@ impl PluginService {
             .leases
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        leases.remove(token);
+        if let Some(Leased {
+            owner: Some(owner), ..
+        }) = leases.remove(token)
+        {
+            let _removed = fs::remove_file(owner.path);
+        }
     }
 
     /// Answers one request as the listener would, without a socket.
@@ -552,6 +653,31 @@ impl Inner {
         installed_under(&self.config)
     }
 
+    /// Ends the leases of owners that are no longer running, which a shell
+    /// killed without its exit hook leaves behind.
+    fn sweep_dead_owners(&self) {
+        let mut leases = self
+            .leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut dead = Vec::new();
+        for (token, leased) in leases.iter() {
+            if let Some(owner) = &leased.owner
+                && process_is_dead(i32::try_from(owner.pid).unwrap_or(i32::MAX))
+            {
+                dead.push(token.clone());
+            }
+        }
+        for token in dead {
+            if let Some(Leased {
+                owner: Some(owner), ..
+            }) = leases.remove(&token)
+            {
+                let _removed = fs::remove_file(owner.path);
+            }
+        }
+    }
+
     /// Lays out, once per grant set, the directory of symlinks a shell with
     /// those grants sees on its PATH.
     fn shim_dir(&self, grants: &BTreeMap<String, Grants>, web: bool) -> io::Result<PathBuf> {
@@ -586,13 +712,14 @@ impl Inner {
             argv,
             cwd: _cwd,
         } = request;
+        self.sweep_dead_owners();
         let lease = {
             let leases = self
                 .leases
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match leases.get(token) {
-                Some(lease) => lease.clone(),
+                Some(leased) => leased.request.clone(),
                 None => {
                     return failure(&PluginError::new(
                         ErrorCode::PermissionDenied,

@@ -450,6 +450,226 @@ print -r -- "$ANSI_SESSION"
 }
 
 #[test]
+fn shell_plugins_become_programs_at_the_prompt_once_a_runtime_serves() {
+    let server = FakeServer::new(vec![shell_answer_stream("hello")]);
+    let workspace = Workspace::new(&server);
+    let script = r#"
+source <("$ANSI_TEST_BINARY" init zsh)
+command "$ANSI_TEST_BINARY" plugins install linear --no-connect >/dev/null || exit 30
+linear --help >/dev/null 2>&1 && exit 31
+ansi 'say hello' >/dev/null || exit 32
+[[ -n $ANSI_PLUGIN_TOKEN && -n $_ANSI_LEASE ]] || exit 33
+linear --help
+print -r -- "lease=$_ANSI_LEASE"
+ansi stop >/dev/null
+"#;
+    let output = Command::new("zsh")
+        .args(["-fic", script])
+        .current_dir(workspace.path())
+        .env("HOME", workspace.home.path())
+        .env("ZDOTDIR", workspace.home.path())
+        .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
+        .env_remove("ANSI_SESSION")
+        .env_remove("ANSI_SESSION_STORE")
+        .env_remove("ANSI_AGENT_EXECUTION")
+        .env_remove("ANSI_PLUGIN_SOCKET")
+        .env_remove("ANSI_PLUGIN_TOKEN")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "status {:?}, stderr: {}",
+        output.status.code(),
+        stderr_of(&output)
+    );
+    let stdout = stdout_of(&output);
+    assert!(stdout.contains("Usage: linear"), "{stdout}");
+    assert!(stdout.contains("lease="), "{stdout}");
+    server.finish(1);
+}
+
+/// A fake MCP server answering one tool, so a person's plugin call can be
+/// journaled end to end.
+fn fake_mcp_server() -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let handle = thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                return;
+            };
+            let mut bytes = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            let (headers_end, mut length) = loop {
+                let count = stream.read(&mut buffer).unwrap_or(0);
+                if count == 0 {
+                    break (bytes.len(), 0);
+                }
+                bytes.extend_from_slice(&buffer[..count]);
+                if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase();
+                    let length = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    break (end + 4, length);
+                }
+            };
+            while bytes.len() < headers_end + length {
+                let count = stream.read(&mut buffer).unwrap_or(0);
+                if count == 0 {
+                    length = 0;
+                    break;
+                }
+                bytes.extend_from_slice(&buffer[..count]);
+            }
+            let head = String::from_utf8_lossy(&bytes[..headers_end]).to_string();
+            let method = head.split_whitespace().next().unwrap_or("").to_owned();
+            let authorized = head
+                .to_ascii_lowercase()
+                .contains("authorization: bearer at-fresh");
+            let message: Value = serde_json::from_slice(&bytes[headers_end..headers_end + length])
+                .unwrap_or(Value::Null);
+            let id = message["id"].clone();
+            let (status, body) = if !authorized {
+                (401, json!({"error": "invalid_token"}).to_string())
+            } else if method == "GET" {
+                (405, String::new())
+            } else if method == "DELETE" {
+                (200, String::new())
+            } else {
+                match message["method"].as_str().unwrap_or("") {
+                    "initialize" => (
+                        200,
+                        json!({"jsonrpc": "2.0", "id": id, "result": {
+                            "protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "fake", "version": "0"}}})
+                        .to_string(),
+                    ),
+                    "notifications/initialized" => (202, String::new()),
+                    "tools/list" => (
+                        200,
+                        json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [
+                            {"name": "search_threads", "description": "Search", "inputSchema": {"type": "object"}}]}})
+                        .to_string(),
+                    ),
+                    "tools/call" => (
+                        200,
+                        json!({"jsonrpc": "2.0", "id": id, "result": {
+                            "structuredContent": {"threads": [{"id": "18c4", "subject": "Updated pilot scope"}]},
+                            "content": []}})
+                        .to_string(),
+                    ),
+                    _other => (400, String::new()),
+                }
+            };
+            let response = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _written = stream.write_all(response.as_bytes());
+        }
+    });
+    (base, handle)
+}
+
+#[test]
+fn a_persons_plugin_call_at_the_prompt_is_journaled_as_user() {
+    let server = FakeServer::new(vec![shell_answer_stream("hello")]);
+    let workspace = Workspace::new(&server);
+    let (base, _mcp) = fake_mcp_server();
+    let plugins = workspace.home.path().join(".ansi/plugins/mailbox");
+    fs::create_dir_all(&plugins).unwrap();
+    fs::write(
+        plugins.join("plugin.yaml"),
+        format!(
+            "name: mailbox\nversion: 2\ndescription: Search mail.\nserver: {{transport: http, url: {base}/mcp}}\nauth: {{provider: mcp, scopes: [read]}}\ncommands:\n  search:\n    tool: search_threads\n    permission: read\n    args:\n      - {{field: query, positional: true}}\n    output: {{table: [id, subject], rows: threads}}\n"
+        ),
+    )
+    .unwrap();
+    let store =
+        ansi::host::plugins::CredentialStore::new(workspace.home.path().join(".ansi/credentials"));
+    let key = ansi::host::plugins::ProviderKey::of(
+        ansi_plugin::OAuthProvider::Mcp,
+        &format!("{base}/mcp"),
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    store
+        .write(
+            &key,
+            &ansi::host::plugins::StoredCredential {
+                account: "default".to_owned(),
+                provider: ansi_plugin::OAuthProvider::Mcp,
+                server: format!("{base}/mcp"),
+                registration: ansi::host::plugins::Registration {
+                    client_id: "client".to_owned(),
+                    client_secret: None,
+                },
+                credentials: json!({
+                    "client_id": "client",
+                    "token_response": {"access_token": "at-fresh", "token_type": "bearer", "expires_in": 3600},
+                    "granted_scopes": ["read"],
+                    "token_received_at": now,
+                    "issuer": base,
+                }),
+            },
+        )
+        .unwrap();
+    let script = r#"
+source <("$ANSI_TEST_BINARY" init zsh)
+ansi 'say hello' >/dev/null || exit 32
+mailbox search pilot || exit 34
+print -r -- '=== events'
+ansi events || exit 35
+ansi stop >/dev/null
+"#;
+    let output = Command::new("zsh")
+        .args(["-fic", script])
+        .current_dir(workspace.path())
+        .env("HOME", workspace.home.path())
+        .env("ZDOTDIR", workspace.home.path())
+        .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
+        .env_remove("ANSI_SESSION")
+        .env_remove("ANSI_SESSION_STORE")
+        .env_remove("ANSI_AGENT_EXECUTION")
+        .env_remove("ANSI_PLUGIN_SOCKET")
+        .env_remove("ANSI_PLUGIN_TOKEN")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "status {:?}, stderr: {}",
+        output.status.code(),
+        stderr_of(&output)
+    );
+    let stdout = stdout_of(&output);
+    assert!(stdout.contains("Updated pilot scope"), "{stdout}");
+    let (_table, events) = stdout
+        .split_once("=== events\n")
+        .expect("the events follow");
+    let mut facts = Vec::new();
+    for line in events.lines() {
+        let event: Value = serde_json::from_str(line).unwrap();
+        let text = event.to_string();
+        if text.contains("ansi.plugin.call.") {
+            facts.push(text);
+        }
+    }
+    assert!(facts.len() >= 2, "{stdout}");
+    for fact in &facts {
+        assert!(fact.contains("\"user\""), "{fact}");
+        assert!(!fact.contains("at-fresh"), "{fact}");
+    }
+    server.finish(1);
+}
+
+#[test]
 fn shell_records_human_source_without_model_tool_roles() {
     let workspace = Workspace::without_model();
     let script = r#"

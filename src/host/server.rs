@@ -144,6 +144,8 @@ impl ApplicationState {
                     .job_request(request.params)
                     .map_err(|error| application_error("job_request_rejected", error))
             }
+            "ansi.plugin.lease" => self.plugin_lease(request.params),
+            "ansi.plugin.release" => self.plugin_release(request.params),
             "events.publish" => self.publish(request.params),
             "events.list" => self.list_events(request.params),
             "runtime.status" => self.runtime_status(),
@@ -205,6 +207,70 @@ impl ApplicationState {
             .serve_project()
             .map_err(|error| application_error("project_activation_failed", error))?;
         Ok(project)
+    }
+
+    /// Leases every installed plugin to a person's shell in another process.
+    ///
+    /// The reply names the lease and the owner-only file holding its
+    /// secret; `lease_id` is null when nothing is installed.
+    fn plugin_lease(&self, params: Map<String, Value>) -> Result<Value, ErrorObject> {
+        let session = params
+            .get("session")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| invalid_parameter("session"))?;
+        let pid = params
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid > 0)
+            .ok_or_else(|| invalid_parameter("pid"))?;
+        let plugins = self.runtime.plugins();
+        let installed = plugins
+            .installed()
+            .map_err(|error| application_error("plugins_unavailable", error))?;
+        if installed.is_empty() {
+            return Ok(serde_json::json!({"lease_id": null, "path": null}));
+        }
+        let mut grants = std::collections::BTreeMap::new();
+        for plugin in &installed {
+            grants.insert(
+                plugin.manifest.name.as_str().to_owned(),
+                ansi_plugin::Grants::new([
+                    ansi_plugin::Permission::Read,
+                    ansi_plugin::Permission::Write,
+                ]),
+            );
+        }
+        let request = crate::host::plugins::LeaseRequest {
+            session_id: session.to_owned(),
+            source: ansi_plugin::Source::Human,
+            source_label: "user".to_owned(),
+            grants,
+            web_search: None,
+            event_id: None,
+            journal: self.runtime.fact_journal(),
+        };
+        let service = plugins
+            .service()
+            .map_err(|error| application_error("plugins_unavailable", error))?;
+        let lease = service
+            .lease_owned(request, pid)
+            .map_err(|error| application_error("plugins_unavailable", error))?;
+        Ok(serde_json::json!({"lease_id": lease.id, "path": lease.path}))
+    }
+
+    /// Ends a person's lease by the id the lease reply named.
+    fn plugin_release(&self, params: Map<String, Value>) -> Result<Value, ErrorObject> {
+        let lease_id = params
+            .get("lease_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| invalid_parameter("lease_id"))?;
+        if let Some(service) = self.runtime.plugins().started() {
+            service.release_owned(lease_id);
+        }
+        Ok(serde_json::json!({"released": true}))
     }
 
     fn publish(&self, params: Map<String, Value>) -> Result<Value, ErrorObject> {

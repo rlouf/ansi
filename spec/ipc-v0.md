@@ -564,3 +564,19 @@ Enabled built-in web access uses this same exchange: `web search 'query'`
 sends `plugin: "web"` and `argv: ["search", "query"]`. The broker validates
 the lease before parsing arguments or contacting the provider. Help is written
 to stdout; argument errors go to stderr with a nonzero exit code.
+
+### `ansi.plugin.lease` and `ansi.plugin.release`
+
+The host advertises both client-role methods. A person's shell, another
+process, asks for a lease over its session's plugins; the reply names the
+lease and the file holding its secret, since §4.2 keeps secrets out of
+messages.
+
+`ansi.plugin.lease` params: `session` (non-empty string), `pid` (the owning
+shell's process id, positive integer). Result: `lease_id` and `path`, or
+both `null` when no plugin is installed. The file at `path` is readable by
+its user only and holds `socket`, `token`, and `path`, the shim directory
+to put on PATH. The lease grants every installed plugin for reading and
+writing as `Source::Human`; its facts are journaled under `user` in the
+named session. It ends on `ansi.plugin.release` with `lease_id`, or when
+the owning process is no longer running.

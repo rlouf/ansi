@@ -725,6 +725,14 @@ impl Runtime {
         Arc::clone(&self.plugins)
     }
 
+    /// Returns a journal that records a person's plugin facts as runtime
+    /// ingress, the way `events.publish` records `ansi.*` facts.
+    pub(crate) fn fact_journal(&self) -> Arc<dyn crate::host::plugins::PluginJournal> {
+        Arc::new(FactJournal {
+            sender: self.sender.clone(),
+        })
+    }
+
     /// Opens a durable Dispatch actor with the built-in Rust agent executor.
     pub fn start(
         database_path: impl AsRef<Path>,
@@ -4511,6 +4519,28 @@ fn record_shell_command(
     sink.record(&event.id, &draft)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     Ok(())
+}
+
+/// Journals a person's plugin facts as runtime ingress.
+struct FactJournal {
+    sender: mpsc::Sender<RuntimeCommand>,
+}
+
+impl crate::host::plugins::PluginJournal for FactJournal {
+    fn record(&self, _event_id: &str, draft: &DraftEvent) -> Result<(), String> {
+        let (reply, receiver) = mpsc::channel();
+        self.sender
+            .send(RuntimeCommand::Ingest {
+                draft: draft.clone(),
+                reply,
+            })
+            .map_err(|_error| "the runtime actor stopped".to_owned())?;
+        receiver
+            .recv()
+            .map_err(|_error| "the runtime actor stopped".to_owned())?
+            .map(|_result| ())
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// Journals the service's facts through the run's own event sink.

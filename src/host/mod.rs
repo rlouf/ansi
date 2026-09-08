@@ -556,7 +556,12 @@ async fn serve_local_connection(
             config.supported_roles = vec![Role::Client, Role::Source];
             config.config.insert(
                 "client_methods".to_owned(),
-                serde_json::json!(["ansi.runtime.serve", "ansi.jobs"]),
+                serde_json::json!([
+                    "ansi.runtime.serve",
+                    "ansi.jobs",
+                    "ansi.plugin.lease",
+                    "ansi.plugin.release"
+                ]),
             );
             ShutdownDirection::Disabled
         }

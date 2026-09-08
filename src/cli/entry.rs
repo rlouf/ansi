@@ -1122,6 +1122,63 @@ fn run_shell_control(command: &str, arguments: &[std::ffi::OsString]) -> Result<
                 uuid::Uuid::new_v4().simple()
             );
         }
+        ("__shell-lease", [database, workspace, session, pid]) => {
+            let pid: u32 = pid
+                .parse()
+                .map_err(|_error| usage_error("the shell pid must be a number"))?;
+            let paths = crate::host::runtime_services::RuntimePaths::for_database(database)?;
+            if !super::serve::lease_is_held(&paths).map_err(session_backend_error)? {
+                return Ok(3);
+            }
+            let client =
+                crate::host::IpcClient::connect(paths.socket()).map_err(session_backend_error)?;
+            let mut params = serde_json::Map::new();
+            params.insert(
+                "session".to_owned(),
+                serde_json::Value::String((*session).to_owned()),
+            );
+            params.insert("pid".to_owned(), serde_json::Value::from(pid));
+            let reply = client
+                .request("ansi.plugin.lease", params)
+                .map_err(session_backend_error)?;
+            let (Some(lease_id), Some(path)) = (reply["lease_id"].as_str(), reply["path"].as_str())
+            else {
+                return Ok(3);
+            };
+            let file: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)
+                .map_err(|error| session_backend_error(format!("lease file: {error}")))?;
+            let (Some(socket), Some(token), Some(bin)) = (
+                file["socket"].as_str(),
+                file["token"].as_str(),
+                file["path"].as_str(),
+            ) else {
+                return Err(session_backend_error("lease file: missing fields"));
+            };
+            let _workspace = workspace;
+            println!(
+                "typeset -gx ANSI_PLUGIN_SOCKET={} ANSI_PLUGIN_TOKEN={}\ntypeset -g _ANSI_LEASE={} _ANSI_PLUGIN_BIN={}\npath=(\"$_ANSI_PLUGIN_BIN\" $path)",
+                shell_words::quote(socket),
+                shell_words::quote(token),
+                shell_words::quote(lease_id),
+                shell_words::quote(bin),
+            );
+            return Ok(0);
+        }
+        ("__shell-release", [database, lease_id]) => {
+            let paths = crate::host::runtime_services::RuntimePaths::for_database(database)?;
+            if !super::serve::lease_is_held(&paths).unwrap_or(false) {
+                return Ok(0);
+            }
+            if let Ok(client) = crate::host::IpcClient::connect(paths.socket()) {
+                let mut params = serde_json::Map::new();
+                params.insert(
+                    "lease_id".to_owned(),
+                    serde_json::Value::String((*lease_id).to_owned()),
+                );
+                let _released = client.request("ansi.plugin.release", params);
+            }
+            return Ok(0);
+        }
         ("__shell-record", [database, session, id, cwd, started, status, completed]) => {
             let mut command = String::new();
             io::stdin().take(1_048_577).read_to_string(&mut command)?;
@@ -1210,6 +1267,8 @@ typeset -gi _ANSI_CURSOR=0 _ANSI_SEQUENCE=0 _ANSI_ACTIVE=0 _ANSI_WARNED=0 _ANSI_
 typeset -g _ANSI_COMMAND='' _ANSI_CWD='' _ANSI_ID='' _ANSI_COMMAND_SESSION=''
 typeset -g _ANSI_IMPORT_NOTICE="$_ANSI_DATABASE.shell-$_ANSI_BINDING.history"
 typeset -gA _ANSI_IMPORTED=()
+typeset -gi _ANSI_LEASED=0 _ANSI_LEASE_WARNED=0
+typeset -g _ANSI_LEASE='' _ANSI_PLUGIN_BIN=''
 zmodload zsh/datetime
 zmodload -F zsh/files b:zf_rm
 autoload -Uz add-zsh-hook
@@ -1235,7 +1294,32 @@ ansi() {
   fi
   command "$_ANSI_EXE" --shell-session "$_ANSI_SESSION" --shell-workspace "$_ANSI_WORKSPACE" "${ansi_store[@]}" --shell-history-notice "$_ANSI_IMPORT_NOTICE" "${ansi_arguments[@]}" || ansi_status=$?
   [[ -f $_ANSI_IMPORT_NOTICE ]] && _ANSI_IMPORT_NEEDED=1
+  (( ansi_help || ZSH_SUBSHELL || _ANSI_LEASED )) || _ansi_lease
   return $ansi_status
+}
+
+_ansi_lease() {
+  local ansi_lease
+  local -i ansi_status=0
+  ansi_lease=$(command "$_ANSI_EXE" __shell-lease "$_ANSI_DATABASE" "$_ANSI_WORKSPACE" "$_ANSI_SESSION" "$$" 2>/dev/null) || ansi_status=$?
+  if (( ansi_status == 3 )); then
+    return 0
+  elif (( ansi_status )); then
+    (( _ANSI_LEASE_WARNED )) || builtin print -ru2 -- 'ansi: plugins are unavailable in this shell'
+    _ANSI_LEASE_WARNED=1
+    return 1
+  fi
+  eval "$ansi_lease"
+  _ANSI_LEASED=1
+  return 0
+}
+
+_ansi_release() {
+  [[ -n $_ANSI_LEASE ]] || return 0
+  command "$_ANSI_EXE" __shell-release "$_ANSI_DATABASE" "$_ANSI_LEASE" >/dev/null 2>&1
+  path=(${path:#$_ANSI_PLUGIN_BIN})
+  unset ANSI_PLUGIN_SOCKET ANSI_PLUGIN_TOKEN
+  _ANSI_LEASE='' _ANSI_PLUGIN_BIN='' _ANSI_LEASED=0
 }
 
 _ansi_new_session() {
@@ -1246,6 +1330,7 @@ _ansi_new_session() {
   if (( _ANSI_IMPORT_NEEDED )) || [[ -f $_ANSI_IMPORT_NOTICE ]]; then
     _ansi_import_history || return $?
   fi
+  _ansi_release
   local ansi_binding
   ansi_binding=$(command "$_ANSI_EXE" __shell-new --shell-session "$_ANSI_SESSION" --shell-workspace "$_ANSI_WORKSPACE" --session-store "$_ANSI_DATABASE" "$@") || return $?
   eval "$ansi_binding"
@@ -1323,7 +1408,9 @@ _ansi_precmd() {
 }
 
 _ansi_exit() {
-  (( ZSH_SUBSHELL )) || builtin zf_rm -f -- "$_ANSI_IMPORT_NOTICE"
+  (( ZSH_SUBSHELL )) && return 0
+  _ansi_release
+  builtin zf_rm -f -- "$_ANSI_IMPORT_NOTICE"
 }
 
 add-zsh-hook preexec _ansi_preexec

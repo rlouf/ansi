@@ -1009,3 +1009,49 @@ fn starting_sweeps_the_roots_of_dead_processes_and_keeps_the_rest() {
     drop(service);
     assert_eq!(service_roots(&runtime_dir).len(), 2);
 }
+
+#[test]
+fn an_owned_lease_ends_with_its_process_or_by_its_id() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fixture = Fixture::new();
+    let service = fixture.service();
+    let dead_pid = u32::try_from(i32::MAX - 1).unwrap();
+    let dead = service
+        .lease_owned(fixture.request(Source::Human, &read_only()), dead_pid)
+        .unwrap();
+    assert!(dead.path.exists());
+    assert_eq!(
+        fs::metadata(&dead.path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let file: Value = serde_json::from_slice(&fs::read(&dead.path).unwrap()).unwrap();
+    let token = file["token"].as_str().unwrap().to_owned();
+    assert_eq!(
+        file["socket"].as_str().unwrap(),
+        service.socket_path().to_str().unwrap()
+    );
+    assert!(
+        PathBuf::from(file["path"].as_str().unwrap())
+            .join("gmail")
+            .exists()
+    );
+
+    let live = service
+        .lease_owned(
+            fixture.request(Source::Human, &read_only()),
+            std::process::id(),
+        )
+        .unwrap();
+    assert!(!dead.path.exists(), "a dead owner's lease is swept");
+    assert!(live.path.exists());
+    let reply = service.invoke(&InvokeRequest {
+        token,
+        plugin: "gmail".to_owned(),
+        argv: vec!["--help".to_owned()],
+        cwd: fixture.workspace.display().to_string(),
+    });
+    assert_eq!(reply.exit_code, ErrorCode::PermissionDenied.exit_code());
+
+    service.release_owned(&live.id);
+    assert!(!live.path.exists());
+}
