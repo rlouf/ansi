@@ -9,6 +9,16 @@ Start from `91b40e4`, with 570 passing tests and per-turn invocation context.
 For each slice, write the behavior tests first, implement, update documentation,
 and pass the relevant checks before continuing.
 
+## Terminal frontend refinements
+
+- [x] Keep the final visible completed activity tail above shell/job answers,
+  preserve its compaction boundary, and remove unfinished activity. Keep
+  intermediate messages omitted and redirected stdout byte-exact.
+- [ ] Separate color from redraw, respect terminal capabilities, and invalidate
+  stale screen positions after resize or background/foreground transitions.
+- [ ] Add native zsh job completion and unambiguous short job IDs without
+  starting a runtime during completion or changing native history/widgets.
+
 ## 1. Prove native background execution before building the job layer
 
 Native process tests cover Bash and zsh SIGTTIN stops, foreground/background

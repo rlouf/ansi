@@ -126,6 +126,15 @@ impl<W: Write> HumanTurnPresenter<W> {
         self
     }
 
+    /// Keeps the visible completed tail when a shell caller reaches its final answer.
+    pub(crate) fn retain_completed_activity(&mut self) -> io::Result<()> {
+        let Some(digest) = &mut self.digest else {
+            return self.renderer.flush();
+        };
+        let lines = digest.activities.take_completed_rows();
+        self.renderer.retain_activity_stack(&lines)
+    }
+
     /// Aligns terminal answers with tool results while preserving stdout for pipelines.
     pub(crate) fn render_shell_answer(&mut self, text: &str) -> io::Result<()> {
         if let Some(digest) = &mut self.digest {
@@ -651,6 +660,15 @@ impl ActivityStack {
         if let Some(active) = &self.active {
             lines.push(active.rendered());
         }
+        lines
+    }
+
+    fn take_completed_rows(&mut self) -> Vec<String> {
+        let mut lines = self.rendered();
+        if self.active.is_some() {
+            lines.pop();
+        }
+        self.clear();
         lines
     }
 }

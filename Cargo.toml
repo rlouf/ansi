@@ -60,6 +60,7 @@ yaml_serde.workspace = true
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+vt100 = "0.16.2"
 
 [features]
 default = ["terminal"]

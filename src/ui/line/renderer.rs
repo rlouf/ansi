@@ -188,6 +188,16 @@ impl<W: Write> ReplRenderer<W> {
         self.render_transient_stack_with_kind(lines, ActivityKind::Running)
     }
 
+    pub(crate) fn retain_activity_stack(&mut self, lines: &[String]) -> io::Result<()> {
+        self.render_transient_stack(lines)?;
+        if self.transient_rows != 0 {
+            self.writer.write_all(b"\n")?;
+            self.transient_rows = 0;
+            self.output_kind = Some(OutputKind::Action);
+        }
+        self.writer.flush()
+    }
+
     /// Aligns a shell answer with tool results without changing ordinary REPL text.
     pub(crate) fn render_shell_answer(&mut self, text: &str) -> io::Result<()> {
         let replaces_activity = self.transient_rows != 0;

@@ -187,7 +187,10 @@ Shell prompts use the REPL's compact activity display, with completed commands
 stacked above the current thinking or running line. Tools and activity stay on
 stderr, leaving redirected stdout for the final answer.
 In terminals, failures stay in that stack as `✗ failed · $ command`.
-Detailed turn inspection retains the captured output.
+When the turn ends, its visible completed rows and collapsed-history count stay
+above the final answer; the active thinking or running row disappears. Attached
+jobs use the same presentation. The stack remains bounded to five rows while
+working, and detailed turn inspection retains the full captured output.
 
 A normally completed turn returns 0. Runtime failure, incomplete model transport,
 an exhausted step budget, or oversized output returns 1; Ctrl-C returns 130.
