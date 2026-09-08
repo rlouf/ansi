@@ -286,23 +286,18 @@ jobs can start after recovery; recorded subtree cancellation is completed first.
 Stopping the runtime drains active work, but does not discard unrelated queued
 requests. No disconnect implicitly merges or deletes a worktree.
 
-The default tree limits are depth 4, 16 outstanding turns, 2 executing workers,
-and a shared token-accounting allowance of 1,000,000. An authored root agent
-can set `jobs` in its frontmatter:
+The default tree limits are depth 4, 16 outstanding turns, and 2 executing
+workers. An authored root agent can set `jobs` in its frontmatter:
 
 ```yaml
 jobs:
   max_depth: 4
   max_outstanding: 16
   max_executing: 2
-  token_budget: 1000000
 ```
 
 The first use pins these positive limits for the root session; descendants
-share them. Model calls reserve serialized input bytes plus output allowance
-and overhead before sending, then reconcile reported usage. Missing usage and
-interrupted calls keep their reservation, including after restart. This bounds
-local accounting, not exact provider billing or tokenizer behavior.
+share them. There is no shared token budget.
 
 V2 adds bare prompts, rewriting, and cyan tint; v1 does not customize ZLE. V3
 owns spawn-environment controls, redaction before persistence, and forgetting.

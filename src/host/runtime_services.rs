@@ -43,7 +43,7 @@ const RUNTIME_LOG_NAME: &str = "runtime.log";
 const ACTIVE_PROJECT_NAME: &str = "active-project.json";
 const DISPATCH_DATABASE_NAME: &str = "ansi.sqlite";
 
-/// Keeps every descendant within the allowance selected by the human's root agent.
+/// Bounds delegation depth and concurrency for the root agent and its descendants.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct JobLimits {
@@ -53,8 +53,6 @@ pub struct JobLimits {
     pub max_outstanding: usize,
     /// Reserves independent capacity for unrelated conversations.
     pub max_executing: usize,
-    /// Caps the tree's durable token accounting allowance.
-    pub token_budget: u64,
 }
 
 impl Default for JobLimits {
@@ -63,7 +61,6 @@ impl Default for JobLimits {
             max_depth: 4,
             max_outstanding: 16,
             max_executing: 2,
-            token_budget: 1_000_000,
         }
     }
 }
@@ -76,11 +73,7 @@ impl JobLimits {
             }
             None => Self::default(),
         };
-        if limits.max_depth == 0
-            || limits.max_outstanding == 0
-            || limits.max_executing == 0
-            || limits.token_budget == 0
-        {
+        if limits.max_depth == 0 || limits.max_outstanding == 0 || limits.max_executing == 0 {
             return Err("job limits must be positive".to_owned());
         }
         Ok(limits)
@@ -237,8 +230,6 @@ pub(crate) fn job_status(dispatch: &Dispatch, job: &JobContext) -> Result<Value,
     {
         result["status"] = Value::String("waiting".to_owned());
     }
-    result["budget"] = serde_json::json!({"limit": job.limits.token_budget,
-        "charged": super::runtime::job_budget_spent(dispatch, &job.root_session).ok()});
     result["trace"] = Value::String(format!("ansi sessions show {} --json", job.id));
     for event in projection.session_events(&job.id)? {
         if event.event_type == "ansi.job.result"

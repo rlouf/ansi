@@ -2788,79 +2788,6 @@ fn resume_job_run(
     Ok(true)
 }
 
-pub(crate) fn job_budget_spent(dispatch: &Dispatch, root: &str) -> Result<u64, RuntimeError> {
-    let mut charges = BTreeMap::new();
-    for event in dispatch
-        .list_events(&EventFilter {
-            session_id: Some(root.to_owned()),
-            ..EventFilter::default()
-        })
-        .map_err(|error| RuntimeError::new(error.to_string()))?
-    {
-        if event.event_type != "ansi.job.budget_reserved"
-            && event.event_type != "ansi.job.budget_reconciled"
-        {
-            continue;
-        }
-        let Some(id) = event.payload.get("reservation").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(amount) = event.payload.get("amount").and_then(Value::as_u64) else {
-            continue;
-        };
-        charges.insert(id.to_owned(), amount);
-    }
-    let mut total = 0_u64;
-    for charge in charges.values() {
-        total = total.saturating_add(*charge);
-    }
-    Ok(total)
-}
-
-fn reserve_job_budget(
-    dispatch: &mut Dispatch,
-    root: &str,
-    run: &str,
-    id: &str,
-    amount: u64,
-    limit: u64,
-) -> Result<(), RuntimeError> {
-    let spent = job_budget_spent(dispatch, root)?;
-    if amount > limit.saturating_sub(spent) || spent >= limit {
-        return Err(RuntimeError::new(format!(
-            "the job tree token allowance is exhausted ({spent}/{limit}; next reservation {amount})"
-        )));
-    }
-    append_job_fact(
-        dispatch,
-        "budget_reserved",
-        root,
-        root,
-        serde_json::json!({"run": run, "reservation": id, "amount": amount}),
-        Some(format!("job-budget:{id}")),
-    )
-}
-
-fn reconcile_job_budget(
-    dispatch: &mut Dispatch,
-    root: &str,
-    run: &str,
-    id: &str,
-    usage: Option<u64>,
-) -> Result<(), RuntimeError> {
-    let Some(amount) = usage.filter(|usage| *usage > 0) else {
-        return Ok(());
-    };
-    append_job_fact(
-        dispatch,
-        "budget_reconciled",
-        root,
-        root,
-        serde_json::json!({"run": run, "reservation": id, "amount": amount}),
-        Some(format!("job-budget-usage:{id}")),
-    )
-}
-
 fn job_was_cancelled(dispatch: &Dispatch, session: &str) -> Result<bool, RuntimeError> {
     Ok(!dispatch
         .list_events(&EventFilter {
@@ -3155,27 +3082,6 @@ fn job_request(
         "_resume" => {
             let run = job_field(&params, "run")?;
             Ok(Value::Bool(resume_job_run(dispatch, state, run)?))
-        }
-        "_reserve" | "_reconcile" => {
-            let run = job_field(&params, "run")?;
-            let (root, limits) = active_job_limits(dispatch, state, run)?;
-            let id = job_field(&params, "reservation")?;
-            if action == "_reserve" {
-                let amount = params
-                    .get("amount")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| RuntimeError::new("a reservation requires an amount"))?;
-                reserve_job_budget(dispatch, &root, run, id, amount, limits.token_budget)?;
-            } else {
-                reconcile_job_budget(
-                    dispatch,
-                    &root,
-                    run,
-                    id,
-                    params.get("usage").and_then(Value::as_u64),
-                )?;
-            }
-            Ok(Value::Null)
         }
         "wait_on" | "wait_off" => {
             let lease = lease.ok_or_else(|| RuntimeError::new("an executor lease is required"))?;
@@ -4375,38 +4281,7 @@ impl ansi_agent::ModelGateway for RuntimeModelGateway {
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
             }
-            let reservation = Uuid::new_v4().to_string();
-            if let Some(sink) = &self.sink {
-                let amount = serde_json::to_vec(input)
-                    .map_err(|error| ansi_agent::AgentError::model(error.to_string()))?
-                    .len() as u64;
-                sink.job_request(serde_json::json!({"action": "_reserve", "run": self.run,
-                    "reservation": reservation, "amount": amount.saturating_add(input.max_tokens).saturating_add(4_096)}))
-                    .map_err(|error| ansi_agent::AgentError::model(error.to_string()))?;
-            }
-            let output = self.gateway.generate(input, request, observer, abort).await;
-            if let Some(sink) = &self.sink
-                && let Ok(output) = &output
-            {
-                let usage = output.telemetry.get("usage").unwrap_or(&Value::Null);
-                let total = usage
-                    .get("total_tokens")
-                    .and_then(Value::as_u64)
-                    .or_else(|| {
-                        let input = usage
-                            .get("prompt_tokens")
-                            .or_else(|| usage.get("input_tokens"))?
-                            .as_u64()?;
-                        let output = usage
-                            .get("completion_tokens")
-                            .or_else(|| usage.get("output_tokens"))?
-                            .as_u64()?;
-                        Some(input.saturating_add(output))
-                    });
-                sink.job_request(serde_json::json!({"action": "_reconcile", "run": self.run, "reservation": reservation, "usage": total}))
-                    .map_err(|error| ansi_agent::AgentError::model(error.to_string()))?;
-            }
-            output
+            self.gateway.generate(input, request, observer, abort).await
         })
     }
 }
@@ -4832,24 +4707,6 @@ mod tests {
     }
 
     #[test]
-    fn budget_reservations_survive_restart_and_missing_usage_is_not_free() {
-        let temporary = TempDir::new().unwrap();
-        let path = temporary.path().join("budget.sqlite");
-        let mut dispatch = Dispatch::open(&path).unwrap();
-        reserve_job_budget(&mut dispatch, "root", "run", "first", 60, 100).unwrap();
-        drop(dispatch);
-        let mut dispatch = Dispatch::open(&path).unwrap();
-        assert_eq!(job_budget_spent(&dispatch, "root").unwrap(), 60);
-        assert!(reserve_job_budget(&mut dispatch, "root", "run", "second", 60, 100).is_err());
-        reconcile_job_budget(&mut dispatch, "root", "run", "first", Some(20)).unwrap();
-        assert_eq!(job_budget_spent(&dispatch, "root").unwrap(), 20);
-        reserve_job_budget(&mut dispatch, "root", "run", "second", 60, 100).unwrap();
-        reconcile_job_budget(&mut dispatch, "root", "run", "second", None).unwrap();
-        assert_eq!(job_budget_spent(&dispatch, "root").unwrap(), 80);
-        assert!(reserve_job_budget(&mut dispatch, "root", "run", "third", 21, 100).is_err());
-    }
-
-    #[test]
     fn admission_observes_durable_cancellation_before_the_worker_receives_its_signal() {
         let temporary = TempDir::new().unwrap();
         let (opened, received) = mpsc::channel();
@@ -5003,7 +4860,7 @@ mod tests {
     fn admission_refuses_depth_and_outstanding_limits_before_creating_worktrees() {
         let (_temporary, runtime, request) = job_runtime();
         runtime.mutate(|dispatch| append_job_fact(dispatch, "limits", "parent", "parent",
-            serde_json::json!({"limits": {"max_depth": 1, "max_outstanding": 1, "max_executing": 1, "token_budget": 100_000}}),
+            serde_json::json!({"limits": {"max_depth": 1, "max_outstanding": 1, "max_executing": 1}}),
             Some("job-limits:parent".to_owned()))).unwrap().unwrap();
         let first = runtime
             .job_request(request.as_object().unwrap().clone())

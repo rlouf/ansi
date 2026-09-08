@@ -2290,11 +2290,15 @@ fn stopped_or_lost_clients_leave_jobs_running_and_another_client_can_attach() {
 
 #[test]
 #[cfg(unix)]
-fn a_tree_budget_refuses_a_model_request_before_contacting_the_provider() {
-    let server = FakeServer::new(Vec::new());
+fn model_requests_do_not_reserve_a_tree_token_budget() {
+    let server = FakeServer::new(vec![assistant_stream("Completed.")]);
     let workspace = Workspace::new(&server);
     fs::create_dir(workspace.path().join("agents")).unwrap();
-    fs::write(workspace.path().join("agents/limited.md"), "---\nname: Limited\ndescription: Exercises admission accounting.\njobs:\n  token_budget: 1\n---\nWork.\n").unwrap();
+    fs::write(
+        workspace.path().join("agents/limited.md"),
+        "---\nname: Limited\ndescription: Exercises model admission.\n---\nWork.\n",
+    )
+    .unwrap();
     let output = Command::new("zsh")
         .args([
             "-fic",
@@ -2310,13 +2314,18 @@ fn a_tree_budget_refuses_a_model_request_before_contacting_the_provider() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
-    assert!(
-        stderr_of(&output).contains("token allowance is exhausted"),
-        "{}",
-        stderr_of(&output)
-    );
-    server.finish(0);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(stdout_of(&output), "Completed.");
+    for event_type in ["ansi.job.budget_reserved", "ansi.job.budget_reconciled"] {
+        let events = workspace
+            .command()
+            .args(["events", "--type", event_type])
+            .output()
+            .unwrap();
+        assert!(events.status.success(), "{}", stderr_of(&events));
+        assert!(stdout_of(&events).trim().is_empty());
+    }
+    server.finish(1);
 }
 
 #[test]
@@ -2459,7 +2468,7 @@ fn synchronous_descendants_yield_one_execution_slot_and_shared_authored_locks() 
     ]);
     let workspace = Workspace::new(&server);
     fs::create_dir(workspace.path().join("agents")).unwrap();
-    fs::write(workspace.path().join("agents/limited.md"), "---\nname: Limited\ndescription: Exercises shared limits.\nlocks: [shared-resource]\njobs:\n  max_depth: 2\n  max_executing: 1\n  max_outstanding: 2\n  token_budget: 1000000\n---\nUse child agents.\n").unwrap();
+    fs::write(workspace.path().join("agents/limited.md"), "---\nname: Limited\ndescription: Exercises shared limits.\nlocks: [shared-resource]\njobs:\n  max_depth: 2\n  max_executing: 1\n  max_outstanding: 2\n---\nUse child agents.\n").unwrap();
     workspace.init_git();
     let output = Command::new("zsh")
         .args([

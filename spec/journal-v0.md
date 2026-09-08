@@ -280,7 +280,7 @@ in the requested message; full history is referenced rather than copied.
 | `question`, `input_claimed`, `answer`, `question_closed` | durable question identity, asking/answering actor, exclusive input owner, answer or closure |
 | `blocked`, `interrupted` | needs-input filter failure, or unknown effects after runtime loss |
 | `cancelled`, `run_cancelled` | explicit subtree or run cancellation intent, expanded during recovery |
-| `limits`, `budget_reserved`, `budget_reconciled` | pinned root allowance and retry-stable per-call accounting charges |
+| `limits` | pinned root delegation depth and concurrency limits |
 | `result` | terminal child turn's queue/run, status, bounded summary, branch/worktree/input snapshot, changes, and trace reference |
 | `joined` | one compact result on the parent, keyed by child queue identity; source-labelled evidence at a coherent prompt boundary |
 | `history_notice` | registered human shell's conditional import notice path |
