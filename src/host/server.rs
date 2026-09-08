@@ -36,6 +36,7 @@ pub struct ApplicationState {
     workspace: PathBuf,
     active_project: PathBuf,
     revision: Mutex<ProjectRevision>,
+    revisions: super::ProjectRevisionStore,
     runtime: Runtime,
 }
 
@@ -48,17 +49,48 @@ impl ApplicationState {
     /// Returns [`RuntimeError`] when the workspace has no loadable agents or
     /// the runtime cannot start.
     pub fn start(workspace: &Path, paths: &RuntimePaths) -> Result<Self, RuntimeError> {
+        Self::start_with_runtime(workspace, paths, |database, revision| {
+            Runtime::start(database, revision)
+        })
+    }
+
+    /// Hosts explicit session work without activating unrelated schedules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the workspace or runtime cannot be opened.
+    pub(crate) fn start_sessions(
+        workspace: &Path,
+        paths: &RuntimePaths,
+    ) -> Result<Self, RuntimeError> {
+        Self::start_with_runtime(workspace, paths, |database, revision| {
+            Runtime::start_interactive(database, revision)
+        })
+    }
+
+    fn start_with_runtime(
+        workspace: &Path,
+        paths: &RuntimePaths,
+        start: fn(&Path, ProjectRevision) -> Result<Runtime, RuntimeError>,
+    ) -> Result<Self, RuntimeError> {
         let workspace = std::fs::canonicalize(workspace)
             .map_err(|error| RuntimeError::new(format!("cannot resolve workspace: {error}")))?;
         let revision = served_revision(&workspace)?;
         revision
             .write(paths.active_project())
             .map_err(|error| RuntimeError::new(error.to_string()))?;
-        let runtime = Runtime::start(paths.dispatch(), revision.clone())?;
+        let runtime = start(paths.dispatch(), revision.clone())?;
         Ok(Self {
             workspace,
             active_project: paths.active_project().to_path_buf(),
             revision: Mutex::new(revision),
+            revisions: super::ProjectRevisionStore::new(
+                paths
+                    .dispatch()
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("revisions"),
+            ),
             runtime,
         })
     }
@@ -95,6 +127,23 @@ impl ApplicationState {
         match request.method.as_str() {
             "agents.list" => self.without_parameters(&request, Self::active_project),
             "project.reload" => self.without_parameters(&request, Self::reload),
+            "ansi.runtime.serve" => self.without_parameters(&request, Self::serve_project),
+            "ansi.jobs" => {
+                if request
+                    .params
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .is_some_and(|action| action.starts_with('_'))
+                {
+                    return Err(application_error(
+                        "job_request_rejected",
+                        "this operation belongs to the runtime executor",
+                    ));
+                }
+                self.runtime
+                    .job_request(request.params)
+                    .map_err(|error| application_error("job_request_rejected", error))
+            }
             "events.publish" => self.publish(request.params),
             "events.list" => self.list_events(request.params),
             "runtime.status" => self.runtime_status(),
@@ -148,6 +197,14 @@ impl ApplicationState {
         *revision = replacement;
         serde_json::to_value(revision.status())
             .map_err(|error| application_error("project_status_encoding_failed", error))
+    }
+
+    fn serve_project(&self) -> Result<Value, ErrorObject> {
+        let project = self.reload()?;
+        self.runtime
+            .serve_project()
+            .map_err(|error| application_error("project_activation_failed", error))?;
+        Ok(project)
     }
 
     fn publish(&self, params: Map<String, Value>) -> Result<Value, ErrorObject> {
@@ -221,9 +278,7 @@ impl ApplicationState {
             optional_string(&params, "agent")?.unwrap_or_else(|| INTERACTIVE_AGENT.to_owned());
         let session = optional_string(&params, "session_id")?
             .unwrap_or_else(|| format!("session-{}", uuid::Uuid::new_v4()));
-        let revision = self
-            .revision()
-            .map_err(|error| application_error("project_state_poisoned", error))?;
+        let revision = self.request_revision(&params)?;
         if revision.agent(&agent).is_none() {
             return Err(application_error(
                 "agent_unknown",
@@ -263,9 +318,13 @@ impl ApplicationState {
             ));
         };
         let agent = first.target_agent().to_owned();
-        let revision = self
-            .revision()
-            .map_err(|error| application_error("project_state_poisoned", error))?;
+        let revision = self.request_revision(&params)?;
+        if revision.agent(&agent).is_none() {
+            return Err(application_error(
+                "agent_unknown",
+                format!("agent {agent:?} is not in the requested revision"),
+            ));
+        }
         self.submit(
             message,
             agent,
@@ -274,6 +333,26 @@ impl ApplicationState {
             optional_string(&params, "idempotency_key")?,
             params.get("context").cloned(),
         )
+    }
+
+    fn request_revision(
+        &self,
+        params: &Map<String, Value>,
+    ) -> Result<ProjectRevision, ErrorObject> {
+        let Some(identity) = optional_string(params, "revision_id")? else {
+            return self
+                .revision()
+                .map_err(|error| application_error("project_state_poisoned", error));
+        };
+        self.revisions
+            .load(&identity)
+            .map_err(|error| application_error("project_revision_unavailable", error))?
+            .ok_or_else(|| {
+                application_error(
+                    "project_revision_unknown",
+                    "the requested revision has not been retained",
+                )
+            })
     }
 
     fn submit(
@@ -289,10 +368,28 @@ impl ApplicationState {
             SessionId::from_str(&session).map_err(|_error| invalid_parameter("session_id"))?;
         let run_id = RunId::from_str(&format!("run-{}", uuid::Uuid::new_v4()))
             .map_err(|error| application_error("run_identity", error))?;
+        let revision = self
+            .revisions
+            .load(&revision_id)
+            .map_err(|error| application_error("project_revision_unavailable", error))?
+            .ok_or_else(|| {
+                application_error("project_revision_unknown", "the revision was not retained")
+            })?;
+        let locks = revision
+            .agent(&agent)
+            .map(|agent| agent.locks.clone())
+            .unwrap_or_default();
         let mut request =
-            SessionMessageRequest::new(message, agent, session_id, revision_id, run_id);
-        super::InvocationContext::from_value(context.as_ref())
+            SessionMessageRequest::new(message, agent, session_id, revision_id, run_id)
+                .with_lock_keys(locks);
+        let invocation = super::InvocationContext::from_value(context.as_ref())
             .map_err(|error| application_error("invalid_invocation_context", error))?;
+        if let Some(super::InvocationContext::Job { .. }) = invocation {
+            return Err(application_error(
+                "invalid_invocation_context",
+                "jobs require validated admission",
+            ));
+        }
         if let Some(Value::Object(context)) = context {
             request = request.with_context(context);
         }

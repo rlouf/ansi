@@ -138,7 +138,7 @@ impl Dispatch {
                 status: QueueItemStatus::Available,
                 session_id: Some(&request.session_id),
                 project_revision: Some(&request.project_revision),
-                lock_keys: &[],
+                lock_keys: &request.lock_keys,
             },
         );
         let available = append_runtime_event(&transaction, available)?;
@@ -160,6 +160,12 @@ impl Dispatch {
 }
 
 fn validate_session_message_request(request: &SessionMessageRequest) -> Result<(), DispatchError> {
+    let mut locks = std::collections::BTreeSet::new();
+    for key in &request.lock_keys {
+        if key.is_empty() || !locks.insert(key) {
+            return Err(DispatchError::InvalidCoordinationInput { field: "lock_keys" });
+        }
+    }
     for (field, value) in [
         ("message", request.message.as_str()),
         ("agent_id", request.agent_id.as_str()),
@@ -185,6 +191,19 @@ fn session_message_requested_event(
     payload.insert("message".to_owned(), Value::String(request.message.clone()));
     if let Some(context) = &request.context {
         payload.insert("context".to_owned(), Value::Object(context.clone()));
+    }
+    if !request.lock_keys.is_empty() {
+        payload.insert(
+            "lock_keys".to_owned(),
+            Value::Array(
+                request
+                    .lock_keys
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            ),
+        );
     }
     payload.insert(
         "agent_id".to_owned(),

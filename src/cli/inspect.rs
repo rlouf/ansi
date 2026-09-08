@@ -179,8 +179,13 @@ pub(super) fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8,
             Ok(0)
         }
         SessionsCommand::Show(show) => {
-            let sessions = workspace_sessions(&projection, &revisions, &workspace)?;
-            let session = resolve_session(&sessions, &show.session)?;
+            let exact = projection.first_turns().map_err(session_backend_error)?;
+            let session = if exact.contains_key(&show.session) {
+                show.session.clone()
+            } else {
+                let sessions = workspace_sessions(&projection, &revisions, &workspace)?;
+                resolve_session(&sessions, &show.session)?
+            };
             let inspection = show_inspection(&projection, &session, &show)?;
             if show.json {
                 let view = json!({"session": session, "view": inspection});

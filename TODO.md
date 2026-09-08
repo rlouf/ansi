@@ -1,394 +1,201 @@
-# V0 implementation checklist
+# V1 implementation checklist
 
-The agreed design is in [notes.md](notes.md). This checklist covers v0 only:
-an opt-in zsh integration, a continuing foreground agent conversation, explicit
-`ansi 'prompt'` calls, Bash as the only action tool, pipes, shared native shell
-history, and YOLO execution.
+Design: [notes.md](notes.md).
 
-Implementation authorized by Remi. Commit each logical change. Complete the
-tests for each slice first, implement it, update its documentation, and pass
-the relevant tests and pre-commit before moving to the next slice. Check off
-behavior only when it is implemented and verified.
+The milestone is **`&` → `Stopped (tty input)` → `fg` → `Done` → `history`**.
+`ansi 'task' &` must work for both humans and models, without requiring a
+separate background flag. YOLO skips command approval, not clarification.
+Start from `91b40e4`, with 570 passing tests and per-turn invocation context.
+For each slice, write the behavior tests first, implement, update documentation,
+and pass the relevant checks before continuing.
 
-## 1. Establish the implementation boundaries and test fixtures
+## 1. Prove native background execution before building the job layer
 
-- [x] Read the applicable Rust skills before source changes and use the
-  repository's existing module boundaries, types, and test patterns.
-- [x] Run the existing workspace tests once and record any baseline failures.
-  Baseline: one interactive-host skill fixture counted personal skill diagnostics;
-  its assertion now scopes the expected diagnostic to its temporary workspace.
-- [x] Map the smallest interfaces for shell binding, invocation context,
-  submitted/completed command records, and history cursors.
-  Reuse the existing CLI, host backend, journal, executor, and renderer.
-- [x] Define a shared CAS command-record contract for human and agent execution
-  using the existing object store and journal. Human capture writes one completed
-  record with start/end metadata; agent lifecycle records remain separate and
-  immutable, linked by execution ID and referenced by journal events.
-- [x] Distinguish continuing session identity from each request's job/turn
-  identity using the existing run lifecycle. Do not introduce the v1 job table
-  or child-session machinery to represent foreground work.
-- [x] Define the public CLI grammar for `ansi init zsh`, explicit binding to
-  an existing session, `ansi 'prompt'`, and history inspection.
-  Preserve quoted arguments and the literal-prompt `--` escape.
-- [x] Define client statuses for completion, usage/runtime failure,
-  interruption, unsupported requests, and broken pipes. Do not use the last
-  captured Bash command's status as the agent client's status.
-- [x] Use the existing runtime completion record for the final answer and
-  client status. Accept plain text, JSON literals, and empty answers without a
-  model-authored envelope. Zero reports turn completion; objective fulfillment
-  and verification declarations are deferred beyond v0.
-- [x] Define bounded stdin, observation-context, and output-retention policies.
-  Oversized explicit input must produce a clear error rather than silent loss.
-- [x] Extend existing fake-model/streaming fixtures so behavior tests require
-  no live provider, user credentials, or network service.
-- [x] Isolate shell tests with temporary HOME, ZDOTDIR, history, state, and
-  session storage. Use a controlling PTY where a test needs actual terminal
-  behavior; clean up every owned process and file without touching dotfiles.
-- [x] Assign independent work to agents only after shared interfaces are
-  settled, with disjoint edit ownership and one integration pass.
+Native process tests cover Bash and zsh SIGTTIN stops, foreground/background
+resumption, exact exit status, model source completion, and explicit pipeline
+and file destinations. The private executor terminal is connected to durable
+admission; it never wraps the human's terminal.
 
-## 2. Bind the existing shell to a continuing session
+- [x] Add real process/PTY fixtures for human `ansi 'task' &`, `jobs`, `fg`,
+  `bg`, and `wait`. Assert actual process state and exit status, not printed
+  imitations of shell notifications.
+- [x] Prove a model's `Bash("ansi 'task' &")` returns while the child is still
+  running, without losing admission or keeping the capture pipe open forever.
+- [x] Prove synchronous `Bash("ansi 'task'")` waits and returns the child's
+  answer/status, and `ansi 'task' & p=$!; wait "$p"` waits for completion in
+  the same shell. Admission must not masquerade as successful completion.
+- [x] Preserve stdin pipelines, explicit output files, background pipelines
+  and compound commands, quoting, ordinary shell jobs, and error statuses.
+  Distinguish tool capture channels from user-selected output destinations.
+- [x] Settle executor process-group and output ownership with these tests.
+  Keep native `&`; any necessary source processing must use a shell parser,
+  not regexes or a table of commands that invoke other commands.
 
-- [x] Add behavior tests for fresh initialization, explicit existing-session
-  binding, idempotent re-sourcing, and two foreground prompts sharing context.
-- [x] Verify those prompts have distinct job/turn identities in the same
-  session. Completion, failure, blocking, and cancellation end the invocation
-  while leaving the conversation available for another request.
-- [x] Implement `source <(ansi init zsh)` in the current shell, with additive
-  hooks and a small invocation function. Initialization must not open a new
-  shell, start a REPL, or run a model turn.
-- [x] Keep binding and import state owned by the interactive shell. A new
-  nested interactive shell binds fresh despite inherited `ANSI_SESSION`,
-  unless the user explicitly selects an existing session.
-- [x] Separately preserve invocation lineage through `ANSI_SESSION`.
-  `env -u ANSI_SESSION ansi '…'` starts without that inherited parent;
-  integration must not silently restore it.
-- [x] Identify registered human continuation explicitly. Do not infer it
-  from a tty, inherited lineage alone, or the globally latest conversation.
-- [x] Permit one active foreground turn per binding. Reject unsupported
-  background agent requests and model-originated delegation before enqueueing
-  any work, including synchronous recursive submissions.
-- [x] Test wrapper-preserved lineage, deliberate removal, separate terminals,
-  nested shells, concurrent submissions, and rejected recursion without a
-  queued child or a deadlock. Ordinary shell jobs must remain usable.
-- [x] Reuse existing local/attached runtime submission and resume behavior.
-  A one-shot client's exit must not discard its bound conversation.
-- [x] Send the actual invocation cwd to execution on every request, separately
-  from the stable project root; test it by changing directory between turns.
-- [x] Persist explicit shell/standalone mode and cwd on each requested turn,
-  atomically with its queue binding, through both local and IPC submission.
-  Keep dispatch/IPC context opaque; validate it in the host. Test client switching,
-  turn-specific replay, queued context across restart/retry, and idempotency
-  conflicts when context changes. Do not infer mode from historical shell events.
-- [x] Keep shared launch/input/cancellation and one-shot orchestration in the
-  CLI entry module, arguments in the argument module, and terminal editing and
-  REPL state in the REPL module. Reuse the same host and activity presenter.
-- [x] Rotate explicitly with `ansi --new`, optionally followed by a prompt.
-  Keep `clear`, Ctrl-L, and all ZLE widgets untouched. Preserve previous sessions,
-  native history, and an active compound line's starting session. Validate reset
-  arguments first and preserve the old binding when import or rebinding fails.
+## 2. Admit durable jobs and separate execution from clients
 
-## 3. Give the agent Bash-only actions
+Implemented in the existing runtime: automatic session hosting, retained
+revisions, idempotent admission, isolated input snapshots, durable questions,
+exactly-once joins, subtree cancellation/recovery, and shared limits. Tests cover
+client detachment, one input owner, native history, synchronous recursion with
+one slot and a shared lock, explicit deadlines, missing usage after restart,
+and admission racing with cancellation. The CLI registers the native launcher;
+embedded hosts preserve ordinary execution.
 
-- [x] Persist agent command records through the same CAS contract as human
-  commands, retaining actual job/call identity and available output references.
-  Preserve the distinction between unexecuted calls and executed actions.
-- [x] Supply each agent executor's own session identity as invocation
-  lineage, retaining the existing execution-environment behavior otherwise.
-  Test lineage propagation without introducing an environment allowlist.
-- [x] Keep agent tool stdin separate from the human terminal and prompt pipe;
-  tools must not consume evidence input or block reading the user's tty.
-- [x] Configure shell-bound sessions so the actual model action-tool schema
-  exposes Bash alone, including when plugins or web search are configured.
-- [x] Perform file reads and edits through real commands or scripts. Expose
-  every enabled non-shell capability through a real CLI/proxy first, including
-  web search when enabled. Reuse existing capability implementations behind
-  those commands; do not introduce a generic plugin framework.
-- [x] Give enabled CLI proxies an argument grammar, stream contract, exit
-  status, existing grants, and the same recording path as commands.
-- [x] Test a read, edit, failed command, multiline script, and each enabled
-  proxy. Inspect the model request and verify there are no hidden native
-  read/edit/search tools or fabricated command equivalents.
-- [x] Record actual execution start and completion, cwd, command status,
-  tool outcome, actor/session/job/call identity, executing shell/workspace
-  context, and available output references.
-  Distinguish a planned call, a spawn failure, an executed command, and an
-  interrupted execution with an unknown outcome. Keep command and tool
-  outcomes separate from the terminal job outcome.
+- [x] Distinguish registered human foreground continuation from delegation.
+  Human background requests create children; model requests create children
+  synchronously or asynchronously. Preserve explicit invocation lineage.
+- [x] Keep session, job/run, parent job, client attachment, process ID, and
+  native shell job number distinct. Provide stable full IDs and preserve existing session naming.
+- [x] Persist parentage, objective/input references, selected project revision,
+  invocation context, and limits before execution becomes eligible. Retried
+  admission must return the same job rather than create another child.
+- [x] Reuse the existing runtime server, lease, backend, and journal. Start or
+  attach atomically under concurrent clients; automatic job hosting must not
+  activate unrelated schedules or reload the global project for each child.
+- [x] Keep execution alive after client suspension or terminal loss. Choose
+  and document one consistent unexpected-disconnect policy; EOF cannot
+  distinguish SIGKILL from a crash or lost connection.
+- [x] Reattach through durable output cursors without blocking the daemon on
+  stopped/slow readers. Recover interrupted daemon work without replaying
+  effects whose outcome is unknown.
 
-## 4. Make explicit prompts, pipes, and presentation work
+## 3. Give children bounded context and return one result
 
-- [x] Write tests for prompt-only, prompt plus pipe/file stdin, empty input,
-  multiline/unicode input, oversized input, and a pipe whose writer stays open.
-- [x] Keep the argv instruction separate from tagged stdin evidence. Never
-  read terminal stdin to EOF or silently ignore piped material with a prompt.
-- [x] Make Ctrl-C cancel both input collection and an active turn. Test return
-  to a usable prompt and a subsequent successful request after cancellation.
-- [x] Put the final answer/artifact on stdout and thinking, tool activity,
-  progress, and status on stderr. Test independent redirection of both streams.
-- [x] Keep intermediate model messages transient and indented in a terminal,
-  and omit them from redirected stderr. When both streams are terminals, render
-  the final answer on stderr with tool-result indentation; otherwise preserve
-  its exact stdout bytes. Keep completion bookkeeping in journal inspection.
-- [x] Reuse the existing REPL presentation for visible activity. Detect terminal
-  styling on the stream actually rendered; remove repeated REPL headers and
-  resume hints from shell-bound calls.
-- [x] Keep the blank line after the closing status and flush output before
-  handing control back to the shell prompt.
-- [x] Test `git diff | ansi 'review this' > review.md` and verify that the file
-  contains only the answer, with commentary and failures routed correctly.
-- [x] Test runtime failure, interrupted execution, downstream early close,
-  broken stdout/stderr, and client disconnect. Define cleanup and error
-  reporting without leaving active work or a blocked shell unnoticed.
-- [x] Read the committed runtime final answer for live output and replay;
-  remove the completion envelope and derived shell-job event. Preserve runtime,
-  transport, stream, cancellation, step-budget, and output-limit failures even
-  if answer text was produced. Keep Bash as the only model action tool.
-- [x] Test ordinary, JSON-looking, multiline, Unicode, and empty final answers,
-  exact artifact bytes, retained final answers, transient commentary, and failed
-  intermediate commands followed by normal completion. A plain explanation of
-  an unfulfilled objective may exit zero; do not infer success from the last
-  command or infer failure by parsing the model's prose.
+- [x] Pin the last completed parent turn and distinguish its conversational
+  snapshot from the child's execution snapshot. Exclude in-flight fragments
+  and later parent messages.
+- [x] Supply the objective, explicit stdin, a bounded source-labelled brief,
+  and stable history/output references. Keep full parent history fetchable
+  rather than preloading it into every child.
+- [x] Keep job parentage separate from REPL transcript forks; preserve existing
+  REPL behavior without using full-prefix inheritance for delegated jobs.
+- [x] Record a terminal job result with status, concise answer, and relevant
+  branch/artifact references. Preserve ordinary final text and v0's documented
+  runtime-status meaning; do not require a model-authored completion envelope.
+- [x] Append exactly one compact child result to its parent across retries,
+  reconnects, repeated waits, and multiple clients. Keep the full trace in the
+  child, and expose the join at a coherent prompt boundary.
+- [x] Preserve provenance: human command observations are delimited user-turn
+  evidence; synchronous child output belongs to the actual Bash tool result.
+  Record asynchronous results honestly without fabricating model tool calls.
 
-## 5. Record human commands and preserve prompt roles
+## 4. Isolate background edits in worktrees
 
-- [x] Persist one completed human CAS record from `precmd`, with both timestamps
-  and a journal reference, even when no agent prompt follows. Remove the capture
-  retry buffer; failed writes warn and drop the record. An exit before `precmd`
-  leaves no record. Successful events must reference durable objects.
-- [x] Test capture without any model invocation, exact source/cwd/timing/status,
-  zero capture calls in `preexec`, one in `precmd`, and no calls on idle prompts.
-  Cover write failure and recovery on the next command. Retain lower-level CAS
-  lifecycle, execution identity, idempotence, and missing-object checks.
-- [x] Build bounded prompt observations from the retained command records and
-  preserve their CAS references. Test dereferencing original executions omitted
-  from a prompt, correct human user-turn provenance, and real agent call IDs.
-  Automatic human terminal-output capture remains out of scope.
-- [x] Write hook tests for success/failure, empty submissions, editing Ctrl-C,
-  redraws, multiline commands, pipelines, and ordinary background launches.
-- [x] In `preexec`, keep submitted source, cwd, start time, actor, and submission
-  ID in memory. In `precmd`, capture status first and persist only an active
-  submission, clearing the active marker without queueing a retry.
-- [x] Preserve shell status and existing hooks. Keep capture additive, bounded,
-  and quiet; an unavailable runtime must not make ordinary commands unusable
-  or silently turn capture failures into user-command failures.
-- [x] Record submitted-line outcomes honestly: do not invent per-stage exit
-  codes or treat a background launch status as eventual job completion.
-- [x] Make completed observations available before the next separately submitted
-  agent request, with stable identities preventing duplicate ingestion. Keep
-  the submitted line as the capture unit, including compound lines.
-- [x] Put human command observations above the instruction in the user turn,
-  structurally delimited with actor, command, cwd, status, and any available
-  output. Escape content as data; never fabricate tool calls/results for it.
-- [x] Keep agent command results attached to their actual Bash call IDs.
-  Reject out-of-scope child execution rather than synthesizing child results.
-- [x] Bound recent context and retain addressable older records. Provide a
-  real CLI inspection surface usable by the human and through Bash, returning
-  retained records with their provenance.
-- [x] Test hostile delimiter/role text, multiple intervening commands, missing
-  output, and on-demand history reads. Metadata alone must never imply the
-  model received arbitrary terminal output.
+Snapshot tests cover staged-versus-working contents, untracked and ignored
+files, subdirectories, unusual path names, and preservation of the parent's
+index, HEAD, and working files. Non-repositories, unborn branches, unfinished
+Git operations, sparse checkouts, and submodules are rejected explicitly.
 
-## 6. Import agent executions into native zsh history
+- [x] Give background repository edits their own branch/worktree. Foreground
+  human work stays in the selected tree; foregrounding or attaching a child
+  changes its view, not its execution directory.
+- [x] Define synchronous-child and non-repository workspace policies before
+  accepting those mutations; never silently share a mutable parent directory.
+- [x] Define and test dirty tracked files, untracked files, ignored files,
+  unsupported repository states, and subdirectory mapping. Do not silently
+  substitute clean HEAD for the files the parent was working with.
+- [x] Record original HEAD, input snapshot, branch, worktree, and invocation
+  cwd. Preserve the human's index, branch, and working files during setup.
+- [x] Report the child's changes relative to its input snapshot. Retain its
+  worktree for inspection; merging and deletion remain explicit actions.
+- [x] Recover partial setup failures and distinguish worktree isolation from
+  read-only enforcement. Do not infer read-only access from objective wording.
 
-- [x] Resolve CAS-backed command records for history inspection and native
-  import. Verify exact executed source and existing execution-ID deduplication
-  survive the storage change, including repeated source and capture retries.
-- [x] Write isolated terminal tests showing an executed command becomes
-  reachable through native up-arrow and Ctrl-R at the next human prompt.
-- [x] Import from the parent shell with `builtin print -rS -- "$command"`.
-  Never execute imported text or fake another run by replaying execution hooks.
-- [x] Import only after an ANSI turn, using one flag and a per-binding notice for
-  pipeline subshells. Skip ordinary prompts, inspection, help, and initialization.
-  Cover successful/failed turns, piped output, and incomplete-import retry.
-- [x] Import actual executions, including unsuccessful commands
-  and multiline/heredoc source. Preserve exact source without provenance
-  suffixes; keep attribution and cwd in the journal.
-- [x] Skip pending and unexecuted records without blocking later eligible
-  imports once their execution state is known.
-- [x] Advance a per-shell import cursor after successful insertion. Deduplicate
-  by execution ID, not source text; repeated executions of the same command
-  remain distinct journal records.
-- [x] Test repeated hooks, partial import failure, reconnect, re-sourcing, and
-  stale cursors without lost eligible records or duplicate import.
-- [x] Leave native history persistence/pruning to the user's zsh settings.
-  Preserve existing widgets and keybindings without wrapping `clear-screen`.
-  Add no Atuin-specific code, exporters, or other history-product adapters.
+## 5. Implement clarification and real foreground handoff
 
-## 7. Install from source with shell integration
+- [x] Expose clarification through a shell command while keeping Bash as the
+  only model action tool. Settle the command contract and explicit question
+  routing; arbitrary `read -p` does not currently reach a human client.
+- [x] Persist pending questions and answers with IDs and actor provenance.
+  Separate waiting-for-input from a stopped client; permit only one input
+  owner to answer, including after reconnect or from multiple attachments.
+- [x] Read the controlling tty without consuming piped evidence. Verify a
+  background read receives SIGTTIN and `fg` resumes the same question.
+- [x] Keep progress out of unrelated foreground programs and unfinished shell
+  input. Resume the shared activity renderer from its recorded cursor.
+- [x] Return a nonzero outcome if a strict filter needs a decision. Route a
+  child's question explicitly to its agent supervisor, which can answer or
+  escalate through its own question; never treat PTYs as automatic escalation.
+- [x] Prevent ordinary short tool timeouts from expiring while waiting for
+  human input or a child, while honoring explicit deadlines and cancellation.
 
-- [x] Add an executable `install.sh` that builds and installs ANSI from the
-  checkout using Cargo and the lockfile, until GitHub release binaries exist.
-  Resolve the source directory relative to the script so invocation works
-  from another directory.
-- [x] Require a zsh setup and return a clear error for unsupported shells
-  before building or changing startup files. Check the target user's shell,
-  not merely the interpreter executing `install.sh`.
-- [x] Check build prerequisites and report actionable failures. Document the
-  required Rust version; install into a user-writable location without sudo.
-- [x] Verify the installed binary provides working `ansi init zsh` output
-  before enabling integration. Do not report a complete installation when
-  the shell integration is unavailable.
-- [x] Configure the installed binary's PATH and load its zsh integration in
-  the appropriate `.zshrc`, respecting `ZDOTDIR` and quoted paths. Preserve
-  existing configuration and make repeated installs idempotent.
-- [x] Tell the user how to activate integration in the current shell or open
-  a new zsh session. Installation must not start a model turn.
-- [x] Test with temporary install roots and startup files: unsupported shell,
-  missing prerequisites, failed build/init, successful installation, repeated
-  installation, custom `ZDOTDIR`, and paths with spaces. Failed build/init must
-  leave startup configuration unchanged.
-- [x] Document `./install.sh` as the source-install path and include a real
-  build/install smoke test in an isolated location after integration exists.
+## 6. Supervise the tree and prevent scheduler deadlocks
 
-## 8. Finish documentation and acceptance
+- [x] Propagate explicit cancellation, SIGINT, and SIGTERM to the addressed
+  subtree; prevent new children after ancestor cancellation. Document Ctrl-Z,
+  terminal-loss, and unexpected-disconnect behavior separately.
+- [x] Validate model-originated admission against its active executor lease.
+  Enforce parentage and limits in the runtime, not in prompt instructions.
+- [x] Release or transfer execution capacity when a parent waits on a child
+  or input, and reacquire it on resumption. Account for authored locks as well
+  as worker slots; timeouts must not be the deadlock-resolution mechanism.
+- [x] Bound depth, outstanding jobs, concurrent execution, and shared model
+  token spend. Children draw from the parent's allowance rather than minting
+  fresh budgets; they cannot raise human-configured limits.
+- [x] Reserve model budget before calls and reconcile reported usage. Missing
+  usage must not make calls free; validate any hard bound against supported
+  provider limits before documenting it.
+- [x] Test saturated lanes with synchronous parents, recursive cancellation,
+  admission/cancellation races, quota exhaustion, restart, and retained budget
+  reservations before enabling unrestricted recursive delegation.
 
-- [x] Document and verify the capture-to-CAS path, journal lifecycle references,
-  shared human/agent record contract, and prompt references. Add validation
-  evidence for this storage change; earlier checks do not establish it works.
-- [x] Update CLI help, README, and architecture documentation for the delivered
-  behavior. Document setup, explicit binding, invocation lineage, pipes,
-  inspection, and cancellation. State that explicit spawn-environment control,
-  redaction, and `forget` are all deferred to v3.
-- [x] Document the limits: human command output requires explicit input;
-  execution uses isolated shell calls with existing environment behavior;
-  agent cwd, exports, aliases, and jobs do not persist across calls or mutate
-  human state. Persistent execution within an agent job is a later feature;
-  changing human shell state requires an explicit action in that shell.
-- [x] Document session versus turn/run identity, plain final responses, and
-  runtime-based exit statuses without objective-verification claims.
-  A completed review with findings is successful; an unfulfilled repair is not.
-- [x] Document native-history scope and preserve external history tools'
-  policies without claiming their databases are populated by native import.
-- [x] Run the end-to-end v0 demo with a continuing conversation, human command
-  observations, piped evidence, a real file change through Bash, separate
-  output streams, native recall, and cancellation followed by another turn.
-- [x] Run the relevant focused tests at each slice, then the complete
-  `cargo test --workspace --all-targets` suite and required repository checks.
-  After documentation updates, run `uvx pre-commit run --all-files` and resolve
-  failures. Record test coverage and any environment-specific limits.
-- [x] Review the diff for unrequested changes, leaked fixtures/secrets, stray
-  processes, and accidental modifications to personal history or dotfiles.
-- [x] Report the completed checklist with validation evidence. Do not mark
-  an unmet requirement complete merely because a narrower demo works.
+## 7. Expose inspection and one shared history
 
-### Validation evidence
+- [x] Add `ansi jobs` and `ansi attach`, plus canonical commands for result
+  inspection, durable waiting, explicit follow-up/answers, and cancellation.
+  Keep native `jobs`, `%1`, `fg`, `bg`, and `wait` owned by the shell.
+- [x] Support durable job references across terminals and independent Bash
+  calls without claiming native process state survives between those calls.
+- [x] Project descendant executed commands into the originating shell's
+  history, retaining actor/job/cwd and actual outcomes in structured records.
+  Import once per execution ID in journal order at a free prompt.
+- [x] Notify idle parent shells of child completion through the existing
+  conditional import mechanism; do not restore a process on every idle prompt.
+- [x] Preserve history cursors across partial imports, reconnects, and multiple
+  attachments. Keep unavailable outcomes distinguishable from successful runs.
+- [x] Preserve normal history policies, ordinary jobs, clear/Ctrl-L, and editing.
+  Do not add Atuin-specific code, custom job-number rewriting, or ZLE behavior.
 
-Shell and REPL separation validation:
+## 8. Validate the complete experience and document it
 
-- All 570 workspace/all-target tests passed across 37 suites, including all
-  47 CLI tests, with isolated home, configuration, and state directories.
-- A shell → standalone → shell regression first reproduced the inherited
-  Bash-only tool schema, then passed for local and attached hosts. Live output,
-  actual command directories, conversation continuity, and replay are checked.
-- Queued turns retain their own context after later submissions, restart, and
-  retry. IPC accepts opaque objects; the host rejects malformed invocation
-  fields, and dispatch rejects changed context under the same idempotency key.
-- The embedded zsh integration remains byte-for-byte unchanged. Formatting and
-  workspace/all-target/all-feature Clippy pass through pre-commit.
+- [x] Run the thesis demo with a deterministic provider: background child,
+  actual missing-information stop, `jobs`, `fg`, completion status, one parent
+  result, and the child's executed commands in native `history`.
+- [x] Demonstrate synchronous and parallel model children through Bash, exact
+  pipeline artifacts, subtree cancellation, client suspension, terminal loss,
+  and attachment from another terminal.
+- [x] Keep v0 foreground calls, literal prompts, REPL sessions, per-turn
+  mode/cwd, CAS records, explicit reset, cancellation, and renderer tests passing.
+- [x] Update README, ARCHITECTURE, notes, TODO, and affected IPC/journal/public
+  API documentation. Record exact exit, detach, workspace, and budget semantics.
+- [x] Run focused tests per slice, the full workspace/all-target suite, and
+  required pre-commit checks. Use isolated HOME/configuration/history and
+  report which OS/shell combinations were actually exercised.
+- [x] Verify no personal dotfiles or installation were changed, no unmanaged
+  test processes remain, and every checked item has observable evidence.
 
-Shell hook simplification and explicit rotation validation:
+## Verification — 2026-09-08
 
-- All 566 workspace/all-target tests passed across 37 suites, including all
-  47 CLI tests, with isolated home, configuration, and state directories.
-- The new capture regression first failed against eager `preexec` recording,
-  then passed with zero capture calls in `preexec`, one at completion, and no
-  ordinary-prompt history polling. Failed writes are dropped without retry.
-- Direct requests, input/output pipelines, and a turn that exhausts its step
-  budget import executed commands once. Inspection and help skip import;
-  incomplete imports retain their cursor and recover without duplicate recall.
-- A controlling-PTY test verifies Ctrl-L preserves the binding, original
-  `clear-screen` widget, keybinding, and editing buffer. Other tests verify
-  conversation continuity across `clear`, explicit reset with/without a prompt,
-  compound-line attribution, retained history, and validation before rebinding.
-- Formatting and workspace/all-target/all-feature Clippy passed through
-  `uvx pre-commit run --all-files`.
+- Workspace/all-target tests: **607 passed**, none ignored, using temporary
+  HOME/configuration/history and an isolated `target/side-v1` build directory.
+- Workspace documentation tests: **234 passed**, none ignored.
+- Required pre-commit: formatting and workspace/all-target/all-feature Clippy.
+- Core library builds without default features. This configuration reports
+  unused CLI-only helpers; the all-feature Clippy gate passes with warnings denied.
+- Native process/TTY probes exercised macOS Bash and zsh; the complete installed
+  integration path exercised zsh. Linux execution was not verified here.
+- Recovery tests cover unknown effects, cancellation propagation after a crash,
+  partial setup inspection, retained reservations, and admission/cancellation
+  races. A deterministic inherited-descriptor test covers runtime lease release.
+- Test teardown now stops custom-store hosts in both fixture HOME and workspace.
+  Leftover hosts from earlier fixture runs were stopped; personal installation,
+  dotfiles, and shell history were not changed.
 
-Plain-response simplification validation:
+## Outside v1
 
-- The complete workspace/all-target suite passed: 563 tests across 37 suites,
-  with isolated home, configuration, and state directories.
-- All 44 CLI tests passed, including native history recall and Ctrl-L, exact
-  final-only pipelines, literal JSON, empty answers, incomplete transport,
-  step-budget exhaustion, cancellation, and next-turn recovery.
-- Host and projection checks cover committed final-answer replay, intermediate
-  commentary, no derived shell-job facts, and the 1 MiB UTF-8 output boundary.
-  Command capture and CAS tests remain passing in the combined worktree.
-- Formatting and workspace/all-target/all-feature Clippy passed through
-  `uvx pre-commit run --all-files`. The commit was also tested independently
-  of the pending CAS work: library, CLI, and interactive-host tests passed.
-
-
-CAS capture validation:
-
-- All 21 focused shell tests passed, including capture before any model call,
-  local and IPC persistence, immutable lifecycle states, execution-ID retry
-  behavior, object/journal write failures, and missing-object errors.
-- Human prompt observations retain CAS references; records omitted by the
-  context budget remain readable with `ansi history --object`. Agent output
-  references resolve, retain real call/run identity, and mark truncation at
-  12,000 characters per stream. Native import and cancellation/recovery checks
-  passed with the storage change.
-- The complete workspace/all-target suite passed: 564 tests across 37 suites,
-  using temporary home,
-  configuration, and state directories. The ordinary-home focused run encountered
-  the already-known incompatible installed plugin manifest; personal configuration
-  was left unchanged.
-- The new host append API's documentation example passed. `uvx pre-commit run
-  --all-files` passed formatting and workspace/all-target/all-feature Clippy.
-
-Earlier v0 validation:
-
-- `cargo test --workspace --all-targets`: 556 passed across 37 suites, none
-  failed or ignored. The final run used a temporary HOME, ZDOTDIR, configuration,
-  and state directory, with the existing Cargo/Rustup toolchain paths preserved.
-  In-process host fixtures read the home plugin store; an ordinary-HOME run
-  encountered an incompatible installed plugin manifest. Personal configuration
-  was left untouched. The web fixture now makes accepted sockets blocking
-  explicitly so its request reads do not race on macOS.
-- `uvx pre-commit run --all-files`: formatting and workspace/all-target/all-feature
-  clippy passed. Focused provider tests also passed, including documentation tests.
-- Twelve real controlling-PTY checks passed in isolated zsh sessions: native
-  recall, preserved editing behavior, piped evidence, blocking/cancellation
-  statuses, recovery to another prompt, and early background rejection.
-- CLI regressions cover exact final-only pipeline output after multiple model
-  messages and tool calls; terminal renderer tests cover transient commentary,
-  matching indentation, plain styling, and every stdout/stderr terminal combination.
-- Installer coverage includes sixteen isolated cases and a real source-build
-  installation into temporary startup and install paths. No personal dotfiles
-  or history files were modified, and no test processes remain.
-- Validation ran on macOS with zsh. The Linux PTY command branch and saturated
-  Unix-socket behavior have portable code/tests but were not exercised on Linux.
-
-## Release boundaries
-
-V0 uses ordinary final response text and runtime-based client statuses. It does
-not require model-authored objective outcomes, artifact lists, or verification
-references; those remain a later extension.
-
-V0 includes immutable human and agent command records in the CAS at capture
-time, referenced by the journal and subsequent prompt observations. This adds
-no automatic human terminal-output capture or new storage service.
-
-V1 owns the job-control demo: `&`, `Stopped (tty input)`, `fg`, completion, and
-shared history. Background children, supervision, worktrees, and running-job
-attachment are outside this v0 implementation.
-
-V2 owns recognizing bare agent prompts, rewriting
-them into canonical invocations, and showing the live cyan instruction tint.
-Its executable history stores the canonical source that ran and retains the
-original bare wording as provenance; replay after command-resolution changes
-must still invoke ANSI. V0 does not customize ZLE or add bare-prompt rewriting.
-Session rotation is explicit through `ansi --new`.
-
-V3 owns explicit spawn-environment control, redaction before persistence, and
-`ansi forget`, including session retirement, derived-content cleanup, and
-prevention of stale reads/writes or history re-import after forgetting. Its
-storage design must address hash-chained journal entries and shared immutable
-objects without breaking unrelated history. None of this is a v0 prerequisite;
-v0 only adds the invocation lineage required for correct session behavior.
-
-Prompt-staged non-YOLO approval, a persistent execution shell per agent job,
-general terminal-output capture, and per-vendor agent wrappers are separate
-later work. Persistent agent execution does not imply shared human shell state
-or automatic execution-state inheritance between jobs in one conversation.
+- V2: bare-prompt recognition, canonical rewriting, and cyan tint through
+  custom ZLE behavior.
+- V3: explicit spawn-environment controls, redaction before persistence, and
+  `ansi forget` with its journal/CAS retention semantics.
+- Later work: non-YOLO prompt staging, persistent executor shells, general
+  terminal-output capture, and vendor wrappers.

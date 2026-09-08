@@ -78,7 +78,27 @@ impl<'a> Projection<'a> {
         after: u64,
     ) -> Result<Vec<ShellCommandRecord>, DispatchError> {
         let mut records = BTreeMap::new();
-        for event in self.session_events(session)? {
+        let mut sessions = std::collections::BTreeSet::from([session.to_owned()]);
+        let jobs = super::runtime_services::job_contexts(self.dispatch)?;
+        loop {
+            let before = sessions.len();
+            for job in &jobs {
+                if sessions.contains(&job.parent_session) {
+                    sessions.insert(job.id.clone());
+                }
+            }
+            if sessions.len() == before {
+                break;
+            }
+        }
+        for event in self.dispatch.list_events(&EventFilter::default())? {
+            if !event
+                .session_id
+                .as_ref()
+                .is_some_and(|id| sessions.contains(id))
+            {
+                continue;
+            }
             if event.event_type != SHELL_COMMAND_EVENT {
                 continue;
             }
@@ -100,7 +120,7 @@ impl<'a> Projection<'a> {
             }
             let mut record: ShellCommandRecord = serde_json::from_value(Value::Object(object.data))
                 .map_err(|_error| invalid("shell_command.data"))?;
-            if record.session != session
+            if Some(record.session.as_str()) != event.session_id.as_deref()
                 || event.payload.get("id").and_then(Value::as_str) != Some(record.id.as_str())
             {
                 return Err(invalid("shell_command.identity"));

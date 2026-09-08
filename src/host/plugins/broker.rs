@@ -27,6 +27,7 @@ use ansi_plugin::{
     BackendCall, Decision, ErrorCode, Grants, ParsedArgv, Plan, Planned, PluginError,
     PluginManifest, Source, ToolCatalogue, decide, parse_argv, plan, render,
 };
+use clap::{Parser, Subcommand};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -43,7 +44,73 @@ pub const CALL_COMPLETED_EVENT: &str = "ansi.plugin.call.completed";
 /// The journal fact recorded when a plugin call fails.
 pub const CALL_FAILED_EVENT: &str = "ansi.plugin.call.failed";
 /// Identifies the built-in web command on the existing leased broker connection.
-pub const WEB_SEARCH_PROGRAM: &str = "ansi-web-search";
+const WEB_PROGRAM: &str = "web";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "web",
+    about = "Search and read the web through this shell's enabled capability"
+)]
+struct WebArgs {
+    #[command(subcommand)]
+    command: WebCommand,
+    #[arg(long, global = true, default_value_t = 10, value_parser = clap::value_parser!(u8).range(1..=20))]
+    limit: u8,
+}
+
+#[derive(Debug, Subcommand)]
+enum WebCommand {
+    #[command(about = "Search the web through this shell's enabled search capability")]
+    Search {
+        query: String,
+        #[arg(long = "domain")]
+        domains: Vec<String>,
+        #[arg(long)]
+        recency: Option<u64>,
+    },
+    #[command(about = "Read a web page")]
+    Open {
+        url: String,
+        #[arg(long)]
+        line: Option<u64>,
+    },
+    #[command(about = "Find text in a web page")]
+    Find { url: String, pattern: String },
+}
+
+impl WebArgs {
+    fn params(self) -> Map<String, Value> {
+        let Self { command, limit } = self;
+        let mut params = Map::new();
+        params.insert("limit".to_owned(), Value::from(limit));
+        match command {
+            WebCommand::Search {
+                query,
+                domains,
+                recency,
+            } => {
+                params.insert("query".to_owned(), Value::String(query));
+                if !domains.is_empty() {
+                    params.insert("domains".to_owned(), json!(domains));
+                }
+                if let Some(recency) = recency {
+                    params.insert("recency".to_owned(), Value::from(recency));
+                }
+            }
+            WebCommand::Open { url, line } => {
+                params.insert("url".to_owned(), Value::String(url));
+                if let Some(line) = line {
+                    params.insert("line".to_owned(), Value::from(line));
+                }
+            }
+            WebCommand::Find { url, pattern } => {
+                params.insert("url".to_owned(), Value::String(url));
+                params.insert("pattern".to_owned(), Value::String(pattern));
+            }
+        }
+        params
+    }
+}
 
 /// A credential the broker attaches to a backend call.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,15 +288,23 @@ pub struct PluginBroker {
 impl PluginBroker {
     /// Binds the socket, lays out the shim directory, and starts listening.
     ///
-    /// The shim directory holds one symlink per granted plugin, named after
-    /// the plugin and pointing at the `ansi` executable, so the shell finds
-    /// `gmail` on its PATH and nothing else.
+    /// Symlinks to the `ansi` executable expose granted plugins and enabled
+    /// web access as commands on the shell's PATH.
     ///
     /// # Errors
     ///
-    /// Returns [`BrokerError`] when the directories or the socket cannot be
-    /// created.
+    /// Returns [`BrokerError`] when a granted plugin conflicts with built-in
+    /// web access, or the directories or socket cannot be created.
     pub fn start(config: BrokerConfig) -> Result<Self, BrokerError> {
+        if config.web_search.is_some() && config.grants.contains_key(WEB_PROGRAM) {
+            for plugin in &config.plugins {
+                if plugin.manifest.name.as_str() == WEB_PROGRAM {
+                    return Err(BrokerError {
+                        message: "plugin web conflicts with built-in web access".to_owned(),
+                    });
+                }
+            }
+        }
         let key = Uuid::new_v4().simple().to_string();
         let root = config
             .runtime_dir
@@ -246,7 +321,7 @@ impl PluginBroker {
             std::os::unix::fs::symlink(&config.shim_executable, bin_dir.join(name))?;
         }
         if config.web_search.is_some() {
-            std::os::unix::fs::symlink(&config.shim_executable, bin_dir.join("ansi"))?;
+            std::os::unix::fs::symlink(&config.shim_executable, bin_dir.join(WEB_PROGRAM))?;
         }
         let socket_path = root.join("broker.sock");
         let listener = UnixListener::bind(&socket_path)?;
@@ -388,7 +463,7 @@ impl Inner {
                 }
             }
         };
-        if plugin == WEB_SEARCH_PROGRAM {
+        if plugin == WEB_PROGRAM && self.config.web_search.is_some() {
             return match self.invoke_web(request, event_id.as_deref()) {
                 Ok(reply) => reply,
                 Err(error) => failure(&error),
@@ -544,14 +619,25 @@ impl Inner {
                 "web search is unavailable in this shell",
             ));
         };
-        let [input] = request.argv.as_slice() else {
-            return Err(PluginError::new(
-                ErrorCode::InvalidArguments,
-                "web search expects one JSON argument object",
-            ));
+        let mut argv = vec![WEB_PROGRAM.to_owned()];
+        argv.extend(request.argv.clone());
+        let params = match WebArgs::try_parse_from(argv) {
+            Ok(args) => args.params(),
+            Err(error) => {
+                let exit_code = error.exit_code();
+                let (stdout, stderr) = if error.use_stderr() {
+                    (String::new(), error.to_string())
+                } else {
+                    (error.to_string(), String::new())
+                };
+                return Ok(InvokeReply {
+                    exit_code,
+                    stdout,
+                    stderr,
+                    file: None,
+                });
+            }
         };
-        let params: Map<String, Value> = serde_json::from_str(input)
-            .map_err(|error| PluginError::new(ErrorCode::InvalidArguments, error.to_string()))?;
         let call_id = format!("web_{}", Uuid::new_v4().simple());
         let started_event_id = format!("ansi.web.call.started:{call_id}");
         let mut payload = Map::new();

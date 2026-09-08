@@ -41,6 +41,7 @@ pub(crate) fn session_timeline(
         })
         .map_err(|error| RuntimeError::new(error.to_string()))?;
     let mut timeline = Vec::new();
+    let mut joins = Vec::new();
     for event in events {
         let precedes = match (event.cursor, before) {
             (Some(cursor), Some(before)) => cursor < before,
@@ -48,6 +49,15 @@ pub(crate) fn session_timeline(
         };
         if !precedes {
             continue;
+        }
+        if event.event_type == "ansi.job.joined" {
+            if let Some(entry) = timeline_entry(&event) {
+                joins.push(entry);
+            }
+            continue;
+        }
+        if event.event_type == USER_MESSAGE_EVENT {
+            timeline.append(&mut joins);
         }
         if event.event_type == FORK_EVENT {
             let parent = event
@@ -71,6 +81,7 @@ pub(crate) fn session_timeline(
             timeline.push(entry);
         }
     }
+    timeline.append(&mut joins);
     Ok(timeline)
 }
 

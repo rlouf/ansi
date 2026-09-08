@@ -137,6 +137,7 @@ where
             let context = ShellContext {
                 event_id: invocation.event_id.clone(),
                 environment: BTreeMap::new(),
+                explicit_timeout: params.contains_key("timeout"),
             };
             return tool_result(self.executor.bash(params, &base_directory, &context, abort));
         }

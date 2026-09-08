@@ -554,6 +554,10 @@ async fn serve_local_connection(
     let shutdown_direction = match purpose {
         LocalSocketPurpose::Application => {
             config.supported_roles = vec![Role::Client, Role::Source];
+            config.config.insert(
+                "client_methods".to_owned(),
+                serde_json::json!(["ansi.runtime.serve", "ansi.jobs"]),
+            );
             ShutdownDirection::Disabled
         }
         LocalSocketPurpose::Control => {

@@ -54,8 +54,22 @@ pub(super) enum Command {
     Init(InitArgs),
     #[command(about = "Inspect recorded human and agent commands without running a turn")]
     History(HistoryArgs),
-    #[command(about = "Search and read the web through the current agent command's lease")]
-    Web(super::shim::WebArgs),
+    #[command(about = "List durable agent jobs across terminals")]
+    Jobs(JsonArgs),
+    #[command(about = "Follow a job and answer its pending questions")]
+    Attach(JobArgs),
+    #[command(about = "Inspect a job's result, lineage, and worktree")]
+    Show(JobArgs),
+    #[command(about = "Wait for a durable job and return its answer and status")]
+    Wait(JobArgs),
+    #[command(about = "Cancel a job and all its descendants")]
+    Cancel(JobArgs),
+    #[command(about = "Queue a follow-up in a job's existing worktree")]
+    Send(JobMessageArgs),
+    #[command(about = "Ask the supervising human or agent a durable question")]
+    Ask(AskArgs),
+    #[command(about = "Answer a job's pending question")]
+    Answer(JobMessageArgs),
     #[command(
         about = "Generate a shell completion script",
         long_about = "Generate ansi command and option completions for a supported shell.",
@@ -100,6 +114,28 @@ pub(super) struct InitArgs {
         help = "Explicitly bind this shell to an existing session"
     )]
     pub(super) session: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub(super) struct JobArgs {
+    #[arg(value_name = "JOB")]
+    pub(super) id: String,
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(super) struct JobMessageArgs {
+    #[arg(value_name = "JOB")]
+    pub(super) id: String,
+    #[arg(value_name = "TEXT")]
+    pub(super) text: String,
+}
+
+#[derive(Debug, Args)]
+pub(super) struct AskArgs {
+    #[arg(value_name = "QUESTION")]
+    pub(super) question: String,
 }
 
 #[derive(Debug, Args)]

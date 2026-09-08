@@ -218,6 +218,7 @@ impl Fixture {
         let context = ShellContext {
             event_id: Some("tool_call:bash-1".to_owned()),
             environment: lease.environment.clone(),
+            explicit_timeout: false,
         };
         let mut runner = SystemCommandRunner;
         let output = runner
@@ -401,6 +402,7 @@ fn only_granted_plugins_appear_on_the_path_and_the_socket_goes_with_the_broker()
     assert_ne!(status, 0);
     assert!(stderr.contains("not found") || stderr.contains("gmail"));
     let socket = broker.socket_path().to_path_buf();
+    assert!(!socket.parent().unwrap().join("bin/web").exists());
     assert!(socket.exists());
     drop(broker);
     assert!(!socket.exists());
@@ -409,16 +411,18 @@ fn only_granted_plugins_appear_on_the_path_and_the_socket_goes_with_the_broker()
 
 #[test]
 fn the_shim_refuses_to_run_outside_ansi() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ansi"))
-        .arg0("gmail")
-        .arg("search")
-        .env_remove("ANSI_PLUGIN_SOCKET")
-        .env_remove("ANSI_PLUGIN_TOKEN")
-        .output()
-        .expect("the binary runs");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
-    assert!(stderr.contains("only available inside ansi"), "{stderr}");
+    for program in ["gmail", "web"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ansi"))
+            .arg0(program)
+            .arg("search")
+            .env_remove("ANSI_PLUGIN_SOCKET")
+            .env_remove("ANSI_PLUGIN_TOKEN")
+            .output()
+            .expect("the binary runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(stderr.contains("only available inside ansi"), "{stderr}");
+    }
 }
 
 fn web_server(status: &str, body: Value) -> (String, thread::JoinHandle<(String, Value)>) {
@@ -483,15 +487,15 @@ fn web_proxy_requires_enabled_search_and_a_live_shell_lease() {
     let lease = broker.lease(Some("tool_call:bash-web".to_owned()));
     let mut request = InvokeRequest {
         token: lease.token.clone(),
-        plugin: "ansi-web-search".to_owned(),
-        argv: vec![json!({"query": "test"}).to_string()],
+        plugin: "web".to_owned(),
+        argv: vec!["search".to_owned(), "test".to_owned()],
         cwd: fixture.workspace.display().to_string(),
     };
     let reply = broker.invoke(&request);
     assert_ne!(reply.exit_code, 0);
     assert!(reply.stdout.is_empty());
     assert!(
-        reply.stderr.contains("web search is unavailable"),
+        reply.stderr.contains("web is not an installed plugin"),
         "{}",
         reply.stderr
     );
@@ -549,12 +553,18 @@ fn web_proxy_cli_preserves_search_open_find_and_keeps_credentials_in_the_broker(
             .with_headers(headers),
         );
         let broker = fixture.broker(Source::Model, &[], Arc::new(NoTokens));
+        let bin = broker.socket_path().parent().unwrap().join("bin");
+        assert_eq!(
+            fs::read_link(bin.join("web")).unwrap(),
+            PathBuf::from(env!("CARGO_BIN_EXE_ansi"))
+        );
+        assert!(!bin.join("ansi").exists());
         let lease = broker.lease(None);
         for value in lease.environment.values() {
             assert!(!value.contains("provider-secret"));
         }
         broker.release(&lease.token);
-        let mut argv = vec!["ansi", "web"];
+        let mut argv = vec!["web"];
         argv.extend(arguments);
         let command = shell_words::join(argv);
         let (status, stdout, stderr) = fixture.run_shell(&broker, &command);
@@ -582,6 +592,85 @@ fn web_proxy_cli_preserves_search_open_find_and_keeps_credentials_in_the_broker(
 }
 
 #[test]
+fn web_plugin_names_only_conflict_when_builtin_web_access_is_enabled() {
+    for enabled in [false, true] {
+        let fixture = Fixture::new();
+        let manifest = GMAIL.replace("name: gmail", "name: web");
+        let web_search = if enabled {
+            Some(
+                ansi_agent::WebSearchConfig::from_responses_endpoint(
+                    "http://127.0.0.1:1/responses",
+                    "test-model",
+                    "session-1",
+                )
+                .unwrap(),
+            )
+        } else {
+            None
+        };
+        let result = PluginBroker::start(BrokerConfig {
+            session_id: "session-1".to_owned(),
+            source: Source::Model,
+            source_label: "agent:interactive".to_owned(),
+            grants: BTreeMap::from([("web".to_owned(), Grants::new([Permission::Read]))]),
+            plugins: vec![InstalledPlugin {
+                manifest: ansi_plugin::parse_manifest(manifest.as_bytes()).unwrap(),
+                directory: fixture.workspace.clone(),
+            }],
+            web_search,
+            backend: fixture.backend.clone(),
+            tokens: Arc::new(NoTokens),
+            journal: fixture.journal.clone(),
+            runtime_dir: fixture.runtime_dir.clone(),
+            shim_executable: PathBuf::from(env!("CARGO_BIN_EXE_ansi")),
+        });
+        if enabled {
+            let error = result.err().unwrap().to_string();
+            assert!(error.contains("conflicts with built-in web"), "{error}");
+            assert_eq!(fs::read_dir(&fixture.runtime_dir).unwrap().count(), 0);
+        } else {
+            let broker = result.unwrap();
+            let (status, stdout, stderr) = fixture.run_shell(&broker, "web --help");
+            assert_eq!(status, 0, "{stderr}");
+            assert!(stdout.contains("download"), "{stdout}");
+        }
+    }
+}
+
+#[test]
+fn web_shim_help_and_argument_errors_do_not_call_the_provider() {
+    let mut fixture = Fixture::new();
+    fixture.web_search = Some(
+        ansi_agent::WebSearchConfig::from_responses_endpoint(
+            "http://127.0.0.1:1/responses",
+            "test-model",
+            "session-1",
+        )
+        .unwrap(),
+    );
+    let broker = fixture.broker(Source::Model, &[], Arc::new(NoTokens));
+    let (status, stdout, stderr) = fixture.run_shell(&broker, "web --help");
+    assert_eq!(status, 0, "{stderr}");
+    assert!(stderr.is_empty());
+    assert!(stdout.contains("Usage: web"), "{stdout}");
+    for command in ["search", "open", "find"] {
+        assert!(stdout.contains(command), "{stdout}");
+    }
+    for command in [
+        "web search query --limit 0",
+        "web open",
+        "web find https://example.test",
+    ] {
+        let (status, stdout, stderr) = fixture.run_shell(&broker, command);
+        assert_eq!(status, 2, "{command}: {stderr}");
+        assert!(stdout.is_empty(), "{stdout}");
+        assert!(stderr.starts_with("error:"), "{stderr}");
+        assert!(stderr.contains("--help"), "{stderr}");
+    }
+    assert!(fixture.events().is_empty());
+}
+
+#[test]
 fn web_proxy_errors_do_not_enter_stdout() {
     let mut fixture = Fixture::new();
     let (endpoint, server) = web_server(
@@ -593,12 +682,7 @@ fn web_proxy_errors_do_not_enter_stdout() {
             .unwrap(),
     );
     let broker = fixture.broker(Source::Model, &[], Arc::new(NoTokens));
-    let command = shell_words::join([
-        env!("CARGO_BIN_EXE_ansi"),
-        "web",
-        "open",
-        "https://example.test",
-    ]);
+    let command = shell_words::join(["web", "open", "https://example.test"]);
     let (status, stdout, stderr) = fixture.run_shell(&broker, &command);
     assert_ne!(status, 0);
     assert!(stdout.is_empty(), "{stdout}");
@@ -620,8 +704,8 @@ fn web_proxy_rejects_invalid_input_without_network_access() {
     let broker = fixture.broker(Source::Model, &[], Arc::new(NoTokens));
     let request = InvokeRequest {
         token: broker.lease(None).token,
-        plugin: "ansi-web-search".to_owned(),
-        argv: vec![json!({"query": ""}).to_string()],
+        plugin: "web".to_owned(),
+        argv: vec!["search".to_owned(), String::new()],
         cwd: fixture.workspace.display().to_string(),
     };
     let reply = broker.invoke(&request);
@@ -654,8 +738,8 @@ fn web_proxy_cancels_an_in_flight_search_when_its_shell_lease_ends() {
     let lease = broker.lease(Some("tool_call:bash-web".to_owned()));
     let request = InvokeRequest {
         token: lease.token.clone(),
-        plugin: "ansi-web-search".to_owned(),
-        argv: vec![json!({"query": "pending request"}).to_string()],
+        plugin: "web".to_owned(),
+        argv: vec!["search".to_owned(), "pending request".to_owned()],
         cwd: fixture.workspace.display().to_string(),
     };
     let (completed, reply) = std::sync::mpsc::channel();

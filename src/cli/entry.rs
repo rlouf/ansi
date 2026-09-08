@@ -44,6 +44,10 @@ use ansi_dispatch::Dispatch;
 /// ```
 #[must_use]
 pub fn run_coding_cli() -> ExitCode {
+    match env::current_exe() {
+        Ok(executable) => crate::host::runtime::configure_job_executable(executable),
+        Err(error) => return report_result(Err(error.into())),
+    }
     let arguments = env::args_os().collect::<Vec<_>>();
     if let Some(program) = plugin_program(&arguments) {
         let mut argv = Vec::with_capacity(arguments.len().saturating_sub(1));
@@ -169,9 +173,33 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
             reject_run_options(&session)?;
             run_history(args, shared)
         }
-        Some(Command::Web(args)) => {
+        Some(Command::Jobs(args)) => {
             reject_run_options(&session)?;
-            super::shim::run_web(args)
+            run_job_admin(shared, "list", None, None, args.json)
+        }
+        Some(Command::Show(args)) => {
+            reject_run_options(&session)?;
+            run_job_admin(shared, "show", Some(args.id), None, args.json)
+        }
+        Some(Command::Cancel(args)) => {
+            reject_run_options(&session)?;
+            run_job_admin(shared, "cancel", Some(args.id), None, args.json)
+        }
+        Some(Command::Attach(args)) | Some(Command::Wait(args)) => {
+            reject_run_options(&session)?;
+            run_job_attachment(shared, &args.id, args.json)
+        }
+        Some(Command::Send(args)) => {
+            reject_run_options(&session)?;
+            run_job_admin(shared, "send", Some(args.id), Some(args.text), false)
+        }
+        Some(Command::Answer(args)) => {
+            reject_run_options(&session)?;
+            run_job_admin(shared, "answer", Some(args.id), Some(args.text), false)
+        }
+        Some(Command::Ask(args)) => {
+            reject_run_options(&session)?;
+            run_job_admin(shared, "ask", None, Some(args.question), false)
         }
         Some(Command::Completions(args)) => {
             reject_run_options(&session)?;
@@ -236,6 +264,9 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
                     "--new requires the ansi function in an integrated interactive zsh",
                 ));
             }
+            if delegates(&session) {
+                return run_delegation(session, shared);
+            }
             let _guard = shell_turn_lock(&session, &shared)?;
             run_session(session, shared)
         }
@@ -278,18 +309,457 @@ fn render_completion_guidance(shell: Shell) {
     eprintln!("{guidance}");
 }
 
+pub(super) fn background_process() -> bool {
+    let Ok(terminal) = std::fs::File::open("/dev/tty") else {
+        return false;
+    };
+    nix::unistd::tcgetpgrp(&terminal).is_ok_and(|foreground| foreground != nix::unistd::getpgrp())
+}
+
+fn delegates(args: &CliSessionArgs) -> bool {
+    args.prompt.is_some()
+        && (background_process()
+            || env::var_os("ANSI_EXECUTOR_LEASE").is_some()
+            || (args.shell_session.is_none()
+                && env::var_os("ANSI_SESSION").is_some_and(|value| !value.is_empty())))
+}
+
+fn job_call(
+    client: &crate::host::IpcClient,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, CliError> {
+    let mut params = params
+        .as_object()
+        .cloned()
+        .ok_or_else(|| usage_error("job parameters must be an object"))?;
+    if let Ok(lease) = env::var("ANSI_EXECUTOR_LEASE") {
+        params.insert("lease".to_owned(), serde_json::Value::String(lease));
+    }
+    loop {
+        let value = client
+            .request("ansi.jobs", params.clone())
+            .map_err(session_backend_error)?;
+        if params["action"] != "wait_off" || value["ready"] != false {
+            return Ok(value);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError> {
+    if env::var_os("ANSI_EXECUTOR_LEASE").is_some()
+        && (args.agent.is_some() || args.instructions.is_some() || args.max_steps.is_some())
+    {
+        return Err(usage_error(
+            "model children inherit their parent's pinned agent, instructions, and step budget",
+        ));
+    }
+    if env::var_os("ANSI_AGENT_EXECUTION").is_some() && env::var_os("ANSI_EXECUTOR_LEASE").is_none()
+    {
+        return Err(usage_error(
+            "model delegation requires an active executor lease",
+        ));
+    }
+    if args.persistence.ephemeral
+        || args.persistence.local
+        || args.persistence.resume.is_some()
+        || args.persistence.continue_session
+        || args.persistence.choose
+        || args.persistence.name.is_some()
+    {
+        return Err(usage_error(
+            "delegated jobs use the durable runtime and their own session",
+        ));
+    }
+    let parent = args
+        .shell_session
+        .clone()
+        .or_else(|| env::var("ANSI_SESSION").ok());
+    if env::var_os("ANSI_EXECUTOR_LEASE").is_none()
+        && let Some(parent) = &parent
+    {
+        let database = super::inspect::database_path(shared.session_store.clone())?;
+        if !database.exists()
+            || !Projection::new(&Dispatch::open(&database).map_err(session_backend_error)?)
+                .shell_bindings()
+                .map_err(session_backend_error)?
+                .contains_key(parent)
+        {
+            return Err(usage_error(
+                "inherited lineage does not name a registered shell session",
+            ));
+        }
+    }
+    let notice = args.shell_history_notice.clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let received = Arc::new(AtomicUsize::new(0));
+    let _signal = CancellationSignal::job(Arc::clone(&cancelled), Arc::clone(&received))?;
+    let launch = resolve_launch(args, shared, &cancelled)?;
+    let prompt = launch
+        .prompt
+        .clone()
+        .ok_or_else(|| usage_error("a job requires a quoted objective"))?;
+    let input = launch.input.clone();
+    let database = std::path::absolute(&launch.database)?;
+    let workspace = std::fs::canonicalize(&launch.workspace)?;
+    let jsonl = launch.jsonl;
+    let socket = super::serve::ensure_job_runtime(&workspace, &database)?;
+    let client = crate::host::IpcClient::connect(&socket).map_err(session_backend_error)?;
+    let parent = match parent {
+        Some(parent) => parent,
+        None => {
+            let parent = format!("shell-{}", uuid::Uuid::new_v4());
+            let event =
+                shell_binding_event(&parent, &workspace, chrono::Utc::now().timestamp_millis());
+            let backend = Backend::attach(&socket, &database).map_err(session_backend_error)?;
+            backend.append(event).map_err(session_backend_error)?;
+            parent
+        }
+    };
+    let (host, _header) = open_host(launch)?;
+    let job = job_call(
+        &client,
+        serde_json::json!({
+            "action": "admit", "key": uuid::Uuid::new_v4().to_string(), "parent": parent,
+            "objective": prompt, "stdin": input, "cwd": std::env::current_dir()?,
+        "revision_id": host.revision_id(), "agent": host.agent_slug(), "history_notice": notice,
+        "strict_filter": strict_filter_input(),
+        }),
+    )?;
+    drop(host);
+    let delegated = env::var_os("ANSI_EXECUTOR_LEASE").is_some();
+    let id = job["id"].clone();
+    if delegated {
+        job_call(&client, serde_json::json!({"action": "wait_on", "id": id}))?;
+    }
+    let result = follow_job_client(&database, &socket, job, jsonl, cancelled, received);
+    if delegated {
+        let _released = job_call(&client, serde_json::json!({"action": "wait_off", "id": id}));
+    }
+    result
+}
+
+struct QuestionClient {
+    client: crate::host::IpcClient,
+    owner: String,
+    cancellation: Arc<AtomicBool>,
+    reader: Option<(
+        serde_json::Value,
+        std::sync::mpsc::Receiver<io::Result<String>>,
+    )>,
+    printed: bool,
+}
+
+impl QuestionClient {
+    fn new(socket: &Path, cancellation: Arc<AtomicBool>) -> Result<Self, CliError> {
+        Ok(Self {
+            client: crate::host::IpcClient::connect(socket).map_err(session_backend_error)?,
+            owner: uuid::Uuid::new_v4().to_string(),
+            cancellation,
+            reader: None,
+            printed: false,
+        })
+    }
+
+    fn poll(&mut self, session: &str) -> Result<(), crate::interpreter::InterpreterError> {
+        let error = |message: String| {
+            crate::interpreter::InterpreterError::from(crate::transcript::SessionError::invalid(
+                message,
+            ))
+        };
+        if self.cancellation.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if let Some((question, reader)) = &self.reader {
+            if !self.printed && !background_process() {
+                let mut terminal = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/tty")
+                    .map_err(|cause| error(cause.to_string()))?;
+                writeln!(
+                    terminal,
+                    "\n✦ {}",
+                    question["text"].as_str().unwrap_or_default()
+                )
+                .map_err(|cause| error(cause.to_string()))?;
+                terminal.flush().map_err(|cause| error(cause.to_string()))?;
+                self.printed = true;
+            }
+            match reader.try_recv() {
+                Ok(answer) => {
+                    let answer = answer.map_err(|cause| error(cause.to_string()))?;
+                    job_call(&self.client, serde_json::json!({"action": "answer", "id": session,
+                        "question_id": question["question_id"], "owner": self.owner, "text": answer}))
+                        .map_err(|cause| error(cause.to_string()))?;
+                    self.reader = None;
+                    self.printed = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(error("the terminal input reader stopped".to_owned()));
+                }
+            }
+            return Ok(());
+        }
+        let value = job_call(
+            &self.client,
+            serde_json::json!({"action": "questions", "id": session}),
+        )
+        .map_err(|cause| error(cause.to_string()))?;
+        let Some(question) = value["questions"]
+            .as_array()
+            .and_then(|questions| {
+                questions
+                    .iter()
+                    .find(|question| question["answer"].is_null() && question["closed"] != true)
+            })
+            .cloned()
+        else {
+            return Ok(());
+        };
+        if env::var_os("ANSI_EXECUTOR_LEASE").is_some() {
+            return Err(error(format!(
+                "job-needs-input: {session}: {}. Use ansi answer {session} 'answer', then ansi wait {session}; escalate with ansi ask if needed.",
+                question["text"].as_str().unwrap_or_default()
+            )));
+        }
+        let claim = job_call(
+            &self.client,
+            serde_json::json!({"action": "claim_input", "id": session,
+            "question_id": question["question_id"], "owner": self.owner, "pid": std::process::id()}),
+        );
+        if let Err(cause) = claim {
+            if cause.to_string().contains("another live client") {
+                return Ok(());
+            }
+            return Err(error(cause.to_string()));
+        }
+        let terminal = match std::fs::File::open("/dev/tty") {
+            Ok(terminal) => terminal,
+            Err(cause) => {
+                let _cancelled = self.client.request("session.cancel", serde_json::json!({
+                    "session_id": session, "run_id": question["run"], "reason": "no controlling terminal is available for the question",
+                }).as_object().unwrap().clone());
+                return Err(error(format!(
+                    "cannot ask without a controlling terminal: {cause}"
+                )));
+            }
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("ansi-question".to_owned())
+            .spawn(move || {
+                use std::io::BufRead as _;
+                let mut line = String::new();
+                let result = io::BufReader::new(terminal)
+                    .read_line(&mut line)
+                    .and_then(|count| {
+                        if count == 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "terminal input closed",
+                            ));
+                        }
+                        Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+                    });
+                let _sent = sender.send(result);
+            })
+            .map_err(|cause| error(cause.to_string()))?;
+        self.reader = Some((question, receiver));
+        Ok(())
+    }
+}
+
+fn configure_questions(host: &mut InteractiveHost, socket: &Path) -> Result<(), CliError> {
+    let mut questions = QuestionClient::new(socket, host.cancellation_flag())?;
+    host.set_question_poll(Box::new(move |session| questions.poll(session)));
+    Ok(())
+}
+
+fn strict_filter_input() -> bool {
+    let Ok(input) = nix::sys::stat::fstat(io::stdin()) else {
+        return false;
+    };
+    let kind = nix::sys::stat::SFlag::from_bits_truncate(
+        input.st_mode & nix::sys::stat::SFlag::S_IFMT.bits(),
+    );
+    !io::stdout().is_terminal()
+        && (kind == nix::sys::stat::SFlag::S_IFIFO || kind == nix::sys::stat::SFlag::S_IFREG)
+}
+
+fn run_ask(client: &crate::host::IpcClient, question: &str) -> Result<u8, CliError> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let received = Arc::new(AtomicUsize::new(0));
+    let _signal = CancellationSignal::job(Arc::clone(&cancelled), Arc::clone(&received))?;
+    let question = job_call(
+        client,
+        serde_json::json!({"action": "ask", "text": question}),
+    )?;
+    loop {
+        if cancelled.load(Ordering::SeqCst) {
+            return Ok(interruption_exit_code(&received));
+        }
+        let question = job_call(
+            client,
+            serde_json::json!({"action": "question_show", "question_id": question["question_id"]}),
+        )?;
+        if let Some(answer) = question["answer"]["text"].as_str()
+            && question["ready"] != false
+        {
+            println!("{answer}");
+            return Ok(0);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+fn run_job_admin(
+    shared: SharedArgs,
+    action: &str,
+    id: Option<String>,
+    text: Option<String>,
+    json: bool,
+) -> Result<u8, CliError> {
+    let database = super::inspect::database_path(shared.session_store)?;
+    let workspace = super::inspect::canonical_workspace(shared.workspace.as_deref())?;
+    let socket = super::serve::ensure_job_runtime(&workspace, &database)?;
+    let client = crate::host::IpcClient::connect(&socket).map_err(session_backend_error)?;
+    if action == "ask" {
+        return run_ask(
+            &client,
+            text.as_deref()
+                .ok_or_else(|| usage_error("provide a question"))?,
+        );
+    }
+    let value = job_call(
+        &client,
+        serde_json::json!({"action": action, "id": id, "text": text}),
+    )?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(session_backend_error)?
+        );
+    } else if action == "list" {
+        for job in value["jobs"].as_array().into_iter().flatten() {
+            println!(
+                "{}  {}  {}  {}",
+                job["id"].as_str().unwrap_or_default(),
+                job["status"].as_str().unwrap_or_default(),
+                job["objective"].as_str().unwrap_or_default(),
+                job["workspace"]["directory"].as_str().unwrap_or_default()
+            );
+        }
+        for setup in value["setups"].as_array().into_iter().flatten() {
+            println!(
+                "{}  setup_failed  {}",
+                setup["id"].as_str().unwrap_or_default(),
+                setup["directory"].as_str().unwrap_or_default()
+            );
+        }
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(session_backend_error)?
+        );
+    }
+    Ok(0)
+}
+
+fn run_job_attachment(shared: SharedArgs, id: &str, json: bool) -> Result<u8, CliError> {
+    let database = super::inspect::database_path(shared.session_store)?;
+    let workspace = super::inspect::canonical_workspace(shared.workspace.as_deref())?;
+    let socket = super::serve::ensure_job_runtime(&workspace, &database)?;
+    let client = crate::host::IpcClient::connect(&socket).map_err(session_backend_error)?;
+    let job = job_call(&client, serde_json::json!({"action": "show", "id": id}))?;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let received = Arc::new(AtomicUsize::new(0));
+    let _signal = CancellationSignal::job(Arc::clone(&cancelled), Arc::clone(&received))?;
+    let delegated = env::var_os("ANSI_EXECUTOR_LEASE").is_some();
+    if delegated {
+        job_call(&client, serde_json::json!({"action": "wait_on", "id": id}))?;
+    }
+    let result = follow_job_client(&database, &socket, job, json, cancelled, received);
+    if delegated {
+        let _released = job_call(&client, serde_json::json!({"action": "wait_off", "id": id}));
+    }
+    result
+}
+
+fn follow_job_client(
+    database: &Path,
+    socket: &Path,
+    job: serde_json::Value,
+    json: bool,
+    cancelled: Arc<AtomicBool>,
+    received: Arc<AtomicUsize>,
+) -> Result<u8, CliError> {
+    let id = job["id"]
+        .as_str()
+        .ok_or_else(|| usage_error("the runtime returned no job ID"))?;
+    let mut host = InteractiveHost::attach(
+        InteractiveConfig {
+            workspace: PathBuf::from(
+                job["workspace"]["directory"]
+                    .as_str()
+                    .ok_or_else(|| usage_error("the job has no workspace"))?,
+            ),
+            database: database.to_path_buf(),
+            agent: InteractiveAgent::BuiltIn { instructions: None },
+            session: Some(id.to_owned()),
+            name: None,
+            step_budget: StepBudget::Unlimited,
+        },
+        socket,
+    )
+    .map_err(session_backend_error)?;
+    configure_questions(&mut host, socket)?;
+    let _signal = CancellationSignal::job(host.cancellation_flag(), Arc::clone(&received))?;
+    let client = crate::host::IpcClient::connect(socket).map_err(session_backend_error)?;
+    let mut output = CliOutput::job(1, json);
+    let mut completion = TurnOutcome::Failed;
+    let mut rendering = Ok(());
+    let result = host.follow_job(
+        &job,
+        &mut || {
+            let _status = job_call(&client, serde_json::json!({"action": "show", "id": id}))
+                .map_err(|error| crate::transcript::SessionError::invalid(error.to_string()))?;
+            Ok(())
+        },
+        &mut |event| {
+            if let crate::interpreter::InterpreterEvent::TurnFinished { outcome, .. } = &event {
+                completion = *outcome;
+            }
+            if rendering.is_ok() {
+                rendering = output.render(&event);
+            }
+        },
+    );
+    output.finish_turn(completion)?;
+    output.finish()?;
+    rendering?;
+    if let Err(error) = result {
+        if error.to_string().contains("job-needs-input:") {
+            eprintln!("{error}");
+            return Ok(3);
+        }
+        return Err(session_backend_error(error));
+    }
+    if cancelled.load(Ordering::SeqCst) || received.load(Ordering::SeqCst) != 0 {
+        return Ok(interruption_exit_code(&received));
+    }
+    Ok(match completion {
+        TurnOutcome::Succeeded => 0,
+        TurnOutcome::Failed => 1,
+        TurnOutcome::Blocked => 3,
+        TurnOutcome::Cancelled => 130,
+    })
+}
+
 fn shell_turn_lock(
     args: &CliSessionArgs,
     shared: &SharedArgs,
 ) -> Result<Option<std::fs::File>, CliError> {
-    if let Ok(terminal) = std::fs::File::open("/dev/tty")
-        && let Ok(foreground) = nix::unistd::tcgetpgrp(&terminal)
-        && foreground != nix::unistd::getpgrp()
-    {
-        return Err(usage_error(
-            "background agent jobs arrive in v1; run ansi in the foreground",
-        ));
-    }
     let Some(session) = args.shell_session.as_deref() else {
         return Ok(None);
     };
@@ -339,6 +809,27 @@ fn run_init(args: InitArgs, shared: SharedArgs) -> Result<u8, CliError> {
     io::stdout().write_all(script.as_bytes())?;
     Ok(0)
 }
+
+const JOB_EXECUTOR_SCRIPT: &str = r#"
+exec </dev/null 2>&"$ANSI_EXECUTOR_STDERR_FD"
+eval "exec ${ANSI_EXECUTOR_STDERR_FD}>&-"
+unset ANSI_EXECUTOR_STDERR_FD
+set -m
+set +H
+if [[ -n ${ANSI_EXECUTOR_READY-} ]]; then
+  while [[ ! -f $ANSI_EXECUTOR_READY ]]; do sleep 0.01; done
+  unset ANSI_EXECUTOR_READY
+fi
+_ansi_command_finished() {
+  local ansi_status=$?
+  trap - EXIT
+  printf '%s\n' "$ansi_status" > "$ANSI_EXECUTOR_STATUS"
+  wait
+  exit "$ansi_status"
+}
+trap _ansi_command_finished EXIT
+eval "$1"
+"#;
 
 fn shell_records(
     database: &Path,
@@ -434,6 +925,42 @@ fn run_shell_control(command: &str, arguments: &[std::ffi::OsString]) -> Result<
         );
     }
     match (command, values.as_slice()) {
+        ("__shell-host", [workspace, database]) => {
+            return super::serve::run_job_host(Path::new(workspace), Path::new(database));
+        }
+        ("__shell-executor", [terminal, completion, source]) => {
+            use std::os::fd::AsRawFd as _;
+            use std::os::unix::process::CommandExt as _;
+
+            nix::unistd::setsid().map_err(io::Error::from)?;
+            let terminal = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(terminal)?;
+            rustix::process::ioctl_tiocsctty(&terminal).map_err(io::Error::from)?;
+            let stderr = rustix::io::dup(io::stderr()).map_err(io::Error::from)?;
+            nix::fcntl::fcntl(
+                &stderr,
+                nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
+            )
+            .map_err(io::Error::from)?;
+            let error = std::process::Command::new("/bin/bash")
+                .args([
+                    "--noprofile",
+                    "--norc",
+                    "-i",
+                    "-c",
+                    JOB_EXECUTOR_SCRIPT,
+                    "ansi-executor",
+                    source,
+                ])
+                .env("ANSI_EXECUTOR_STATUS", completion)
+                .env("ANSI_EXECUTOR_STDERR_FD", stderr.as_raw_fd().to_string())
+                .stdin(terminal.try_clone()?)
+                .stderr(terminal)
+                .exec();
+            return Err(error.into());
+        }
         ("__shell-new", arguments) => {
             let mut argv = vec!["ansi"];
             argv.extend_from_slice(arguments);
@@ -678,6 +1205,7 @@ _ansi_preexec() {
 _ansi_import_history() {
   local cursor identity source
   local -i complete=0
+  builtin zf_rm -f -- "$_ANSI_IMPORT_NOTICE" || return 1
   while IFS= read -r -d '' cursor && IFS= read -r -d '' identity && IFS= read -r -d '' source; do
     if [[ $cursor == done ]]; then
       complete=1
@@ -690,7 +1218,6 @@ _ansi_import_history() {
     _ANSI_CURSOR=$cursor
   done < <(command "$_ANSI_EXE" __shell-history "$_ANSI_DATABASE" "$_ANSI_SESSION" "$_ANSI_CURSOR" 2>/dev/null)
   if (( complete )); then
-    builtin zf_rm -f -- "$_ANSI_IMPORT_NOTICE" || return 1
     _ANSI_IMPORT_NEEDED=0
     return 0
   fi
@@ -790,7 +1317,18 @@ fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError>
     let jsonl = launch.jsonl;
     let prompt = launch.prompt.clone();
     let persistent = launch.ephemeral.is_none();
+    let database = launch.database.clone();
     let (mut backend, header) = open_host(launch)?;
+    if shell_bound && let Some(socket) = served_socket(&database)? {
+        configure_questions(&mut backend, &socket)?;
+        if let Some(notice) = &shell_history_notice {
+            let client = crate::host::IpcClient::connect(&socket).map_err(session_backend_error)?;
+            job_call(
+                &client,
+                serde_json::json!({"action": "history_notice", "id": backend.session_name(), "path": notice}),
+            )?;
+        }
+    }
     let _signal = CancellationSignal::register(
         backend.cancellation_flag(),
         Arc::clone(&received),
@@ -837,6 +1375,12 @@ fn resolve_launch(
     shared: SharedArgs,
     cancelled: &AtomicBool,
 ) -> Result<SessionLaunch, CliError> {
+    if env::var_os("ANSI_AGENT_EXECUTION").is_some() && env::var_os("ANSI_EXECUTOR_LEASE").is_none()
+    {
+        return Err(usage_error(
+            "model delegation requires an active executor lease",
+        ));
+    }
     let CliSessionArgs {
         prompt,
         max_steps,
@@ -853,9 +1397,6 @@ fn resolve_launch(
     }
     if let Some(workspace) = &shared.workspace {
         require_workspace_directory(workspace)?;
-    }
-    if std::env::var_os("ANSI_AGENT_EXECUTION").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        return Err(usage_error("agent delegation is not supported in v0"));
     }
     let invocation = match (&shell_session, &shell_workspace) {
         (Some(session), Some(_workspace)) => {
@@ -877,17 +1418,20 @@ fn resolve_launch(
             }
             Some(InvocationContext::Shell {
                 cwd: std::env::current_dir()?,
+                strict_filter: strict_filter_input(),
             })
         }
         (None, None) => {
-            if let Some(session) = std::env::var_os("ANSI_SESSION")
-                && !session.is_empty()
+            if background_process()
+                || std::env::var_os("ANSI_SESSION").is_some_and(|session| !session.is_empty())
             {
-                return Err(usage_error(
-                    "agent delegation is not supported in v0; unset ANSI_SESSION to start independently",
-                ));
+                Some(InvocationContext::Shell {
+                    cwd: std::env::current_dir()?,
+                    strict_filter: strict_filter_input(),
+                })
+            } else {
+                None
             }
-            None
         }
         (Some(_), None) | (None, Some(_)) => {
             return Err(usage_error(
@@ -920,7 +1464,7 @@ fn resolve_launch(
     } else {
         match shared.session_store {
             Some(database) => (database, None),
-            None => (default_runtime_database()?, None),
+            None => (super::inspect::database_path(None)?, None),
         }
     };
     if persistence.choose {
@@ -998,7 +1542,13 @@ fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, String), CliErro
             refuse_served_database(&database)?;
             None
         }
-        RuntimeChoice::Automatic => served_socket(&database)?,
+        RuntimeChoice::Automatic => {
+            if invocation.as_ref().is_some_and(InvocationContext::is_shell) {
+                Some(super::serve::ensure_job_runtime(&workspace, &database)?)
+            } else {
+                served_socket(&database)?
+            }
+        }
     };
     let config = InteractiveConfig {
         workspace,
@@ -1044,13 +1594,7 @@ fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, String), CliErro
 
 /// Returns the server socket when a server serves this database.
 fn served_socket(database: &std::path::Path) -> Result<Option<PathBuf>, CliError> {
-    let state_dir = database
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let paths = crate::host::runtime_services::RuntimePaths::new(state_dir);
-    if paths.dispatch() != database {
-        return Ok(None);
-    }
+    let paths = crate::host::runtime_services::RuntimePaths::for_database(database)?;
     let held =
         super::serve::lease_is_held(&paths).map_err(|error| CliError::Io { message: error })?;
     if !held {
@@ -1197,6 +1741,25 @@ struct CancellationSignal {
 }
 
 impl CancellationSignal {
+    fn job(cancelled: Arc<AtomicBool>, received: Arc<AtomicUsize>) -> io::Result<Self> {
+        let mut registration = Self {
+            registrations: Vec::new(),
+        };
+        for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+            registration
+                .registrations
+                .push(signal_hook::flag::register_usize(
+                    signal,
+                    Arc::clone(&received),
+                    signal as usize,
+                )?);
+            registration
+                .registrations
+                .push(signal_hook::flag::register(signal, Arc::clone(&cancelled))?);
+        }
+        Ok(registration)
+    }
+
     fn register(
         cancelled: Arc<AtomicBool>,
         received: Arc<AtomicUsize>,
@@ -1207,7 +1770,6 @@ impl CancellationSignal {
         };
         let mut signals = vec![signal_hook::consts::SIGINT];
         if shell_bound {
-            signals.push(signal_hook::consts::SIGHUP);
             signals.push(signal_hook::consts::SIGTERM);
         }
         for signal in signals {
@@ -1267,16 +1829,6 @@ fn refuse_served_database(database: &std::path::Path) -> Result<(), CliError> {
         )));
     }
     Ok(())
-}
-
-/// Returns the shared runtime database every workspace uses by default.
-fn default_runtime_database() -> Result<PathBuf, CliError> {
-    let Some(home) = std::env::var_os("HOME") else {
-        return Err(usage_error(
-            "HOME is not set; pass --session-store to choose the runtime database",
-        ));
-    };
-    Ok(PathBuf::from(home).join(".ansi").join("ansi.sqlite"))
 }
 
 #[cfg(test)]

@@ -26,6 +26,7 @@ use super::CliError;
 pub(super) enum CliOutput {
     Human(HumanTurnPresenter<io::Stdout>),
     Shell(ShellOutput<io::Stderr, io::Stdout>),
+    Job(ShellOutput<JobOutput<io::Stderr>, JobOutput<io::Stdout>>),
     Raw {
         trace: ReplRenderer<io::Stderr>,
         assistant: String,
@@ -70,10 +71,30 @@ impl CliOutput {
         ))
     }
 
+    pub(super) fn job(turn: u64, json: bool) -> Self {
+        if json {
+            return Self::Json;
+        }
+        let stdout = io::stdout();
+        let stderr = io::stderr();
+        let stdout_terminal = stdout.is_terminal();
+        let stderr_terminal = stderr.is_terminal();
+        let style = OutputStyle::detect(&stderr);
+        Self::Job(ShellOutput::new(
+            JobOutput(stderr, "ANSI_CAPTURE_STDERR"),
+            JobOutput(stdout, "ANSI_CAPTURE_STDOUT"),
+            turn,
+            style,
+            stdout_terminal,
+            stderr_terminal,
+        ))
+    }
+
     pub(super) fn is_human(&self) -> bool {
         match self {
             Self::Human(_renderer) => true,
             Self::Shell(_output) => false,
+            Self::Job(_output) => false,
             Self::Raw {
                 trace: _trace,
                 assistant: _assistant,
@@ -86,6 +107,7 @@ impl CliOutput {
         match self {
             Self::Human(presenter) => presenter.begin_submission(turn, mode),
             Self::Shell(output) => output.begin_submission(turn),
+            Self::Job(output) => output.begin_submission(turn),
             Self::Raw {
                 trace,
                 assistant: _assistant,
@@ -102,6 +124,7 @@ impl CliOutput {
                 require_open_output(&io::stderr())?;
                 presenter.render(output)
             }
+            Self::Job(presenter) => presenter.render(output),
             Self::Raw { trace, assistant } => render_raw(trace, assistant, output),
             Self::Json => {
                 let output = serde_json::to_string(&json!({
@@ -120,6 +143,7 @@ impl CliOutput {
         match self {
             Self::Human(presenter) => presenter.flush(),
             Self::Shell(output) => output.flush(),
+            Self::Job(output) => output.flush(),
             Self::Raw { trace, assistant } => {
                 trace.flush()?;
                 let mut stdout = io::stdout().lock();
@@ -138,6 +162,7 @@ impl CliOutput {
         match self {
             Self::Human(presenter) => presenter.finish_turn(completion),
             Self::Shell(output) => output.finish_turn(completion),
+            Self::Job(output) => output.finish_turn(completion),
             Self::Raw {
                 trace,
                 assistant: _assistant,
@@ -148,6 +173,31 @@ impl CliOutput {
 }
 
 const MAX_ASSISTANT_BYTES: usize = 1024 * 1024;
+
+pub(super) struct JobOutput<W>(W, &'static str);
+
+impl<W: Write + IsTerminal + AsFd> Write for JobOutput<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if super::entry::background_process() {
+            if self.0.is_terminal() {
+                return Ok(bytes.len());
+            }
+            if let Ok(path) = std::env::var(self.1)
+                && let Ok(capture) = std::fs::File::open(path)
+                && let (Ok(capture), Ok(output)) = (fstat(&capture), fstat(&self.0))
+                && capture.st_dev == output.st_dev
+                && capture.st_ino == output.st_ino
+            {
+                return Ok(bytes.len());
+            }
+        }
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
 
 /// Keeps generated artifacts composable while the shell displays agent activity.
 pub(super) struct ShellOutput<T, W> {

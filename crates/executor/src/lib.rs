@@ -111,6 +111,8 @@ pub struct ShellContext {
     pub event_id: Option<String>,
     /// Variables set in the child's environment, overriding inherited ones.
     pub environment: BTreeMap<String, String>,
+    /// Keeps explicit deadlines active while agent jobs wait for input or children.
+    pub explicit_timeout: bool,
 }
 
 /// Performs workspace tool calls against one target.

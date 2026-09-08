@@ -126,7 +126,72 @@ pub(super) fn run_serve(_args: ServeArgs, shared: SharedArgs) -> Result<u8, CliE
         .map_err(|error| CliError::Io {
             message: format!("cannot start the server runtime: {error}"),
         })?;
-    runtime.block_on(serve(workspace, paths))
+    runtime.block_on(serve(workspace, paths, RuntimeOwnerMode::Foreground))
+}
+
+pub(super) fn run_job_host(workspace: &Path, database: &Path) -> Result<u8, CliError> {
+    nix::unistd::setsid().map_err(io::Error::from)?;
+    let workspace = fs::canonicalize(workspace)?;
+    let paths = RuntimePaths::for_database(database)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(serve(workspace, paths, RuntimeOwnerMode::Detached))
+}
+
+pub(super) fn ensure_job_runtime(workspace: &Path, database: &Path) -> Result<PathBuf, CliError> {
+    let paths = RuntimePaths::for_database(database)?;
+    fs::create_dir_all(paths.state_dir())?;
+    let mut child = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if child.is_none() && !lease_is_held(&paths).map_err(session_backend_error)? {
+            let log = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(paths.log())?;
+            child = Some(
+                std::process::Command::new(std::env::current_exe()?)
+                    .arg("__shell-host")
+                    .arg(workspace)
+                    .arg(paths.dispatch())
+                    .env_remove("ANSI_SESSION")
+                    .env_remove("ANSI_AGENT_EXECUTION")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(log.try_clone()?)
+                    .stderr(log)
+                    .spawn()?,
+            );
+        }
+        if lease_is_held(&paths).map_err(session_backend_error)?
+            && let Some(metadata) = RuntimeMetadata::read(&paths).map_err(session_backend_error)?
+            && metadata.phase == RuntimePhase::Running
+            && metadata.socket.exists()
+            && let Ok(client) = crate::host::IpcClient::connect_with_timeout(
+                &metadata.socket,
+                Duration::from_millis(250),
+            )
+            && client.instance_id() == Some(metadata.instance_id.as_str())
+        {
+            return Ok(metadata.socket);
+        }
+        if let Some(child) = &mut child
+            && let Some(status) = child.try_wait()?
+            && !status.success()
+        {
+            return Err(session_backend_error(format!(
+                "job runtime startup failed ({status}); see {}",
+                paths.log().display()
+            )));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(session_backend_error(format!(
+                "job runtime did not become ready; see {}",
+                paths.log().display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 pub(super) fn run_status(shared: SharedArgs, json: bool) -> Result<u8, CliError> {
@@ -195,8 +260,7 @@ pub(super) fn run_stop(shared: SharedArgs) -> Result<u8, CliError> {
 
 fn runtime_paths(explicit: Option<PathBuf>) -> Result<RuntimePaths, CliError> {
     let database = database_path(explicit)?;
-    let state_dir = database.parent().unwrap_or_else(|| Path::new("."));
-    Ok(RuntimePaths::new(state_dir))
+    Ok(RuntimePaths::for_database(database)?)
 }
 
 fn print_status(report: &StatusReport) -> Result<(), CliError> {
@@ -237,14 +301,26 @@ fn print_status(report: &StatusReport) -> Result<(), CliError> {
 }
 
 /// Owns the runtime for one state directory until a signal or `ansi stop`.
-async fn serve(workspace: PathBuf, paths: RuntimePaths) -> Result<u8, CliError> {
+async fn serve(
+    workspace: PathBuf,
+    paths: RuntimePaths,
+    mode: RuntimeOwnerMode,
+) -> Result<u8, CliError> {
     fs::create_dir_all(paths.state_dir())?;
     let lease = match RuntimeLease::acquire(paths.clone()) {
         Ok(lease) => lease,
         Err(error) if error.kind() == RuntimeLifecycleErrorKind::LeaseHeld => {
+            if mode == RuntimeOwnerMode::Detached {
+                return Ok(0);
+            }
             let report = probe_runtime(&paths).await;
             return match report.pid {
                 Some(pid) if report.status == DaemonStatus::Running => {
+                    let client = crate::host::IpcClient::connect(paths.socket())
+                        .map_err(session_backend_error)?;
+                    client
+                        .request("ansi.runtime.serve", Map::new())
+                        .map_err(session_backend_error)?;
                     println!("Runtime is already running.\nPID: {pid}");
                     Ok(0)
                 }
@@ -258,16 +334,23 @@ async fn serve(workspace: PathBuf, paths: RuntimePaths) -> Result<u8, CliError> 
     lease
         .reconcile_stale_sockets()
         .map_err(session_backend_error)?;
-    let state =
-        Arc::new(ApplicationState::start(&workspace, &paths).map_err(session_backend_error)?);
-    let revision = state.revision().map_err(session_backend_error)?;
-    match check_project_models(&revision).await {
-        Ok(warnings) => {
-            for warning in warnings {
-                eprintln!("warning: {warning}");
-            }
+    let state = Arc::new(
+        match mode {
+            RuntimeOwnerMode::Foreground => ApplicationState::start(&workspace, &paths),
+            RuntimeOwnerMode::Detached => ApplicationState::start_sessions(&workspace, &paths),
         }
-        Err(error) => eprintln!("warning: {error}"),
+        .map_err(session_backend_error)?,
+    );
+    let revision = state.revision().map_err(session_backend_error)?;
+    if mode == RuntimeOwnerMode::Foreground {
+        match check_project_models(&revision).await {
+            Ok(warnings) => {
+                for warning in warnings {
+                    eprintln!("warning: {warning}");
+                }
+            }
+            Err(error) => eprintln!("warning: {error}"),
+        }
     }
     let instance_id = uuid::Uuid::new_v4().to_string();
     let server = Server::bind(Arc::clone(&state), &paths, &instance_id)
@@ -277,7 +360,7 @@ async fn serve(workspace: PathBuf, paths: RuntimePaths) -> Result<u8, CliError> 
     let mut metadata = RuntimeMetadata::new(
         &instance_id,
         std::process::id(),
-        RuntimeOwnerMode::Foreground,
+        mode,
         RuntimePhase::Running,
         &workspace,
         &paths,

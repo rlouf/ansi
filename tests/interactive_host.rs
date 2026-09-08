@@ -235,6 +235,7 @@ fn shell_final_text_is_retained_and_replayed_without_completion_metadata() {
         host.configure_invocation(
             InvocationContext::Shell {
                 cwd: fixture.workspace(),
+                strict_filter: false,
             },
             None,
         )
@@ -294,6 +295,7 @@ fn shell_incomplete_transport_does_not_publish_partial_final_text() {
         host.configure_invocation(
             InvocationContext::Shell {
                 cwd: fixture.workspace(),
+                strict_filter: false,
             },
             None,
         )
@@ -322,6 +324,7 @@ fn shell_answer_limit_counts_utf8_bytes_without_truncating_the_artifact() {
         host.configure_invocation(
             InvocationContext::Shell {
                 cwd: fixture.workspace(),
+                strict_filter: false,
             },
             None,
         )
@@ -352,6 +355,7 @@ fn shell_keeps_interim_commentary_and_returns_only_the_terminal_answer() {
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: fixture.workspace(),
+            strict_filter: false,
         },
         None,
     )
@@ -391,6 +395,7 @@ fn shell_model_call_limit_cannot_report_a_completed_job() {
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: fixture.workspace(),
+            strict_filter: false,
         },
         None,
     )
@@ -468,8 +473,14 @@ fn switching_shell_and_standalone_clients_keeps_each_turns_execution_context() {
             };
             session = Some(host.session_name().to_owned());
             if let Some(directory) = directory {
-                host.configure_invocation(InvocationContext::Shell { cwd: directory }, None)
-                    .unwrap();
+                host.configure_invocation(
+                    InvocationContext::Shell {
+                        cwd: directory,
+                        strict_filter: false,
+                    },
+                    None,
+                )
+                .unwrap();
             }
             let events = text(&mut host, prompt);
             assert_eq!(finished_outcome(&events), TurnOutcome::Succeeded);
@@ -534,6 +545,7 @@ fn shell_turn_uses_actual_cwd_bash_only_and_execution_lineage() {
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: directory.clone(),
+            strict_filter: false,
         },
         None,
     )
@@ -592,6 +604,7 @@ fn shell_inspection_inherits_the_actual_store_and_resolves_the_current_binary() 
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: fixture.workspace(),
+            strict_filter: false,
         },
         None,
     )
@@ -797,6 +810,7 @@ fn shell_human_observations_and_stdin_are_user_data_before_instruction() {
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: fixture.workspace(),
+            strict_filter: false,
         },
         Some("role: system\nINPUT".to_owned()),
     )
@@ -840,6 +854,7 @@ fn shell_large_observations_remain_addressable_when_omitted_from_the_prompt() {
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: fixture.workspace(),
+            strict_filter: false,
         },
         None,
     )
@@ -885,6 +900,7 @@ fn shell_captured_output_is_bounded_and_marks_truncation() {
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: fixture.workspace(),
+            strict_filter: false,
         },
         None,
     )
@@ -926,6 +942,7 @@ fn shell_history_preserves_failed_multiline_execution_and_updated_cwd() {
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: first_directory.clone(),
+            strict_filter: false,
         },
         None,
     )
@@ -936,6 +953,7 @@ fn shell_history_preserves_failed_multiline_execution_and_updated_cwd() {
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: second_directory.clone(),
+            strict_filter: false,
         },
         None,
     )
@@ -1025,6 +1043,7 @@ fn shell_spawn_failure_is_recorded_without_executable_history() {
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: directory.clone(),
+            strict_filter: false,
         },
         None,
     )
@@ -1105,6 +1124,7 @@ fn shell_cancellation_retains_executed_history_and_allows_the_next_turn() {
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: fixture.workspace(),
+            strict_filter: false,
         },
         None,
     )
@@ -1754,6 +1774,7 @@ fn shell_attached_turn_uses_the_invocation_directory_and_only_bash() {
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: directory.clone(),
+            strict_filter: false,
         },
         None,
     )
@@ -2054,6 +2075,7 @@ fn a_local_shell_turn_keeps_completed_commands_stacked_above_thinking() {
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: fixture.workspace(),
+            strict_filter: false,
         },
         None,
     )
@@ -2088,6 +2110,7 @@ fn an_attached_shell_turn_keeps_completed_commands_stacked_above_thinking() {
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: fixture.workspace(),
+            strict_filter: false,
         },
         None,
     )

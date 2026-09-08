@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Write as _};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -119,7 +119,7 @@ impl IpcClient {
                 .map(str::to_owned)
         });
         let (commands, command_receiver) = mpsc::channel::<Command>();
-        let (event_sender, events) = mpsc::channel();
+        let (event_sender, events) = mpsc::sync_channel(256);
         link.events = Some(event_sender);
         let thread = thread::Builder::new()
             .name("ansi-ipc-client".to_owned())
@@ -245,7 +245,7 @@ struct Link {
     session: Session,
     reader: BufReader<UnixStream>,
     writer: UnixStream,
-    events: Option<Sender<Event>>,
+    events: Option<SyncSender<Event>>,
     timeout: Duration,
 }
 
@@ -358,7 +358,7 @@ impl Link {
             return;
         };
         if let Ok(event) = serde_json::from_value::<Event>(event.clone()) {
-            let _sent = events.send(event);
+            let _sent = events.try_send(event);
         }
     }
 

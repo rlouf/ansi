@@ -36,6 +36,129 @@ use ansi_manifest::{
 use serde_json::{Map, Value, json};
 use tempfile::tempdir;
 
+#[test]
+fn job_snapshot_preserves_dirty_inputs_and_the_parent_index() {
+    use ansi::host::project_revision::JobWorkspace;
+    use std::process::Command;
+
+    let directory = tempdir().unwrap();
+    let repository = directory.path().join("repository with space ");
+    fs::create_dir_all(repository.join("nested")).unwrap();
+    let git = |arguments: &[&str]| {
+        let output = Command::new("git")
+            .args(arguments)
+            .current_dir(&repository)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@localhost")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@localhost")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    fs::write(repository.join("nested/tracked"), "committed\n").unwrap();
+    fs::write(repository.join(".gitignore"), "ignored\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "fixture"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    fs::write(repository.join("nested/tracked"), "staged\n").unwrap();
+    git(&["add", "nested/tracked"]);
+    fs::write(repository.join("nested/tracked"), "working copy\n").unwrap();
+    fs::write(repository.join("untracked"), "included\n").unwrap();
+    fs::write(repository.join("ignored"), "excluded\n").unwrap();
+    let index = fs::read(repository.join(".git/index")).unwrap();
+    let status = git(&["status", "--porcelain=v1"]);
+    let workspace = JobWorkspace::snapshot(
+        &repository.join("nested"),
+        &directory.path().join("child"),
+        "ansi/job-fixture",
+    )
+    .unwrap();
+    assert_eq!(workspace.original_head, head);
+    assert_eq!(
+        fs::read_to_string(workspace.cwd.join("tracked")).unwrap(),
+        "working copy\n"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.directory.join("untracked")).unwrap(),
+        "included\n"
+    );
+    assert!(!workspace.directory.join("ignored").exists());
+    assert_eq!(git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(fs::read(repository.join(".git/index")).unwrap(), index);
+    assert_eq!(git(&["status", "--porcelain=v1"]), status);
+    fs::write(workspace.cwd.join("tracked"), "child edit\n").unwrap();
+    let output = Command::new("git")
+        .args(["diff", "--name-only", &workspace.input_snapshot])
+        .current_dir(&workspace.directory)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "nested/tracked"
+    );
+    assert_eq!(
+        fs::read_to_string(repository.join("nested/tracked")).unwrap(),
+        "working copy\n"
+    );
+}
+
+#[test]
+fn job_snapshot_refuses_non_repositories_and_unborn_or_merging_trees() {
+    use ansi::host::project_revision::JobWorkspace;
+    use std::process::Command;
+
+    let directory = tempdir().unwrap();
+    let repository = directory.path().join("repository");
+    fs::create_dir(&repository).unwrap();
+    let destination = directory.path().join("child");
+    assert!(JobWorkspace::snapshot(&repository, &destination, "ansi/job-fixture").is_err());
+    assert!(!destination.exists());
+    assert!(
+        Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&repository)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(JobWorkspace::snapshot(&repository, &destination, "ansi/job-fixture").is_err());
+    assert!(!destination.exists());
+    assert!(
+        Command::new("git")
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@localhost",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "fixture"
+            ])
+            .current_dir(&repository)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(repository.join(".git/MERGE_HEAD"), "unresolved\n").unwrap();
+    let error = JobWorkspace::snapshot(&repository, &destination, "ansi/job-fixture").unwrap_err();
+    assert!(error.to_string().contains("MERGE_HEAD"), "{error}");
+    assert!(!destination.exists());
+}
+
 fn draft() -> DraftEvent {
     DraftEvent {
         event_type: "runtime.effect.started".to_owned(),

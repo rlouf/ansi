@@ -1,5 +1,76 @@
 # Architecture
 
+Job cancellation records intent before signalling workers and their private
+executor process groups. Cancelling a foreground turn addresses children of
+that run, while `ansi cancel JOB` addresses the job subtree. Client suspension,
+terminal loss, and unexpected disconnect detach; SIGINT and SIGTERM cancel.
+Runtime shutdown services executor cleanup until the workers have stopped.
+Recovery expands durable subtree/run cancellation intents before new work can
+start, including when a crash interrupted propagation to descendants.
+Clarification from a strict filter ends the turn with status 3 and no stdout
+artifact. It cannot become a successful answer after a failed question tool.
+
+Each terminal child turn stores one compact result and one parent join, keyed
+by its queue identity. Results retain the branch, input snapshot, worktree,
+bounded summary, and changes relative to the snapshot. The parent timeline
+exposes joins between turns as source-labelled observations. It never inserts
+a synthetic tool result or changes an in-flight model request. Descendant
+commands retain their own session and execution IDs when projected into the
+root shell's history. Completion recreates its import notice; the shell clears
+the notice before reading so concurrent completions cannot lose their wakeup.
+
+Waiting parents yield execution capacity and authored locks without releasing
+their invocation claims. Resumption reacquires both, including before an
+answered `ansi ask` or synchronous child command returns to its Bash script.
+The root agent's `jobs` frontmatter pins depth, outstanding-job, execution, and
+token-accounting limits for the tree. Each provider call reserves serialized
+input bytes plus output allowance and protocol overhead before sending; known
+usage reconciles the charge. Missing usage and interrupted requests retain the
+reservation across restart. This is a local accounting allowance, not a promise
+that every provider's tokenizer or output cap gives an exact spend bound.
+
+Executor startup has a durable barrier: the helper's process identity is
+recorded before its command source is released. Recovery stops retained private
+executor sessions, fences abandoned job attempts, and records an interrupted
+result instead of repeating an unknown mutation. Fully queued jobs can start;
+interrupted jobs require an explicit follow-up after inspection. New clients
+verify the runtime instance over IPC, so a stale socket or metadata file cannot
+masquerade as a ready daemon. Notification queues are bounded hints; clients
+read progress from durable journal cursors.
+Lease release explicitly unlocks before closing its descriptor, so a copy
+inherited during concurrent process spawning cannot retain stale ownership.
+
+Delegated-job admission belongs to the existing runtime actor. A job's
+lineage and execution snapshot live in its queued invocation context, distinct
+from REPL transcript forks. Git snapshots use an alternate index, include dirty
+tracked and non-ignored untracked files, and preserve the parent's index and
+checkout. Background clients use the existing turn follower and renderer,
+reading durable journal cursors so attachment can replay missed output.
+Terminal writes are suppressed while the client is in the background; explicitly
+redirected output keeps its normal shell destination.
+
+The CLI registers its executable once for the native launcher. Embedded hosts
+keep the ordinary system runner, so an embedding application is never executed
+as though it implemented ANSI's internal commands. This packaging boundary is
+independent of per-turn shell/REPL context. The plugin broker parses `web` argv
+without the terminal UI, so Clap is a core dependency; the terminal feature
+still controls the interactive frontend.
+
+The model's Bash executor owns a private controlling terminal and a native Bash
+session; it does not wrap the human's terminal. Source completion and process
+lifetime are separate: a completed asynchronous source returns its status while
+a supervisor retains its terminal, capture files, shims, and executor lease.
+Child admission validates that lease and uses its pinned parent brief. Waiting
+parents yield their model execution slot and reacquire it before the next call.
+
+Clarification uses `ansi ask` inside Bash. The daemon journals the question and
+answer; the human client owns the terminal read. Input ownership is retained
+with a client identity and process start stamp, so stopped clients retain their
+question and a dead client's question can be reclaimed. A background read stops
+the actual native job; after `fg`, its client displays the question and resumes
+the existing read. Model supervisors receive an explicit needs-input result and
+can answer their direct children or escalate with their own `ansi ask`.
+
 This is the map a contributor needs before reading code: the vocabulary, the
 layers, the invariants each layer keeps, and the decisions that are expensive
 to revisit. The README explains what ansi does for a user; this explains how
@@ -49,13 +120,13 @@ spec/                the specifications and their conformance vectors
 ### Foreground shell sessions
 
 A shell binding is an `ansi.shell.bound` journal fact, independent of queued
-model work. It lets an interactive zsh own a durable conversation before its
-first prompt. Each foreground invocation supplies its current directory while
+model work. Zsh keeps a provisional identity locally and materializes the binding
+when capture or an ANSI request first needs the store. Each foreground invocation supplies its current directory while
 retaining the bound project revision and session identity. The local and IPC
 backends use the same submission path.
 
 The session owns conversation identity and project binding. A host-owned
-`InvocationContext` selects `shell` or `standalone` mode and an execution cwd
+`InvocationContext` selects `shell`, `job`, or `standalone` mode and an execution cwd
 for each requested turn. Mode selects tools, runtime controls, command recording,
 and response presentation; cwd only selects the execution directory. Standalone
 clients resolve the agent's declared base directory, while shell clients supply
@@ -77,12 +148,26 @@ submission and activity presentation in `cli/output.rs`. Keeping launch code in
 the existing entry module makes it larger, but gives the REPL a narrow ownership
 boundary without adding another execution or presentation layer.
 
+Integrated shell turns start or attach to the runtime through its existing
+lease and lifecycle sockets. Automatically started hosts claim explicit session
+turns only. Each client retains its immutable revision before submission and
+addresses that revision over IPC, so a shared daemon does not replace per-turn
+agent instructions or project ownership with its active workspace.
+
 Shell turns expose Bash alone. Runtime publish/wait/cancel controls remain
 available to other agent invocations but are explicitly disabled for this
 surface. Files are read and edited through real shell commands; installed
 plugins and enabled web access use leased CLI proxies through the existing
-broker. Model subprocesses receive their session identity and an execution
-marker, so recursive invocations can be rejected before queueing in v0.
+broker. The `web` command uses the same executable shim and argv-forwarding
+protocol as installed plugins; the broker parses its arguments and retains
+provider credentials. An enabled built-in `web` command and a granted plugin
+named `web` cannot share that PATH entry, so broker startup rejects the conflict.
+Model subprocesses receive their session identity, an execution marker, and a
+runtime-owned executor lease. Child admission validates that lease, pins the
+parent's selected agent and completed brief, and enforces the root's limits.
+The CLI rejects attempts to silently override the inherited agent, instructions,
+or step budget. Worktree cwd is separate from the retained revision's project
+root, which continues to resolve authored instructions, skills, and model setup.
 
 `ansi.shell.command` facts reference immutable `ansi.shell_command.v1` CAS
 objects, captured independently of model requests or prompt selection. Both
@@ -115,8 +200,9 @@ real model call.
 The conversation's session ID is independent of a request's turn and run IDs.
 The existing `runtime.attempt.completed` record retains the final model answer
 and stop reason. Shell requests use that committed answer for live output and
-replay; there is no model-authored completion envelope or separate derived job
-result. Only a finished turn with an explicit final answer within the 1 MiB
+replay; there is no model-authored completion envelope. Delegated turns derive
+a separate compact result for inspection and parent joining. Only a finished
+turn with an explicit final answer within the 1 MiB
 limit succeeds. Empty text is valid. Failed or cancelled attempts, incomplete
 transport, and exhausted step budgets remain unsuccessful for the client.
 The runtime's attempt lifecycle and retry policy keep their existing semantics;
@@ -145,13 +231,14 @@ human record in one CLI call. No pending buffer or capture retry loop remains;
 a failed capture warns and drops that record, and exiting before `precmd` leaves
 no durable human execution record.
 
-History import runs only after an ANSI request, using one shell-owned flag and
+History import runs after an ANSI request or descendant completion, using one shell-owned flag and
 the existing cursor/deduplication state. The CLI creates a per-binding notice
 before submitting a configured foreground request, so administrative calls do
 not need to be classified again by the shell function. The function sets the
 flag when it returns; the notice also reaches the parent when an output pipeline
-runs the function in a subshell. Successful import clears the flag and removes
-the notice using a zsh builtin; failed imports retain the flag for retry. Normal
+runs the function in a subshell. Import removes the notice before reading and
+sets the retry flag; success clears the flag, while failure retains it. A notice
+created during import survives for the next prompt. Normal
 prompts only check the flag and notice, without opening the store for import.
 
 Explicit `ansi --new` rotates the binding in the owning shell without a model
@@ -162,9 +249,14 @@ session usable. An active human submission retains its starting session even
 when it contains a reset. Earlier records and native history remain available.
 ANSI does not replace `clear`, any ZLE widget, or any keybinding.
 
-Execution still uses a fresh `/bin/sh -c` for each call, with null stdin and
-the existing environment behavior. Agent shell state does not persist across
-calls or alter the human's shell. Explicit spawn-environment control, durable
+CLI shell/job execution uses a fresh native Bash per call; the standalone REPL
+and embedding library retain the ordinary system runner. Neither persists shell
+variables or cwd changes across calls or alters the human's shell. Native child
+processes remain owned by their original Bash, while delegated jobs have durable
+IDs. The returned capture ends at source completion; later asynchronous output
+requires an explicit destination or child trace inspection. Explicit Bash
+deadlines terminate that private shell and detach its daemon clients; explicit
+job cancellation controls the admitted work. Spawn-environment control, durable
 redaction, and forgetting/retention are v3 work.
 
 Dependencies point down. Nothing below `host` imports it.

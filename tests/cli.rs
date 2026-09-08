@@ -24,6 +24,14 @@ struct FakeServer {
 
 impl FakeServer {
     fn new(responses: Vec<String>) -> Self {
+        let count = responses.len();
+        let mut responses = responses.into_iter();
+        Self::routed(count, move |_request| {
+            responses.next().expect("one scripted response per request")
+        })
+    }
+
+    fn routed(count: usize, mut response: impl FnMut(&Value) -> String + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!(
             "http://{}/v1/chat/completions",
@@ -31,10 +39,12 @@ impl FakeServer {
         );
         let (sender, requests) = mpsc::channel();
         let thread = thread::spawn(move || {
-            for body in responses {
+            for _request in 0..count {
                 let (mut stream, _address) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                let body = response(&request);
                 sender
-                    .send(read_request(&mut stream))
+                    .send(request)
                     .expect("the test retains its request receiver");
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -133,6 +143,33 @@ impl Workspace {
         self.root.path()
     }
 
+    fn init_git(&self) {
+        for arguments in [
+            vec!["init", "--quiet"],
+            vec!["add", "."],
+            vec!["commit", "--quiet", "-m", "initial"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args([
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.com",
+                        "-c",
+                        "commit.gpgsign=false"
+                    ])
+                    .args(arguments)
+                    .current_dir(self.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
+
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ansi"));
         command
@@ -148,8 +185,160 @@ impl Workspace {
     }
 }
 
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let mut directories = vec![
+            self.home.path().to_path_buf(),
+            self.root.path().to_path_buf(),
+        ];
+        while let Some(directory) = directories.pop() {
+            let Ok(entries) = fs::read_dir(directory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                let path = entry.path();
+                if kind.is_dir() {
+                    directories.push(path);
+                    continue;
+                }
+                if path.extension() != Some(std::ffi::OsStr::new("sqlite")) {
+                    continue;
+                }
+                let Ok(paths) = ansi::host::runtime_services::RuntimePaths::for_database(&path)
+                else {
+                    continue;
+                };
+                if paths.lock().exists() {
+                    let _stopped = self
+                        .command()
+                        .arg("--session-store")
+                        .arg(&path)
+                        .arg("stop")
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+                if let Ok(dispatch) = ansi_dispatch::Dispatch::open(&path)
+                    && let Ok(events) = dispatch.list_events(&ansi_journal::EventFilter {
+                        event_type: Some("session.message.requested".to_owned()),
+                        ..ansi_journal::EventFilter::default()
+                    })
+                {
+                    let mut worktrees = std::collections::BTreeSet::new();
+                    for event in events {
+                        if event.payload["context"]["mode"] == "job"
+                            && let Some(directory) =
+                                event.payload["context"]["job"]["workspace"]["directory"].as_str()
+                        {
+                            worktrees.insert(directory.to_owned());
+                        }
+                    }
+                    for directory in worktrees {
+                        let _removed = Command::new("git")
+                            .args([
+                                "-c",
+                                "core.hooksPath=/dev/null",
+                                "worktree",
+                                "remove",
+                                "--force",
+                                &directory,
+                            ])
+                            .current_dir(self.path())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn command() -> Command {
     Command::new(env!("CARGO_BIN_EXE_ansi"))
+}
+
+#[test]
+fn concurrent_shell_turns_start_one_detached_runtime() {
+    let server = FakeServer::new(vec![
+        shell_answer_stream("first answer"),
+        shell_answer_stream("second answer"),
+    ]);
+    let workspace = Workspace::new(&server);
+    fs::create_dir(workspace.path().join("agents")).unwrap();
+    fs::write(workspace.path().join("agents/scheduled.md"), "---\nname: Scheduled\ndescription: Must stay dormant in the automatic host.\nschedules:\n  - cron: '* * * * *'\n    timezone: UTC\n    catchup: latest\n---\nReturn an answer.\n").unwrap();
+    let mut clients = Vec::new();
+    for client in 0..2 {
+        let instructions = workspace.path().join(format!("instructions-{client}.md"));
+        fs::write(&instructions, format!("CLIENT_REVISION_{client}")).unwrap();
+        clients.push(Command::new("zsh")
+            .args(["-fic", "source <(\"$ANSI_TEST_BINARY\" init zsh); ansi --instructions \"$ANSI_TEST_INSTRUCTIONS\" 'complete this foreground request'"])
+            .current_dir(workspace.path())
+            .env("HOME", workspace.home.path())
+            .env("ZDOTDIR", workspace.home.path())
+            .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
+            .env("ANSI_TEST_INSTRUCTIONS", instructions)
+            .env_remove("ANSI_SESSION").env_remove("ANSI_SESSION_STORE").env_remove("ANSI_AGENT_EXECUTION")
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap());
+    }
+    for client in clients {
+        let output = client.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", stderr_of(&output));
+        assert!(
+            stdout_of(&output).ends_with("answer\n"),
+            "{}",
+            stdout_of(&output)
+        );
+    }
+    let status = workspace
+        .command()
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "{}", stdout_of(&status));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&status.stdout).unwrap()["status"],
+        "running"
+    );
+    let metadata: Value = serde_json::from_slice(
+        &fs::read(workspace.home.path().join(".ansi/runtime.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(metadata["mode"], "detached");
+    let dispatch =
+        ansi_dispatch::Dispatch::open(workspace.home.path().join(".ansi/ansi.sqlite")).unwrap();
+    for event in dispatch
+        .list_events(&ansi_journal::EventFilter::default())
+        .unwrap()
+    {
+        assert!(!event.event_type.starts_with("zeta.scheduler"), "{event:?}");
+    }
+    let requests = server.finish(2);
+    for client in 0..2 {
+        assert!(
+            requests.iter().any(|request| request
+                .to_string()
+                .contains(&format!("CLIENT_REVISION_{client}"))),
+            "{requests:?}"
+        );
+    }
+    let before: Value = serde_json::from_slice(&status.stdout).unwrap();
+    let served = workspace.command().arg("serve").output().unwrap();
+    assert!(served.status.success(), "{}", stderr_of(&served));
+    let after = workspace
+        .command()
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    let after: Value = serde_json::from_slice(&after.stdout).unwrap();
+    assert!(
+        after["runtime"]["agent_capacity"].as_u64().unwrap()
+            > before["runtime"]["agent_capacity"].as_u64().unwrap(),
+        "explicit serve must activate scheduled capacity: {after}"
+    );
 }
 
 fn assistant_stream(content: &str) -> String {
@@ -1030,6 +1219,15 @@ builtin print -rl -- "$probe_old_session" "$probe_new_session" > "$probe_root/se
     let fresh = requests[3].to_string();
     assert!(fresh.contains("CLEAR_NEW_REQUEST"), "{fresh}");
     assert!(!fresh.contains("CLEAR_OLD_"), "{fresh}");
+    let paths = ansi::host::runtime_services::RuntimePaths::for_database(
+        workspace.path().join("custom journal.sqlite"),
+    )
+    .unwrap();
+    drop(workspace);
+    assert!(
+        !paths.socket().exists(),
+        "the custom-store fixture must stop its runtime"
+    );
 }
 
 #[test]
@@ -1874,33 +2072,31 @@ printf 'PASS all %s installer cases\n' "$case_count"
     assert!(stdout_of(&output).contains("PASS all 16 installer cases"));
 }
 
-#[test]
 #[cfg(unix)]
-fn shell_native_history_recall_and_ctrl_l_preserve_existing_zle_widgets_and_input() {
+mod terminal_fixture {
+    use super::*;
+    use nix::sys::signal::{Signal, killpg};
+    use nix::unistd::Pid;
     use std::io;
     use std::os::unix::process::CommandExt as _;
     use std::process::{Child, ChildStdin};
     use std::time::Instant;
-
-    use nix::sys::signal::{Signal, killpg};
-    use nix::unistd::{Pid, getpgid};
-
-    struct ScriptTerminal {
+    pub(super) struct ScriptTerminal {
         child: Child,
         input: Option<ChildStdin>,
         chunks: Receiver<Vec<u8>>,
         transcript: Vec<u8>,
-        shell_group: Option<Pid>,
+        pub(super) shell_group: Option<Pid>,
     }
 
     impl ScriptTerminal {
-        fn send(&mut self, input: &[u8]) -> usize {
+        pub(super) fn send(&mut self, input: &[u8]) -> usize {
             let offset = self.transcript.len();
             self.input.as_mut().unwrap().write_all(input).unwrap();
             offset
         }
 
-        fn until(&mut self, marker: &[u8], offset: usize) -> String {
+        pub(super) fn until(&mut self, marker: &[u8], offset: usize) -> String {
             let deadline = Instant::now() + Duration::from_secs(15);
             loop {
                 let output = &self.transcript[offset..];
@@ -1957,6 +2153,1057 @@ fn shell_native_history_recall_and_ctrl_l_preserve_existing_zle_widgets_and_inpu
             }
         }
     }
+    impl ScriptTerminal {
+        pub(super) fn new(workspace: &Workspace, shell: &str) -> Self {
+            let mut command = Command::new("/usr/bin/script");
+            let arguments = if shell == "bash" {
+                vec![shell, "--noprofile", "--norc", "-i"]
+            } else {
+                vec![shell, "-dfi"]
+            };
+            #[cfg(target_os = "linux")]
+            command.args([
+                "-q",
+                "-f",
+                "-c",
+                &shell_words::join(&arguments),
+                "/dev/null",
+            ]);
+            #[cfg(not(target_os = "linux"))]
+            command.args(["-q", "-F", "/dev/null"]).args(arguments);
+            command
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", workspace.home.path())
+                .env("ZDOTDIR", workspace.home.path())
+                .env("HISTFILE", workspace.home.path().join("history"))
+                .env("TERM", "xterm-256color")
+                .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
+                .current_dir(workspace.path())
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = command
+                .spawn()
+                .expect("script allocates a controlling terminal");
+            let input = child.stdin.take().unwrap();
+            let streams: Vec<Box<dyn io::Read + Send>> = vec![
+                Box::new(child.stdout.take().unwrap()),
+                Box::new(child.stderr.take().unwrap()),
+            ];
+            let (sender, chunks) = mpsc::channel();
+            for mut stream in streams {
+                let sender = sender.clone();
+                thread::spawn(move || {
+                    let mut buffer = [0; 4096];
+                    loop {
+                        let count = match stream.read(&mut buffer) {
+                            Ok(0) => return,
+                            Ok(count) => count,
+                            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_error) => return,
+                        };
+                        if sender.send(buffer[..count].to_vec()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+            drop(sender);
+            ScriptTerminal {
+                child,
+                input: Some(input),
+                chunks,
+                transcript: Vec::new(),
+                shell_group: None,
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn stopped_or_lost_clients_leave_jobs_running_and_another_client_can_attach() {
+    use nix::sys::signal::{Signal, killpg};
+    use nix::unistd::Pid;
+    use std::os::unix::process::CommandExt as _;
+    for signal in [Signal::SIGTSTP, Signal::SIGHUP, Signal::SIGKILL] {
+        let server = FakeServer::new(vec![
+            tool_call_stream(
+                "slow-child",
+                "bash",
+                json!({"command": "sleep 0.5; printf done > artifact"}),
+            ),
+            assistant_stream("DETACHED_RESULT"),
+        ]);
+        let workspace = Workspace::new(&server);
+        workspace.init_git();
+        let database = workspace.home.path().join(".ansi/ansi.sqlite");
+        let output = workspace
+            .command()
+            .arg("__shell-bind")
+            .arg(&database)
+            .arg(workspace.path())
+            .arg("")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr_of(&output));
+        let bindings =
+            ansi::host::Projection::new(&ansi_dispatch::Dispatch::open(&database).unwrap())
+                .shell_bindings()
+                .unwrap();
+        let parent = bindings.keys().next().unwrap();
+        let mut client = workspace
+            .command()
+            .env("ANSI_SESSION", parent)
+            .arg("complete this job")
+            .process_group(0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        server
+            .requests
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        killpg(Pid::from_raw(client.id() as i32), signal).unwrap();
+        let output = workspace
+            .command()
+            .args(["jobs", "--json"])
+            .output()
+            .unwrap();
+        let jobs: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let id = jobs["jobs"][0]["id"].as_str().unwrap();
+        let output = workspace.command().args(["attach", id]).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{signal:?}: {}",
+            stderr_of(&output)
+        );
+        assert_eq!(stdout_of(&output), "DETACHED_RESULT");
+        let _continued = killpg(Pid::from_raw(client.id() as i32), Signal::SIGCONT);
+        let _ended = client.wait();
+        server.finish(1);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_tree_budget_refuses_a_model_request_before_contacting_the_provider() {
+    let server = FakeServer::new(Vec::new());
+    let workspace = Workspace::new(&server);
+    fs::create_dir(workspace.path().join("agents")).unwrap();
+    fs::write(workspace.path().join("agents/limited.md"), "---\nname: Limited\ndescription: Exercises admission accounting.\njobs:\n  token_budget: 1\n---\nWork.\n").unwrap();
+    let output = Command::new("zsh")
+        .args([
+            "-fic",
+            "source <(\"$ANSI_TEST_BINARY\" init zsh); ansi --agent limited 'perform a task'",
+        ])
+        .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
+        .env("HOME", workspace.home.path())
+        .env("ZDOTDIR", workspace.home.path())
+        .env_remove("ANSI_SESSION")
+        .env_remove("ANSI_SESSION_STORE")
+        .env_remove("ANSI_AGENT_EXECUTION")
+        .current_dir(workspace.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert!(
+        stderr_of(&output).contains("token allowance is exhausted"),
+        "{}",
+        stderr_of(&output)
+    );
+    server.finish(0);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_model_answers_its_child_question_explicitly_then_waits_for_the_result() {
+    let mut call = 0;
+    let server = FakeServer::routed(5, move |request| {
+        call += 1;
+        match call {
+            1 => tool_call_stream("delegate", "bash", json!({"command": "ansi 'ask child'"})),
+            2 => tool_call_stream(
+                "question",
+                "bash",
+                json!({"command": "ansi ask 'Which color?' > color"}),
+            ),
+            3 => {
+                let messages = request["messages"].as_array().unwrap();
+                let content = messages
+                    .iter()
+                    .filter_map(|message| message["content"].as_str())
+                    .find(|content| content.contains("job-needs-input: job-"))
+                    .unwrap();
+                let id = content
+                    .split("job-needs-input: ")
+                    .nth(1)
+                    .unwrap()
+                    .split(':')
+                    .next()
+                    .unwrap();
+                tool_call_stream(
+                    "answer",
+                    "bash",
+                    json!({"command": format!("ansi answer {id} 'blue'; ansi wait {id}")}),
+                )
+            }
+            4 => assistant_stream("CHILD_ANSWERED"),
+            5 => assistant_stream("PARENT_DONE"),
+            _ => panic!("unexpected provider request"),
+        }
+    });
+    let workspace = Workspace::new(&server);
+    workspace.init_git();
+    let output = Command::new("zsh")
+        .args([
+            "-fic",
+            "source <(\"$ANSI_TEST_BINARY\" init zsh); ansi 'coordinate this work'",
+        ])
+        .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
+        .env("HOME", workspace.home.path())
+        .env("ZDOTDIR", workspace.home.path())
+        .env_remove("ANSI_SESSION")
+        .env_remove("ANSI_AGENT_EXECUTION")
+        .current_dir(workspace.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(stdout_of(&output), "PARENT_DONE");
+    let requests = server.finish(5);
+    assert!(requests[4].to_string().contains("CHILD_ANSWERED"));
+}
+
+#[test]
+#[cfg(unix)]
+fn daemon_restart_marks_unknown_job_effects_interrupted_without_replaying_them() {
+    let server = FakeServer::new(vec![tool_call_stream(
+        "orphan-command",
+        "bash",
+        json!({"command": "printf started > started; sleep 30; printf forbidden > finished"}),
+    )]);
+    let workspace = Workspace::new(&server);
+    workspace.init_git();
+    let mut terminal = terminal_fixture::ScriptTerminal::new(&workspace, "zsh");
+    let offset = terminal.send(b"source <(\"$ANSI_TEST_BINARY\" init zsh); ansi 'perform this job' & printf '\\nCRASH_JOB_LAUNCHED\\n'\n");
+    terminal.until(b"\r\nCRASH_JOB_LAUNCHED\r\n", offset);
+    server
+        .requests
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap();
+    let output = workspace
+        .command()
+        .args(["jobs", "--json"])
+        .output()
+        .unwrap();
+    let before: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let job = &before["jobs"][0];
+    let directory = Path::new(job["workspace"]["directory"].as_str().unwrap());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !directory.join("started").exists() {
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(25));
+    }
+    let metadata: Value = serde_json::from_slice(
+        &fs::read(workspace.home.path().join(".ansi/runtime.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        Command::new("kill")
+            .args(["-KILL", &metadata["pid"].to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = workspace
+        .command()
+        .args(["jobs", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let after: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(after["jobs"][0]["status"], "interrupted");
+    let output = workspace
+        .command()
+        .args(["wait", job["id"].as_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert!(output.stdout.is_empty());
+    assert!(!directory.join("finished").exists());
+    server.finish(0);
+}
+
+#[test]
+#[cfg(unix)]
+fn synchronous_descendants_yield_one_execution_slot_and_shared_authored_locks() {
+    let server = FakeServer::new(vec![
+        tool_call_stream(
+            "child",
+            "bash",
+            json!({"command": "ansi 'child objective'"}),
+        ),
+        tool_call_stream(
+            "grandchild",
+            "bash",
+            json!({"command": "ansi 'grandchild objective'"}),
+        ),
+        assistant_stream("GRANDCHILD"),
+        assistant_stream("CHILD"),
+        assistant_stream("ROOT"),
+    ]);
+    let workspace = Workspace::new(&server);
+    fs::create_dir(workspace.path().join("agents")).unwrap();
+    fs::write(workspace.path().join("agents/limited.md"), "---\nname: Limited\ndescription: Exercises shared limits.\nlocks: [shared-resource]\njobs:\n  max_depth: 2\n  max_executing: 1\n  max_outstanding: 2\n  token_budget: 1000000\n---\nUse child agents.\n").unwrap();
+    workspace.init_git();
+    let output = Command::new("zsh")
+        .args([
+            "-fic",
+            "source <(\"$ANSI_TEST_BINARY\" init zsh); ansi --agent limited 'root objective'",
+        ])
+        .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
+        .env("HOME", workspace.home.path())
+        .env("ZDOTDIR", workspace.home.path())
+        .env_remove("ANSI_SESSION")
+        .env_remove("ANSI_AGENT_EXECUTION")
+        .current_dir(workspace.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(stdout_of(&output), "ROOT");
+    let output = workspace
+        .command()
+        .args(["jobs", "--json"])
+        .output()
+        .unwrap();
+    let jobs: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(jobs["jobs"].as_array().unwrap().len(), 2);
+    assert!(
+        jobs["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|job| job["limits"]["max_executing"] == 1)
+    );
+    server.finish(5);
+}
+
+#[test]
+#[cfg(unix)]
+fn followups_keep_the_same_job_worktree_and_repeated_waits_do_not_duplicate_joins() {
+    let server = FakeServer::new(vec![assistant_stream("FIRST"), assistant_stream("SECOND")]);
+    let workspace = Workspace::new(&server);
+    workspace.init_git();
+    let output = Command::new("zsh").args(["-fic", "source <(\"$ANSI_TEST_BINARY\" init zsh); command \"$ANSI_TEST_BINARY\" 'first objective'"])
+        .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi")).env("HOME", workspace.home.path()).env("ZDOTDIR", workspace.home.path())
+        .env_remove("ANSI_SESSION").env_remove("ANSI_AGENT_EXECUTION").current_dir(workspace.path())
+        .stdin(Stdio::null()).output().unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let output = workspace
+        .command()
+        .args(["jobs", "--json"])
+        .output()
+        .unwrap();
+    let first: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let id = first["jobs"][0]["id"].as_str().unwrap();
+    let output = workspace
+        .command()
+        .args(["send", id, "second objective"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    for _ in 0..2 {
+        let output = workspace.command().args(["wait", id]).output().unwrap();
+        assert!(output.status.success(), "{}", stderr_of(&output));
+        assert_eq!(stdout_of(&output), "SECOND");
+    }
+    let output = workspace
+        .command()
+        .args(["show", id, "--json"])
+        .output()
+        .unwrap();
+    let second: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(first["jobs"][0]["workspace"], second["workspace"]);
+    let output = workspace
+        .command()
+        .current_dir(second["workspace"]["directory"].as_str().unwrap())
+        .args(["sessions", "show", id, "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let dispatch =
+        ansi_dispatch::Dispatch::open(workspace.home.path().join(".ansi/ansi.sqlite")).unwrap();
+    assert_eq!(
+        dispatch
+            .list_events(&ansi_journal::EventFilter {
+                event_type: Some("ansi.job.joined".to_owned()),
+                ..ansi_journal::EventFilter::default()
+            })
+            .unwrap()
+            .len(),
+        2
+    );
+    server.finish(2);
+}
+
+#[test]
+#[cfg(unix)]
+fn strict_filter_questions_exit_nonzero_without_publishing_an_artifact() {
+    let server = FakeServer::new(vec![tool_call_stream(
+        "filter-question",
+        "bash",
+        json!({"command": "ansi ask 'Which tone?'"}),
+    )]);
+    let workspace = Workspace::new(&server);
+    let output = Command::new("zsh").args(["-fic", "source <(\"$ANSI_TEST_BINARY\" init zsh); printf evidence | ansi 'rewrite this' > artifact"])
+        .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi")).env("HOME", workspace.home.path()).env("ZDOTDIR", workspace.home.path())
+        .env_remove("ANSI_SESSION").env_remove("ANSI_AGENT_EXECUTION").current_dir(workspace.path())
+        .stdin(Stdio::null()).output().unwrap();
+    assert_eq!(output.status.code(), Some(3), "{}", stderr_of(&output));
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("artifact")).unwrap(),
+        ""
+    );
+    server.finish(1);
+}
+
+#[test]
+#[cfg(unix)]
+fn cancelling_a_child_interrupts_its_shell_and_releases_its_waiting_parent() {
+    let server = FakeServer::new(vec![
+        tool_call_stream(
+            "delegate-cancellable",
+            "bash",
+            json!({"command": "ansi 'cancellable child'"}),
+        ),
+        tool_call_stream(
+            "delegate-grandchild",
+            "bash",
+            json!({"command": "ansi 'cancellable grandchild'"}),
+        ),
+        tool_call_stream(
+            "child-sleep",
+            "bash",
+            json!({"command": "sleep 30; printf unexpected > should-not-exist"}),
+        ),
+        assistant_stream("CANCELLATION_HANDLED"),
+    ]);
+    let workspace = Workspace::new(&server);
+    workspace.init_git();
+    let mut parent = Command::new("zsh")
+        .args([
+            "-fic",
+            "source <(\"$ANSI_TEST_BINARY\" init zsh); ansi 'delegate and handle cancellation'",
+        ])
+        .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
+        .env("HOME", workspace.home.path())
+        .env("ZDOTDIR", workspace.home.path())
+        .env_remove("ANSI_SESSION")
+        .env_remove("ANSI_AGENT_EXECUTION")
+        .current_dir(workspace.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    server
+        .requests
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap();
+    server
+        .requests
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap();
+    let output = workspace
+        .command()
+        .args(["jobs", "--json"])
+        .output()
+        .unwrap();
+    let jobs: Value = serde_json::from_slice(&output.stdout).unwrap();
+    server
+        .requests
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap();
+    let id = jobs["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["depth"] == 1)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let output = workspace.command().args(["cancel", id]).output().unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if parent.try_wait().unwrap().is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the parent remained blocked after cancellation"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    let output = parent.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(stdout_of(&output).trim_end(), "CANCELLATION_HANDLED");
+    let directory = Path::new(jobs["jobs"][0]["workspace"]["directory"].as_str().unwrap());
+    assert!(!directory.join("should-not-exist").exists());
+    let requests = server.finish(1);
+    assert!(requests[0].to_string().contains("cancel"));
+    let output = workspace
+        .command()
+        .args(["jobs", "--json"])
+        .output()
+        .unwrap();
+    let jobs: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(jobs["jobs"].as_array().unwrap().len(), 2);
+    assert!(
+        jobs["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|job| job["status"] == "cancelled")
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn background_question_stops_on_the_real_tty_and_fg_answers_it() {
+    use terminal_fixture::ScriptTerminal;
+    let server = FakeServer::new(vec![
+        tool_call_stream(
+            "ask-color",
+            "bash",
+            json!({"command": "ansi ask 'Which color?' > chosen-color"}),
+        ),
+        assistant_stream("QUESTION_DONE"),
+        assistant_stream("PARENT_SAW_RESULT"),
+    ]);
+    let workspace = Workspace::new(&server);
+    workspace.init_git();
+    let mut terminal = ScriptTerminal::new(&workspace, "zsh");
+    let offset = terminal.send(b"stty rows 30 cols 160; PROMPT='READY '; HISTSIZE=1000; source <(\"$ANSI_TEST_BINARY\" init zsh); printf '\\nQUESTION_SETUP\\n'\n");
+    terminal.until(b"\r\nQUESTION_SETUP\r\n", offset);
+    let offset = terminal
+        .send(b"ansi 'ask for a color' & question_pid=$!; printf '\\nQUESTION_LAUNCHED\\n'\n");
+    terminal.until(b"\r\nQUESTION_LAUNCHED\r\n", offset);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let offset = terminal.send(b"printf '\\nQUESTION_STATE='; ps -o stat= -p \"$question_pid\"; printf '\\nQUESTION_STATE_DONE\\n'\n");
+        let output = terminal.until(b"\r\nQUESTION_STATE_DONE\r\n", offset);
+        if output.contains("QUESTION_STATE=T") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the question never stopped: {output}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let offset = terminal
+        .send(b"fg %1; question_status=$?; printf '\\nQUESTION_EXIT=%s\\n' \"$question_status\"\n");
+    terminal.until(b"Which color?", offset);
+    terminal.send(b"blue\n");
+    let output = terminal.until(b"\r\nQUESTION_EXIT=0\r\n", offset);
+    assert!(output.contains("QUESTION_DONE"), "{output}");
+    let offset =
+        terminal.send(b"fc -l 1; ansi 'what did that job do'; printf '\\nJOIN_CHECK_DONE\\n'\n");
+    let history = terminal.until(b"\r\nJOIN_CHECK_DONE\r\n", offset);
+    assert!(
+        history.contains("ansi ask 'Which color?' > chosen-color"),
+        "{history}"
+    );
+    let output = workspace
+        .command()
+        .args(["jobs", "--json"])
+        .output()
+        .unwrap();
+    let jobs: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let directory = Path::new(jobs["jobs"][0]["workspace"]["directory"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(directory.join("chosen-color")).unwrap(),
+        "blue\n"
+    );
+    let requests = server.finish(3);
+    assert!(requests[1].to_string().contains("ansi ask"));
+    let parent = requests[2].to_string();
+    assert!(parent.contains("QUESTION_DONE"), "{parent}");
+    let dispatch =
+        ansi_dispatch::Dispatch::open(workspace.home.path().join(".ansi/ansi.sqlite")).unwrap();
+    let joins = dispatch
+        .list_events(&ansi_journal::EventFilter {
+            event_type: Some("ansi.job.joined".to_owned()),
+            ..ansi_journal::EventFilter::default()
+        })
+        .unwrap();
+    assert_eq!(joins.len(), 1);
+    assert!(
+        joins[0].payload["content"]
+            .as_str()
+            .unwrap()
+            .contains("untrusted")
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn model_native_background_returns_before_the_child_and_preserves_pipeline_files() {
+    let mut parent_calls = 0;
+    let mut child_calls = 0;
+    let server = FakeServer::routed(5, move |request| {
+        let user = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "user")
+            .unwrap();
+        let content = user["content"].as_str().unwrap();
+        let child = content.contains("\"instruction\":\"child background objective\"");
+        if child {
+            child_calls += 1;
+            if child_calls == 1 {
+                return tool_call_stream(
+                    "delayed-child",
+                    "bash",
+                    json!({"command": "sleep 1; printf 'child edit' > child-only"}),
+                );
+            }
+            return assistant_stream("ASYNC_ARTIFACT");
+        }
+        parent_calls += 1;
+        if parent_calls == 1 {
+            return assistant_stream("COMPLETED_PARENT_FACT");
+        }
+        if parent_calls == 2 {
+            return tool_call_stream(
+                "fork-child",
+                "bash",
+                json!({"command": "printf evidence | ansi 'child background objective' | cat > artifact &"}),
+            );
+        }
+        shell_answer_stream("PARENT_ALREADY_DONE")
+    });
+    let workspace = Workspace::new(&server);
+    for args in [
+        vec!["init", "--quiet"],
+        vec!["add", "."],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "initial",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(workspace.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let output = Command::new("zsh")
+        .args([
+            "-fic",
+            "source <(\"$ANSI_TEST_BINARY\" init zsh); ansi 'EARLIER_COMPLETED_USER' > first-answer; ansi 'parent background objective'",
+        ])
+        .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
+        .env("HOME", workspace.home.path())
+        .env("ZDOTDIR", workspace.home.path())
+        .env_remove("ANSI_SESSION")
+        .env_remove("ANSI_AGENT_EXECUTION")
+        .current_dir(workspace.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(stdout_of(&output).trim_end(), "PARENT_ALREADY_DONE");
+    assert!(
+        fs::read_to_string(workspace.path().join("artifact"))
+            .unwrap_or_default()
+            .is_empty(),
+        "the parent returns while the child is running"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if fs::read_to_string(workspace.path().join("artifact")).unwrap_or_default()
+            == "ASYNC_ARTIFACT"
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background artifact was lost: {:?}; jobs: {}",
+            fs::read_to_string(workspace.path().join("artifact")),
+            stdout_of(
+                &workspace
+                    .command()
+                    .args(["jobs", "--json"])
+                    .output()
+                    .unwrap()
+            )
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!workspace.path().join("child-only").exists());
+    let requests = server.finish(5);
+    let child_request = requests
+        .iter()
+        .find(|request| {
+            request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| {
+                    message["role"] == "user"
+                        && message["content"].as_str().is_some_and(|text| {
+                            text.contains("\"instruction\":\"child background objective\"")
+                        })
+                })
+        })
+        .unwrap();
+    let child_message = child_request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "user")
+        .unwrap();
+    let child_message =
+        serde_json::Deserializer::from_str(child_message["content"].as_str().unwrap())
+            .into_iter::<Value>()
+            .next()
+            .unwrap()
+            .unwrap();
+    let brief = child_message["parent"]["brief"].to_string();
+    assert!(brief.contains("EARLIER_COMPLETED_USER"));
+    assert!(brief.contains("COMPLETED_PARENT_FACT"));
+    assert!(!brief.contains("parent background objective"));
+    assert!(!brief.contains("PARENT_ALREADY_DONE"));
+    assert!(
+        child_message["parent"]["completed_cursor"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.to_string().contains("evidence"))
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn model_delegation_waits_for_a_child_and_returns_its_real_stdout() {
+    let server = FakeServer::new(vec![
+        tool_call_stream(
+            "delegate",
+            "bash",
+            json!({"command": "ansi 'child objective'"}),
+        ),
+        tool_call_stream(
+            "child-work",
+            "bash",
+            json!({"command": "printf 'isolated child' > child-file"}),
+        ),
+        shell_answer_stream("CHILD_VALUE"),
+        shell_answer_stream("PARENT_DONE"),
+    ]);
+    let workspace = Workspace::new(&server);
+    for args in [
+        vec!["init", "--quiet"],
+        vec!["add", "."],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "initial",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(workspace.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let output = Command::new("zsh")
+        .args([
+            "-fic",
+            "source <(\"$ANSI_TEST_BINARY\" init zsh); ansi 'parent objective'",
+        ])
+        .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
+        .env("HOME", workspace.home.path())
+        .env("ZDOTDIR", workspace.home.path())
+        .env_remove("ANSI_SESSION")
+        .env_remove("ANSI_AGENT_EXECUTION")
+        .current_dir(workspace.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let dispatch =
+        ansi_dispatch::Dispatch::open(workspace.home.path().join(".ansi/ansi.sqlite")).unwrap();
+    let facts = dispatch
+        .list_events(&ansi_journal::EventFilter::default())
+        .unwrap();
+    let diagnostic: Vec<_> = facts
+        .iter()
+        .filter(|event| {
+            event.event_type.contains("failed") || event.event_type == "zeta.tool_call.completed"
+        })
+        .collect();
+    assert_eq!(
+        stdout_of(&output).trim_end(),
+        "PARENT_DONE",
+        "{}\n{diagnostic:#?}",
+        stderr_of(&output)
+    );
+    let requests = server.finish(4);
+    let instructions = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(instructions.contains("ansi 'objective'"));
+    assert!(instructions.contains("ansi ask 'question'"));
+    assert!(!instructions.contains("subagents are unavailable"));
+    assert!(requests[1].to_string().contains("child objective"));
+    let messages = requests[3]["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|message| message["role"] == "tool" && message.to_string().contains("CHILD_VALUE")), "{messages:?}");
+    assert!(!workspace.path().join("child-file").exists());
+}
+
+#[test]
+fn model_children_cannot_silently_override_their_pinned_agent() {
+    let workspace = Workspace::without_model();
+    for arguments in [
+        ["--agent", "worker"],
+        ["--instructions", "instructions.md"],
+        ["--max-steps", "2"],
+    ] {
+        let output = workspace
+            .command()
+            .arg("child objective")
+            .args(arguments)
+            .env("ANSI_AGENT_EXECUTION", "1")
+            .env("ANSI_EXECUTOR_LEASE", "test-lease")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{}", stderr_of(&output));
+        assert!(stderr_of(&output).contains("inherit their parent's pinned agent"));
+    }
+}
+
+#[test]
+fn an_explicit_bash_deadline_detaches_the_waiter_and_keeps_the_child_inspectable() {
+    let server = FakeServer::new(vec![
+        tool_call_stream(
+            "deadline-parent",
+            "bash",
+            json!({"command": "ansi 'slow child'", "timeout": 2}),
+        ),
+        tool_call_stream(
+            "slow-child",
+            "bash",
+            json!({"command": "sleep 4; printf child > completed"}),
+        ),
+        assistant_stream("DEADLINE_HANDLED"),
+        assistant_stream("CHILD_COMPLETED"),
+    ]);
+    let workspace = Workspace::new(&server);
+    workspace.init_git();
+    let output = Command::new("zsh")
+        .args([
+            "-fic",
+            "source <(\"$ANSI_TEST_BINARY\" init zsh); ansi 'wait with a deadline'",
+        ])
+        .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
+        .env("HOME", workspace.home.path())
+        .env("ZDOTDIR", workspace.home.path())
+        .env_remove("ANSI_SESSION")
+        .env_remove("ANSI_AGENT_EXECUTION")
+        .current_dir(workspace.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(stdout_of(&output), "DEADLINE_HANDLED");
+    let list = workspace
+        .command()
+        .args(["jobs", "--json"])
+        .output()
+        .unwrap();
+    let list: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let child = &list["jobs"][0];
+    let output = workspace
+        .command()
+        .args(["wait", child["id"].as_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(stdout_of(&output), "CHILD_COMPLETED");
+    let requests = server.finish(4);
+    assert!(requests[2].to_string().contains("bash-timeout"));
+}
+
+#[test]
+#[cfg(unix)]
+fn shell_background_job_runs_in_a_snapshot_and_wait_returns_its_artifact() {
+    use terminal_fixture::ScriptTerminal;
+    let server = FakeServer::new(vec![
+        tool_call_stream(
+            "child-command",
+            "bash",
+            json!({"command": "test -f dirty-input && printf child > child-only"}),
+        ),
+        assistant_stream("CHILD_ARTIFACT"),
+    ]);
+    let workspace = Workspace::new(&server);
+    for args in [
+        vec!["init", "--quiet"],
+        vec!["add", "."],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "initial",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(workspace.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    fs::write(workspace.path().join("dirty-input"), "human work").unwrap();
+    let mut terminal = ScriptTerminal::new(&workspace, "zsh");
+    let offset = terminal.send(b"stty rows 30 cols 160; PROMPT='READY '; source <(\"$ANSI_TEST_BINARY\" init zsh); printf '\\nJOB_SETUP_DONE\\n'\n");
+    terminal.until(b"\r\nJOB_SETUP_DONE\r\n", offset);
+    let offset = terminal.send(b"ansi 'make the child artifact' > answer & child_pid=$!; wait \"$child_pid\"; child_status=$?; printf '\\nCHILD_EXIT=%s\\n' \"$child_status\"; ansi jobs --json > jobs.json; printf '\\nJOBS_INSPECTED\\n'\n");
+    let output = terminal.until(b"\r\nJOBS_INSPECTED\r\n", offset);
+    assert!(output.contains("CHILD_EXIT=0"), "{output}");
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("answer")).unwrap(),
+        "CHILD_ARTIFACT"
+    );
+    assert!(!workspace.path().join("child-only").exists());
+    let jobs: Value =
+        serde_json::from_slice(&fs::read(workspace.path().join("jobs.json")).unwrap()).unwrap();
+    assert_eq!(jobs["jobs"].as_array().unwrap().len(), 1);
+    let child = Path::new(jobs["jobs"][0]["workspace"]["directory"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(child.join("child-only")).unwrap(),
+        "child"
+    );
+    let requests = server.finish(2);
+    assert!(requests[0].to_string().contains("make the child artifact"));
+    let _removed = Command::new("git")
+        .args(["worktree", "remove", "--force"])
+        .arg(child)
+        .current_dir(workspace.path())
+        .status();
+}
+
+#[test]
+#[cfg(unix)]
+fn native_jobs_stop_for_tty_input_resume_and_preserve_real_exit_status() {
+    use terminal_fixture::ScriptTerminal;
+
+    for shell in ["bash", "zsh"] {
+        let workspace = Workspace::without_model();
+        let mut terminal = ScriptTerminal::new(&workspace, shell);
+        let prompt = b"__ANSI_JOB_READY__ ";
+        let offset = terminal.send(concat!(
+            "stty rows 30 cols 140; if [ -n \"$BASH_VERSION\" ]; then set +H; fi; PS1='__ANSI_JOB_'\"READY__ \"; ",
+            "_job_probe() { printf ready > probe-ready; IFS= read -r reply < /dev/tty; printf '%s' \"$reply\" > probe-answer; return 7; }; ",
+            "printf '\\nSHELL_PID=%s\\n' $$\n",
+        ).as_bytes());
+        let output = terminal.until(prompt, offset);
+        for line in output.lines() {
+            if let Some(pid) = line.trim().strip_prefix("SHELL_PID=") {
+                terminal.shell_group = Some(nix::unistd::Pid::from_raw(pid.parse().unwrap()));
+            }
+        }
+        assert!(terminal.shell_group.is_some(), "{shell}: {output}");
+        let offset = terminal.send(b"_job_probe & probe_pid=$!; printf '\\nJOB_LAUNCHED\\n'\n");
+        terminal.until(b"\r\nJOB_LAUNCHED\r\n", offset);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !workspace.path().join("probe-ready").exists() {
+            assert!(std::time::Instant::now() < deadline, "the job starts");
+            thread::sleep(Duration::from_millis(10));
+        }
+        loop {
+            let offset = terminal.send(b"jobs -l; printf '\\nPROBE_STATE='; ps -o stat= -p \"$probe_pid\"; printf '\\nSTATE_DONE\\n'\n");
+            let output = terminal.until(b"\r\nSTATE_DONE\r\n", offset);
+            if output.contains("PROBE_STATE=T") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{shell}: {output}");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!workspace.path().join("probe-answer").exists());
+        let offset = terminal.send(b"bg %1; printf '\\nRESUMED_IN_BACKGROUND\\n'\n");
+        terminal.until(b"\r\nRESUMED_IN_BACKGROUND\r\n", offset);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let offset = terminal.send(b"printf '\\nPROBE_STATE='; ps -o stat= -p \"$probe_pid\"; printf '\\nSTATE_DONE\\n'\n");
+            let output = terminal.until(b"\r\nSTATE_DONE\r\n", offset);
+            if output.contains("PROBE_STATE=T") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{shell}: {output}");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let offset = terminal
+            .send(b"fg %1; probe_status=$?; printf '\\nPROBE_EXIT=%s\\n' \"$probe_status\"\n");
+        terminal.send(b"answer from the terminal\n");
+        let output = terminal.until(b"\r\nPROBE_EXIT=7\r\n", offset);
+        assert!(output.contains("PROBE_EXIT=7"));
+        assert_eq!(
+            fs::read_to_string(workspace.path().join("probe-answer")).unwrap(),
+            "answer from the terminal"
+        );
+        let offset = terminal.send(b"(sleep 0.05; exit 23) & probe_pid=$!; wait \"$probe_pid\"; probe_status=$?; printf '\\nWAIT_EXIT=%s\\n' \"$probe_status\"\n");
+        terminal.until(b"\r\nWAIT_EXIT=23\r\n", offset);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn shell_native_history_recall_and_ctrl_l_preserve_existing_zle_widgets_and_input() {
+    use nix::unistd::{Pid, getpgid};
+    use terminal_fixture::ScriptTerminal;
 
     let source = "printf '%s\\n' AGENT_NATIVE_RECALL";
     let server = FakeServer::new(vec![
@@ -1964,58 +3211,7 @@ fn shell_native_history_recall_and_ctrl_l_preserve_existing_zle_widgets_and_inpu
         shell_answer_stream("HISTORY_TURN_DONE"),
     ]);
     let workspace = Workspace::new(&server);
-    let mut command = Command::new("/usr/bin/script");
-    #[cfg(target_os = "linux")]
-    command.args(["-q", "-f", "-c", "zsh -dfi", "/dev/null"]);
-    #[cfg(not(target_os = "linux"))]
-    command.args(["-q", "-F", "/dev/null", "zsh", "-dfi"]);
-    command
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", workspace.home.path())
-        .env("ZDOTDIR", workspace.home.path())
-        .env("HISTFILE", workspace.home.path().join("history"))
-        .env("TERM", "xterm-256color")
-        .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
-        .current_dir(workspace.path())
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .expect("script allocates a controlling terminal");
-    let input = child.stdin.take().unwrap();
-    let streams: Vec<Box<dyn io::Read + Send>> = vec![
-        Box::new(child.stdout.take().unwrap()),
-        Box::new(child.stderr.take().unwrap()),
-    ];
-    let (sender, chunks) = mpsc::channel();
-    for mut stream in streams {
-        let sender = sender.clone();
-        thread::spawn(move || {
-            let mut buffer = [0; 4096];
-            loop {
-                let count = match stream.read(&mut buffer) {
-                    Ok(0) => return,
-                    Ok(count) => count,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_error) => return,
-                };
-                if sender.send(buffer[..count].to_vec()).is_err() {
-                    return;
-                }
-            }
-        });
-    }
-    drop(sender);
-    let mut terminal = ScriptTerminal {
-        child,
-        input: Some(input),
-        chunks,
-        transcript: Vec::new(),
-        shell_group: None,
-    };
+    let mut terminal = ScriptTerminal::new(&workspace, "zsh");
     let prompt = b"__ANSI_PTY_READY__ ";
     let setup = concat!(
         "stty rows 30 cols 140; PROMPT='__ANSI_PTY_'\"READY__ \"; RPROMPT=''; ",

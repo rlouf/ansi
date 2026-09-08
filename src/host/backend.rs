@@ -146,7 +146,7 @@ impl Backend {
     pub fn submit_turn(
         &self,
         message: &str,
-        agent: &str,
+        agent: &ansi_manifest::AgentSpec,
         session: &str,
         revision_id: &str,
         context: &super::InvocationContext,
@@ -166,12 +166,13 @@ impl Backend {
                 let run_id = format!("run-{}", Uuid::new_v4());
                 let request = SessionMessageRequest::new(
                     message,
-                    agent,
+                    &agent.slug,
                     parse_id::<SessionId>(session)?,
                     revision_id,
                     parse_id::<RunId>(&run_id)?,
                 )
-                .with_context(context);
+                .with_context(context)
+                .with_lock_keys(agent.locks.clone());
                 let now = now_ms()?;
                 let identities = SessionMessageIdentities::new(
                     runtime_identity(now)?,
@@ -202,11 +203,15 @@ impl Backend {
                 let mut params = Map::new();
                 params.insert("message".to_owned(), Value::String(message.to_owned()));
                 params.insert("context".to_owned(), Value::Object(context));
+                params.insert(
+                    "revision_id".to_owned(),
+                    Value::String(revision_id.to_owned()),
+                );
                 params.insert("session_id".to_owned(), Value::String(session.to_owned()));
                 let method = if started {
                     "session.send"
                 } else {
-                    params.insert("agent".to_owned(), Value::String(agent.to_owned()));
+                    params.insert("agent".to_owned(), Value::String(agent.slug.clone()));
                     "session.start"
                 };
                 let result = client.request(method, params)?;
@@ -314,9 +319,19 @@ impl Backend {
             Self::Local(runtime) => ProgressSource::Local(runtime.subscribe_progress()),
             Self::Remote {
                 client: _,
-                dispatch: _,
+                dispatch,
                 instance_id: _,
-            } => ProgressSource::Remote,
+            } => ProgressSource::Remote {
+                after: dispatch
+                    .list_events(&ansi_journal::EventFilter {
+                        newest_first: true,
+                        limit: Some(1),
+                        ..ansi_journal::EventFilter::default()
+                    })
+                    .ok()
+                    .and_then(|events| events.first().and_then(|event| event.cursor))
+                    .unwrap_or(0),
+            },
         }
     }
 
@@ -348,18 +363,33 @@ impl Backend {
             (
                 Self::Remote {
                     client,
-                    dispatch: _,
+                    dispatch,
                     instance_id: _,
                 },
-                ProgressSource::Remote,
+                ProgressSource::Remote { after },
             ) => {
                 let mut progress = Vec::new();
-                for event in client.drain_events() {
+                let _notifications = client.drain_events();
+                let session = dispatch
+                    .queue_item(queue_item_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|item| item.session_id().map(|id| id.as_str().to_owned()));
+                let events = dispatch
+                    .list_events(&ansi_journal::EventFilter {
+                        session_id: session,
+                        after_cursor: Some(*after),
+                        limit: Some(256),
+                        ..ansi_journal::EventFilter::default()
+                    })
+                    .unwrap_or_default();
+                for event in events {
+                    *after = event.cursor.unwrap_or(*after);
                     progress.push(TurnProgress::Event(event));
                 }
                 progress
             }
-            (Self::Local(_runtime), ProgressSource::Remote) => Vec::new(),
+            (Self::Local(_runtime), ProgressSource::Remote { .. }) => Vec::new(),
             (
                 Self::Remote {
                     client: _,
@@ -409,7 +439,10 @@ pub enum ProgressSource {
     /// The local runtime's observation broadcast.
     Local(tokio::sync::broadcast::Receiver<crate::host::AgentProgress>),
     /// The server's event notifications, read from the client.
-    Remote,
+    Remote {
+        /// Replays durable events after reconnect without repeating earlier output.
+        after: u64,
+    },
 }
 
 fn parse_id<T: FromStr>(text: &str) -> Result<T, BackendError>

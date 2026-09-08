@@ -95,12 +95,10 @@ shell history remain available. `clear` and Ctrl-L keep their normal behavior
 and do not change the conversation.
 
 The shell function supplies explicit continuation metadata. Ordinary binary
-invocations inherit lineage through `ANSI_SESSION`; delegation is rejected in
-v0. `env -u ANSI_SESSION ansi 'A separate request'` removes that parent and
-starts an independent one-shot request. Agent-originated recursion and terminal
-background submissions are rejected before work is queued. Only one foreground
-client may hold a bound session at once. Shell jobs unrelated to ANSI keep their
-normal behavior.
+invocations inherit lineage through `ANSI_SESSION` and create child jobs.
+`env -u ANSI_SESSION ansi 'A separate request'` removes that parent and starts
+an independent one-shot request. Only one foreground client may submit to a
+bound session at once. Background children have independent sessions.
 
 The integration keeps human command text, cwd, and start time in memory during
 execution, then records them with the end time and submitted-line status in one
@@ -119,9 +117,11 @@ cargo test 2>&1 | ansi 'Why do these tests fail?'
 Human observations precede the instruction as tagged user data. Agent command
 outputs stay attached to their actual Bash calls.
 Commands actually executed by the agent, including failed commands and
-multiline scripts, are inserted into native zsh history at the next prompt after
-an ANSI turn. Ordinary commands and inspection calls do not poll agent history;
-output pipelines and unsuccessful turns still trigger import.
+multiline scripts and descendant jobs, are inserted into native zsh history at
+the next free prompt after an ANSI turn or child completion. Ordinary commands
+and inspection calls do not poll agent history; output pipelines and unsuccessful
+turns still trigger import. A completion sets a notice checked by the existing
+prompt hook; it does not interrupt an editor or launch a process on idle prompts.
 Up-arrow and Ctrl-R recall them; the journal retains attribution and cwd:
 
 ```zsh
@@ -156,10 +156,14 @@ retain their own policies.
 
 Shell-bound model turns have one action tool: Bash. File operations are real
 commands, installed service plugins remain leased CLIs, and enabled web access
-uses `ansi web search 'query'`, `ansi web open URL`, or `ansi web find URL PATTERN`
-inside the agent's shell. Each call runs a fresh `/bin/sh -c` with null stdin;
-exports, aliases, cwd changes, and jobs do not persist between calls or change
-the human shell. Existing plugin capability grants still apply. Inside Bash,
+uses `web search 'query'`, `web open URL`, or `web find URL PATTERN` inside the
+agent's shell. Like plugin commands, `web` is an executable shim that forwards
+arguments through the shell's lease; provider credentials stay in the broker.
+Each CLI shell turn runs a fresh Bash with null stdin and its own private
+controlling terminal. Exports, aliases, and cwd changes do not persist between
+calls or change the human shell. Native jobs belong to their launching Bash;
+delegated agent jobs also have durable IDs for use across calls.
+Existing plugin capability grants still apply. Inside Bash,
 `ansi` resolves to the running binary and `ANSI_SESSION_STORE` selects the
 current journal for inspection; an explicit `--session-store` takes precedence.
 
@@ -190,20 +194,119 @@ an exhausted step budget, or oversized output returns 1; Ctrl-C returns 130.
 Zero means the turn completed, not that a requested repair was independently
 verified. An explanation that a task could not be completed is still an answer.
 The exit status of the last Bash command does not determine the client's status.
-Objective-level outcomes and artifact/verification declarations are deferred
-beyond v0.
+Objective-level outcomes and artifact/verification declarations are deferred.
 
-Client usage errors return 2, handled HUP/TERM return 129/143, and a broken
-output pipe returns 141. Runtime and stream failures remain nonzero even if
-the model produced an answer.
-Uncatchable termination such as SIGKILL cannot perform client cancellation;
-daemon job ownership and supervision belong to v1. Without a controlling tty,
-the client cannot infer whether a surrounding script used `&`.
+Client usage errors return 2, missing input in a strict filter returns 3,
+handled TERM returns 143, and a broken output pipe returns 141. Runtime and
+stream failures remain nonzero even if the model produced an answer.
 
-V1 adds background jobs, tty stops, `fg`, completion/join, and worktrees. V2 adds
-bare prompts, rewriting, and cyan tint. V0 does not customize ZLE. V3 owns
-explicit spawn-environment control, redaction before persistence, and
-forgetting/retention. These are outside v0.
+### Agent jobs
+
+The integrated foreground client and background jobs automatically start or
+attach to a detached host. You do not need to run `ansi serve` first. Automatic
+hosting processes explicit sessions only; `ansi serve` enables scheduled agents.
+
+```zsh
+ansi 'Fix the failing parser tests' &
+jobs
+fg %1                       # attach the native job, including a pending question
+ansi jobs                   # durable jobs across terminals
+ansi show job-ID            # status, question, branch, changes, and trace reference
+ansi attach job-ID          # replay and follow the existing turn
+ansi wait job-ID > answer   # wait for the latest submitted turn's exact artifact
+ansi send job-ID 'Also add a regression test'
+ansi cancel job-ID          # cancel this job and its descendants
+```
+
+Use the full `job-…` ID printed by `ansi jobs`. `%1`, `jobs`, `fg`, `bg`, and
+`wait` belong to the shell and keep their ordinary meanings. Without a
+controlling tty, ANSI cannot detect a human script's `&`; an invocation with
+inherited lineage still delegates. New interactive zsh shells bind fresh, while
+ordinary ANSI invocations inherit their parent from the environment.
+
+All delegated jobs, including synchronous model children, run in their own Git
+branch and worktree under the repository's sibling `.ansi-jobs` directory. The
+input snapshot includes dirty tracked and non-ignored untracked files, preserves
+the parent's index and HEAD, and maps a subdirectory invocation into the child.
+Ignored files are not copied. Unborn repositories, unfinished Git operations,
+sparse checkouts, and submodules are rejected. Outside Git, foreground human
+requests work but delegation is rejected. Worktrees isolate ordinary edits;
+they are not a filesystem sandbox or an enforced read-only grant.
+
+`ansi show` reports changes relative to the input snapshot. Attaching never
+relocates or merges the job. Completed and failed worktrees remain available;
+inspect and apply their changes explicitly. Partial setup failures remain in
+`ansi jobs` with their destination, and the same admission key cannot replay
+setup. Untracked output paths are reported separately from tracked diff stats.
+
+A child receives the objective, explicit stdin, a bounded brief from completed
+parent turns and recent human command observations, plus references to older
+history. It does not inherit in-flight fragments or subsequent parent messages.
+Each finished child turn returns one compact result to the parent's next prompt;
+its full transcript stays in the child. `ansi sessions show job-ID --json` and
+`ansi history --session job-ID --json` work from another worktree.
+
+The model uses the same commands through its sole Bash action tool:
+
+```sh
+git diff | ansi 'Review this diff' > review.md
+ansi 'Check the tests' > tests.txt &
+ansi 'Check the docs' > docs.txt &
+wait
+```
+
+A synchronous child returns its final answer and runtime status. Native `wait`
+works within the Bash call that launched those processes; later calls use
+`ansi jobs` and `ansi wait job-ID`. Bare sentences are not recognized. Children
+inherit their parent's pinned agent, instructions, and step budget; model
+invocations cannot override these with CLI options. For asynchronous output,
+use explicit files or inspect the durable child result; the original Bash
+capture ends when its source completes.
+
+YOLO skips command approval, but a missing decision can still block work. The
+model runs `ansi ask 'Which target should I use?'`; the client reads `/dev/tty`
+without consuming piped evidence. A background read really stops on SIGTTIN;
+`fg` resumes the same question. Only one live client owns its input. A model
+supervisor receives a needs-input result and can run `ansi answer job-ID '…'`
+followed by `ansi wait job-ID`, or ask its own question. Ordinary `read -p`
+does not route to the human. Piped/file stdin combined with redirected stdout
+is a strict filter: needing a decision ends that turn with status 3 and no artifact.
+
+Ctrl-Z, terminal loss, SIGKILL, and unexpected disconnect detach the client;
+daemon work continues. `ansi attach` replays recorded progress from another
+terminal. Ctrl-C, SIGTERM, and explicit cancellation cancel the addressed run's
+descendants. Waiting on input or children suspends the ordinary tool timeout
+and yields both execution capacity and authored locks; resumption reacquires
+them. An explicit Bash timeout still expires: it stops the waiting shell and
+detaches admitted jobs, which remain inspectable and explicitly cancellable.
+
+After daemon loss, ANSI interrupts started jobs rather than replaying commands
+whose effects are unknown. Inspect before sending an explicit follow-up. Queued
+jobs can start after recovery; recorded subtree cancellation is completed first.
+Stopping the runtime drains active work, but does not discard unrelated queued
+requests. No disconnect implicitly merges or deletes a worktree.
+
+The default tree limits are depth 4, 16 outstanding turns, 2 executing workers,
+and a shared token-accounting allowance of 1,000,000. An authored root agent
+can set `jobs` in its frontmatter:
+
+```yaml
+jobs:
+  max_depth: 4
+  max_outstanding: 16
+  max_executing: 2
+  token_budget: 1000000
+```
+
+The first use pins these positive limits for the root session; descendants
+share them. Model calls reserve serialized input bytes plus output allowance
+and overhead before sending, then reconcile reported usage. Missing usage and
+interrupted calls keep their reservation, including after restart. This bounds
+local accounting, not exact provider billing or tokenizer behavior.
+
+V2 adds bare prompts, rewriting, and cyan tint; v1 does not customize ZLE. V3
+owns spawn-environment controls, redaction before persistence, and forgetting.
+Persistent executor shells and non-YOLO prompt staging remain later work.
 
 ### Connect a model
 
@@ -373,6 +476,14 @@ runs the workspace's declared agents on their schedules. Stop it with Ctrl-C or
 A server keeps a separate lane for interactive turns, served before scheduled
 work, so a person's turn never waits behind a batch. A REPL running its own
 runtime claims interactive turns only and never fires schedules.
+
+Integrated shell turns automatically start or attach to a detached runtime.
+That automatic host handles explicit sessions without firing project schedules;
+opening a shell alone does not start it. Concurrent clients share the runtime
+lease, and each turn pins its own archived project revision. `ansi status` and
+`ansi stop` inspect and stop the automatic host too.
+Running `ansi serve` while that host is running explicitly activates its
+workspace's schedules without interrupting existing session work.
 
 While a server is running, plain `ansi` attaches to it: turns are submitted to
 the server over its Unix socket and followed through its event notifications,

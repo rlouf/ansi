@@ -244,7 +244,7 @@ that appends them.
 
 | type | source | payload | appended by |
 |---|---|---|---|
-| `session.message.requested` | `user` | `message`, `agent_id`, `session_id`, `run_id`, optional `context` | dispatch, for a direct user turn; binds one queue item and its host-owned invocation context on the session in the same transaction |
+| `session.message.requested` | `user` | `message`, `agent_id`, `session_id`, `run_id`, optional `context`, `lock_keys` | dispatch, for a direct turn; binds one queue item, invocation context, and selected authored locks in the same transaction |
 | `agent.<slug>.scheduled` | `scheduler` | `date` (calendar date), `timestamp` (RFC 3339 occurrence) | the host's scheduler, as ordinary application ingress; idempotency key `schedule:<slug>:<cron>:<timestamp>` |
 | any declared application type | connector or caller identity | the declared schema | `ingest_event`; routed by the manifest's `accepts` declarations |
 
@@ -262,6 +262,41 @@ peer's identity when it publishes the fact over ipc-v0.
 | `ansi.session.forked` | `user` | `parent_session`, `parent_cursor`, `turn` | the first event of a forked session; `caused_by` names the parent turn's event, and the fork's timeline is the parent's timeline up to `parent_cursor` followed by its own events |
 | `ansi.session.named` | `user` | `name` (string, or null to clear) | names a session for people; the latest fact on the session wins, names resolve after exact ids and before id prefixes, and naming is not activity for recency |
 | `ansi.shell.captured` | `user` | `command`, `status`, `content`, `_timeline_type: "user_message"` | a shell command the person ran in the REPL and showed to the model; it enters the timeline as a user message and consumes no turn |
+
+### Job facts, owned by ansi
+
+The host appends `ansi.job.*` facts with source `ansi:jobs`. They are facts,
+not queueable ingress and not model instructions. Job parentage is held in the
+first requested turn's `context.job`; it never uses `ansi.session.forked`.
+That context retains the parent/root/job/run identities, completed-parent
+cursor, admission key, objective, revision, agent, limits, worktree snapshot,
+invocation cwd, and filter policy. Explicit stdin and the bounded brief remain
+in the requested message; full history is referenced rather than copied.
+
+| type suffix | retained meaning |
+|---|---|
+| `preparing`, `setup_failed` | stable setup identity, parent/key, destination, branch or failure; incomplete setup stays inspectable without replay |
+| `executor_started`, `executor_closed` | executor lease, run, PID/start identity, and eventual closure; source execution waits for the started fact |
+| `question`, `input_claimed`, `answer`, `question_closed` | durable question identity, asking/answering actor, exclusive input owner, answer or closure |
+| `blocked`, `interrupted` | needs-input filter failure, or unknown effects after runtime loss |
+| `cancelled`, `run_cancelled` | explicit subtree or run cancellation intent, expanded during recovery |
+| `limits`, `budget_reserved`, `budget_reconciled` | pinned root allowance and retry-stable per-call accounting charges |
+| `result` | terminal child turn's queue/run, status, bounded summary, branch/worktree/input snapshot, changes, and trace reference |
+| `joined` | one compact result on the parent, keyed by child queue identity; source-labelled evidence at a coherent prompt boundary |
+| `history_notice` | registered human shell's conditional import notice path |
+
+Result and join identities are `job-result:<queue ID>` and `job-join:<queue ID>`.
+If result persistence precedes a crash, recovery reuses it to finish the join;
+repeated waits or attachments cannot create another join. Joins do not begin
+a model turn and are never synthetic tool results. Synchronous child stdout
+remains in the parent's actual Bash result. Descendant executed commands keep
+their own session/actor/execution IDs when projected into root shell history.
+
+`ansi.shell.command` events reference immutable command and captured-output
+objects; human commands remain observations, not model tool calls. Started
+commands with unknown outcomes are distinguishable from completed executions.
+Waiting-worker slots and temporary lock suspension are live coordination state;
+recovery fences abandoned ownership instead of treating those locks as durable.
 
 ### Plugin facts, owned by ansi
 
