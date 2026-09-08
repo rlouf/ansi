@@ -578,6 +578,268 @@ fn completion_subcommand_generates_a_script() {
 }
 
 #[test]
+fn zsh_completion_uses_job_arguments_without_starting_a_runtime() {
+    let workspace = Workspace::without_model();
+    let output = workspace
+        .command()
+        .args(["completions", "zsh"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let script = stdout_of(&output);
+    assert_eq!(
+        script
+            .matches(":job_id -- Job ID or unique prefix:_ansi_job_ids")
+            .count(),
+        6
+    );
+    assert!(script.contains("__shell-complete-jobs"));
+    assert!(!workspace.home.path().join(".ansi").exists());
+
+    let database = workspace.home.path().join("missing store/jobs.sqlite");
+    let started = std::time::Instant::now();
+    let output = workspace
+        .command()
+        .arg("__shell-complete-jobs")
+        .arg(&database)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(!database.parent().unwrap().exists());
+}
+
+fn completion_job(database: &Path, id: &str, objective: &str) {
+    use ansi::host::project_revision::JobWorkspace;
+    use ansi::host::runtime_services::{JobContext, JobLimits};
+    use ansi_dispatch::{
+        Dispatch, RunId, RuntimeEventIdentity, SessionId, SessionMessageIdentities,
+        SessionMessageRequest,
+    };
+
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let job = JobContext {
+        id: id.to_owned(),
+        key: id.to_owned(),
+        parent_session: "parent".to_owned(),
+        root_session: "parent".to_owned(),
+        parent_job: None,
+        parent_run: None,
+        parent_cursor: 0,
+        depth: 1,
+        limits: JobLimits::default(),
+        objective: objective.to_owned(),
+        revision_id: "revision".to_owned(),
+        agent: "interactive".to_owned(),
+        workspace: JobWorkspace {
+            repository: database.parent().unwrap().to_owned(),
+            original_head: "head".to_owned(),
+            input_snapshot: "snapshot".to_owned(),
+            branch: id.to_owned(),
+            directory: database.parent().unwrap().to_owned(),
+            cwd: database.parent().unwrap().to_owned(),
+        },
+        history_notice: None,
+        strict_filter: false,
+    };
+    let request = SessionMessageRequest::new(
+        objective,
+        "interactive",
+        id.parse::<SessionId>().unwrap(),
+        "revision",
+        format!("run-{id}").parse::<RunId>().unwrap(),
+    )
+    .with_context(
+        json!({"mode": "job", "job": job})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    Dispatch::open(database)
+        .unwrap()
+        .submit_session_message(
+            &request,
+            SessionMessageIdentities::new(
+                RuntimeEventIdentity::new(format!("wait-{id}"), 1).unwrap(),
+                RuntimeEventIdentity::new(format!("request-{id}"), 1).unwrap(),
+                RuntimeEventIdentity::new(format!("available-{id}"), 1).unwrap(),
+            ),
+        )
+        .unwrap();
+}
+
+#[test]
+fn job_completion_reads_offline_custom_stores_and_treats_descriptions_as_data() {
+    let workspace = Workspace::without_model();
+    let database = workspace.home.path().join("custom store/jobs.sqlite");
+    completion_job(
+        &database,
+        "job-alpha",
+        "review $(touch injected) : 'quoted'\nnext\tline\u{1b}[31m",
+    );
+    let before = ansi_dispatch::Dispatch::open_read_only(&database)
+        .unwrap()
+        .head()
+        .unwrap();
+    let output = workspace
+        .command()
+        .arg("__shell-complete-jobs")
+        .arg(&database)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(
+        output.stdout,
+        b"job-alpha\0queued \xe2\x80\x94 review $(touch injected) : 'quoted' next line [31m\0"
+    );
+    assert!(output.stderr.is_empty());
+    assert!(!workspace.path().join("injected").exists());
+    let from_environment = workspace
+        .command()
+        .env("ANSI_SESSION_STORE", &database)
+        .args(["__shell-complete-jobs", ""])
+        .output()
+        .unwrap();
+    assert_eq!(from_environment.stdout, output.stdout);
+    assert!(!workspace.home.path().join(".ansi").exists());
+    assert_eq!(
+        ansi_dispatch::Dispatch::open_read_only(&database)
+            .unwrap()
+            .head()
+            .unwrap(),
+        before
+    );
+    for entry in fs::read_dir(database.parent().unwrap()).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert!(
+            name.to_string_lossy().starts_with("jobs.sqlite"),
+            "unexpected runtime file {name:?}"
+        );
+    }
+
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE")
+        .unwrap();
+    let started = std::time::Instant::now();
+    let output = workspace
+        .command()
+        .arg("__shell-complete-jobs")
+        .arg(&database)
+        .output()
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
+    connection.execute_batch("ROLLBACK").unwrap();
+    drop(connection);
+    fs::write(&database, b"not sqlite").unwrap();
+    let output = workspace
+        .command()
+        .arg("__shell-complete-jobs")
+        .arg(&database)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+#[cfg(unix)]
+fn zsh_job_tab_completion_preserves_widgets_and_handles_initialization_order() {
+    use terminal_fixture::ScriptTerminal;
+
+    for initialize_first in [false, true] {
+        let workspace = Workspace::without_model();
+        let database = workspace.home.path().join("bound store/jobs.sqlite");
+        let other = workspace.home.path().join("other store/jobs.sqlite");
+        completion_job(&database, "job-alpha", "review alpha $(touch injected)");
+        completion_job(&database, "job-alpine", "check alpine");
+        completion_job(&other, "job-beta", "review beta");
+        let mut terminal = ScriptTerminal::new(&workspace, "zsh");
+        let prompt = b"__ANSI_COMPLETION_READY__ ";
+        let setup = format!(
+            "stty rows 30 cols 180; PROMPT='__ANSI_COMPLETION_'\"READY__ \"; RPROMPT=''; bindkey -e; \
+             _completion_probe() {{ print -r -- \"$BUFFER\" > completion-buffer; BUFFER=''; zle accept-line; }}; zle -N _completion_probe; bindkey '^X^T' _completion_probe; \
+             before=$(bindkey '^X^T'); {}; source <(\"$ANSI_TEST_BINARY\" --session-store {} init zsh) || exit 81; {}; \
+             source <(\"$ANSI_TEST_BINARY\" --session-store {} init zsh) || exit 82; \
+             [[ $(bindkey '^X^T') == $before ]] || exit 83; print -r -- \"$precmd_functions\" > completion-hooks; functions -c _ansi_job_ids _completion_original; _ansi_job_ids() {{ print -r -- \"$ansi_completion_database\" > completion-database; _completion_original \"$@\"; }}\n",
+            if initialize_first {
+                "autoload -Uz compinit; compinit -D"
+            } else {
+                "true"
+            },
+            shell_words::quote(&database.to_string_lossy()),
+            if initialize_first {
+                "true"
+            } else {
+                "autoload -Uz compinit; compinit -D"
+            },
+            shell_words::quote(&database.to_string_lossy()),
+        );
+        let offset = terminal.send(setup.as_bytes());
+        terminal.until(prompt, offset);
+        for (input, expected) in [
+            (
+                "ansi show job-alph\t".to_owned(),
+                "ansi show job-alpha".to_owned(),
+            ),
+            (
+                format!(
+                    "ansi --session-store {} show job-b\t",
+                    shell_words::quote(&other.to_string_lossy())
+                ),
+                format!(
+                    "ansi --session-store {} show job-beta",
+                    shell_words::quote(&other.to_string_lossy())
+                ),
+            ),
+        ] {
+            let offset = terminal.send(input.as_bytes());
+            thread::sleep(Duration::from_millis(300));
+            terminal.send(b"\x18\x14");
+            let output = terminal.until(prompt, offset);
+            let selected = fs::read_to_string(workspace.path().join("completion-database"));
+            assert_eq!(
+                fs::read_to_string(workspace.path().join("completion-buffer"))
+                    .unwrap()
+                    .trim_end(),
+                expected,
+                "initialization first: {initialize_first}: selected {selected:?}: {output:?}"
+            );
+        }
+        let offset = terminal.send(b"ansi show job-al\t\t");
+        let output = terminal.until(b"check alpine", offset);
+        assert!(output.contains("queued"), "{output}");
+        terminal.send(b"\x18\x14");
+        terminal.until(prompt, offset);
+        assert!(!workspace.path().join("injected").exists());
+        let hooks = fs::read_to_string(workspace.path().join("completion-hooks")).unwrap();
+        assert_eq!(hooks.matches("_ansi_precmd").count(), 1);
+        for input in [
+            "ansi -- 'literal prompt'",
+            "ansi send job-alpha 'follow-up text'",
+            "fg %1",
+        ] {
+            fs::remove_file(workspace.path().join("completion-database")).unwrap();
+            let offset = terminal.send(format!("{input}\t").as_bytes());
+            thread::sleep(Duration::from_millis(300));
+            terminal.send(b"\x18\x14");
+            terminal.until(prompt, offset);
+            assert!(
+                !workspace.path().join("completion-database").exists(),
+                "unexpected job lookup for {input}"
+            );
+            fs::write(workspace.path().join("completion-database"), b"").unwrap();
+        }
+    }
+}
+
+#[test]
 fn missing_workspace_is_reported_before_the_session_starts() {
     let output = command()
         .args(["--workspace", "/nope", "--ephemeral", "hello"])
@@ -589,6 +851,87 @@ fn missing_workspace_is_reported_before_the_session_starts() {
         stderr_of(&output),
         "error: --workspace /nope does not exist\n"
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn zsh_explicit_completion_store_dispatches_once_without_rebinding_the_shell() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let workspace = Workspace::without_model();
+    let database = workspace.home.path().join("bound store/jobs.sqlite");
+    let other = workspace.home.path().join("other store/jobs.sqlite");
+    completion_job(&database, "job-alpha", "bound objective");
+    completion_job(&other, "job-beta", "explicit objective");
+    let stub = workspace.path().join("capture argv");
+    fs::write(
+        &stub,
+        "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$ANSI_TEST_CAPTURE\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+    let script = r#"
+source <("$ANSI_TEST_BINARY" --session-store "$ANSI_TEST_DATABASE" init zsh) || exit 81
+before="$_ANSI_SESSION:$_ANSI_BINDING:$_ANSI_DATABASE:$_ANSI_WORKSPACE"
+ansi --session-store "$ANSI_TEST_OTHER" events --type session.message.requested > separate.json || exit 82
+ansi --session-store="$ANSI_TEST_OTHER" events --type session.message.requested > equals.json || exit 83
+ansi events --type session.message.requested > default.json || exit 84
+[[ "$_ANSI_SESSION:$_ANSI_BINDING:$_ANSI_DATABASE:$_ANSI_WORKSPACE" == "$before" ]] || exit 85
+_ANSI_EXE="$ANSI_TEST_STUB"
+ansi -- --session-store "$ANSI_TEST_OTHER" || exit 86
+cp "$ANSI_TEST_CAPTURE" delimiter-separated
+ansi -- "--session-store=$ANSI_TEST_OTHER" || exit 87
+cp "$ANSI_TEST_CAPTURE" delimiter-equals
+"#;
+    let output = Command::new("zsh")
+        .args(["-fic", script])
+        .current_dir(workspace.path())
+        .env("HOME", workspace.home.path())
+        .env("ZDOTDIR", workspace.home.path())
+        .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
+        .env("ANSI_TEST_DATABASE", &database)
+        .env("ANSI_TEST_OTHER", &other)
+        .env("ANSI_TEST_STUB", &stub)
+        .env("ANSI_TEST_CAPTURE", workspace.path().join("argv"))
+        .env_remove("ANSI_SESSION")
+        .env_remove("ANSI_SESSION_STORE")
+        .env_remove("ANSI_AGENT_EXECUTION")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    for name in ["separate.json", "equals.json"] {
+        let event: Value =
+            serde_json::from_slice(&fs::read(workspace.path().join(name)).unwrap()).unwrap();
+        assert_eq!(event["session_id"], "job-beta");
+    }
+    let event: Value =
+        serde_json::from_slice(&fs::read(workspace.path().join("default.json")).unwrap()).unwrap();
+    assert_eq!(event["session_id"], "job-alpha");
+    for name in ["delimiter-separated", "delimiter-equals"] {
+        let bytes = fs::read(workspace.path().join(name)).unwrap();
+        let mut arguments = Vec::new();
+        for argument in bytes.split(|byte| *byte == 0) {
+            arguments.push(String::from_utf8(argument.to_vec()).unwrap());
+        }
+        let mut delimiter = arguments.len();
+        for (index, argument) in arguments.iter().enumerate() {
+            if argument == "--" {
+                delimiter = index;
+                break;
+            }
+        }
+        assert!(delimiter < arguments.len());
+        let mut stores = 0;
+        for index in 0..delimiter {
+            if arguments[index] == "--session-store" {
+                stores += 1;
+                assert_eq!(arguments[index + 1], database.to_string_lossy());
+            }
+        }
+        assert_eq!(stores, 1);
+        assert!(arguments[delimiter + 1].starts_with("--session-store"));
+    }
 }
 
 #[test]
@@ -3243,6 +3586,200 @@ fn native_jobs_stop_for_tty_input_resume_and_preserve_real_exit_status() {
         let offset = terminal.send(b"(sleep 0.05; exit 23) & probe_pid=$!; wait \"$probe_pid\"; probe_status=$?; printf '\\nWAIT_EXIT=%s\\n' \"$probe_status\"\n");
         terminal.until(b"\r\nWAIT_EXIT=23\r\n", offset);
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn dumb_terminal_repl_accepts_lines_without_terminal_controls() {
+    use terminal_fixture::ScriptTerminal;
+
+    let server = FakeServer::new(Vec::new());
+    let workspace = Workspace::new(&server);
+    let mut terminal = ScriptTerminal::new(&workspace, "zsh");
+    let offset =
+        terminal.send(b"stty rows 60 cols 120; PROMPT='READY '; printf '\\nDUMB_SETUP\\n'\n");
+    terminal.until(b"\r\nDUMB_SETUP\r\n", offset);
+    let offset = terminal.send(b"printf '\\nREPL_START\\n'; TERM=dumb \"$ANSI_TEST_BINARY\"\n");
+    let started = terminal.until("1 │ ".as_bytes(), offset);
+    let started = started.split_once("\r\nREPL_START\r\n").unwrap().1;
+    assert!(!started.contains('\u{1b}'), "{started:?}");
+    let offset = terminal.send(b"/help\n");
+    let help = terminal.until("1 │ ".as_bytes(), offset);
+    assert!(!help.contains('\u{1b}'), "{help:?}");
+    assert!(help.contains("/help"), "{help}");
+    let offset = terminal.send(b"/quit\n");
+    terminal.until(b"READY ", offset);
+    server.finish(0);
+}
+
+#[test]
+#[cfg(unix)]
+fn shell_terminal_capabilities_follow_stderr_and_preserve_the_final_activity() {
+    use terminal_fixture::ScriptTerminal;
+
+    for (term, no_color, redraw) in [
+        ("xterm-256color", "", true),
+        ("xterm-256color", "1", true),
+        ("dumb", "", false),
+    ] {
+        let server = FakeServer::new(vec![
+            tool_call_stream(
+                "visible-command",
+                "bash",
+                json!({"command": "printf captured"}),
+            ),
+            assistant_stream("EXACT_ARTIFACT"),
+        ]);
+        let workspace = Workspace::new(&server);
+        let mut terminal = ScriptTerminal::new(&workspace, "zsh");
+        let offset = terminal.send(b"stty rows 60 cols 120; PROMPT='READY '; source <(\"$ANSI_TEST_BINARY\" init zsh); printf '\\nCAP_SETUP\\n'\n");
+        terminal.until(b"\r\nCAP_SETUP\r\n", offset);
+        let command = format!(
+            "printf '\\nBEFORE_ACTIVITY\\n'; TERM={term} NO_COLOR={no_color} ansi 'run the command' > answer; printf '\\nAFTER_ACTIVITY\\n'\n"
+        );
+        let offset = terminal.send(command.as_bytes());
+        let output = terminal.until(b"\r\nAFTER_ACTIVITY\r\n", offset);
+        let output = output.split_once("\r\nBEFORE_ACTIVITY\r\n").unwrap().1;
+        let output = output.split_once("\r\nAFTER_ACTIVITY\r\n").unwrap().0;
+        assert_eq!(
+            fs::read(workspace.path().join("answer")).unwrap(),
+            b"EXACT_ARTIFACT"
+        );
+        assert!(!output.contains("EXACT_ARTIFACT"), "{output:?}");
+        if redraw {
+            assert!(output.contains("\x1b[2K"), "{output:?}");
+            let mut screen = vt100::Parser::new(60, 120, 0);
+            screen.process(output.as_bytes());
+            let screen = screen.screen().contents();
+            assert!(screen.contains("✓ ran · $ printf captured"), "{screen}");
+            assert!(!screen.contains("thinking"), "{screen}");
+            assert!(!screen.contains("running"), "{screen}");
+        } else {
+            assert!(!output.contains('\u{1b}'), "{output:?}");
+            assert!(output.contains("$ printf captured"), "{output:?}");
+        }
+        if !no_color.is_empty() {
+            assert!(
+                !output.contains("\x1b[31m") && !output.contains("\x1b[36m"),
+                "{output:?}"
+            );
+        }
+        server.finish(2);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn resized_shell_activity_preserves_prior_output_with_stdout_redirected() {
+    use terminal_fixture::ScriptTerminal;
+
+    let release_directory = tempfile::tempdir().unwrap();
+    let release = release_directory.path().join("release");
+    let wait_command = format!(
+        "wait_for_release={}; until test -f \"$wait_for_release\"; do sleep 0.02; done",
+        shell_words::quote(release.to_str().unwrap())
+    );
+    let server = FakeServer::new(vec![
+        tool_call_stream("resize-command", "bash", json!({"command": wait_command})),
+        assistant_stream("RESIZE_ARTIFACT"),
+    ]);
+    let workspace = Workspace::new(&server);
+    let mut terminal = ScriptTerminal::new(&workspace, "zsh");
+    let offset = terminal.send(b"stty rows 80 cols 120; PROMPT='READY '; tty > terminal-path; source <(\"$ANSI_TEST_BINARY\" init zsh); printf '\\nRESIZE_SETUP\\n'\n");
+    terminal.until(b"\r\nRESIZE_SETUP\r\n", offset);
+    let tty = fs::read_to_string(workspace.path().join("terminal-path")).unwrap();
+    let tty = fs::File::open(tty.trim()).unwrap();
+    let offset = terminal.send(b"printf '\\nKEEP_THIS_LINE\\n'; ansi 'wait while I resize' > answer; printf '\\nRESIZE_DONE\\n'\n");
+    let before = terminal.until(b"wait_for_release=", offset);
+    let mut screen = vt100::Parser::new(80, 120, 0);
+    screen.process(before.as_bytes());
+    for columns in [45, 160] {
+        let offset = terminal.send(b"");
+        rustix::termios::tcsetwinsize(
+            &tty,
+            rustix::termios::Winsize {
+                ws_row: 80,
+                ws_col: columns,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .unwrap();
+        screen.screen_mut().set_size(80, columns);
+        let resized = terminal.until(b"\x1b[0m", offset);
+        let first_row = resized.split_once("\x1b[0m").unwrap().0;
+        assert!(!first_row.contains("\x1b[1A"), "{resized:?}");
+        screen.process(resized.as_bytes());
+        assert!(
+            screen.screen().contents().contains("\nKEEP_THIS_LINE\n"),
+            "{}",
+            screen.screen().contents()
+        );
+    }
+    let offset = terminal.send(b"");
+    fs::write(&release, "ready").unwrap();
+    let output = terminal.until(b"\r\nRESIZE_DONE\r\n", offset);
+    screen.process(output.as_bytes());
+    let screen = screen.screen().contents();
+    assert!(screen.contains("\nKEEP_THIS_LINE\n"), "{screen}");
+    assert!(screen.contains("✓ ran · $ wait_for_release="), "{screen}");
+    assert_eq!(
+        fs::read(workspace.path().join("answer")).unwrap(),
+        b"RESIZE_ARTIFACT"
+    );
+    assert!(!screen.contains("RESIZE_ARTIFACT"), "{screen}");
+    server.finish(2);
+}
+
+#[test]
+#[cfg(unix)]
+fn foregrounded_job_redraw_preserves_human_output_after_suspension() {
+    use terminal_fixture::ScriptTerminal;
+
+    let release = tempfile::tempdir().unwrap();
+    let release = release.path().join("release");
+    let wait_command = format!(
+        "wait_for_release={}; until test -f \"$wait_for_release\"; do sleep 0.02; done",
+        shell_words::quote(release.to_str().unwrap())
+    );
+    let server = FakeServer::new(vec![
+        tool_call_stream(
+            "first-command",
+            "bash",
+            json!({"command": "printf completed-first"}),
+        ),
+        tool_call_stream("wait-command", "bash", json!({"command": wait_command})),
+        assistant_stream("JOB_FINAL_ANSWER"),
+    ]);
+    let workspace = Workspace::new(&server);
+    workspace.init_git();
+    let mut terminal = ScriptTerminal::new(&workspace, "zsh");
+    let offset = terminal.send(b"stty rows 80 cols 120; PROMPT='READY '; source <(\"$ANSI_TEST_BINARY\" init zsh); printf '\\nRESUME_SETUP\\n'\n");
+    terminal.until(b"\r\nRESUME_SETUP\r\n", offset);
+    let offset = terminal.send(b"ansi 'wait for a release' & printf '\\nJOB_LAUNCHED\\n'\n");
+    terminal.until(b"\r\nJOB_LAUNCHED\r\n", offset);
+    let offset = terminal.send(b"fg %1\n");
+    let before = terminal.until(b"wait_for_release=", offset);
+    assert!(!before.contains("JOB_FINAL_ANSWER"), "{before}");
+    let offset = terminal.send(b"\x1a");
+    terminal.until(b"READY ", offset);
+    let offset = terminal.send(b"printf '\\nHUMAN_OUTPUT_MUST_SURVIVE\\n'; fg %1\n");
+    let resumed = terminal.until(b"\r\nHUMAN_OUTPUT_MUST_SURVIVE\r\n", offset);
+    fs::write(&release, "ready").unwrap();
+    let output = terminal.until(b"JOB_FINAL_ANSWER", offset);
+    assert!(output.contains(&resumed), "{output}");
+    let offset = terminal.send(b"printf '\\nRESUME_DONE\\n'\n");
+    terminal.until(b"\r\nRESUME_DONE\r\n", offset);
+    let mut screen = vt100::Parser::new(80, 120, 0);
+    screen.process(output.as_bytes());
+    let screen = screen.screen().contents();
+    assert!(screen.contains("\nHUMAN_OUTPUT_MUST_SURVIVE\n"), "{screen}");
+    assert!(
+        screen.contains("✓ ran · $ printf completed-first"),
+        "{screen}"
+    );
+    assert!(screen.contains("JOB_FINAL_ANSWER"), "{screen}");
+    server.finish(3);
 }
 
 #[test]

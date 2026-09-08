@@ -189,7 +189,17 @@ Shell prompts use the REPL's compact activity display, with completed commands
 stacked above the current thinking or running line. Tools and activity stay on
 stderr, leaving redirected stdout for the final answer.
 In terminals, failures stay in that stack as `✗ failed · $ command`.
-Detailed turn inspection retains the captured output.
+When the turn ends, its visible completed rows and collapsed-history count stay
+above the final answer; the active thinking or running row disappears. Attached
+jobs use the same presentation. The stack remains bounded to five rows while
+working, and detailed turn inspection retains the full captured output.
+
+A nonempty `NO_COLOR` disables colors while keeping compact redraw and text
+attributes. `TERM=dumb` uses plain output and simple line input in the REPL.
+Redraw follows the size of the output terminal, including terminal stderr when
+stdout is redirected. After a resize or resume, rendering starts below the
+current cursor to protect shell output. An older activity frame may remain in
+scrollback because its position is no longer safe to erase.
 
 A normally completed turn returns 0. Runtime failure, incomplete model transport,
 an exhausted step budget, or oversized output returns 1; Ctrl-C returns 130.
@@ -220,7 +230,15 @@ ansi send job-ID 'Also add a regression test'
 ansi cancel job-ID          # cancel this job and its descendants
 ```
 
-Use the full `job-…` ID printed by `ansi jobs`. `%1`, `jobs`, `fg`, `bg`, and
+Job commands accept the full `job-…` ID printed by `ansi jobs` or a unique prefix.
+Ambiguous prefixes require more characters. Zsh Tab completion shows each job's
+status and objective and inserts its full ID. The installed shell integration
+registers completion with your existing `compinit` setup, in either startup
+order. Completion reads the selected local store without starting a host or
+submitting work; unavailable or locked stores produce no candidates. An explicit
+`--session-store` takes precedence over the shell's bound store.
+
+`%1`, `jobs`, `fg`, `bg`, and
 `wait` belong to the shell and keep their ordinary meanings. Without a
 controlling tty, ANSI cannot detect a human script's `&`; an invocation with
 inherited lineage still delegates. New interactive zsh shells bind fresh, while

@@ -6,7 +6,8 @@
 
 use std::io::{self, IsTerminal, Write};
 use std::os::fd::AsFd;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nix::poll::{PollFd, PollFlags, poll};
 use nix::sys::stat::{SFlag, fstat};
@@ -43,7 +44,9 @@ impl CliOutput {
         if stdout.is_terminal() {
             let style = OutputStyle::detect(&stdout);
             return Self::Human(
-                HumanTurnPresenter::new(stdout, turn, style).with_detail_hint(hint),
+                HumanTurnPresenter::new(stdout, turn, style)
+                    .with_terminal(&io::stdout(), Arc::default())
+                    .with_detail_hint(hint),
             );
         }
         Self::Raw {
@@ -61,14 +64,17 @@ impl CliOutput {
         let stdout_terminal = stdout.is_terminal();
         let stderr_terminal = stderr.is_terminal();
         let style = OutputStyle::detect(&stderr);
-        Self::Shell(ShellOutput::new(
-            stderr,
-            stdout,
-            turn,
-            style,
-            stdout_terminal,
-            stderr_terminal,
-        ))
+        Self::Shell(
+            ShellOutput::new(
+                stderr,
+                stdout,
+                turn,
+                style,
+                stdout_terminal,
+                stderr_terminal,
+            )
+            .with_terminal(&io::stderr(), Arc::default()),
+        )
     }
 
     pub(super) fn job(turn: u64, json: bool) -> Self {
@@ -80,14 +86,18 @@ impl CliOutput {
         let stdout_terminal = stdout.is_terminal();
         let stderr_terminal = stderr.is_terminal();
         let style = OutputStyle::detect(&stderr);
-        Self::Job(ShellOutput::new(
-            JobOutput(stderr, "ANSI_CAPTURE_STDERR"),
-            JobOutput(stdout, "ANSI_CAPTURE_STDOUT"),
-            turn,
-            style,
-            stdout_terminal,
-            stderr_terminal,
-        ))
+        let invalidated = Arc::default();
+        Self::Job(
+            ShellOutput::new(
+                JobOutput(stderr, "ANSI_CAPTURE_STDERR", Arc::clone(&invalidated)),
+                JobOutput(stdout, "ANSI_CAPTURE_STDOUT", Arc::clone(&invalidated)),
+                turn,
+                style,
+                stdout_terminal,
+                stderr_terminal,
+            )
+            .with_terminal(&io::stderr(), invalidated),
+        )
     }
 
     pub(super) fn is_human(&self) -> bool {
@@ -174,12 +184,13 @@ impl CliOutput {
 
 const MAX_ASSISTANT_BYTES: usize = 1024 * 1024;
 
-pub(super) struct JobOutput<W>(W, &'static str);
+pub(super) struct JobOutput<W>(W, &'static str, Arc<AtomicBool>);
 
 impl<W: Write + IsTerminal + AsFd> Write for JobOutput<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if super::entry::background_process() {
             if self.0.is_terminal() {
+                self.2.store(true, Ordering::SeqCst);
                 return Ok(bytes.len());
             }
             if let Ok(path) = std::env::var(self.1)
@@ -226,6 +237,11 @@ impl<T: Write, W: Write> ShellOutput<T, W> {
         }
     }
 
+    fn with_terminal(mut self, stream: &impl AsFd, invalidated: Arc<AtomicBool>) -> Self {
+        self.trace = self.trace.with_terminal(stream, invalidated);
+        self
+    }
+
     fn begin_submission(&mut self, turn: u64) -> io::Result<()> {
         self.assistant.clear();
         self.trace
@@ -234,6 +250,10 @@ impl<T: Write, W: Write> ShellOutput<T, W> {
 
     fn render(&mut self, event: &InterpreterEvent) -> io::Result<()> {
         match event {
+            InterpreterEvent::TurnStarted {
+                turn,
+                input: _input,
+            } => self.begin_submission(*turn),
             InterpreterEvent::AssistantText(text) => {
                 self.assistant.clear();
                 self.append(text)
@@ -247,8 +267,7 @@ impl<T: Write, W: Write> ShellOutput<T, W> {
                 self.assistant.clear();
                 self.trace.render(event)
             }
-            InterpreterEvent::TurnStarted { turn: _, input: _ }
-            | InterpreterEvent::ActionFinished(_)
+            InterpreterEvent::ActionFinished(_)
             | InterpreterEvent::TurnFinished {
                 turn: _,
                 outcome: _,
@@ -275,7 +294,7 @@ impl<T: Write, W: Write> ShellOutput<T, W> {
     }
 
     fn finish_turn(&mut self, completion: TurnOutcome) -> io::Result<()> {
-        self.trace.flush()?;
+        self.trace.retain_completed_activity()?;
         let needs_separator = match completion {
             TurnOutcome::Succeeded => {
                 !self.terminal_answer
@@ -548,6 +567,192 @@ mod tests {
         ActionSummary, InterpreterCommand, InterpreterError, InterpreterEvent, InterpreterOutcome,
         InterpreterRequest, ShellInput,
     };
+
+    fn screen(bytes: &[u8]) -> String {
+        let mut terminal = vt100::Parser::new(80, 120, 0);
+        for byte in bytes {
+            if *byte == b'\n' {
+                terminal.process(b"\r");
+            }
+            terminal.process(&[*byte]);
+        }
+        terminal.screen().contents()
+    }
+
+    fn completed_command(
+        command: &str,
+        outcome: crate::interpreter::CommandOutcome,
+    ) -> [InterpreterEvent; 2] {
+        [
+            InterpreterEvent::ShellCommand(command.to_owned()),
+            InterpreterEvent::CommandResult(crate::interpreter::CommandResult {
+                outcome,
+                exit_code: Some(
+                    if outcome == crate::interpreter::CommandOutcome::Succeeded {
+                        0
+                    } else {
+                        1
+                    },
+                ),
+                duration_millis: 140,
+                captured_lines: 30,
+                capture_truncated: false,
+                excerpt: vec![String::from("private captured evidence")],
+            }),
+        ]
+    }
+
+    #[test]
+    fn final_shell_screen_retains_only_the_visible_completed_tail_above_the_answer() {
+        use crate::interpreter::{ActivityKind, CommandOutcome, InterpreterActivity};
+        for terminal_answer in [true, false] {
+            let mut output = ShellOutput::new(
+                b"earlier shell output\n$ ansi task".to_vec(),
+                Vec::new(),
+                1,
+                crate::ui::line::OutputStyle::Ansi,
+                terminal_answer,
+                true,
+            );
+            output.begin_submission(1).unwrap();
+            for command in 1..=7 {
+                let outcome = if command == 6 {
+                    CommandOutcome::Failed
+                } else {
+                    CommandOutcome::Succeeded
+                };
+                for event in completed_command(&format!("command-{command}"), outcome) {
+                    output.render(&event).unwrap();
+                }
+            }
+            output
+                .render(&InterpreterEvent::Activity(InterpreterActivity {
+                    kind: ActivityKind::Thinking { attempt: 1 },
+                    elapsed_millis: 1_000,
+                }))
+                .unwrap();
+            output
+                .render(&InterpreterEvent::AssistantText(String::from(
+                    "Final answer",
+                )))
+                .unwrap();
+            output.finish_turn(TurnOutcome::Succeeded).unwrap();
+            output.finish_turn(TurnOutcome::Succeeded).unwrap();
+            output.flush().unwrap();
+            output.begin_submission(2).unwrap();
+            output
+                .render(&InterpreterEvent::AssistantText(String::from(
+                    "Next answer",
+                )))
+                .unwrap();
+            output.finish_turn(TurnOutcome::Succeeded).unwrap();
+            let (trace, artifact) = output.into_inner().unwrap();
+            let trace = screen(&trace);
+            assert!(
+                trace.starts_with("earlier shell output\n$ ansi task"),
+                "{trace}"
+            );
+            assert_eq!(trace.matches("… 4 earlier actions").count(), 1, "{trace}");
+            assert!(!trace.contains("command-4"), "{trace}");
+            for row in [
+                "✓ ran · $ command-5",
+                "✗ failed · $ command-6",
+                "✓ ran · $ command-7",
+            ] {
+                assert_eq!(trace.matches(row).count(), 1, "{trace}");
+            }
+            assert!(!trace.contains("thinking"), "{trace}");
+            assert!(!trace.contains("running"), "{trace}");
+            assert!(!trace.contains("private captured evidence"), "{trace}");
+            if terminal_answer {
+                assert!(artifact.is_empty());
+                assert!(
+                    trace.find("command-7").unwrap() < trace.find("    Final answer").unwrap(),
+                    "{trace}"
+                );
+                assert_eq!(trace.matches("Final answer").count(), 1, "{trace}");
+                assert_eq!(trace.matches("Next answer").count(), 1, "{trace}");
+            } else {
+                assert_eq!(artifact, b"Final answerNext answer");
+                assert!(!trace.contains("Final answer"), "{trace}");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_and_interrupted_shell_answers_retain_completed_work_without_completing_active_work() {
+        use crate::interpreter::CommandOutcome;
+        for completion in [
+            TurnOutcome::Succeeded,
+            TurnOutcome::Failed,
+            TurnOutcome::Blocked,
+            TurnOutcome::Cancelled,
+        ] {
+            let mut output = ShellOutput::new(
+                Vec::new(),
+                Vec::new(),
+                1,
+                crate::ui::line::OutputStyle::Ansi,
+                true,
+                true,
+            );
+            output.begin_submission(1).unwrap();
+            for event in completed_command("done-command", CommandOutcome::Succeeded) {
+                output.render(&event).unwrap();
+            }
+            output
+                .render(&InterpreterEvent::ShellCommand(String::from(
+                    "unfinished-command",
+                )))
+                .unwrap();
+            output.finish_turn(completion).unwrap();
+            output.flush().unwrap();
+            let (trace, artifact) = output.into_inner().unwrap();
+            let trace = screen(&trace);
+            assert_eq!(
+                trace.matches("✓ ran · $ done-command").count(),
+                1,
+                "{trace}"
+            );
+            assert!(!trace.contains("unfinished-command"), "{trace}");
+            assert!(!trace.contains("running"), "{trace}");
+            assert!(artifact.is_empty());
+        }
+    }
+
+    #[test]
+    fn job_turn_started_selects_the_same_compact_shell_presentation() {
+        use crate::interpreter::CommandOutcome;
+        let mut output = ShellOutput::new(
+            Vec::new(),
+            Vec::new(),
+            1,
+            crate::ui::line::OutputStyle::Ansi,
+            true,
+            true,
+        );
+        output
+            .render(&InterpreterEvent::TurnStarted {
+                turn: 12,
+                input: String::from("task"),
+            })
+            .unwrap();
+        for event in completed_command("false", CommandOutcome::Failed) {
+            output.render(&event).unwrap();
+        }
+        output
+            .render(&InterpreterEvent::AssistantText(String::from("Recovered")))
+            .unwrap();
+        output.finish_turn(TurnOutcome::Succeeded).unwrap();
+        let (trace, artifact) = output.into_inner().unwrap();
+        let trace = screen(&trace);
+        assert!(
+            trace.contains("   ✗ failed · $ false\n\n     Recovered"),
+            "{trace}"
+        );
+        assert!(!trace.contains("private captured evidence"), "{trace}");
+        assert!(artifact.is_empty());
+    }
 
     #[test]
     fn redirected_shell_streams_omit_intermediate_commentary() {

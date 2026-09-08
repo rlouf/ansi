@@ -2933,6 +2933,46 @@ fn cancel_turn_tree(
     Ok(true)
 }
 
+fn resolve_job_id(
+    dispatch: &Dispatch,
+    jobs: &[super::runtime_services::JobContext],
+    action: &str,
+    selector: &str,
+) -> Result<String, RuntimeError> {
+    if action == "answer"
+        && !super::runtime_services::job_questions(dispatch, selector)
+            .map_err(|error| RuntimeError::new(error.to_string()))?
+            .is_empty()
+    {
+        return Ok(selector.to_owned());
+    }
+    let mut ids = BTreeSet::new();
+    for job in jobs {
+        ids.insert(job.id.clone());
+    }
+    for setup in incomplete_job_setups(dispatch, jobs)? {
+        if let Some(id) = setup.get("id").and_then(Value::as_str) {
+            ids.insert(id.to_owned());
+        }
+    }
+    if ids.contains(selector) {
+        return Ok(selector.to_owned());
+    }
+    let mut selected = None;
+    for id in ids {
+        if !id.starts_with(selector) {
+            continue;
+        }
+        if selected.is_some() {
+            return Err(RuntimeError::new(format!(
+                "ambiguous job ID {selector:?}; use a longer prefix"
+            )));
+        }
+        selected = Some(id);
+    }
+    selected.ok_or_else(|| RuntimeError::new(format!("unknown job ID {selector:?}")))
+}
+
 fn job_request(
     dispatch: &mut Dispatch,
     state: &mut ActorState,
@@ -2941,6 +2981,10 @@ fn job_request(
     use super::runtime_services::{job_contexts, job_status};
     let action = job_field(&params, "action")?.to_owned();
     let jobs = job_contexts(dispatch).map_err(|error| RuntimeError::new(error.to_string()))?;
+    if ["show", "send", "cancel", "answer"].contains(&action.as_str()) {
+        let id = resolve_job_id(dispatch, &jobs, &action, job_field(&params, "id")?)?;
+        params.insert("id".to_owned(), Value::String(id));
+    }
     let lease = match params.get("lease").and_then(Value::as_str) {
         Some(token) => {
             let lease = state
@@ -3106,7 +3150,7 @@ fn job_request(
             let job = jobs
                 .iter()
                 .find(|job| job.id == id)
-                .ok_or_else(|| RuntimeError::new("unknown job; use its full stable ID"))?;
+                .ok_or_else(|| RuntimeError::new("the job setup did not finish"))?;
             if let Some(lease) = &lease
                 && job.parent_session != lease.session
                 && job.id != lease.session
@@ -3140,7 +3184,7 @@ fn job_request(
                         }
                     }
                 }
-                return Err(RuntimeError::new("unknown job; use its full stable ID"));
+                return Err(RuntimeError::new("the job setup did not finish"));
             };
             if action == "send" {
                 if job_was_cancelled(dispatch, id)? || state.stopping.is_some() {
@@ -4854,6 +4898,264 @@ mod tests {
                 .contains("lease")
         );
         runtime.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn public_job_selectors_prefer_exact_ids_and_include_incomplete_setups() {
+        let (_temporary, runtime, request) = job_runtime();
+        let job = runtime
+            .job_request(request.as_object().unwrap().clone())
+            .unwrap();
+        let id = job["id"].as_str().unwrap().to_owned();
+        let setup = format!("{id}-unfinished");
+        let setup_id = setup.clone();
+        runtime
+            .mutate(move |dispatch| {
+                append_job_fact(
+                    dispatch,
+                    "preparing",
+                    &setup_id,
+                    "parent",
+                    serde_json::json!({"id": setup_id, "key": "unfinished"}),
+                    None,
+                )
+            })
+            .unwrap()
+            .unwrap();
+        let shown = runtime
+            .job_request(
+                serde_json::json!({"action": "show", "id": id})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+        assert_eq!(shown["id"], id);
+        assert_eq!(shown["status"], "queued");
+        let shown = runtime
+            .job_request(
+                serde_json::json!({"action": "show", "id": format!("{id}-un")})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+        assert_eq!(shown["id"], setup);
+        assert_eq!(shown["status"], "setup_failed");
+
+        let before = runtime
+            .query(|dispatch| dispatch.list_events(&EventFilter::default()))
+            .unwrap()
+            .unwrap();
+        for action in ["show", "send", "cancel", "answer"] {
+            for (selector, diagnostic) in [
+                (&id[..id.len() - 1], "ambiguous job ID"),
+                ("missing-job", "unknown job ID"),
+            ] {
+                let error = runtime
+                    .job_request(
+                        serde_json::json!({"action": action, "id": selector,
+                            "text": "must not be submitted", "lease": "inactive-executor"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    )
+                    .unwrap_err();
+                assert!(error.to_string().contains(diagnostic), "{action}: {error}");
+            }
+        }
+        let after = runtime
+            .query(|dispatch| dispatch.list_events(&EventFilter::default()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(after, before);
+        runtime.shutdown().unwrap();
+    }
+
+    #[test]
+    fn public_job_prefixes_persist_canonical_ids_and_leave_question_ids_exact() {
+        let (_temporary, runtime, request) = job_runtime();
+        let job = runtime
+            .job_request(request.as_object().unwrap().clone())
+            .unwrap();
+        let id = job["id"].as_str().unwrap().to_owned();
+        let prefix = &id[..12];
+        let shown = runtime
+            .job_request(
+                serde_json::json!({"action": "show", "id": prefix})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+        assert_eq!(shown["id"], id);
+        let session = id.clone();
+        runtime
+            .mutate(move |dispatch| {
+                append_job_fact(
+                    dispatch,
+                    "question",
+                    &session,
+                    &session,
+                    serde_json::json!({"question_id": "question-full", "run": "run",
+                        "text": "Proceed?", "answer": null, "owner": null}),
+                    None,
+                )
+            })
+            .unwrap()
+            .unwrap();
+        let error = runtime
+            .job_request(
+                serde_json::json!({"action": "answer", "id": prefix,
+                    "question_id": "question-", "text": "yes"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("no matching pending question"));
+        let answer = runtime
+            .job_request(
+                serde_json::json!({"action": "answer", "id": prefix,
+                    "question_id": "question-full", "text": "yes"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap();
+        assert_eq!(answer["text"], "yes");
+        for action in ["send", "cancel"] {
+            let result = runtime
+                .job_request(
+                    serde_json::json!({"action": action, "id": prefix, "text": "follow up"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                )
+                .unwrap();
+            assert_eq!(result["id"], id);
+        }
+        let events = runtime
+            .query(|dispatch| dispatch.list_events(&EventFilter::default()))
+            .unwrap()
+            .unwrap();
+        let mut answers = 0;
+        let mut messages = 0;
+        let mut cancellations = 0;
+        for event in events {
+            match event.event_type.as_str() {
+                "ansi.job.answer" => {
+                    answers += 1;
+                    assert_eq!(event.session_id.as_deref(), Some(id.as_str()));
+                }
+                "session.message.requested" => {
+                    messages += 1;
+                    assert_eq!(event.session_id.as_deref(), Some(id.as_str()));
+                    assert_eq!(event.payload["context"]["job"]["id"], id);
+                }
+                "ansi.job.cancelled" => {
+                    cancellations += 1;
+                    assert_eq!(event.payload["job_id"], id);
+                }
+                _event_type => {}
+            }
+        }
+        assert_eq!(answers, 1);
+        assert_eq!(messages, 2);
+        assert_eq!(cancellations, 1);
+        runtime.shutdown().unwrap();
+    }
+
+    #[test]
+    fn public_job_prefixes_preserve_direct_child_authorization() {
+        let (temporary, runtime, request) = job_runtime();
+        let job = runtime
+            .job_request(request.as_object().unwrap().clone())
+            .unwrap();
+        runtime.shutdown().unwrap();
+        let id = job["id"].as_str().unwrap();
+        let mut dispatch = Dispatch::open(temporary.path().join("ansi.sqlite")).unwrap();
+        append_job_fact(
+            &mut dispatch,
+            "question",
+            id,
+            id,
+            serde_json::json!({"question_id": "question", "run": "run",
+                "text": "Proceed?", "answer": null, "owner": null}),
+            None,
+        )
+        .unwrap();
+        let revision = ProjectRevision::load(&temporary.path().join("repository")).unwrap();
+        let lease = ExecutorLease {
+            token: "executor".to_owned(),
+            session: "unrelated-parent".to_owned(),
+            run: "run".to_owned(),
+            cwd: temporary.path().join("repository"),
+            revision: revision.revision_id().to_owned(),
+            agent: "worker".to_owned(),
+            cancellation: CancellationToken::new(),
+            waiting: Arc::default(),
+            source_active: Arc::default(),
+            waiters: BTreeSet::new(),
+            parent_cursor: 0,
+            brief: Vec::new(),
+            strict_filter: false,
+        };
+        let mut state = ActorState {
+            routes: revision.routes().unwrap(),
+            scheduler: Scheduler::from_agents(revision.agents()).unwrap(),
+            revision,
+            next_schedule_tick_ms: 0,
+            archive: ProjectRevisionStore::new(temporary.path().join("revisions")),
+            active_agents: BTreeMap::new(),
+            active_egress: BTreeMap::new(),
+            egress: None,
+            lanes: Lanes::server(),
+            plugins: Arc::new(LazyPluginService::new(ServiceConfig {
+                plugins_dir: None,
+                credentials: None,
+                cache_dir: None,
+                runtime_dir: temporary.path().join("run"),
+                shim_executable: std::env::current_exe().unwrap(),
+            })),
+            executors: BTreeMap::from([(lease.token.clone(), lease)]),
+            stopping: None,
+        };
+        let before = dispatch.list_events(&EventFilter::default()).unwrap();
+        for (action, diagnostic) in [
+            ("send", "only to its direct children"),
+            ("answer", "only its direct children's questions"),
+            ("cancel", "only itself or its children's subtrees"),
+        ] {
+            let error = job_request(
+                &mut dispatch,
+                &mut state,
+                serde_json::json!({"action": action, "id": &id[..12],
+                    "lease": "executor", "text": "yes"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(diagnostic), "{action}: {error}");
+        }
+        assert_eq!(
+            dispatch.list_events(&EventFilter::default()).unwrap(),
+            before
+        );
+        state.executors.get_mut("executor").unwrap().session = "parent".to_owned();
+        for action in ["send", "answer", "cancel"] {
+            job_request(
+                &mut dispatch,
+                &mut state,
+                serde_json::json!({"action": action, "id": &id[..12],
+                    "lease": "executor", "text": "yes"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap();
+        }
     }
 
     #[test]

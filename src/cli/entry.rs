@@ -208,9 +208,7 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
                     "completions does not accept workspace or session-store selection",
                 ));
             }
-            let mut command = Cli::command();
-            let mut completion = Vec::new();
-            clap_complete::generate(args.shell, &mut command, "ansi", &mut completion);
+            let completion = completion_script(args.shell);
             if let Err(error) = io::stdout().write_all(&completion)
                 && error.kind() != io::ErrorKind::BrokenPipe
             {
@@ -295,6 +293,44 @@ fn reject_run_options(args: &CliSessionArgs) -> Result<(), CliError> {
     }
     Ok(())
 }
+
+fn completion_script(shell: Shell) -> Vec<u8> {
+    let mut command = Cli::command();
+    let mut completion = Vec::new();
+    clap_complete::generate(shell, &mut command, "ansi", &mut completion);
+    if shell != Shell::Zsh {
+        return completion;
+    }
+    let completion = String::from_utf8(completion).expect("clap emits UTF-8 completion scripts");
+    let completion = completion
+        .replace(":job_id -- Job ID or unique prefix:_default", ":job_id -- Job ID or unique prefix:_ansi_job_ids")
+        .replace("'::prompt -- Prompt to run; omit for interactive mode:_default' \\\n", "")
+        .replacen("$line[2]", "$line[1]", 3)
+        .replacen("    case $state in", "    local ansi_completion_database=${_ANSI_DATABASE-}\n    if [[ -n ${opt_args[--session-store]-} ]]; then\n        ansi_completion_database=${(Q)opt_args[--session-store]}\n    fi\n    case $state in", 1)
+        .replace("else\n    compdef _ansi ansi\nfi", "elif (( $+functions[compdef] )); then\n    compdef _ansi ansi\nfi");
+    let executable = env::current_exe().expect("the CLI executable was resolved at startup");
+    let helper = ZSH_JOB_COMPLETION.replace(
+        "@EXECUTABLE@",
+        &shell_words::quote(&executable.to_string_lossy()),
+    );
+    completion
+        .replacen("#compdef ansi\n", &format!("#compdef ansi\n{helper}"), 1)
+        .into_bytes()
+}
+
+const ZSH_JOB_COMPLETION: &str = r#"
+_ansi_job_ids() {
+  local executable=@EXECUTABLE@
+  [[ -n ${_ANSI_EXE-} ]] && executable=$_ANSI_EXE
+  local id description
+  local -a ids descriptions
+  while IFS= read -r -d '' id && IFS= read -r -d '' description; do
+    ids+=( "$id" )
+    descriptions+=( "$id  $description" )
+  done < <(command "$executable" __shell-complete-jobs "${ansi_completion_database-}" 2>/dev/null)
+  (( ${#ids} )) && compadd -d descriptions -a ids
+}
+"#;
 
 fn render_completion_guidance(shell: Shell) {
     if !super::is_human_stderr() {
@@ -676,6 +712,10 @@ fn run_job_attachment(shared: SharedArgs, id: &str, json: bool) -> Result<u8, Cl
     let socket = super::serve::ensure_job_runtime(&workspace, &database)?;
     let client = crate::host::IpcClient::connect(&socket).map_err(session_backend_error)?;
     let job = job_call(&client, serde_json::json!({"action": "show", "id": id}))?;
+    let id = job["id"]
+        .as_str()
+        .ok_or_else(|| usage_error("job response has no stable ID"))?
+        .to_owned();
     let cancelled = Arc::new(AtomicBool::new(false));
     let received = Arc::new(AtomicUsize::new(0));
     let _signal = CancellationSignal::job(Arc::clone(&cancelled), Arc::clone(&received))?;
@@ -810,7 +850,14 @@ fn run_init(args: InitArgs, shared: SharedArgs) -> Result<u8, CliError> {
             &shell_words::quote(&workspace.to_string_lossy()),
         )
         .replace("@SESSION@", &shell_words::quote(&selected));
-    io::stdout().write_all(script.as_bytes())?;
+    let result = io::stdout()
+        .write_all(script.as_bytes())
+        .and_then(|()| io::stdout().write_all(&completion_script(Shell::Zsh)));
+    if let Err(error) = result
+        && error.kind() != io::ErrorKind::BrokenPipe
+    {
+        return Err(error.into());
+    }
     Ok(0)
 }
 
@@ -929,6 +976,28 @@ fn run_shell_control(command: &str, arguments: &[std::ffi::OsString]) -> Result<
         );
     }
     match (command, values.as_slice()) {
+        ("__shell-complete-jobs", [database]) => {
+            let database = if database.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(database))
+            };
+            let Ok(database) = super::inspect::database_path(database) else {
+                return Ok(0);
+            };
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _sent = sender.send(super::inspect::job_candidates(&database));
+            });
+            if let Ok(Ok(candidates)) = receiver.recv_timeout(std::time::Duration::from_millis(150))
+            {
+                let mut stdout = io::stdout().lock();
+                for (id, description) in candidates {
+                    write!(stdout, "{id}\0{description}\0")?;
+                }
+            }
+            return Ok(0);
+        }
         ("__shell-host", [workspace, database]) => {
             return super::serve::run_job_host(Path::new(workspace), Path::new(database));
         }
@@ -1147,12 +1216,14 @@ autoload -Uz add-zsh-hook
 
 ansi() {
   local -a ansi_arguments=( "$@" )
+  local -a ansi_store=( --session-store "$_ANSI_DATABASE" )
   local ansi_argument
   local -i ansi_new=0 ansi_new_prompt=0 ansi_help=0 ansi_index=0 ansi_status=0
   for ansi_argument in "$@"; do
     (( ++ansi_index ))
     case $ansi_argument in
       --) break ;;
+      --session-store|--session-store=*) ansi_store=() ;;
       --new) ansi_new=$ansi_index ;;
       --help|-h|--version|-V) ansi_help=1 ;;
     esac
@@ -1162,7 +1233,7 @@ ansi() {
     ansi_arguments[$ansi_new]=()
     (( ansi_new_prompt )) || return 0
   fi
-  command "$_ANSI_EXE" --shell-session "$_ANSI_SESSION" --shell-workspace "$_ANSI_WORKSPACE" --session-store "$_ANSI_DATABASE" --shell-history-notice "$_ANSI_IMPORT_NOTICE" "${ansi_arguments[@]}" || ansi_status=$?
+  command "$_ANSI_EXE" --shell-session "$_ANSI_SESSION" --shell-workspace "$_ANSI_WORKSPACE" "${ansi_store[@]}" --shell-history-notice "$_ANSI_IMPORT_NOTICE" "${ansi_arguments[@]}" || ansi_status=$?
   [[ -f $_ANSI_IMPORT_NOTICE ]] && _ANSI_IMPORT_NEEDED=1
   return $ansi_status
 }
@@ -1233,6 +1304,9 @@ _ansi_import_history() {
 _ansi_precmd() {
   local ansi_status=$?
   local -i ansi_finished=$(( EPOCHREALTIME * 1000 ))
+  if (( $+functions[compdef] )) && [[ ${_comps[ansi]-} != _ansi ]]; then
+    compdef _ansi ansi
+  fi
   if (( _ANSI_ACTIVE )); then
     _ANSI_ACTIVE=0
     if _ansi_record "$_ANSI_COMMAND" "$_ANSI_CWD" "$_ANSI_STARTED" "$_ANSI_ID" "$ansi_status" "$ansi_finished" "$_ANSI_COMMAND_SESSION"; then

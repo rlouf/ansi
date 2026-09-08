@@ -5151,3 +5151,29 @@ fn lanes_separate_direct_user_turns_from_routed_work() {
         .expect("routed work is background work");
     assert_eq!(routed.queue_item_id(), &background);
 }
+#[test]
+fn read_only_inspection_never_creates_or_repairs_a_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("runtime.sqlite");
+    assert!(ansi_dispatch::Dispatch::open_read_only(&path).is_err());
+    assert!(!path.exists());
+    drop(ansi_dispatch::Dispatch::open(&path).unwrap());
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute("UPDATE dispatch_schema SET projection_epoch = 0", [])
+        .unwrap();
+    assert!(ansi_dispatch::Dispatch::open_read_only(&path).is_err());
+    let epoch: i64 = connection
+        .query_row("SELECT projection_epoch FROM dispatch_schema", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(epoch, 0);
+    connection
+        .execute("UPDATE dispatch_schema SET projection_epoch = 8", [])
+        .unwrap();
+    let mut dispatch = ansi_dispatch::Dispatch::open_read_only(&path).unwrap();
+    assert!(dispatch.head().unwrap().is_none());
+    let event = journal_event("read-only-write", None);
+    assert!(dispatch.append_trusted_event(event).is_err());
+}

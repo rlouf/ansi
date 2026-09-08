@@ -122,7 +122,7 @@ pub(super) struct InitArgs {
 
 #[derive(Debug, Args)]
 pub(super) struct JobArgs {
-    #[arg(value_name = "JOB")]
+    #[arg(id = "job_id", value_name = "JOB", help = "Job ID or unique prefix")]
     pub(super) id: String,
     #[arg(long)]
     pub(super) json: bool,
@@ -130,7 +130,7 @@ pub(super) struct JobArgs {
 
 #[derive(Debug, Args)]
 pub(super) struct JobMessageArgs {
-    #[arg(value_name = "JOB")]
+    #[arg(id = "job_id", value_name = "JOB", help = "Job ID or unique prefix")]
     pub(super) id: String,
     #[arg(value_name = "TEXT")]
     pub(super) text: String,

@@ -282,6 +282,51 @@ impl Dispatch {
         open_connection(connection, true)
     }
 
+    /// Opens an existing current-schema store without initialization or repair.
+    ///
+    /// Interactive inspection fails promptly on contention instead of waiting
+    /// for the writer timeout. Mutating operations on this handle fail in SQLite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] for missing, locked, or incompatible stores.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// let dispatch = ansi_dispatch::Dispatch::open_read_only("ansi.sqlite")?;
+    /// let head = dispatch.head()?;
+    /// # Ok::<(), ansi_dispatch::DispatchError>(())
+    /// ```
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, DispatchError> {
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|error| database_error("open read-only", error))?;
+        connection
+            .busy_timeout(Duration::ZERO)
+            .map_err(|error| database_error("configure read-only timeout", error))?;
+        let (base_epoch, projection_epoch) = connection
+            .query_row(
+                "SELECT base_epoch, projection_epoch FROM dispatch_schema WHERE singleton = 1",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .map_err(|error| database_error("read schema epoch", error))?;
+        if base_epoch != BASE_EPOCH {
+            return Err(DispatchError::BaseSchemaEpoch {
+                expected: BASE_EPOCH,
+                actual: base_epoch,
+            });
+        }
+        if projection_epoch != PROJECTION_EPOCH {
+            return Err(DispatchError::ProjectionSchemaEpoch {
+                expected: PROJECTION_EPOCH,
+                actual: projection_epoch,
+            });
+        }
+        Ok(Self { connection })
+    }
+
     /// Creates an isolated in-memory Dispatch database.
     ///
     /// # Errors
