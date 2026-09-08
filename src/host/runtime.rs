@@ -21,7 +21,7 @@ use serde_json::{Map, Value};
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
-use crate::host::plugins::PluginBroker;
+use crate::host::plugins::{LeaseRequest, PluginService, ServiceConfig};
 use crate::host::{
     CancellationToken, ProjectRevision, ProjectRevisionStore, Scheduler, SystemClock, UuidIdSource,
     attempt_completion, host_model,
@@ -90,6 +90,8 @@ struct AgentTask {
     pub retry_policy: RetryPolicy,
     /// Sends durable agent steps and live observations to the runtime actor.
     pub event_sink: Option<AgentEventSink>,
+    /// Serves plugins to the run's shell.
+    pub plugins: Option<Arc<PluginService>>,
 }
 
 /// Reports one transient observation from an active agent run.
@@ -557,8 +559,8 @@ impl AgentExecutor {
                 AttemptFailureCode::AgentExecutionFailed,
             ));
         };
-        let broker = match plugin_broker(&task, web_search.clone()) {
-            Ok(broker) => broker,
+        let plugins = match plugin_lease_request(&task, web_search.clone()) {
+            Ok(plugins) => plugins,
             Err(message) => {
                 return AgentExecution::Failed(AgentExecutionError::new(
                     message,
@@ -566,7 +568,7 @@ impl AgentExecutor {
                 ));
             }
         };
-        let commands = match PluginShellRunner::new(broker, &task, &self.database) {
+        let commands = match PluginShellRunner::new(plugins, &task, &self.database) {
             Ok(commands) => commands,
             Err(error) => {
                 return AgentExecution::Failed(AgentExecutionError::new(
@@ -754,9 +756,15 @@ pub struct Runtime {
     wake: RuntimeWake,
     progress: broadcast::Sender<AgentProgress>,
     thread: Mutex<Option<thread::JoinHandle<()>>>,
+    plugins: Arc<PluginService>,
 }
 
 impl Runtime {
+    /// Returns the plugin service this runtime serves its shells with.
+    pub fn plugins(&self) -> Arc<PluginService> {
+        Arc::clone(&self.plugins)
+    }
+
     /// Opens a durable Dispatch actor with the built-in Rust agent executor.
     pub fn start(
         database_path: impl AsRef<Path>,
@@ -816,12 +824,19 @@ impl Runtime {
         let mut dispatch = Dispatch::open(database_path)
             .map_err(|error| RuntimeError::new(format!("cannot open native dispatch: {error}")))?;
         recover_interrupted_jobs(&mut dispatch)?;
+        let plugins = ServiceConfig::for_this_process()
+            .map_err(|error| RuntimeError::new(format!("plugin service: {error}")))
+            .and_then(|config| {
+                PluginService::start(config)
+                    .map_err(|error| RuntimeError::new(format!("plugin service: {error}")))
+            })?;
         let (sender, receiver) = mpsc::channel();
         let (wake, _initial_receiver) = RuntimeWake::new();
         let (progress, _initial_progress_receiver) = broadcast::channel(256);
         let actor_wake = wake.clone();
         let actor_sender = sender.clone();
         let actor_progress = progress.clone();
+        let actor_plugins = Arc::clone(&plugins);
         let thread = thread::Builder::new()
             .name("ansi-dispatch".to_owned())
             .spawn(move || {
@@ -838,6 +853,7 @@ impl Runtime {
                     agent_runner,
                     egress,
                     lanes,
+                    actor_plugins,
                 )
             })
             .map_err(|error| RuntimeError::new(format!("cannot start dispatch actor: {error}")))?;
@@ -846,6 +862,7 @@ impl Runtime {
             wake,
             progress,
             thread: Mutex::new(Some(thread)),
+            plugins,
         })
     }
 
@@ -1131,6 +1148,7 @@ struct ActorState {
     active_egress: BTreeMap<String, ActiveEgress>,
     egress: Option<EgressServices>,
     lanes: Lanes,
+    plugins: Arc<PluginService>,
     executors: BTreeMap<String, ExecutorLease>,
     stopping: Option<mpsc::Sender<Result<(), RuntimeError>>>,
 }
@@ -1262,6 +1280,7 @@ fn run_actor(
     agent_runner: Option<Arc<AgentRunner>>,
     egress: Option<EgressServices>,
     lanes: Lanes,
+    plugins: Arc<PluginService>,
 ) {
     let now_ms = current_time_ms().unwrap_or(0);
     let mut state = ActorState {
@@ -1276,6 +1295,7 @@ fn run_actor(
         lanes,
         executors: BTreeMap::new(),
         stopping: None,
+        plugins,
     };
     if refresh_actor_state(&mut dispatch, &mut state, &sender, agent_runner.as_ref())
         .unwrap_or(false)
@@ -1781,6 +1801,7 @@ fn fill_agent_lane(
         task.event_sink = Some(AgentEventSink {
             sender: sender.clone(),
         });
+        task.plugins = Some(Arc::clone(&state.plugins));
         let cancellation = CancellationToken::new();
         let worker_cancellation = cancellation.clone();
         let worker_runner = Arc::clone(agent_runner);
@@ -3871,6 +3892,7 @@ fn build_agent_task(
         run_id,
         retry_policy,
         event_sink: None,
+        plugins: None,
     })
 }
 
@@ -4113,11 +4135,11 @@ fn runtime_identity(now_ms: i64) -> RuntimeEventIdentity {
 
 /// Runs the model's shell with a plugin lease in its environment.
 ///
-/// Without a broker it is the system runner. With one, every shell gets a
+/// Without plugins it is the system runner. With them, every shell gets a
 /// fresh token bound to its tool-call event, and the token is revoked the
 /// moment the shell returns.
 struct PluginShellRunner {
-    broker: Option<Arc<PluginBroker>>,
+    plugins: Option<(Arc<PluginService>, LeaseRequest)>,
     system: ansi_agent::SystemCommandRunner,
     session: String,
     run: String,
@@ -4128,7 +4150,7 @@ struct PluginShellRunner {
 
 impl PluginShellRunner {
     fn new(
-        broker: Option<PluginBroker>,
+        plugins: Option<(Arc<PluginService>, LeaseRequest)>,
         task: &AgentTask,
         database: &Path,
     ) -> std::io::Result<Self> {
@@ -4153,7 +4175,7 @@ impl PluginShellRunner {
             InvocationContext::Standalone { .. } => None,
         };
         Ok(PluginShellRunner {
-            broker: broker.map(Arc::new),
+            plugins,
             system: ansi_agent::SystemCommandRunner,
             session: task.session_id.clone(),
             run: task.run_id.clone(),
@@ -4188,10 +4210,14 @@ impl ansi_agent::CommandRunner for PluginShellRunner {
         timeout: std::time::Duration,
         abort: &dyn ansi_agent::AbortSignal,
     ) -> std::io::Result<ansi_agent::CommandOutput> {
-        let mut lease = self
-            .broker
-            .as_ref()
-            .map(|broker| broker.lease(context.event_id.clone()));
+        let mut lease = match &self.plugins {
+            Some((service, request)) => {
+                let mut request = request.clone();
+                request.event_id = context.event_id.clone();
+                Some(service.lease(request)?)
+            }
+            None => None,
+        };
         let mut execution = context.clone();
         execution
             .environment
@@ -4269,7 +4295,10 @@ impl ansi_agent::CommandRunner for PluginShellRunner {
                 ExecutorGrant {
                     sink: sink.clone(),
                     lease: grant,
-                    broker: self.broker.clone(),
+                    plugins: self
+                        .plugins
+                        .as_ref()
+                        .map(|(service, _request)| Arc::clone(service)),
                     plugin_token: lease.take().map(|lease| lease.token),
                     _bin: self.shell_bin.clone(),
                 },
@@ -4284,8 +4313,8 @@ impl ansi_agent::CommandRunner for PluginShellRunner {
                 &mut started,
             )
         };
-        if let (Some(broker), Some(lease)) = (&self.broker, lease) {
-            broker.release(&lease.token);
+        if let (Some((service, _request)), Some(lease)) = (&self.plugins, lease) {
+            service.release(&lease.token);
         }
         record.completed_ms = Some(Utc::now().timestamp_millis());
         match &output {
@@ -4388,15 +4417,15 @@ impl ansi_agent::ModelGateway for RuntimeModelGateway {
 struct ExecutorGrant {
     sink: AgentEventSink,
     lease: ExecutorLease,
-    broker: Option<Arc<PluginBroker>>,
+    plugins: Option<Arc<PluginService>>,
     plugin_token: Option<String>,
     _bin: Option<Arc<tempfile::TempDir>>,
 }
 
 impl Drop for ExecutorGrant {
     fn drop(&mut self) {
-        if let (Some(broker), Some(token)) = (&self.broker, &self.plugin_token) {
-            broker.release(token);
+        if let (Some(service), Some(token)) = (&self.plugins, &self.plugin_token) {
+            service.release(token);
         }
         let _closed = self.sink.job_request(
             serde_json::json!({"action": "_executor_close", "lease": self.lease.token}),
@@ -4617,7 +4646,7 @@ fn record_shell_command(
     Ok(())
 }
 
-/// Journals the broker's facts through the run's own event sink.
+/// Journals the service's facts through the run's own event sink.
 struct SinkJournal {
     sink: AgentEventSink,
 }
@@ -4671,48 +4700,35 @@ fn plugin_grants(
     grants
 }
 
-/// Starts a plugin broker for a run that may use plugins.
+/// Equips a run's shell with the plugins its agent may use.
 ///
 /// The built-in interactive agent may use every installed plugin for
 /// reading and writing; a declared agent uses none until its manifest says
-/// otherwise. A run with nothing granted gets no broker, no socket, and no
-/// variables in its shell.
-fn plugin_broker(
+/// otherwise. A run with nothing granted and no web access gets no lease
+/// and no variables in its shell. A plugin store that cannot be read counts
+/// as nothing installed; the shell then simply lacks the programs.
+fn plugin_lease_request(
     task: &AgentTask,
     web_search: Option<ansi_agent::WebSearchConfig>,
-) -> Result<Option<PluginBroker>, String> {
-    let Some(sink) = task.event_sink.clone() else {
+) -> Result<Option<(Arc<PluginService>, LeaseRequest)>, String> {
+    let (Some(service), Some(sink)) = (task.plugins.clone(), task.event_sink.clone()) else {
         return Ok(None);
     };
-    let plugins = match crate::host::plugins::plugins_dir() {
-        Some(directory) => crate::host::plugins::installed_plugins(&directory)
-            .map_err(|error| format!("plugin store: {error}"))?,
-        None => Vec::new(),
-    };
-    let grants = plugin_grants(&task.agent, &plugins);
+    let installed = service.installed().unwrap_or_default();
+    let grants = plugin_grants(&task.agent, &installed);
     if grants.is_empty() && web_search.is_none() {
         return Ok(None);
     }
-    let shim_executable =
-        std::env::current_exe().map_err(|error| format!("plugin shim: {error}"))?;
-    let broker = PluginBroker::start(crate::host::plugins::BrokerConfig {
+    let request = LeaseRequest {
         session_id: task.session_id.clone(),
         source: ansi_plugin::Source::Model,
         source_label: format!("agent:{}", task.agent.slug),
         grants,
         web_search,
-        plugins,
-        backend: Arc::new(crate::host::plugins::McpBackend::default()),
-        tokens: match crate::host::plugins::CredentialStore::default_location() {
-            Some(store) => Arc::new(store),
-            None => Arc::new(crate::host::plugins::NoTokens),
-        },
+        event_id: None,
         journal: Arc::new(SinkJournal { sink }),
-        runtime_dir: crate::host::runtime_services::runtime_dir(),
-        shim_executable,
-    })
-    .map_err(|error| format!("plugin broker: {error}"))?;
-    Ok(Some(broker))
+    };
+    Ok(Some((service, request)))
 }
 
 #[cfg(test)]
@@ -5735,6 +5751,7 @@ mod tests {
             run_id: "run-1".to_owned(),
             retry_policy: RetryPolicy::default(),
             event_sink: None,
+            plugins: None,
         };
         let execution = AgentExecutor {
             database: temporary.path().join("ansi.sqlite"),

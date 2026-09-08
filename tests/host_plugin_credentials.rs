@@ -5,10 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ansi::host::plugins::{
-    CredentialStore, ProviderKey, Registration, StoredCredential, TokenSource,
-};
-use ansi_plugin::{ErrorCode, OAuthProvider, parse_manifest};
+use ansi::host::plugins::{CredentialStore, ProviderKey, Registration, StoredCredential};
+use ansi_plugin::{ErrorCode, OAuthProvider, PluginError, PluginManifest, parse_manifest};
 use rmcp::transport::auth::CredentialStore as RmcpStore;
 use serde_json::json;
 
@@ -139,6 +137,26 @@ fn serve() -> (String, Arc<Mutex<Vec<Request>>>) {
         }
     });
     (base, requests)
+}
+
+/// Asks the store's manager for a bearer the way the service does, on a
+/// runtime of this thread's own, as a second process would.
+fn bearer(store: &CredentialStore, manifest: &PluginManifest) -> Result<String, PluginError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let key = ProviderKey::of(manifest.auth.provider, &manifest.server.url);
+        let account = store.resolve_account(manifest, &key, None)?;
+        let manager = store
+            .manager(manifest.auth.provider, &key, &account, &manifest.server.url)
+            .await?;
+        manager
+            .get_access_token()
+            .await
+            .map_err(|error| PluginError::new(ErrorCode::AuthenticationRequired, error.to_string()))
+    })
 }
 
 fn now() -> u64 {
@@ -353,11 +371,7 @@ fn two_processes_refreshing_one_rotating_token_both_succeed() {
     for _ in 0..2 {
         let store = store.clone();
         let manifest = manifest.clone();
-        workers.push(thread::spawn(move || {
-            store
-                .access_token(&manifest, None)
-                .map(|token| token.secret)
-        }));
+        workers.push(thread::spawn(move || bearer(&store, &manifest)));
     }
     let mut secrets = Vec::new();
     for worker in workers {
@@ -391,9 +405,8 @@ fn a_fresh_token_is_handed_out_without_a_refresh() {
         .unwrap();
     let manifest_text = LINEAR.replace("https://mcp.linear.example.test/mcp", &server);
     let manifest = parse_manifest(manifest_text.as_bytes()).unwrap();
-    let token = store.access_token(&manifest, None).unwrap();
-    assert_eq!(token.account, "a@example.test");
-    assert_eq!(token.secret, "at-1");
+    let token = bearer(&store, &manifest).unwrap();
+    assert_eq!(token, "at-1");
     let refreshes = requests
         .lock()
         .unwrap()

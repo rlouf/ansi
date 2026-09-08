@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::host::plugins::{BrokerConfig, McpBackend, NoTokens, PluginBroker, PluginJournal};
+use crate::host::plugins::{LeaseRequest, PluginJournal, PluginService, ServiceConfig, ShellLease};
 use ansi_agent::{Observation, PromptEnvironment, PromptInput, ToolProfile, build_prompt};
 use ansi_dispatch::{
     Attempt, AttemptStatus, Dispatch, DispatchError, QueueItem, QueueItemId, QueueItemStatus,
@@ -359,11 +359,12 @@ pub struct InteractiveHost {
     skills: SkillCatalog,
     pending_notices: Vec<String>,
     guard: Option<tempfile::TempDir>,
-    plugins: Option<PluginBroker>,
+    plugins: Option<Arc<PluginService>>,
     plugin_facts: PluginFacts,
     invocation: InvocationContext,
     input_evidence: Option<String>,
     question_poll: Option<QuestionPoll>,
+    plugin_journal: Arc<dyn PluginJournal>,
 }
 
 type QuestionPoll = Box<dyn FnMut(&str) -> Result<(), InterpreterError>>;
@@ -489,6 +490,7 @@ impl InteractiveHost {
                     .map_err(|error| session_error(error.to_string()))?,
             ),
         };
+        let (plugin_sender, plugin_facts) = mpsc::channel();
         let mut host = Self {
             invocation: match retained_job {
                 Some(job) => InvocationContext::Job {
@@ -513,7 +515,10 @@ impl InteractiveHost {
             pending_notices: Vec::new(),
             guard: None,
             plugins: None,
-            plugin_facts: mpsc::channel().1,
+            plugin_facts,
+            plugin_journal: Arc::new(ChannelJournal {
+                sender: Mutex::new(plugin_sender),
+            }),
             input_evidence: None,
             question_poll: None,
         };
@@ -526,15 +531,17 @@ impl InteractiveHost {
             }
             None => host.session = fresh_session_id(),
         }
-        match start_plugin_broker(&host.session) {
-            Ok((plugins, plugin_facts)) => {
-                host.plugins = plugins;
-                host.plugin_facts = plugin_facts;
-            }
-            Err(error) => host.pending_notices.push(format!(
-                "plugins are unavailable this session: {error}; reinstall with ansi plugins install"
-            )),
-        }
+        host.plugins = match &host.backend {
+            Backend::Local(runtime) => Some(runtime.plugins()),
+            Backend::Remote { .. } => match own_plugin_service() {
+                Ok(service) => Some(service),
+                Err(error) => {
+                    host.pending_notices
+                        .push(format!("plugins are unavailable this session: {error}"));
+                    None
+                }
+            },
+        };
         Ok(host)
     }
 
@@ -1034,9 +1041,57 @@ impl InteractiveHost {
             .map_err(|error| session_error(error.to_string()))
     }
 
+    /// Leases the session's plugins to a person's shell.
+    ///
+    /// A person may run every installed plugin; their command is its own
+    /// approval. A plugin store that cannot be read is reported once and
+    /// leaves the shell without plugins.
+    fn plugin_lease(&mut self) -> Option<ShellLease> {
+        let service = self.plugins.as_ref()?;
+        let installed = match service.installed() {
+            Ok(installed) => installed,
+            Err(error) => {
+                self.pending_notices.push(format!(
+                    "plugins are unavailable: {error}; reinstall with ansi plugins install"
+                ));
+                return None;
+            }
+        };
+        if installed.is_empty() {
+            return None;
+        }
+        let mut grants = BTreeMap::new();
+        for plugin in &installed {
+            grants.insert(
+                plugin.manifest.name.as_str().to_owned(),
+                ansi_plugin::Grants::new([
+                    ansi_plugin::Permission::Read,
+                    ansi_plugin::Permission::Write,
+                ]),
+            );
+        }
+        let request = LeaseRequest {
+            session_id: self.session.clone(),
+            source: ansi_plugin::Source::Human,
+            source_label: "user".to_owned(),
+            grants,
+            web_search: None,
+            event_id: None,
+            journal: Arc::clone(&self.plugin_journal),
+        };
+        match service.lease(request) {
+            Ok(lease) => Some(lease),
+            Err(error) => {
+                self.pending_notices
+                    .push(format!("plugins are unavailable: {error}"));
+                None
+            }
+        }
+    }
+
     /// Appends the plugin calls a person's shell made, once it has returned.
     ///
-    /// The broker journals from its own thread through a channel; the facts
+    /// The service journals from its own thread through a channel; the facts
     /// reach the journal here, on the session's thread, in order.
     fn append_plugin_facts(&self) -> Result<(), InterpreterError> {
         while let Ok((event_id, draft)) = self.plugin_facts.try_recv() {
@@ -1407,7 +1462,7 @@ impl InteractiveHost {
     ) -> Result<InterpreterOutcome, InterpreterError> {
         match input {
             ShellInput::Inherited(invocation) => {
-                let lease = self.plugins.as_ref().map(|broker| broker.lease(None));
+                let lease = self.plugin_lease();
                 let environment = lease
                     .as_ref()
                     .map(|lease| lease.environment.clone())
@@ -1415,8 +1470,8 @@ impl InteractiveHost {
                 let status = self
                     .host
                     .run_shell(&invocation, &self.workspace, &environment);
-                if let (Some(broker), Some(lease)) = (&self.plugins, &lease) {
-                    broker.release(&lease.token);
+                if let (Some(service), Some(lease)) = (&self.plugins, &lease) {
+                    service.release(&lease.token);
                 }
                 self.append_plugin_facts()?;
                 let status = status?;
@@ -1430,14 +1485,14 @@ impl InteractiveHost {
             }
             ShellInput::Captured(command) => {
                 emit(InterpreterEvent::ShellCommand(command.clone()));
-                let lease = self.plugins.as_ref().map(|broker| broker.lease(None));
+                let lease = self.plugin_lease();
                 let environment = lease
                     .as_ref()
                     .map(|lease| lease.environment.clone())
                     .unwrap_or_default();
                 let finished = run_captured(&command, &self.workspace, &environment);
-                if let (Some(broker), Some(lease)) = (&self.plugins, &lease) {
-                    broker.release(&lease.token);
+                if let (Some(service), Some(lease)) = (&self.plugins, &lease) {
+                    service.release(&lease.token);
                 }
                 self.append_plugin_facts()?;
                 emit(InterpreterEvent::CommandResult(compact_command_result(
@@ -2203,7 +2258,7 @@ fn session_error(message: impl Into<String>) -> InterpreterError {
 /// The facts a person's shell produced, waiting for the session's thread.
 type PluginFacts = mpsc::Receiver<(String, DraftEvent)>;
 
-/// Hands the broker's facts to the session's thread.
+/// Hands the service's facts to the session's thread.
 struct ChannelJournal {
     sender: Mutex<mpsc::Sender<(String, DraftEvent)>>,
 }
@@ -2220,55 +2275,12 @@ impl PluginJournal for ChannelJournal {
     }
 }
 
-/// Starts the broker that serves a person's `!` and `!!` commands.
-///
-/// A person may run every installed plugin; their command is its own
-/// approval. Without installed plugins there is no broker and the shell's
-/// environment is untouched.
-fn start_plugin_broker(
-    session: &str,
-) -> Result<(Option<PluginBroker>, PluginFacts), InterpreterError> {
-    let (sender, receiver) = mpsc::channel();
-    let Some(plugins_dir) = crate::host::plugins::plugins_dir() else {
-        return Ok((None, receiver));
-    };
-    let plugins = crate::host::plugins::installed_plugins(&plugins_dir)
-        .map_err(|error| session_error(format!("plugin store: {error}")))?;
-    if plugins.is_empty() {
-        return Ok((None, receiver));
-    }
-    let mut grants = BTreeMap::new();
-    for plugin in &plugins {
-        grants.insert(
-            plugin.manifest.name.as_str().to_owned(),
-            ansi_plugin::Grants::new([
-                ansi_plugin::Permission::Read,
-                ansi_plugin::Permission::Write,
-            ]),
-        );
-    }
-    let shim_executable =
-        std::env::current_exe().map_err(|error| session_error(format!("plugin shim: {error}")))?;
-    let broker = PluginBroker::start(BrokerConfig {
-        session_id: session.to_owned(),
-        source: ansi_plugin::Source::Human,
-        source_label: "user".to_owned(),
-        web_search: None,
-        grants,
-        plugins,
-        backend: Arc::new(McpBackend::default()),
-        tokens: match crate::host::plugins::CredentialStore::default_location() {
-            Some(store) => Arc::new(store),
-            None => Arc::new(NoTokens),
-        },
-        journal: Arc::new(ChannelJournal {
-            sender: Mutex::new(sender),
-        }),
-        runtime_dir: crate::host::runtime_services::runtime_dir(),
-        shim_executable,
-    })
-    .map_err(|error| session_error(format!("plugin broker: {error}")))?;
-    Ok((Some(broker), receiver))
+/// Starts a plugin service for a REPL attached to a server, which is
+/// another process and cannot share the server's.
+fn own_plugin_service() -> Result<Arc<PluginService>, InterpreterError> {
+    let config = ServiceConfig::for_this_process()
+        .map_err(|error| session_error(format!("plugin service: {error}")))?;
+    PluginService::start(config).map_err(|error| session_error(format!("plugin service: {error}")))
 }
 
 #[cfg(test)]

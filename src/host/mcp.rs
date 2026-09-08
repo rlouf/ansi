@@ -17,7 +17,8 @@ use rmcp::model::{
 use rmcp::service::{ClientInitializeError, RoleClient, RunningService, ServiceError};
 use rmcp::transport::DynamicTransportError;
 use rmcp::transport::streamable_http_client::{
-    StreamableHttpClientTransport, StreamableHttpClientTransportConfig, StreamableHttpError,
+    StreamableHttpClient, StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+    StreamableHttpError,
 };
 use serde_json::Value;
 
@@ -71,7 +72,7 @@ impl fmt::Debug for McpClient {
 }
 
 impl McpClient {
-    /// Connects and completes the `initialize` handshake.
+    /// Connects with a bearer and completes the `initialize` handshake.
     ///
     /// `extra_headers` are sent on every request beside the bearer, for
     /// servers that need a project or tenant header. Must be called on a
@@ -87,6 +88,39 @@ impl McpClient {
         bearer_token: &str,
         extra_headers: &[(String, String)],
     ) -> Result<McpClient, McpError> {
+        let http = reqwest::Client::builder()
+            .timeout(HTTP_TIMEOUT)
+            .build()
+            .map_err(|error| McpError::new(ErrorCode::ConnectorUnavailable, error.to_string()))?;
+        Self::connect_over(http, url, Some(bearer_token), extra_headers).await
+    }
+
+    /// Connects through a client that attaches its own credentials, such as
+    /// rmcp's authorized client, and completes the handshake.
+    ///
+    /// # Errors
+    ///
+    /// As [`McpClient::connect`].
+    pub async fn connect_with<C>(
+        http: C,
+        url: &str,
+        extra_headers: &[(String, String)],
+    ) -> Result<McpClient, McpError>
+    where
+        C: StreamableHttpClient + Send + Sync + 'static,
+    {
+        Self::connect_over(http, url, None, extra_headers).await
+    }
+
+    async fn connect_over<C>(
+        http: C,
+        url: &str,
+        bearer_token: Option<&str>,
+        extra_headers: &[(String, String)],
+    ) -> Result<McpClient, McpError>
+    where
+        C: StreamableHttpClient + Send + Sync + 'static,
+    {
         let mut headers = HashMap::new();
         for (name, value) in extra_headers {
             let name =
@@ -104,14 +138,12 @@ impl McpClient {
             })?;
             headers.insert(name, value);
         }
-        let mut config = StreamableHttpClientTransportConfig::with_uri(url.to_owned())
-            .auth_header(bearer_token.to_owned())
-            .custom_headers(headers);
+        let mut config =
+            StreamableHttpClientTransportConfig::with_uri(url.to_owned()).custom_headers(headers);
+        if let Some(bearer_token) = bearer_token {
+            config = config.auth_header(bearer_token.to_owned());
+        }
         config.allow_stateless = true;
-        let http = reqwest::Client::builder()
-            .timeout(HTTP_TIMEOUT)
-            .build()
-            .map_err(|error| McpError::new(ErrorCode::ConnectorUnavailable, error.to_string()))?;
         let transport = StreamableHttpClientTransport::with_client(http, config);
         let mut info = ClientInfo::new(
             ClientCapabilities::default(),

@@ -24,7 +24,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::authorize::{PLACEHOLDER_REDIRECT, Registration, google_metadata};
-use super::broker::{AccessToken, TokenSource};
 
 /// Names the party an account belongs to: `google`, or the host of a server
 /// that authorizes on its own.
@@ -504,46 +503,6 @@ impl RmcpStore for PendingCredentialStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         Ok(())
-    }
-}
-
-impl TokenSource for CredentialStore {
-    /// Hands the broker a bearer for the account, refreshing under the file
-    /// lock when it is about to expire.
-    fn access_token(
-        &self,
-        manifest: &PluginManifest,
-        account: Option<&str>,
-    ) -> Result<AccessToken, PluginError> {
-        let provider = manifest.auth.provider;
-        let key = ProviderKey::of(provider, &manifest.server.url);
-        let account = self.resolve_account(manifest, &key, account)?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| {
-                PluginError::new(ErrorCode::ConnectorUnavailable, error.to_string())
-            })?;
-        let secret = runtime.block_on(async {
-            let manager = self
-                .manager(provider, &key, &account, &manifest.server.url)
-                .await?;
-            manager.get_access_token().await.map_err(|error| match error {
-                AuthError::AuthorizationRequired => PluginError::new(
-                    ErrorCode::AuthenticationRequired,
-                    format!(
-                        "{}'s token expired and could not be refreshed; run: ansi plugins connect {}",
-                        manifest.name, manifest.name
-                    ),
-                ),
-                other => PluginError::new(ErrorCode::ConnectorUnavailable, other.to_string()),
-            })
-        })?;
-        Ok(AccessToken {
-            account,
-            secret,
-            headers: Vec::new(),
-        })
     }
 }
 

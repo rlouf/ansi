@@ -60,7 +60,6 @@ dependencies = [
  "oauth2",
  "reedline",
  "reqwest 0.13.4",
- "ring",
  "rmcp",
  "rusqlite",
  "rustix 0.38.44",
