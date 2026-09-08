@@ -20,7 +20,7 @@ use super::inspect::{run_agents, run_events, run_queue, run_sessions};
 use super::output::{CliOutput, submit_interpreter_request};
 use super::plugins::run_plugins;
 use super::repl::run_interactive;
-use super::serve::{run_serve, run_status, run_stop};
+use super::serve::{run_restart, run_serve, run_status, run_stop};
 use super::shim::run_plugin_shim;
 use super::{CliError, session_backend_error, usage_error};
 use crate::host::{
@@ -232,6 +232,10 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
         Some(Command::Stop) => {
             reject_run_options(&session)?;
             run_stop(shared)
+        }
+        Some(Command::Restart) => {
+            reject_run_options(&session)?;
+            run_restart(shared)
         }
         Some(Command::Sessions(args)) => {
             reject_run_options(&session)?;

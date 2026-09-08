@@ -50,6 +50,8 @@ sudo, and adds an idempotent PATH/integration block to `${ZDOTDIR:-$HOME}/.zshrc
 It respects `CARGO_INSTALL_ROOT`, then `CARGO_HOME`, then `~/.cargo` for the
 installation root. Existing startup content is preserved, including a symlinked
 `.zshrc`. A failed build or initializer check leaves startup configuration alone.
+After installation, an existing runtime is restarted with the new executable,
+preserving its workspace and database. A stopped runtime stays stopped.
 
 Open a new zsh after installation. To opt in from the current interactive zsh
 when the binary is already on PATH:

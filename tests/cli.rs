@@ -1737,6 +1737,9 @@ fn serve_owns_the_runtime_until_stopped() {
     )
     .unwrap();
     let stopped = workspace.command().arg("status").output().unwrap();
+    let restart = workspace.command().arg("restart").output().unwrap();
+    assert!(restart.status.success(), "{}", stderr_of(&restart));
+    assert!(stdout_of(&restart).contains("no restart needed"));
     assert_eq!(stopped.status.code(), Some(1));
     assert!(
         stdout_of(&stopped).starts_with("Runtime: stopped\n"),
@@ -1767,6 +1770,33 @@ fn serve_owns_the_runtime_until_stopped() {
     let again = workspace.command().arg("serve").output().unwrap();
     assert!(again.status.success(), "stderr: {}", stderr_of(&again));
     assert!(stdout_of(&again).starts_with("Runtime is already running."));
+
+    let before = workspace
+        .command()
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    let before: Value = serde_json::from_slice(&before.stdout).unwrap();
+    let restart = workspace
+        .command()
+        .current_dir(workspace.home.path())
+        .arg("restart")
+        .output()
+        .unwrap();
+    assert!(restart.status.success(), "{}", stderr_of(&restart));
+    assert!(server.wait().unwrap().success());
+    let after = workspace
+        .command()
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(after.status.success(), "{}", stderr_of(&after));
+    let after: Value = serde_json::from_slice(&after.stdout).unwrap();
+    assert_ne!(before["instance_id"], after["instance_id"]);
+    assert_ne!(before["pid"], after["pid"]);
+    assert_eq!(before["project_root"], after["project_root"]);
+    assert_eq!(before["state_dir"], after["state_dir"]);
+    assert_eq!(before["project"], after["project"]);
 
     let stop = workspace.command().arg("stop").output().unwrap();
     assert!(stop.status.success(), "stderr: {}", stderr_of(&stop));
@@ -1924,6 +1954,7 @@ CARGO
 #!/bin/sh
 set -eu
 printf '%s\n' "$*" >> "$STUB_INIT_LOG"
+if [ "$*" = restart ]; then exit "${STUB_RESTART_FAIL:-0}"; fi
 [ "$#" = 2 ] && [ "$1" = init ] && [ "$2" = zsh ] || exit 70
 [ "${STUB_INIT_FAIL:-0}" = 0 ] || exit 71
 [ "${STUB_INIT_EMPTY:-0}" = 0 ] || exit 0
@@ -1953,6 +1984,7 @@ grep -Fx -- --locked "$case_dir/cargo.log" >/dev/null || fail 'missing locked bu
 grep -Fx -- "$(CDPATH= cd -P -- "$checkout" && pwd)" "$case_dir/cargo.log" >/dev/null || fail 'source resolved from caller cwd'
 grep -Fx -- "$cargo_home" "$case_dir/cargo.log" >/dev/null || fail 'wrong Cargo root'
 grep -Fx 'init zsh' "$case_dir/init.log" >/dev/null || fail 'binary not verified'
+grep -Fx 'restart' "$case_dir/init.log" >/dev/null || fail 'runtime not restarted'
 [ "$(grep -c '^# >>> ansi shell integration >>>$' "$probe_home/.zshrc")" = 1 ] || fail 'missing managed block'
 cp "$probe_home/.zshrc" "$case_dir/first.zshrc"
 run_installer || fail 'second install'
@@ -1991,7 +2023,12 @@ expect_failure STUB_CARGO_FAIL=1
 pass 'build failure leaves startup unchanged'
 prepare 'init failure'
 expect_failure STUB_INIT_FAIL=1
+if grep -Fx restart "$case_dir/init.log" >/dev/null; then fail 'runtime restarted after failed validation'; fi
 pass 'installed init failure leaves startup unchanged'
+prepare 'restart failure'
+if run_installer STUB_RESTART_FAIL=72; then fail 'restart failure ignored'; fi
+grep -F 'runtime could not be restarted' "$case_dir/run.log" >/dev/null || fail 'missing restart failure guidance'
+pass 'restart failure reported'
 prepare 'empty init'
 expect_failure STUB_INIT_EMPTY=1
 pass 'empty init leaves startup unchanged'
@@ -2069,7 +2106,7 @@ printf 'PASS all %s installer cases\n' "$case_count"
         stdout_of(&output),
         stderr_of(&output)
     );
-    assert!(stdout_of(&output).contains("PASS all 16 installer cases"));
+    assert!(stdout_of(&output).contains("PASS all 17 installer cases"));
 }
 
 #[cfg(unix)]

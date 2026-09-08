@@ -86,6 +86,10 @@ pub(super) enum Command {
     #[command(about = "Stop the runtime serving this database")]
     Stop,
     #[command(
+        about = "Restart an existing runtime with this executable; leave a stopped runtime stopped"
+    )]
+    Restart,
+    #[command(
         about = "List the sessions of this workspace or replay one",
         after_long_help = "Examples:\n  ansi sessions list\n  ansi sessions show SESSION\n  ansi sessions show SESSION --last\n  ansi sessions show SESSION --turn 2 --request"
     )]

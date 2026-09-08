@@ -129,4 +129,6 @@ awk -v start="$block_start" -v end="$block_end" '
     fail 'Cannot prepare the zsh startup update.'
 mv -f "$startup_temporary" "$startup_file" || fail 'Cannot install the zsh startup update.'
 startup_temporary=
+"$installed_binary" restart ||
+    fail 'ANSI was installed, but the runtime could not be restarted. Run ansi restart to retry.'
 printf 'Installed %s and configured %s. Open a new zsh to use ANSI.\n' "$installed_binary" "$startup_directory/.zshrc"

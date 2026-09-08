@@ -258,6 +258,38 @@ pub(super) fn run_stop(shared: SharedArgs) -> Result<u8, CliError> {
     runtime.block_on(stop(&paths))
 }
 
+pub(super) fn run_restart(shared: SharedArgs) -> Result<u8, CliError> {
+    let paths = runtime_paths(shared.session_store)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let report = runtime.block_on(probe_runtime(&paths));
+    match report.status {
+        DaemonStatus::Stopped | DaemonStatus::Stale => {
+            println!("Runtime is stopped; no restart needed.");
+            return Ok(0);
+        }
+        DaemonStatus::Degraded => {
+            return Err(session_backend_error(
+                report
+                    .detail
+                    .unwrap_or_else(|| "the runtime is degraded".to_owned()),
+            ));
+        }
+        DaemonStatus::Running | DaemonStatus::Stopping => {}
+    }
+    let workspace = report
+        .project_root
+        .ok_or_else(|| session_backend_error("runtime metadata has no workspace".to_owned()))?;
+    runtime.block_on(stop(&paths))?;
+    ensure_job_runtime(&workspace, paths.dispatch())?;
+    println!(
+        "Runtime restarted with {}.",
+        std::env::current_exe()?.display()
+    );
+    Ok(0)
+}
+
 fn runtime_paths(explicit: Option<PathBuf>) -> Result<RuntimePaths, CliError> {
     let database = database_path(explicit)?;
     Ok(RuntimePaths::for_database(database)?)
