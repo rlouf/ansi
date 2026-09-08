@@ -502,8 +502,7 @@ session on that runtime in the same process, and the `Executor` boundary
 (`crates/executor`) where a tool call's effects happen, so a sandbox can
 replace the local filesystem without touching the agent.
 
-`ARCHITECTURE.md` has the vocabulary, the layers, and the invariants. The
-specifications and their conformance vectors are under `spec/`.
+The specifications and their conformance vectors are under `spec/`.
 
 ## Development
 
