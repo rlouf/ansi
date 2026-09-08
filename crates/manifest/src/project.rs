@@ -15,15 +15,6 @@ use crate::spec::{
     ModelSelectionSpec,
 };
 
-const RESERVED_TOOL_NAMES: [&str; 6] = [
-    "publish_event",
-    "zeta.publish_event",
-    "wait_for",
-    "zeta.wait_for",
-    "cancel",
-    "zeta.cancel",
-];
-
 /// Collects already-discovered declarations for pure project compilation.
 ///
 /// The host supplies exact values and retains filesystem discovery, process
@@ -205,7 +196,6 @@ pub fn compile_project(input: AgentProjectInput) -> Result<AgentProject, Manifes
 
     for agent in agents_by_slug.values_mut() {
         normalize_agent_skills(agent, &skill_names)?;
-        normalize_agent_tools(agent, &capabilities_by_id)?;
         let context = AgentValidationContext {
             events: Some(&events),
             skill_names: Some(&skill_names),
@@ -247,23 +237,6 @@ pub fn validate_agent(
             Some(extension),
             format!("unknown authored extension {extension:?}"),
         ));
-    }
-
-    if let Some(capabilities) = context.capabilities {
-        for name in &spec.tools {
-            validate_selected_tool(spec, name, capabilities)?;
-        }
-    } else {
-        for name in &spec.tools {
-            if reserved_tool(name) {
-                return Err(ManifestError::new(
-                    ManifestErrorKind::ReservedTool,
-                    Some(&spec.slug),
-                    Some("tools"),
-                    format!("lists reserved tool {name:?}"),
-                ));
-            }
-        }
     }
 
     if let Some(skill_names) = context.skill_names {
@@ -347,17 +320,6 @@ fn validate_capability(
     agents: &BTreeMap<String, AgentSpec>,
 ) -> Result<(), ManifestError> {
     capability.id.as_str().parse::<CapabilityId>()?;
-    if reserved_tool(capability.id.as_str()) || reserved_tool(&capability.name) {
-        return Err(ManifestError::new(
-            ManifestErrorKind::ReservedTool,
-            Some(capability.id.as_str()),
-            Some("name"),
-            format!(
-                "capability name {:?} is reserved by the runtime",
-                capability.name
-            ),
-        ));
-    }
     if capability.name.is_empty() || capability.description.trim().is_empty() {
         return Err(ManifestError::new(
             ManifestErrorKind::InvalidCapability,
@@ -426,7 +388,6 @@ fn validate_agent_declaration(spec: &AgentSpec) -> Result<(), ManifestError> {
         ("publishes", spec.publishes.as_slice()),
         ("returns", spec.returns.as_slice()),
         ("skills", spec.skills.as_slice()),
-        ("tools", spec.tools.as_slice()),
         ("locks", spec.locks.as_slice()),
     ];
     for (field, values) in lists {
@@ -603,7 +564,6 @@ fn validate_model_selection(model: &ModelSelectionSpec) -> Result<(), ManifestEr
         ("model", model.model.as_str()),
         ("url", model.url.as_str()),
         ("api", model.api.as_str()),
-        ("tool_profile", model.tool_profile.as_str()),
     ];
     for (field, value) in fields {
         if value.trim().is_empty() {
@@ -621,14 +581,6 @@ fn validate_model_selection(model: &ModelSelectionSpec) -> Result<(), ManifestEr
             Some(&model.profile),
             Some("api"),
             format!("unsupported model API {:?}", model.api),
-        ));
-    }
-    if model.tool_profile != "native" && model.tool_profile != "codex" {
-        return Err(ManifestError::new(
-            ManifestErrorKind::InvalidModel,
-            Some(&model.profile),
-            Some("tool_profile"),
-            format!("unsupported model tool profile {:?}", model.tool_profile),
         ));
     }
     Ok(())
@@ -654,139 +606,6 @@ fn normalize_agent_skills(
         }
     }
     Ok(())
-}
-
-fn normalize_agent_tools(
-    spec: &mut AgentSpec,
-    capabilities: &BTreeMap<String, CapabilitySpec>,
-) -> Result<(), ManifestError> {
-    let inherited = spec.tools_inherit;
-    let mut selected = Vec::new();
-    if spec.tools_inherit {
-        for capability in capabilities.values() {
-            if capability.owner.is_none() {
-                selected.push(capability.id.as_str().to_owned());
-            }
-        }
-        selected.sort();
-    } else {
-        for name in &spec.tools {
-            if reserved_tool(name) {
-                return Err(ManifestError::new(
-                    ManifestErrorKind::ReservedTool,
-                    Some(&spec.slug),
-                    Some("tools"),
-                    format!("lists reserved tool {name:?}"),
-                ));
-            }
-            let capability = selected_capability(spec, name, capabilities)?;
-            if reserved_tool(capability.id.as_str()) {
-                return Err(ManifestError::new(
-                    ManifestErrorKind::ReservedTool,
-                    Some(&spec.slug),
-                    Some("tools"),
-                    format!("lists reserved tool {name:?}"),
-                ));
-            }
-            if let Some(owner) = &capability.owner {
-                if owner != &spec.slug {
-                    return Err(ManifestError::new(
-                        ManifestErrorKind::UnknownTool,
-                        Some(&spec.slug),
-                        Some("tools"),
-                        format!("cannot select capability owned by agent {owner:?}"),
-                    ));
-                }
-            }
-            let id = capability.id.as_str().to_owned();
-            if !selected.contains(&id) {
-                selected.push(id);
-            }
-        }
-    }
-    let mut owned = Vec::new();
-    for capability in capabilities.values() {
-        if capability.owner.as_deref() == Some(&spec.slug) {
-            owned.push(capability.id.as_str().to_owned());
-        }
-    }
-    owned.sort();
-    for id in owned {
-        if !selected.contains(&id) {
-            selected.push(id);
-        }
-    }
-    if inherited {
-        selected.sort();
-    }
-    spec.tools = selected;
-    spec.tools_inherit = false;
-    Ok(())
-}
-
-fn selected_capability<'a>(
-    spec: &AgentSpec,
-    name: &str,
-    capabilities: &'a BTreeMap<String, CapabilitySpec>,
-) -> Result<&'a CapabilitySpec, ManifestError> {
-    if let Some(capability) = capabilities.get(name) {
-        return Ok(capability);
-    }
-    let mut resolved = None;
-    for capability in capabilities.values() {
-        if capability.name != name {
-            continue;
-        }
-        if resolved.is_some() {
-            return Err(ManifestError::new(
-                ManifestErrorKind::ConflictingDeclaration,
-                Some(&spec.slug),
-                Some("tools"),
-                format!("tool alias {name:?} matches multiple capabilities"),
-            ));
-        }
-        resolved = Some(capability);
-    }
-    let Some(resolved) = resolved else {
-        return Err(ManifestError::new(
-            ManifestErrorKind::UnknownTool,
-            Some(&spec.slug),
-            Some("tools"),
-            format!("lists unknown tool {name:?}"),
-        ));
-    };
-    Ok(resolved)
-}
-
-fn validate_selected_tool(
-    spec: &AgentSpec,
-    name: &str,
-    capabilities: &BTreeMap<String, CapabilitySpec>,
-) -> Result<(), ManifestError> {
-    if reserved_tool(name) {
-        return Err(ManifestError::new(
-            ManifestErrorKind::ReservedTool,
-            Some(&spec.slug),
-            Some("tools"),
-            format!("lists reserved tool {name:?}"),
-        ));
-    }
-    let capability = selected_capability(spec, name, capabilities)?;
-    if let Some(owner) = &capability.owner {
-        if owner != &spec.slug {
-            return Err(ManifestError::new(
-                ManifestErrorKind::UnknownTool,
-                Some(&spec.slug),
-                Some("tools"),
-                format!("cannot select capability owned by agent {owner:?}"),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn reserved_tool(name: &str) -> bool {
-    RESERVED_TOOL_NAMES.contains(&name)
 }
 
 fn validate_event_references(

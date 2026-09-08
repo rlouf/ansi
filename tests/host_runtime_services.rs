@@ -217,14 +217,13 @@ fn capability_with_schema(
     }
 }
 
-fn selected_model(model: &str, url: &str, api: &str, tool_profile: &str) -> ModelSelectionSpec {
+fn selected_model(model: &str, url: &str, api: &str) -> ModelSelectionSpec {
     ModelSelectionSpec {
         profile: "test".to_owned(),
         model: model.to_owned(),
         url: url.to_owned(),
         thinking: Some("high".to_owned()),
         api: api.to_owned(),
-        tool_profile: tool_profile.to_owned(),
         implementation: implementation(4),
     }
 }
@@ -792,9 +791,8 @@ fn prepared_agent_preserves_the_verified_authored_projection() {
         "project-model",
         "https://project.example/v1/responses",
         "codex-responses",
-        "codex",
     );
-    let declarations = "model: fast\ntools: [unsafe-call, deliver, retry-safe, replay]\npublishes: [work.completed, audit.signal]\nbase_dir: agent-work\n";
+    let declarations = "model: fast\npublishes: [work.completed, audit.signal]\nbase_dir: agent-work\n";
     let (project, execution) = manifest_pair(declarations, events, capabilities, Some(model));
 
     verify_execution_manifest(&execution, &project)
@@ -948,7 +946,6 @@ fn model_profile_uses_the_project_model_selection() {
         "project-model",
         "https://project.example/v1/responses",
         "codex-responses",
-        "codex",
     );
     let declarations = "model: fast\n";
     let (project, execution) = manifest_pair(

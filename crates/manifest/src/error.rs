@@ -204,10 +204,6 @@ pub enum ManifestErrorKind {
     InvalidModel,
     /// A supplied typed agent declaration violates the parser contract.
     InvalidAgent,
-    /// An agent references a tool outside the supplied vocabulary.
-    UnknownTool,
-    /// An agent lists a runtime-reserved tool.
-    ReservedTool,
     /// An agent references a skill outside the supplied vocabulary.
     UnknownSkill,
     /// An agent selects an executor provider outside the supplied vocabulary.
@@ -250,8 +246,6 @@ impl ManifestErrorKind {
             ManifestErrorKind::InvalidExecutorProvider => "invalid_executor_provider",
             ManifestErrorKind::InvalidModel => "invalid_model",
             ManifestErrorKind::InvalidAgent => "invalid_agent",
-            ManifestErrorKind::UnknownTool => "unknown_tool",
-            ManifestErrorKind::ReservedTool => "reserved_tool",
             ManifestErrorKind::UnknownSkill => "unknown_skill",
             ManifestErrorKind::UnknownExecutorProvider => "unknown_executor_provider",
             ManifestErrorKind::UnknownExtension => "unknown_extension",

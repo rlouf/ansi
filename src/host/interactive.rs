@@ -2336,7 +2336,6 @@ mod tests {
         let agent = built_in_agent(Some("Be brief."), StepBudget::Unlimited).expect("agent parses");
 
         assert_eq!(agent.slug, INTERACTIVE_AGENT);
-        assert!(agent.tools_inherit);
         assert!(agent.skills_inherit);
         let instructions = instructions_with_skills(&agent, workspace.path());
         assert!(instructions.starts_with("Be brief."));

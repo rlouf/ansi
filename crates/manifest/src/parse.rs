@@ -78,7 +78,6 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
     let mut frontmatter = parse_frontmatter(frontmatter)?;
 
     let skills_inherit = !frontmatter.contains_key("skills");
-    let tools_inherit = !frontmatter.contains_key("tools");
     let name = take_required_string(&mut frontmatter, "name")?;
     let description = take_required_string(&mut frontmatter, "description")?;
     let enabled = take_bool(&mut frontmatter, "enabled", true)?;
@@ -89,7 +88,6 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
     let (publishes, egress) = take_publishes(&mut frontmatter)?;
     let returns = take_string_list(&mut frontmatter, "returns")?;
     let skills = take_string_list(&mut frontmatter, "skills")?;
-    let tools = take_string_list(&mut frontmatter, "tools")?;
     let schedules = take_schedules(&mut frontmatter)?;
     let retry = take_retry(&mut frontmatter)?;
     let base_dir = take_base_dir(&mut frontmatter)?;
@@ -119,8 +117,6 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
         returns,
         skills,
         skills_inherit,
-        tools,
-        tools_inherit,
         schedules,
         retry,
         base_dir,

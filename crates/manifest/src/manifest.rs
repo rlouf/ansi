@@ -341,16 +341,10 @@ pub fn execution_manifest(
     }
 
     let mut capabilities = BTreeMap::new();
-    for id in &agent.tools {
-        let Some(capability) = project.capabilities.get(id) else {
-            return Err(ManifestError::new(
-                ManifestErrorKind::UnknownTool,
-                Some(agent_slug),
-                Some("tools"),
-                format!("normalized agent references absent capability {id:?}"),
-            ));
-        };
-        capabilities.insert(id.clone(), capability.clone());
+    for (id, capability) in &project.capabilities {
+        if capability.owner.as_deref() == Some(agent_slug) {
+            capabilities.insert(id.clone(), capability.clone());
+        }
     }
 
     let mut connectors = BTreeMap::new();

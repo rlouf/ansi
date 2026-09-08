@@ -291,10 +291,6 @@ pub struct AgentSpec {
     pub skills: Vec<String>,
     /// Records whether skills were omitted and should be inherited.
     pub skills_inherit: bool,
-    /// Lists explicitly selected tools.
-    pub tools: Vec<String>,
-    /// Records whether tools were omitted and should be inherited.
-    pub tools_inherit: bool,
     /// Carries structural schedules.
     pub schedules: Vec<ScheduleEntry>,
     /// Overrides retry policy when authored.
@@ -416,8 +412,6 @@ pub struct ModelSelectionSpec {
     pub thinking: Option<String>,
     /// Selects the provider protocol.
     pub api: String,
-    /// Selects the model-facing tool presentation.
-    pub tool_profile: String,
     /// Identifies the model adapter implementation.
     pub implementation: ImplementationFingerprint,
 }

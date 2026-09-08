@@ -40,8 +40,6 @@ returns:
   - support.completed
 skills:
   - code-review
-tools:
-  - read
 schedules:
   - cron: "0 18 * * 0"
     timezone: Europe/Paris
@@ -89,8 +87,6 @@ fn complete_agent_matches_python_declaration_behavior() {
         returns,
         skills,
         skills_inherit,
-        tools,
-        tools_inherit,
         schedules,
         retry,
         base_dir,
@@ -135,8 +131,6 @@ fn complete_agent_matches_python_declaration_behavior() {
     assert_eq!(returns, vec!["support.completed"]);
     assert_eq!(skills, vec!["code-review"]);
     assert!(!skills_inherit);
-    assert_eq!(tools, vec!["read"]);
-    assert!(!tools_inherit);
     assert_eq!(
         schedules,
         vec![ScheduleEntry {
@@ -199,18 +193,15 @@ fn omitted_and_explicit_empty_capabilities_keep_inheritance_distinct() {
     .unwrap();
     let explicit = parse_agent(
         "worker",
-        b"---\nname: Worker\ndescription: Works.\nskills: null\ntools: []\n---\nWork.\n",
+        b"---\nname: Worker\ndescription: Works.\nskills: null\n---\nWork.\n",
     )
     .unwrap();
 
     assert!(omitted.skills_inherit);
-    assert!(omitted.tools_inherit);
     assert_eq!(omitted.session, "per-event");
     assert_eq!(omitted.executor, ExecutorSpec::default());
     assert!(!explicit.skills_inherit);
-    assert!(!explicit.tools_inherit);
     assert!(explicit.skills.is_empty());
-    assert!(explicit.tools.is_empty());
 }
 
 #[test]
@@ -699,7 +690,6 @@ fn every_core_declaration_rejects_the_wrong_shape() {
         ("publishes: [1]\n", "publishes"),
         ("returns: [work.completed, 1]\n", "returns"),
         ("skills: code-review\n", "skills"),
-        ("tools: [read, '']\n", "tools"),
         ("model:\n  name: qwen\n", "model"),
         ("executor: {}\n", "executor"),
         (
@@ -868,8 +858,6 @@ fn manifest_error_kinds_have_stable_reasons() {
         ),
         (ManifestErrorKind::InvalidModel, "invalid_model"),
         (ManifestErrorKind::InvalidAgent, "invalid_agent"),
-        (ManifestErrorKind::UnknownTool, "unknown_tool"),
-        (ManifestErrorKind::ReservedTool, "reserved_tool"),
         (ManifestErrorKind::UnknownSkill, "unknown_skill"),
         (
             ManifestErrorKind::UnknownExecutorProvider,
@@ -1132,14 +1120,13 @@ fn compiler_capability(id: &str, name: &str, owner: Option<&str>) -> ansi_manife
     }
 }
 
-fn compiler_model_selection(api: &str, tool_profile: &str) -> ansi_manifest::ModelSelectionSpec {
+fn compiler_model_selection(api: &str) -> ansi_manifest::ModelSelectionSpec {
     ansi_manifest::ModelSelectionSpec {
         profile: "native".to_owned(),
         model: "test-model".to_owned(),
         url: "https://model.invalid/v1".to_owned(),
         thinking: Some("medium".to_owned()),
         api: api.to_owned(),
-        tool_profile: tool_profile.to_owned(),
         implementation: compiler_fingerprint("model-adapter"),
     }
 }
@@ -1168,7 +1155,6 @@ fn compiler_input(agents: Vec<ansi_manifest::AgentSpec>) -> ansi_manifest::Agent
 fn semantic_fixture_error(fixture: &str) -> ansi_manifest::ManifestError {
     let agent = match fixture {
         "unknown_event" => compiler_agent("worker", "accepts: [missing.event]\n"),
-        "reserved_tool" => compiler_agent("worker", "tools: [publish_event]\n"),
         "unknown_skill" => compiler_agent("worker", "skills: [missing]\n"),
         "unknown_executor_provider" => compiler_agent("worker", "executor:\n  provider: missing\n"),
         "unknown_extension" => compiler_agent("worker", "future_section: true\n"),
@@ -1191,7 +1177,7 @@ fn project_compilation_normalizes_inheritance_and_owner_grants() {
         "inherited",
         "enabled: false\nschedules:\n  - cron: '0 * * * *'\n",
     );
-    let explicit = compiler_agent("explicit", "tools: []\nskills: []\n");
+    let explicit = compiler_agent("explicit", "skills: []\n");
     let mut input = compiler_input(vec![inherited, explicit]);
     input.capabilities = vec![
         compiler_capability("native.write", "write", None),
@@ -1215,14 +1201,9 @@ fn project_compilation_normalizes_inheritance_and_owner_grants() {
     );
     let inherited = project.agents.get("inherited").unwrap();
     assert!(!inherited.enabled);
-    assert_eq!(
-        inherited.tools,
-        ["agent.inherited.echo", "native.read", "native.write"]
-    );
     assert_eq!(inherited.skills, ["build", "review"]);
     assert!(project.events.knows("agent.inherited.scheduled"));
     let explicit = project.agents.get("explicit").unwrap();
-    assert!(explicit.tools.is_empty());
     assert!(explicit.skills.is_empty());
 }
 
@@ -1262,16 +1243,7 @@ fn project_compilation_rejects_duplicate_and_conflicting_declarations() {
 }
 
 #[test]
-fn project_compilation_rejects_ambiguous_aliases_and_invalid_typed_declarations() {
-    let agent = compiler_agent("worker", "tools: [read]\n");
-    let mut ambiguous = compiler_input(vec![agent]);
-    ambiguous.capabilities = vec![
-        compiler_capability("native.read", "read", None),
-        compiler_capability("remote.read", "read", None),
-    ];
-    let error = ansi_manifest::compile_project(ambiguous).unwrap_err();
-    assert_eq!(error.kind(), ManifestErrorKind::ConflictingDeclaration);
-
+fn project_compilation_rejects_invalid_typed_declarations() {
     let mut invalid_connector = ansi_manifest::parse_connector(
         &serde_json::json!({
             "id": "mail",
@@ -1333,10 +1305,6 @@ fn project_compilation_rejects_unknown_reserved_and_cross_owner_references() {
             ManifestErrorKind::UnknownEvent,
         ),
         (
-            compiler_agent("worker", "tools: [publish_event]\n"),
-            ManifestErrorKind::ReservedTool,
-        ),
-        (
             compiler_agent("worker", "skills: [missing]\n"),
             ManifestErrorKind::UnknownSkill,
         ),
@@ -1353,28 +1321,15 @@ fn project_compilation_rejects_unknown_reserved_and_cross_owner_references() {
         let error = ansi_manifest::compile_project(compiler_input(vec![agent])).unwrap_err();
         assert_eq!(error.kind(), expected);
     }
-
-    let worker = compiler_agent("worker", "tools: [other-secret]\n");
-    let other = compiler_agent("other", "");
-    let mut cross_owner = compiler_input(vec![worker, other]);
-    cross_owner.capabilities = vec![compiler_capability(
-        "agent.other.secret",
-        "other-secret",
-        Some("other"),
-    )];
-    let error = ansi_manifest::compile_project(cross_owner).unwrap_err();
-    assert_eq!(error.kind(), ManifestErrorKind::UnknownTool);
 }
 
 #[test]
 fn project_compilation_accepts_exact_model_vocabulary() {
     for api in ["chat-completions", "codex-responses"] {
-        for tool_profile in ["native", "codex"] {
-            let mut input = compiler_input(Vec::new());
-            input.model = Some(compiler_model_selection(api, tool_profile));
+        let mut input = compiler_input(Vec::new());
+        input.model = Some(compiler_model_selection(api));
 
-            ansi_manifest::compile_project(input).unwrap();
-        }
+        ansi_manifest::compile_project(input).unwrap();
     }
 }
 
@@ -1388,27 +1343,11 @@ fn project_compilation_rejects_other_model_api_spellings() {
         "codex-responses ",
     ] {
         let mut input = compiler_input(Vec::new());
-        input.model = Some(compiler_model_selection(api, "native"));
+        input.model = Some(compiler_model_selection(api));
 
         let error = ansi_manifest::compile_project(input).unwrap_err();
         assert_eq!(error.kind(), ManifestErrorKind::InvalidModel, "{api}");
         assert_eq!(error.field(), Some("api"), "{api}");
-    }
-}
-
-#[test]
-fn project_compilation_rejects_other_tool_profile_spellings() {
-    for tool_profile in ["default", "openai", "Native", "codex-tools", "native "] {
-        let mut input = compiler_input(Vec::new());
-        input.model = Some(compiler_model_selection("chat-completions", tool_profile));
-
-        let error = ansi_manifest::compile_project(input).unwrap_err();
-        assert_eq!(
-            error.kind(),
-            ManifestErrorKind::InvalidModel,
-            "{tool_profile}"
-        );
-        assert_eq!(error.field(), Some("tool_profile"), "{tool_profile}");
     }
 }
 
@@ -1472,9 +1411,9 @@ fn project_compilation_validates_connector_bindings() {
 fn manifest_project_input(reverse: bool) -> ansi_manifest::AgentProjectInput {
     let worker = compiler_agent(
         "worker",
-        "accepts: [work.requested]\nreturns: [work.completed]\ntools: [read]\nskills: [review]\n",
+        "accepts: [work.requested]\nreturns: [work.completed]\nskills: [review]\n",
     );
-    let idle = compiler_agent("idle", "tools: []\nskills: []\n");
+    let idle = compiler_agent("idle", "skills: []\n");
     let mut input = compiler_input(if reverse {
         vec![idle, worker]
     } else {
@@ -1497,7 +1436,7 @@ fn manifest_project_input(reverse: bool) -> ansi_manifest::AgentProjectInput {
     input.skill_resources =
         vec![ansi_manifest::SkillResource::new("review", b"Review carefully.\n").unwrap()];
     input.capabilities = vec![compiler_capability("native.read", "read", None)];
-    input.model = Some(compiler_model_selection("codex-responses", "native"));
+    input.model = Some(compiler_model_selection("codex-responses"));
     input
 }
 
@@ -1566,7 +1505,7 @@ fn execution_manifests_select_only_agent_relevant_declarations() {
         ["work.completed", "work.requested"]
     );
     assert_eq!(manifest.skill_resources.keys().next().unwrap(), "review");
-    assert_eq!(manifest.capabilities.keys().next().unwrap(), "native.read");
+    assert!(manifest.capabilities.is_empty());
     assert!(manifest.connectors.is_empty());
     assert_eq!(manifest.executor_provider.id, "local");
 
