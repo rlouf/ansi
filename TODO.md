@@ -16,7 +16,7 @@ and pass the relevant checks before continuing.
   intermediate messages omitted and redirected stdout byte-exact.
 - [x] Separate color from redraw, respect terminal capabilities, and invalidate
   stale screen positions after resize or background/foreground transitions.
-- [ ] Add native zsh job completion and unambiguous short job IDs without
+- [x] Add native zsh job completion and unambiguous short job IDs without
   starting a runtime during completion or changing native history/widgets.
 
 ## 1. Prove native background execution before building the job layer

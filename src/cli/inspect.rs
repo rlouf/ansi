@@ -525,6 +525,30 @@ fn io_error(error: impl std::fmt::Display) -> CliError {
     }
 }
 
+pub(super) fn job_candidates(
+    database: &Path,
+) -> Result<Vec<(String, String)>, ansi_dispatch::DispatchError> {
+    let dispatch = Dispatch::open_read_only(database)?;
+    let mut candidates = Vec::new();
+    for job in crate::host::runtime_services::job_contexts(&dispatch)? {
+        let status = crate::host::runtime_services::job_status(&dispatch, &job)?;
+        let status = status["status"].as_str().unwrap_or("unknown");
+        let mut description = format!("{status} — ");
+        for character in job.objective.chars().take(160) {
+            description.push(if character.is_control() {
+                ' '
+            } else {
+                character
+            });
+        }
+        candidates.push((job.id, description));
+        if candidates.len() == 512 {
+            break;
+        }
+    }
+    Ok(candidates)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

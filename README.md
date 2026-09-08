@@ -228,7 +228,15 @@ ansi send job-ID 'Also add a regression test'
 ansi cancel job-ID          # cancel this job and its descendants
 ```
 
-Use the full `job-…` ID printed by `ansi jobs`. `%1`, `jobs`, `fg`, `bg`, and
+Job commands accept the full `job-…` ID printed by `ansi jobs` or a unique prefix.
+Ambiguous prefixes require more characters. Zsh Tab completion shows each job's
+status and objective and inserts its full ID. The installed shell integration
+registers completion with your existing `compinit` setup, in either startup
+order. Completion reads the selected local store without starting a host or
+submitting work; unavailable or locked stores produce no candidates. An explicit
+`--session-store` takes precedence over the shell's bound store.
+
+`%1`, `jobs`, `fg`, `bg`, and
 `wait` belong to the shell and keep their ordinary meanings. Without a
 controlling tty, ANSI cannot detect a human script's `&`; an invocation with
 inherited lineage still delegates. New interactive zsh shells bind fresh, while
