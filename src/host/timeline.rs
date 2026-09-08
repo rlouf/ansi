@@ -18,6 +18,8 @@ pub(crate) const FORK_EVENT: &str = "ansi.session.forked";
 pub(crate) const SHELL_EVENT: &str = "ansi.shell.captured";
 /// The fact that names a session, or clears its name with a null payload.
 pub(crate) const NAME_EVENT: &str = "ansi.session.named";
+pub(crate) const SHELL_BINDING_EVENT: &str = "ansi.shell.bound";
+pub(crate) const SHELL_COMMAND_EVENT: &str = "ansi.shell.command";
 const AGENT_EVENT_PREFIX: &str = "zeta.";
 const ANSI_EVENT_PREFIX: &str = "ansi.";
 const RUNTIME_EVENT_PREFIX: &str = "runtime.";
@@ -39,6 +41,7 @@ pub(crate) fn session_timeline(
         })
         .map_err(|error| RuntimeError::new(error.to_string()))?;
     let mut timeline = Vec::new();
+    let mut joins = Vec::new();
     for event in events {
         let precedes = match (event.cursor, before) {
             (Some(cursor), Some(before)) => cursor < before,
@@ -46,6 +49,15 @@ pub(crate) fn session_timeline(
         };
         if !precedes {
             continue;
+        }
+        if event.event_type == "ansi.job.joined" {
+            if let Some(entry) = timeline_entry(&event) {
+                joins.push(entry);
+            }
+            continue;
+        }
+        if event.event_type == USER_MESSAGE_EVENT {
+            timeline.append(&mut joins);
         }
         if event.event_type == FORK_EVENT {
             let parent = event
@@ -69,6 +81,7 @@ pub(crate) fn session_timeline(
             timeline.push(entry);
         }
     }
+    timeline.append(&mut joins);
     Ok(timeline)
 }
 

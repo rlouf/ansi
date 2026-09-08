@@ -43,6 +43,213 @@ const RUNTIME_LOG_NAME: &str = "runtime.log";
 const ACTIVE_PROJECT_NAME: &str = "active-project.json";
 const DISPATCH_DATABASE_NAME: &str = "ansi.sqlite";
 
+/// Keeps every descendant within the allowance selected by the human's root agent.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JobLimits {
+    /// Prevents recursively delegated objectives from growing an unbounded tree.
+    pub max_depth: usize,
+    /// Bounds queued and waiting jobs as well as executing jobs.
+    pub max_outstanding: usize,
+    /// Reserves independent capacity for unrelated conversations.
+    pub max_executing: usize,
+    /// Caps the tree's durable token accounting allowance.
+    pub token_budget: u64,
+}
+
+impl Default for JobLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: 4,
+            max_outstanding: 16,
+            max_executing: 2,
+            token_budget: 1_000_000,
+        }
+    }
+}
+
+impl JobLimits {
+    pub(crate) fn from_agent(agent: &AgentSpec) -> Result<Self, String> {
+        let limits: Self = match agent.extensions.get("jobs") {
+            Some(value) => {
+                serde_json::from_value(value.clone()).map_err(|error| error.to_string())?
+            }
+            None => Self::default(),
+        };
+        if limits.max_depth == 0
+            || limits.max_outstanding == 0
+            || limits.max_executing == 0
+            || limits.token_budget == 0
+        {
+            return Err("job limits must be positive".to_owned());
+        }
+        Ok(limits)
+    }
+}
+
+/// Keeps delegation lineage separate from transcript forks and process identities.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobContext {
+    /// Remains addressable after the launching terminal disappears.
+    pub id: String,
+    /// Deduplicates a retried admission request.
+    pub key: String,
+    /// Receives the compact result without importing the child's transcript.
+    pub parent_session: String,
+    /// Owns the shared history and resource allowance.
+    pub root_session: String,
+    /// Preserves the supervision tree independently of native shell job numbers.
+    pub parent_job: Option<String>,
+    /// Cancels only children of the interrupted turn when the foreground continues.
+    pub parent_run: Option<String>,
+    /// Excludes incomplete and subsequent parent turns from the child's brief.
+    pub parent_cursor: u64,
+    /// Bounds recursive delegation before work becomes eligible.
+    pub depth: usize,
+    /// Records the root allowance before this child can execute.
+    pub limits: JobLimits,
+    /// Records the requested objective without relying on a shell's job label.
+    pub objective: String,
+    /// Pins code and instructions independently of later project reloads.
+    pub revision_id: String,
+    /// Retains the selected agent for attachment and follow-up.
+    pub agent: String,
+    /// Preserves the exact execution baseline and its isolated destination.
+    pub workspace: super::project_revision::JobWorkspace,
+    /// Wakes the originating shell's conditional history import.
+    pub history_notice: Option<PathBuf>,
+    /// Prevents a pipeline filter from silently switching to interactive input.
+    pub strict_filter: bool,
+}
+
+pub(crate) fn job_questions(
+    dispatch: &Dispatch,
+    session: &str,
+) -> Result<Vec<Value>, DispatchError> {
+    let mut questions = BTreeMap::new();
+    for event in dispatch.list_events(&EventFilter {
+        session_id: Some(session.to_owned()),
+        ..EventFilter::default()
+    })? {
+        let Some(id) = event.payload.get("question_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if event.event_type == "ansi.job.question" {
+            questions.insert(id.to_owned(), Value::Object(event.payload));
+        } else if event.event_type == "ansi.job.answer" {
+            if let Some(question) = questions.get_mut(id) {
+                question["answer"] = Value::Object(event.payload);
+            }
+        } else if event.event_type == "ansi.job.input_claimed"
+            && let Some(question) = questions.get_mut(id)
+        {
+            question["owner"] = Value::Object(event.payload);
+        } else if event.event_type == "ansi.job.question_closed"
+            && let Some(question) = questions.get_mut(id)
+        {
+            question["closed"] = Value::Bool(true);
+        }
+    }
+    Ok(questions.into_values().collect())
+}
+
+pub(crate) fn job_contexts(dispatch: &Dispatch) -> Result<Vec<JobContext>, DispatchError> {
+    let mut jobs = BTreeMap::new();
+    for event in dispatch.list_events(&EventFilter {
+        event_type: Some("session.message.requested".to_owned()),
+        ..EventFilter::default()
+    })? {
+        let Some(context) = event.payload.get("context") else {
+            continue;
+        };
+        if context.get("mode").and_then(Value::as_str) != Some("job") {
+            continue;
+        }
+        let job: JobContext = serde_json::from_value(context["job"].clone()).map_err(|_error| {
+            DispatchError::CorruptJournal {
+                cursor: event.cursor,
+                field: "job.context",
+            }
+        })?;
+        jobs.entry(job.id.clone()).or_insert(job);
+    }
+    Ok(jobs.into_values().collect())
+}
+
+pub(crate) fn job_status(dispatch: &Dispatch, job: &JobContext) -> Result<Value, DispatchError> {
+    let projection = super::projection::Projection::new(dispatch);
+    let turns = projection.turns(&job.id)?;
+    let Some(turn) = turns.last() else {
+        return Err(DispatchError::CorruptJournal {
+            cursor: None,
+            field: "job.turn",
+        });
+    };
+    let status = match turn.status() {
+        ansi_dispatch::QueueItemStatus::Pending
+        | ansi_dispatch::QueueItemStatus::Available
+        | ansi_dispatch::QueueItemStatus::RetryScheduled => "queued",
+        ansi_dispatch::QueueItemStatus::Claimed => "running",
+        ansi_dispatch::QueueItemStatus::Completed => "completed",
+        ansi_dispatch::QueueItemStatus::Cancelled => "cancelled",
+        ansi_dispatch::QueueItemStatus::Failed
+        | ansi_dispatch::QueueItemStatus::DeadLettered
+        | ansi_dispatch::QueueItemStatus::Unhandled => "failed",
+    };
+    let event = dispatch
+        .get_event(turn.event_id())?
+        .ok_or(DispatchError::CorruptJournal {
+            cursor: None,
+            field: "job.request",
+        })?;
+    let run = projection.turn_run(turn)?.or(event.run_id);
+    let mut result = serde_json::to_value(job).expect("job fields serialize");
+    result["context"] = serde_json::to_value(job).expect("job fields serialize");
+    result["status"] = Value::String(status.to_owned());
+    result["queue_item_id"] = Value::String(turn.id().as_str().to_owned());
+    result["run_id"] = run.clone().map(Value::String).unwrap_or(Value::Null);
+    result["answer"] = Value::Null;
+    result["questions"] = Value::Array(job_questions(dispatch, &job.id)?);
+    if let Some(run) = run {
+        let events = projection.run_events(&run)?;
+        if events
+            .iter()
+            .any(|event| event.event_type == "ansi.job.interrupted")
+        {
+            result["status"] = Value::String("interrupted".to_owned());
+        } else if events
+            .iter()
+            .any(|event| event.event_type == "ansi.job.blocked")
+        {
+            result["status"] = Value::String("blocked".to_owned());
+        }
+        if let Ok(Some(answer)) = super::projection::completed_answer(&events) {
+            result["answer"] = Value::String(answer.to_owned());
+        }
+    }
+    if result["status"] == "running"
+        && result["questions"].as_array().is_some_and(|questions| {
+            questions
+                .iter()
+                .any(|question| question["answer"].is_null() && question["closed"] != true)
+        })
+    {
+        result["status"] = Value::String("waiting".to_owned());
+    }
+    result["budget"] = serde_json::json!({"limit": job.limits.token_budget,
+        "charged": super::runtime::job_budget_spent(dispatch, &job.root_session).ok()});
+    result["trace"] = Value::String(format!("ansi sessions show {} --json", job.id));
+    for event in projection.session_events(&job.id)? {
+        if event.event_type == "ansi.job.result"
+            && event.payload.get("queue_item_id") == result.get("queue_item_id")
+        {
+            result["result"] = Value::Object(event.payload);
+        }
+    }
+    Ok(result)
+}
+
 /// Names the process mode recorded by one runtime owner.
 ///
 /// # Examples
@@ -108,6 +315,36 @@ pub struct RuntimePaths {
 }
 
 impl RuntimePaths {
+    /// Gives independently selected databases distinct runtime owners and sockets.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let paths = ansi::host::runtime_services::RuntimePaths::for_database("state.sqlite")?;
+    /// assert!(paths.dispatch().is_absolute());
+    /// assert!(paths.dispatch().ends_with("state.sqlite"));
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] when the database cannot be resolved to an absolute path.
+    pub fn for_database(database: impl AsRef<Path>) -> io::Result<Self> {
+        let database = resolved_state_dir(&std::path::absolute(database)?);
+        let directory = database
+            .parent()
+            .ok_or_else(|| io::Error::other("the database has no parent directory"))?;
+        let mut paths =
+            if database.file_name() == Some(std::ffi::OsStr::new(DISPATCH_DATABASE_NAME)) {
+                Self::new(directory)
+            } else {
+                let identity = blake3::hash(database.as_os_str().as_encoded_bytes()).to_hex();
+                Self::new(directory.join(format!(".ansi-runtime-{}", &identity[..16])))
+            };
+        paths.dispatch = database;
+        Ok(paths)
+    }
+
     /// Derives lifecycle entries beneath one resolved state directory.
     pub fn new(state_dir: impl AsRef<Path>) -> Self {
         let state_dir = state_dir.as_ref().to_path_buf();
@@ -411,6 +648,7 @@ pub struct RuntimeLease {
 impl Drop for RuntimeLease {
     fn drop(&mut self) {
         let _removed = fs::remove_dir(self.paths.socket_dir());
+        let _unlocked = flock(&self._lock, FlockOperation::Unlock);
     }
 }
 
@@ -643,7 +881,7 @@ fn resolved_state_dir(state_dir: &Path) -> PathBuf {
     }
 }
 
-fn runtime_dir() -> PathBuf {
+pub(crate) fn runtime_dir() -> PathBuf {
     for variable in ["XDG_RUNTIME_DIR", "TMPDIR"] {
         if let Some(directory) = std::env::var_os(variable)
             && !directory.is_empty()
@@ -2029,6 +2267,7 @@ impl PreparedAgent {
             system_prompt: Some(self.agent_description.clone()),
             allowed_capabilities,
             tool_profile: self.tool_profile,
+            runtime_controls: ansi_agent::RuntimeControls::Enabled,
             max_model_calls,
             model_name: self.model_name.clone(),
             model_url: self.model_url.clone(),
@@ -2394,5 +2633,22 @@ where
 {
     fn record(&mut self, event_id: &str, draft: &DraftEvent) -> Result<String, AgentError> {
         (self.callback)(event_id, draft).map_err(|error| AgentError::durability(error.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::{RuntimeLease, RuntimePaths};
+
+    #[test]
+    fn release_does_not_wait_for_an_inherited_descriptor_to_close() {
+        let temporary = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(temporary.path());
+        let lease = RuntimeLease::acquire(paths.clone()).unwrap();
+        let inherited = lease._lock.try_clone().unwrap();
+        drop(lease);
+        let replacement = RuntimeLease::acquire(paths).unwrap();
+        drop(inherited);
+        drop(replacement);
     }
 }

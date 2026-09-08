@@ -15,7 +15,8 @@ use ansi_journal::{Event, EventFilter};
 use ansi_substrate::Object;
 use serde_json::{Map, Value};
 
-use crate::host::timeline::NAME_EVENT;
+use crate::host::timeline::{NAME_EVENT, SHELL_BINDING_EVENT, SHELL_COMMAND_EVENT};
+use crate::host::{InvocationContext, ShellCommandRecord};
 use crate::interpreter::{
     ActionSummary, CommandFinished, CommandOutputInspection, CommandTermination, InterpreterEvent,
     RecordedOutput, RequestInspection, TurnInspection, TurnSummary, compact_command_result,
@@ -42,6 +43,100 @@ impl<'a> Projection<'a> {
     #[must_use]
     pub fn new(dispatch: &'a Dispatch) -> Self {
         Self { dispatch }
+    }
+
+    /// Resolves initialized shells before any model turn has been submitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when the journal cannot be read.
+    pub fn shell_bindings(&self) -> Result<BTreeMap<String, PathBuf>, DispatchError> {
+        let mut bindings = BTreeMap::new();
+        for event in self.dispatch.list_events(&EventFilter::default())? {
+            if event.event_type != SHELL_BINDING_EVENT {
+                continue;
+            }
+            let Some(session) = event.session_id else {
+                continue;
+            };
+            let Some(workspace) = event.payload.get("workspace").and_then(Value::as_str) else {
+                continue;
+            };
+            bindings.insert(session, PathBuf::from(workspace));
+        }
+        Ok(bindings)
+    }
+
+    /// Returns each execution's latest state after an import cursor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when the journal cannot be read.
+    pub fn shell_commands(
+        &self,
+        session: &str,
+        after: u64,
+    ) -> Result<Vec<ShellCommandRecord>, DispatchError> {
+        let mut records = BTreeMap::new();
+        let mut sessions = std::collections::BTreeSet::from([session.to_owned()]);
+        let jobs = super::runtime_services::job_contexts(self.dispatch)?;
+        loop {
+            let before = sessions.len();
+            for job in &jobs {
+                if sessions.contains(&job.parent_session) {
+                    sessions.insert(job.id.clone());
+                }
+            }
+            if sessions.len() == before {
+                break;
+            }
+        }
+        for event in self.dispatch.list_events(&EventFilter::default())? {
+            if !event
+                .session_id
+                .as_ref()
+                .is_some_and(|id| sessions.contains(id))
+            {
+                continue;
+            }
+            if event.event_type != SHELL_COMMAND_EVENT {
+                continue;
+            }
+            let invalid = |field| DispatchError::CorruptJournal {
+                cursor: event.cursor,
+                field,
+            };
+            let address = event
+                .payload
+                .get("object_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("shell_command.object_id"))?;
+            let object = self
+                .dispatch
+                .trace_object(address)?
+                .ok_or_else(|| invalid("shell_command.object_id"))?;
+            if object.kind != "shell_command" || object.schema != "ansi.shell_command.v1" {
+                return Err(invalid("shell_command.schema"));
+            }
+            let mut record: ShellCommandRecord = serde_json::from_value(Value::Object(object.data))
+                .map_err(|_error| invalid("shell_command.data"))?;
+            if Some(record.session.as_str()) != event.session_id.as_deref()
+                || event.payload.get("id").and_then(Value::as_str) != Some(record.id.as_str())
+            {
+                return Err(invalid("shell_command.identity"));
+            }
+            record.object_id = Some(address.to_owned());
+            record.cursor = event.cursor.unwrap_or(0);
+            records.insert(record.id.clone(), record);
+        }
+        let mut result = Vec::new();
+        for record in records.into_values() {
+            if record.cursor > after {
+                result.push(record);
+            }
+        }
+        result.sort_by_key(|record| record.cursor);
+        Ok(result)
     }
 
     /// Returns a session's turns: its queue items in the order they were queued.
@@ -158,8 +253,55 @@ impl<'a> Projection<'a> {
         let input = self.turn_input(&item)?;
         let mut output = Vec::new();
         if let Some(run) = self.turn_run(&item)? {
-            for event in self.run_events(&run)? {
-                output.extend(recorded_output(&event));
+            let events = self.run_events(&run)?;
+            let requested = self.dispatch.get_event(item.event_id())?;
+            let context = InvocationContext::from_value(requested.as_ref().and_then(|event| {
+                if event.event_type == "session.message.requested" {
+                    event.payload.get("context")
+                } else {
+                    None
+                }
+            }))
+            .map_err(|_error| DispatchError::CorruptJournal {
+                cursor: requested.as_ref().and_then(|event| event.cursor),
+                field: "invocation context",
+            })?;
+            let shell = context.is_some_and(|context| context.is_shell());
+            let mut pending = Vec::new();
+            for event in &events {
+                if shell && event.event_type == MODEL_CALL_EVENT {
+                    pending.extend(recorded_output(event));
+                    continue;
+                }
+                if shell && event.event_type == TOOL_STARTED_EVENT {
+                    output.append(&mut pending);
+                }
+                output.extend(recorded_output(event));
+                if shell {
+                    match event.event_type.as_str() {
+                        "runtime.attempt.failed" => output.push(RecordedOutput::Error(
+                            event
+                                .payload
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("The run failed.")
+                                .to_owned(),
+                        )),
+                        "runtime.attempt.cancelled" => {
+                            output.push(RecordedOutput::Notice("The run was cancelled.".to_owned()))
+                        }
+                        _other => {}
+                    }
+                }
+            }
+            if shell {
+                match completed_answer(&events) {
+                    Ok(Some(answer)) if !answer.is_empty() => {
+                        output.push(RecordedOutput::AssistantText(answer.to_owned()))
+                    }
+                    Ok(_answer) => {}
+                    Err(error) => output.push(RecordedOutput::Error(error.to_owned())),
+                }
             }
         }
         Ok(Some(TurnInspection {
@@ -358,6 +500,44 @@ impl<'a> Projection<'a> {
         }
         Ok(Some((prompt, components)))
     }
+}
+
+/// Publishes only the final text committed by a normally finished model run.
+pub(crate) fn completed_answer(events: &[Event]) -> Result<Option<&str>, &'static str> {
+    let mut terminal = None;
+    for event in events {
+        match event.event_type.as_str() {
+            "runtime.attempt.completed"
+            | "runtime.attempt.failed"
+            | "runtime.attempt.cancelled" => terminal = Some(event),
+            _other => {}
+        }
+    }
+    let Some(terminal) = terminal else {
+        return Ok(None);
+    };
+    if terminal.event_type != "runtime.attempt.completed" {
+        return Ok(None);
+    }
+    let result = terminal
+        .payload
+        .get("result")
+        .ok_or("The completed run has no retained result.")?;
+    match result.get("stop_reason").and_then(Value::as_str) {
+        Some("finished") => {}
+        Some("max_model_calls") => {
+            return Err("The run reached its model-call limit before finishing.");
+        }
+        _reason => return Err("The run stopped before a final answer was completed."),
+    }
+    let answer = result
+        .get("final_answer")
+        .and_then(Value::as_str)
+        .ok_or("The completed run has no retained final answer.")?;
+    if answer.len() > 1024 * 1024 {
+        return Err("The final answer exceeds the 1 MiB output limit.");
+    }
+    Ok(Some(answer))
 }
 
 /// Projects one journal event into the durable output a turn replay shows.
@@ -589,12 +769,224 @@ fn command_from_result(result: &Map<String, Value>) -> Option<CommandFinished> {
 
 #[cfg(test)]
 mod tests {
+    use ansi_dispatch::{RuntimeEventIdentity, SessionMessageIdentities, SessionMessageRequest};
+    use ansi_journal::DraftEvent;
     use serde_json::json;
 
     use super::*;
 
     fn id(capability_id: &str) -> CapabilityId {
         capability_id.parse().unwrap()
+    }
+
+    #[test]
+    fn completed_answers_preserve_plain_json_and_empty_model_text() {
+        for answer in ["exact answer\n", "{\"outcome\":\"failed\"}", ""] {
+            let events = [terminal_event(
+                "runtime.attempt.completed",
+                json!({
+                    "result": {"stop_reason": "finished", "final_answer": answer}
+                }),
+            )];
+            assert_eq!(completed_answer(&events), Ok(Some(answer)));
+        }
+    }
+
+    #[test]
+    fn completed_answers_reject_unfinished_missing_and_oversized_output() {
+        for result in [
+            json!({"stop_reason": "max_model_calls", "final_answer": "partial"}),
+            json!({"stop_reason": "tool_stop", "final_answer": "partial"}),
+            json!({"final_answer": "partial"}),
+            json!({"stop_reason": "finished"}),
+            json!({"stop_reason": "finished", "final_answer": null}),
+            json!({"stop_reason": "finished", "final_answer": "é".repeat(512 * 1024 + 1)}),
+        ] {
+            let events = [terminal_event(
+                "runtime.attempt.completed",
+                json!({"result": result}),
+            )];
+            assert!(completed_answer(&events).is_err());
+        }
+        assert_eq!(completed_answer(&[]), Ok(None));
+    }
+
+    #[test]
+    fn completed_answers_do_not_publish_failed_or_cancelled_run_output() {
+        let completion = terminal_event(
+            "runtime.attempt.completed",
+            json!({
+                "result": {"stop_reason": "finished", "final_answer": "candidate"}
+            }),
+        );
+        for event_type in ["runtime.attempt.failed", "runtime.attempt.cancelled"] {
+            let terminal = terminal_event(
+                event_type,
+                json!({
+                    "result": {"stop_reason": "finished", "final_answer": "must not escape"}
+                }),
+            );
+            assert_eq!(completed_answer(&[completion.clone(), terminal]), Ok(None));
+        }
+    }
+
+    #[test]
+    fn shell_replay_uses_committed_answers_while_repl_keeps_the_model_transcript() {
+        let mut dispatch = Dispatch::open_in_memory().unwrap();
+        let result = json!({
+            "stop_reason": "finished", "final_answer": "artifact",
+        });
+        for (number, terminal_type) in [
+            (1, "runtime.attempt.completed"),
+            (2, "runtime.attempt.completed"),
+            (3, "runtime.attempt.failed"),
+            (4, "runtime.attempt.cancelled"),
+            (5, "runtime.attempt.completed"),
+        ] {
+            let run = format!("run-{number}");
+            let mut request = SessionMessageRequest::new(
+                "review the changes",
+                "interactive",
+                "session-1".parse().unwrap(),
+                "revision-1",
+                run.parse().unwrap(),
+            );
+            if number != 1 {
+                request = request.with_context(
+                    json!({
+                        "mode": if number == 5 { "standalone" } else { "shell" },
+                        "cwd": "/workspace",
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                );
+            }
+            let submitted = dispatch
+                .submit_session_message(
+                    &request,
+                    SessionMessageIdentities::new(
+                        RuntimeEventIdentity::new(format!("unused-{number}"), 1234).unwrap(),
+                        RuntimeEventIdentity::new(format!("input-{number}"), 1234).unwrap(),
+                        RuntimeEventIdentity::new(format!("available-{number}"), 1234).unwrap(),
+                    ),
+                )
+                .unwrap();
+            let mut event = terminal_event(
+                terminal_type,
+                json!({
+                    "attempt_id": format!("attempt-{number}"),
+                    "queue_item_id": submitted.queue_item_id().as_str(),
+                    "event_id": submitted.event_id(),
+                    "result": result, "error": "provider disconnected",
+                }),
+            );
+            event.id = format!("terminal-{number}");
+            event.run_id = Some(run);
+            let mut started = event.clone();
+            started.id = format!("started-{number}");
+            started.event_type = "runtime.attempt.started".to_owned();
+            dispatch.append_trusted_event(started).unwrap();
+            for (index, event_type, payload) in [
+                (
+                    0,
+                    MODEL_CALL_EVENT,
+                    json!({"content": "Checking the workspace."}),
+                ),
+                (
+                    1,
+                    TOOL_STARTED_EVENT,
+                    json!({"name": "Bash", "capability_id": "zeta.bash", "input": {"command": "pwd"}}),
+                ),
+                (
+                    2,
+                    MODEL_CALL_EVENT,
+                    json!({"content": "uncommitted model text"}),
+                ),
+            ] {
+                let mut output = event.clone();
+                output.id = format!("output-{number}-{index}");
+                output.event_type = event_type.to_owned();
+                output.payload = payload.as_object().unwrap().clone();
+                dispatch.append_trusted_event(output).unwrap();
+            }
+            dispatch.append_trusted_event(event.clone()).unwrap();
+        }
+        let replay = Projection::new(&dispatch)
+            .turn_inspection("session-1", 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            replay.output,
+            [
+                RecordedOutput::AssistantText("Checking the workspace.".to_owned()),
+                RecordedOutput::ShellCommand("pwd".to_owned()),
+                RecordedOutput::AssistantText("artifact".to_owned()),
+            ]
+        );
+        for number in [1, 5] {
+            let ordinary = Projection::new(&dispatch)
+                .turn_inspection("session-1", number)
+                .unwrap()
+                .unwrap();
+            assert!(ordinary.output.contains(&RecordedOutput::AssistantText(
+                "uncommitted model text".to_owned()
+            )));
+        }
+        assert!(
+            Projection::new(&dispatch)
+                .run_events("run-2")
+                .unwrap()
+                .iter()
+                .any(|event| event.payload.get("content") == Some(&json!("uncommitted model text")))
+        );
+        for (number, diagnostic) in [
+            (3, RecordedOutput::Error("provider disconnected".to_owned())),
+            (
+                4,
+                RecordedOutput::Notice("The run was cancelled.".to_owned()),
+            ),
+        ] {
+            let replay = Projection::new(&dispatch)
+                .turn_inspection("session-1", number)
+                .unwrap()
+                .unwrap();
+            assert!(replay.output.contains(&diagnostic));
+            assert!(
+                !replay
+                    .output
+                    .contains(&RecordedOutput::AssistantText("artifact".to_owned()))
+            );
+            assert!(!replay.output.contains(&RecordedOutput::AssistantText(
+                "uncommitted model text".to_owned()
+            )));
+        }
+    }
+
+    fn terminal_event(event_type: &str, payload: Value) -> Event {
+        let mut fields = json!({
+            "attempt_id": "attempt-1", "queue_item_id": "queue-1",
+            "event_id": "input-1", "target_agent": "interactive", "attempt_number": 1,
+            "started_at": "2026-09-07T00:00:00Z",
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        fields.extend(payload.as_object().unwrap().clone());
+        Event::from_draft(
+            "terminal-1",
+            1234,
+            DraftEvent {
+                event_type: event_type.to_owned(),
+                source: "test".to_owned(),
+                payload: fields,
+                idempotency_key: None,
+                caused_by: None,
+                session_id: Some("session-1".to_owned()),
+                run_id: Some("run-1".to_owned()),
+                turn_id: None,
+            },
+        )
     }
 
     #[test]

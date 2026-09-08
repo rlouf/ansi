@@ -288,6 +288,222 @@ async fn http_gateway_selects_responses_and_normalizes_usage() {
 }
 
 #[tokio::test]
+async fn http_gateway_selects_final_answer_without_losing_responses_replay_items() {
+    let answer = r#"{"outcome":"completed","result":"Reviewed","artifact":"No findings"}"#;
+    let commentary = json!({
+        "type": "message",
+        "id": "message-commentary",
+        "role": "assistant",
+        "phase": "commentary",
+        "content": [{"type": "output_text", "text": "I will review this."}],
+    });
+    let final_answer = json!({
+        "type": "message",
+        "id": "message-final",
+        "role": "assistant",
+        "phase": "final_answer",
+        "content": [{"type": "output_text", "text": answer}],
+    });
+    let events = [
+        json!({"type": "response.output_text.delta", "delta": "I will review this."}),
+        json!({"type": "response.output_item.done", "item": commentary}),
+        json!({"type": "response.output_text.delta", "delta": answer}),
+        json!({"type": "response.output_item.done", "item": final_answer}),
+        json!({"type": "response.completed", "response": {"status": "completed"}}),
+    ];
+    let mut bytes = Vec::new();
+    for event in events {
+        bytes.extend_from_slice(format!("data: {event}\n\n").as_bytes());
+    }
+    bytes.extend_from_slice(b"data: [DONE]\n\n");
+    let (url, server) = fake_server(vec![ResponseChunk {
+        delay: Duration::ZERO,
+        bytes,
+    }])
+    .await;
+    let mut gateway =
+        HttpModelGateway::new(config("codex-responses", url, generous_timeouts())).unwrap();
+    let mut observer = RecordingObserver::default();
+    let output = gateway
+        .generate(
+            &input(),
+            &request("codex-responses"),
+            &mut observer,
+            &AtomicAbort::default(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(output.message["content"], answer);
+    assert_eq!(
+        output.message["_responses_items"],
+        json!([commentary, final_answer])
+    );
+    let mut replay = input();
+    replay.messages.push(output.message);
+    let replay = super::responses_request(&replay).unwrap();
+    assert_eq!(replay["input"][1], commentary);
+    assert_eq!(replay["input"][2], final_answer);
+    assert_eq!(
+        observer.observations,
+        [
+            Observation::TextDelta {
+                text: "I will review this.".to_owned(),
+            },
+            Observation::TextDelta {
+                text: answer.to_owned(),
+            },
+        ]
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn http_gateway_rejects_incomplete_responses_even_with_complete_json() {
+    let answer = r#"{"outcome":"completed","result":"Done","artifact":"result"}"#;
+    let cases = [
+        (
+            "chat-completions",
+            vec![json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": answer},
+                    "finish_reason": "length",
+                }],
+            })],
+            "length",
+        ),
+        (
+            "chat-completions",
+            vec![json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": answer},
+                    "finish_reason": "content_filter",
+                }],
+            })],
+            "content_filter",
+        ),
+        (
+            "codex-responses",
+            vec![
+                json!({"type": "response.output_text.delta", "delta": answer}),
+                json!({"type": "response.incomplete", "response": {"status": "incomplete"}}),
+            ],
+            "length",
+        ),
+        (
+            "codex-responses",
+            vec![
+                json!({"type": "response.output_text.delta", "delta": answer}),
+                json!({"type": "response.done", "response": {"status": "cancelled"}}),
+            ],
+            "cancelled",
+        ),
+    ];
+    for (api, events, reason) in cases {
+        let mut bytes = Vec::new();
+        for event in events {
+            bytes.extend_from_slice(format!("data: {event}\n\n").as_bytes());
+        }
+        bytes.extend_from_slice(b"data: [DONE]\n\n");
+        let (url, server) = fake_server(vec![ResponseChunk {
+            delay: Duration::ZERO,
+            bytes,
+        }])
+        .await;
+        let mut gateway = HttpModelGateway::new(config(api, url, generous_timeouts())).unwrap();
+        let error = gateway
+            .generate(
+                &input(),
+                &request(api),
+                &mut RecordingObserver::default(),
+                &AtomicAbort::default(),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("model stream failed: completion ended with {reason}"),
+            "{api} {reason}",
+        );
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn http_gateway_preserves_completed_tool_batches() {
+    let calls = [
+        json!({"id": "call-first", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"pwd\"}"}}),
+        json!({"id": "call-second", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"git status\"}"}}),
+    ];
+    let mut response_events = vec![json!({
+        "type": "response.output_item.done",
+        "item": {
+            "type": "message",
+            "phase": "commentary",
+            "content": [{"type": "output_text", "text": "Checking the workspace."}],
+        },
+    })];
+    let mut chat_calls = Vec::new();
+    for (index, call) in calls.iter().enumerate() {
+        response_events.push(json!({
+            "type": "response.output_item.done",
+            "item": {
+                "type": "function_call",
+                "call_id": call["id"],
+                "name": call["function"]["name"],
+                "arguments": call["function"]["arguments"],
+            },
+        }));
+        let mut chat_call = call.as_object().unwrap().clone();
+        chat_call.insert("index".to_owned(), json!(index));
+        chat_calls.push(chat_call);
+    }
+    response_events.push(json!({
+        "type": "response.completed",
+        "response": {"status": "completed"},
+    }));
+    let chat_events = vec![json!({
+        "choices": [{
+            "index": 0,
+            "delta": {"content": "Checking the workspace.", "tool_calls": chat_calls},
+            "finish_reason": "tool_calls",
+        }],
+    })];
+    for (api, events) in [
+        ("chat-completions", chat_events),
+        ("codex-responses", response_events),
+    ] {
+        let mut bytes = Vec::new();
+        for event in events {
+            bytes.extend_from_slice(format!("data: {event}\n\n").as_bytes());
+        }
+        bytes.extend_from_slice(b"data: [DONE]\n\n");
+        let (url, server) = fake_server(vec![ResponseChunk {
+            delay: Duration::ZERO,
+            bytes,
+        }])
+        .await;
+        let mut gateway = HttpModelGateway::new(config(api, url, generous_timeouts())).unwrap();
+        let output = gateway
+            .generate(
+                &input(),
+                &request(api),
+                &mut RecordingObserver::default(),
+                &AtomicAbort::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(output.message["tool_calls"], json!(calls), "{api}");
+        assert_eq!(output.message["content"], "Checking the workspace.");
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn http_gateway_reports_first_output_idle_and_total_timeouts() {
     let cases = [
         (

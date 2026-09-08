@@ -218,6 +218,49 @@ fn responses_streams_match_python_vectors() {
 }
 
 #[test]
+fn responses_empty_final_answer_does_not_fall_back_to_commentary() {
+    let frames = vec![
+        serde_json::json!({
+            "type": "response.output_text.delta",
+            "delta": "The work may be done.",
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "response.output_item.done",
+            "item": {
+                "type": "message",
+                "phase": "commentary",
+                "content": [{"type": "output_text", "text": "The work may be done."}],
+            },
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "response.output_item.done",
+            "item": {
+                "type": "message",
+                "phase": "final_answer",
+                "content": [{"type": "output_text", "text": ""}],
+            },
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "response.completed",
+            "response": {"status": "completed"},
+        })
+        .to_string(),
+        "[DONE]".to_owned(),
+    ];
+
+    let decoded = decode_responses_stream(&frames).unwrap();
+
+    assert_eq!(decoded.response["choices"][0]["message"]["content"], "");
+    assert_eq!(
+        decoded.response["choices"][0]["message"]["_responses_items"][0]["phase"],
+        "commentary",
+    );
+}
+
+#[test]
 fn responses_failures_match_python_vectors() {
     let vectors = vectors();
     for case in vectors["responses"]["failures"].as_array().unwrap() {

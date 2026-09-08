@@ -4,7 +4,12 @@
 //! agent did on the way is narrated on stderr through the plain renderer so
 //! scripts can capture the answer without losing the trace.
 
-use std::io::{self, IsTerminal, Write as _};
+use std::io::{self, IsTerminal, Write};
+use std::os::fd::AsFd;
+use std::sync::atomic::Ordering;
+
+use nix::poll::{PollFd, PollFlags, poll};
+use nix::sys::stat::{SFlag, fstat};
 
 use serde_json::{Value, json};
 
@@ -20,6 +25,8 @@ use super::CliError;
 
 pub(super) enum CliOutput {
     Human(HumanTurnPresenter<io::Stdout>),
+    Shell(ShellOutput<io::Stderr, io::Stdout>),
+    Job(ShellOutput<JobOutput<io::Stderr>, JobOutput<io::Stdout>>),
     Raw {
         trace: ReplRenderer<io::Stderr>,
         assistant: String,
@@ -45,9 +52,49 @@ impl CliOutput {
         }
     }
 
+    pub(super) fn shell(turn: u64, json: bool) -> Self {
+        if json {
+            return Self::Json;
+        }
+        let stdout = io::stdout();
+        let stderr = io::stderr();
+        let stdout_terminal = stdout.is_terminal();
+        let stderr_terminal = stderr.is_terminal();
+        let style = OutputStyle::detect(&stderr);
+        Self::Shell(ShellOutput::new(
+            stderr,
+            stdout,
+            turn,
+            style,
+            stdout_terminal,
+            stderr_terminal,
+        ))
+    }
+
+    pub(super) fn job(turn: u64, json: bool) -> Self {
+        if json {
+            return Self::Json;
+        }
+        let stdout = io::stdout();
+        let stderr = io::stderr();
+        let stdout_terminal = stdout.is_terminal();
+        let stderr_terminal = stderr.is_terminal();
+        let style = OutputStyle::detect(&stderr);
+        Self::Job(ShellOutput::new(
+            JobOutput(stderr, "ANSI_CAPTURE_STDERR"),
+            JobOutput(stdout, "ANSI_CAPTURE_STDOUT"),
+            turn,
+            style,
+            stdout_terminal,
+            stderr_terminal,
+        ))
+    }
+
     pub(super) fn is_human(&self) -> bool {
         match self {
             Self::Human(_renderer) => true,
+            Self::Shell(_output) => false,
+            Self::Job(_output) => false,
             Self::Raw {
                 trace: _trace,
                 assistant: _assistant,
@@ -59,6 +106,8 @@ impl CliOutput {
     pub(super) fn begin_submission(&mut self, turn: u64, mode: PresentationMode) -> io::Result<()> {
         match self {
             Self::Human(presenter) => presenter.begin_submission(turn, mode),
+            Self::Shell(output) => output.begin_submission(turn),
+            Self::Job(output) => output.begin_submission(turn),
             Self::Raw {
                 trace,
                 assistant: _assistant,
@@ -70,6 +119,12 @@ impl CliOutput {
     pub(super) fn render(&mut self, output: &InterpreterEvent) -> io::Result<()> {
         match self {
             Self::Human(presenter) => presenter.render(output),
+            Self::Shell(presenter) => {
+                require_open_output(&io::stdout())?;
+                require_open_output(&io::stderr())?;
+                presenter.render(output)
+            }
+            Self::Job(presenter) => presenter.render(output),
             Self::Raw { trace, assistant } => render_raw(trace, assistant, output),
             Self::Json => {
                 let output = serde_json::to_string(&json!({
@@ -87,6 +142,8 @@ impl CliOutput {
     pub(super) fn finish(&mut self) -> io::Result<()> {
         match self {
             Self::Human(presenter) => presenter.flush(),
+            Self::Shell(output) => output.flush(),
+            Self::Job(output) => output.flush(),
             Self::Raw { trace, assistant } => {
                 trace.flush()?;
                 let mut stdout = io::stdout().lock();
@@ -104,6 +161,8 @@ impl CliOutput {
     pub(super) fn finish_turn(&mut self, completion: TurnOutcome) -> io::Result<()> {
         match self {
             Self::Human(presenter) => presenter.finish_turn(completion),
+            Self::Shell(output) => output.finish_turn(completion),
+            Self::Job(output) => output.finish_turn(completion),
             Self::Raw {
                 trace,
                 assistant: _assistant,
@@ -111,6 +170,177 @@ impl CliOutput {
             Self::Json => io::stdout().flush(),
         }
     }
+}
+
+const MAX_ASSISTANT_BYTES: usize = 1024 * 1024;
+
+pub(super) struct JobOutput<W>(W, &'static str);
+
+impl<W: Write + IsTerminal + AsFd> Write for JobOutput<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if super::entry::background_process() {
+            if self.0.is_terminal() {
+                return Ok(bytes.len());
+            }
+            if let Ok(path) = std::env::var(self.1)
+                && let Ok(capture) = std::fs::File::open(path)
+                && let (Ok(capture), Ok(output)) = (fstat(&capture), fstat(&self.0))
+                && capture.st_dev == output.st_dev
+                && capture.st_ino == output.st_ino
+            {
+                return Ok(bytes.len());
+            }
+        }
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// Keeps generated artifacts composable while the shell displays agent activity.
+pub(super) struct ShellOutput<T, W> {
+    trace: HumanTurnPresenter<T>,
+    writer: W,
+    assistant: String,
+    terminal_answer: bool,
+}
+
+impl<T: Write, W: Write> ShellOutput<T, W> {
+    fn new(
+        trace: T,
+        writer: W,
+        turn: u64,
+        style: OutputStyle,
+        stdout_terminal: bool,
+        stderr_terminal: bool,
+    ) -> Self {
+        Self {
+            trace: HumanTurnPresenter::new(trace, turn, style)
+                .with_detail_hint(DetailHint::Omitted)
+                .with_durable_plain_activity(),
+            writer,
+            assistant: String::new(),
+            terminal_answer: stdout_terminal && stderr_terminal,
+        }
+    }
+
+    fn begin_submission(&mut self, turn: u64) -> io::Result<()> {
+        self.assistant.clear();
+        self.trace
+            .begin_submission(turn, PresentationMode::CompactAgentTurn)
+    }
+
+    fn render(&mut self, event: &InterpreterEvent) -> io::Result<()> {
+        match event {
+            InterpreterEvent::AssistantText(text) => {
+                self.assistant.clear();
+                self.append(text)
+            }
+            InterpreterEvent::AssistantDelta(text) => self.append(text),
+            InterpreterEvent::ShellCommand(_)
+            | InterpreterEvent::FileEdited(_)
+            | InterpreterEvent::ActionStarted(_)
+            | InterpreterEvent::Status(_)
+            | InterpreterEvent::Inspection(_) => {
+                self.assistant.clear();
+                self.trace.render(event)
+            }
+            InterpreterEvent::TurnStarted { turn: _, input: _ }
+            | InterpreterEvent::ActionFinished(_)
+            | InterpreterEvent::TurnFinished {
+                turn: _,
+                outcome: _,
+                steps: _,
+                elapsed_millis: _,
+            }
+            | InterpreterEvent::CommandResult(_)
+            | InterpreterEvent::Activity(_)
+            | InterpreterEvent::ActivityFinished(_)
+            | InterpreterEvent::Notice(_)
+            | InterpreterEvent::Error(_) => self.trace.render(event),
+        }
+    }
+
+    fn append(&mut self, text: &str) -> io::Result<()> {
+        if self.assistant.len().saturating_add(text.len()) > MAX_ASSISTANT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "assistant output exceeds the 1 MiB limit",
+            ));
+        }
+        self.assistant.push_str(text);
+        Ok(())
+    }
+
+    fn finish_turn(&mut self, completion: TurnOutcome) -> io::Result<()> {
+        self.trace.flush()?;
+        let needs_separator = match completion {
+            TurnOutcome::Succeeded => {
+                !self.terminal_answer
+                    && !self.assistant.is_empty()
+                    && !self.assistant.ends_with('\n')
+            }
+            TurnOutcome::Failed | TurnOutcome::Blocked | TurnOutcome::Cancelled => false,
+        };
+        match completion {
+            TurnOutcome::Succeeded => {
+                if self.terminal_answer {
+                    if !self.assistant.is_empty() {
+                        self.trace.render_shell_answer(&self.assistant)?;
+                    }
+                } else {
+                    self.writer.write_all(self.assistant.as_bytes())?;
+                }
+            }
+            TurnOutcome::Failed | TurnOutcome::Blocked | TurnOutcome::Cancelled => {}
+        }
+        self.assistant.clear();
+        self.writer.flush()?;
+        if needs_separator {
+            self.trace.blank_line()?;
+        }
+        self.trace.finish_turn(completion)?;
+        self.trace.blank_line()
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.trace.flush()?;
+        self.writer.flush()
+    }
+
+    #[cfg(test)]
+    fn into_inner(self) -> io::Result<(T, W)> {
+        Ok((self.trace.into_inner()?, self.writer))
+    }
+}
+
+fn require_open_output(stream: &impl AsFd) -> io::Result<()> {
+    let metadata = fstat(stream).map_err(|error| match error {
+        nix::errno::Errno::EBADF => {
+            io::Error::new(io::ErrorKind::BrokenPipe, "output stream closed")
+        }
+        error => io::Error::from_raw_os_error(error as i32),
+    })?;
+    let kind = SFlag::from_bits_truncate(metadata.st_mode & SFlag::S_IFMT.bits());
+    if kind != SFlag::S_IFIFO && kind != SFlag::S_IFSOCK {
+        return Ok(());
+    }
+    let mut descriptors = [PollFd::new(stream.as_fd(), PollFlags::POLLOUT)];
+    match poll(&mut descriptors, 0_u8) {
+        Ok(_ready) => {}
+        Err(nix::errno::Errno::EINTR) => return Ok(()),
+        Err(error) => return Err(io::Error::from_raw_os_error(error as i32)),
+    }
+    let flags = descriptors[0].revents().unwrap_or_else(PollFlags::empty);
+    if flags.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL) {
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "output stream closed",
+        ));
+    }
+    Ok(())
 }
 
 /// Keeps only the assistant text that follows the last tool activity.
@@ -156,6 +386,12 @@ fn render_raw(
     }
 }
 
+/// Keeps runtime completion distinct from whether a host accepted the request.
+pub(super) struct SubmissionOutcome {
+    pub(super) action: Result<InterpreterOutcome, InterpreterError>,
+    pub(super) completion: TurnOutcome,
+}
+
 /// Submits one request and renders everything it produces.
 ///
 /// The interpreter returns a failed turn's error rather than emitting it, so
@@ -168,9 +404,10 @@ pub(super) fn submit_interpreter_request(
     turn: Option<u64>,
     fallback_turn: u64,
     output: &mut CliOutput,
-) -> Result<Result<InterpreterOutcome, InterpreterError>, CliError> {
+) -> Result<SubmissionOutcome, CliError> {
     let mode = presentation_mode(&request);
     output.begin_submission(turn.unwrap_or(fallback_turn), mode)?;
+    let cancellation = backend.cancellation_flag();
     let mut render_error = None;
     let mut finished = None;
     let mut emit = |event| {
@@ -179,15 +416,17 @@ pub(super) fn submit_interpreter_request(
         }
         if let InterpreterEvent::TurnFinished {
             turn: _turn,
-            outcome: _outcome,
+            outcome,
             steps: _steps,
             elapsed_millis: _elapsed_millis,
         } = &event
         {
-            finished = Some(event);
+            let completion = *outcome;
+            finished = Some((event, completion));
             return;
         }
         if let Err(error) = output.render(&event) {
+            cancellation.store(true, Ordering::SeqCst);
             render_error = Some(error);
         }
     };
@@ -198,11 +437,15 @@ pub(super) fn submit_interpreter_request(
     if let Err(error) = &action {
         output.render(&InterpreterEvent::Error(error.to_string()))?;
     }
-    if let Some(finished) = finished {
-        output.render(&finished)?;
-    }
-    output.finish_turn(turn_outcome(&action))?;
-    Ok(action)
+    let completion = match finished {
+        Some((finished, completion)) => {
+            output.render(&finished)?;
+            completion
+        }
+        None => turn_outcome(&action),
+    };
+    output.finish_turn(completion)?;
+    Ok(SubmissionOutcome { action, completion })
 }
 
 fn presentation_mode(request: &InterpreterRequest) -> PresentationMode {
@@ -298,12 +541,378 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        PresentationMode, TurnOutcome, presentation_mode, runtime_output_value, turn_outcome,
+        MAX_ASSISTANT_BYTES, PresentationMode, ShellOutput, TurnOutcome, presentation_mode,
+        runtime_output_value, turn_outcome,
     };
     use crate::interpreter::{
         ActionSummary, InterpreterCommand, InterpreterError, InterpreterEvent, InterpreterOutcome,
         InterpreterRequest, ShellInput,
     };
+
+    #[test]
+    fn redirected_shell_streams_omit_intermediate_commentary() {
+        let mut output = ShellOutput::new(
+            Vec::new(),
+            Vec::new(),
+            1,
+            crate::ui::line::OutputStyle::Plain,
+            false,
+            false,
+        );
+        output.begin_submission(1).unwrap();
+        output
+            .render(&InterpreterEvent::AssistantDelta(String::from(
+                "I'll inspect it.",
+            )))
+            .unwrap();
+        output
+            .render(&InterpreterEvent::ShellCommand(String::from(
+                "cat summary.md",
+            )))
+            .unwrap();
+        output
+            .render(&InterpreterEvent::AssistantDelta(String::from(
+                "# Résumé\n\nRevised text.\n",
+            )))
+            .unwrap();
+        output.finish_turn(TurnOutcome::Succeeded).unwrap();
+        let (trace, artifact) = output.into_inner().unwrap();
+        let trace = String::from_utf8(trace).unwrap();
+        assert_eq!(artifact, b"# R\xc3\xa9sum\xc3\xa9\n\nRevised text.\n");
+        assert!(!trace.contains("I'll inspect it."), "{trace:?}");
+        assert!(trace.contains("$ cat summary.md"), "{trace:?}");
+        assert!(!trace.contains("Revised text."), "{trace:?}");
+        assert!(!trace.contains('\u{1b}'), "{trace:?}");
+        assert!(trace.ends_with("\n\n"), "{trace:?}");
+    }
+
+    #[test]
+    fn shell_activity_omits_intermediate_assistant_messages() {
+        let mut output = ShellOutput::new(
+            Vec::new(),
+            Vec::new(),
+            1,
+            crate::ui::line::OutputStyle::Ansi,
+            false,
+            false,
+        );
+        output.begin_submission(1).unwrap();
+        for event in [
+            InterpreterEvent::AssistantText(String::from("I'll inspect it.")),
+            InterpreterEvent::ShellCommand(String::from("cat summary.md")),
+            InterpreterEvent::Activity(crate::interpreter::InterpreterActivity {
+                kind: crate::interpreter::ActivityKind::Running,
+                elapsed_millis: 1_000,
+            }),
+            InterpreterEvent::AssistantDelta(String::from("I'll check ")),
+            InterpreterEvent::AssistantDelta(String::from("the length.")),
+            InterpreterEvent::ShellCommand(String::from("wc summary.md")),
+            InterpreterEvent::AssistantText(String::from("Final artifact")),
+        ] {
+            output.render(&event).unwrap();
+        }
+        output.finish_turn(TurnOutcome::Succeeded).unwrap();
+        let (trace, artifact) = output.into_inner().unwrap();
+        let trace = String::from_utf8(trace).unwrap();
+        assert_eq!(artifact, b"Final artifact");
+        assert!(!trace.contains("I'll inspect it."), "{trace:?}");
+        assert!(!trace.contains("I'll check"), "{trace:?}");
+        assert!(!trace.contains("the length."), "{trace:?}");
+        assert!(trace.contains("$ cat summary.md"), "{trace:?}");
+        assert!(trace.contains("$ wc summary.md"), "{trace:?}");
+        assert!(trace.contains("\r\x1b[2K"), "{trace:?}");
+        assert!(!trace.contains("Final artifact"), "{trace:?}");
+    }
+
+    #[test]
+    fn shell_streams_style_activity_but_not_artifacts() {
+        let mut output = ShellOutput::new(
+            Vec::new(),
+            Vec::new(),
+            1,
+            crate::ui::line::OutputStyle::Ansi,
+            false,
+            false,
+        );
+        output.begin_submission(1).unwrap();
+        output
+            .render(&InterpreterEvent::Activity(
+                crate::interpreter::InterpreterActivity {
+                    kind: crate::interpreter::ActivityKind::Thinking { attempt: 1 },
+                    elapsed_millis: 0,
+                },
+            ))
+            .unwrap();
+        output
+            .render(&InterpreterEvent::AssistantText(String::from(
+                "Checking the file.",
+            )))
+            .unwrap();
+        output
+            .render(&InterpreterEvent::ShellCommand(String::from("cat file")))
+            .unwrap();
+        output
+            .render(&InterpreterEvent::AssistantText(String::from("answer")))
+            .unwrap();
+        output.finish_turn(TurnOutcome::Succeeded).unwrap();
+        let (trace, artifact) = output.into_inner().unwrap();
+        let trace = String::from_utf8(trace).unwrap();
+        assert!(trace.contains("thinking"), "{trace:?}");
+        assert!(trace.contains('\u{1b}'), "{trace:?}");
+        assert!(!trace.contains("Checking the file."), "{trace:?}");
+        assert!(trace.contains("$ cat file"), "{trace:?}");
+        assert!(trace.ends_with("\n\n"), "{trace:?}");
+        assert!(!trace.contains("for details"), "{trace:?}");
+        assert_eq!(artifact, b"answer");
+    }
+
+    #[test]
+    fn shell_artifacts_keep_exact_bytes_without_completion_bookkeeping() {
+        for artifact in ["no-newline", "", "line one\nline two\n"] {
+            let mut output = ShellOutput::new(
+                Vec::new(),
+                Vec::new(),
+                1,
+                crate::ui::line::OutputStyle::Plain,
+                false,
+                false,
+            );
+            output.begin_submission(1).unwrap();
+            output
+                .render(&InterpreterEvent::AssistantText(artifact.to_owned()))
+                .unwrap();
+            output.finish_turn(TurnOutcome::Succeeded).unwrap();
+            let (trace, answer) = output.into_inner().unwrap();
+            assert_eq!(answer, artifact.as_bytes());
+            let trace = String::from_utf8(trace).unwrap();
+            assert!(!trace.contains("completed:"));
+            assert!(!trace.contains("Artifacts:"));
+            assert!(!trace.contains("Verification"));
+            assert!(trace.ends_with("\n\n"));
+        }
+    }
+
+    #[test]
+    fn final_shell_answer_uses_indented_stderr_only_when_both_streams_are_terminals() {
+        for (stdout_terminal, stderr_terminal, stderr_style) in [
+            (true, true, crate::ui::line::OutputStyle::Ansi),
+            (true, true, crate::ui::line::OutputStyle::Plain),
+            (true, false, crate::ui::line::OutputStyle::Plain),
+            (false, true, crate::ui::line::OutputStyle::Ansi),
+            (false, false, crate::ui::line::OutputStyle::Plain),
+        ] {
+            let mut output = ShellOutput::new(
+                Vec::new(),
+                Vec::new(),
+                1,
+                stderr_style,
+                stdout_terminal,
+                stderr_terminal,
+            );
+            output.begin_submission(1).unwrap();
+            let answer = "First line\n\nDeuxième line";
+            output
+                .render(&InterpreterEvent::AssistantText(String::from(
+                    "I'll inspect it.",
+                )))
+                .unwrap();
+            output
+                .render(&InterpreterEvent::ShellCommand(String::from("cat file")))
+                .unwrap();
+            output
+                .render(&InterpreterEvent::AssistantText(answer.to_owned()))
+                .unwrap();
+            output.finish_turn(TurnOutcome::Succeeded).unwrap();
+            let (trace, artifact) = output.into_inner().unwrap();
+            let trace = String::from_utf8(trace).unwrap();
+            assert!(!trace.contains("I'll inspect it."), "{trace:?}");
+            if stdout_terminal && stderr_terminal {
+                assert!(artifact.is_empty());
+                assert!(
+                    trace.contains("    First line\n    \n    Deuxième line\n"),
+                    "{trace:?}"
+                );
+                assert_eq!(trace.matches("First line").count(), 1);
+            } else {
+                assert_eq!(artifact, answer.as_bytes());
+                assert!(!trace.contains("First line"), "{trace:?}");
+            }
+            assert!(!trace.contains("completed:"));
+            assert!(!trace.contains("Verification"));
+            assert!(trace.ends_with("\n\n"));
+        }
+    }
+
+    #[test]
+    fn failed_shell_turn_drops_unfinished_answer_and_keeps_the_error() {
+        let mut output = ShellOutput::new(
+            Vec::new(),
+            Vec::new(),
+            1,
+            crate::ui::line::OutputStyle::Plain,
+            false,
+            false,
+        );
+        output.begin_submission(1).unwrap();
+        output
+            .render(&InterpreterEvent::AssistantDelta(String::from(
+                "unfinished",
+            )))
+            .unwrap();
+        output
+            .render(&InterpreterEvent::Error(String::from(
+                "provider disconnected",
+            )))
+            .unwrap();
+        output.finish_turn(TurnOutcome::Failed).unwrap();
+        let (trace, artifact) = output.into_inner().unwrap();
+        let trace = String::from_utf8(trace).unwrap();
+        assert!(!trace.contains("unfinished"));
+        assert!(trace.contains("provider disconnected"));
+        assert!(artifact.is_empty());
+    }
+
+    #[test]
+    fn blocked_shell_turn_reports_the_reason_without_an_artifact_or_failed_status() {
+        let mut output = ShellOutput::new(
+            Vec::new(),
+            Vec::new(),
+            1,
+            crate::ui::line::OutputStyle::Plain,
+            false,
+            false,
+        );
+        output.begin_submission(1).unwrap();
+        output
+            .render(&InterpreterEvent::Notice(String::from(
+                "An external decision is needed.",
+            )))
+            .unwrap();
+        output.finish_turn(TurnOutcome::Blocked).unwrap();
+        let (trace, artifact) = output.into_inner().unwrap();
+        let trace = String::from_utf8(trace).unwrap();
+        assert!(trace.contains("An external decision is needed."));
+        assert!(!trace.contains("Verification"));
+        assert!(trace.contains("○ blocked after "));
+        assert!(!trace.contains('✗'));
+        assert!(trace.ends_with("\n\n"));
+        assert!(artifact.is_empty());
+    }
+
+    #[test]
+    fn null_device_and_regular_file_are_valid_output_streams() {
+        let null = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        super::require_open_output(&null).unwrap();
+        let file = tempfile::tempfile().unwrap();
+        super::require_open_output(&file).unwrap();
+    }
+
+    #[test]
+    fn disconnected_output_is_detected_before_writing_an_answer() {
+        let (consumer, output) = nix::unistd::pipe().unwrap();
+        super::require_open_output(&output).unwrap();
+        drop(consumer);
+        assert_eq!(
+            super::require_open_output(&output).unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn shell_streams_reject_oversized_artifacts_without_truncating() {
+        let mut output = ShellOutput::new(
+            Vec::new(),
+            Vec::new(),
+            1,
+            crate::ui::line::OutputStyle::Plain,
+            false,
+            false,
+        );
+        output.begin_submission(1).unwrap();
+        let error = output
+            .render(&InterpreterEvent::AssistantDelta(
+                "x".repeat(MAX_ASSISTANT_BYTES + 1),
+            ))
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        let (_trace, artifact) = output.into_inner().unwrap();
+        assert!(artifact.is_empty());
+    }
+
+    struct CompletedHost {
+        completion: TurnOutcome,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::interpreter::SessionHost for CompletedHost {
+        fn submit(
+            &mut self,
+            _request: InterpreterRequest,
+            emit: &mut dyn FnMut(InterpreterEvent),
+        ) -> Result<InterpreterOutcome, InterpreterError> {
+            emit(InterpreterEvent::TurnFinished {
+                turn: 1,
+                outcome: self.completion,
+                steps: 1,
+                elapsed_millis: 1,
+            });
+            Ok(InterpreterOutcome::Continue)
+        }
+        fn cancel(&mut self) {
+            self.cancelled
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn cancellation_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+            std::sync::Arc::clone(&self.cancelled)
+        }
+        fn skill_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn next_turn(&self) -> u64 {
+            2
+        }
+        fn session_name(&self) -> &str {
+            "test-session"
+        }
+        fn session_display_name(&self) -> &str {
+            "test-session"
+        }
+    }
+
+    #[test]
+    fn reported_turn_outcome_overrides_successful_host_submission() {
+        for completion in [
+            TurnOutcome::Failed,
+            TurnOutcome::Blocked,
+            TurnOutcome::Cancelled,
+        ] {
+            let mut host = CompletedHost {
+                completion,
+                cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            };
+            let mut output = super::CliOutput::Raw {
+                trace: crate::ui::line::ReplRenderer::new(
+                    std::io::stderr(),
+                    1,
+                    crate::ui::line::OutputStyle::Plain,
+                ),
+                assistant: String::new(),
+            };
+            let result = super::submit_interpreter_request(
+                &mut host,
+                InterpreterRequest::Text(String::from("request")),
+                Some(1),
+                1,
+                &mut output,
+            )
+            .unwrap();
+            assert!(result.action.is_ok());
+            assert_eq!(result.completion, completion);
+        }
+    }
 
     #[test]
     fn turn_and_action_boundaries_have_stable_json_kinds() {

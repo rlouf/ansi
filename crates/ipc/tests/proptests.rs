@@ -8,6 +8,58 @@ use ansi_ipc::{
 use proptest::prelude::*;
 use serde_json::{json, Map, Value};
 
+#[test]
+fn runtime_advertised_client_methods_preserve_role_and_reserved_method_boundaries() {
+    for (role, advertised, allowed) in [
+        (Role::Client, true, true),
+        (Role::Client, false, false),
+        (Role::Provider, true, false),
+    ] {
+        let parameters = InitializeParams {
+            protocol_versions: vec![0],
+            peer: PeerIdentity::new("client", "0"),
+            roles: vec![role],
+            event_types: None,
+            methods: match role {
+                Role::Provider => Some(vec![MethodDecl::new("provider.call")]),
+                Role::Client | Role::Source => None,
+            },
+            heartbeat_seconds: None,
+            max_in_flight: None,
+        };
+        let mut config = RuntimeConfig::new(PeerIdentity::new("runtime", "0"));
+        if advertised {
+            config.config.insert(
+                "client_methods".to_owned(),
+                json!(["example.inspect", "shutdown", "session.delete"]),
+            );
+        }
+        let mut peer = Session::peer(parameters, ShutdownDirection::Disabled);
+        let mut runtime = Session::runtime(config, ShutdownDirection::Disabled);
+        establish(&mut peer, &mut runtime);
+        let outgoing =
+            peer.send_request(RequestId::from("extension"), "example.inspect", Map::new());
+        assert_eq!(outgoing.is_ok(), allowed);
+        let incoming = runtime.receive(Message::Request(Request::new(
+            RequestId::from("extension"),
+            "example.inspect",
+            Map::new(),
+        )));
+        if allowed {
+            let Action::HandleRequest(_request) = only_action(incoming) else {
+                panic!("the advertised client method reaches the application");
+            };
+        } else {
+            assert_eq!(response_error(&incoming).code, ansi_ipc::METHOD_NOT_FOUND);
+        }
+        for method in ["example.unknown", "shutdown", "session.delete"] {
+            assert!(peer
+                .send_request(RequestId::from(method), method, Map::new())
+                .is_err());
+        }
+    }
+}
+
 fn identifier() -> impl Strategy<Value = String> {
     "[a-z][a-z0-9.-]{0,19}".prop_map(|text| text)
 }
@@ -48,6 +100,47 @@ fn response_error(actions: &[Action]) -> &ErrorObject {
         panic!("the first action must send an error response");
     };
     &response.error
+}
+
+#[test]
+fn session_requests_accept_opaque_context_objects_and_reject_other_types() {
+    for method in ["session.start", "session.send"] {
+        for context in [
+            json!({"vendor": {"mode": "shell"}}),
+            json!(null),
+            json!("shell"),
+            json!([]),
+        ] {
+            let params = InitializeParams {
+                protocol_versions: vec![0],
+                peer: PeerIdentity::new("client", "0"),
+                roles: vec![Role::Client],
+                event_types: None,
+                methods: None,
+                heartbeat_seconds: Some(10.0),
+                max_in_flight: Some(64),
+            };
+            let mut peer = Session::peer(params, ShutdownDirection::RemoteSupervisesLocal);
+            let mut runtime = Session::runtime(
+                RuntimeConfig::new(PeerIdentity::new("runtime", "0")),
+                ShutdownDirection::LocalSupervisesRemote,
+            );
+            establish(&mut peer, &mut runtime);
+            let actions = runtime.receive(Message::Request(Request::new(
+                RequestId::from(2_i64),
+                method,
+                json!({"message": "hello", "session_id": "session-1", "context": context})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )));
+            if context.is_object() {
+                assert!(matches!(only_action(actions), Action::HandleRequest(_)));
+            } else {
+                assert_eq!(response_error(&actions).code, -32602);
+            }
+        }
+    }
 }
 
 fn stable_error_code(error: &ErrorObject) -> Option<&str> {

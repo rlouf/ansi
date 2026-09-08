@@ -519,6 +519,7 @@ impl<'a> AgentRunner<'a> {
                     params: canonical_params.clone(),
                     base_directory: invocation.base_directory.clone(),
                     effect_key: effect_key.clone(),
+                    event_id: Some(call_event_id.to_owned()),
                 };
                 let active_abort = RunAbort {
                     external: self.abort,
@@ -928,6 +929,9 @@ impl CapabilitySet {
                 },
                 declaration.model_description.as_str(),
             )?;
+        }
+        if invocation.runtime_controls == crate::RuntimeControls::Disabled {
+            return Ok(set);
         }
         if !invocation.publishable_events.is_empty() && invocation.source_queue_item_id.is_some() {
             set.add_internal(

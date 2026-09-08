@@ -179,8 +179,13 @@ pub(super) fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8,
             Ok(0)
         }
         SessionsCommand::Show(show) => {
-            let sessions = workspace_sessions(&projection, &revisions, &workspace)?;
-            let session = resolve_session(&sessions, &show.session)?;
+            let exact = projection.first_turns().map_err(session_backend_error)?;
+            let session = if exact.contains_key(&show.session) {
+                show.session.clone()
+            } else {
+                let sessions = workspace_sessions(&projection, &revisions, &workspace)?;
+                resolve_session(&sessions, &show.session)?
+            };
             let inspection = show_inspection(&projection, &session, &show)?;
             if show.json {
                 let view = json!({"session": session, "view": inspection});
@@ -495,6 +500,9 @@ fn open_dispatch(database: &Path) -> Result<Dispatch, CliError> {
 pub(super) fn database_path(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> {
     if let Some(path) = explicit {
         return Ok(path);
+    }
+    if let Some(path) = std::env::var_os("ANSI_SESSION_STORE") {
+        return Ok(PathBuf::from(path));
     }
     let Some(home) = std::env::var_os("HOME") else {
         return Err(usage_error(

@@ -12,7 +12,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 
 use serde_json::{json, Map, Value};
 
-use crate::{AbortSignal, ExecutionError};
+use crate::{AbortSignal, ExecutionError, ShellContext};
 
 use super::{
     content_hash, error_result, integer_param, object, resolve_path, short_tag, string_param,
@@ -97,6 +97,7 @@ pub trait CommandRunner {
     /// let output = runner.run_shell(
     ///     "printf ok",
     ///     Path::new("."),
+    ///     &ansi_executor::ShellContext::default(),
     ///     Duration::from_secs(1),
     ///     &Active,
     /// )?;
@@ -112,6 +113,7 @@ pub trait CommandRunner {
         &mut self,
         command: &str,
         base_directory: &Path,
+        context: &ShellContext,
         timeout: Duration,
         abort: &dyn AbortSignal,
     ) -> io::Result<CommandOutput>;
@@ -127,6 +129,25 @@ pub trait CommandRunner {
 /// ```
 pub struct SystemCommandRunner;
 
+impl SystemCommandRunner {
+    /// Reports successful spawn so history does not mistake a failed launch for execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] when execution or recording its start fails.
+    pub fn run_shell_observed(
+        &mut self,
+        source: &str,
+        base_directory: &Path,
+        context: &ShellContext,
+        timeout: Duration,
+        abort: &dyn AbortSignal,
+        started: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<CommandOutput> {
+        run_shell_command(source, base_directory, context, timeout, abort, started)
+    }
+}
+
 impl CommandRunner for SystemCommandRunner {
     fn run(
         &mut self,
@@ -137,44 +158,66 @@ impl CommandRunner for SystemCommandRunner {
     ) -> io::Result<CommandOutput> {
         let mut command = Command::new(program);
         command.args(arguments).current_dir(base_directory);
-        run_command(command, None, abort)
+        run_command(command, None, abort, &mut || Ok(()))
     }
 
     fn run_shell(
         &mut self,
         command: &str,
         base_directory: &Path,
+        context: &ShellContext,
         timeout: Duration,
         abort: &dyn AbortSignal,
     ) -> io::Result<CommandOutput> {
-        run_shell_command(command, base_directory, timeout, abort)
+        run_shell_command(
+            command,
+            base_directory,
+            context,
+            timeout,
+            abort,
+            &mut || Ok(()),
+        )
     }
 }
 
 fn run_shell_command(
     source: &str,
     base_directory: &Path,
+    context: &ShellContext,
     timeout: Duration,
     abort: &dyn AbortSignal,
+    started: &mut dyn FnMut() -> io::Result<()>,
 ) -> io::Result<CommandOutput> {
     let mut command = Command::new("/bin/sh");
     command.arg("-c").arg(source).current_dir(base_directory);
-    run_command(command, Some(timeout), abort)
+    for (key, value) in &context.environment {
+        command.env(key, value);
+    }
+    run_command(command, Some(timeout), abort, started)
 }
 
 fn run_command(
     mut command: Command,
     timeout: Option<Duration>,
     abort: &dyn AbortSignal,
+    on_started: &mut dyn FnMut() -> io::Result<()>,
 ) -> io::Result<CommandOutput> {
     if let Some(reason) = abort.reason() {
         return Err(interrupted(reason));
     }
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     command.process_group(0);
     let started = Instant::now();
     let mut child = command.spawn()?;
+    if let Err(error) = on_started() {
+        let _killed = kill_process_group(&mut child);
+        let _waited = child.wait();
+        return Err(error);
+    }
     let stdout = child
         .stdout
         .take()
@@ -348,13 +391,13 @@ pub(crate) fn grep<C: CommandRunner>(
             match grep_fallback(&pattern, &path, limit, abort) {
                 Ok(result) => result,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    return Err(ExecutionError::new(error.to_string()))
+                    return Err(ExecutionError::new(error.to_string()));
                 }
                 Err(error) => SearchResult::failure(error.to_string(), -1),
             }
         }
         Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-            return Err(ExecutionError::new(error.to_string()))
+            return Err(ExecutionError::new(error.to_string()));
         }
         Err(error) => SearchResult::failure(error.to_string(), -1),
     };
@@ -393,10 +436,10 @@ pub(crate) fn ast_grep<C: CommandRunner>(
             return Ok(error_result(
                 "ast-grep-missing",
                 "ast-grep executable 'sg' was not found",
-            ))
+            ));
         }
         Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-            return Err(ExecutionError::new(error.to_string()))
+            return Err(ExecutionError::new(error.to_string()));
         }
         Err(error) => return Ok(error_result("ast-grep-failed", error.to_string())),
     };

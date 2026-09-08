@@ -1,5 +1,6 @@
 //! Defines the process and paging capabilities a user interface lends the interpreter.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -71,6 +72,7 @@ pub trait InterpreterHost {
         &mut self,
         invocation: &UserShellInvocation,
         workspace_root: &Path,
+        environment: &BTreeMap<String, String>,
     ) -> Result<HostProcessStatus, HostError>;
 
     /// Reports whether the host wants to show the diff using an attached process.
@@ -127,6 +129,7 @@ impl InterpreterHost for DetachedHost {
         &mut self,
         _invocation: &UserShellInvocation,
         _workspace_root: &Path,
+        _environment: &BTreeMap<String, String>,
     ) -> Result<HostProcessStatus, HostError> {
         Err(HostError::new(
             "`!` requires an interactive terminal; use `!!command` to capture output",

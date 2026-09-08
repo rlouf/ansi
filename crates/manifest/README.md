@@ -6,7 +6,7 @@ deterministic for every runtime host.
 
 ## Contents
 
-- Agent, model, executor, retry, and schedule declarations.
+- Agent, model, executor, retry, schedule, and plugin-grant declarations.
 - Ingress and egress connector bindings.
 - Draft 2020-12 event schemas and returned-event schema derivation.
 - Jinja-compatible prompt validation and rendering against `event`.

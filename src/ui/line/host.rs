@@ -4,6 +4,7 @@
 //! probes interactivity once at construction and refuses those attachments
 //! when either standard stream is redirected.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::io::{self, IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
@@ -58,11 +59,13 @@ impl InterpreterHost for TerminalHost {
         &mut self,
         invocation: &UserShellInvocation,
         workspace_root: &Path,
+        environment: &BTreeMap<String, String>,
     ) -> Result<HostProcessStatus, HostError> {
         self.require_interactive(
             "`!` requires an interactive terminal; use `!!command` to capture output",
         )?;
         let mut process = Command::new(configured_shell());
+        process.envs(environment);
         let muted = match invocation {
             UserShellInvocation::Interactive => false,
             UserShellInvocation::Command(command) => {

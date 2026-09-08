@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use super::{bounded_output, error_result, object, string_param, CommandOutput, CommandRunner};
-use crate::{AbortSignal, ExecutionError};
+use crate::{AbortSignal, ExecutionError, ShellContext};
 
 const DEFAULT_TIMEOUT_SECONDS: f64 = 120.0;
 const MAX_TIMEOUT_SECONDS: f64 = 600.0;
@@ -15,28 +15,29 @@ const MAX_OUTPUT_CHARS: usize = 12_000;
 pub(crate) fn bash<C: CommandRunner>(
     params: &Map<String, Value>,
     base_directory: &Path,
+    context: &ShellContext,
     commands: &mut C,
     abort: &dyn AbortSignal,
 ) -> Result<Map<String, Value>, ExecutionError> {
     let command = string_param(params, "command");
-    let command = command.trim();
-    if command.is_empty() {
+    if command.trim().is_empty() {
         return Ok(error_result("missing-command", "missing command"));
     }
     let timeout = timeout_seconds(params.get("timeout"));
     let output = match commands.run_shell(
-        command,
+        &command,
         base_directory,
+        context,
         Duration::from_secs_f64(timeout),
         abort,
     ) {
         Ok(output) => output,
         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-            return Err(ExecutionError::new(error.to_string()))
+            return Err(ExecutionError::new(error.to_string()));
         }
         Err(error) => return Ok(error_result("bash-failed", error.to_string())),
     };
-    Ok(render_output(command, timeout, output))
+    Ok(render_output(&command, timeout, output))
 }
 
 fn timeout_seconds(value: Option<&Value>) -> f64 {

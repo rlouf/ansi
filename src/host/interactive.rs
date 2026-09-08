@@ -13,16 +13,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::host::plugins::{BrokerConfig, McpBackend, NoTokens, PluginBroker, PluginJournal};
 use ansi_agent::{Observation, PromptEnvironment, PromptInput, ToolProfile, build_prompt};
-use ansi_dispatch::{Attempt, AttemptStatus, QueueItem, QueueItemId, QueueItemStatus, SessionId};
-use ansi_journal::{DraftEvent, Event};
+use ansi_dispatch::{
+    Attempt, AttemptStatus, Dispatch, DispatchError, QueueItem, QueueItemId, QueueItemStatus,
+    SessionId,
+};
+use ansi_journal::{AppendOutcome, DraftEvent, Event};
 use ansi_manifest::{AgentSpec, parse_agent, parse_skill};
-use ansi_substrate::{Domain, derive};
+use ansi_substrate::{Domain, Object, derive};
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -49,7 +54,267 @@ const DEFAULT_INSTRUCTIONS: &str = "You are an expert coding assistant working i
 const PROGRESS_POLL: Duration = Duration::from_millis(50);
 const ATTEMPT_STARTED_EVENT: &str = "runtime.attempt.started";
 const CAPTURE_LIMIT: usize = 12_000;
+const SHELL_OBSERVATION_LIMIT: usize = 32_768;
 static SESSION_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// Pins execution and presentation policy to one submitted turn.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum InvocationContext {
+    /// Uses the agent's declared tools and ordinary transcript presentation.
+    Standalone {
+        /// Preserves the resolved agent directory when the turn is queued.
+        cwd: PathBuf,
+    },
+    /// Uses Bash-only actions and a final answer suitable for shell pipelines.
+    Shell {
+        /// Preserves the invoking shell's directory independently of the project.
+        cwd: PathBuf,
+        /// Keeps strict pipeline filters from waiting for a human decision.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        strict_filter: bool,
+    },
+    /// Runs an isolated child while retaining its explicit supervision lineage.
+    Job {
+        /// Keeps execution rooted in the child's snapshot.
+        cwd: PathBuf,
+        /// Makes admission facts atomic with the executable session message.
+        job: Box<super::runtime_services::JobContext>,
+    },
+}
+
+impl InvocationContext {
+    pub(crate) fn cwd(&self) -> &Path {
+        match self {
+            Self::Standalone { cwd } | Self::Shell { cwd, .. } | Self::Job { cwd, .. } => cwd,
+        }
+    }
+
+    pub(crate) fn is_shell(&self) -> bool {
+        match self {
+            Self::Shell { .. } | Self::Job { .. } => true,
+            Self::Standalone { .. } => false,
+        }
+    }
+
+    pub(crate) fn strict_filter(&self) -> bool {
+        match self {
+            Self::Shell { strict_filter, .. } => *strict_filter,
+            Self::Job { job, .. } => job.strict_filter,
+            Self::Standalone { .. } => false,
+        }
+    }
+
+    pub(crate) fn from_value(value: Option<&Value>) -> Result<Option<Self>, String> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let context: Self = serde_json::from_value(value.clone())
+            .map_err(|error| format!("invalid invocation context: {error}"))?;
+        if !context.cwd().is_absolute() {
+            return Err("invocation cwd must be absolute".to_owned());
+        }
+        Ok(Some(context))
+    }
+}
+
+/// Keeps executable history separate from proposals and unavailable outcomes.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ShellCommandRecord {
+    /// Orders the latest retained state for incremental history import.
+    #[serde(default)]
+    pub cursor: u64,
+    /// Addresses the immutable lifecycle state independently of prompt retention.
+    #[serde(default)]
+    pub object_id: Option<String>,
+    /// Identifies one execution across lifecycle updates.
+    pub id: String,
+    /// Attributes the command to the human or agent.
+    pub actor: String,
+    /// Identifies the owning conversation.
+    pub session: String,
+    /// Preserves the agent execution's owning run when one exists.
+    #[serde(default)]
+    pub run_id: Option<String>,
+    /// Links agent execution to the actual tool call, never a synthetic human call.
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    /// Addresses captured output without embedding it in every history observation.
+    #[serde(default)]
+    pub output_object_id: Option<String>,
+    /// Preserves the source actually submitted for execution.
+    pub command: String,
+    /// Preserves the execution directory independently of the project root.
+    pub cwd: PathBuf,
+    /// Records the request time until spawning, then the actual start time.
+    pub started_ms: i64,
+    /// Records completion when an outcome is available.
+    pub completed_ms: Option<i64>,
+    /// Preserves the shell status independently of the agent turn outcome.
+    pub exit_code: Option<i32>,
+    /// Distinguishes pending, running, completed, and interrupted execution.
+    pub outcome: String,
+    /// Prevents proposals and spawn failures from entering executable recall.
+    pub executed: bool,
+}
+
+/// Makes a shell binding resumable before its first model turn.
+#[must_use]
+pub fn shell_binding_event(session: &str, workspace: &Path, now: i64) -> Event {
+    let workspace = fs::canonicalize(workspace).unwrap_or_else(|_error| workspace.to_path_buf());
+    Event::from_draft(
+        &format!("shell-bind-{session}"),
+        now,
+        DraftEvent {
+            event_type: timeline::SHELL_BINDING_EVENT.to_owned(),
+            source: "shell".to_owned(),
+            payload: json!({"workspace": workspace})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            idempotency_key: Some(format!("shell-bind:{session}")),
+            caused_by: None,
+            session_id: Some(session.to_owned()),
+            run_id: None,
+            turn_id: None,
+        },
+    )
+}
+
+/// Preserves one command lifecycle state without fabricating a model tool call.
+#[must_use]
+pub fn shell_command_event(session: &str, record: &ShellCommandRecord) -> Event {
+    Event::from_draft(
+        &format!("shell-command-{}-{}", record.id, record.outcome),
+        record.completed_ms.unwrap_or(record.started_ms),
+        DraftEvent {
+            event_type: timeline::SHELL_COMMAND_EVENT.to_owned(),
+            source: record.actor.clone(),
+            payload: serde_json::to_value(record)
+                .ok()
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default(),
+            idempotency_key: Some(format!("shell-command:{}:{}", record.id, record.outcome)),
+            caused_by: None,
+            session_id: Some(session.to_owned()),
+            run_id: None,
+            turn_id: None,
+        },
+    )
+}
+
+/// Makes command capture durable before any prompt chooses to include it.
+///
+/// Command events reference immutable CAS records; other session facts retain
+/// their existing journal representation. Objects are committed before events,
+/// so a failed journal append can leave an unreferenced object, never a dangling
+/// reference. Retries preserve the caller's event and execution identities.
+///
+/// # Examples
+///
+/// ```
+/// let mut dispatch = ansi_dispatch::Dispatch::open_in_memory()?;
+/// let event = ansi::host::shell_binding_event("session", std::path::Path::new("."), 1);
+/// ansi::host::append_session_event(&mut dispatch, event)?;
+/// # Ok::<(), ansi_dispatch::DispatchError>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns [`DispatchError`] for malformed command records, unavailable output
+/// references, or failed object or journal persistence.
+pub fn append_session_event(
+    dispatch: &mut Dispatch,
+    mut event: Event,
+) -> Result<AppendOutcome, DispatchError> {
+    if event.event_type != timeline::SHELL_COMMAND_EVENT {
+        return dispatch.append_trusted_event(event);
+    }
+    let invalid = |field| DispatchError::InvalidLifecycleEvent {
+        event_id: event.id.clone(),
+        field,
+    };
+    let mut record: ShellCommandRecord =
+        serde_json::from_value(Value::Object(event.payload.clone()))
+            .map_err(|_error| invalid("command_record"))?;
+    if record.id.is_empty() || record.outcome.is_empty() {
+        return Err(invalid("execution_identity"));
+    }
+    if event.session_id.as_deref() != Some(record.session.as_str()) {
+        return Err(invalid("session_id"));
+    }
+    if let Some(run_id) = &event.run_id {
+        record.run_id = Some(run_id.clone());
+    }
+    if record.actor == "agent" && record.tool_call_id.is_none() {
+        record.tool_call_id = event.caused_by.clone();
+    }
+    let mut objects = Vec::new();
+    if let Some(output) = event.payload.get("output") {
+        let output = Object {
+            kind: "shell_output".to_owned(),
+            schema: "ansi.shell_output.v1".to_owned(),
+            data: output
+                .as_object()
+                .cloned()
+                .ok_or_else(|| invalid("output"))?,
+            links: Vec::new(),
+        };
+        let address = output
+            .content_address()
+            .map_err(|_error| invalid("output"))?
+            .to_string();
+        record.output_object_id = Some(address.clone());
+        objects.push((address, output));
+    } else if let Some(address) = &record.output_object_id {
+        let output = dispatch
+            .trace_object(address)?
+            .ok_or_else(|| invalid("output_object_id"))?;
+        if output.schema != "ansi.shell_output.v1" || output.kind != "shell_output" {
+            return Err(invalid("output_object_id"));
+        }
+    }
+    record.cursor = 0;
+    record.object_id = None;
+    let mut data = serde_json::to_value(&record)
+        .map_err(|_error| invalid("command_record"))?
+        .as_object()
+        .cloned()
+        .ok_or_else(|| invalid("command_record"))?;
+    data.remove("cursor");
+    data.remove("object_id");
+    let mut links = Vec::new();
+    if let Some(address) = &record.output_object_id {
+        links.push(address.clone());
+    }
+    let object = Object {
+        kind: "shell_command".to_owned(),
+        schema: "ansi.shell_command.v1".to_owned(),
+        data,
+        links,
+    };
+    let address = object
+        .content_address()
+        .map_err(|_error| invalid("command_record"))?
+        .to_string();
+    objects.push((address.clone(), object));
+    let mut references = Vec::new();
+    for (address, object) in &objects {
+        references.push((address.as_str(), object));
+    }
+    dispatch.persist_trace(&references, &[])?;
+    event.payload = json!({
+        "id": record.id,
+        "actor": record.actor,
+        "session": record.session,
+        "outcome": record.outcome,
+        "object_id": address,
+    })
+    .as_object()
+    .cloned()
+    .ok_or_else(|| invalid("command_record"))?;
+    dispatch.append_trusted_event(event)
+}
 
 /// Selects which agent an interactive session runs as.
 #[derive(Clone, Debug)]
@@ -94,7 +359,14 @@ pub struct InteractiveHost {
     skills: SkillCatalog,
     pending_notices: Vec<String>,
     guard: Option<tempfile::TempDir>,
+    plugins: Option<PluginBroker>,
+    plugin_facts: PluginFacts,
+    invocation: InvocationContext,
+    input_evidence: Option<String>,
+    question_poll: Option<QuestionPoll>,
 }
+
+type QuestionPoll = Box<dyn FnMut(&str) -> Result<(), InterpreterError>>;
 
 impl InteractiveHost {
     /// Starts the runtime for one workspace and opens or resumes a session.
@@ -132,6 +404,21 @@ impl InteractiveHost {
             name,
             step_budget,
         } = config;
+        let retained_job = match session.as_deref() {
+            Some(id) if id.starts_with("job-") => {
+                let dispatch = ansi_dispatch::Dispatch::open(&database)
+                    .map_err(|error| session_error(error.to_string()))?;
+                super::runtime_services::job_contexts(&dispatch)
+                    .map_err(|error| session_error(error.to_string()))?
+                    .into_iter()
+                    .find(|job| job.id == id)
+            }
+            Some(_session) => None,
+            None => None,
+        };
+        let workspace = retained_job
+            .as_ref()
+            .map_or(workspace, |job| job.workspace.directory.clone());
         let pending_name = match name {
             Some(name) => Some(validate_session_name(&name)?),
             None => None,
@@ -143,26 +430,44 @@ impl InteractiveHost {
             ))
         })?;
         let skills = discover_skills(&workspace);
-        let (revision, agent) = match agent {
-            InteractiveAgent::BuiltIn { instructions } => {
-                let spec = built_in_agent(instructions.as_deref(), step_budget)?;
-                let mut agents = BTreeMap::new();
-                agents.insert(spec.slug.clone(), spec.clone());
-                let revision = ProjectRevision::from_agents(&workspace, agents)
-                    .map_err(|error| session_error(error.to_string()))?;
-                (revision, spec)
-            }
-            InteractiveAgent::Declared(slug) => {
-                let revision = ProjectRevision::load(&workspace)
-                    .map_err(|error| session_error(error.to_string()))?;
-                let Some(spec) = revision.agent(&slug).cloned() else {
-                    return Err(SessionError::not_found(format!(
-                        "agent {slug} is not declared in {}",
-                        workspace.join("agents").display()
-                    ))
-                    .into());
-                };
-                (revision, spec)
+        let (revision, agent) = if let Some(job) = &retained_job {
+            let revisions = ProjectRevisionStore::new(
+                database
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("revisions"),
+            );
+            let revision = revisions
+                .load(&job.revision_id)
+                .map_err(|error| session_error(error.to_string()))?
+                .ok_or_else(|| session_error("the job's pinned revision is unavailable"))?;
+            let agent = revision
+                .agent(&job.agent)
+                .cloned()
+                .ok_or_else(|| session_error("the job's agent is absent"))?;
+            (revision, agent)
+        } else {
+            match agent {
+                InteractiveAgent::BuiltIn { instructions } => {
+                    let spec = built_in_agent(instructions.as_deref(), step_budget)?;
+                    let mut agents = BTreeMap::new();
+                    agents.insert(spec.slug.clone(), spec.clone());
+                    let revision = ProjectRevision::from_agents(&workspace, agents)
+                        .map_err(|error| session_error(error.to_string()))?;
+                    (revision, spec)
+                }
+                InteractiveAgent::Declared(slug) => {
+                    let revision = ProjectRevision::load(&workspace)
+                        .map_err(|error| session_error(error.to_string()))?;
+                    let Some(spec) = revision.agent(&slug).cloned() else {
+                        return Err(SessionError::not_found(format!(
+                            "agent {slug} is not declared in {}",
+                            workspace.join("agents").display()
+                        ))
+                        .into());
+                    };
+                    (revision, spec)
+                }
             }
         };
         let parent = database.parent().unwrap_or_else(|| Path::new("."));
@@ -173,6 +478,9 @@ impl InteractiveHost {
             ))
         })?;
         let revisions = ProjectRevisionStore::new(parent.join("revisions"));
+        revisions
+            .record(&revision)
+            .map_err(|error| session_error(error.to_string()))?;
         let backend = match attach_to {
             Some(socket) => Backend::attach(&socket, &database)
                 .map_err(|error| session_error(error.to_string()))?,
@@ -182,6 +490,15 @@ impl InteractiveHost {
             ),
         };
         let mut host = Self {
+            invocation: match retained_job {
+                Some(job) => InvocationContext::Job {
+                    cwd: job.workspace.cwd.clone(),
+                    job: Box::new(job),
+                },
+                None => InvocationContext::Standalone {
+                    cwd: super::runtime::agent_base_directory(&agent, &workspace),
+                },
+            },
             backend,
             revision,
             revisions,
@@ -195,6 +512,10 @@ impl InteractiveHost {
             skills,
             pending_notices: Vec::new(),
             guard: None,
+            plugins: None,
+            plugin_facts: mpsc::channel().1,
+            input_evidence: None,
+            question_poll: None,
         };
         match session {
             Some(selector) => {
@@ -205,6 +526,9 @@ impl InteractiveHost {
             }
             None => host.session = fresh_session_id(),
         }
+        let (plugins, plugin_facts) = start_plugin_broker(&host.session)?;
+        host.plugins = plugins;
+        host.plugin_facts = plugin_facts;
         Ok(host)
     }
 
@@ -213,6 +537,41 @@ impl InteractiveHost {
     pub fn with_host(mut self, host: impl InterpreterHost + 'static) -> Self {
         self.host = Box::new(host);
         self
+    }
+
+    /// Selects this client's turn policy without moving the session's project root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InterpreterError`] when the invocation directory is unavailable.
+    pub fn configure_invocation(
+        &mut self,
+        mut context: InvocationContext,
+        input: Option<String>,
+    ) -> Result<(), InterpreterError> {
+        let cwd = context.cwd();
+        let cwd = fs::canonicalize(cwd).map_err(|error| {
+            session_error(format!(
+                "cannot resolve invocation directory {}: {error}",
+                cwd.display()
+            ))
+        })?;
+        if !cwd.is_dir() {
+            return Err(session_error("the invocation directory is not a directory"));
+        }
+        match &mut context {
+            InvocationContext::Standalone { cwd: directory }
+            | InvocationContext::Shell { cwd: directory, .. }
+            | InvocationContext::Job { cwd: directory, .. } => *directory = cwd,
+        }
+        self.invocation = context;
+        self.set_input_evidence(input);
+        Ok(())
+    }
+
+    /// Keeps piped material distinct from the person's instruction.
+    pub fn set_input_evidence(&mut self, input: Option<String>) {
+        self.input_evidence = input;
     }
 
     /// Returns the workspace the session works in.
@@ -225,6 +584,14 @@ impl InteractiveHost {
     #[must_use]
     pub fn agent_slug(&self) -> &str {
         &self.agent.slug
+    }
+
+    pub(crate) fn revision_id(&self) -> &str {
+        self.revision.revision_id()
+    }
+
+    pub(crate) fn set_question_poll(&mut self, poll: QuestionPoll) {
+        self.question_poll = Some(poll);
     }
 
     /// Returns the name of the model the session's agent resolves to, when
@@ -333,6 +700,7 @@ impl InteractiveHost {
         text: String,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
+        let text = self.shell_prompt(text)?;
         let turn = self.next_turn();
         let started = Instant::now();
         emit(InterpreterEvent::TurnStarted {
@@ -340,16 +708,65 @@ impl InteractiveHost {
             input: text.clone(),
         });
         self.cancellation.store(false, Ordering::SeqCst);
-        let mut source = self.backend.progress();
+        let source = self.backend.progress();
         let submitted = self
             .backend
             .submit_turn(
                 &text,
-                &self.agent.slug,
+                &self.agent,
                 &self.session,
                 self.revision.revision_id(),
+                &self.invocation,
             )
             .map_err(|error| session_error(error.to_string()))?;
+        self.follow_submitted(submitted, source, turn, started, &mut || Ok(()), emit)
+    }
+
+    pub(crate) fn follow_job(
+        &mut self,
+        job: &Value,
+        poll: &mut dyn FnMut() -> Result<(), InterpreterError>,
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<InterpreterOutcome, InterpreterError> {
+        let queue = job
+            .get("queue_item_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| session_error("the job has no queue identity"))?;
+        let run = job
+            .get("run_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| session_error("the job has no run identity"))?;
+        let submitted = super::SubmittedTurn {
+            queue_item_id: queue
+                .parse::<QueueItemId>()
+                .map_err(|error| session_error(error.to_string()))?,
+            run_id: run.to_owned(),
+        };
+        let turn = self.next_turn().saturating_sub(1).max(1);
+        emit(InterpreterEvent::TurnStarted {
+            turn,
+            input: job["objective"].as_str().unwrap_or_default().to_owned(),
+        });
+        self.follow_submitted(
+            submitted,
+            super::backend::ProgressSource::Remote { after: 0 },
+            turn,
+            Instant::now(),
+            poll,
+            emit,
+        )
+    }
+
+    fn follow_submitted(
+        &mut self,
+        submitted: super::SubmittedTurn,
+        mut source: super::backend::ProgressSource,
+        turn: u64,
+        started: Instant,
+        poll: &mut dyn FnMut() -> Result<(), InterpreterError>,
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<InterpreterOutcome, InterpreterError> {
+        let shell = self.invocation.is_shell();
         let queue_item_id = submitted.queue_item_id.clone();
         if let Some(name) = self.pending_name.take()
             && let Err(InterpreterError::Session(error)) = self.rename(Some(&name))
@@ -357,10 +774,15 @@ impl InteractiveHost {
             emit(InterpreterEvent::Error(error.to_string()));
         }
         let mut streamed = false;
+        let mut pending_text = String::new();
         let mut cancel_requested = false;
         let mut activity = ActivityTracker::new();
         activity.start(ActivityKind::Thinking { attempt: 1 }, emit);
         let attempt = loop {
+            poll()?;
+            if let Some(poll) = &mut self.question_poll {
+                poll(&self.session)?;
+            }
             if self.cancellation.load(Ordering::SeqCst) && !cancel_requested {
                 cancel_requested = true;
                 self.backend
@@ -373,24 +795,57 @@ impl InteractiveHost {
                 reported = true;
                 match update {
                     TurnProgress::Observation(observation) => {
-                        if let Observation::TextDelta { text: _ } = &observation {
-                            streamed = true;
+                        let completed_tool = match &observation {
+                            Observation::ToolCallFinished {
+                                name: _,
+                                capability_id: _,
+                                status: _,
+                                result: _,
+                            } => true,
+                            Observation::TextDelta { text: _ } => {
+                                streamed = true;
+                                false
+                            }
+                            Observation::ToolCallStarted {
+                                name: _,
+                                capability_id: _,
+                                input: _,
+                            }
+                            | Observation::ReasoningDelta { text: _ }
+                            | Observation::Status { status: _, text: _ } => false,
+                        };
+                        if !completed_tool {
+                            activity.observe(&observation, emit);
                         }
-                        activity.observe(&observation, emit);
                         for event in progress_events(observation) {
-                            emit(event);
+                            emit_shell_progress(event, shell, &mut pending_text, emit);
+                        }
+                        if completed_tool {
+                            activity.tool_finished(emit);
                         }
                     }
                     TurnProgress::Event(event) => {
                         if event.session_id.as_deref() != Some(self.session.as_str()) {
                             continue;
                         }
-                        activity.observe_event(&event, &queue_item_id, emit);
+                        let completed_tool = event.event_type == TOOL_COMPLETED_EVENT
+                            || event.event_type == TOOL_FAILED_EVENT;
+                        if !completed_tool {
+                            activity.observe_event(&event, &queue_item_id, emit);
+                        }
                         for output in recorded_output(&event) {
                             if let RecordedOutput::AssistantText(_text) = &output {
                                 streamed = true;
                             }
-                            emit(InterpreterEvent::from(output));
+                            emit_shell_progress(
+                                InterpreterEvent::from(output),
+                                shell,
+                                &mut pending_text,
+                                emit,
+                            );
+                        }
+                        if completed_tool {
+                            activity.observe_event(&event, &queue_item_id, emit);
                         }
                     }
                 }
@@ -399,6 +854,18 @@ impl InteractiveHost {
                 continue;
             }
             if let Some(attempt) = self.finished_turn(&queue_item_id)? {
+                let Some(attempt) = attempt else {
+                    activity.finish(emit);
+                    emit(InterpreterEvent::TurnFinished {
+                        turn,
+                        outcome: TurnOutcome::Cancelled,
+                        steps: 0,
+                        elapsed_millis: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    });
+                    self.cancellation.store(false, Ordering::SeqCst);
+                    return Ok(InterpreterOutcome::Continue);
+                };
                 break attempt;
             }
             activity.tick(emit);
@@ -410,7 +877,7 @@ impl InteractiveHost {
             .map(|run| run.as_str().to_owned())
             .unwrap_or_default();
         let events = self.run_events(&run_id)?;
-        if !streamed {
+        if !streamed && !shell {
             for event in &events {
                 if event.event_type != MODEL_CALL_EVENT {
                     continue;
@@ -425,7 +892,7 @@ impl InteractiveHost {
                 }
             }
         }
-        let outcome = match attempt.status() {
+        let mut outcome = match attempt.status() {
             AttemptStatus::Completed => TurnOutcome::Succeeded,
             AttemptStatus::Cancelled => TurnOutcome::Cancelled,
             AttemptStatus::Failed => {
@@ -436,6 +903,40 @@ impl InteractiveHost {
             }
             AttemptStatus::Running => TurnOutcome::Failed,
         };
+        if events
+            .iter()
+            .any(|event| event.event_type == "ansi.job.blocked")
+        {
+            outcome = TurnOutcome::Blocked;
+            emit(InterpreterEvent::Error(
+                "a strict filter needs a decision; run it with a controlling terminal".to_owned(),
+            ));
+        }
+        if events
+            .iter()
+            .any(|event| event.event_type == "ansi.job.interrupted")
+        {
+            outcome = TurnOutcome::Failed;
+            emit(InterpreterEvent::Error(
+                "the runtime stopped; effects may be incomplete and were not replayed".to_owned(),
+            ));
+        }
+        if shell && outcome == TurnOutcome::Succeeded {
+            let answer = crate::host::projection::completed_answer(&events).and_then(|answer| {
+                answer.ok_or("The shell turn ended without a retained final answer.")
+            });
+            match answer {
+                Ok(answer) => {
+                    if !answer.is_empty() {
+                        emit(InterpreterEvent::AssistantText(answer.to_owned()));
+                    }
+                }
+                Err(error) => {
+                    outcome = TurnOutcome::Failed;
+                    emit(InterpreterEvent::Error(error.to_owned()));
+                }
+            }
+        }
         let mut steps = 0;
         for event in &events {
             if event.event_type == MODEL_CALL_EVENT {
@@ -457,7 +958,7 @@ impl InteractiveHost {
     fn finished_turn(
         &self,
         queue_item_id: &QueueItemId,
-    ) -> Result<Option<Attempt>, InterpreterError> {
+    ) -> Result<Option<Option<Attempt>>, InterpreterError> {
         let id = queue_item_id.clone();
         let terminal = self
             .backend
@@ -495,7 +996,7 @@ impl InteractiveHost {
                 latest = Some(attempt);
             }
         }
-        Ok(latest)
+        Ok(Some(latest))
     }
 
     fn run_events(&self, run_id: &str) -> Result<Vec<Event>, InterpreterError> {
@@ -525,6 +1026,18 @@ impl InteractiveHost {
         self.backend
             .append(event)
             .map_err(|error| session_error(error.to_string()))
+    }
+
+    /// Appends the plugin calls a person's shell made, once it has returned.
+    ///
+    /// The broker journals from its own thread through a channel; the facts
+    /// reach the journal here, on the session's thread, in order.
+    fn append_plugin_facts(&self) -> Result<(), InterpreterError> {
+        while let Ok((event_id, draft)) = self.plugin_facts.try_recv() {
+            let event = Event::from_draft(&event_id, now_ms()?, draft);
+            self.append_event(event)?;
+        }
+        Ok(())
     }
 
     /// Returns this session's turns: its queue items in the order they were queued.
@@ -692,6 +1205,17 @@ impl InteractiveHost {
                 current: session == self.session,
             });
         }
+        for (session, workspace) in self.project(|projection| projection.shell_bindings())? {
+            if workspace != self.workspace || sessions.iter().any(|summary| summary.id == session) {
+                continue;
+            }
+            sessions.push(InterpreterSessionSummary {
+                name: names.remove(&session),
+                current: session == self.session,
+                id: session,
+                preview: None,
+            });
+        }
         if !sessions.iter().any(|summary| summary.current) {
             sessions.push(InterpreterSessionSummary {
                 id: self.session.clone(),
@@ -701,6 +1225,61 @@ impl InteractiveHost {
             });
         }
         Ok(sessions)
+    }
+
+    fn shell_prompt(&mut self, instruction: String) -> Result<String, InterpreterError> {
+        let mut observations = Vec::new();
+        let mut omitted = 0;
+        if self.invocation.is_shell() {
+            let session = self.session.clone();
+            let records = self.project(move |projection| {
+                let mut after = 0;
+                for event in projection.session_events(&session)? {
+                    if timeline::user_message(&event).is_some() {
+                        after = event.cursor.unwrap_or(after);
+                    }
+                }
+                projection.shell_commands(&session, after)
+            })?;
+            let mut bytes = 0;
+            for record in records.into_iter().rev() {
+                if record.actor != "human" || record.completed_ms.is_none() {
+                    continue;
+                }
+                let value = serde_json::to_value(&record)
+                    .map_err(|error| session_error(error.to_string()))?;
+                let size = value.to_string().len();
+                if bytes + size > SHELL_OBSERVATION_LIMIT {
+                    omitted += 1;
+                    continue;
+                }
+                observations.push(value);
+                bytes += size;
+            }
+            observations.reverse();
+        }
+        let input = self.input_evidence.take();
+        if observations.is_empty() && input.is_none() && omitted == 0 {
+            return Ok(instruction);
+        }
+        let mut message = String::from("{\"observations\":");
+        message.push_str(
+            &serde_json::to_string(&observations)
+                .map_err(|error| session_error(error.to_string()))?,
+        );
+        message.push_str(&format!(",\"observations_omitted\":{omitted}"));
+        message.push_str(",\"stdin\":");
+        let input = input.map(|content| json!({"source": "stdin", "content": content}));
+        message.push_str(
+            &serde_json::to_string(&input).map_err(|error| session_error(error.to_string()))?,
+        );
+        message.push_str(",\"instruction\":");
+        message.push_str(
+            &serde_json::to_string(&instruction)
+                .map_err(|error| session_error(error.to_string()))?,
+        );
+        message.push('}');
+        Ok(message)
     }
 
     fn belongs_to_workspace(&self, item: &QueueItem) -> Result<bool, InterpreterError> {
@@ -822,7 +1401,19 @@ impl InteractiveHost {
     ) -> Result<InterpreterOutcome, InterpreterError> {
         match input {
             ShellInput::Inherited(invocation) => {
-                let status = self.host.run_shell(&invocation, &self.workspace)?;
+                let lease = self.plugins.as_ref().map(|broker| broker.lease(None));
+                let environment = lease
+                    .as_ref()
+                    .map(|lease| lease.environment.clone())
+                    .unwrap_or_default();
+                let status = self
+                    .host
+                    .run_shell(&invocation, &self.workspace, &environment);
+                if let (Some(broker), Some(lease)) = (&self.plugins, &lease) {
+                    broker.release(&lease.token);
+                }
+                self.append_plugin_facts()?;
+                let status = status?;
                 let process = match &invocation {
                     UserShellInvocation::Interactive => "shell".to_owned(),
                     UserShellInvocation::Command(command) => command.clone(),
@@ -833,7 +1424,16 @@ impl InteractiveHost {
             }
             ShellInput::Captured(command) => {
                 emit(InterpreterEvent::ShellCommand(command.clone()));
-                let finished = run_captured(&command, &self.workspace);
+                let lease = self.plugins.as_ref().map(|broker| broker.lease(None));
+                let environment = lease
+                    .as_ref()
+                    .map(|lease| lease.environment.clone())
+                    .unwrap_or_default();
+                let finished = run_captured(&command, &self.workspace, &environment);
+                if let (Some(broker), Some(lease)) = (&self.plugins, &lease) {
+                    broker.release(&lease.token);
+                }
+                self.append_plugin_facts()?;
                 emit(InterpreterEvent::CommandResult(compact_command_result(
                     &finished,
                 )));
@@ -902,12 +1502,24 @@ impl InteractiveHost {
                 started.remove(call_id);
             }
         }
-        if started.is_empty() {
-            return Ok(());
-        }
         let session_active = self.session_is_running()?;
         if session_active {
             return Ok(());
+        }
+        let session = self.session.clone();
+        let records = self.project(move |projection| projection.shell_commands(&session, 0))?;
+        for mut record in records {
+            if record.actor != "agent" || record.completed_ms.is_some() {
+                continue;
+            }
+            record.completed_ms = Some(now_ms()?);
+            record.outcome = if record.executed {
+                "unknown"
+            } else {
+                "not_executed"
+            }
+            .to_owned();
+            self.append_event(shell_command_event(&self.session, &record))?;
         }
         for (call_id, call) in started {
             let name = call
@@ -1181,7 +1793,8 @@ pub(crate) struct SkillCatalog {
 pub(crate) fn discover_skills(workspace: &Path) -> SkillCatalog {
     let mut roots = vec![(workspace.join("skills"), "project")];
     if let Some(home) = std::env::var_os("HOME") {
-        roots.push((PathBuf::from(home).join(".ansi").join("skills"), "global"));
+        roots.push((PathBuf::from(&home).join(".ansi").join("skills"), "global"));
+        roots.push((PathBuf::from(&home).join(".ansi").join("plugins"), "plugin"));
     }
     let mut catalog = SkillCatalog::default();
     let mut seen: BTreeMap<String, PathBuf> = BTreeMap::new();
@@ -1434,6 +2047,29 @@ fn elapsed_millis(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+fn emit_shell_progress(
+    event: InterpreterEvent,
+    shell: bool,
+    pending: &mut String,
+    emit: &mut dyn FnMut(InterpreterEvent),
+) {
+    if !shell {
+        emit(event);
+        return;
+    }
+    match event {
+        InterpreterEvent::AssistantDelta(text) => pending.push_str(&text),
+        InterpreterEvent::AssistantText(text) => *pending = text,
+        event @ (InterpreterEvent::ShellCommand(_) | InterpreterEvent::ActionStarted(_)) => {
+            if !pending.is_empty() {
+                emit(InterpreterEvent::AssistantText(std::mem::take(pending)));
+            }
+            emit(event);
+        }
+        event => emit(event),
+    }
+}
+
 /// Turns a live observation into the events the REPL renders.
 fn progress_events(observation: Observation) -> Vec<InterpreterEvent> {
     match observation {
@@ -1455,12 +2091,17 @@ fn progress_events(observation: Observation) -> Vec<InterpreterEvent> {
 }
 
 /// Runs a captured shell command for the person, not the model.
-fn run_captured(command: &str, workspace: &Path) -> CommandFinished {
+fn run_captured(
+    command: &str,
+    workspace: &Path,
+    environment: &BTreeMap<String, String>,
+) -> CommandFinished {
     let started = Instant::now();
     let output = Command::new("sh")
         .arg("-c")
         .arg(command)
         .current_dir(workspace)
+        .envs(environment)
         .output();
     let duration_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match output {
@@ -1553,9 +2194,107 @@ fn session_error(message: impl Into<String>) -> InterpreterError {
     SessionError::io(message).into()
 }
 
+/// The facts a person's shell produced, waiting for the session's thread.
+type PluginFacts = mpsc::Receiver<(String, DraftEvent)>;
+
+/// Hands the broker's facts to the session's thread.
+struct ChannelJournal {
+    sender: Mutex<mpsc::Sender<(String, DraftEvent)>>,
+}
+
+impl PluginJournal for ChannelJournal {
+    fn record(&self, event_id: &str, draft: &DraftEvent) -> Result<(), String> {
+        let sender = self
+            .sender
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sender
+            .send((event_id.to_owned(), draft.clone()))
+            .map_err(|_error| "the session is gone".to_owned())
+    }
+}
+
+/// Starts the broker that serves a person's `!` and `!!` commands.
+///
+/// A person may run every installed plugin; their command is its own
+/// approval. Without installed plugins there is no broker and the shell's
+/// environment is untouched.
+fn start_plugin_broker(
+    session: &str,
+) -> Result<(Option<PluginBroker>, PluginFacts), InterpreterError> {
+    let (sender, receiver) = mpsc::channel();
+    let Some(plugins_dir) = crate::host::plugins::plugins_dir() else {
+        return Ok((None, receiver));
+    };
+    let plugins = crate::host::plugins::installed_plugins(&plugins_dir)
+        .map_err(|error| session_error(format!("plugin store: {error}")))?;
+    if plugins.is_empty() {
+        return Ok((None, receiver));
+    }
+    let mut grants = BTreeMap::new();
+    for plugin in &plugins {
+        grants.insert(
+            plugin.manifest.name.as_str().to_owned(),
+            ansi_plugin::Grants::new([
+                ansi_plugin::Permission::Read,
+                ansi_plugin::Permission::Write,
+            ]),
+        );
+    }
+    let shim_executable =
+        std::env::current_exe().map_err(|error| session_error(format!("plugin shim: {error}")))?;
+    let broker = PluginBroker::start(BrokerConfig {
+        session_id: session.to_owned(),
+        source: ansi_plugin::Source::Human,
+        source_label: "user".to_owned(),
+        web_search: None,
+        grants,
+        plugins,
+        backend: Arc::new(McpBackend::default()),
+        tokens: match crate::host::plugins::CredentialStore::default_location() {
+            Some(store) => Arc::new(store),
+            None => Arc::new(NoTokens),
+        },
+        journal: Arc::new(ChannelJournal {
+            sender: Mutex::new(sender),
+        }),
+        runtime_dir: crate::host::runtime_services::runtime_dir(),
+        shim_executable,
+    })
+    .map_err(|error| session_error(format!("plugin broker: {error}")))?;
+    Ok((Some(broker), receiver))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invocation_context_requires_an_explicit_mode_and_absolute_directory() {
+        assert_eq!(InvocationContext::from_value(None), Ok(None));
+        for value in [
+            json!(null),
+            json!({}),
+            json!({"cwd": "/workspace"}),
+            json!({"mode": "shell", "cwd": "relative"}),
+            json!({"mode": "unknown", "cwd": "/workspace"}),
+            json!({"mode": "shell", "cwd": "/workspace", "extra": true}),
+        ] {
+            assert!(
+                InvocationContext::from_value(Some(&value)).is_err(),
+                "{value}"
+            );
+        }
+        for mode in ["shell", "standalone"] {
+            let context = InvocationContext::from_value(Some(&json!({
+                "mode": mode, "cwd": "/workspace",
+            })))
+            .unwrap()
+            .unwrap();
+            assert_eq!(context.is_shell(), mode == "shell");
+            assert_eq!(context.cwd(), Path::new("/workspace"));
+        }
+    }
 
     fn workspace_with_skill() -> tempfile::TempDir {
         let workspace = tempfile::tempdir().expect("workspace");

@@ -258,7 +258,7 @@ impl HttpModelGateway {
             return Err(abort_error(reason));
         }
         let decoded = decoder.finish()?;
-        Ok(model_output(decoded))
+        model_output(decoded)
     }
 
     fn endpoint(
@@ -439,15 +439,34 @@ fn forward_observations(observations: Vec<Observation>, observer: &mut dyn Agent
     }
 }
 
-fn model_output(decoded: DecodedModelStream) -> ModelOutput {
+fn model_output(decoded: DecodedModelStream) -> Result<ModelOutput, AgentError> {
     let choices = decoded.response.get("choices").and_then(Value::as_array);
-    let message = choices
+    let Some(choice) = choices
         .and_then(|choices| choices.first())
         .and_then(Value::as_object)
-        .and_then(|choice| choice.get("message"))
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    else {
+        return Err(AgentError::model(
+            "model stream failed: no completion choice received",
+        ));
+    };
+    match choice.get("finish_reason").and_then(Value::as_str) {
+        Some("stop" | "tool_calls") => {}
+        Some(reason) => {
+            return Err(AgentError::model(format!(
+                "model stream failed: completion ended with {reason}"
+            )));
+        }
+        None => {
+            return Err(AgentError::model(
+                "model stream failed: completion finish reason is missing",
+            ));
+        }
+    }
+    let Some(message) = choice.get("message").and_then(Value::as_object).cloned() else {
+        return Err(AgentError::model(
+            "model stream failed: completion message is invalid",
+        ));
+    };
     let mut telemetry = Map::new();
     if let Some(usage) = decoded.response.get("usage") {
         telemetry.insert("usage".to_owned(), usage.clone());
@@ -471,11 +490,11 @@ fn model_output(decoded: DecodedModelStream) -> ModelOutput {
             } => {}
         }
     }
-    ModelOutput {
+    Ok(ModelOutput {
         message,
         telemetry,
         streamed_content,
-    }
+    })
 }
 
 fn abort_error(reason: AbortReason) -> AgentError {

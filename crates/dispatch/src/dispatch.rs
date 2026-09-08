@@ -583,6 +583,8 @@ pub struct SessionMessageRequest {
     pub(crate) project_revision: String,
     pub(crate) run_id: RunId,
     pub(crate) idempotency_key: Option<String>,
+    pub(crate) context: Option<Map<String, Value>>,
+    pub(crate) lock_keys: Vec<String>,
 }
 
 impl SessionMessageRequest {
@@ -601,7 +603,21 @@ impl SessionMessageRequest {
             project_revision: project_revision.into(),
             run_id,
             idempotency_key: None,
+            context: None,
+            lock_keys: Vec::new(),
         }
+    }
+
+    /// Pins host-owned execution context to this message across retries.
+    pub fn with_context(mut self, context: Map<String, Value>) -> Self {
+        self.context = Some(context);
+        self
+    }
+
+    /// Preserves authored exclusion for direct turns as well as routed events.
+    pub fn with_lock_keys(mut self, lock_keys: Vec<String>) -> Self {
+        self.lock_keys = lock_keys;
+        self
     }
 
     /// Adds the final durable idempotency key used across retries.

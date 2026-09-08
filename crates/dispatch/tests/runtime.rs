@@ -1647,6 +1647,86 @@ fn claims_acquire_all_locks_and_respect_session_order() {
 }
 
 #[test]
+fn direct_session_requests_retain_their_authored_locks() {
+    let mut dispatch = Dispatch::open_in_memory().unwrap();
+    let request = SessionMessageRequest::new(
+        "work",
+        "worker",
+        "session".parse().unwrap(),
+        "revision",
+        "run".parse().unwrap(),
+    )
+    .with_lock_keys(vec!["repo".to_owned()]);
+    let submitted = dispatch
+        .submit_session_message(
+            &request,
+            SessionMessageIdentities::new(
+                RuntimeEventIdentity::new("wait", 1).unwrap(),
+                RuntimeEventIdentity::new("request", 2).unwrap(),
+                RuntimeEventIdentity::new("available", 3).unwrap(),
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        dispatch
+            .queue_item(submitted.queue_item_id())
+            .unwrap()
+            .unwrap()
+            .lock_keys(),
+        &["repo"]
+    );
+    let _claim = dispatch
+        .claim_next_queue_item("worker", ClaimToken::new("token").unwrap(), 1_000, 100)
+        .unwrap()
+        .unwrap();
+    assert_eq!(dispatch.list_locks().unwrap()[0].key(), "repo");
+}
+
+#[test]
+fn waiting_claims_release_authored_locks_and_reacquire_them_without_losing_the_claim() {
+    let mut dispatch = Dispatch::open_in_memory().unwrap();
+    for (id, agent) in [("parent", "parent"), ("child", "child")] {
+        let mut event = journal_event(id, None);
+        event.event_type = "work.requested".to_owned();
+        route_available_work(
+            &mut dispatch,
+            event,
+            agent,
+            SessionRule::PerEvent,
+            vec!["shared-resource".to_owned()],
+        );
+    }
+    let parent = dispatch
+        .claim_next_queue_item(
+            "worker",
+            ClaimToken::new("parent-claim").unwrap(),
+            1_000,
+            100,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(dispatch.suspend_claim_locks(&parent, 101).unwrap());
+    assert!(dispatch.claim_is_current(&parent, 102).unwrap());
+    assert!(dispatch.list_locks().unwrap().is_empty());
+    let child = dispatch
+        .claim_next_queue_item(
+            "worker",
+            ClaimToken::new("child-claim").unwrap(),
+            1_000,
+            102,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!dispatch.resume_claim_locks(&parent, 103).unwrap());
+    assert!(dispatch.release_claim(&child, 104).unwrap());
+    assert!(dispatch.resume_claim_locks(&parent, 105).unwrap());
+    assert_eq!(dispatch.list_locks().unwrap().len(), 1);
+    assert!(dispatch.resume_claim_locks(&parent, 106).unwrap());
+    assert!(dispatch.release_claim(&parent, 107).unwrap());
+    assert!(!dispatch.resume_claim_locks(&parent, 108).unwrap());
+}
+
+#[test]
 fn an_unbound_barrier_blocks_later_claims() {
     let mut dispatch = Dispatch::open_in_memory().unwrap();
     let mut barrier = journal_event("evt_barrier", Some("ingress:barrier"));
@@ -3605,6 +3685,12 @@ fn direct_session_message_cancels_wait_and_binds_queue_atomically() {
         "revision-2",
         RunId::from_str("run-direct").unwrap(),
     )
+    .with_context(
+        json!({"mode": "shell", "cwd": "/workspace"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    )
     .with_idempotency_key("session.message:session-direct:request-1");
 
     let submitted = dispatch
@@ -3650,6 +3736,7 @@ fn direct_session_message_cancels_wait_and_binds_queue_atomically() {
             "agent_id": "worker",
             "session_id": "session-direct",
             "run_id": "run-direct",
+            "context": {"mode": "shell", "cwd": "/workspace"},
         })
     );
     assert_eq!(
@@ -3682,6 +3769,22 @@ fn direct_session_message_cancels_wait_and_binds_queue_atomically() {
     assert!(!repeated.changed());
     assert_eq!(repeated.event_id(), "direct-message-requested");
     assert_eq!(repeated.events().len(), 2);
+    let changed_context = request.clone().with_context(
+        json!({"mode": "standalone", "cwd": "/elsewhere"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    assert!(dispatch
+        .submit_session_message(
+            &changed_context,
+            SessionMessageIdentities::new(
+                RuntimeEventIdentity::new("context-conflict-cancelled", 400).unwrap(),
+                RuntimeEventIdentity::new("context-conflict-requested", 401).unwrap(),
+                RuntimeEventIdentity::new("context-conflict-available", 402).unwrap(),
+            ),
+        )
+        .is_err());
     assert_eq!(
         dispatch.list_events(&EventFilter::default()).unwrap().len(),
         4

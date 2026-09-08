@@ -1,0 +1,149 @@
+name: linear
+version: 1
+description: Read issues, projects, documents, and teams in Linear.
+skill: SKILL.md
+
+server:
+  transport: http
+  url: https://mcp.linear.app/mcp
+
+auth:
+  kind: oauth2
+  provider: mcp
+  scopes:
+    - read
+  accounts: single
+
+commands:
+  issues:
+    tool: list_issues
+    permission: read
+    args:
+      query:
+        flag: query
+      assignee:
+        flag: assignee
+      state:
+        flag: state
+      project:
+        flag: project
+      team:
+        flag: team
+      label:
+        flag: label
+      updated-after:
+        flag: updated-after
+        maps: updatedAt
+      limit:
+        flag: limit
+        kind: int
+        default: 25
+        max: 250
+      cursor:
+        flag: cursor
+    fixed:
+      fields: [id, title, status, assignee, priority, updatedAt, url]
+    output:
+      table: [id, title, status, assignee, priority, updatedAt]
+      rows: "."
+
+  issue.get:
+    tool: get_issue
+    permission: read
+    args:
+      id:
+        positional: 1
+      relations:
+        flag: relations
+        maps: includeRelations
+        kind: bool
+    output: text
+
+  issue.comments:
+    tool: list_comments
+    permission: read
+    args:
+      id:
+        positional: 1
+        maps: issueId
+      limit:
+        flag: limit
+        kind: int
+        default: 50
+        max: 250
+      cursor:
+        flag: cursor
+    output: text
+
+  projects:
+    tool: list_projects
+    permission: read
+    args:
+      query:
+        flag: query
+      team:
+        flag: team
+      state:
+        flag: state
+      limit:
+        flag: limit
+        kind: int
+        default: 25
+        max: 50
+      cursor:
+        flag: cursor
+    fixed:
+      fields: [id, name, status, lead, targetDate, updatedAt, url]
+    output:
+      table: [id, name, status, lead, targetDate, updatedAt]
+      rows: "."
+
+  project.get:
+    tool: get_project
+    permission: read
+    args:
+      query:
+        positional: 1
+      milestones:
+        flag: milestones
+        maps: includeMilestones
+        kind: bool
+    output: text
+
+  teams:
+    tool: list_teams
+    permission: read
+    args:
+      query:
+        flag: query
+    output: text
+
+  documents:
+    tool: list_documents
+    permission: read
+    args:
+      query:
+        flag: query
+      project:
+        flag: project
+        maps: projectId
+      limit:
+        flag: limit
+        kind: int
+        default: 25
+        max: 250
+      cursor:
+        flag: cursor
+    fixed:
+      fields: [id, title, project, updatedAt, url]
+    output:
+      table: [id, title, project, updatedAt]
+      rows: "."
+
+  document.get:
+    tool: get_document
+    permission: read
+    args:
+      id:
+        positional: 1
+    output: text

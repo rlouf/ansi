@@ -17,6 +17,7 @@ mod edit;
 mod files;
 mod search;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -91,6 +92,29 @@ impl fmt::Display for ExecutionError {
 
 impl std::error::Error for ExecutionError {}
 
+/// What a shell call carries besides its command.
+///
+/// The host records a shell's own facts, such as a plugin call made from
+/// inside it, under `event_id`, and adds to the child's environment the
+/// variables that make those calls possible.
+///
+/// # Examples
+///
+/// ```
+/// let context = ansi_executor::ShellContext::default();
+/// assert!(context.event_id.is_none());
+/// assert!(context.environment.is_empty());
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShellContext {
+    /// The journal event that recorded the call, if the caller journals.
+    pub event_id: Option<String>,
+    /// Variables set in the child's environment, overriding inherited ones.
+    pub environment: BTreeMap<String, String>,
+    /// Keeps explicit deadlines active while agent jobs wait for input or children.
+    pub explicit_timeout: bool,
+}
+
 /// Performs workspace tool calls against one target.
 ///
 /// Every method takes the tool's declared parameters and the directory the
@@ -142,6 +166,7 @@ pub trait Executor {
         &mut self,
         params: &Map<String, Value>,
         base_directory: &Path,
+        context: &ShellContext,
         abort: &dyn AbortSignal,
     ) -> Result<Map<String, Value>, ExecutionError>;
 }
@@ -232,9 +257,10 @@ where
         &mut self,
         params: &Map<String, Value>,
         base_directory: &Path,
+        context: &ShellContext,
         abort: &dyn AbortSignal,
     ) -> Result<Map<String, Value>, ExecutionError> {
-        bash::bash(params, base_directory, &mut self.commands, abort)
+        bash::bash(params, base_directory, context, &mut self.commands, abort)
     }
 }
 

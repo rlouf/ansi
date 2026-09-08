@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use ansi_agent::{
     bounded_output, native_capabilities, AbortReason, AbortSignal, CapabilityExecutor,
-    CapabilityInvocation, CommandOutput, CommandRunner, NativeToolExecutor, SystemCommandRunner,
+    CapabilityInvocation, CommandOutput, CommandRunner, NativeToolExecutor, ShellContext,
+    SystemCommandRunner,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -116,6 +117,7 @@ impl CommandRunner for FixtureCommands {
         &mut self,
         command: &str,
         _base_directory: &Path,
+        _context: &ShellContext,
         _timeout: Duration,
         _abort: &dyn AbortSignal,
     ) -> io::Result<CommandOutput> {
@@ -271,6 +273,7 @@ fn execute_system(capability: &str, params: Map<String, Value>, workspace: &Path
         params,
         base_directory: Some(workspace.display().to_string()),
         effect_key: None,
+        event_id: None,
     };
     Value::Object(block_on(executor.execute(&invocation, &ActiveAbort)).unwrap())
 }
@@ -347,6 +350,7 @@ fn local_native_tool_vectors_match_python_ground_truth() {
             params: case.input.clone(),
             base_directory: Some(workspace.path.display().to_string()),
             effect_key: None,
+            event_id: None,
         };
         let mut actual =
             Value::Object(block_on(executor.execute(&invocation, &ActiveAbort)).unwrap());
@@ -466,6 +470,7 @@ fn bash_cancellation_kills_the_descendant_process_group() {
         })),
         base_directory: Some(workspace.path.display().to_string()),
         effect_key: None,
+        event_id: None,
     };
     let abort = SharedAbort::default();
     let trigger = abort.clone();

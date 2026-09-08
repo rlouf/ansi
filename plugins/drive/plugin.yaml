@@ -1,0 +1,99 @@
+name: drive
+version: 1
+description: Search and read Google Drive files, download their content.
+skill: SKILL.md
+
+server:
+  transport: http
+  url: https://drivemcp.googleapis.com/mcp/v1
+
+auth:
+  kind: oauth2
+  provider: google
+  scopes:
+    - https://www.googleapis.com/auth/drive.readonly
+  accounts: multiple
+
+commands:
+  search:
+    tool: search_files
+    permission: read
+    args:
+      query:
+        positional: 1
+      limit:
+        flag: limit
+        maps: pageSize
+        kind: int
+        default: 10
+        max: 50
+      cursor:
+        flag: cursor
+        maps: pageToken
+    fixed:
+      excludeContentSnippets: true
+    output:
+      table: [id, title, mimeType, modifiedTime, owner]
+      rows: files
+      cursor: nextPageToken
+
+  recent:
+    tool: list_recent_files
+    permission: read
+    args:
+      limit:
+        flag: limit
+        maps: pageSize
+        kind: int
+        default: 10
+        max: 50
+      cursor:
+        flag: cursor
+        maps: pageToken
+    fixed:
+      excludeContentSnippets: true
+    output:
+      table: [id, title, mimeType, modifiedTime, owner]
+      rows: files
+      cursor: nextPageToken
+
+  file.get:
+    tool: get_file_metadata
+    permission: read
+    args:
+      file_id:
+        positional: 1
+        maps: fileId
+    fixed:
+      excludeContentSnippets: true
+    output:
+      fields: [id, title, mimeType, fileSize, createdTime, modifiedTime, owner, parentId, viewUrl, description]
+
+  file.read:
+    tool: read_file_content
+    permission: read
+    args:
+      file_id:
+        positional: 1
+        maps: fileId
+      comments:
+        flag: comments
+        maps: includeComments
+        kind: bool
+    output:
+      text: fileContent
+
+  file.download:
+    tool: download_file_content
+    permission: read
+    args:
+      file_id:
+        positional: 1
+        maps: fileId
+      export:
+        flag: export
+        maps: exportMimeType
+    output:
+      file: content
+      encoding: base64
+      flag: output

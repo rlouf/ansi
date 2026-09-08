@@ -94,6 +94,7 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
     let retry = take_retry(&mut frontmatter)?;
     let base_dir = take_base_dir(&mut frontmatter)?;
     let locks = take_locks(&mut frontmatter)?;
+    let plugins = take_plugins(&mut frontmatter)?;
 
     if !schedules.is_empty() {
         let scheduled = scheduled_event_type(&slug);
@@ -126,6 +127,7 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
         ingress,
         egress,
         locks,
+        plugins,
         extensions: frontmatter,
     })
 }
@@ -798,6 +800,82 @@ fn take_string_list(
         output.push(value);
     }
     Ok(output)
+}
+
+/// Reads `plugins` as a list of names, each granted `read`, or a map from
+/// name to the classes granted. Only `read` and `write` can be granted;
+/// sensitive and destructive commands follow from `write` and always need
+/// a person.
+fn take_plugins(
+    values: &mut Map<String, Value>,
+) -> Result<BTreeMap<String, Vec<String>>, AgentSpecError> {
+    let Some(value) = values.remove("plugins") else {
+        return Ok(BTreeMap::new());
+    };
+    let mut plugins = BTreeMap::new();
+    match value {
+        Value::Null => {}
+        Value::Array(names) => {
+            for name in names {
+                let Value::String(name) = name else {
+                    return Err(invalid_field("plugins", "items must be plugin names"));
+                };
+                validate_plugin_name(&name)?;
+                plugins.insert(name, vec!["read".to_owned()]);
+            }
+        }
+        Value::Object(entries) => {
+            for (name, classes) in entries {
+                validate_plugin_name(&name)?;
+                let Value::Array(classes) = classes else {
+                    return Err(invalid_field(
+                        "plugins",
+                        format!("{name} must list the classes granted, such as [read, write]"),
+                    ));
+                };
+                let mut granted = vec!["read".to_owned()];
+                for class in classes {
+                    let Value::String(class) = class else {
+                        return Err(invalid_field("plugins", "classes must be read or write"));
+                    };
+                    if class != "read" && class != "write" {
+                        return Err(invalid_field(
+                            "plugins",
+                            format!("{name} grants {class}; only read and write can be granted"),
+                        ));
+                    }
+                    if !granted.contains(&class) {
+                        granted.push(class);
+                    }
+                }
+                granted.sort();
+                plugins.insert(name, granted);
+            }
+        }
+        Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            return Err(invalid_field(
+                "plugins",
+                "expected a list of plugin names or a map from name to classes",
+            ));
+        }
+    }
+    Ok(plugins)
+}
+
+fn validate_plugin_name(name: &str) -> Result<(), AgentSpecError> {
+    let valid = !name.is_empty()
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name.chars().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+        });
+    if valid {
+        return Ok(());
+    }
+    Err(invalid_field(
+        "plugins",
+        format!("{name:?} is not a plugin name; use lowercase letters, digits, and hyphens"),
+    ))
 }
 
 fn take_accepts(

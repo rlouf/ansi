@@ -459,5 +459,108 @@ optional members beyond §7, each a non-empty string or `null`:
   client that names sessions the same way whether or not it is attached to a
   server can keep one naming scheme. Absent, the runtime mints one.
 
+The runtime may advertise application methods in its initialization config's
+`client_methods` array. Only a peer with the client role may call those exact
+names. Unadvertised methods remain unavailable, and this list cannot override
+reserved protocol names, request directions, or shutdown authority. The
+application validates extension parameters; the transport contains no job policy.
+
 The runtime also accepts `ansi.*` events through `events.publish`. They are
 facts, never queueable ingress (see the journal-v0 appendix).
+
+`session.start` and `session.send` accept an optional `revision_id`, a non-empty
+string or `null`. It selects an immutable revision already retained in the
+shared revision archive, independently of the server's active project. Unknown
+revisions or revisions without the session's agent are rejected before queueing.
+Omitting it uses the server's active revision.
+
+`ansi.runtime.serve` takes no parameters. It reloads the host's project and
+activates scheduled-agent capacity in a host that was started automatically
+for explicit sessions. It does not restart the host or replace revisions
+pinned by existing turns.
+
+`session.start` and `session.send` additionally accept an optional `context`
+object. Dispatch persists it unchanged on the requested-message event in the
+same transaction as the queue binding; retries with the same idempotency key
+must retain the same context. IPC validates the object shape, while the host
+validates its contents before queueing.
+
+The ansi host accepts `{"mode":"shell","cwd":"/absolute/path"}` or
+`{"mode":"standalone","cwd":"/absolute/path"}`. Shell context also accepts
+`strict_filter`, a boolean defaulting to false. Mode and cwd are required;
+unknown fields, unknown modes, relative paths, and `null` are rejected. Mode
+selects tool policy and response presentation independently of cwd. When
+context is absent, the host uses ordinary agent behavior and the queued
+revision's agent directory. It never inherits mode from earlier turns.
+
+### `ansi.jobs`
+
+The host advertises this client-role method. `action` selects the operation;
+there is no job policy in the generic IPC transport. The host rejects internal
+actions beginning with `_` on this endpoint. Worker calls reach the actor
+directly, rather than gaining those actions through a client-role connection.
+
+| Action | Required parameters | Result |
+|---|---|---|
+| `admit` | `key`, `objective`, `cwd`; human calls also provide registered `parent`, retained `revision_id`, and `agent` | one durable job status |
+| `list` | none | `jobs` and incomplete `setups` arrays |
+| `show` | `id` | job status, or retained incomplete setup |
+| `send` | `id`, `text`; optional retry `key` | queues a follow-up in the same job/worktree |
+| `cancel` | `id` | records cancellation of the subtree |
+| `ask` | active executor `lease`, `text` | one durable question |
+| `questions` | `id` | retained questions and their answers/owners |
+| `question_show` | `question_id`, plus executor `lease` or session `id` | question, answer, and execution readiness |
+| `claim_input` | `id`, `question_id`, `pid`, `owner` | exclusive input ownership |
+| `answer` | `id`, `text`; optional `question_id`, `owner` | the durable answer |
+| `wait_on`, `wait_off` | active executor `lease`, child `id` | waiting state and resumption readiness |
+| `history_notice` | registered human shell `id`, absolute `path` | registers its completion notice |
+
+Admission may include explicit `stdin`, `history_notice`, and `strict_filter`.
+A model call includes its executor `lease`; the host derives parent, agent,
+revision, and tree policy from that lease, and rejects inactive/cancelled leases.
+Its cwd defaults to the executor's cwd. The `(parent, key)` admission identity
+is retry-stable; a different objective under that identity is rejected. A
+partially prepared worktree is inspectable and cannot be silently retried with
+the same key. Queue insertion atomically retains job lineage, the immutable
+input snapshot, invocation context, selected agent locks, and pinned limits.
+Direct `session.start/send` cannot submit job context or bypass this admission.
+
+A job ID is its durable session ID, distinct from turn/run IDs, client PIDs,
+and native shell job numbers. Its status is `queued`, `running`, `waiting`,
+`completed`, `failed`, `cancelled`, `blocked`, or `interrupted`; incomplete setup
+is `setup_failed`. Status includes lineage, workspace, questions, budget charge,
+latest turn identity, answer when available, result, and a full trace reference.
+`attach` and `wait` are CLI followers of durable session events, not separate
+protocol actions. A new attachment replays by cursor; bounded notifications are
+hints and cannot block execution behind a stopped client.
+
+Input ownership includes a process start stamp to distinguish PID reuse. A live
+owner keeps the question even while stopped; a dead owner can be replaced.
+Answer retries with the same question, text, and actor retain one answer.
+Model supervisors may answer direct children explicitly. A strict filter's
+question blocks the turn with no successful artifact. Waiting workers yield
+slots and authored locks, and must reacquire them before resuming.
+
+SIGINT/SIGTERM or `cancel` requests cancellation; EOF, terminal loss, stopped
+clients, and SIGKILL detach. Daemon recovery finishes recorded cancellation and
+interrupts abandoned started work without replaying unknown effects. Exactly
+one compact result joins each terminal child turn to its parent by queue ID;
+inspection, waits, and attachment do not create additional joins.
+
+### `ansi.plugin.invoke`
+
+A plugin shim, the `ansi` binary run under a plugin's name inside a shell
+the broker equipped, sends one request over the Unix socket named by
+`ANSI_PLUGIN_SOCKET` and reads one reply. The framing is this
+specification's; the session rules of §§4–10 do not apply, since one
+connection carries exactly one exchange.
+
+Request params: `token` (the lease from `ANSI_PLUGIN_TOKEN`), `plugin` (the
+program name), `argv` (the arguments after it), `cwd` (where a file result
+is written). Result: `exit_code`, `stdout`, `stderr`, and optionally `file`
+(`path`, `bytes_base64`). A protocol-level failure is a JSON-RPC error.
+
+Enabled built-in web access uses this same exchange: `web search 'query'`
+sends `plugin: "web"` and `argv: ["search", "query"]`. The broker validates
+the lease before parsing arguments or contacting the provider. Help is written
+to stdout; argument errors go to stderr with a nonzero exit code.

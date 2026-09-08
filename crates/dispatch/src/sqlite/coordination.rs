@@ -117,6 +117,85 @@ impl Dispatch {
         claim_is_current_in(&self.connection, claim, now_ms)
     }
 
+    /// Lets a waiting parent yield exclusion without making its invocation claimable again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when ownership cannot be checked or locks cannot be released.
+    pub fn suspend_claim_locks(
+        &mut self,
+        claim: &QueueClaim,
+        now_ms: i64,
+    ) -> Result<bool, DispatchError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| database_error("begin lock suspension", error))?;
+        if !claim_is_current_in(&transaction, claim, now_ms)? {
+            return Ok(false);
+        }
+        transaction
+            .execute(
+                "DELETE FROM locks WHERE owner = ?1",
+                params![claim.token.as_str()],
+            )
+            .map_err(|error| database_error("suspend claim locks", error))?;
+        transaction
+            .commit()
+            .map_err(|error| database_error("commit lock suspension", error))?;
+        Ok(true)
+    }
+
+    /// Restores a waiting invocation's authored exclusion before its next action.
+    ///
+    /// No lock is acquired if any other live owner conflicts. Repeated calls by
+    /// the same claim are idempotent; expired or replaced claims remain fenced.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when the claim, queue item, or lock transaction is unavailable.
+    pub fn resume_claim_locks(
+        &mut self,
+        claim: &QueueClaim,
+        now_ms: i64,
+    ) -> Result<bool, DispatchError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| database_error("begin lock resumption", error))?;
+        if !claim_is_current_in(&transaction, claim, now_ms)? {
+            return Ok(false);
+        }
+        let item = super::routing::load_queue_item(&transaction, claim.queue_item_id.as_str())?
+            .ok_or_else(|| corrupt_projection("queue_items", "queue_item_id"))?;
+        for key in item.lock_keys() {
+            let owner: Option<String> = transaction.query_row(
+                "SELECT owner FROM locks WHERE lock_key = ?1 AND expires_at > ?2 AND owner != ?3",
+                params![key, now_ms, claim.token.as_str()], |row| row.get(0)).optional()
+                .map_err(|error| database_error("check suspended lock conflict", error))?;
+            if owner.is_some() {
+                return Ok(false);
+            }
+        }
+        let expires: i64 = transaction
+            .query_row(
+                "SELECT claimed_until FROM queue_claims WHERE claim_token = ?1",
+                params![claim.token.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|error| database_error("read resumed claim deadline", error))?;
+        for key in item.lock_keys() {
+            transaction.execute("INSERT INTO locks (lock_key, owner, acquired_at, expires_at) VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(lock_key) DO UPDATE SET owner = excluded.owner, acquired_at = excluded.acquired_at, expires_at = excluded.expires_at",
+                params![key, claim.token.as_str(), now_ms, expires])
+                .map_err(|error| database_error("resume claim lock", error))?;
+        }
+        transaction
+            .commit()
+            .map_err(|error| database_error("commit lock resumption", error))?;
+        Ok(true)
+    }
+
     /// Renews one current claim and every lock held by its exact token.
     ///
     /// # Errors

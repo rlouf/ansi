@@ -76,6 +76,9 @@ pub struct HumanTurnPresenter<W> {
     mode: PresentationMode,
     digest: Option<TurnDigest>,
     hint: DetailHint,
+    style: OutputStyle,
+    durable_plain_activity: bool,
+    plain_activity: Option<ActivityKind>,
 }
 
 impl<W: Write> HumanTurnPresenter<W> {
@@ -87,6 +90,9 @@ impl<W: Write> HumanTurnPresenter<W> {
             mode: PresentationMode::Detailed,
             digest: None,
             hint: DetailHint::ReplShow,
+            style,
+            durable_plain_activity: false,
+            plain_activity: None,
         }
     }
 
@@ -114,6 +120,25 @@ impl<W: Write> HumanTurnPresenter<W> {
         self
     }
 
+    /// Keeps shell activity inspectable when stderr is redirected.
+    pub(crate) fn with_durable_plain_activity(mut self) -> Self {
+        self.durable_plain_activity = self.style == OutputStyle::Plain;
+        self
+    }
+
+    /// Aligns terminal answers with tool results while preserving stdout for pipelines.
+    pub(crate) fn render_shell_answer(&mut self, text: &str) -> io::Result<()> {
+        if let Some(digest) = &mut self.digest {
+            digest.activities.clear();
+        }
+        self.renderer.render_shell_answer(text)
+    }
+
+    /// Separates a completed turn from the next shell prompt.
+    pub(crate) fn blank_line(&mut self) -> io::Result<()> {
+        self.renderer.blank_line()
+    }
+
     /// Starts rendering one submission under its turn number.
     ///
     /// # Errors
@@ -122,6 +147,7 @@ impl<W: Write> HumanTurnPresenter<W> {
     pub fn begin_submission(&mut self, turn: u64, mode: PresentationMode) -> io::Result<()> {
         self.renderer.set_turn(turn)?;
         self.mode = mode;
+        self.plain_activity = None;
         self.digest = match mode {
             PresentationMode::CompactAgentTurn => Some(TurnDigest::new(turn)),
             PresentationMode::Detailed => None,
@@ -213,6 +239,9 @@ impl<W: Write> HumanTurnPresenter<W> {
             }
             InterpreterEvent::ShellCommand(command) => {
                 digest.activities.start_command(command.clone());
+                if self.durable_plain_activity {
+                    self.renderer.render(output)?;
+                }
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
@@ -225,42 +254,80 @@ impl<W: Write> HumanTurnPresenter<W> {
                     | CommandOutcome::Signalled => true,
                 };
                 if !failed {
-                    digest.activities.finish_command(result.duration_millis);
+                    if self.durable_plain_activity {
+                        self.renderer.render(output)?;
+                    }
+                    digest
+                        .activities
+                        .finish_command(result.duration_millis, result.outcome);
                     let lines = digest.activities.rendered();
                     return self.renderer.render_transient_stack(&lines);
                 }
                 digest.commands_failed = digest.commands_failed.saturating_add(1);
+                if self.style == OutputStyle::Ansi {
+                    digest
+                        .activities
+                        .finish_command(result.duration_millis, result.outcome);
+                    let lines = digest.activities.rendered();
+                    return self.renderer.render_transient_stack(&lines);
+                }
                 let command = digest.activities.take_command();
-                if let Some(command) = command {
+                if !self.durable_plain_activity
+                    && let Some(command) = command
+                {
                     self.renderer
                         .render(&InterpreterEvent::ShellCommand(command))?;
                 }
-                self.renderer.render(output)?;
+                let mut result = result.clone();
+                result.excerpt.clear();
+                self.renderer
+                    .render(&InterpreterEvent::CommandResult(result))?;
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
             InterpreterEvent::Activity(activity) => {
                 digest.activities.observe(*activity);
+                if self.durable_plain_activity && self.plain_activity != Some(activity.kind) {
+                    let status = match activity.kind {
+                        ActivityKind::Thinking { attempt: 1 } => String::from("◌ thinking…"),
+                        ActivityKind::Thinking { attempt } => {
+                            format!("◌ thinking · attempt {attempt}…")
+                        }
+                        ActivityKind::Running => String::from("◌ running…"),
+                    };
+                    self.renderer.render(&InterpreterEvent::Status(status))?;
+                    self.plain_activity = Some(activity.kind);
+                }
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
             InterpreterEvent::ActivityFinished(activity) => {
                 digest.activities.finish(*activity);
+                self.plain_activity = None;
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
             InterpreterEvent::FileEdited(path) => {
                 digest.edited_files.insert(path.clone());
+                if self.durable_plain_activity {
+                    self.renderer.render(output)?;
+                }
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
             InterpreterEvent::ActionStarted(summary) => {
                 digest.activities.start_action(summary);
+                if self.durable_plain_activity {
+                    self.renderer.render(output)?;
+                }
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
             InterpreterEvent::Status(status) => {
                 digest.activities.start_status(status.clone());
+                if self.durable_plain_activity {
+                    self.renderer.render(output)?;
+                }
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
@@ -275,6 +342,8 @@ impl<W: Write> HumanTurnPresenter<W> {
             InterpreterEvent::Error(_error) => {
                 let activity = digest.activities.take_durable_active();
                 match activity {
+                    Some(DurableActivity::Command(_)) | Some(DurableActivity::Status(_))
+                        if self.durable_plain_activity => {}
                     Some(DurableActivity::Command(command)) => {
                         self.renderer
                             .render(&InterpreterEvent::ShellCommand(command))?;
@@ -344,6 +413,7 @@ impl TurnDigest {
         let marker = match completion {
             TurnOutcome::Succeeded => "✓ ",
             TurnOutcome::Failed => "✗ ",
+            TurnOutcome::Blocked => "○ blocked after ",
             TurnOutcome::Cancelled => "○ cancelled after ",
         };
         if let Some(hint) = hint.rendered(self.turn) {
@@ -492,13 +562,13 @@ impl ActivityStack {
         self.active = None;
         if let Some(label) = completed {
             self.push_completed(CompletedActivity {
-                label,
+                label: format!("✓ {label}"),
                 elapsed_millis,
             });
         }
     }
 
-    fn finish_command(&mut self, elapsed_millis: u64) {
+    fn finish_command(&mut self, elapsed_millis: u64, outcome: CommandOutcome) {
         let Some(ActiveActivity::Command {
             command,
             elapsed_millis: _active_elapsed_millis,
@@ -506,7 +576,12 @@ impl ActivityStack {
         else {
             return;
         };
-        let label = format!("ran · $ {command}");
+        let label = match outcome {
+            CommandOutcome::Succeeded => format!("✓ ran · $ {command}"),
+            CommandOutcome::Failed | CommandOutcome::TimedOut | CommandOutcome::Signalled => {
+                format!("✗ failed · $ {command}")
+            }
+        };
         self.active = None;
         self.push_completed(CompletedActivity {
             label,
@@ -588,7 +663,7 @@ struct CompletedActivity {
 impl CompletedActivity {
     fn rendered(&self) -> String {
         let elapsed = activity_elapsed(self.elapsed_millis);
-        format!("✓ {}{elapsed}", self.label)
+        format!("{}{elapsed}", self.label)
     }
 }
 
@@ -866,27 +941,82 @@ mod tests {
     }
 
     #[test]
-    fn compact_turn_keeps_failed_command_evidence() {
-        let mut presenter = HumanTurnPresenter::new(Vec::new(), 1, OutputStyle::Ansi);
-        presenter
-            .begin_submission(1, PresentationMode::CompactAgentTurn)
-            .unwrap();
-        presenter
-            .render(&InterpreterEvent::ShellCommand(String::from("cargo test")))
-            .unwrap();
-        presenter
-            .render(&InterpreterEvent::CommandResult(command_result(
+    fn compact_command_failures_join_the_stack_and_retain_evidence_for_details() {
+        for (outcome, expected) in [
+            (
                 CommandOutcome::Failed,
-            )))
-            .unwrap();
-        presenter.finish_turn(TurnOutcome::Failed).unwrap();
+                "failed · exit 1 · 140ms · 30 lines captured",
+            ),
+            (
+                CommandOutcome::TimedOut,
+                "timed out · 140ms · 30 lines captured",
+            ),
+            (
+                CommandOutcome::Signalled,
+                "terminated by signal · 140ms · 30 lines captured",
+            ),
+        ] {
+            for (style, durable_plain) in [
+                (OutputStyle::Ansi, false),
+                (OutputStyle::Plain, false),
+                (OutputStyle::Plain, true),
+            ] {
+                let mut presenter = HumanTurnPresenter::new(Vec::new(), 1, style);
+                if durable_plain {
+                    presenter = presenter.with_durable_plain_activity();
+                }
+                presenter
+                    .begin_submission(1, PresentationMode::CompactAgentTurn)
+                    .unwrap();
+                presenter
+                    .render(&InterpreterEvent::ShellCommand(String::from("cargo test")))
+                    .unwrap();
+                let mut result = command_result(outcome);
+                result.duration_millis = 140;
+                result.captured_lines = 30;
+                result.excerpt = vec![String::from("Retained failure evidence")];
+                let event = InterpreterEvent::CommandResult(result);
+                presenter.render(&event).unwrap();
+                presenter
+                    .render(&InterpreterEvent::Activity(InterpreterActivity {
+                        kind: ActivityKind::Thinking { attempt: 1 },
+                        elapsed_millis: 0,
+                    }))
+                    .unwrap();
+                presenter.finish_turn(TurnOutcome::Failed).unwrap();
 
-        let output = String::from_utf8(presenter.into_inner().unwrap()).unwrap();
-        assert!(output.contains("$ cargo test"));
-        assert!(output.contains("failed · exit 1"));
-        assert!(output.contains("✗ 1 command failed"), "{output:?}");
-        assert!(output.contains("· /show 1 for details"), "{output:?}");
-        assert!(!output.contains("✓ ran · $ cargo test"));
+                let output = String::from_utf8(presenter.into_inner().unwrap()).unwrap();
+                assert!(output.contains("$ cargo test"), "{output:?}");
+                match style {
+                    OutputStyle::Ansi => {
+                        assert!(!output.contains(expected), "{output:?}");
+                        let start = output.rfind("✗ failed · $ cargo test").unwrap();
+                        let mut rows = output[start..].split("\r\n");
+                        assert!(rows.next().unwrap().contains("✗ failed · $ cargo test"));
+                        assert!(rows.next().unwrap().contains("◌ thinking"), "{output:?}");
+                        assert!(!output.contains("$ cargo test\x1b[0m\n"), "{output:?}");
+                    }
+                    OutputStyle::Plain => {
+                        assert!(output.contains(expected), "{output:?}");
+                        assert_eq!(output.matches(expected).count(), 1, "{output:?}");
+                        assert!(!output.contains("✗ failed · $ cargo test"), "{output:?}");
+                    }
+                }
+                assert!(!output.contains("Retained failure evidence"), "{output:?}");
+                assert!(output.contains("✗ 1 command failed"), "{output:?}");
+                assert!(output.contains("· /show 1 for details"), "{output:?}");
+                assert!(!output.contains("✓ ran · $ cargo test"));
+
+                let mut details = HumanTurnPresenter::new(Vec::new(), 1, style);
+                details
+                    .begin_submission(1, PresentationMode::Detailed)
+                    .unwrap();
+                details.render(&event).unwrap();
+                let details = String::from_utf8(details.into_inner().unwrap()).unwrap();
+                assert!(details.contains(expected), "{details:?}");
+                assert!(details.contains("Retained failure evidence"), "{details:?}");
+            }
+        }
     }
 
     #[test]
@@ -915,10 +1045,17 @@ mod tests {
         }
 
         let output = String::from_utf8(presenter.into_inner().unwrap()).unwrap();
-        let failure = output.find("failed · exit 1").unwrap();
         let retained = output.rfind("✓ read src/parser.rs").unwrap();
-        assert!(failure < retained, "{output:?}");
-        assert!(output[retained..].contains("◌ thinking"), "{output:?}");
+        let mut rows = output[retained..].split("\r\n");
+        assert!(rows.next().unwrap().contains("✓ read src/parser.rs"));
+        assert!(
+            rows.next()
+                .unwrap()
+                .contains("✗ failed · $ cargo test parser"),
+            "{output:?}"
+        );
+        assert!(rows.next().unwrap().contains("◌ thinking"), "{output:?}");
+        assert!(!output.contains("failed · exit 1"), "{output:?}");
     }
 
     #[test]
@@ -998,6 +1135,16 @@ mod tests {
         assert_eq!(
             digest.summary(TurnOutcome::Cancelled, 11_000, &DetailHint::ReplShow),
             "○ cancelled after 4 steps · 11s · /show 12 for details"
+        );
+    }
+
+    #[test]
+    fn blocked_summary_distinguishes_an_unmet_prerequisite_from_failure() {
+        let mut digest = TurnDigest::new(1);
+        digest.model_steps = 2;
+        assert_eq!(
+            digest.summary(TurnOutcome::Blocked, 1_000, &DetailHint::Omitted),
+            "○ blocked after 2 steps · 1s"
         );
     }
 

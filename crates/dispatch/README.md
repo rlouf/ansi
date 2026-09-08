@@ -1,5 +1,10 @@
 # ansi-dispatch
 
+Direct session requests can retain authored lock keys. A waiting runtime worker
+may suspend those locks while keeping its fenced invocation claim, then
+atomically reacquire all of them before continuing. Conflicting or stale claims
+cannot partially acquire locks or resume execution.
+
 `ansi-dispatch` owns the durable runtime boundary below authored Zeta agents.
 Its current surface provides:
 

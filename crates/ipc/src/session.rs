@@ -718,7 +718,7 @@ impl Session {
             }
             return validate_fixed_request(method, params);
         }
-        if is_client_method(method) {
+        if self.accepts_client_method(method) {
             if !self.has_peer_role(Role::Client) {
                 return method_not_found(method);
             }
@@ -764,7 +764,7 @@ impl Session {
             }
             return validate_fixed_request(method, params);
         }
-        if is_client_method(method) {
+        if self.accepts_client_method(method) {
             if !self.has_peer_role(Role::Client) {
                 return method_not_found(method);
             }
@@ -820,6 +820,31 @@ impl Session {
         };
         for role in &params.roles {
             if *role == expected {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn accepts_client_method(&self, method: &str) -> bool {
+        if is_client_method(method) {
+            return true;
+        }
+        if method_is_reserved(method) {
+            return false;
+        }
+        let Some(initialized) = self.initialization_result() else {
+            return false;
+        };
+        let Some(methods) = initialized
+            .config
+            .get("client_methods")
+            .and_then(Value::as_array)
+        else {
+            return false;
+        };
+        for declared in methods {
+            if declared.as_str() == Some(method) {
                 return true;
             }
         }

@@ -1,0 +1,17 @@
+[package]
+name = "ansi-plugin"
+description = "The pure plugin model: manifests, curated commands, projection to a tool catalogue, rendering, and permissions."
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+ansi-substrate = { path = "../substrate" }
+base64 = "0.22"
+clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context", "string"] }
+jsonschema.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+yaml_serde.workspace = true

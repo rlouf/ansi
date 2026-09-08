@@ -26,6 +26,8 @@ pub mod backend;
 mod codex_auth;
 mod host_model;
 pub mod interactive;
+pub mod mcp;
+pub mod plugins;
 pub mod process_executor;
 pub mod project_revision;
 pub mod projection;
@@ -38,9 +40,11 @@ mod timeline;
 pub use backend::{Backend, BackendError, ProgressSource, SubmittedTurn, TurnProgress};
 pub use codex_auth::{CodexAuthError, CredentialStore, codex_credentials};
 pub use interactive::{
-    INTERACTIVE_AGENT, InteractiveAgent, InteractiveConfig, InteractiveHost,
-    instructions_with_skills, session_name_event, validate_session_name,
+    INTERACTIVE_AGENT, InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext,
+    ShellCommandRecord, append_session_event, instructions_with_skills, session_name_event,
+    shell_binding_event, shell_command_event, validate_session_name,
 };
+pub use mcp::{McpClient, McpError};
 pub use process_executor::{ProcessExecutor, ProcessExecutorConfig, ProcessLaunch};
 pub use project_revision::{
     ActiveAgent, ActiveProjectStatus, ExecutorProfile, ExecutorReuse, Project, ProjectError,
@@ -550,6 +554,10 @@ async fn serve_local_connection(
     let shutdown_direction = match purpose {
         LocalSocketPurpose::Application => {
             config.supported_roles = vec![Role::Client, Role::Source];
+            config.config.insert(
+                "client_methods".to_owned(),
+                serde_json::json!(["ansi.runtime.serve", "ansi.jobs"]),
+            );
             ShutdownDirection::Disabled
         }
         LocalSocketPurpose::Control => {
