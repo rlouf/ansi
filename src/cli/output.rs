@@ -9,15 +9,14 @@ use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use nix::poll::{PollFd, PollFlags, poll};
-use nix::sys::stat::{SFlag, fstat};
-
+use nix::sys::stat::fstat;
 use serde_json::{Value, json};
 
 use crate::interpreter::{
     ActivityKind, CommandOutcome, InterpreterActivity, InterpreterError, InterpreterEvent,
     InterpreterOutcome, InterpreterRequest, SessionHost, TurnOutcome,
 };
+use crate::ui::terminal::{background_process, require_open_output};
 use crate::ui::{DetailHint, HumanTurnPresenter, OutputStyle, PresentationMode, ReplRenderer};
 
 use super::CliError;
@@ -186,7 +185,7 @@ pub(super) struct JobOutput<W>(W, &'static str, Arc<AtomicBool>);
 
 impl<W: Write + IsTerminal + AsFd> Write for JobOutput<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if super::entry::background_process() {
+        if background_process() {
             if self.0.is_terminal() {
                 self.2.store(true, Ordering::SeqCst);
                 return Ok(bytes.len());
@@ -331,33 +330,6 @@ impl<T: Write, W: Write> ShellOutput<T, W> {
     fn into_inner(self) -> io::Result<(T, W)> {
         Ok((self.trace.into_inner()?, self.writer))
     }
-}
-
-fn require_open_output(stream: &impl AsFd) -> io::Result<()> {
-    let metadata = fstat(stream).map_err(|error| match error {
-        nix::errno::Errno::EBADF => {
-            io::Error::new(io::ErrorKind::BrokenPipe, "output stream closed")
-        }
-        error => io::Error::from_raw_os_error(error as i32),
-    })?;
-    let kind = SFlag::from_bits_truncate(metadata.st_mode & SFlag::S_IFMT.bits());
-    if kind != SFlag::S_IFIFO && kind != SFlag::S_IFSOCK {
-        return Ok(());
-    }
-    let mut descriptors = [PollFd::new(stream.as_fd(), PollFlags::POLLOUT)];
-    match poll(&mut descriptors, 0_u8) {
-        Ok(_ready) => {}
-        Err(nix::errno::Errno::EINTR) => return Ok(()),
-        Err(error) => return Err(io::Error::from_raw_os_error(error as i32)),
-    }
-    let flags = descriptors[0].revents().unwrap_or_else(PollFlags::empty);
-    if flags.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL) {
-        return Err(io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            "output stream closed",
-        ));
-    }
-    Ok(())
 }
 
 /// Keeps only the assistant text that follows the last tool activity.
@@ -999,28 +971,6 @@ mod tests {
         assert!(!trace.contains('✗'));
         assert!(trace.ends_with("\n\n"));
         assert!(artifact.is_empty());
-    }
-
-    #[test]
-    fn null_device_and_regular_file_are_valid_output_streams() {
-        let null = std::fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/null")
-            .unwrap();
-        super::require_open_output(&null).unwrap();
-        let file = tempfile::tempfile().unwrap();
-        super::require_open_output(&file).unwrap();
-    }
-
-    #[test]
-    fn disconnected_output_is_detected_before_writing_an_answer() {
-        let (consumer, output) = nix::unistd::pipe().unwrap();
-        super::require_open_output(&output).unwrap();
-        drop(consumer);
-        assert_eq!(
-            super::require_open_output(&output).unwrap_err().kind(),
-            std::io::ErrorKind::BrokenPipe
-        );
     }
 
     #[test]
