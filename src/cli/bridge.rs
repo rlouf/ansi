@@ -226,28 +226,7 @@ fn follow_turn(
     run: String,
 ) -> Result<(), CliError> {
     let client = JobClient::ensure(workspace, database)?;
-    let mut host = InteractiveHost::attach(
-        InteractiveConfig {
-            model: None,
-            workspace: workspace.to_path_buf(),
-            database: database.to_path_buf(),
-            agent: InteractiveAgent::BuiltIn { instructions: None },
-            session: Some(session.to_owned()),
-            name: None,
-            step_budget: StepBudget::Unlimited,
-        },
-        client.socket(),
-    )
-    .map_err(session_backend_error)?;
-    host.configure_invocation(
-        InvocationContext::Shell {
-            cwd: std::env::current_dir()?,
-            strict_filter: false,
-            external_execution: Some(execution_policy()),
-        },
-        None,
-    )
-    .map_err(session_backend_error)?;
+    let mut host = attach_bridge_host(&client, workspace, database, session)?;
     let job = JobRef {
         queue_item_id: queue,
         run_id: run,
@@ -294,54 +273,109 @@ fn follow_turn(
     Ok(())
 }
 
-/// Fetches the next command the runtime wants staged, and posts the result
-/// of the one that finished.
+/// Attaches to the session at the runtime with the shell execution policy.
+fn attach_bridge_host(
+    client: &JobClient,
+    workspace: &Path,
+    database: &Path,
+    session: &str,
+) -> Result<InteractiveHost, CliError> {
+    let mut host = InteractiveHost::attach(
+        InteractiveConfig {
+            model: None,
+            workspace: workspace.to_path_buf(),
+            database: database.to_path_buf(),
+            agent: InteractiveAgent::BuiltIn { instructions: None },
+            session: Some(session.to_owned()),
+            name: None,
+            step_budget: StepBudget::Unlimited,
+        },
+        client.socket(),
+    )
+    .map_err(session_backend_error)?;
+    host.configure_invocation(
+        InvocationContext::Shell {
+            cwd: std::env::current_dir()?,
+            strict_filter: false,
+            external_execution: Some(execution_policy()),
+        },
+        None,
+    )
+    .map_err(session_backend_error)?;
+    Ok(host)
+}
+
+/// Reports on the staged command while there is one, otherwise stages the
+/// next command the runtime wants.
 fn service_staged(bridge: &mut Bridge, client: &JobClient) -> io::Result<()> {
-    if let Some(pending) = &mut bridge.pending {
-        if pending.progress == Progress::Started {
-            pending.progress = Progress::StartReported;
-            client
-                .call(JobAction::ExecutionStarted {
-                    id: &bridge.session,
-                    request: &pending.request,
-                })
-                .map_err(io::Error::other)?;
-        }
-        let Some(disposition) = pending.disposition.take() else {
-            return Ok(());
-        };
-        let pending = bridge.pending.take().expect("checked above");
-        let (output, written) = read_result(&pending.result)?;
-        let output = if written {
-            output
-        } else {
-            "[nothing was written to ~result; to read the output, run: command |& tee ~result]"
-                .to_owned()
-        };
-        let replaced = "the command was replaced or rejected by the person";
-        let (status, cwd, error) = match disposition {
-            Disposition::Ran { status, cwd } => (status, cwd, None),
-            Disposition::Replaced { status, cwd } => (status, cwd, Some(replaced)),
-            Disposition::Rejected => (-1, String::new(), Some(replaced)),
-        };
-        let _removed = std::fs::remove_file(&pending.result);
+    if bridge.pending.is_some() {
+        return report_staged(bridge, client);
+    }
+    stage_next(bridge, client)
+}
+
+/// Tells the runtime the staged command started and, once the person is
+/// done with it, what it left behind.
+fn report_staged(bridge: &mut Bridge, client: &JobClient) -> io::Result<()> {
+    let Some(pending) = &mut bridge.pending else {
+        return Ok(());
+    };
+    if pending.progress == Progress::Started {
+        pending.progress = Progress::StartReported;
         client
-            .call(JobAction::ExecutionResult {
+            .call(JobAction::ExecutionStarted {
                 id: &bridge.session,
                 request: &pending.request,
-                cwd: &cwd,
-                error,
-                output: ExecutionOutput {
-                    status,
-                    stdout: &output,
-                    stderr: "",
-                    duration_ms: u64::try_from(pending.began.elapsed().as_millis())
-                        .unwrap_or(u64::MAX),
-                },
             })
             .map_err(io::Error::other)?;
-        return Ok(());
     }
+    let Some(disposition) = pending.disposition.take() else {
+        return Ok(());
+    };
+    let pending = bridge.pending.take().expect("checked above");
+    report_result(&bridge.session, client, &pending, disposition)
+}
+
+fn report_result(
+    session: &str,
+    client: &JobClient,
+    pending: &Staged,
+    disposition: Disposition,
+) -> io::Result<()> {
+    let (output, written) = read_result(&pending.result)?;
+    let output = if written {
+        output
+    } else {
+        "[nothing was written to ~result; to read the output, run: command |& tee ~result]"
+            .to_owned()
+    };
+    let replaced = "the command was replaced or rejected by the person";
+    let (status, cwd, error) = match disposition {
+        Disposition::Ran { status, cwd } => (status, cwd, None),
+        Disposition::Replaced { status, cwd } => (status, cwd, Some(replaced)),
+        Disposition::Rejected => (-1, String::new(), Some(replaced)),
+    };
+    let _removed = std::fs::remove_file(&pending.result);
+    client
+        .call(JobAction::ExecutionResult {
+            id: session,
+            request: &pending.request,
+            cwd: &cwd,
+            error,
+            output: ExecutionOutput {
+                status,
+                stdout: &output,
+                stderr: "",
+                duration_ms: u64::try_from(pending.began.elapsed().as_millis()).unwrap_or(u64::MAX),
+            },
+        })
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+/// Offers the runtime's next request at the prompt, once the model has
+/// announced the same command in the transcript.
+fn stage_next(bridge: &mut Bridge, client: &JobClient) -> io::Result<()> {
     let value = client
         .call(JobAction::ExecutionRequests {
             id: &bridge.session,
