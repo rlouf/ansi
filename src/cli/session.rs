@@ -73,8 +73,13 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
     let shell_stage = args.shell_stage.clone();
     let cancelled = Arc::new(AtomicBool::new(false));
     let received = Arc::new(AtomicUsize::new(0));
+    let signals = if shell_bound {
+        Signals::InterruptAndTerminate
+    } else {
+        Signals::Interrupt
+    };
     let input_signal =
-        CancellationSignal::register(Arc::clone(&cancelled), Arc::clone(&received), shell_bound)?;
+        CancellationSignal::register(Arc::clone(&cancelled), Arc::clone(&received), signals)?;
     let launch = match resolve_launch(args, shared, &cancelled) {
         Ok(launch) => launch,
         Err(_error) if cancelled.load(Ordering::SeqCst) => {
@@ -115,11 +120,8 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
             })?;
         }
     }
-    let _signal = CancellationSignal::register(
-        backend.cancellation_flag(),
-        Arc::clone(&received),
-        shell_bound,
-    )?;
+    let _signal =
+        CancellationSignal::register(backend.cancellation_flag(), Arc::clone(&received), signals)?;
     drop(input_signal);
     if cancelled.load(Ordering::SeqCst) {
         return Ok(interruption_exit_code(&received));
@@ -422,12 +424,7 @@ fn run_one_shot(
     let exit_code = if shell_bound && action.action.is_err() {
         1
     } else {
-        match action.completion {
-            TurnOutcome::Succeeded => 0,
-            TurnOutcome::Failed => 1,
-            TurnOutcome::Blocked => 3,
-            TurnOutcome::Cancelled => 130,
-        }
+        exit_code(action.completion)
     };
     output.finish()?;
     if output.is_human() {
@@ -473,10 +470,25 @@ fn resolve_prompt_input(
     }
 }
 
+/// The exit code of a turn the runtime could not finish for the person.
+pub(super) const EXIT_BLOCKED: u8 = 3;
+/// The exit code of a turn a signal interrupted, when the signal is unknown.
+pub(super) const EXIT_INTERRUPTED: u8 = 130;
+
+/// The process exit code for how a turn ended.
+pub(super) const fn exit_code(outcome: TurnOutcome) -> u8 {
+    match outcome {
+        TurnOutcome::Succeeded => 0,
+        TurnOutcome::Failed => 1,
+        TurnOutcome::Blocked => EXIT_BLOCKED,
+        TurnOutcome::Cancelled => EXIT_INTERRUPTED,
+    }
+}
+
 pub(super) fn interruption_exit_code(received: &AtomicUsize) -> u8 {
     match received.load(Ordering::SeqCst) {
-        0 => 130,
-        signal => u8::try_from(128 + signal).unwrap_or(130),
+        0 => EXIT_INTERRUPTED,
+        signal => u8::try_from(128 + signal).unwrap_or(EXIT_INTERRUPTED),
     }
 }
 
@@ -484,38 +496,30 @@ pub(super) struct CancellationSignal {
     registrations: Vec<signal_hook::SigId>,
 }
 
-impl CancellationSignal {
-    pub(super) fn job(cancelled: Arc<AtomicBool>, received: Arc<AtomicUsize>) -> io::Result<Self> {
-        let mut registration = Self {
-            registrations: Vec::new(),
-        };
-        for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
-            registration
-                .registrations
-                .push(signal_hook::flag::register_usize(
-                    signal,
-                    Arc::clone(&received),
-                    signal as usize,
-                )?);
-            registration
-                .registrations
-                .push(signal_hook::flag::register(signal, Arc::clone(&cancelled))?);
-        }
-        Ok(registration)
-    }
+/// Which signals cancel the turn.
+#[derive(Clone, Copy)]
+pub(super) enum Signals {
+    /// Ctrl-C at a person's terminal.
+    Interrupt,
+    /// Ctrl-C and the SIGTERM an integrated shell or a runtime sends.
+    InterruptAndTerminate,
+}
 
-    fn register(
+impl CancellationSignal {
+    pub(super) fn register(
         cancelled: Arc<AtomicBool>,
         received: Arc<AtomicUsize>,
-        shell_bound: bool,
+        signals: Signals,
     ) -> io::Result<Self> {
         let mut registration = Self {
             registrations: Vec::new(),
         };
-        let mut signals = vec![signal_hook::consts::SIGINT];
-        if shell_bound {
-            signals.push(signal_hook::consts::SIGTERM);
-        }
+        let signals = match signals {
+            Signals::Interrupt => vec![signal_hook::consts::SIGINT],
+            Signals::InterruptAndTerminate => {
+                vec![signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM]
+            }
+        };
         for signal in signals {
             registration
                 .registrations

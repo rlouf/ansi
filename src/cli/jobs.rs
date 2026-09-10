@@ -16,7 +16,10 @@ use super::job_client::{
     open_question,
 };
 use super::output::CliOutput;
-use super::session::{CancellationSignal, interruption_exit_code, open_host, resolve_launch};
+use super::session::{
+    CancellationSignal, EXIT_BLOCKED, Signals, exit_code, interruption_exit_code, open_host,
+    resolve_launch,
+};
 use super::{CliError, session_backend_error, usage_error};
 use crate::host::{
     Backend, InteractiveAgent, InteractiveConfig, InteractiveHost, Projection, shell_binding_event,
@@ -95,7 +98,11 @@ pub(super) fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result
     let notice = args.shell_history_notice.clone();
     let cancelled = Arc::new(AtomicBool::new(false));
     let received = Arc::new(AtomicUsize::new(0));
-    let _signal = CancellationSignal::job(Arc::clone(&cancelled), Arc::clone(&received))?;
+    let _signal = CancellationSignal::register(
+        Arc::clone(&cancelled),
+        Arc::clone(&received),
+        Signals::InterruptAndTerminate,
+    )?;
     let launch = resolve_launch(args, shared, &cancelled)?;
     let prompt = launch
         .prompt
@@ -245,7 +252,11 @@ pub(super) fn configure_questions(
 fn run_ask(client: &JobClient, text: &str) -> Result<u8, CliError> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let received = Arc::new(AtomicUsize::new(0));
-    let _signal = CancellationSignal::job(Arc::clone(&cancelled), Arc::clone(&received))?;
+    let _signal = CancellationSignal::register(
+        Arc::clone(&cancelled),
+        Arc::clone(&received),
+        Signals::InterruptAndTerminate,
+    )?;
     let asked = client.call(JobAction::Ask { text })?;
     let question_id = asked["question_id"].as_str().unwrap_or_default();
     loop {
@@ -331,7 +342,11 @@ pub(super) fn run_job_attachment(shared: SharedArgs, id: &str, json: bool) -> Re
         .to_owned();
     let cancelled = Arc::new(AtomicBool::new(false));
     let received = Arc::new(AtomicUsize::new(0));
-    let _signal = CancellationSignal::job(Arc::clone(&cancelled), Arc::clone(&received))?;
+    let _signal = CancellationSignal::register(
+        Arc::clone(&cancelled),
+        Arc::clone(&received),
+        Signals::InterruptAndTerminate,
+    )?;
     client.while_waiting_on(&id, || {
         follow_job_client(&database, &client, &job, json, &cancelled, &received)
     })
@@ -361,7 +376,11 @@ fn follow_job_client(
     )
     .map_err(session_backend_error)?;
     configure_questions(&mut host, client.socket())?;
-    let _signal = CancellationSignal::job(host.cancellation_flag(), Arc::clone(received))?;
+    let _signal = CancellationSignal::register(
+        host.cancellation_flag(),
+        Arc::clone(received),
+        Signals::InterruptAndTerminate,
+    )?;
     let mut output = CliOutput::job(1, json);
     let mut completion = TurnOutcome::Failed;
     let mut rendering = Ok(());
@@ -388,17 +407,12 @@ fn follow_job_client(
     if let Err(error) = result {
         if error.to_string().contains("job-needs-input:") {
             eprintln!("{error}");
-            return Ok(3);
+            return Ok(EXIT_BLOCKED);
         }
         return Err(session_backend_error(error));
     }
     if cancelled.load(Ordering::SeqCst) || received.load(Ordering::SeqCst) != 0 {
         return Ok(interruption_exit_code(received));
     }
-    Ok(match completion {
-        TurnOutcome::Succeeded => 0,
-        TurnOutcome::Failed => 1,
-        TurnOutcome::Blocked => 3,
-        TurnOutcome::Cancelled => 130,
-    })
+    Ok(exit_code(completion))
 }
