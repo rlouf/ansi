@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::args::{CliSessionArgs, PersistenceArgs, SharedArgs};
-use super::jobs::{configure_questions, job_call};
+use super::job_client::{JobAction, JobClient};
+use super::jobs::configure_questions;
 use super::output::{CliOutput, submit_interpreter_request};
 use super::{CliError, session_backend_error, usage_error};
 use crate::host::{InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext};
@@ -108,11 +109,10 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
     if shell_bound && let Some(socket) = served_socket(&database)? {
         configure_questions(&mut backend, &socket)?;
         if let Some(notice) = &shell_history_notice {
-            let client = crate::host::IpcClient::connect(&socket).map_err(session_backend_error)?;
-            job_call(
-                &client,
-                serde_json::json!({"action": "history_notice", "id": backend.session_name(), "path": notice}),
-            )?;
+            JobClient::connect(&socket)?.call(JobAction::HistoryNotice {
+                id: backend.session_name(),
+                path: notice,
+            })?;
         }
     }
     let _signal = CancellationSignal::register(

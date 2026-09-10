@@ -41,7 +41,7 @@ use crate::interpreter::{
     InterpreterError, InterpreterEvent, SessionHost as _, StepBudget, TurnOutcome,
 };
 
-use super::jobs::job_call;
+use super::job_client::{ExecutionOutput, JobAction, JobClient};
 use super::{CliError, session_backend_error};
 
 /// Supplies the integrated shell's command execution policy.
@@ -253,8 +253,7 @@ fn follow_turn(
     queue: String,
     run: String,
 ) -> Result<(), CliError> {
-    let socket = super::serve::ensure_job_runtime(workspace, database)?;
-    let client = crate::host::IpcClient::connect(&socket).map_err(session_backend_error)?;
+    let client = JobClient::ensure(workspace, database)?;
     let mut host = InteractiveHost::attach(
         InteractiveConfig {
             model: None,
@@ -265,7 +264,7 @@ fn follow_turn(
             name: None,
             step_budget: StepBudget::Unlimited,
         },
-        &socket,
+        client.socket(),
     )
     .map_err(session_backend_error)?;
     host.configure_invocation(
@@ -303,10 +302,10 @@ fn follow_turn(
     let result = host.follow_job(&job, &mut poll, &mut emit);
     let mut bridge = bridge.borrow_mut();
     if let Some(pending) = bridge.pending.take() {
-        let _cancelled = job_call(
-            &client,
-            serde_json::json!({"action": "execution_cancel", "id": bridge.session, "request": pending.request}),
-        );
+        let _cancelled = client.call(JobAction::ExecutionCancel {
+            id: &bridge.session,
+            request: &pending.request,
+        });
     }
     bridge.last_status = None;
     bridge.cancel_requested = false;
@@ -370,15 +369,16 @@ fn render(bridge: &mut Bridge, event: InterpreterEvent) -> io::Result<()> {
 
 /// Fetches the next command the runtime wants staged, and posts the result
 /// of the one that finished.
-fn service_staged(bridge: &mut Bridge, client: &crate::host::IpcClient) -> io::Result<()> {
+fn service_staged(bridge: &mut Bridge, client: &JobClient) -> io::Result<()> {
     if let Some(pending) = &mut bridge.pending {
         if pending.started && !pending.reported_start {
             pending.reported_start = true;
-            job_call(
-                client,
-                serde_json::json!({"action": "execution_started", "id": bridge.session, "request": pending.request}),
-            )
-            .map_err(|error| io::Error::other(error.to_string()))?;
+            client
+                .call(JobAction::ExecutionStarted {
+                    id: &bridge.session,
+                    request: &pending.request,
+                })
+                .map_err(io::Error::other)?;
         }
         let Some((status, cwd)) = pending.finished.clone() else {
             return Ok(());
@@ -397,31 +397,28 @@ fn service_staged(bridge: &mut Bridge, client: &crate::host::IpcClient) -> io::R
             None
         };
         let _removed = std::fs::remove_file(&pending.result);
-        job_call(
-            client,
-            serde_json::json!({
-                "action": "execution_result",
-                "id": bridge.session,
-                "request": pending.request,
-                "cwd": cwd,
-                "error": error,
-                "output": {
-                    "status": status,
-                    "stdout": output,
-                    "stderr": "",
-                    "timed_out": false,
-                    "duration_ms": u64::try_from(pending.began.elapsed().as_millis()).unwrap_or(u64::MAX),
+        client
+            .call(JobAction::ExecutionResult {
+                id: &bridge.session,
+                request: &pending.request,
+                cwd: &cwd,
+                error,
+                output: ExecutionOutput {
+                    status,
+                    stdout: &output,
+                    stderr: "",
+                    duration_ms: u64::try_from(pending.began.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
                 },
-            }),
-        )
-        .map_err(|error| io::Error::other(error.to_string()))?;
+            })
+            .map_err(io::Error::other)?;
         return Ok(());
     }
-    let value = job_call(
-        client,
-        serde_json::json!({"action": "execution_requests", "id": bridge.session}),
-    )
-    .map_err(|error| io::Error::other(error.to_string()))?;
+    let value = client
+        .call(JobAction::ExecutionRequests {
+            id: &bridge.session,
+        })
+        .map_err(io::Error::other)?;
     let Some(request) = value["requests"]
         .as_array()
         .and_then(|requests| requests.first())
@@ -450,11 +447,12 @@ fn service_staged(bridge: &mut Bridge, client: &crate::host::IpcClient) -> io::R
     bridge.announced_commands.remove(announced);
     let path = bridge.spill("command", command)?;
     let result = bridge.spill("result", "")?;
-    job_call(
-        client,
-        serde_json::json!({"action": "execution_accepted", "id": bridge.session, "request": id}),
-    )
-    .map_err(|error| io::Error::other(error.to_string()))?;
+    client
+        .call(JobAction::ExecutionAccepted {
+            id: &bridge.session,
+            request: &id,
+        })
+        .map_err(io::Error::other)?;
     bridge.pending = Some(Staged {
         request: id.clone(),
         result: result.clone(),

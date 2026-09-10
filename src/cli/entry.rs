@@ -9,7 +9,7 @@ use clap_complete::Shell;
 
 use super::args::{Cli, CliSessionArgs, Command};
 use super::inspect::{run_agents, run_events, run_queue, run_sessions};
-use super::jobs::{delegates, run_delegation, run_job_admin, run_job_attachment};
+use super::jobs::{JobCommand, delegates, run_delegation, run_job_admin, run_job_attachment};
 use super::plugins::run_plugins;
 use super::serve::{run_restart, run_serve, run_status, run_stop};
 use super::session::run_session;
@@ -162,15 +162,15 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
         }
         Some(Command::Jobs(args)) => {
             reject_run_options(&session)?;
-            run_job_admin(shared, "list", None, None, args.json)
+            run_job_admin(shared, JobCommand::List, args.json)
         }
         Some(Command::Show(args)) => {
             reject_run_options(&session)?;
-            run_job_admin(shared, "show", Some(args.id), None, args.json)
+            run_job_admin(shared, JobCommand::Show { id: args.id }, args.json)
         }
         Some(Command::Cancel(args)) => {
             reject_run_options(&session)?;
-            run_job_admin(shared, "cancel", Some(args.id), None, args.json)
+            run_job_admin(shared, JobCommand::Cancel { id: args.id }, args.json)
         }
         Some(Command::Attach(args)) | Some(Command::Wait(args)) => {
             reject_run_options(&session)?;
@@ -178,15 +178,35 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
         }
         Some(Command::Send(args)) => {
             reject_run_options(&session)?;
-            run_job_admin(shared, "send", Some(args.id), Some(args.text), false)
+            run_job_admin(
+                shared,
+                JobCommand::Send {
+                    id: args.id,
+                    text: args.text,
+                },
+                false,
+            )
         }
         Some(Command::Answer(args)) => {
             reject_run_options(&session)?;
-            run_job_admin(shared, "answer", Some(args.id), Some(args.text), false)
+            run_job_admin(
+                shared,
+                JobCommand::Answer {
+                    id: args.id,
+                    text: args.text,
+                },
+                false,
+            )
         }
         Some(Command::Ask(args)) => {
             reject_run_options(&session)?;
-            run_job_admin(shared, "ask", None, Some(args.question), false)
+            run_job_admin(
+                shared,
+                JobCommand::Ask {
+                    text: args.question,
+                },
+                false,
+            )
         }
         Some(Command::Completions(args)) => {
             reject_run_options(&session)?;

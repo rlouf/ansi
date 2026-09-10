@@ -8,16 +8,33 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ansi_dispatch::Dispatch;
+use serde_json::Value;
 
 use super::args::{CliSessionArgs, SharedArgs};
+use super::job_client::{
+    Admission, JobAction, JobClient, LEASE_VARIABLE, QuestionClaim, job_id, job_workspace,
+    open_question,
+};
 use super::output::CliOutput;
 use super::session::{CancellationSignal, interruption_exit_code, open_host, resolve_launch};
 use super::{CliError, session_backend_error, usage_error};
 use crate::host::{
     Backend, InteractiveAgent, InteractiveConfig, InteractiveHost, Projection, shell_binding_event,
 };
-use crate::interpreter::{SessionHost, StepBudget, TurnOutcome};
+use crate::interpreter::{InterpreterError, SessionHost, StepBudget, TurnOutcome};
+use crate::transcript::SessionError;
 use crate::ui::terminal::{TerminalQuestion, background_process, runs_as_filter};
+
+/// The administrative job commands, as `ansi jobs`, `ansi show`, and their
+/// siblings invoke them.
+pub(super) enum JobCommand {
+    List,
+    Show { id: String },
+    Cancel { id: String },
+    Send { id: String, text: String },
+    Answer { id: String, text: String },
+    Ask { text: String },
+}
 
 /// Reports whether a prompt should run as a durable job rather than a
 /// foreground turn: the process is backgrounded, runs under an executor
@@ -25,35 +42,14 @@ use crate::ui::terminal::{TerminalQuestion, background_process, runs_as_filter};
 pub(super) fn delegates(args: &CliSessionArgs) -> bool {
     args.prompt.is_some()
         && (background_process()
-            || env::var_os("ANSI_EXECUTOR_LEASE").is_some()
+            || env::var_os(LEASE_VARIABLE).is_some()
             || (args.shell_session.is_none()
                 && env::var_os("ANSI_SESSION").is_some_and(|value| !value.is_empty())))
 }
 
-pub(super) fn job_call(
-    client: &crate::host::IpcClient,
-    params: serde_json::Value,
-) -> Result<serde_json::Value, CliError> {
-    let mut params = params
-        .as_object()
-        .cloned()
-        .ok_or_else(|| usage_error("job parameters must be an object"))?;
-    if let Ok(lease) = env::var("ANSI_EXECUTOR_LEASE") {
-        params.insert("lease".to_owned(), serde_json::Value::String(lease));
-    }
-    loop {
-        let value = client
-            .request("ansi.jobs", params.clone())
-            .map_err(session_backend_error)?;
-        if params["action"] != "wait_off" || value["ready"] != false {
-            return Ok(value);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-}
-
 pub(super) fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError> {
-    if env::var_os("ANSI_EXECUTOR_LEASE").is_some()
+    let leased = env::var_os(LEASE_VARIABLE).is_some();
+    if leased
         && (args.agent.is_some()
             || args.model.is_some()
             || args.instructions.is_some()
@@ -63,8 +59,7 @@ pub(super) fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result
             "model children inherit their parent's pinned agent, model, instructions, and step budget",
         ));
     }
-    if env::var_os("ANSI_AGENT_EXECUTION").is_some() && env::var_os("ANSI_EXECUTOR_LEASE").is_none()
-    {
+    if env::var_os("ANSI_AGENT_EXECUTION").is_some() && !leased {
         return Err(usage_error(
             "model delegation requires an active executor lease",
         ));
@@ -84,9 +79,7 @@ pub(super) fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result
         .shell_session
         .clone()
         .or_else(|| env::var("ANSI_SESSION").ok());
-    if env::var_os("ANSI_EXECUTOR_LEASE").is_none()
-        && let Some(parent) = &parent
-    {
+    if !leased && let Some(parent) = &parent {
         let database = super::inspect::database_path(shared.session_store.clone())?;
         if !database.exists()
             || !Projection::new(&Dispatch::open(&database).map_err(session_backend_error)?)
@@ -112,125 +105,99 @@ pub(super) fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result
     let database = std::path::absolute(&launch.database)?;
     let workspace = std::fs::canonicalize(&launch.workspace)?;
     let jsonl = launch.jsonl;
-    let socket = super::serve::ensure_job_runtime(&workspace, &database)?;
-    let client = crate::host::IpcClient::connect(&socket).map_err(session_backend_error)?;
+    let client = JobClient::ensure(&workspace, &database)?;
     let parent = match parent {
         Some(parent) => parent,
         None => {
             let parent = format!("shell-{}", uuid::Uuid::new_v4());
             let event =
                 shell_binding_event(&parent, &workspace, chrono::Utc::now().timestamp_millis());
-            let backend = Backend::attach(&socket, &database).map_err(session_backend_error)?;
+            let backend =
+                Backend::attach(client.socket(), &database).map_err(session_backend_error)?;
             backend.append(event).map_err(session_backend_error)?;
             parent
         }
     };
     let (host, _header) = open_host(launch)?;
-    let job = job_call(
-        &client,
-        serde_json::json!({
-            "action": "admit", "key": uuid::Uuid::new_v4().to_string(), "parent": parent,
-            "objective": prompt, "stdin": input, "cwd": std::env::current_dir()?,
-        "revision_id": host.revision_id(), "agent": host.agent_slug(), "history_notice": notice,
-        "strict_filter": runs_as_filter(),
-        }),
-    )?;
+    let job = client.call(JobAction::Admit(Admission {
+        parent: &parent,
+        objective: &prompt,
+        stdin: input.as_deref(),
+        cwd: std::env::current_dir()?,
+        revision_id: host.revision_id(),
+        agent: host.agent_slug(),
+        history_notice: notice.as_deref(),
+        strict_filter: runs_as_filter(),
+    }))?;
     drop(host);
-    let delegated = env::var_os("ANSI_EXECUTOR_LEASE").is_some();
-    let id = job["id"].clone();
-    if delegated {
-        job_call(&client, serde_json::json!({"action": "wait_on", "id": id}))?;
-    }
-    let result = follow_job_client(&database, &socket, job, jsonl, cancelled, received);
-    if delegated {
-        let _released = job_call(&client, serde_json::json!({"action": "wait_off", "id": id}));
-    }
-    result
+    let id = job_id(&job)
+        .ok_or_else(|| usage_error("the runtime returned no job ID"))?
+        .to_owned();
+    client.while_waiting_on(&id, || {
+        follow_job_client(&database, &client, &job, jsonl, &cancelled, &received)
+    })
 }
 
 struct QuestionClient {
-    client: crate::host::IpcClient,
+    client: JobClient,
     owner: String,
     cancellation: Arc<AtomicBool>,
-    pending: Option<(serde_json::Value, TerminalQuestion)>,
+    pending: Option<(Value, TerminalQuestion)>,
 }
 
 impl QuestionClient {
     fn new(socket: &Path, cancellation: Arc<AtomicBool>) -> Result<Self, CliError> {
         Ok(Self {
-            client: crate::host::IpcClient::connect(socket).map_err(session_backend_error)?,
+            client: JobClient::connect(socket)?,
             owner: uuid::Uuid::new_v4().to_string(),
             cancellation,
             pending: None,
         })
     }
 
-    fn poll(&mut self, session: &str) -> Result<(), crate::interpreter::InterpreterError> {
-        let error = |message: String| {
-            crate::interpreter::InterpreterError::from(crate::transcript::SessionError::invalid(
-                message,
-            ))
-        };
+    fn poll(&mut self, session: &str) -> Result<(), InterpreterError> {
         if self.cancellation.load(Ordering::SeqCst) {
             return Ok(());
         }
-        if let Some((question, dialog)) = &mut self.pending {
-            dialog.show().map_err(|cause| error(cause.to_string()))?;
-            let Some(answer) = dialog
-                .try_answer()
-                .map_err(|cause| error(cause.to_string()))?
-            else {
-                return Ok(());
-            };
-            job_call(
-                &self.client,
-                serde_json::json!({"action": "answer", "id": session,
-                "question_id": question["question_id"], "owner": self.owner, "text": answer}),
-            )
-            .map_err(|cause| error(cause.to_string()))?;
-            self.pending = None;
-            return Ok(());
+        if self.pending.is_some() {
+            return self.deliver_answer(session);
         }
-        let value = job_call(
-            &self.client,
-            serde_json::json!({"action": "questions", "id": session}),
-        )
-        .map_err(|cause| error(cause.to_string()))?;
-        let Some(question) = value["questions"]
-            .as_array()
-            .and_then(|questions| {
-                questions
-                    .iter()
-                    .find(|question| question["answer"].is_null() && question["closed"] != true)
-            })
-            .cloned()
-        else {
+        let questions = self
+            .client
+            .call(JobAction::Questions { id: session })
+            .map_err(poll_error)?;
+        let Some(question) = open_question(&questions).cloned() else {
             return Ok(());
         };
         let text = question["text"].as_str().unwrap_or_default().to_owned();
-        if env::var_os("ANSI_EXECUTOR_LEASE").is_some() {
-            return Err(error(format!(
+        if self.client.delegated() {
+            return Err(poll_error(format!(
                 "job-needs-input: {session}: {text}. Use ansi answer {session} 'answer', then ansi wait {session}; escalate with ansi ask if needed."
             )));
         }
-        let claim = job_call(
-            &self.client,
-            serde_json::json!({"action": "claim_input", "id": session,
-            "question_id": question["question_id"], "owner": self.owner, "pid": std::process::id()}),
-        );
+        let claim = self.client.call(JobAction::ClaimInput {
+            id: session,
+            claim: QuestionClaim {
+                question_id: question["question_id"].as_str().unwrap_or_default(),
+                owner: &self.owner,
+            },
+            pid: std::process::id(),
+        });
         if let Err(cause) = claim {
             if cause.to_string().contains("another live client") {
                 return Ok(());
             }
-            return Err(error(cause.to_string()));
+            return Err(poll_error(cause));
         }
         let dialog = match TerminalQuestion::open(text) {
             Ok(dialog) => dialog,
             Err(cause) => {
-                let _cancelled = self.client.request("session.cancel", serde_json::json!({
-                    "session_id": session, "run_id": question["run"], "reason": "no controlling terminal is available for the question",
-                }).as_object().unwrap().clone());
-                return Err(error(format!(
+                self.client.cancel_run(
+                    session,
+                    question["run"].as_str().unwrap_or_default(),
+                    "no controlling terminal is available for the question",
+                );
+                return Err(poll_error(format!(
                     "cannot ask without a controlling terminal: {cause}"
                 )));
             }
@@ -238,6 +205,32 @@ impl QuestionClient {
         self.pending = Some((question, dialog));
         Ok(())
     }
+
+    fn deliver_answer(&mut self, session: &str) -> Result<(), InterpreterError> {
+        let Some((question, dialog)) = &mut self.pending else {
+            return Ok(());
+        };
+        dialog.show().map_err(poll_error)?;
+        let Some(answer) = dialog.try_answer().map_err(poll_error)? else {
+            return Ok(());
+        };
+        self.client
+            .call(JobAction::Answer {
+                id: session,
+                text: &answer,
+                claim: Some(QuestionClaim {
+                    question_id: question["question_id"].as_str().unwrap_or_default(),
+                    owner: &self.owner,
+                }),
+            })
+            .map_err(poll_error)?;
+        self.pending = None;
+        Ok(())
+    }
+}
+
+fn poll_error(cause: impl ToString) -> InterpreterError {
+    InterpreterError::from(SessionError::invalid(cause.to_string()))
 }
 
 pub(super) fn configure_questions(
@@ -249,22 +242,17 @@ pub(super) fn configure_questions(
     Ok(())
 }
 
-fn run_ask(client: &crate::host::IpcClient, question: &str) -> Result<u8, CliError> {
+fn run_ask(client: &JobClient, text: &str) -> Result<u8, CliError> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let received = Arc::new(AtomicUsize::new(0));
     let _signal = CancellationSignal::job(Arc::clone(&cancelled), Arc::clone(&received))?;
-    let question = job_call(
-        client,
-        serde_json::json!({"action": "ask", "text": question}),
-    )?;
+    let asked = client.call(JobAction::Ask { text })?;
+    let question_id = asked["question_id"].as_str().unwrap_or_default();
     loop {
         if cancelled.load(Ordering::SeqCst) {
             return Ok(interruption_exit_code(&received));
         }
-        let question = job_call(
-            client,
-            serde_json::json!({"action": "question_show", "question_id": question["question_id"]}),
-        )?;
+        let question = client.call(JobAction::QuestionShow { question_id })?;
         if let Some(answer) = question["answer"]["text"].as_str()
             && question["ready"] != false
         {
@@ -277,120 +265,112 @@ fn run_ask(client: &crate::host::IpcClient, question: &str) -> Result<u8, CliErr
 
 pub(super) fn run_job_admin(
     shared: SharedArgs,
-    action: &str,
-    id: Option<String>,
-    text: Option<String>,
+    command: JobCommand,
     json: bool,
 ) -> Result<u8, CliError> {
     let database = super::inspect::database_path(shared.session_store)?;
     let workspace = super::inspect::canonical_workspace(shared.workspace.as_deref())?;
-    let socket = super::serve::ensure_job_runtime(&workspace, &database)?;
-    let client = crate::host::IpcClient::connect(&socket).map_err(session_backend_error)?;
-    if action == "ask" {
-        return run_ask(
-            &client,
-            text.as_deref()
-                .ok_or_else(|| usage_error("provide a question"))?,
-        );
+    let client = JobClient::ensure(&workspace, &database)?;
+    let value = match &command {
+        JobCommand::List => client.call(JobAction::List)?,
+        JobCommand::Show { id } => client.call(JobAction::Show { id })?,
+        JobCommand::Cancel { id } => client.call(JobAction::Cancel { id })?,
+        JobCommand::Send { id, text } => client.call(JobAction::Send { id, text })?,
+        JobCommand::Answer { id, text } => client.call(JobAction::Answer {
+            id,
+            text,
+            claim: None,
+        })?,
+        JobCommand::Ask { text } => return run_ask(&client, text),
+    };
+    let listing = match command {
+        JobCommand::List => true,
+        JobCommand::Show { .. }
+        | JobCommand::Cancel { .. }
+        | JobCommand::Send { .. }
+        | JobCommand::Answer { .. }
+        | JobCommand::Ask { .. } => false,
+    };
+    if listing && !json {
+        print_job_listing(&value);
+        return Ok(0);
     }
-    let value = job_call(
-        &client,
-        serde_json::json!({"action": action, "id": id, "text": text}),
-    )?;
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&value).map_err(session_backend_error)?
-        );
-    } else if action == "list" {
-        for job in value["jobs"].as_array().into_iter().flatten() {
-            println!(
-                "{}  {}  {}  {}",
-                job["id"].as_str().unwrap_or_default(),
-                job["status"].as_str().unwrap_or_default(),
-                job["objective"].as_str().unwrap_or_default(),
-                job["workspace"]["directory"].as_str().unwrap_or_default()
-            );
-        }
-        for setup in value["setups"].as_array().into_iter().flatten() {
-            println!(
-                "{}  setup_failed  {}",
-                setup["id"].as_str().unwrap_or_default(),
-                setup["directory"].as_str().unwrap_or_default()
-            );
-        }
-    } else {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&value).map_err(session_backend_error)?
-        );
-    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&value).map_err(session_backend_error)?
+    );
     Ok(0)
+}
+
+fn print_job_listing(value: &Value) {
+    for job in value["jobs"].as_array().into_iter().flatten() {
+        println!(
+            "{}  {}  {}  {}",
+            job_id(job).unwrap_or_default(),
+            job["status"].as_str().unwrap_or_default(),
+            job["objective"].as_str().unwrap_or_default(),
+            job_workspace(job).unwrap_or(Path::new("")).display()
+        );
+    }
+    for setup in value["setups"].as_array().into_iter().flatten() {
+        println!(
+            "{}  setup_failed  {}",
+            setup["id"].as_str().unwrap_or_default(),
+            setup["directory"].as_str().unwrap_or_default()
+        );
+    }
 }
 
 pub(super) fn run_job_attachment(shared: SharedArgs, id: &str, json: bool) -> Result<u8, CliError> {
     let database = super::inspect::database_path(shared.session_store)?;
     let workspace = super::inspect::canonical_workspace(shared.workspace.as_deref())?;
-    let socket = super::serve::ensure_job_runtime(&workspace, &database)?;
-    let client = crate::host::IpcClient::connect(&socket).map_err(session_backend_error)?;
-    let job = job_call(&client, serde_json::json!({"action": "show", "id": id}))?;
-    let id = job["id"]
-        .as_str()
+    let client = JobClient::ensure(&workspace, &database)?;
+    let job = client.call(JobAction::Show { id })?;
+    let id = job_id(&job)
         .ok_or_else(|| usage_error("job response has no stable ID"))?
         .to_owned();
     let cancelled = Arc::new(AtomicBool::new(false));
     let received = Arc::new(AtomicUsize::new(0));
     let _signal = CancellationSignal::job(Arc::clone(&cancelled), Arc::clone(&received))?;
-    let delegated = env::var_os("ANSI_EXECUTOR_LEASE").is_some();
-    if delegated {
-        job_call(&client, serde_json::json!({"action": "wait_on", "id": id}))?;
-    }
-    let result = follow_job_client(&database, &socket, job, json, cancelled, received);
-    if delegated {
-        let _released = job_call(&client, serde_json::json!({"action": "wait_off", "id": id}));
-    }
-    result
+    client.while_waiting_on(&id, || {
+        follow_job_client(&database, &client, &job, json, &cancelled, &received)
+    })
 }
 
 fn follow_job_client(
     database: &Path,
-    socket: &Path,
-    job: serde_json::Value,
+    client: &JobClient,
+    job: &Value,
     json: bool,
-    cancelled: Arc<AtomicBool>,
-    received: Arc<AtomicUsize>,
+    cancelled: &AtomicBool,
+    received: &Arc<AtomicUsize>,
 ) -> Result<u8, CliError> {
-    let id = job["id"]
-        .as_str()
-        .ok_or_else(|| usage_error("the runtime returned no job ID"))?;
+    let id = job_id(job).ok_or_else(|| usage_error("the runtime returned no job ID"))?;
+    let workspace = job_workspace(job).ok_or_else(|| usage_error("the job has no workspace"))?;
     let mut host = InteractiveHost::attach(
         InteractiveConfig {
             model: None,
-            workspace: PathBuf::from(
-                job["workspace"]["directory"]
-                    .as_str()
-                    .ok_or_else(|| usage_error("the job has no workspace"))?,
-            ),
+            workspace: PathBuf::from(workspace),
             database: database.to_path_buf(),
             agent: InteractiveAgent::BuiltIn { instructions: None },
             session: Some(id.to_owned()),
             name: None,
             step_budget: StepBudget::Unlimited,
         },
-        socket,
+        client.socket(),
     )
     .map_err(session_backend_error)?;
-    configure_questions(&mut host, socket)?;
-    let _signal = CancellationSignal::job(host.cancellation_flag(), Arc::clone(&received))?;
-    let client = crate::host::IpcClient::connect(socket).map_err(session_backend_error)?;
+    configure_questions(&mut host, client.socket())?;
+    let _signal = CancellationSignal::job(host.cancellation_flag(), Arc::clone(received))?;
     let mut output = CliOutput::job(1, json);
     let mut completion = TurnOutcome::Failed;
     let mut rendering = Ok(());
     let result = host.follow_job(
-        &job,
+        job,
         &mut || {
-            let _status = job_call(&client, serde_json::json!({"action": "show", "id": id}))
-                .map_err(|error| crate::transcript::SessionError::invalid(error.to_string()))?;
+            let _status = client
+                .call(JobAction::Show { id })
+                .map_err(|error| SessionError::invalid(error.to_string()))?;
             Ok(())
         },
         &mut |event| {
@@ -413,7 +393,7 @@ fn follow_job_client(
         return Err(session_backend_error(error));
     }
     if cancelled.load(Ordering::SeqCst) || received.load(Ordering::SeqCst) != 0 {
-        return Ok(interruption_exit_code(&received));
+        return Ok(interruption_exit_code(received));
     }
     Ok(match completion {
         TurnOutcome::Succeeded => 0,
