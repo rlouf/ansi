@@ -109,6 +109,8 @@ enum Disposition {
     Replaced { status: i64, cwd: String },
     /// Cleared from the prompt without running.
     Rejected,
+    /// The shell rejected the command before execution.
+    FailedBeforeExecution { status: i64, cwd: String },
 }
 
 /// One shell's bridge: the link to its line editor and the turn in flight.
@@ -158,6 +160,7 @@ impl Bridge {
             ControlLine::Begin { request }
             | ControlLine::Reject { request }
             | ControlLine::Edited { request, .. }
+            | ControlLine::Failed { request, .. }
             | ControlLine::Done { request, .. } => request.clone(),
         };
         let Some(pending) = &mut self.pending else {
@@ -210,6 +213,13 @@ impl Staged {
                 } else {
                     Disposition::Ran { status, cwd }
                 });
+            }
+            ControlLine::Failed {
+                request: _request,
+                status,
+                cwd,
+            } => {
+                self.disposition = Some(Disposition::FailedBeforeExecution { status, cwd });
             }
             ControlLine::Cancel => {}
         }
@@ -354,6 +364,13 @@ fn report_result(
         Disposition::Ran { status, cwd } => (status, cwd, None),
         Disposition::Replaced { status, cwd } => (status, cwd, Some(replaced)),
         Disposition::Rejected => (-1, String::new(), Some(replaced)),
+        Disposition::FailedBeforeExecution { status, cwd } => (
+            status,
+            cwd,
+            Some(
+                "zsh rejected the command before execution (parsing or expansion failed). No command output was captured. Correct the shell syntax and retry.",
+            ),
+        ),
     };
     let _removed = std::fs::remove_file(&pending.result);
     client

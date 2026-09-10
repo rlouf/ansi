@@ -5201,3 +5201,82 @@ done
         .unwrap();
     assert!(output.status.success(), "{}", stderr_of(&output));
 }
+
+#[test]
+fn staged_turn_survives_local_commands_while_model_is_thinking() {
+    let (started, thinking) = mpsc::channel();
+    let (resume, ready) = mpsc::channel();
+    let mut first = true;
+    let server = FakeServer::routed(2, move |_request| {
+        if first {
+            first = false;
+            started.send(()).unwrap();
+            ready.recv_timeout(Duration::from_secs(15)).unwrap();
+            tool_call_stream(
+                "inspect",
+                "bash",
+                json!({"command": "print AGENT_RESULT > ~result"}),
+            )
+        } else {
+            shell_answer_stream("THINKING_TURN_FINISHED")
+        }
+    });
+    let workspace = Workspace::new(&server);
+    let mut shell = InteractiveZsh::spawn(&workspace);
+    shell.type_line("bindkey -e; PS1='READY> '; source <(\"$ANSI_TEST_BINARY\" init zsh); print \"bound=$ANSI_SESSION\"");
+    shell.wait_for("bound=session-", Duration::from_secs(10));
+    shell.type_line("ansi 'inspect it'");
+    thinking.recv_timeout(Duration::from_secs(10)).unwrap();
+    shell.stdin.write_all(b"\x03").unwrap();
+    shell.stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(200));
+    shell.type_line("print LOCAL_EXPERIMENT; print -r -- \"$_ANSI_TURN_ACTIVE:$_ANSI_TURN_INTERRUPTED\" > thinking-state");
+    shell.wait_for("\r\nLOCAL_EXPERIMENT\r\n", Duration::from_secs(5));
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("thinking-state")).unwrap(),
+        "1:0\n"
+    );
+    resume.send(()).unwrap();
+    shell.wait_for("print AGENT_RESULT > ~result", Duration::from_secs(15));
+    shell.type_line("");
+    shell.wait_for("THINKING_TURN_FINISHED", Duration::from_secs(15));
+    let requests = server.finish(2);
+    assert!(!requests[1].to_string().contains("LOCAL_EXPERIMENT"));
+    shell.type_line("exit");
+}
+
+#[test]
+fn staged_command_with_history_metacharacters_runs_literally() {
+    let command = "print -rl -- .[!.]* > ~result";
+    let server = FakeServer::new(vec![
+        tool_call_stream("inspect", "bash", json!({"command": command})),
+        tool_call_stream("bad-syntax", "bash", json!({"command": "print )"})),
+        shell_answer_stream("GLOB_TURN_FINISHED"),
+    ]);
+    let workspace = Workspace::new(&server);
+    fs::write(workspace.path().join(".hidden"), "fixture").unwrap();
+    let mut shell = InteractiveZsh::spawn(&workspace);
+    shell.type_line("bindkey -e; setopt banghist; PS1='READY> '; source <(\"$ANSI_TEST_BINARY\" init zsh); print \"bound=$ANSI_SESSION\"");
+    shell.wait_for("bound=session-", Duration::from_secs(10));
+    shell.type_line("ansi 'inspect hidden files'");
+    shell.wait_for(command, Duration::from_secs(15));
+    shell.type_line("");
+    shell.wait_for("print )", Duration::from_secs(10));
+    shell.type_line("");
+    shell.wait_for("GLOB_TURN_FINISHED", Duration::from_secs(25));
+    let requests = server.finish(3);
+    assert!(requests[1].to_string().contains(".hidden"));
+    assert!(
+        requests[2]
+            .to_string()
+            .contains("zsh rejected the command before execution")
+    );
+    shell.type_line("print -r -- $options[banghist] > history-option");
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("history-option")).unwrap(),
+        "on\n"
+    );
+    shell.type_line("exit");
+}

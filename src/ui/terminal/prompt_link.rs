@@ -238,6 +238,11 @@ pub(crate) enum ControlLine {
         request: String,
         path: String,
     },
+    Failed {
+        request: String,
+        status: i64,
+        cwd: String,
+    },
     Done {
         request: String,
         status: i64,
@@ -261,16 +266,24 @@ pub(crate) fn parse_control(line: &str) -> Option<ControlLine> {
             request,
             path: parts.next().unwrap_or_default().to_owned(),
         }),
-        "done" => {
+        "done" | "failed" => {
             let status = parts
                 .next()
                 .and_then(|status| status.parse::<i64>().ok())
                 .unwrap_or(-1);
             let cwd = parts.next().unwrap_or_default().to_owned();
-            Some(ControlLine::Done {
-                request,
-                status,
-                cwd,
+            Some(if command == "failed" {
+                ControlLine::Failed {
+                    request,
+                    status,
+                    cwd,
+                }
+            } else {
+                ControlLine::Done {
+                    request,
+                    status,
+                    cwd,
+                }
             })
         }
         _other => None,
