@@ -81,8 +81,8 @@ fn plugin_program(arguments: &[std::ffi::OsString]) -> Option<String> {
     Some(program.to_owned())
 }
 
-/// A prompt one or two edits away from a command name is almost always a
-/// typo; the person can force the literal prompt with `--`.
+/// A prompt within [`tolerated_distance`] of a command name is almost
+/// always a typo; the person can force the literal prompt with `--`.
 pub(super) fn protect_root_command_typos(cli: &Cli, literal_prompt: bool) -> Result<(), CliError> {
     if literal_prompt || cli.command.is_some() {
         return Ok(());
@@ -95,7 +95,7 @@ pub(super) fn protect_root_command_typos(cli: &Cli, literal_prompt: bool) -> Res
     for subcommand in Cli::command().get_subcommands() {
         let name = subcommand.get_name();
         let distance = edit_distance(prompt, name);
-        if distance <= 2 && distance < best_distance {
+        if distance <= tolerated_distance(name) && distance < best_distance {
             suggestion = Some(name.to_owned());
             best_distance = distance;
         }
@@ -107,6 +107,12 @@ pub(super) fn protect_root_command_typos(cli: &Cli, literal_prompt: bool) -> Res
     Err(usage_error(format!(
         "Did you mean `ansi {command}`?\nTo send the text as a literal prompt, run `ansi -- {prompt}`."
     )))
+}
+
+/// How many edits away from a command name a prompt may be before it is
+/// taken for a typo: short names are one edit from ordinary words.
+const fn tolerated_distance(name: &str) -> usize {
+    if name.len() <= 4 { 1 } else { 2 }
 }
 
 fn edit_distance(left: &str, right: &str) -> usize {
@@ -298,4 +304,52 @@ fn render_completion_guidance(shell: Shell) {
         _other => "Install the generated script where your shell loads completions",
     };
     eprintln!("{guidance}");
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::{Cli, edit_distance, protect_root_command_typos};
+
+    fn guard(prompt: &str) -> Result<(), String> {
+        let cli = Cli::try_parse_from(["ansi", prompt]).unwrap();
+        protect_root_command_typos(&cli, false).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn near_misses_of_command_names_are_rejected_with_a_suggestion() {
+        assert!(
+            guard("completons")
+                .unwrap_err()
+                .contains("ansi completions")
+        );
+        assert!(guard("sessons").unwrap_err().contains("ansi sessions"));
+        assert!(guard("sto").unwrap_err().contains("ansi stop"));
+        assert!(guard("sent").unwrap_err().contains("ansi send"));
+        assert!(guard("restat").unwrap_err().contains("ansi restart"));
+    }
+
+    #[test]
+    fn short_words_two_edits_from_a_short_command_are_prompts() {
+        guard("what").unwrap();
+        guard("hello").unwrap();
+        guard("explain this repository").unwrap();
+    }
+
+    #[test]
+    fn a_literal_marker_or_a_subcommand_disables_the_guard() {
+        let cli = Cli::try_parse_from(["ansi", "--", "sto"]).unwrap();
+        protect_root_command_typos(&cli, true).unwrap();
+        let cli = Cli::try_parse_from(["ansi", "stop"]).unwrap();
+        protect_root_command_typos(&cli, false).unwrap();
+    }
+
+    #[test]
+    fn edit_distance_counts_insertions_deletions_and_substitutions() {
+        assert_eq!(edit_distance("", "abc"), 3);
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
+        assert_eq!(edit_distance("stop", "stop"), 0);
+        assert_eq!(edit_distance("héllo", "hello"), 1);
+    }
 }
