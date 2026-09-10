@@ -175,7 +175,7 @@ impl<W: Write> ReplRenderer<W> {
     }
 
     /// Follows the output terminal without borrowing its descriptor from the caller.
-    pub(crate) fn with_terminal(
+    pub(super) fn with_terminal(
         mut self,
         stream: &impl AsFd,
         invalidated: Arc<AtomicBool>,
@@ -190,12 +190,12 @@ impl<W: Write> ReplRenderer<W> {
         self
     }
 
-    pub(crate) fn can_render_activity(&mut self) -> bool {
+    pub(super) fn can_render_activity(&mut self) -> bool {
         self.refresh_terminal();
         self.activity_dimensions().is_some()
     }
 
-    pub(crate) const fn visible_activity_rows(&self) -> usize {
+    pub(super) const fn visible_activity_rows(&self) -> usize {
         self.last_activity_rows
     }
 
@@ -292,11 +292,11 @@ impl<W: Write> ReplRenderer<W> {
         self.writer.flush()
     }
 
-    pub(crate) fn render_transient_stack(&mut self, lines: &[String]) -> io::Result<()> {
+    pub(super) fn render_transient_stack(&mut self, lines: &[String]) -> io::Result<()> {
         self.render_transient_stack_with_kind(lines, ActivityKind::Running)
     }
 
-    pub(crate) fn retain_activity_stack(&mut self, lines: &[String]) -> io::Result<()> {
+    pub(super) fn retain_activity_stack(&mut self, lines: &[String]) -> io::Result<()> {
         self.render_transient_stack(lines)?;
         if self.transient_rows != 0 {
             self.writer.write_all(b"\n")?;
@@ -308,7 +308,7 @@ impl<W: Write> ReplRenderer<W> {
     }
 
     /// Aligns a shell answer with tool results without changing ordinary REPL text.
-    pub(crate) fn render_shell_answer(&mut self, text: &str) -> io::Result<()> {
+    pub(super) fn render_shell_answer(&mut self, text: &str) -> io::Result<()> {
         self.refresh_terminal();
         let replaces_activity = self.clear_activity()?;
         self.begin_output(OutputKind::Assistant, replaces_activity)?;
@@ -370,7 +370,7 @@ impl<W: Write> ReplRenderer<W> {
     }
 
     /// Separates a completed turn from the next shell prompt.
-    pub(crate) fn blank_line(&mut self) -> io::Result<()> {
+    pub(super) fn blank_line(&mut self) -> io::Result<()> {
         self.flush()?;
         self.writer.write_all(b"\n")?;
         self.writer.flush()
@@ -628,7 +628,7 @@ enum OutputKind {
     ShellCommand,
 }
 
-pub(crate) fn format_duration(duration_millis: u64) -> String {
+pub(super) fn format_duration(duration_millis: u64) -> String {
     if duration_millis < 1_000 {
         return format!("{duration_millis}ms");
     }
