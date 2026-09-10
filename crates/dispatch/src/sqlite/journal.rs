@@ -97,7 +97,7 @@ impl Dispatch {
         if filter.limit == Some(0) {
             return Ok(Vec::new());
         }
-        let entries = load_entries(&self.connection, filter.newest_first)?;
+        let entries = load_entries_matching(&self.connection, filter)?;
         let mut events = Vec::new();
         for entry in entries {
             if !event_matches(&entry.event, filter) {
@@ -377,6 +377,64 @@ pub(super) fn load_entries(
         .map_err(|error| database_error("prepare journal read", error))?;
     let rows = statement
         .query_map([], StoredEntry::from_row)
+        .map_err(|error| database_error("read journal entries", error))?;
+    let mut entries = Vec::new();
+    for row in rows {
+        let stored = row.map_err(|error| database_error("read journal entry", error))?;
+        entries.push(stored.into_entry()?);
+    }
+    Ok(entries)
+}
+
+/// Reads the entries a filter can select, applying every exact-match field
+/// and the cursor bound in SQL so a filtered read never parses the whole
+/// journal. The literal prefix match and the final limit stay in Rust, where
+/// [`event_matches`] applies them to the narrowed rows.
+fn load_entries_matching(
+    connection: &Connection,
+    filter: &EventFilter,
+) -> Result<Vec<JournalEntry>, DispatchError> {
+    let mut clauses = Vec::new();
+    let mut values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+    let exact = [
+        ("event_type", &filter.event_type),
+        ("session_id", &filter.session_id),
+        ("run_id", &filter.run_id),
+        ("turn_id", &filter.turn_id),
+        ("caused_by", &filter.caused_by),
+    ];
+    for (column, value) in exact {
+        let Some(value) = value else {
+            continue;
+        };
+        values.push(Box::new(value.clone()));
+        clauses.push(format!("{column} = ?{}", values.len()));
+    }
+    if let Some(after_cursor) = filter.after_cursor {
+        values.push(Box::new(i64::try_from(after_cursor).unwrap_or(i64::MAX)));
+        clauses.push(format!("cursor > ?{}", values.len()));
+    }
+    let selection = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    let order = if filter.newest_first { "DESC" } else { "ASC" };
+    let limit = match (filter.limit, &filter.event_type_prefix) {
+        (Some(limit), None) => format!(" LIMIT {limit}"),
+        (Some(_) | None, _) => String::new(),
+    };
+    let sql = format!(
+        "SELECT {ENTRY_COLUMNS} FROM journal_entries{selection} ORDER BY cursor {order}{limit}"
+    );
+    let mut statement = connection
+        .prepare(&sql)
+        .map_err(|error| database_error("prepare journal read", error))?;
+    let rows = statement
+        .query_map(
+            rusqlite::params_from_iter(values.iter().map(|value| value.as_ref())),
+            StoredEntry::from_row,
+        )
         .map_err(|error| database_error("read journal entries", error))?;
     let mut entries = Vec::new();
     for row in rows {

@@ -91,6 +91,19 @@ pub(super) fn rebuild_projections_in_transaction(
         .execute_batch(CREATE_PROJECTIONS)
         .map_err(|error| database_error("create projections", error))?;
     for entry in &entries {
+        if entry.event.event_type == "runtime.queue_item.claimed" {
+            connection
+                .execute(
+                    "UPDATE queue_items SET status = 'available'
+                     WHERE queue_item_id = ?1 AND status = 'claimed'",
+                    params![entry
+                        .event
+                        .payload
+                        .get("queue_item_id")
+                        .and_then(serde_json::Value::as_str)],
+                )
+                .map_err(|error| database_error("replay renewed queue ownership", error))?;
+        }
         index_event(connection, &entry.event)?;
     }
     connection

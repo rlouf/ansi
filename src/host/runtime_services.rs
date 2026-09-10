@@ -152,21 +152,34 @@ pub(crate) fn job_contexts(dispatch: &Dispatch) -> Result<Vec<JobContext>, Dispa
         event_type: Some("session.message.requested".to_owned()),
         ..EventFilter::default()
     })? {
-        let Some(context) = event.payload.get("context") else {
+        let Some(job) = job_context_of(&event)? else {
             continue;
         };
-        if context.get("mode").and_then(Value::as_str) != Some("job") {
-            continue;
-        }
-        let job: JobContext = serde_json::from_value(context["job"].clone()).map_err(|_error| {
-            DispatchError::CorruptJournal {
-                cursor: event.cursor,
-                field: "job.context",
-            }
-        })?;
         jobs.entry(job.id.clone()).or_insert(job);
     }
     Ok(jobs.into_values().collect())
+}
+
+/// Reads the job a session request admitted, when the request was a job's.
+pub(crate) fn job_context_of(
+    event: &ansi_journal::Event,
+) -> Result<Option<JobContext>, DispatchError> {
+    if event.event_type != "session.message.requested" {
+        return Ok(None);
+    }
+    let Some(context) = event.payload.get("context") else {
+        return Ok(None);
+    };
+    if context.get("mode").and_then(Value::as_str) != Some("job") {
+        return Ok(None);
+    }
+    let job: JobContext = serde_json::from_value(context["job"].clone()).map_err(|_error| {
+        DispatchError::CorruptJournal {
+            cursor: event.cursor,
+            field: "job.context",
+        }
+    })?;
+    Ok(Some(job))
 }
 
 pub(crate) fn job_status(dispatch: &Dispatch, job: &JobContext) -> Result<Value, DispatchError> {

@@ -4164,13 +4164,25 @@ fn shell_native_history_recall_and_ctrl_l_preserve_existing_zle_widgets_and_inpu
     }
     assert!(terminal.shell_group.is_some(), "{output:?}");
 
-    let offset = terminal.send(b"ansi 'HISTORY_PROBE'\n");
-    let output = terminal.until(prompt, offset);
-    assert!(output.contains("HISTORY_TURN_DONE"), "{output:?}");
-    let offset = terminal.send(b"\x1b[A\n");
-    let output = terminal.until(prompt, offset);
+    // The staged turn returns the prompt at once and prints the answer when
+    // the model finishes; the agent's command was typed at this prompt.
+    let offset = terminal.send(b"ansi --yolo 'HISTORY_PROBE'\n");
+    let output = terminal.until(b"HISTORY_TURN_DONE", offset);
     assert!(output.contains(source), "{output:?}");
-    assert!(output.contains("AGENT_NATIVE_RECALL\r\n"), "{output:?}");
+    let offset = terminal.send(b"print -r -- PROBE_SETTLED\n");
+    let settled = terminal.until(b"\r\nPROBE_SETTLED\r\n", offset);
+    assert!(settled.contains("PROBE_SETTLED"));
+    let mark = terminal.send(b"");
+    terminal.until(prompt, mark);
+    let offset = terminal.send(b"\x1b[A\x1b[A\n");
+    let output = terminal.until(b"\r\nAGENT_NATIVE_RECALL\r\n", offset);
+    let mut recalled = vt100::Parser::new(30, 140, 0);
+    recalled.process(output.as_bytes());
+    assert!(
+        recalled.screen().contents().contains(source),
+        "the staged command is recalled from native history: {output:?}"
+    );
+    terminal.until(prompt, offset);
 
     let offset = terminal.send(b"print -r -- HUMAN_RECENCY\n");
     terminal.until(prompt, offset);
@@ -4720,4 +4732,322 @@ printf 'Explicit input\n' | ansi 'Produce the final artifact' 2> activity.txt | 
     assert!(!activity.contains("completed:"), "{activity}");
     assert!(!activity.contains("Verification:"), "{activity}");
     server.finish(3);
+}
+
+/// An interactive zsh under `script`, so it has a controlling terminal while
+/// the test drives it through pipes.
+struct InteractiveZsh {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    output: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl InteractiveZsh {
+    fn spawn(workspace: &Workspace) -> Self {
+        let mut child = Command::new("script")
+            .args(["-q", "/dev/null", "zsh", "-i"])
+            .current_dir(workspace.path())
+            .env("HOME", workspace.home.path())
+            .env("ZDOTDIR", workspace.home.path())
+            .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
+            .env("TERM", "xterm")
+            .env_remove("ANSI_SESSION")
+            .env_remove("ANSI_SESSION_STORE")
+            .env_remove("ANSI_AGENT_EXECUTION")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&output);
+        thread::spawn(move || {
+            let mut chunk = [0_u8; 4096];
+            while let Ok(count) = stdout.read(&mut chunk) {
+                if count == 0 {
+                    break;
+                }
+                sink.lock().unwrap().extend_from_slice(&chunk[..count]);
+            }
+        });
+        Self {
+            child,
+            stdin,
+            output,
+        }
+    }
+
+    fn type_line(&mut self, line: &str) {
+        self.stdin.write_all(line.as_bytes()).unwrap();
+        self.stdin.write_all(b"\n").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
+    }
+
+    fn wait_for(&self, needle: &str, timeout: Duration) -> String {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let text = self.text();
+            let mut screen = vt100::Parser::new(60, 80, 0);
+            screen.process(text.as_bytes());
+            if text.contains(needle) || screen.screen().contents().contains(needle) {
+                return text;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {needle:?} in:\n{text}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn count(&self, needle: &str) -> usize {
+        self.text().matches(needle).count()
+    }
+}
+
+impl Drop for InteractiveZsh {
+    fn drop(&mut self) {
+        let _killed = self.child.kill();
+        let _waited = self.child.wait();
+    }
+}
+
+#[test]
+fn staged_shell_prints_intermediate_responses_once_before_commands() {
+    let mut responses = Vec::new();
+    for (id, commentary, command) in [
+        ("first", "I will inspect the workspace.", "print FIRST_ACTION"),
+        ("second", "I will check the result next.", "print SECOND_ACTION"),
+    ] {
+        let chunk = json!({
+            "id": id,
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "role": "assistant", "content": commentary,
+                    "tool_calls": [{
+                        "index": 0, "id": id, "type": "function",
+                        "function": {"name": "bash", "arguments": json!({"command": command}).to_string()},
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }],
+        });
+        responses.push(format!("data: {chunk}\n\ndata: [DONE]\n\n"));
+    }
+    responses.push(shell_answer_stream("FINAL_RESPONSE_PROOF"));
+    let server = FakeServer::new(responses);
+    let workspace = Workspace::new(&server);
+    let mut shell = InteractiveZsh::spawn(&workspace);
+    shell.type_line("TERM=xterm-256color; PS1='READY> '; source <(\"$ANSI_TEST_BINARY\" init zsh); print \"bound=$ANSI_SESSION\"");
+    shell.wait_for("bound=session-", Duration::from_secs(10));
+    shell.type_line("ansi 'inspect and check'");
+    shell.wait_for("print FIRST_ACTION", Duration::from_secs(20));
+    assert!(shell.text().contains("\x1b[90mansi\x1b[39m I will inspect the workspace."));
+    let mut screen = vt100::Parser::new(60, 80, 0);
+    screen.process(shell.text().as_bytes());
+    let contents = screen.screen().contents();
+    assert_eq!(
+        contents.matches("print FIRST_ACTION").count(),
+        1,
+        "{contents}"
+    );
+    assert!(
+        contents.contains("\n\nansi I will inspect the workspace.\n\nREADY> print FIRST_ACTION"),
+        "{contents}"
+    );
+    shell.type_line("");
+    shell.wait_for("print SECOND_ACTION", Duration::from_secs(20));
+    assert!(shell.text().contains("I will check the result next."));
+    shell.type_line("");
+    shell.wait_for("FINAL_RESPONSE_PROOF", Duration::from_secs(20));
+    assert_eq!(shell.count("I will inspect the workspace."), 1);
+    assert_eq!(shell.count("I will check the result next."), 1);
+    let mut screen = vt100::Parser::new(60, 80, 0);
+    screen.process(shell.text().as_bytes());
+    assert_eq!(screen.screen().contents().matches("FINAL_RESPONSE_PROOF").count(), 1);
+    shell.type_line("exit");
+    server.finish(3);
+}
+
+#[test]
+fn shell_activity_is_dimmed_at_the_empty_prompt_without_becoming_a_suggestion() {
+    let server = FakeServer::new(vec![]);
+    let workspace = Workspace::new(&server);
+    let mut shell = InteractiveZsh::spawn(&workspace);
+    shell.type_line("TERM=xterm-256color; PS1='READY> '; source <(\"$ANSI_TEST_BINARY\" init zsh); print \"bound=$ANSI_SESSION\"");
+    shell.wait_for("bound=session-", Duration::from_secs(10));
+    shell.type_line("_status_probe() { _ansi_bridge_handle \"$@\"; zle -F $1; print -r -- \"$BUFFER:$POSTDISPLAY:$CURSOR\" > status-state; }; zle -N _status_probe; exec {probe_fd}< <(sleep 0.2; print 'status thinking · 2s'); zle -F -w $probe_fd _status_probe");
+    shell.wait_for("\x1b[90m", Duration::from_secs(10));
+    thread::sleep(Duration::from_millis(100));
+    let mut screen = vt100::Parser::new(60, 80, 0);
+    screen.process(shell.text().as_bytes());
+    let (row, column) = screen.screen().cursor_position();
+    assert_eq!(column, 7, "the cursor stays before the status");
+    assert_eq!(
+        screen.screen().contents_between(row, 0, row, 80).trim(),
+        "READY> ansi · thinking · 2s"
+    );
+    assert_eq!(
+        screen.screen().cell(row, 7).unwrap().fgcolor(),
+        vt100::Color::Idx(8)
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("status-state")).unwrap(),
+        "::0\n"
+    );
+
+    shell.type_line("print -r -- TYPING_OK");
+    shell.wait_for("\r\nTYPING_OK\r\n", Duration::from_secs(10));
+    shell.type_line("_occupied_probe() { BUFFER='print'; POSTDISPLAY=' suggestion'; _ansi_show_status 'thinking · 3s'; print -r -- \"$BUFFER:$POSTDISPLAY\" > occupied-state; BUFFER=''; POSTDISPLAY=''; zle accept-line; }; zle -N _occupied_probe; bindkey '^X^T' _occupied_probe");
+    shell.stdin.write_all(b"\x18\x14").unwrap();
+    shell.stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("occupied-state")).unwrap(),
+        "print: suggestion\n"
+    );
+    shell.type_line("exit");
+    server.finish(0);
+}
+
+#[test]
+fn staged_shell_turn_runs_commands_at_the_persons_prompt() {
+    let server = FakeServer::new(vec![
+        tool_call_stream(
+            "call-1",
+            "bash",
+            json!({"command": "cd /tmp && export STAGED_PROOF=yes && pwd > ~result"}),
+        ),
+        tool_call_stream(
+            "call-2",
+            "bash",
+            json!({"command": "printf 'proof=%s\\n' \"$STAGED_PROOF\" | tee ~result"}),
+        ),
+        tool_call_stream("call-3", "bash", json!({"command": "true"})),
+        shell_answer_stream("staged answer"),
+    ]);
+    let workspace = Workspace::new(&server);
+    let mut shell = InteractiveZsh::spawn(&workspace);
+    shell.type_line("PS1='READY> '; unsetopt zle_bracketed_paste 2>/dev/null; true");
+    shell.wait_for("READY> ", Duration::from_secs(10));
+    shell.type_line("source <(\"$ANSI_TEST_BINARY\" init zsh); print \"bound=$ANSI_SESSION\"");
+    shell.wait_for("bound=session-", Duration::from_secs(10));
+    let prompts = shell.count("READY> ");
+    shell.type_line("ansi --yolo 'stage it'");
+    // The turn returns the prompt at once; the answer arrives while the shell is idle.
+    let transcript = shell.wait_for("staged answer", Duration::from_secs(60));
+    assert!(
+        transcript.contains("cd /tmp && export STAGED_PROOF=yes && pwd > ~result"),
+        "the first command is typed at the prompt:\n{transcript}"
+    );
+    assert!(
+        !transcript.contains("\n/tmp\r\n") && !transcript.contains("\r\n/tmp\r\n"),
+        "output redirected to ~result stays off the terminal:\n{transcript}"
+    );
+    assert!(
+        transcript.contains("proof=yes"),
+        "tee shows the person the second command's output too:\n{transcript}"
+    );
+    assert!(shell.count("READY> ") > prompts, "the prompt came back:\n{transcript}");
+    let prompts = shell.count("READY> ");
+    shell.type_line("print \"after=$STAGED_PROOF:$PWD\"");
+    shell.wait_for("after=yes:/tmp", Duration::from_secs(10));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while shell.count("READY> ") <= prompts {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the prompt returns after the person's own command:\n{}",
+            shell.text()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    shell.type_line("exit");
+    let requests = server.finish(4);
+    let second = requests[1].to_string();
+    assert!(
+        second.contains("exit 0") && second.contains("/tmp"),
+        "the model receives what was written to ~result: {second}"
+    );
+    let third = requests[2].to_string();
+    assert!(
+        third.contains("proof=yes"),
+        "the teed result reaches the model: {third}"
+    );
+    let fourth = requests[3].to_string();
+    assert!(
+        fourth.contains("nothing was written to ~result"),
+        "a bare command tells the model it captured nothing: {fourth}"
+    );
+    let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        system.contains("persist between calls"),
+        "the staged turn tells the model its shell persists: {system}"
+    );
+}
+
+#[test]
+fn staged_commands_wait_for_enter_and_report_edits_and_rejections() {
+    let server = FakeServer::new(vec![
+        tool_call_stream("call-1", "bash", json!({"command": "printf 'first=%s\\n' ran"})),
+        tool_call_stream("call-2", "bash", json!({"command": "printf 'second=%s\\n' original | tee ~result"})),
+        tool_call_stream("call-3", "bash", json!({"command": "printf 'third=%s\\n' never"})),
+        shell_answer_stream("approval answer"),
+    ]);
+    let workspace = Workspace::new(&server);
+    let mut shell = InteractiveZsh::spawn(&workspace);
+    shell.type_line("PS1='READY> '; unsetopt zle_bracketed_paste 2>/dev/null; true");
+    shell.wait_for("READY> ", Duration::from_secs(10));
+    shell.type_line("source <(\"$ANSI_TEST_BINARY\" init zsh); print \"bound=$ANSI_SESSION\"");
+    shell.wait_for("bound=session-", Duration::from_secs(10));
+    shell.type_line("_probe_highlight() { if [[ -n $_ANSI_STAGED_ID && $BUFFER == $_ANSI_STAGED_CMD ]]; then region_highlight=(\"0 ${#BUFFER} fg=green\"); print -r -- \"$BUFFER\" > highlighted-buffer; fi; }; add-zle-hook-widget line-pre-redraw _probe_highlight");
+    shell.type_line("ansi 'approve it'");
+    // The first command waits at the prompt until Enter.
+    shell.wait_for("printf 'first=%s\\n' ran", Duration::from_secs(60));
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("highlighted-buffer")).unwrap(),
+        "printf 'first=%s\\n' ran\n",
+        "redraw hooks see the staged command before any keyboard input"
+    );
+    assert!(!shell.text().contains("first=ran"), "nothing runs before Enter:\n{}", shell.text());
+    shell.type_line("");
+    shell.wait_for("first=ran", Duration::from_secs(20));
+    // The second is edited before Enter: replace the last word.
+    shell.wait_for("printf 'second=%s\\n' original | tee ~result", Duration::from_secs(60));
+    thread::sleep(Duration::from_millis(200));
+    // Move to the word "original" and replace it: left over " | tee ~result".
+    let mut keys = Vec::new();
+    for _ in 0.." | tee ~result".len() {
+        keys.extend_from_slice(b"\x1b[D");
+    }
+    keys.extend_from_slice(b"\x08\x08\x08\x08\x08\x08\x08\x08edited\n");
+    shell.stdin.write_all(&keys).unwrap();
+    shell.stdin.flush().unwrap();
+    shell.wait_for("second=edited", Duration::from_secs(20));
+    // The third is rejected with Ctrl-C.
+    shell.wait_for("printf 'third=%s\\n' never", Duration::from_secs(60));
+    thread::sleep(Duration::from_millis(200));
+    shell.stdin.write_all(b"\x03").unwrap();
+    shell.stdin.flush().unwrap();
+    shell.wait_for("approval answer", Duration::from_secs(60));
+    assert!(!shell.text().contains("third=never"), "a rejected command never runs:\n{}", shell.text());
+    shell.type_line("exit");
+    let requests = server.finish(4);
+    let third = requests[2].to_string();
+    assert!(
+        third.contains("edited the command") && third.contains("second=edited"),
+        "the model learns what actually ran: {third}"
+    );
+    let fourth = requests[3].to_string();
+    assert!(
+        fourth.contains("rejected this command"),
+        "the model learns about the rejection: {fourth}"
+    );
 }

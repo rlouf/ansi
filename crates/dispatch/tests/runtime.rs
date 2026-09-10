@@ -1354,6 +1354,63 @@ fn invalid_projected_transition_rolls_back_its_journal_entry() {
 }
 
 #[test]
+fn projection_rebuild_preserves_attempts_after_expired_claim_is_reclaimed() {
+    let mut dispatch = Dispatch::open_in_memory().unwrap();
+    let mut event = journal_event("evt_reclaimed", Some("ingress:reclaimed"));
+    event.event_type = "work.requested".to_owned();
+    route_available_work(
+        &mut dispatch,
+        event,
+        "worker",
+        SessionRule::PerEvent,
+        Vec::new(),
+    );
+    for number in 1..=2 {
+        let now = number * 1_000;
+        let claim = dispatch
+            .claim_next_queue_item(
+                "worker",
+                ClaimToken::new(format!("claim-{number}")).unwrap(),
+                100,
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        dispatch
+            .start_claimed_attempt(
+                &claim,
+                now,
+                RuntimeEventIdentity::new(format!("claimed-{number}"), now).unwrap(),
+                RuntimeEventIdentity::new(format!("started-{number}"), now).unwrap(),
+                "2026-09-09T10:00:00Z",
+                None,
+            )
+            .unwrap();
+        dispatch.reconcile_expired_claims(now + 100).unwrap();
+    }
+    let events = dispatch.list_events(&EventFilter::default()).unwrap();
+    for _replay in 0..2 {
+        dispatch.rebuild_projections().unwrap();
+        assert_eq!(
+            dispatch.list_events(&EventFilter::default()).unwrap(),
+            events
+        );
+        let attempts = dispatch.list_attempts().unwrap();
+        assert_eq!(attempts.len(), 2);
+        for attempt in attempts {
+            assert_eq!(attempt.status(), AttemptStatus::Running);
+        }
+        let item = dispatch
+            .queue_item(&pending_queue_item_id("evt_reclaimed"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.status(), QueueItemStatus::Available);
+        assert_eq!(item.attempt_count(), 2);
+        assert_eq!(item.claimed_by(), None);
+    }
+}
+
+#[test]
 fn projection_rebuild_preserves_running_attempt_and_releases_claimed_item() {
     let case = scripted_case(
         "projection_recovery",

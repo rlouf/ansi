@@ -26,6 +26,7 @@ yaml_serde = "0.10"
 
 [dependencies]
 ansi-agent = { path = "crates/agent" }
+ansi-executor = { path = "crates/executor" }
 ansi-dispatch = { path = "crates/dispatch" }
 ansi-ipc = { path = "crates/ipc" }
 ansi-journal = { path = "crates/journal" }

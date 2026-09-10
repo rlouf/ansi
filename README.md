@@ -157,10 +157,28 @@ commands, installed service plugins remain leased CLIs, and enabled web access
 uses `web search 'query'`, `web open URL`, or `web find URL PATTERN` inside the
 agent's shell. Like plugin commands, `web` is an executable shim that forwards
 arguments through the shell's lease; provider credentials stay in the broker.
-Each CLI shell turn runs a fresh Bash with null stdin and its own private
-controlling terminal. Exports, aliases, and cwd changes do not persist between
-calls or change the human shell. Native jobs belong to their launching Bash;
-delegated agent jobs also have durable IDs for use across calls.
+When `ansi 'prompt'` runs at an interactive prompt, the turn's commands are
+staged in that same zsh: each one is typed into your line editor and waits
+there. Enter runs it, you can edit it first, and Ctrl-C rejects it; the model is
+told what actually ran or that you refused. Because the command runs as your
+own line, `cd`, exports, functions, and history behave as if you had typed it.
+The model reads only what a command writes to `~result`, a fresh file per
+command, plus the exit status and cwd: `cargo test |& tee ~result` says the
+model will read both streams while you watch them, `git log > ~result` reads
+quiet stdout alone, and a bare command hands back only its exit status. The
+model is told never to send stderr into the file silently, so errors always
+reach your terminal. Nothing is copied off it. `ansi --yolo 'prompt'` runs each staged command as soon as it
+appears, and `ANSI_YOLO=1` makes that the default for a shell. The prompt comes
+back at once; the answer prints when the model finishes, and `ansi cancel`
+stops the turn. A small bridge process per shell relays commands and results.
+Completed intermediate responses print above the prompt with a muted `ansi`
+label before the next action. Final answers render as Markdown through `glow`
+when it is installed, with no pager; otherwise they print as plain text.
+When stdout is not a terminal, such as `git diff | ansi 'Review' > review.md`,
+the turn blocks instead and each command runs in a fresh Bash with null stdin and
+its own private controlling terminal, where exports, aliases, and cwd changes do
+not persist between calls or change the human shell. Native jobs belong to their
+launching Bash; delegated agent jobs also have durable IDs for use across calls.
 Existing plugin capability grants still apply. Inside Bash,
 `ansi` resolves to the running binary and `ANSI_SESSION_STORE` selects the
 current journal for inspection; an explicit `--session-store` takes precedence.
@@ -296,9 +314,11 @@ and yields both execution capacity and authored locks; resumption reacquires
 them. An explicit Bash timeout still expires: it stops the waiting shell and
 detaches admitted jobs, which remain inspectable and explicitly cancellable.
 
-After daemon loss, ANSI interrupts started jobs rather than replaying commands
-whose effects are unknown. Inspect before sending an explicit follow-up. Queued
-jobs can start after recovery; recorded subtree cancellation is completed first.
+After daemon loss, ANSI interrupts every job the lost runtime had claimed rather
+than replaying commands whose effects are unknown, and cancels the queued
+children of an interrupted or cancelled parent, since nothing will join them.
+Inspect before sending an explicit follow-up. Other queued jobs can start after
+recovery; recorded subtree cancellation is completed first.
 Stopping the runtime drains active work, but does not discard unrelated queued
 requests. No disconnect implicitly merges or deletes a worktree.
 
@@ -317,7 +337,9 @@ share them. There is no shared token budget.
 
 V2 adds bare prompts, rewriting, and cyan tint; v1 does not customize ZLE. V3
 owns spawn-environment controls, redaction before persistence, and forgetting.
-Persistent executor shells and non-YOLO prompt staging remain later work.
+Persistent executor shells remain later work. Approval applies to staged
+commands at an interactive prompt; turns whose stdout is not a terminal still
+run their commands without asking.
 
 ### Connect a model
 

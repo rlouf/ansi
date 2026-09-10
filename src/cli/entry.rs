@@ -364,7 +364,7 @@ fn delegates(args: &CliSessionArgs) -> bool {
                 && env::var_os("ANSI_SESSION").is_some_and(|value| !value.is_empty())))
 }
 
-fn job_call(
+pub(super) fn job_call(
     client: &crate::host::IpcClient,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, CliError> {
@@ -955,13 +955,20 @@ fn run_history(args: HistoryArgs, shared: SharedArgs) -> Result<u8, CliError> {
 }
 
 fn append_shell_event(database: &Path, event: ansi_journal::Event) -> Result<(), CliError> {
+    append_shell_event_within(database, event, std::time::Duration::from_millis(250))
+}
+
+fn append_shell_event_within(
+    database: &Path,
+    event: ansi_journal::Event,
+    deadline: std::time::Duration,
+) -> Result<(), CliError> {
     if let Some(parent) = database.parent() {
         std::fs::create_dir_all(parent)?;
     }
     if let Some(socket) = served_socket(database)? {
-        let backend =
-            Backend::attach_with_timeout(&socket, database, std::time::Duration::from_millis(250))
-                .map_err(session_backend_error)?;
+        let backend = Backend::attach_with_timeout(&socket, database, deadline)
+            .map_err(session_backend_error)?;
         backend.append(event).map_err(session_backend_error)?;
     } else {
         let mut dispatch = Dispatch::open(database).map_err(session_backend_error)?;
@@ -1004,6 +1011,22 @@ fn run_shell_control(command: &str, arguments: &[std::ffi::OsString]) -> Result<
         }
         ("__shell-host", [workspace, database]) => {
             return super::serve::run_job_host(Path::new(workspace), Path::new(database));
+        }
+        ("__shell-bridge", [database, workspace, session]) => {
+            return super::bridge::run_shell_bridge(
+                Path::new(database),
+                Path::new(workspace),
+                session,
+            );
+        }
+        ("__shell-kick", []) => {
+            return super::bridge::kick_terminal(b'\r');
+        }
+        ("__shell-kick", [byte]) => {
+            let byte = byte
+                .parse::<u8>()
+                .map_err(|_error| usage_error("the key must be a byte value"))?;
+            return super::bridge::kick_terminal(byte);
         }
         ("__shell-executor", [terminal, completion, source]) => {
             use std::os::fd::AsRawFd as _;
@@ -1116,16 +1139,47 @@ fn run_shell_control(command: &str, arguments: &[std::ffi::OsString]) -> Result<
                 }
                 (*selected).to_owned()
             };
-            append_shell_event(
-                database,
-                shell_binding_event(&session, &workspace, chrono::Utc::now().timestamp_millis()),
-            )?;
+            let event =
+                shell_binding_event(&session, &workspace, chrono::Utc::now().timestamp_millis());
+            if let Err(error) = append_shell_event(database, event.clone()) {
+                // A busy runtime must not cost the person their prompt. The
+                // binding is idempotent, so a detached retry lands it later.
+                let retry = std::process::Command::new(std::env::current_exe()?)
+                    .arg("__shell-bind-retry")
+                    .arg(database)
+                    .arg(serde_json::to_string(&event).map_err(session_backend_error)?)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                if retry.is_err() {
+                    return Err(error);
+                }
+            }
             println!(
                 "typeset -g _ANSI_SESSION={} _ANSI_WORKSPACE={} _ANSI_BINDING={}",
                 shell_words::quote(&session),
                 shell_words::quote(&workspace.to_string_lossy()),
                 uuid::Uuid::new_v4().simple()
             );
+        }
+        ("__shell-bind-retry", [database, event]) => {
+            let event: ansi_journal::Event =
+                serde_json::from_str(event).map_err(|error| usage_error(error.to_string()))?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            loop {
+                if append_shell_event_within(
+                    Path::new(database),
+                    event.clone(),
+                    std::time::Duration::from_secs(5),
+                )
+                .is_ok()
+                    || std::time::Instant::now() >= deadline
+                {
+                    return Ok(0);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
         }
         ("__shell-lease", [database, workspace, session, pid]) => {
             let pid: u32 = pid
@@ -1274,21 +1328,24 @@ typeset -g _ANSI_IMPORT_NOTICE="$_ANSI_DATABASE.shell-$_ANSI_BINDING.history"
 typeset -gA _ANSI_IMPORTED=()
 typeset -gi _ANSI_LEASED=0 _ANSI_LEASE_WARNED=0
 typeset -g _ANSI_LEASE='' _ANSI_PLUGIN_BIN=''
+typeset -gi _ANSI_BRIDGE_R=0 _ANSI_BRIDGE_W=0 _ANSI_BRIDGE_PID=0 _ANSI_TURN_ACTIVE=0 _ANSI_TURN_YOLO=0 _ANSI_STAGED_LINE=0
+typeset -g _ANSI_STAGED_ID='' _ANSI_STAGED_CMD='' _ANSI_RUNNING_ID=''
 zmodload zsh/datetime
 zmodload -F zsh/files b:zf_rm
-autoload -Uz add-zsh-hook
+autoload -Uz add-zsh-hook add-zle-hook-widget
 
 ansi() {
   local -a ansi_arguments=( "$@" )
   local -a ansi_store=( --session-store "$_ANSI_DATABASE" )
   local ansi_argument
-  local -i ansi_new=0 ansi_new_prompt=0 ansi_help=0 ansi_index=0 ansi_status=0
+  local -i ansi_new=0 ansi_new_prompt=0 ansi_help=0 ansi_index=0 ansi_status=0 ansi_yolo=${ANSI_YOLO:-0}
   for ansi_argument in "$@"; do
     (( ++ansi_index ))
     case $ansi_argument in
       --) break ;;
       --session-store|--session-store=*) ansi_store=() ;;
       --new) ansi_new=$ansi_index ;;
+      --yolo) ansi_yolo=1 ;;
       --help|-h|--version|-V) ansi_help=1 ;;
     esac
   done
@@ -1297,9 +1354,148 @@ ansi() {
     ansi_arguments[$ansi_new]=()
     (( ansi_new_prompt )) || return 0
   fi
+  if (( _ANSI_TURN_ACTIVE )) && kill -0 $_ANSI_BRIDGE_PID 2>/dev/null; then
+    if [[ $# -eq 1 && $1 == cancel ]]; then
+      builtin print -u $_ANSI_BRIDGE_W -r -- 'cancel'
+      return 0
+    fi
+    builtin print -ru2 -- 'ansi: a turn is still running in this shell; ansi cancel stops it'
+    return 1
+  fi
+  if (( ! ansi_help && ! ZSH_SUBSHELL )) && [[ -t 0 || -p /dev/stdin ]] && [[ -t 1 && -t 2 && -o zle ]] && _ansi_bridge_start; then
+    local ansi_stage="$_ANSI_DATABASE.stage-$$-$RANDOM"
+    command "$_ANSI_EXE" --shell-session "$_ANSI_SESSION" --shell-workspace "$_ANSI_WORKSPACE" "${ansi_store[@]}" --shell-stage "$ansi_stage" "${ansi_arguments[@]}" || ansi_status=$?
+    if [[ -f $ansi_stage ]]; then
+      local ansi_submitted
+      ansi_submitted=$(<"$ansi_stage")
+      builtin zf_rm -f -- "$ansi_stage"
+      _ANSI_TURN_ACTIVE=1 _ANSI_TURN_YOLO=$ansi_yolo
+      builtin print -u $_ANSI_BRIDGE_W -r -- "follow $ansi_submitted"
+    fi
+    return $ansi_status
+  fi
   command "$_ANSI_EXE" --shell-session "$_ANSI_SESSION" --shell-workspace "$_ANSI_WORKSPACE" "${ansi_store[@]}" --shell-history-notice "$_ANSI_IMPORT_NOTICE" "${ansi_arguments[@]}" || ansi_status=$?
   [[ -f $_ANSI_IMPORT_NOTICE ]] && _ANSI_IMPORT_NEEDED=1
   return $ansi_status
+}
+
+# The bridge stages each of a turn's commands at this prompt and returns what
+# the command wrote to ~result to the model. It is a coprocess; the line
+# editor watches its pipe.
+_ansi_bridge_start() {
+  if (( _ANSI_BRIDGE_PID )) && kill -0 $_ANSI_BRIDGE_PID 2>/dev/null; then
+    return 0
+  fi
+  _ansi_bridge_stop
+  coproc command "$_ANSI_EXE" __shell-bridge "$_ANSI_DATABASE" "$_ANSI_WORKSPACE" "$_ANSI_SESSION" || return 1
+  _ANSI_BRIDGE_PID=$!
+  disown 2>/dev/null
+  exec {_ANSI_BRIDGE_R}<&p {_ANSI_BRIDGE_W}>&p
+  local ansi_line
+  if ! IFS= read -r -u $_ANSI_BRIDGE_R -t 10 ansi_line || [[ $ansi_line != ready ]]; then
+    _ansi_bridge_stop
+    return 1
+  fi
+  zle -F -w $_ANSI_BRIDGE_R _ansi_bridge_handle
+  return 0
+}
+
+_ansi_bridge_stop() {
+  (( _ANSI_BRIDGE_R )) && { zle -F $_ANSI_BRIDGE_R 2>/dev/null; exec {_ANSI_BRIDGE_R}<&-; }
+  (( _ANSI_BRIDGE_W )) && exec {_ANSI_BRIDGE_W}>&-
+  (( _ANSI_BRIDGE_PID )) && kill $_ANSI_BRIDGE_PID 2>/dev/null
+  _ANSI_BRIDGE_R=0 _ANSI_BRIDGE_W=0 _ANSI_BRIDGE_PID=0 _ANSI_TURN_ACTIVE=0 _ANSI_STAGED_LINE=0
+  _ANSI_STAGED_ID='' _ANSI_STAGED_CMD=''
+}
+
+_ansi_bridge_handle() {
+  local ansi_line
+  if ! IFS= read -r -u $1 ansi_line; then
+    _ansi_bridge_stop
+    zle -M -- 'ansi: the shell bridge stopped'
+    return 0
+  fi
+  local -a ansi_parts
+  ansi_parts=(${=ansi_line})
+  case $ansi_parts[1] in
+    status) _ansi_show_status "${ansi_line#status }" ;;
+    stage)  _ansi_stage "$ansi_parts[2]" "$ansi_parts[3]" "$ansi_parts[4]" "$ansi_parts[5]" ;;
+    commentary)
+      zle -I
+      builtin print
+      builtin print -Pn -- '%F{8}ansi%f '
+      builtin print -r -- "$(<"$ansi_parts[2]")"
+      builtin print
+      builtin zf_rm -f -- "$ansi_parts[2]"
+      zle -R
+      ;;
+    answer)
+      zle -I
+      if ! (( $+commands[glow] )) || ! command glow --pager=false --tui=false - < "$ansi_parts[2]"; then
+        builtin print -r -- "✦ $(<"$ansi_parts[2]")"
+      fi
+      builtin zf_rm -f -- "$ansi_parts[2]"
+      ;;
+    error)  zle -I; builtin print -ru2 -- "ansi: ${ansi_line#error }" ;;
+    done)   _ANSI_TURN_ACTIVE=0 _ANSI_TURN_YOLO=0; zle -M -- '' ;;
+  esac
+  return 0
+}
+
+_ansi_show_status() {
+  [[ -z $BUFFER && -z $POSTDISPLAY ]] || return 0
+  if [[ -z $1 ]]; then
+    zle -R
+    return 0
+  fi
+  local -a ansi_highlight=( "${region_highlight[@]}" )
+  POSTDISPLAY="ansi · $1"
+  region_highlight+=( "0 ${#POSTDISPLAY} ${ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE:-fg=8}" )
+  zle -R
+  POSTDISPLAY=''
+  region_highlight=( "${ansi_highlight[@]}" )
+}
+
+_ansi_stage() {
+  local ansi_cmd
+  ansi_cmd=$(<"$3")
+  builtin zf_rm -f -- "$3"
+  _ANSI_STAGED_ID=$1 _ANSI_STAGED_CMD=$ansi_cmd
+  _ANSI_IMPORTED[$2]=1
+  hash -d result="$4"
+  if [[ -z $BUFFER ]]; then
+    _ansi_stage_line
+  else
+    builtin print -z -- "$ansi_cmd"
+    zle -M -- 'ansi staged a command; it runs after your current line'
+  fi
+}
+
+_ansi_stage_line() {
+  BUFFER=$_ANSI_STAGED_CMD
+  CURSOR=${#BUFFER}
+  _ANSI_STAGED_LINE=1
+  if (( ${+widgets[zle-line-pre-redraw]} )); then
+    zle zle-line-pre-redraw -w
+  fi
+  zle -R
+  if (( _ANSI_TURN_YOLO )); then
+    command "$_ANSI_EXE" __shell-kick 2>/dev/null || zle -M -- 'ansi: press Enter to run the staged command'
+  fi
+}
+
+_ansi_line_init() {
+  if (( _ANSI_STAGED_LINE )) && [[ -n $_ANSI_STAGED_ID ]]; then
+    # The staged line came back without running: the person cleared it.
+    _ANSI_STAGED_LINE=0
+    builtin print -u $_ANSI_BRIDGE_W -r -- "reject $_ANSI_STAGED_ID"
+    _ANSI_STAGED_ID='' _ANSI_STAGED_CMD=''
+    zle -M -- 'ansi: command rejected; the model is told'
+    return 0
+  fi
+  if [[ -n $_ANSI_STAGED_ID && $_ANSI_STAGED_LINE -eq 0 && $BUFFER == "$_ANSI_STAGED_CMD" ]]; then
+    _ansi_stage_line
+  fi
 }
 
 _ansi_lease() {
@@ -1349,6 +1545,19 @@ _ansi_record() {
 }
 
 _ansi_preexec() {
+  if (( _ANSI_STAGED_LINE )); then
+    _ANSI_STAGED_LINE=0 _ANSI_ACTIVE=0
+    _ANSI_RUNNING_ID=$_ANSI_STAGED_ID
+    if [[ $1 != "$_ANSI_STAGED_CMD" ]]; then
+      local ansi_edited="$_ANSI_DATABASE.edited-$$-$RANDOM"
+      builtin print -r -- "$1" > "$ansi_edited"
+      builtin print -u $_ANSI_BRIDGE_W -r -- "edited $_ANSI_RUNNING_ID $ansi_edited"
+    fi
+    _ANSI_STAGED_ID='' _ANSI_STAGED_CMD=''
+    builtin print -u $_ANSI_BRIDGE_W -r -- "begin $_ANSI_RUNNING_ID"
+    export ANSI_AGENT_EXECUTION=1
+    return 0
+  fi
   [[ -n $1 ]] || return 0
   local LC_ALL=C
   if (( ${#1} > 1048576 )) || [[ $1 == *$'\0'* ]]; then
@@ -1393,6 +1602,11 @@ _ansi_import_history() {
 _ansi_precmd() {
   local ansi_status=$?
   local -i ansi_finished=$(( EPOCHREALTIME * 1000 ))
+  if [[ -n $_ANSI_RUNNING_ID ]]; then
+    unset ANSI_AGENT_EXECUTION
+    builtin print -u $_ANSI_BRIDGE_W -r -- "done $_ANSI_RUNNING_ID $ansi_status $PWD"
+    _ANSI_RUNNING_ID=''
+  fi
   if (( $+functions[compdef] )) && [[ ${_comps[ansi]-} != _ansi ]]; then
     compdef _ansi ansi
   fi
@@ -1415,12 +1629,15 @@ _ansi_precmd() {
 _ansi_exit() {
   (( ZSH_SUBSHELL )) && return 0
   _ansi_release
+  _ansi_bridge_stop
   builtin zf_rm -f -- "$_ANSI_IMPORT_NOTICE"
 }
 
 add-zsh-hook preexec _ansi_preexec
 add-zsh-hook precmd _ansi_precmd
 add-zsh-hook zshexit _ansi_exit
+zle -N _ansi_bridge_handle
+add-zle-hook-widget line-init _ansi_line_init
 "#;
 
 enum SessionRequest {
@@ -1471,6 +1688,7 @@ enum RuntimeChoice {
 fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError> {
     let shell_bound = args.shell_session.is_some();
     let shell_history_notice = args.shell_history_notice.clone();
+    let shell_stage = args.shell_stage.clone();
     let cancelled = Arc::new(AtomicBool::new(false));
     let received = Arc::new(AtomicUsize::new(0));
     let input_signal =
@@ -1494,6 +1712,14 @@ fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError>
     let persistent = launch.ephemeral.is_none();
     let database = launch.database.clone();
     let (mut backend, header) = open_host(launch)?;
+    if let Some(stage) = shell_stage {
+        let submitted = backend.submit_text(prompt).map_err(session_backend_error)?;
+        std::fs::write(
+            &stage,
+            format!("{} {}\n", submitted.queue_item_id.as_str(), submitted.run_id),
+        )?;
+        return Ok(0);
+    }
     if shell_bound && let Some(socket) = served_socket(&database)? {
         configure_questions(&mut backend, &socket)?;
         if let Some(notice) = &shell_history_notice {
@@ -1559,6 +1785,8 @@ fn resolve_launch(
         shell_session,
         shell_workspace,
         shell_history_notice: _shell_history_notice,
+        shell_stage,
+        yolo: _yolo,
     } = args;
     if persistence.ephemeral && shared.session_store.is_some() {
         return Err(usage_error("--ephemeral conflicts with --session-store"));
@@ -1587,6 +1815,7 @@ fn resolve_launch(
             Some(InvocationContext::Shell {
                 cwd: std::env::current_dir()?,
                 strict_filter: strict_filter_input(),
+                staged: shell_stage.is_some(),
             })
         }
         (None, None) => {
@@ -1596,6 +1825,7 @@ fn resolve_launch(
                 Some(InvocationContext::Shell {
                     cwd: std::env::current_dir()?,
                     strict_filter: strict_filter_input(),
+                    staged: false,
                 })
             } else {
                 None

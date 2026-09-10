@@ -40,6 +40,7 @@ version = "0.1.0"
 dependencies = [
  "ansi-agent",
  "ansi-dispatch",
+ "ansi-executor",
  "ansi-ipc",
  "ansi-journal",
  "ansi-manifest",
@@ -109,6 +110,7 @@ dependencies = [
 name = "ansi-executor"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

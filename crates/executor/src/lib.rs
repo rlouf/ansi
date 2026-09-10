@@ -9,6 +9,7 @@
 
 mod bash;
 mod process;
+mod terminal;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -18,6 +19,7 @@ use serde_json::{json, Map, Value};
 
 pub use bash::bash;
 pub use process::{CommandOutput, CommandRunner, SystemCommandRunner};
+pub use terminal::inject_terminal_input;
 
 /// Names a cooperative reason to stop work.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]

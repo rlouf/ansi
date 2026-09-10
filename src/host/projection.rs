@@ -52,7 +52,10 @@ impl<'a> Projection<'a> {
     /// Returns [`DispatchError`] when the journal cannot be read.
     pub fn shell_bindings(&self) -> Result<BTreeMap<String, PathBuf>, DispatchError> {
         let mut bindings = BTreeMap::new();
-        for event in self.dispatch.list_events(&EventFilter::default())? {
+        for event in self.dispatch.list_events(&EventFilter {
+            event_type: Some(SHELL_BINDING_EVENT.to_owned()),
+            ..EventFilter::default()
+        })? {
             if event.event_type != SHELL_BINDING_EVENT {
                 continue;
             }

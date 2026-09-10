@@ -67,6 +67,10 @@ pub enum InvocationContext {
         /// Keeps strict pipeline filters from waiting for a human decision.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         strict_filter: bool,
+        /// Stages each command at the invoking zsh prompt through the shell
+        /// bridge instead of running it in a fresh shell.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        staged: bool,
     },
     /// Runs an isolated child while retaining its explicit supervision lineage.
     Job {
@@ -89,6 +93,10 @@ impl InvocationContext {
             Self::Shell { .. } | Self::Job { .. } => true,
             Self::Standalone { .. } => false,
         }
+    }
+
+    pub(crate) fn is_staged(&self) -> bool {
+        matches!(self, Self::Shell { staged: true, .. })
     }
 
     pub(crate) fn strict_filter(&self) -> bool {
@@ -711,6 +719,25 @@ impl InteractiveHost {
             )
             .map_err(|error| session_error(error.to_string()))?;
         self.follow_submitted(submitted, source, turn, started, &mut || Ok(()), emit)
+    }
+
+    /// Submits one turn without following it. The integrated shell's bridge
+    /// follows it instead, so the person's prompt comes back at once.
+    pub(crate) fn submit_text(
+        &mut self,
+        text: String,
+    ) -> Result<super::SubmittedTurn, InterpreterError> {
+        let text = self.shell_prompt(text)?;
+        self.cancellation.store(false, Ordering::SeqCst);
+        self.backend
+            .submit_turn(
+                &text,
+                &self.agent,
+                &self.session,
+                self.revision.revision_id(),
+                &self.invocation,
+            )
+            .map_err(|error| session_error(error.to_string()))
     }
 
     pub(crate) fn follow_job(

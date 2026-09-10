@@ -241,6 +241,14 @@ pub(super) struct CliSessionArgs {
     pub(super) shell_workspace: Option<PathBuf>,
     #[arg(long, hide = true, requires = "shell_session")]
     pub(super) shell_history_notice: Option<PathBuf>,
+    #[arg(long, hide = true, value_name = "PATH", requires = "shell_session")]
+    pub(super) shell_stage: Option<PathBuf>,
+    #[arg(
+        long,
+        help_heading = "Agent behavior",
+        help = "Run each staged command as soon as it is typed at your prompt instead of waiting for Enter"
+    )]
+    pub(super) yolo: bool,
 }
 
 /// Which session the run opens.
