@@ -10,6 +10,7 @@ mod inspect;
 mod output;
 mod plugins;
 mod serve;
+mod shell;
 mod shim;
 
 pub use self::entry::run_coding_cli;

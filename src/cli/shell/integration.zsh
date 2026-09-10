@@ -277,7 +277,7 @@ _ansi_writes_result() {
 _ansi_lease() {
   local ansi_lease
   local -i ansi_status=0
-  ansi_lease=$(command "$_ANSI_EXE" __shell-lease "$_ANSI_DATABASE" "$_ANSI_WORKSPACE" "$_ANSI_SESSION" "$$" 2>/dev/null) || ansi_status=$?
+  ansi_lease=$(command "$_ANSI_EXE" __shell-lease "$_ANSI_DATABASE" "$_ANSI_SESSION" "$$" 2>/dev/null) || ansi_status=$?
   if (( ansi_status == 3 )); then
     return 0
   elif (( ansi_status )); then
