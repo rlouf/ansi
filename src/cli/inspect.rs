@@ -23,6 +23,11 @@ use crate::ui::terminal::{SessionChoice, SessionRow, prompt_for_session, session
 use super::args::SharedArgs;
 use super::{CliError, OutputFormat, io_error, session_backend_error, usage_error};
 
+/// How many jobs tab completion offers.
+const MAX_JOB_CANDIDATES: usize = 512;
+/// How much of a job's objective the completion description shows.
+const OBJECTIVE_PREVIEW_CHARS: usize = 160;
+
 /// `ansi sessions`: list the workspace's sessions or replay one.
 #[derive(Debug, Args)]
 pub(super) struct SessionsArgs {
@@ -496,7 +501,7 @@ pub(super) fn job_candidates(
         let status = crate::host::runtime_services::job_status(&dispatch, &job)?;
         let status = status["status"].as_str().unwrap_or("unknown");
         let mut description = format!("{status} — ");
-        for character in job.objective.chars().take(160) {
+        for character in job.objective.chars().take(OBJECTIVE_PREVIEW_CHARS) {
             description.push(if character.is_control() {
                 ' '
             } else {
@@ -504,7 +509,7 @@ pub(super) fn job_candidates(
             });
         }
         candidates.push((job.id, description));
-        if candidates.len() == 512 {
+        if candidates.len() == MAX_JOB_CANDIDATES {
             break;
         }
     }

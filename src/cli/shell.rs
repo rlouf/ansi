@@ -10,6 +10,7 @@ use std::env;
 use std::ffi::OsString;
 use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ansi_dispatch::Dispatch;
 use clap::{CommandFactory, FromArgMatches};
@@ -23,9 +24,23 @@ use super::{CliError, session_backend_error, usage_error};
 use crate::host::{
     Backend, Projection, ShellCommandRecord, shell_binding_event, shell_command_event,
 };
+use crate::ui::terminal::MAX_STDIN_BYTES;
 
 const ZSH_INTEGRATION: &str = include_str!("shell/integration.zsh");
 const JOB_EXECUTOR_SCRIPT: &str = include_str!("shell/executor.bash");
+
+/// How long tab completion waits for job candidates before giving up.
+const COMPLETION_TIMEOUT: Duration = Duration::from_millis(150);
+/// How long a shell waits for a busy runtime to record its binding at the prompt.
+const BINDING_TIMEOUT: Duration = Duration::from_millis(250);
+/// How long the detached retry keeps trying to land a binding.
+const BINDING_RETRY_WINDOW: Duration = Duration::from_secs(120);
+/// How long each retry waits for the runtime.
+const BINDING_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the retry pauses between attempts.
+const BINDING_RETRY_PAUSE: Duration = Duration::from_secs(2);
+/// The exit code that tells the shell no runtime is serving, so plugins stay unleased.
+const NO_RUNTIME_SERVING: u8 = 3;
 
 pub(super) fn run_init(args: InitArgs, shared: SharedArgs) -> Result<u8, CliError> {
     let executable = env::current_exe()?;
@@ -128,7 +143,7 @@ fn complete_jobs(database: &str) -> Result<u8, CliError> {
     std::thread::spawn(move || {
         let _sent = sender.send(super::inspect::job_candidates(&database));
     });
-    if let Ok(Ok(candidates)) = receiver.recv_timeout(std::time::Duration::from_millis(150)) {
+    if let Ok(Ok(candidates)) = receiver.recv_timeout(COMPLETION_TIMEOUT) {
         let mut stdout = io::stdout().lock();
         for (id, description) in candidates {
             write!(stdout, "{id}\0{description}\0")?;
@@ -276,15 +291,14 @@ fn bind_shell(database: &Path, workspace: &Path, selected: &str) -> Result<u8, C
 fn retry_binding(database: &Path, event: &str) -> Result<u8, CliError> {
     let event: ansi_journal::Event =
         serde_json::from_str(event).map_err(|error| usage_error(error.to_string()))?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let deadline = std::time::Instant::now() + BINDING_RETRY_WINDOW;
     loop {
-        if append_shell_event_within(database, event.clone(), std::time::Duration::from_secs(5))
-            .is_ok()
+        if append_shell_event_within(database, event.clone(), BINDING_RETRY_TIMEOUT).is_ok()
             || std::time::Instant::now() >= deadline
         {
             return Ok(0);
         }
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::thread::sleep(BINDING_RETRY_PAUSE);
     }
 }
 
@@ -296,7 +310,7 @@ fn lease_plugins(database: &str, session: &str, pid: &str) -> Result<u8, CliErro
         .map_err(|_error| usage_error("the shell pid must be a number"))?;
     let paths = crate::host::runtime_services::RuntimePaths::for_database(database)?;
     if !super::serve::lease_is_held(&paths).map_err(session_backend_error)? {
-        return Ok(3);
+        return Ok(NO_RUNTIME_SERVING);
     }
     let client = crate::host::IpcClient::connect(paths.socket()).map_err(session_backend_error)?;
     let mut params = serde_json::Map::new();
@@ -309,7 +323,7 @@ fn lease_plugins(database: &str, session: &str, pid: &str) -> Result<u8, CliErro
         .request("ansi.plugin.lease", params)
         .map_err(session_backend_error)?;
     let (Some(lease_id), Some(path)) = (reply["lease_id"].as_str(), reply["path"].as_str()) else {
-        return Ok(3);
+        return Ok(NO_RUNTIME_SERVING);
     };
     let file: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)
         .map_err(|error| session_backend_error(format!("lease file: {error}")))?;
@@ -357,8 +371,11 @@ fn record_command(
     completed: &str,
 ) -> Result<u8, CliError> {
     let mut command = String::new();
-    io::stdin().take(1_048_577).read_to_string(&mut command)?;
-    if command.len() > 1_048_576 || command.contains('\0') {
+    let limit = u64::try_from(MAX_STDIN_BYTES).unwrap_or(u64::MAX);
+    io::stdin()
+        .take(limit.saturating_add(1))
+        .read_to_string(&mut command)?;
+    if command.len() > MAX_STDIN_BYTES || command.contains('\0') {
         return Err(usage_error(
             "shell command exceeds 1 MiB or contains a NUL byte",
         ));
@@ -519,7 +536,7 @@ pub(super) fn run_history(args: HistoryArgs, shared: SharedArgs) -> Result<u8, C
 }
 
 fn append_shell_event(database: &Path, event: ansi_journal::Event) -> Result<(), CliError> {
-    append_shell_event_within(database, event, std::time::Duration::from_millis(250))
+    append_shell_event_within(database, event, BINDING_TIMEOUT)
 }
 
 fn append_shell_event_within(

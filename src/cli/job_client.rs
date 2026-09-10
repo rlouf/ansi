@@ -17,6 +17,9 @@ use crate::host::IpcClient;
 /// The variable that carries an executor lease token into a child process.
 pub(super) const LEASE_VARIABLE: &str = "ANSI_EXECUTOR_LEASE";
 
+/// How often a parent retries releasing its wait until the child is ready.
+const WAIT_RETRY_INTERVAL: Duration = Duration::from_millis(25);
+
 /// One request to the runtime's job service.
 pub(super) enum JobAction<'a> {
     /// Queues a new job.
@@ -274,7 +277,7 @@ impl JobClient {
             if !action.retries_until_ready() || value["ready"] != false {
                 return Ok(value);
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(WAIT_RETRY_INTERVAL);
         }
     }
 

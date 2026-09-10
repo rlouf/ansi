@@ -45,12 +45,19 @@ pub enum CliError {
     },
 }
 
+/// The exit code of a run whose reader went away, as the shell reports SIGPIPE.
+const EXIT_BROKEN_PIPE: u8 = 141;
+/// The exit code of an invalid command line.
+const EXIT_USAGE: u8 = 2;
+/// The exit code of any other failure.
+const EXIT_FAILURE: u8 = 1;
+
 impl CliError {
     const fn exit_code(&self) -> u8 {
         match self {
-            Self::BrokenPipe => 141,
-            Self::Usage { message: _message } => 2,
-            Self::Io { message: _message } | Self::Session { message: _message } => 1,
+            Self::BrokenPipe => EXIT_BROKEN_PIPE,
+            Self::Usage { message: _message } => EXIT_USAGE,
+            Self::Io { message: _message } | Self::Session { message: _message } => EXIT_FAILURE,
         }
     }
 }

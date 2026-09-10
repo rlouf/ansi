@@ -6,6 +6,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use ansi_dispatch::Dispatch;
 use serde_json::Value;
@@ -27,6 +28,9 @@ use crate::host::{
 use crate::interpreter::{InterpreterError, SessionHost, StepBudget, TurnOutcome};
 use crate::transcript::SessionError;
 use crate::ui::terminal::{TerminalQuestion, background_process, runs_as_filter};
+
+/// How often `ansi ask` checks for its answer.
+const ANSWER_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// The administrative job commands, as `ansi jobs`, `ansi show`, and their
 /// siblings invoke them.
@@ -269,7 +273,7 @@ fn run_ask(client: &JobClient, text: &str) -> Result<u8, CliError> {
             println!("{answer}");
             return Ok(0);
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::thread::sleep(ANSWER_POLL_INTERVAL);
     }
 }
 

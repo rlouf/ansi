@@ -18,6 +18,9 @@ use crate::host::plugins::{
     protocol::{read_reply, write_request},
 };
 
+/// How long a plugin command may run before the shim gives up on its reply.
+const BROKER_REPLY_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Runs one plugin command line through the broker.
 ///
 /// Returns the broker's exit status, or 1 when there is no broker to reach:
@@ -39,7 +42,7 @@ fn forward(program: &str, argv: Vec<String>) -> Result<u8, String> {
     let cwd = env::current_dir().map_err(|error| error.to_string())?;
     let stream = UnixStream::connect(&socket)
         .map_err(|error| format!("cannot reach the plugin broker: {error}"))?;
-    let _timeout = stream.set_read_timeout(Some(Duration::from_secs(600)));
+    let _timeout = stream.set_read_timeout(Some(BROKER_REPLY_TIMEOUT));
     let request = InvokeRequest {
         token,
         plugin: program.to_owned(),

@@ -39,6 +39,21 @@ use super::{CliError, OutputFormat, block_on, io_error, session_backend_error, u
 #[derive(Debug, Args)]
 pub(super) struct ServeArgs {}
 
+/// How long a shell waits for a runtime it just started to answer.
+const RUNTIME_START_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often the start is checked.
+const RUNTIME_START_POLL: Duration = Duration::from_millis(25);
+/// How long a probe waits for the application socket.
+const RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+/// How long `ansi status` waits for the control socket to answer a ping.
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long `ansi stop` waits for the runtime to release its lease.
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often the release is checked.
+const STOP_POLL: Duration = Duration::from_millis(50);
+/// How often the server checks that its socket listeners are still alive.
+const LISTENER_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
 /// What the runtime is doing according to its state directory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -133,7 +148,7 @@ pub(super) fn ensure_job_runtime(workspace: &Path, database: &Path) -> Result<Pa
     let paths = RuntimePaths::for_database(database)?;
     fs::create_dir_all(paths.state_dir())?;
     let mut child = None;
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + RUNTIME_START_TIMEOUT;
     loop {
         if child.is_none() && !lease_is_held(&paths).map_err(session_backend_error)? {
             let log = fs::OpenOptions::new()
@@ -161,7 +176,7 @@ pub(super) fn ensure_job_runtime(workspace: &Path, database: &Path) -> Result<Pa
             && metadata.socket.exists()
             && let Ok(client) = crate::host::IpcClient::connect_with_timeout(
                 &metadata.socket,
-                Duration::from_millis(250),
+                RUNTIME_PROBE_TIMEOUT,
             )
             && client.instance_id() == Some(metadata.instance_id.as_str())
         {
@@ -182,7 +197,7 @@ pub(super) fn ensure_job_runtime(workspace: &Path, database: &Path) -> Result<Pa
                 paths.log().display()
             )));
         }
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(RUNTIME_START_POLL);
     }
 }
 
@@ -413,7 +428,7 @@ async fn wait_for_shutdown(
         .map_err(|error| error.to_string())?;
     let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .map_err(|error| error.to_string())?;
-    let mut listener_check = tokio::time::interval(Duration::from_millis(100));
+    let mut listener_check = tokio::time::interval(LISTENER_CHECK_INTERVAL);
     loop {
         tokio::select! {
             changed = host_shutdown.changed() => {
@@ -483,7 +498,7 @@ async fn probe_runtime(paths: &RuntimePaths) -> StatusReport {
         return StatusReport::from_metadata(DaemonStatus::Stopping, paths, metadata, None);
     }
     let health = tokio::time::timeout(
-        Duration::from_secs(1),
+        HEALTH_TIMEOUT,
         control_health(&metadata.control_socket, &metadata.instance_id),
     )
     .await;
@@ -609,7 +624,7 @@ fn clean_stale_runtime(paths: RuntimePaths) -> Result<(), String> {
 }
 
 async fn wait_until_stopped(paths: &RuntimePaths) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let deadline = tokio::time::Instant::now() + STOP_TIMEOUT;
     loop {
         if !lease_is_held(paths)? {
             return Ok(());
@@ -617,7 +632,7 @@ async fn wait_until_stopped(paths: &RuntimePaths) -> Result<(), String> {
         if tokio::time::Instant::now() >= deadline {
             return Err("the runtime did not release its lease in time".to_owned());
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(STOP_POLL).await;
     }
 }
 
