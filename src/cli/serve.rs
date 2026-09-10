@@ -34,7 +34,7 @@ use crate::host::{
 
 use super::args::SharedArgs;
 use super::inspect::{canonical_workspace, database_path};
-use super::{CliError, io_error, session_backend_error, usage_error};
+use super::{CliError, block_on, io_error, session_backend_error, usage_error};
 
 /// `ansi serve` takes no options of its own yet.
 #[derive(Debug, Args)]
@@ -120,21 +120,14 @@ impl StatusReport {
 pub(super) fn run_serve(_args: ServeArgs, shared: SharedArgs) -> Result<u8, CliError> {
     let workspace = canonical_workspace(shared.workspace.as_deref())?;
     let paths = runtime_paths(shared.session_store)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| io_error(format!("cannot start the server runtime: {error}")))?;
-    runtime.block_on(serve(workspace, paths, RuntimeOwnerMode::Foreground))
+    block_on(serve(workspace, paths, RuntimeOwnerMode::Foreground))
 }
 
 pub(super) fn run_job_host(workspace: &Path, database: &Path) -> Result<u8, CliError> {
     nix::unistd::setsid().map_err(io::Error::from)?;
     let workspace = fs::canonicalize(workspace)?;
     let paths = RuntimePaths::for_database(database)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(serve(workspace, paths, RuntimeOwnerMode::Detached))
+    block_on(serve(workspace, paths, RuntimeOwnerMode::Detached))
 }
 
 pub(super) fn ensure_job_runtime(workspace: &Path, database: &Path) -> Result<PathBuf, CliError> {
@@ -196,38 +189,7 @@ pub(super) fn ensure_job_runtime(workspace: &Path, database: &Path) -> Result<Pa
 
 pub(super) fn run_status(shared: SharedArgs, json: bool) -> Result<u8, CliError> {
     let paths = runtime_paths(shared.session_store)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| io_error(format!("cannot start the status runtime: {error}")))?;
-    let mut report = runtime.block_on(probe_runtime(&paths));
-    if report.status == DaemonStatus::Running {
-        let query = runtime.block_on(async {
-            let instance_id = report
-                .instance_id
-                .as_deref()
-                .ok_or_else(|| "running metadata has no instance id".to_owned())?;
-            let socket = report
-                .socket
-                .as_deref()
-                .ok_or_else(|| "running metadata has no socket".to_owned())?;
-            let mut client = ControlClient::connect(socket).await?;
-            client.verify_instance(instance_id)?;
-            let project = client.active_project().await?;
-            let status = client.runtime_status().await?;
-            Ok::<_, String>((project, status))
-        });
-        match query {
-            Ok((project, status)) => {
-                report.project = Some(project);
-                report.runtime = Some(status);
-            }
-            Err(error) => {
-                report.status = DaemonStatus::Degraded;
-                report.detail = Some(error);
-            }
-        }
-    }
+    let report = block_on(async { Ok(status_report(&paths).await) })?;
     if json {
         println!("{}", serde_json::to_string(&report).map_err(io_error)?);
     } else {
@@ -240,21 +202,51 @@ pub(super) fn run_status(shared: SharedArgs, json: bool) -> Result<u8, CliError>
     })
 }
 
+/// Probes the state directory, then asks a running runtime what it serves.
+async fn status_report(paths: &RuntimePaths) -> StatusReport {
+    let mut report = probe_runtime(paths).await;
+    if report.status != DaemonStatus::Running {
+        return report;
+    }
+    match query_running_runtime(&report).await {
+        Ok((project, status)) => {
+            report.project = Some(project);
+            report.runtime = Some(status);
+        }
+        Err(error) => {
+            report.status = DaemonStatus::Degraded;
+            report.detail = Some(error);
+        }
+    }
+    report
+}
+
+async fn query_running_runtime(
+    report: &StatusReport,
+) -> Result<(ActiveProjectStatus, RuntimeStatus), String> {
+    let instance_id = report
+        .instance_id
+        .as_deref()
+        .ok_or_else(|| "running metadata has no instance id".to_owned())?;
+    let socket = report
+        .socket
+        .as_deref()
+        .ok_or_else(|| "running metadata has no socket".to_owned())?;
+    let mut client = ControlClient::connect(socket).await?;
+    client.verify_instance(instance_id)?;
+    let project = client.active_project().await?;
+    let status = client.runtime_status().await?;
+    Ok((project, status))
+}
+
 pub(super) fn run_stop(shared: SharedArgs) -> Result<u8, CliError> {
     let paths = runtime_paths(shared.session_store)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| io_error(format!("cannot start the stop runtime: {error}")))?;
-    runtime.block_on(stop(&paths))
+    block_on(stop(&paths))
 }
 
 pub(super) fn run_restart(shared: SharedArgs) -> Result<u8, CliError> {
     let paths = runtime_paths(shared.session_store)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let report = runtime.block_on(probe_runtime(&paths));
+    let report = block_on(async { Ok(probe_runtime(&paths).await) })?;
     match report.status {
         DaemonStatus::Stopped | DaemonStatus::Stale => {
             println!("Runtime is stopped; no restart needed.");
@@ -272,7 +264,7 @@ pub(super) fn run_restart(shared: SharedArgs) -> Result<u8, CliError> {
     let workspace = report
         .project_root
         .ok_or_else(|| session_backend_error("runtime metadata has no workspace".to_owned()))?;
-    runtime.block_on(stop(&paths))?;
+    block_on(stop(&paths))?;
     ensure_job_runtime(&workspace, paths.dispatch())?;
     println!(
         "Runtime restarted with {}.",

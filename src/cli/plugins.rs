@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use ansi_plugin::{AuthKind, OAuthProvider, Permission, PluginName};
 use clap::{Args, Subcommand};
 
-use super::{CliError, session_backend_error, usage_error};
+use super::{CliError, block_on, session_backend_error, usage_error};
 use crate::host::McpClient;
 use crate::host::plugins::authorize::GOOGLE_IDENTITY_SCOPES;
 use crate::host::plugins::{
@@ -390,54 +390,48 @@ fn connect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
         manifest.name,
         provider_name(provider)
     );
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
+    let (authorized, identity) = block_on(async {
+        let authorized = authorize(
+            provider,
+            &manifest.server.url,
+            registration.as_ref(),
+            &scopes,
+            &open_in_browser,
+            &mut stderr,
+        )
+        .await
         .map_err(session_backend_error)?;
-    let (authorized, identity) = runtime
-        .block_on(async {
-            let authorized = authorize(
-                provider,
-                &manifest.server.url,
-                registration.as_ref(),
-                &scopes,
-                &open_in_browser,
-                &mut stderr,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-            let Some(token) = authorized.credentials.token_response.as_ref() else {
-                return Err("the flow produced no token".to_owned());
-            };
-            let bearer = token.access_token().secret().clone();
-            let identity = match (provider, &manifest.auth.identity) {
-                (OAuthProvider::Google, _) => google_identity(&bearer)
+        let Some(token) = authorized.credentials.token_response.as_ref() else {
+            return Err(session_backend_error("the flow produced no token"));
+        };
+        let bearer = token.access_token().secret().clone();
+        let identity = match (provider, &manifest.auth.identity) {
+            (OAuthProvider::Google, _) => google_identity(&bearer)
+                .await
+                .map_err(session_backend_error)?,
+            (OAuthProvider::Mcp, Some(identity)) => {
+                let client = McpClient::connect(&manifest.server.url, &bearer, &[])
                     .await
-                    .map_err(|error| error.to_string())?,
-                (OAuthProvider::Mcp, Some(identity)) => {
-                    let client = McpClient::connect(&manifest.server.url, &bearer, &[])
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    let result = client
-                        .call_tool(&identity.tool, &serde_json::json!({}))
-                        .await;
-                    client.close().await;
-                    let result = result.map_err(|error| error.to_string())?;
-                    match result.get(&identity.field) {
-                        Some(serde_json::Value::String(account)) => account.clone(),
-                        Some(_) | None => {
-                            return Err(format!(
-                                "{} did not name the account: {} has no {} field",
-                                manifest.name, identity.tool, identity.field
-                            ));
-                        }
+                    .map_err(session_backend_error)?;
+                let result = client
+                    .call_tool(&identity.tool, &serde_json::json!({}))
+                    .await;
+                client.close().await;
+                let result = result.map_err(session_backend_error)?;
+                match result.get(&identity.field) {
+                    Some(serde_json::Value::String(account)) => account.clone(),
+                    Some(_) | None => {
+                        return Err(session_backend_error(format!(
+                            "{} did not name the account: {} has no {} field",
+                            manifest.name, identity.tool, identity.field
+                        )));
                     }
                 }
-                (OAuthProvider::Mcp, None) => "default".to_owned(),
-            };
-            Ok::<_, String>((authorized, identity))
-        })
-        .map_err(session_backend_error)?;
+            }
+            (OAuthProvider::Mcp, None) => "default".to_owned(),
+        };
+        Ok((authorized, identity))
+    })?;
     if let Some(expected) = &target
         && expected != &identity
     {

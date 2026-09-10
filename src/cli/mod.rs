@@ -20,6 +20,7 @@ pub use self::entry::run_coding_cli;
 
 use std::error::Error;
 use std::fmt;
+use std::future::Future;
 use std::io;
 
 /// Reports a failed command-line invocation.
@@ -93,4 +94,13 @@ fn io_error(error: impl fmt::Display) -> CliError {
     CliError::Io {
         message: error.to_string(),
     }
+}
+
+/// Runs `future` to completion on a fresh single-threaded async runtime.
+fn block_on<T>(future: impl Future<Output = Result<T, CliError>>) -> Result<T, CliError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| io_error(format!("cannot start the async runtime: {error}")))?;
+    runtime.block_on(future)
 }
