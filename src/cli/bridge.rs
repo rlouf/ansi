@@ -56,27 +56,6 @@ const RESULT_LIMIT: u64 = 4 * 1024 * 1024;
 /// How often the status line may change.
 const STATUS_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Types one byte into the controlling terminal's input queue so the line
-/// editor's key loop runs once the bridge handler returns: a carriage return
-/// accepts the buffer the handler filled, and a byte bound to a no-op widget
-/// makes the editor redraw it through its hooks, so syntax highlighting sees
-/// the staged command before the person touches a key.
-///
-/// The shell runs this in its foreground from inside the widget.
-///
-/// # Errors
-///
-/// Returns [`CliError`] when there is no controlling terminal or the
-/// injection ioctl is refused.
-pub(super) fn kick_terminal(byte: u8) -> Result<u8, CliError> {
-    let terminal = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")?;
-    ansi_executor::inject_terminal_input(&terminal, byte)?;
-    Ok(0)
-}
-
 /// Runs the bridge for one integrated shell until that shell closes the pipe.
 ///
 /// # Errors

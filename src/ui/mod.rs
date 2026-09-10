@@ -4,6 +4,7 @@
 mod inspection;
 mod renderer;
 mod summary;
+pub(crate) mod terminal;
 
 pub use crate::interpreter::{
     ActivityKind, CommandOutcome, CommandResult, InterpreterActivity, InterpreterEvent, TurnOutcome,
