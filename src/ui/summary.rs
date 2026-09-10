@@ -132,13 +132,13 @@ impl<W: Write> HumanTurnPresenter<W> {
     }
 
     /// Keeps shell activity inspectable when stderr is redirected.
-    pub(crate) fn with_durable_plain_activity(mut self) -> Self {
+    pub(super) fn with_durable_plain_activity(mut self) -> Self {
         self.durable_plain_activity = true;
         self
     }
 
     /// Keeps the visible completed tail when a shell caller reaches its final answer.
-    pub(crate) fn retain_completed_activity(&mut self) -> io::Result<()> {
+    pub(super) fn retain_completed_activity(&mut self) -> io::Result<()> {
         let Some(digest) = &mut self.digest else {
             return self.renderer.flush();
         };
@@ -149,7 +149,7 @@ impl<W: Write> HumanTurnPresenter<W> {
     }
 
     /// Aligns terminal answers with tool results while preserving stdout for pipelines.
-    pub(crate) fn render_shell_answer(&mut self, text: &str) -> io::Result<()> {
+    pub(super) fn render_shell_answer(&mut self, text: &str) -> io::Result<()> {
         if let Some(digest) = &mut self.digest {
             digest.activities.clear();
         }
@@ -157,7 +157,7 @@ impl<W: Write> HumanTurnPresenter<W> {
     }
 
     /// Separates a completed turn from the next shell prompt.
-    pub(crate) fn blank_line(&mut self) -> io::Result<()> {
+    pub(super) fn blank_line(&mut self) -> io::Result<()> {
         self.renderer.blank_line()
     }
 
