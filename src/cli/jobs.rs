@@ -54,50 +54,34 @@ pub(super) fn delegates(args: &CliSessionArgs) -> bool {
                 && env::var_os("ANSI_SESSION").is_some_and(|value| !value.is_empty())))
 }
 
+/// Who is delegating: a model's turn under an executor lease, or a person.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Delegator {
+    ModelChild,
+    Person,
+}
+
+impl Delegator {
+    fn from_environment() -> Self {
+        if env::var_os(LEASE_VARIABLE).is_some() {
+            Self::ModelChild
+        } else {
+            Self::Person
+        }
+    }
+}
+
 pub(super) fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError> {
-    let leased = env::var_os(LEASE_VARIABLE).is_some();
-    if leased
-        && (args.agent.is_some()
-            || args.model.is_some()
-            || args.instructions.is_some()
-            || args.max_steps.is_some())
-    {
-        return Err(usage_error(
-            "model children inherit their parent's pinned agent, model, instructions, and step budget",
-        ));
-    }
-    if env::var_os("ANSI_AGENT_EXECUTION").is_some() && !leased {
-        return Err(usage_error(
-            "model delegation requires an active executor lease",
-        ));
-    }
-    if args.persistence.ephemeral
-        || args.persistence.local
-        || args.persistence.resume.is_some()
-        || args.persistence.continue_session
-        || args.persistence.choose
-        || args.persistence.name.is_some()
-    {
-        return Err(usage_error(
-            "delegated jobs use the durable runtime and their own session",
-        ));
-    }
+    let delegator = Delegator::from_environment();
+    reject_delegation_options(&args, delegator)?;
     let parent = args
         .shell_session
         .clone()
         .or_else(|| env::var("ANSI_SESSION").ok());
-    if !leased && let Some(parent) = &parent {
-        let database = shared.database()?;
-        if !database.exists()
-            || !Projection::new(&Dispatch::open(&database).map_err(session_backend_error)?)
-                .shell_bindings()
-                .map_err(session_backend_error)?
-                .contains_key(parent)
-        {
-            return Err(usage_error(
-                "inherited lineage does not name a registered shell session",
-            ));
-        }
+    if delegator == Delegator::Person
+        && let Some(parent) = &parent
+    {
+        require_registered_shell(&shared, parent)?;
     }
     let notice = args.shell_history_notice.clone();
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -118,15 +102,7 @@ pub(super) fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result
     let client = JobClient::ensure(&workspace, &database)?;
     let parent = match parent {
         Some(parent) => parent,
-        None => {
-            let parent = format!("shell-{}", uuid::Uuid::new_v4());
-            let event =
-                shell_binding_event(&parent, &workspace, chrono::Utc::now().timestamp_millis());
-            let backend =
-                Backend::attach(client.socket(), &database).map_err(session_backend_error)?;
-            backend.append(event).map_err(session_backend_error)?;
-            parent
-        }
+        None => bind_anonymous_shell(&client, &workspace, &database)?,
     };
     let (host, _header) = open_host(launch)?;
     let job = client.call(JobAction::Admit(Admission {
@@ -144,6 +120,77 @@ pub(super) fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result
     client.while_waiting_on(&job.id, || {
         follow_job_client(&database, &client, &job, format, &cancelled, &received)
     })
+}
+
+/// A model child inherits its parent's agent and budget, and no delegated
+/// job may pick its own session or runtime.
+fn reject_delegation_options(args: &CliSessionArgs, delegator: Delegator) -> Result<(), CliError> {
+    match delegator {
+        Delegator::ModelChild => {
+            if args.agent.is_some()
+                || args.model.is_some()
+                || args.instructions.is_some()
+                || args.max_steps.is_some()
+            {
+                return Err(usage_error(
+                    "model children inherit their parent's pinned agent, model, instructions, and step budget",
+                ));
+            }
+        }
+        Delegator::Person => {
+            if env::var_os("ANSI_AGENT_EXECUTION").is_some() {
+                return Err(usage_error(
+                    "model delegation requires an active executor lease",
+                ));
+            }
+        }
+    }
+    if args.persistence.ephemeral
+        || args.persistence.local
+        || args.persistence.resume.is_some()
+        || args.persistence.continue_session
+        || args.persistence.choose
+        || args.persistence.name.is_some()
+    {
+        return Err(usage_error(
+            "delegated jobs use the durable runtime and their own session",
+        ));
+    }
+    Ok(())
+}
+
+/// A person's lineage must name a shell the database knows.
+fn require_registered_shell(shared: &SharedArgs, parent: &str) -> Result<(), CliError> {
+    let database = shared.database()?;
+    if !database.exists() {
+        return Err(usage_error(
+            "inherited lineage does not name a registered shell session",
+        ));
+    }
+    let dispatch = Dispatch::open(&database).map_err(session_backend_error)?;
+    let bindings = Projection::new(&dispatch)
+        .shell_bindings()
+        .map_err(session_backend_error)?;
+    if !bindings.contains_key(parent) {
+        return Err(usage_error(
+            "inherited lineage does not name a registered shell session",
+        ));
+    }
+    Ok(())
+}
+
+/// Records a shell binding for a delegation that has no shell, so the job
+/// still has a parent to report to.
+fn bind_anonymous_shell(
+    client: &JobClient,
+    workspace: &Path,
+    database: &Path,
+) -> Result<String, CliError> {
+    let parent = format!("shell-{}", uuid::Uuid::new_v4());
+    let event = shell_binding_event(&parent, workspace, chrono::Utc::now().timestamp_millis());
+    let backend = Backend::attach(client.socket(), database).map_err(session_backend_error)?;
+    backend.append(event).map_err(session_backend_error)?;
+    Ok(parent)
 }
 
 struct QuestionClient {
