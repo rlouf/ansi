@@ -81,24 +81,10 @@ pub(super) fn run_shell_bridge(
                 }
             }
         })?;
-    let bridge = Rc::new(RefCell::new(Bridge {
-        out: io::stdout(),
-        control,
-        pending: None,
-        announced_commands: Vec::new(),
-        last_status: None,
-        answer: None,
-        session: session.to_owned(),
-        scratch: tempfile::Builder::new().prefix("ansi-bridge-").tempdir()?,
-        cancel_requested: false,
-    }));
+    let bridge = Rc::new(RefCell::new(Bridge::new(session.to_owned())?));
     bridge.borrow_mut().send("ready")?;
     loop {
-        let line = {
-            let bridge = bridge.borrow();
-            bridge.control.recv()
-        };
-        let Ok(line) = line else {
+        let Ok(line) = control.recv() else {
             return Ok(0);
         };
         let mut parts = line.split_whitespace();
@@ -110,6 +96,7 @@ pub(super) fn run_shell_bridge(
         };
         if let Err(error) = follow_turn(
             &bridge,
+            &control,
             database,
             workspace,
             session,
@@ -123,24 +110,95 @@ pub(super) fn run_shell_bridge(
     }
 }
 
+/// A command the runtime asked for and the shell has at its prompt.
 struct Staged {
     request: String,
     /// Where the command's `~result` points.
     result: PathBuf,
-    started: bool,
-    /// The runtime has been told the command is running.
-    reported_start: bool,
+    progress: Progress,
     began: Instant,
-    finished: Option<(i64, String)>,
-    /// The person cleared the staged line instead of running it.
-    rejected: bool,
     /// What the person ran when they changed the staged text first.
     edited: Option<String>,
+    disposition: Option<Disposition>,
+}
+
+/// How far a staged command has come.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Progress {
+    /// Typed at the prompt, waiting for the person.
+    Staged,
+    /// The person pressed Enter; the runtime has not heard yet.
+    Started,
+    /// The runtime knows the command is running.
+    StartReported,
+}
+
+/// What the person did with a staged command, as the shell reported it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Disposition {
+    /// Ran unchanged, with this exit status and final working directory.
+    Ran { status: i64, cwd: String },
+    /// Changed before running; the status and directory are of what ran instead.
+    Replaced { status: i64, cwd: String },
+    /// Cleared from the prompt without running.
+    Rejected,
+}
+
+/// One line the shell sent on the control pipe.
+#[derive(Debug, Eq, PartialEq)]
+enum ControlLine {
+    Begin {
+        request: String,
+    },
+    Cancel,
+    Reject {
+        request: String,
+    },
+    Edited {
+        request: String,
+        path: String,
+    },
+    Done {
+        request: String,
+        status: i64,
+        cwd: String,
+    },
+}
+
+/// Parses `begin REQUEST`, `cancel`, `reject REQUEST`, `edited REQUEST FILE`,
+/// and `done REQUEST STATUS CWD`; anything else is ignored.
+fn parse_control(line: &str) -> Option<ControlLine> {
+    let mut parts = line.splitn(4, ' ');
+    let command = parts.next()?;
+    if command == "cancel" {
+        return Some(ControlLine::Cancel);
+    }
+    let request = parts.next()?.to_owned();
+    match command {
+        "begin" => Some(ControlLine::Begin { request }),
+        "reject" => Some(ControlLine::Reject { request }),
+        "edited" => Some(ControlLine::Edited {
+            request,
+            path: parts.next().unwrap_or_default().to_owned(),
+        }),
+        "done" => {
+            let status = parts
+                .next()
+                .and_then(|status| status.parse::<i64>().ok())
+                .unwrap_or(-1);
+            let cwd = parts.next().unwrap_or_default().to_owned();
+            Some(ControlLine::Done {
+                request,
+                status,
+                cwd,
+            })
+        }
+        _other => None,
+    }
 }
 
 struct Bridge {
     out: io::Stdout,
-    control: mpsc::Receiver<String>,
     pending: Option<Staged>,
     announced_commands: Vec<String>,
     last_status: Option<(String, Instant)>,
@@ -152,6 +210,19 @@ struct Bridge {
 }
 
 impl Bridge {
+    fn new(session: String) -> io::Result<Self> {
+        Ok(Self {
+            out: io::stdout(),
+            pending: None,
+            announced_commands: Vec::new(),
+            last_status: None,
+            answer: None,
+            session,
+            scratch: tempfile::Builder::new().prefix("ansi-bridge-").tempdir()?,
+            cancel_requested: false,
+        })
+    }
+
     fn flush_commentary(&mut self) -> io::Result<()> {
         if let Some(text) = self.answer.take()
             && !text.is_empty()
@@ -188,65 +259,93 @@ impl Bridge {
         Ok(path)
     }
 
-    fn ingest_control(&mut self) -> io::Result<()> {
+    /// Applies every control line the shell has sent so far.
+    fn ingest_control(&mut self, control: &mpsc::Receiver<String>) -> io::Result<()> {
         loop {
-            let line = match self.control.try_recv() {
+            let line = match control.try_recv() {
                 Ok(line) => line,
                 Err(mpsc::TryRecvError::Empty) => return Ok(()),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     return Err(io::Error::other("the shell closed the bridge"));
                 }
             };
-            let mut parts = line.splitn(4, ' ');
-            match (parts.next(), parts.next()) {
-                (Some("begin"), Some(request)) => {
-                    if let Some(pending) = &mut self.pending
-                        && pending.request == request
-                    {
-                        pending.started = true;
-                    }
-                }
-                (Some("cancel"), _request) => {
-                    self.cancel_requested = true;
-                }
-                (Some("reject"), Some(request)) => {
-                    if let Some(pending) = &mut self.pending
-                        && pending.request == request
-                    {
-                        pending.rejected = true;
-                        pending.finished = Some((-1, String::new()));
-                    }
-                }
-                (Some("edited"), Some(request)) => {
-                    let path = parts.next().unwrap_or_default();
-                    let edited = std::fs::read_to_string(path).unwrap_or_default();
-                    let _removed = std::fs::remove_file(path);
-                    if let Some(pending) = &mut self.pending
-                        && pending.request == request
-                    {
-                        pending.edited = Some(edited.trim_end_matches('\n').to_owned());
-                    }
-                }
-                (Some("done"), Some(request)) => {
-                    let status = parts
-                        .next()
-                        .and_then(|status| status.parse::<i64>().ok())
-                        .unwrap_or(-1);
-                    let cwd = parts.next().unwrap_or_default().to_owned();
-                    if let Some(pending) = &mut self.pending
-                        && pending.request == request
-                    {
-                        pending.finished = Some((status, cwd));
-                    }
-                }
-                _ => {}
+            let Some(line) = parse_control(&line) else {
+                continue;
+            };
+            self.apply(line);
+        }
+    }
+
+    fn apply(&mut self, line: ControlLine) {
+        let request = match &line {
+            ControlLine::Cancel => {
+                self.cancel_requested = true;
+                return;
             }
+            ControlLine::Begin { request }
+            | ControlLine::Reject { request }
+            | ControlLine::Edited { request, .. }
+            | ControlLine::Done { request, .. } => request.clone(),
+        };
+        let Some(pending) = &mut self.pending else {
+            return;
+        };
+        if pending.request != request {
+            return;
+        }
+        pending.apply(line);
+    }
+}
+
+impl Staged {
+    fn new(request: String, result: PathBuf) -> Self {
+        Self {
+            request,
+            result,
+            progress: Progress::Staged,
+            began: Instant::now(),
+            edited: None,
+            disposition: None,
+        }
+    }
+
+    fn apply(&mut self, line: ControlLine) {
+        match line {
+            ControlLine::Begin { request: _request } => {
+                if self.progress == Progress::Staged {
+                    self.progress = Progress::Started;
+                }
+            }
+            ControlLine::Reject { request: _request } => {
+                self.disposition = Some(Disposition::Rejected);
+            }
+            ControlLine::Edited {
+                request: _request,
+                path,
+            } => {
+                let edited = std::fs::read_to_string(&path).unwrap_or_default();
+                let _removed = std::fs::remove_file(&path);
+                self.edited = Some(edited.trim_end_matches('\n').to_owned());
+            }
+            ControlLine::Done {
+                request: _request,
+                status,
+                cwd,
+            } => {
+                self.disposition = Some(if self.edited.is_some() {
+                    Disposition::Replaced { status, cwd }
+                } else {
+                    Disposition::Ran { status, cwd }
+                });
+            }
+            ControlLine::Cancel => {}
         }
     }
 }
 
 fn follow_turn(
     bridge: &Rc<RefCell<Bridge>>,
+    control: &mpsc::Receiver<String>,
     database: &Path,
     workspace: &Path,
     session: &str,
@@ -282,7 +381,7 @@ fn follow_turn(
     let cancellation = host.cancellation_flag();
     let mut poll = move || -> Result<(), InterpreterError> {
         let mut bridge = poll_bridge.borrow_mut();
-        bridge.ingest_control().map_err(interpreter_error)?;
+        bridge.ingest_control(control).map_err(interpreter_error)?;
         if bridge.cancel_requested {
             cancellation.store(true, std::sync::atomic::Ordering::SeqCst);
             return Ok(());
@@ -371,8 +470,8 @@ fn render(bridge: &mut Bridge, event: InterpreterEvent) -> io::Result<()> {
 /// of the one that finished.
 fn service_staged(bridge: &mut Bridge, client: &JobClient) -> io::Result<()> {
     if let Some(pending) = &mut bridge.pending {
-        if pending.started && !pending.reported_start {
-            pending.reported_start = true;
+        if pending.progress == Progress::Started {
+            pending.progress = Progress::StartReported;
             client
                 .call(JobAction::ExecutionStarted {
                     id: &bridge.session,
@@ -380,7 +479,7 @@ fn service_staged(bridge: &mut Bridge, client: &JobClient) -> io::Result<()> {
                 })
                 .map_err(io::Error::other)?;
         }
-        let Some((status, cwd)) = pending.finished.clone() else {
+        let Some(disposition) = pending.disposition.take() else {
             return Ok(());
         };
         let pending = bridge.pending.take().expect("checked above");
@@ -391,10 +490,11 @@ fn service_staged(bridge: &mut Bridge, client: &JobClient) -> io::Result<()> {
             "[nothing was written to ~result; to read the output, run: command |& tee ~result]"
                 .to_owned()
         };
-        let error = if pending.rejected || pending.edited.is_some() {
-            Some("the command was replaced or rejected by the person")
-        } else {
-            None
+        let replaced = "the command was replaced or rejected by the person";
+        let (status, cwd, error) = match disposition {
+            Disposition::Ran { status, cwd } => (status, cwd, None),
+            Disposition::Replaced { status, cwd } => (status, cwd, Some(replaced)),
+            Disposition::Rejected => (-1, String::new(), Some(replaced)),
         };
         let _removed = std::fs::remove_file(&pending.result);
         client
@@ -453,16 +553,7 @@ fn service_staged(bridge: &mut Bridge, client: &JobClient) -> io::Result<()> {
             request: &id,
         })
         .map_err(io::Error::other)?;
-    bridge.pending = Some(Staged {
-        request: id.clone(),
-        result: result.clone(),
-        started: false,
-        reported_start: false,
-        began: Instant::now(),
-        finished: None,
-        rejected: false,
-        edited: None,
-    });
+    bridge.pending = Some(Staged::new(id.clone(), result.clone()));
     bridge.send(&format!(
         "stage {id} {record} {} {}",
         path.display(),
@@ -491,4 +582,99 @@ fn one_line(text: &str) -> String {
 
 fn interpreter_error(error: io::Error) -> InterpreterError {
     InterpreterError::from(crate::transcript::SessionError::invalid(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ControlLine, Disposition, Progress, Staged, parse_control};
+
+    #[test]
+    fn control_lines_parse_into_their_parts() {
+        assert_eq!(
+            parse_control("begin req-1"),
+            Some(ControlLine::Begin {
+                request: "req-1".to_owned()
+            })
+        );
+        assert_eq!(parse_control("cancel"), Some(ControlLine::Cancel));
+        assert_eq!(
+            parse_control("edited req-1 /tmp/edit"),
+            Some(ControlLine::Edited {
+                request: "req-1".to_owned(),
+                path: "/tmp/edit".to_owned()
+            })
+        );
+        assert_eq!(
+            parse_control("done req-1 0 /home/me/with space"),
+            Some(ControlLine::Done {
+                request: "req-1".to_owned(),
+                status: 0,
+                cwd: "/home/me/with space".to_owned()
+            })
+        );
+        assert_eq!(
+            parse_control("done req-1 nope"),
+            Some(ControlLine::Done {
+                request: "req-1".to_owned(),
+                status: -1,
+                cwd: String::new()
+            })
+        );
+        assert_eq!(parse_control("begin"), None);
+        assert_eq!(parse_control("follow q r"), None);
+        assert_eq!(parse_control(""), None);
+    }
+
+    #[test]
+    fn a_staged_command_tracks_its_start_and_disposition() {
+        let mut staged = Staged::new("req-1".to_owned(), "/tmp/result".into());
+        assert_eq!(staged.progress, Progress::Staged);
+        staged.apply(ControlLine::Begin {
+            request: "req-1".to_owned(),
+        });
+        assert_eq!(staged.progress, Progress::Started);
+        staged.apply(ControlLine::Done {
+            request: "req-1".to_owned(),
+            status: 2,
+            cwd: "/work".to_owned(),
+        });
+        assert_eq!(
+            staged.disposition,
+            Some(Disposition::Ran {
+                status: 2,
+                cwd: "/work".to_owned()
+            })
+        );
+        let mut rejected = Staged::new("req-2".to_owned(), "/tmp/result".into());
+        rejected.apply(ControlLine::Reject {
+            request: "req-2".to_owned(),
+        });
+        assert_eq!(rejected.disposition, Some(Disposition::Rejected));
+    }
+
+    #[test]
+    fn an_edited_command_is_reported_as_replaced() {
+        let scratch = tempfile::tempdir().unwrap();
+        let edit = scratch.path().join("edit");
+        std::fs::write(&edit, "ls -la\n").unwrap();
+        let mut staged = Staged::new("req-1".to_owned(), "/tmp/result".into());
+        staged.apply(ControlLine::Edited {
+            request: "req-1".to_owned(),
+            path: edit.display().to_string(),
+        });
+        assert_eq!(staged.edited.as_deref(), Some("ls -la"));
+        assert!(!edit.exists());
+        staged.apply(ControlLine::Done {
+            request: "req-1".to_owned(),
+            status: 0,
+            cwd: "/work".to_owned(),
+        });
+        assert_eq!(
+            staged.disposition,
+            Some(Disposition::Replaced {
+                status: 0,
+                cwd: "/work".to_owned()
+            })
+        );
+    }
 }
