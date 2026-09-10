@@ -10,7 +10,7 @@ use clap_complete::Shell;
 use super::args::{Cli, CliSessionArgs, Command, SharedArgs};
 use super::inspect::{run_agents, run_events, run_queue, run_sessions};
 use super::jobs::{JobCommand, delegates, run_delegation, run_job_admin, run_job_attachment};
-use super::output::EventFormat;
+use super::output::EventEncoding;
 use super::plugins::run_plugins;
 use super::serve::{run_restart, run_serve, run_status, run_stop};
 use super::session::run_session;
@@ -169,7 +169,7 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
             OutputFormat::from_json_flag(args.json),
         ),
         Command::Attach(args) | Command::Wait(args) => {
-            run_job_attachment(shared, &args.id, EventFormat::from_json_flag(args.json))
+            run_job_attachment(shared, &args.id, EventEncoding::from_jsonl_flag(args.json))
         }
         Command::Send(args) => run_job_admin(
             shared,

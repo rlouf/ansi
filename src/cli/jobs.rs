@@ -16,7 +16,7 @@ use super::job_client::{
     Admission, JobAction, JobClient, LEASE_VARIABLE, QuestionClaim, job_id, job_workspace,
     open_question,
 };
-use super::output::{CliOutput, EventFormat};
+use super::output::{CliOutput, EventEncoding};
 use super::session::{
     CancellationSignal, EXIT_BLOCKED, Signals, exit_code, interruption_exit_code, open_host,
     resolve_launch,
@@ -338,7 +338,7 @@ fn print_job_listing(value: &Value) {
 pub(super) fn run_job_attachment(
     shared: SharedArgs,
     id: &str,
-    format: EventFormat,
+    format: EventEncoding,
 ) -> Result<u8, CliError> {
     let database = shared.database()?;
     let workspace = shared.workspace()?;
@@ -363,7 +363,7 @@ fn follow_job_client(
     database: &Path,
     client: &JobClient,
     job: &Value,
-    format: EventFormat,
+    format: EventEncoding,
     cancelled: &AtomicBool,
     received: &Arc<AtomicUsize>,
 ) -> Result<u8, CliError> {

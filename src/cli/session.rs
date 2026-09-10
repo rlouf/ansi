@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use super::args::{CliSessionArgs, PersistenceArgs, SharedArgs};
 use super::job_client::{JobAction, JobClient};
 use super::jobs::configure_questions;
-use super::output::{CliOutput, EventFormat, submit_interpreter_request};
+use super::output::{CliOutput, EventEncoding, submit_interpreter_request};
 use super::{CliError, io_error, session_backend_error, usage_error};
 use crate::host::{InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext};
 use crate::interpreter::{InterpreterRequest, SessionHost, StepBudget, TurnOutcome};
@@ -65,7 +65,7 @@ pub(super) struct SessionLaunch {
 /// What the run will do once the host is open.
 pub(super) struct TurnRequest {
     pub(super) prompt: Option<String>,
-    pub(super) format: EventFormat,
+    pub(super) format: EventEncoding,
 }
 
 /// Who invoked this run.
@@ -257,7 +257,7 @@ pub(super) fn resolve_launch(
     };
     let turn = TurnRequest {
         prompt,
-        format: EventFormat::from_json_flag(jsonl),
+        format: EventEncoding::from_jsonl_flag(jsonl),
     };
     Ok((launch, turn))
 }

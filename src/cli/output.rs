@@ -21,18 +21,19 @@ use crate::ui::{DetailHint, HumanTurnPresenter, OutputStyle, PresentationMode};
 
 use super::CliError;
 
-/// How a run's events reach the caller.
+/// How a run's events are written for the caller: `OutputFormat` is for a
+/// command's one result, this is for a turn's stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum EventFormat {
+pub(super) enum EventEncoding {
     /// Rendered for a person or narrated for a pipe.
     Rendered,
     /// Versioned newline-delimited JSON.
     JsonLines,
 }
 
-impl EventFormat {
-    pub(super) const fn from_json_flag(json: bool) -> Self {
-        if json {
+impl EventEncoding {
+    pub(super) const fn from_jsonl_flag(jsonl: bool) -> Self {
+        if jsonl {
             Self::JsonLines
         } else {
             Self::Rendered
@@ -49,10 +50,10 @@ pub(super) enum CliOutput {
 }
 
 impl CliOutput {
-    pub(super) fn new(turn: u64, format: EventFormat, hint: DetailHint) -> Self {
+    pub(super) fn new(turn: u64, format: EventEncoding, hint: DetailHint) -> Self {
         match format {
-            EventFormat::JsonLines => return Self::Json,
-            EventFormat::Rendered => {}
+            EventEncoding::JsonLines => return Self::Json,
+            EventEncoding::Rendered => {}
         }
         let stdout = io::stdout();
         if stdout.is_terminal() {
@@ -66,10 +67,10 @@ impl CliOutput {
         Self::Pipe(PipeOutput::new(turn, OutputStyle::Plain))
     }
 
-    pub(super) fn shell(turn: u64, format: EventFormat) -> Self {
+    pub(super) fn shell(turn: u64, format: EventEncoding) -> Self {
         match format {
-            EventFormat::JsonLines => return Self::Json,
-            EventFormat::Rendered => {}
+            EventEncoding::JsonLines => return Self::Json,
+            EventEncoding::Rendered => {}
         }
         let stdout = io::stdout();
         let stderr = io::stderr();
@@ -81,10 +82,10 @@ impl CliOutput {
         )
     }
 
-    pub(super) fn job(turn: u64, format: EventFormat) -> Self {
+    pub(super) fn job(turn: u64, format: EventEncoding) -> Self {
         match format {
-            EventFormat::JsonLines => return Self::Json,
-            EventFormat::Rendered => {}
+            EventEncoding::JsonLines => return Self::Json,
+            EventEncoding::Rendered => {}
         }
         let stdout = io::stdout();
         let stderr = io::stderr();
