@@ -1311,7 +1311,8 @@ typeset -g _ANSI_LEASE='' _ANSI_PLUGIN_BIN=''
 typeset -gi _ANSI_BRIDGE_R=0 _ANSI_BRIDGE_W=0 _ANSI_BRIDGE_PID=0 _ANSI_TURN_ACTIVE=0 _ANSI_TURN_YOLO=0 _ANSI_STAGED_LINE=0
 typeset -g _ANSI_STAGED_ID='' _ANSI_STAGED_CMD='' _ANSI_RUNNING_ID=''
 typeset -gi _ANSI_TURN_INTERRUPTED=0
-typeset -gi _ANSI_ACCEPTED_STAGED=0
+typeset -gi _ANSI_ACCEPTED_STAGED=0 _ANSI_RESTORE_BANGHIST=0
+typeset -g _ANSI_SUBMITTED_ID=''
 typeset -g _ANSI_STATUS='' _ANSI_STATUS_DISPLAY=''
 typeset -gi _ANSI_INTERRUPT_NOTICE=0 _ANSI_NOTICE_FD=0
 zmodload zsh/datetime
@@ -1521,6 +1522,24 @@ _ansi_stage_line() {
   fi
 }
 
+_ansi_accept_line() {
+  if [[ -n $_ANSI_STAGED_ID && $BUFFER == "$_ANSI_STAGED_CMD" ]]; then
+    _ANSI_SUBMITTED_ID=$_ANSI_STAGED_ID
+    if [[ -o banghist ]]; then
+      _ANSI_RESTORE_BANGHIST=1
+      unsetopt banghist
+    fi
+  fi
+  zle _ansi_original_accept_line -- "$@"
+}
+
+_ansi_restore_history_expansion() {
+  if (( _ANSI_RESTORE_BANGHIST )); then
+    setopt banghist
+    _ANSI_RESTORE_BANGHIST=0
+  fi
+}
+
 _ansi_line_finish() {
   _ANSI_ACCEPTED_STAGED=0
   if [[ -n $_ANSI_STAGED_ID && $BUFFER == "$_ANSI_STAGED_CMD" ]]; then
@@ -1612,6 +1631,8 @@ _ansi_record() {
 }
 
 _ansi_preexec() {
+  _ansi_restore_history_expansion
+  _ANSI_SUBMITTED_ID=''
   if [[ -n $_ANSI_STAGED_ID ]]; then
     if (( _ANSI_ACCEPTED_STAGED )); then
       _ANSI_STAGED_LINE=0 _ANSI_ACTIVE=0
@@ -1668,6 +1689,12 @@ _ansi_import_history() {
 
 _ansi_precmd() {
   local ansi_status=$?
+  _ansi_restore_history_expansion
+  if [[ -n $_ANSI_SUBMITTED_ID && $_ANSI_SUBMITTED_ID == $_ANSI_STAGED_ID ]]; then
+    builtin print -u $_ANSI_BRIDGE_W -r -- "failed $_ANSI_SUBMITTED_ID $(( ansi_status ? ansi_status : 1 )) $PWD"
+    _ANSI_STAGED_ID='' _ANSI_STAGED_CMD='' _ANSI_STAGED_LINE=0
+  fi
+  _ANSI_SUBMITTED_ID=''
   local -i ansi_finished=$(( EPOCHREALTIME * 1000 ))
   if [[ -n $_ANSI_RUNNING_ID ]]; then
     unset ANSI_AGENT_EXECUTION
@@ -1703,6 +1730,8 @@ _ansi_exit() {
 add-zsh-hook preexec _ansi_preexec
 add-zsh-hook precmd _ansi_precmd
 add-zsh-hook zshexit _ansi_exit
+zle -A accept-line _ansi_original_accept_line
+zle -N accept-line _ansi_accept_line
 zle -N _ansi_bridge_handle
 zle -N _ansi_notice_expired
 add-zle-hook-widget line-init _ansi_prompt_init

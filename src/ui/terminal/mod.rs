@@ -6,8 +6,10 @@
 //! the presenters in the parent module stay generic over [`Write`](std::io::Write).
 
 mod input;
+mod shell;
 
 pub(crate) use input::read_prompt_input;
+pub(crate) use shell::{JobOutput, PipeOutput, ShellOutput};
 
 use std::io::{self, IsTerminal};
 use std::os::fd::AsFd;

@@ -132,6 +132,7 @@ struct Staged {
     reported_start: bool,
     began: Instant,
     finished: Option<(i64, String)>,
+    failed_before_execution: bool,
     /// The person cleared the staged line instead of running it.
     rejected: bool,
     /// What the person ran when they changed the staged text first.
@@ -227,7 +228,7 @@ impl Bridge {
                         pending.edited = Some(edited.trim_end_matches('\n').to_owned());
                     }
                 }
-                (Some("done"), Some(request)) => {
+                (Some(kind @ ("done" | "failed")), Some(request)) => {
                     let status = parts
                         .next()
                         .and_then(|status| status.parse::<i64>().ok())
@@ -236,6 +237,7 @@ impl Bridge {
                     if let Some(pending) = &mut self.pending
                         && pending.request == request
                     {
+                        pending.failed_before_execution = kind == "failed";
                         pending.finished = Some((status, cwd));
                     }
                 }
@@ -408,7 +410,11 @@ fn service_staged(bridge: &mut Bridge, client: &crate::host::IpcClient) -> io::R
                 "output": {
                     "status": status,
                     "stdout": output,
-                    "stderr": "",
+                    "stderr": if pending.failed_before_execution {
+                        "zsh rejected the command before execution (parsing or expansion failed). No command output was captured. Correct the shell syntax and retry."
+                    } else {
+                        ""
+                    },
                     "timed_out": false,
                     "duration_ms": u64::try_from(pending.began.elapsed().as_millis()).unwrap_or(u64::MAX),
                 },
@@ -462,6 +468,7 @@ fn service_staged(bridge: &mut Bridge, client: &crate::host::IpcClient) -> io::R
         reported_start: false,
         began: Instant::now(),
         finished: None,
+        failed_before_execution: false,
         rejected: false,
         edited: None,
     });
