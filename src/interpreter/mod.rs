@@ -6,6 +6,7 @@
 
 mod error;
 mod event;
+mod jsonl;
 mod request;
 mod session_host;
 
@@ -19,5 +20,6 @@ pub use event::{
     InterpreterInspection, InterpreterSessionSummary, RequestInspection, SkillInspection,
     SkillSummary, TurnInspection, TurnOutcome, TurnSummary,
 };
+pub(crate) use jsonl::{RUNTIME_EVENT_SCHEMA, runtime_event_value};
 pub use request::{InterpreterCommand, InterpreterOutcome, InterpreterRequest};
 pub use session_host::{SessionHost, StepBudget};
