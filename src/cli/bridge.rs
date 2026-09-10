@@ -44,6 +44,13 @@ use crate::interpreter::{
 use super::entry::job_call;
 use super::{CliError, session_backend_error};
 
+/// Supplies the integrated shell's command execution policy.
+pub(super) fn execution_policy() -> crate::host::interactive::ExternalExecution {
+    crate::host::interactive::ExternalExecution {
+        instructions: "Each Bash call is offered at the person's own interactive zsh prompt and runs as your tool call only when they submit the unchanged command. They may clear the prompt or run local experiments while you wait; those commands do not return tool results. Submitting a different command that writes to ~result, or explicitly cancelling, interrupts your turn. The working directory, shell variables, exports, and functions persist between calls. Only what a command writes to the file ~result comes back to you, with the exit status and cwd; the terminal itself is the person's. For anything that can fail or that runs for a while, such as builds and tests, use `command |& tee ~result`: you read both streams and the person watches them. Use `command > ~result` when you only need to parse quiet stdout. Never hide stderr from the person: do not write `2>&1 > ~result` or `> ~result 2>&1`; errors must reach their terminal. A bare command returns only its exit status. ~result is a fresh file for every command. Keep commands short and legible, one purpose each, since a person reads each one before it runs. Interactive programs are theirs to drive, so prefer non-interactive flags. \n\nThis turn runs at the person's own prompt, so delegation and ansi ask are unavailable here: do not run ansi 'objective', ansi ask, or ansi answer. If you need a decision from the person, finish your turn with the question as your answer; they will reply in their next turn. Do not run exit, exec, or commands that replace or leave their shell.".to_owned(),
+    }
+}
+
 /// Result text kept per command before the runner bounds it further.
 const RESULT_LIMIT: u64 = 4 * 1024 * 1024;
 /// How often the status line may change.
@@ -144,6 +151,7 @@ struct Staged {
     started: bool,
     /// The runtime has been told the command is running.
     reported_start: bool,
+    began: Instant,
     finished: Option<(i64, String)>,
     /// The person cleared the staged line instead of running it.
     rejected: bool,
@@ -285,7 +293,7 @@ fn follow_turn(
         InvocationContext::Shell {
             cwd: std::env::current_dir()?,
             strict_filter: false,
-            staged: true,
+            external_execution: Some(execution_policy()),
         },
         None,
     )
@@ -318,7 +326,7 @@ fn follow_turn(
     if let Some(pending) = bridge.pending.take() {
         let _cancelled = job_call(
             &client,
-            serde_json::json!({"action": "_shell_cancel", "request": pending.request}),
+            serde_json::json!({"action": "execution_cancel", "id": bridge.session, "request": pending.request}),
         );
     }
     bridge.last_status = None;
@@ -389,7 +397,7 @@ fn service_staged(bridge: &mut Bridge, client: &crate::host::IpcClient) -> io::R
             pending.reported_start = true;
             job_call(
                 client,
-                serde_json::json!({"action": "shell_started", "id": bridge.session, "request": pending.request}),
+                serde_json::json!({"action": "execution_started", "id": bridge.session, "request": pending.request}),
             )
             .map_err(|error| io::Error::other(error.to_string()))?;
         }
@@ -398,19 +406,33 @@ fn service_staged(bridge: &mut Bridge, client: &crate::host::IpcClient) -> io::R
         };
         let pending = bridge.pending.take().expect("checked above");
         let (output, written) = read_result(&pending.result)?;
+        let output = if written {
+            output
+        } else {
+            "[nothing was written to ~result; to read the output, run: command |& tee ~result]"
+                .to_owned()
+        };
+        let error = if pending.rejected || pending.edited.is_some() {
+            Some("the command was replaced or rejected by the person")
+        } else {
+            None
+        };
         let _removed = std::fs::remove_file(&pending.result);
         job_call(
             client,
             serde_json::json!({
-                "action": "shell_result",
+                "action": "execution_result",
                 "id": bridge.session,
                 "request": pending.request,
-                "status": status,
                 "cwd": cwd,
-                "output": output,
-                "written": written,
-                "rejected": pending.rejected,
-                "command": pending.edited,
+                "error": error,
+                "output": {
+                    "status": status,
+                    "stdout": output,
+                    "stderr": "",
+                    "timed_out": false,
+                    "duration_ms": u64::try_from(pending.began.elapsed().as_millis()).unwrap_or(u64::MAX),
+                },
             }),
         )
         .map_err(|error| io::Error::other(error.to_string()))?;
@@ -418,7 +440,7 @@ fn service_staged(bridge: &mut Bridge, client: &crate::host::IpcClient) -> io::R
     }
     let value = job_call(
         client,
-        serde_json::json!({"action": "shell_requests", "id": bridge.session}),
+        serde_json::json!({"action": "execution_requests", "id": bridge.session}),
     )
     .map_err(|error| io::Error::other(error.to_string()))?;
     let Some(request) = value["requests"]
@@ -451,7 +473,7 @@ fn service_staged(bridge: &mut Bridge, client: &crate::host::IpcClient) -> io::R
     let result = bridge.spill("result", "")?;
     job_call(
         client,
-        serde_json::json!({"action": "shell_staged", "id": bridge.session, "request": id}),
+        serde_json::json!({"action": "execution_accepted", "id": bridge.session, "request": id}),
     )
     .map_err(|error| io::Error::other(error.to_string()))?;
     bridge.pending = Some(Staged {
@@ -459,6 +481,7 @@ fn service_staged(bridge: &mut Bridge, client: &crate::host::IpcClient) -> io::R
         result: result.clone(),
         started: false,
         reported_start: false,
+        began: Instant::now(),
         finished: None,
         rejected: false,
         edited: None,

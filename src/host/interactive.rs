@@ -51,6 +51,24 @@ const ATTEMPT_STARTED_EVENT: &str = "runtime.attempt.started";
 const SHELL_OBSERVATION_LIMIT: usize = 32_768;
 static SESSION_NONCE: AtomicU64 = AtomicU64::new(0);
 
+/// Describes command execution provided by an external client.
+///
+/// # Examples
+///
+/// ```
+/// use ansi::host::interactive::ExternalExecution;
+///
+/// let execution = ExternalExecution {
+///     instructions: "Commands run in the connected client's environment.".to_owned(),
+/// };
+/// ```
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalExecution {
+    /// Explains the client's execution environment to the model.
+    pub instructions: String,
+}
+
 /// Pins execution and presentation policy to one submitted turn.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
@@ -67,10 +85,14 @@ pub enum InvocationContext {
         /// Keeps strict pipeline filters from waiting for a human decision.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         strict_filter: bool,
-        /// Stages each command at the invoking zsh prompt through the shell
-        /// bridge instead of running it in a fresh shell.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        staged: bool,
+        /// Delegates command execution to the connected client.
+        #[serde(
+            default,
+            alias = "staged",
+            deserialize_with = "deserialize_external_execution",
+            skip_serializing_if = "Option::is_none"
+        )]
+        external_execution: Option<ExternalExecution>,
     },
     /// Runs an isolated child while retaining its explicit supervision lineage.
     Job {
@@ -79,6 +101,27 @@ pub enum InvocationContext {
         /// Makes admission facts atomic with the executable session message.
         job: Box<super::runtime_services::JobContext>,
     },
+}
+
+fn deserialize_external_execution<'de, D>(
+    deserializer: D,
+) -> Result<Option<ExternalExecution>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StoredExecution {
+        Policy(ExternalExecution),
+        Legacy(bool),
+    }
+    match Option::<StoredExecution>::deserialize(deserializer)? {
+        Some(StoredExecution::Policy(execution)) => Ok(Some(execution)),
+        Some(StoredExecution::Legacy(true)) => Ok(Some(ExternalExecution {
+            instructions: "Commands execute through the connected external client.".to_owned(),
+        })),
+        Some(StoredExecution::Legacy(false)) | None => Ok(None),
+    }
 }
 
 impl InvocationContext {
@@ -95,8 +138,13 @@ impl InvocationContext {
         }
     }
 
-    pub(crate) fn is_staged(&self) -> bool {
-        matches!(self, Self::Shell { staged: true, .. })
+    pub(crate) fn external_execution(&self) -> Option<&ExternalExecution> {
+        match self {
+            Self::Shell {
+                external_execution, ..
+            } => external_execution.as_ref(),
+            Self::Standalone { .. } | Self::Job { .. } => None,
+        }
     }
 
     pub(crate) fn strict_filter(&self) -> bool {
@@ -1889,6 +1937,26 @@ mod tests {
             assert_eq!(context.is_shell(), mode == "shell");
             assert_eq!(context.cwd(), Path::new("/workspace"));
         }
+    }
+
+    #[test]
+    fn stored_execution_contexts_accept_legacy_flags_and_preserve_client_policy() {
+        for enabled in [false, true] {
+            let context = InvocationContext::from_value(Some(&json!({
+                "mode": "shell", "cwd": "/workspace", "staged": enabled,
+            })))
+            .unwrap()
+            .unwrap();
+            assert_eq!(context.external_execution().is_some(), enabled);
+        }
+        let value = json!({
+            "mode": "shell", "cwd": "/workspace",
+            "external_execution": {"instructions": "Execute in the remote notebook."},
+        });
+        let context = InvocationContext::from_value(Some(&value))
+            .unwrap()
+            .unwrap();
+        assert_eq!(serde_json::to_value(context).unwrap(), value);
     }
 
     fn workspace_with_skill() -> tempfile::TempDir {

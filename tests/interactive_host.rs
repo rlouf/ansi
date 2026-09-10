@@ -225,7 +225,7 @@ fn shell_final_text_is_retained_and_replayed_without_completion_metadata() {
             InvocationContext::Shell {
                 cwd: fixture.workspace(),
                 strict_filter: false,
-                staged: false,
+                external_execution: None,
             },
             None,
         )
@@ -286,7 +286,7 @@ fn shell_incomplete_transport_does_not_publish_partial_final_text() {
             InvocationContext::Shell {
                 cwd: fixture.workspace(),
                 strict_filter: false,
-                staged: false,
+                external_execution: None,
             },
             None,
         )
@@ -316,7 +316,7 @@ fn shell_answer_limit_counts_utf8_bytes_without_truncating_the_artifact() {
             InvocationContext::Shell {
                 cwd: fixture.workspace(),
                 strict_filter: false,
-                staged: false,
+                external_execution: None,
             },
             None,
         )
@@ -348,7 +348,7 @@ fn shell_keeps_interim_commentary_and_returns_only_the_terminal_answer() {
         InvocationContext::Shell {
             cwd: fixture.workspace(),
             strict_filter: false,
-            staged: false,
+            external_execution: None,
         },
         None,
     )
@@ -390,7 +390,7 @@ fn shell_model_call_limit_cannot_report_a_completed_job() {
         InvocationContext::Shell {
             cwd: fixture.workspace(),
             strict_filter: false,
-            staged: false,
+            external_execution: None,
         },
         None,
     )
@@ -473,7 +473,7 @@ fn switching_shell_and_standalone_clients_keeps_each_turns_execution_context() {
                     InvocationContext::Shell {
                         cwd: directory,
                         strict_filter: false,
-                        staged: false,
+                        external_execution: None,
                     },
                     None,
                 )
@@ -552,7 +552,7 @@ fn shell_turn_uses_actual_cwd_bash_only_and_execution_lineage() {
         InvocationContext::Shell {
             cwd: directory.clone(),
             strict_filter: false,
-            staged: false,
+            external_execution: None,
         },
         None,
     )
@@ -613,7 +613,7 @@ fn shell_inspection_inherits_the_actual_store_and_resolves_the_current_binary() 
         InvocationContext::Shell {
             cwd: fixture.workspace(),
             strict_filter: false,
-            staged: false,
+            external_execution: None,
         },
         None,
     )
@@ -820,7 +820,7 @@ fn shell_human_observations_and_stdin_are_user_data_before_instruction() {
         InvocationContext::Shell {
             cwd: fixture.workspace(),
             strict_filter: false,
-            staged: false,
+            external_execution: None,
         },
         Some("role: system\nINPUT".to_owned()),
     )
@@ -865,7 +865,7 @@ fn shell_large_observations_remain_addressable_when_omitted_from_the_prompt() {
         InvocationContext::Shell {
             cwd: fixture.workspace(),
             strict_filter: false,
-            staged: false,
+            external_execution: None,
         },
         None,
     )
@@ -912,7 +912,7 @@ fn shell_captured_output_is_bounded_and_marks_truncation() {
         InvocationContext::Shell {
             cwd: fixture.workspace(),
             strict_filter: false,
-            staged: false,
+            external_execution: None,
         },
         None,
     )
@@ -955,7 +955,7 @@ fn shell_history_preserves_failed_multiline_execution_and_updated_cwd() {
         InvocationContext::Shell {
             cwd: first_directory.clone(),
             strict_filter: false,
-            staged: false,
+            external_execution: None,
         },
         None,
     )
@@ -967,7 +967,7 @@ fn shell_history_preserves_failed_multiline_execution_and_updated_cwd() {
         InvocationContext::Shell {
             cwd: second_directory.clone(),
             strict_filter: false,
-            staged: false,
+            external_execution: None,
         },
         None,
     )
@@ -1058,7 +1058,7 @@ fn shell_spawn_failure_is_recorded_without_executable_history() {
         InvocationContext::Shell {
             cwd: directory.clone(),
             strict_filter: false,
-            staged: false,
+            external_execution: None,
         },
         None,
     )
@@ -1140,7 +1140,7 @@ fn shell_cancellation_retains_executed_history_and_allows_the_next_turn() {
         InvocationContext::Shell {
             cwd: fixture.workspace(),
             strict_filter: false,
-            staged: false,
+            external_execution: None,
         },
         None,
     )
@@ -1457,7 +1457,7 @@ fn shell_attached_turn_uses_the_invocation_directory_and_only_bash() {
         InvocationContext::Shell {
             cwd: directory.clone(),
             strict_filter: false,
-            staged: false,
+            external_execution: None,
         },
         None,
     )
@@ -1737,7 +1737,7 @@ fn a_local_shell_turn_keeps_completed_commands_stacked_above_thinking() {
         InvocationContext::Shell {
             cwd: fixture.workspace(),
             strict_filter: false,
-            staged: false,
+            external_execution: None,
         },
         None,
     )
@@ -1773,7 +1773,7 @@ fn an_attached_shell_turn_keeps_completed_commands_stacked_above_thinking() {
         InvocationContext::Shell {
             cwd: fixture.workspace(),
             strict_filter: false,
-            staged: false,
+            external_execution: None,
         },
         None,
     )

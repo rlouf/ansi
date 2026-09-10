@@ -1865,7 +1865,9 @@ fn resolve_launch(
             Some(InvocationContext::Shell {
                 cwd: std::env::current_dir()?,
                 strict_filter: strict_filter_input(),
-                staged: shell_stage.is_some(),
+                external_execution: shell_stage
+                    .as_ref()
+                    .map(|_| super::bridge::execution_policy()),
             })
         }
         (None, None) => {
@@ -1875,7 +1877,7 @@ fn resolve_launch(
                 Some(InvocationContext::Shell {
                     cwd: std::env::current_dir()?,
                     strict_filter: strict_filter_input(),
-                    staged: false,
+                    external_execution: None,
                 })
             } else {
                 None
