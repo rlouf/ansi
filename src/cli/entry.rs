@@ -1330,6 +1330,8 @@ typeset -gi _ANSI_LEASED=0 _ANSI_LEASE_WARNED=0
 typeset -g _ANSI_LEASE='' _ANSI_PLUGIN_BIN=''
 typeset -gi _ANSI_BRIDGE_R=0 _ANSI_BRIDGE_W=0 _ANSI_BRIDGE_PID=0 _ANSI_TURN_ACTIVE=0 _ANSI_TURN_YOLO=0 _ANSI_STAGED_LINE=0
 typeset -g _ANSI_STAGED_ID='' _ANSI_STAGED_CMD='' _ANSI_RUNNING_ID=''
+typeset -gi _ANSI_TURN_INTERRUPTED=0
+typeset -gi _ANSI_ACCEPTED_STAGED=0
 zmodload zsh/datetime
 zmodload -F zsh/files b:zf_rm
 autoload -Uz add-zsh-hook add-zle-hook-widget
@@ -1356,7 +1358,7 @@ ansi() {
   fi
   if (( _ANSI_TURN_ACTIVE )) && kill -0 $_ANSI_BRIDGE_PID 2>/dev/null; then
     if [[ $# -eq 1 && $1 == cancel ]]; then
-      builtin print -u $_ANSI_BRIDGE_W -r -- 'cancel'
+      _ansi_interrupt_turn
       return 0
     fi
     builtin print -ru2 -- 'ansi: a turn is still running in this shell; ansi cancel stops it'
@@ -1369,7 +1371,7 @@ ansi() {
       local ansi_submitted
       ansi_submitted=$(<"$ansi_stage")
       builtin zf_rm -f -- "$ansi_stage"
-      _ANSI_TURN_ACTIVE=1 _ANSI_TURN_YOLO=$ansi_yolo
+      _ANSI_TURN_ACTIVE=1 _ANSI_TURN_YOLO=$ansi_yolo _ANSI_TURN_INTERRUPTED=0
       builtin print -u $_ANSI_BRIDGE_W -r -- "follow $ansi_submitted"
     fi
     return $ansi_status
@@ -1406,6 +1408,7 @@ _ansi_bridge_stop() {
   (( _ANSI_BRIDGE_PID )) && kill $_ANSI_BRIDGE_PID 2>/dev/null
   _ANSI_BRIDGE_R=0 _ANSI_BRIDGE_W=0 _ANSI_BRIDGE_PID=0 _ANSI_TURN_ACTIVE=0 _ANSI_STAGED_LINE=0
   _ANSI_STAGED_ID='' _ANSI_STAGED_CMD=''
+  _ANSI_TURN_INTERRUPTED=0
 }
 
 _ansi_bridge_handle() {
@@ -1417,6 +1420,13 @@ _ansi_bridge_handle() {
   fi
   local -a ansi_parts
   ansi_parts=(${=ansi_line})
+  if (( _ANSI_TURN_INTERRUPTED )) && [[ $ansi_parts[1] != done ]]; then
+    case $ansi_parts[1] in
+      stage) builtin zf_rm -f -- "$ansi_parts[4]" ;;
+      commentary|answer) builtin zf_rm -f -- "$ansi_parts[2]" ;;
+    esac
+    return 0
+  fi
   case $ansi_parts[1] in
     status) _ansi_show_status "${ansi_line#status }" ;;
     stage)  _ansi_stage "$ansi_parts[2]" "$ansi_parts[3]" "$ansi_parts[4]" "$ansi_parts[5]" ;;
@@ -1438,7 +1448,7 @@ _ansi_bridge_handle() {
       ;;
     error)  zle -I; builtin print -ru2 -- "ansi: ${ansi_line#error }" ;;
     done)
-      _ANSI_TURN_ACTIVE=0 _ANSI_TURN_YOLO=0
+      _ANSI_TURN_ACTIVE=0 _ANSI_TURN_YOLO=0 _ANSI_TURN_INTERRUPTED=0
       if [[ -n $_ANSI_STAGED_ID ]]; then
         if [[ $BUFFER == "$_ANSI_STAGED_CMD" ]]; then
           BUFFER='' CURSOR=0
@@ -1472,11 +1482,9 @@ _ansi_stage() {
   _ANSI_STAGED_ID=$1 _ANSI_STAGED_CMD=$ansi_cmd
   _ANSI_IMPORTED[$2]=1
   hash -d result="$4"
+  builtin print -rS -- "$ansi_cmd"
   if [[ -z $BUFFER ]]; then
     _ansi_stage_line
-  else
-    builtin print -z -- "$ansi_cmd"
-    zle -M -- 'ansi staged a command; it runs after your current line'
   fi
 }
 
@@ -1493,18 +1501,47 @@ _ansi_stage_line() {
   fi
 }
 
-_ansi_line_init() {
-  if (( _ANSI_STAGED_LINE )) && [[ -n $_ANSI_STAGED_ID ]]; then
-    # The staged line came back without running: the person cleared it.
-    _ANSI_STAGED_LINE=0
-    builtin print -u $_ANSI_BRIDGE_W -r -- "reject $_ANSI_STAGED_ID"
-    _ANSI_STAGED_ID='' _ANSI_STAGED_CMD=''
-    zle -M -- 'ansi: command rejected; the model is told'
-    return 0
+_ansi_line_finish() {
+  _ANSI_ACCEPTED_STAGED=0
+  if [[ -n $_ANSI_STAGED_ID && $BUFFER == "$_ANSI_STAGED_CMD" ]]; then
+    _ANSI_ACCEPTED_STAGED=1
   fi
-  if [[ -n $_ANSI_STAGED_ID && $_ANSI_STAGED_LINE -eq 0 && $BUFFER == "$_ANSI_STAGED_CMD" ]]; then
-    _ansi_stage_line
-  fi
+}
+
+_ansi_interrupt_turn() {
+  (( _ANSI_TURN_ACTIVE && ! _ANSI_TURN_INTERRUPTED )) || return 0
+  _ANSI_TURN_INTERRUPTED=1 _ANSI_STAGED_LINE=0 _ANSI_TURN_YOLO=0
+  _ANSI_STAGED_ID='' _ANSI_STAGED_CMD=''
+  builtin print -u $_ANSI_BRIDGE_W -r -- 'cancel'
+}
+
+_ansi_writes_result() {
+  local -a ansi_words=( ${(z)1} )
+  local ansi_word ansi_previous=''
+  local -i ansi_command_start=1 ansi_tee=0
+  for ansi_word in "${ansi_words[@]}"; do
+    if [[ $ansi_word == '~result' ]]; then
+      case ${ansi_previous##<->} in
+        '>'|'>>'|'>|'|'>!'|'>>|'|'>>!'|'>&'|'>>&'|'>&!'|'>&|'|'>>&!'|'>>&|'|'&>'|'&>>') return 0 ;;
+        '<'|'<<'|'<<-'|'<<<'|'<&') ;;
+        *) (( ansi_tee )) && return 0 ;;
+      esac
+    fi
+    case $ansi_word in
+      '|'|'|&'|'||'|'&&'|';'|'&'|'('|')'|'{'|'}'|$'\n') ansi_command_start=1 ansi_tee=0 ;;
+      *)
+        if (( ansi_command_start )); then
+          case ${(Q)ansi_word} in
+            command|builtin|noglob|nocorrect) ;;
+            tee|*/tee) ansi_tee=1 ansi_command_start=0 ;;
+            *) ansi_command_start=0 ;;
+          esac
+        fi
+        ;;
+    esac
+    ansi_previous=$ansi_word
+  done
+  return 1
 }
 
 _ansi_lease() {
@@ -1554,18 +1591,18 @@ _ansi_record() {
 }
 
 _ansi_preexec() {
-  if (( _ANSI_STAGED_LINE )); then
-    _ANSI_STAGED_LINE=0 _ANSI_ACTIVE=0
-    _ANSI_RUNNING_ID=$_ANSI_STAGED_ID
-    if [[ $1 != "$_ANSI_STAGED_CMD" ]]; then
-      local ansi_edited="$_ANSI_DATABASE.edited-$$-$RANDOM"
-      builtin print -r -- "$1" > "$ansi_edited"
-      builtin print -u $_ANSI_BRIDGE_W -r -- "edited $_ANSI_RUNNING_ID $ansi_edited"
+  if [[ -n $_ANSI_STAGED_ID ]]; then
+    if (( _ANSI_ACCEPTED_STAGED )); then
+      _ANSI_STAGED_LINE=0 _ANSI_ACTIVE=0
+      _ANSI_RUNNING_ID=$_ANSI_STAGED_ID
+      _ANSI_STAGED_ID='' _ANSI_STAGED_CMD=''
+      builtin print -u $_ANSI_BRIDGE_W -r -- "begin $_ANSI_RUNNING_ID"
+      export ANSI_AGENT_EXECUTION=1
+      return 0
     fi
-    _ANSI_STAGED_ID='' _ANSI_STAGED_CMD=''
-    builtin print -u $_ANSI_BRIDGE_W -r -- "begin $_ANSI_RUNNING_ID"
-    export ANSI_AGENT_EXECUTION=1
-    return 0
+    if _ansi_writes_result "$1"; then
+      _ansi_interrupt_turn
+    fi
   fi
   [[ -n $1 ]] || return 0
   local LC_ALL=C
@@ -1646,7 +1683,7 @@ add-zsh-hook preexec _ansi_preexec
 add-zsh-hook precmd _ansi_precmd
 add-zsh-hook zshexit _ansi_exit
 zle -N _ansi_bridge_handle
-add-zle-hook-widget line-init _ansi_line_init
+add-zle-hook-widget line-finish _ansi_line_finish
 "#;
 
 enum SessionRequest {
@@ -1725,7 +1762,11 @@ fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError>
         let submitted = backend.submit_text(prompt).map_err(session_backend_error)?;
         std::fs::write(
             &stage,
-            format!("{} {}\n", submitted.queue_item_id.as_str(), submitted.run_id),
+            format!(
+                "{} {}\n",
+                submitted.queue_item_id.as_str(),
+                submitted.run_id
+            ),
         )?;
         return Ok(0);
     }

@@ -159,9 +159,14 @@ agent's shell. Like plugin commands, `web` is an executable shim that forwards
 arguments through the shell's lease; provider credentials stay in the broker.
 When `ansi 'prompt'` runs at an interactive prompt, the turn's commands are
 staged in that same zsh: each one is typed into your line editor and waits
-there. Enter runs it, you can edit it first, and Ctrl-C rejects it; the model is
-told what actually ran or that you refused. Because the command runs as your
-own line, `cd`, exports, functions, and history behave as if you had typed it.
+there. Enter on the unchanged command runs it and continues the turn. You can
+edit or clear the line freely, including with Ctrl-C; Up recalls the original
+staged command from history. Ordinary commands run locally while the agent
+waits. Submitting a different command with an output redirection to `~result`
+or `tee ~result` interrupts the turn and runs it as a human command. Its output
+is not returned as the model's tool result. `ansi cancel` explicitly stops the
+turn. Because the command runs as your own line, `cd`, exports, functions,
+and history behave as if you had typed it.
 The model reads only what a command writes to `~result`, a fresh file per
 command, plus the exit status and cwd: `cargo test |& tee ~result` says the
 model will read both streams while you watch them, `git log > ~result` reads

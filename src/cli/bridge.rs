@@ -298,8 +298,8 @@ fn follow_turn(
         let mut bridge = poll_bridge.borrow_mut();
         bridge.ingest_control().map_err(interpreter_error)?;
         if bridge.cancel_requested {
-            bridge.cancel_requested = false;
             cancellation.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Ok(());
         }
         service_staged(&mut bridge, poll_client).map_err(interpreter_error)?;
         Ok(())
@@ -322,6 +322,7 @@ fn follow_turn(
         );
     }
     bridge.last_status = None;
+    bridge.cancel_requested = false;
     bridge.announced_commands.clear();
     rendering?;
     result.map_err(session_backend_error)?;
@@ -426,7 +427,10 @@ fn service_staged(bridge: &mut Bridge, client: &crate::host::IpcClient) -> io::R
     else {
         return Ok(());
     };
-    let id = request["request_id"].as_str().unwrap_or_default().to_owned();
+    let id = request["request_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
     let record = request["record_id"].as_str().unwrap_or_default().to_owned();
     let command = request["command"].as_str().unwrap_or_default();
     if id.is_empty() || command.is_empty() {
