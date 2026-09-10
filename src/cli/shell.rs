@@ -16,9 +16,8 @@ use clap::{CommandFactory, FromArgMatches};
 use clap_complete::Shell;
 
 use super::args::{Cli, CliSessionArgs, HistoryArgs, InitArgs, SharedArgs};
-use super::entry::{
-    completion_script, protect_root_command_typos, reject_run_options, served_socket,
-};
+use super::entry::{completion_script, protect_root_command_typos, reject_run_options};
+use super::session::served_socket;
 use super::{CliError, session_backend_error, usage_error};
 use crate::host::{
     Backend, Projection, ShellCommandRecord, shell_binding_event, shell_command_event,

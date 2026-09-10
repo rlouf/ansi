@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use ansi_dispatch::Dispatch;
 
 use super::args::{CliSessionArgs, SharedArgs};
-use super::entry::{CancellationSignal, interruption_exit_code, open_host, resolve_launch};
 use super::output::CliOutput;
+use super::session::{CancellationSignal, interruption_exit_code, open_host, resolve_launch};
 use super::{CliError, session_backend_error, usage_error};
 use crate::host::{
     Backend, InteractiveAgent, InteractiveConfig, InteractiveHost, Projection, shell_binding_event,

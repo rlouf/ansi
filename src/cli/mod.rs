@@ -11,6 +11,7 @@ mod jobs;
 mod output;
 mod plugins;
 mod serve;
+mod session;
 mod shell;
 mod shim;
 
