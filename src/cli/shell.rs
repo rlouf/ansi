@@ -236,12 +236,7 @@ fn bind_shell(database: &Path, workspace: &Path, selected: &str) -> Result<u8, C
                 .ok_or_else(|| {
                     usage_error("explicit binding requires an existing full session ID")
                 })?;
-            let revisions = crate::host::ProjectRevisionStore::new(
-                database
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("revisions"),
-            );
+            let revisions = super::inspect::revision_store(database);
             let revision = revisions
                 .load(revision)
                 .map_err(session_backend_error)?

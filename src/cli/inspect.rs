@@ -119,12 +119,7 @@ pub(super) fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8,
     let workspace = canonical_workspace(shared.workspace.as_deref())?;
     let dispatch = open_dispatch(&database)?;
     let projection = Projection::new(&dispatch);
-    let revisions = ProjectRevisionStore::new(
-        database
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("revisions"),
-    );
+    let revisions = revision_store(&database);
     match args.command {
         SessionsCommand::List(list) => {
             let mut sessions = workspace_sessions(&projection, &revisions, &workspace)?;
@@ -308,12 +303,7 @@ pub(super) fn recent_sessions(
     }
     let dispatch = open_dispatch(database)?;
     let projection = Projection::new(&dispatch);
-    let revisions = ProjectRevisionStore::new(
-        database
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("revisions"),
-    );
+    let revisions = revision_store(&database);
     let mut sessions = workspace_sessions(&projection, &revisions, workspace)?;
     sessions.sort_by_key(|row| std::cmp::Reverse(row.latest_cursor));
     Ok(sessions)
@@ -460,6 +450,16 @@ fn open_dispatch(database: &Path) -> Result<Dispatch, CliError> {
         )));
     }
     Dispatch::open(database).map_err(session_backend_error)
+}
+
+/// The store of project revisions kept beside `database`.
+pub(super) fn revision_store(database: &Path) -> ProjectRevisionStore {
+    ProjectRevisionStore::new(
+        database
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("revisions"),
+    )
 }
 
 pub(super) fn database_path(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> {
