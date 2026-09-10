@@ -1332,6 +1332,8 @@ typeset -gi _ANSI_BRIDGE_R=0 _ANSI_BRIDGE_W=0 _ANSI_BRIDGE_PID=0 _ANSI_TURN_ACTI
 typeset -g _ANSI_STAGED_ID='' _ANSI_STAGED_CMD='' _ANSI_RUNNING_ID=''
 typeset -gi _ANSI_TURN_INTERRUPTED=0
 typeset -gi _ANSI_ACCEPTED_STAGED=0
+typeset -g _ANSI_STATUS='' _ANSI_STATUS_DISPLAY=''
+typeset -gi _ANSI_INTERRUPT_NOTICE=0 _ANSI_NOTICE_FD=0
 zmodload zsh/datetime
 zmodload -F zsh/files b:zf_rm
 autoload -Uz add-zsh-hook add-zle-hook-widget
@@ -1372,6 +1374,7 @@ ansi() {
       ansi_submitted=$(<"$ansi_stage")
       builtin zf_rm -f -- "$ansi_stage"
       _ANSI_TURN_ACTIVE=1 _ANSI_TURN_YOLO=$ansi_yolo _ANSI_TURN_INTERRUPTED=0
+      _ANSI_STATUS='thinking · 0s'
       builtin print -u $_ANSI_BRIDGE_W -r -- "follow $ansi_submitted"
     fi
     return $ansi_status
@@ -1449,6 +1452,7 @@ _ansi_bridge_handle() {
     error)  zle -I; builtin print -ru2 -- "ansi: ${ansi_line#error }" ;;
     done)
       _ANSI_TURN_ACTIVE=0 _ANSI_TURN_YOLO=0 _ANSI_TURN_INTERRUPTED=0
+      _ANSI_STATUS=''
       if [[ -n $_ANSI_STAGED_ID ]]; then
         if [[ $BUFFER == "$_ANSI_STAGED_CMD" ]]; then
           BUFFER='' CURSOR=0
@@ -1456,23 +1460,59 @@ _ansi_bridge_handle() {
         _ANSI_STAGED_ID='' _ANSI_STAGED_CMD='' _ANSI_STAGED_LINE=0
       fi
       zle -M -- ''
+      _ansi_prompt_status
+      zle -R
       ;;
   esac
   return 0
 }
 
 _ansi_show_status() {
-  [[ -z $BUFFER && -z $POSTDISPLAY ]] || return 0
-  if [[ -z $1 ]]; then
-    zle -R
-    return 0
-  fi
-  local -a ansi_highlight=( "${region_highlight[@]}" )
-  POSTDISPLAY="ansi · $1"
-  region_highlight+=( "0 ${#POSTDISPLAY} ${ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE:-fg=8}" )
+  _ANSI_STATUS=$1
+  _ansi_prompt_status
   zle -R
-  POSTDISPLAY=''
-  region_highlight=( "${ansi_highlight[@]}" )
+}
+
+_ansi_prompt_status() {
+  if [[ -n $_ANSI_STATUS_DISPLAY && $POSTDISPLAY == "$_ANSI_STATUS_DISPLAY" ]]; then
+    POSTDISPLAY=''
+  fi
+  region_highlight=( "${(@)region_highlight:#* memo=ansi-status}" )
+  _ANSI_STATUS_DISPLAY=''
+  [[ -z $BUFFER && -z $POSTDISPLAY ]] || return 0
+  local ansi_status=''
+  if (( _ANSI_NOTICE_FD )); then
+    ansi_status=interrupted
+  elif [[ -n $_ANSI_STAGED_ID ]]; then
+    ansi_status=waiting
+  elif (( _ANSI_TURN_ACTIVE && ! _ANSI_TURN_INTERRUPTED )); then
+    ansi_status=$_ANSI_STATUS
+  fi
+  [[ -n $ansi_status ]] || return 0
+  _ANSI_STATUS_DISPLAY="ansi · $ansi_status"
+  POSTDISPLAY=$_ANSI_STATUS_DISPLAY
+  region_highlight+=( "0 ${#POSTDISPLAY} ${ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE:-fg=8} memo=ansi-status" )
+}
+
+_ansi_prompt_init() {
+  if (( _ANSI_INTERRUPT_NOTICE )); then
+    _ANSI_INTERRUPT_NOTICE=0
+    if (( _ANSI_NOTICE_FD )); then
+      zle -F $_ANSI_NOTICE_FD
+      exec {_ANSI_NOTICE_FD}<&-
+    fi
+    exec {_ANSI_NOTICE_FD}< <(command sleep 1.5)
+    zle -F -w $_ANSI_NOTICE_FD _ansi_notice_expired
+  fi
+  _ansi_prompt_status
+}
+
+_ansi_notice_expired() {
+  zle -F $1
+  exec {_ANSI_NOTICE_FD}<&-
+  _ANSI_NOTICE_FD=0
+  _ansi_prompt_status
+  zle -R
 }
 
 _ansi_stage() {
@@ -1511,6 +1551,7 @@ _ansi_line_finish() {
 _ansi_interrupt_turn() {
   (( _ANSI_TURN_ACTIVE && ! _ANSI_TURN_INTERRUPTED )) || return 0
   _ANSI_TURN_INTERRUPTED=1 _ANSI_STAGED_LINE=0 _ANSI_TURN_YOLO=0
+  _ANSI_INTERRUPT_NOTICE=1 _ANSI_STATUS=''
   _ANSI_STAGED_ID='' _ANSI_STAGED_CMD=''
   builtin print -u $_ANSI_BRIDGE_W -r -- 'cancel'
 }
@@ -1683,6 +1724,9 @@ add-zsh-hook preexec _ansi_preexec
 add-zsh-hook precmd _ansi_precmd
 add-zsh-hook zshexit _ansi_exit
 zle -N _ansi_bridge_handle
+zle -N _ansi_notice_expired
+add-zle-hook-widget line-init _ansi_prompt_init
+add-zle-hook-widget line-pre-redraw _ansi_prompt_status
 add-zle-hook-widget line-finish _ansi_line_finish
 "#;
 

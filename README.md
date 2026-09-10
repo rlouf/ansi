@@ -38,18 +38,43 @@ request that turn sent.
 
 ### Install
 
-```bash
-./install.sh
+```sh
+curl -fsSL https://raw.githubusercontent.com/ansi-ai/ansi/main/install.sh | sh
 ```
 
-The source installer requires Cargo, Rust 1.91 or newer, and zsh as the target
-shell (`$SHELL`). It builds this checkout with the lockfile, installs without
-sudo, and adds an idempotent PATH/integration block to `${ZDOTDIR:-$HOME}/.zshrc`.
-It respects `CARGO_INSTALL_ROOT`, then `CARGO_HOME`, then `~/.cargo` for the
-installation root. Existing startup content is preserved, including a symlinked
-`.zshrc`. A failed build or initializer check leaves startup configuration alone.
-After installation, an existing runtime is restarted with the new executable,
-preserving its workspace and database. A stopped runtime stays stopped.
+The installer downloads the latest release, verifies its SHA-256 checksum,
+installs `ansi` to `~/.local/bin` without sudo, and configures zsh. No Rust
+installation is needed. Release binaries support macOS on Apple Silicon and
+Intel, and Linux on x86-64 with glibc. You need zsh, curl, tar, and either
+`sha256sum` or `shasum`.
+
+To choose a release or installation root:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ansi-ai/ansi/main/install.sh |
+  ANSI_VERSION=v0.1.0 ANSI_INSTALL_ROOT="$HOME/.local" sh
+```
+
+`ANSI_VERSION` is a published release tag; omit it for the latest release.
+`ANSI_INSTALL_ROOT` defaults to `~/.local`, with the executable placed in its
+`bin` directory. If a release was just published, its binaries may still be
+building; retry once the release workflow finishes.
+
+To build from a checkout instead:
+
+```sh
+./install.sh --source
+```
+
+Source installation requires Cargo and Rust 1.91 or newer. It builds with the
+lockfile and respects `CARGO_INSTALL_ROOT`, then `CARGO_HOME`, then `~/.cargo`.
+
+Both modes require zsh as the target shell (`$SHELL`) and add an idempotent
+PATH/integration block to `${ZDOTDIR:-$HOME}/.zshrc`. Existing startup content
+is preserved, including a symlinked `.zshrc`. Failed downloads, checksum
+verification, or initializer checks leave startup configuration unchanged.
+An existing runtime is restarted with the new executable, preserving its
+workspace and database. A stopped runtime stays stopped.
 
 Open a new zsh after installation. To opt in from the current interactive zsh
 when the binary is already on PATH:
@@ -161,10 +186,12 @@ When `ansi 'prompt'` runs at an interactive prompt, the turn's commands are
 staged in that same zsh: each one is typed into your line editor and waits
 there. Enter on the unchanged command runs it and continues the turn. You can
 edit or clear the line freely, including with Ctrl-C; Up recalls the original
-staged command from history. Ordinary commands run locally while the agent
+staged command from history. A dim `ansi · waiting` appears when the line is
+empty and a command is pending. Ordinary commands run locally while the agent
 waits. Submitting a different command with an output redirection to `~result`
 or `tee ~result` interrupts the turn and runs it as a human command. Its output
-is not returned as the model's tool result. `ansi cancel` explicitly stops the
+is not returned as the model's tool result. The next prompt briefly shows
+`ansi · interrupted` before returning to its current status. `ansi cancel` explicitly stops the
 turn. Because the command runs as your own line, `cd`, exports, functions,
 and history behave as if you had typed it.
 The model reads only what a command writes to `~result`, a fresh file per

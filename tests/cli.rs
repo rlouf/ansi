@@ -2683,7 +2683,7 @@ run_installer() {
         CARGO_INSTALL_ROOT= ZDOTDIR= PATH="$stub_bin:/usr/bin:/bin" \
         STUB_CARGO_LOG="$case_dir/cargo.log" STUB_INIT_LOG="$case_dir/init.log" \
         STUB_ANSI_TEMPLATE="$case_dir/ansi-template" \
-        "$@" /bin/sh "$checkout/install.sh") > "$case_dir/run.log" 2>&1
+        "$@" /bin/sh "$checkout/install.sh" --source) > "$case_dir/run.log" 2>&1
 }
 unchanged() { cmp -s "$probe_home/.zshrc" "$case_dir/original.zshrc" || fail 'startup file changed after failure'; }
 no_build() { [ ! -s "$case_dir/cargo.log" ] || fail 'Cargo ran before prerequisite rejection'; }
@@ -2791,6 +2791,63 @@ grep -Fx 'export AFTER_BLOCK=preserved' "$probe_home/.zshrc" >/dev/null || fail 
 grep -F "$new_root/bin/ansi" "$probe_home/.zshrc" >/dev/null || fail 'new binary path missing'
 if grep -F "$cargo_home/bin/ansi" "$probe_home/.zshrc" >/dev/null; then fail 'old binary path retained'; fi
 pass 'root change replaces one block and preserves following content'
+release_installer() {
+    env HOME="$probe_home" SHELL="$probe_zsh" ZDOTDIR= ANSI_INSTALL_ROOT= ANSI_VERSION= \
+        PATH="$stub_bin:/usr/bin:/bin" STUB_INIT_LOG="$case_dir/init.log" \
+        STUB_ASSETS="$case_dir/assets" STUB_TARGET="$release_target" \
+        "$@" /bin/sh -s < "$installer" > "$case_dir/run.log" 2>&1
+}
+for release_target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu; do
+    prepare "release $release_target"
+    mkdir -p "$case_dir/assets"
+    cp "$case_dir/ansi-template" "$case_dir/assets/ansi"
+    archive="ansi-0.1.0-$release_target.tar.gz"
+    tar -czf "$case_dir/assets/$archive" -C "$case_dir/assets" ansi
+    (cd "$case_dir/assets" && shasum -a 256 "$archive" > "$archive.sha256")
+    cat > "$stub_bin/uname" <<'UNAME'
+#!/bin/sh
+case "$STUB_TARGET:$1" in
+    *apple*:-s) echo Darwin ;;
+    *linux*:-s) echo Linux ;;
+    aarch64*:-m) echo arm64 ;;
+    *) echo x86_64 ;;
+esac
+UNAME
+    cat > "$stub_bin/curl" <<'CURL'
+#!/bin/sh
+set -eu
+output=
+url=
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        -o) output=$2; shift ;;
+        https:*) url=$1 ;;
+    esac
+    shift
+done
+case $url in
+    */latest) printf 'https://github.com/ansi-ai/ansi/releases/tag/v0.1.0' ;;
+    */download/v0.1.0/*) cp "$STUB_ASSETS/${url##*/}" "$output" ;;
+    *) exit 22 ;;
+esac
+CURL
+    chmod +x "$stub_bin/uname" "$stub_bin/curl"
+    release_installer || { cat "$case_dir/run.log"; fail 'release install'; }
+    [ -x "$probe_home/.local/bin/ansi" ] || fail 'release binary missing'
+    no_build
+    cp "$probe_home/.zshrc" "$case_dir/installed.zshrc"
+    release_installer ANSI_VERSION=v0.1.0 || fail 'pinned release install'
+    cmp -s "$probe_home/.zshrc" "$case_dir/installed.zshrc" || fail 'release install not idempotent'
+    cp "$probe_home/.local/bin/ansi" "$case_dir/installed-binary"
+    if release_installer STUB_INIT_BROKEN=1; then fail 'invalid release initializer accepted'; fi
+    cmp -s "$probe_home/.local/bin/ansi" "$case_dir/installed-binary" || fail 'invalid release replaced binary'
+    printf corrupt >> "$case_dir/assets/$archive"
+    if release_installer; then fail 'checksum mismatch accepted'; fi
+    cmp -s "$probe_home/.local/bin/ansi" "$case_dir/installed-binary" || fail 'checksum mismatch replaced binary'
+    cmp -s "$probe_home/.zshrc" "$case_dir/installed.zshrc" || fail 'failed release changed startup'
+    if release_installer ANSI_VERSION=v9.9.9; then fail 'missing release accepted'; fi
+    pass "piped release install, pinning, checksum and initializer checks: $release_target"
+done
 printf 'PASS all %s installer cases\n' "$case_count"
 "###;
     let output = Command::new("/bin/sh")
@@ -2817,7 +2874,7 @@ printf 'PASS all %s installer cases\n' "$case_count"
         stdout_of(&output),
         stderr_of(&output)
     );
-    assert!(stdout_of(&output).contains("PASS all 17 installer cases"));
+    assert!(stdout_of(&output).contains("PASS all 20 installer cases"));
 }
 
 #[cfg(unix)]
@@ -5060,7 +5117,7 @@ fn staged_commands_allow_local_experiments_and_interrupt_on_replacement_results(
     );
     shell.stdin.write_all(b"\x03").unwrap();
     shell.stdin.flush().unwrap();
-    thread::sleep(Duration::from_millis(200));
+    shell.wait_for("ansi · waiting", Duration::from_secs(5));
     shell.stdin.write_all(b"\x1b[A\n").unwrap();
     shell.stdin.flush().unwrap();
     shell.wait_for("print SECOND_RESULT | tee ~result", Duration::from_secs(20));
@@ -5081,6 +5138,7 @@ fn staged_commands_allow_local_experiments_and_interrupt_on_replacement_results(
     shell.stdin.flush().unwrap();
     shell.type_line("print HUMAN_REPLACEMENT | tee ~result; print -r -- \"${ANSI_AGENT_EXECUTION:-human}\" > replacement-mode");
     shell.wait_for("\r\nHUMAN_REPLACEMENT\r\n", Duration::from_secs(10));
+    shell.wait_for("ansi · interrupted", Duration::from_secs(5));
     let dispatch =
         ansi_dispatch::Dispatch::open(workspace.home.path().join(".ansi/ansi.sqlite")).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -5105,6 +5163,14 @@ fn staged_commands_allow_local_experiments_and_interrupt_on_replacement_results(
         "human\n"
     );
     assert!(!shell.text().contains("MUST_NOT_STAGE"), "{}", shell.text());
+    thread::sleep(Duration::from_millis(1800));
+    let mut screen = vt100::Parser::new(60, 80, 0);
+    screen.process(shell.text().as_bytes());
+    assert!(
+        !screen.screen().contents().contains("ansi · interrupted"),
+        "the interruption notice disappears from the prompt: {}",
+        screen.screen().contents()
+    );
     shell.type_line("exit");
     let requests = server.finish(3);
     assert!(!requests[2].to_string().contains("LOCAL_ONLY"));
