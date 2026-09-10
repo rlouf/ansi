@@ -9,7 +9,7 @@ use clap::{Args, Subcommand};
 
 use super::{CliError, OutputFormat, block_on, session_backend_error, usage_error};
 use crate::host::McpClient;
-use crate::host::plugins::authorize::GOOGLE_IDENTITY_SCOPES;
+use crate::host::plugins::authorize::{Authorized, GOOGLE_IDENTITY_SCOPES};
 use crate::host::plugins::{
     CredentialStore, InstalledPlugin, ProviderKey, StoredCredential, authorize, google_identity,
     google_registration, installed_plugins, open_in_browser, plugins_dir, read_plugin,
@@ -258,88 +258,127 @@ enum AfterInstall {
 }
 
 fn install(source: &str, then: AfterInstall) -> Result<u8, CliError> {
-    let root = directory()?;
-    let source_path = Path::new(source);
-    let (name, manifest_text, skill) = if source_path.join(MANIFEST_FILE).is_file() {
-        let plugin = read_plugin(source_path).map_err(session_backend_error)?;
-        let manifest_text = fs::read_to_string(source_path.join(MANIFEST_FILE))?;
-        let skill = match plugin.skill_path() {
-            Some(path) => Some((
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("SKILL.md")
-                    .to_owned(),
-                fs::read_to_string(&path)?,
-            )),
-            None => None,
-        };
-        (
-            plugin.manifest.name.as_str().to_owned(),
-            manifest_text,
-            skill,
-        )
-    } else {
-        let mut bundled = None;
-        for (bundled_name, manifest_text, skill) in BUNDLED {
-            if *bundled_name == source {
-                bundled = Some((
-                    (*bundled_name).to_owned(),
-                    (*manifest_text).to_owned(),
-                    Some(("SKILL.md".to_owned(), (*skill).to_owned())),
-                ));
-                break;
-            }
-        }
-        let Some(bundled) = bundled else {
-            let mut names = Vec::new();
-            for (bundled_name, _manifest, _skill) in BUNDLED {
-                names.push(*bundled_name);
-            }
-            return Err(usage_error(format!(
-                "{source} is neither a directory with {MANIFEST_FILE} nor a bundled plugin ({})",
-                names.join(", ")
-            )));
-        };
-        bundled
-    };
-    let target = root.join(&name);
-    fs::create_dir_all(&target)?;
-    fs::write(target.join(MANIFEST_FILE), manifest_text)?;
-    if let Some((file_name, text)) = skill {
-        fs::write(target.join(file_name), text)?;
-    }
+    let target = PluginSource::resolve(source)?.write_into(&directory()?)?;
     let plugin = read_plugin(&target).map_err(session_backend_error)?;
-    println!("installed {} in {}", plugin.manifest.name, target.display());
+    let name = plugin.manifest.name.as_str().to_owned();
+    println!("installed {name} in {}", target.display());
     match then {
         AfterInstall::Stop => return Ok(0),
         AfterInstall::Connect => {}
     }
-    let key = key_of(&plugin.manifest);
-    let accounts = credentials()?
-        .accounts(&key)
-        .map_err(session_backend_error)?;
-    if let Some(account) = accounts.first() {
-        let record = credentials()?
-            .read(&key, account)
-            .map_err(session_backend_error)?;
-        let covered = record
-            .map(|record| {
-                let granted = record.granted_scopes();
-                plugin
-                    .manifest
-                    .auth
-                    .scopes
-                    .iter()
-                    .all(|scope| granted.contains(scope))
-            })
-            .unwrap_or(false);
-        if covered {
+    match existing_coverage(&plugin.manifest)? {
+        Coverage::Covered(account) => {
             println!("already connected as {account}");
-            return Ok(0);
+            Ok(0)
         }
-        println!("{account} is connected but has not granted what {name} needs");
+        Coverage::Partial(account) => {
+            println!("{account} is connected but has not granted what {name} needs");
+            connect(&name, None)
+        }
+        Coverage::NoAccount => connect(&name, None),
     }
-    connect(&name, None)
+}
+
+/// Where `ansi plugins install` takes a plugin's files from.
+struct PluginSource {
+    name: String,
+    manifest: String,
+    skill: Option<(String, String)>,
+}
+
+impl PluginSource {
+    /// A directory holding a manifest, or the name of a bundled plugin.
+    fn resolve(source: &str) -> Result<Self, CliError> {
+        let path = Path::new(source);
+        if path.join(MANIFEST_FILE).is_file() {
+            return Self::from_directory(path);
+        }
+        Self::bundled(source)
+    }
+
+    fn from_directory(path: &Path) -> Result<Self, CliError> {
+        let plugin = read_plugin(path).map_err(session_backend_error)?;
+        let manifest = fs::read_to_string(path.join(MANIFEST_FILE))?;
+        let skill = match plugin.skill_path() {
+            Some(skill) => {
+                let file_name = skill
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("SKILL.md")
+                    .to_owned();
+                Some((file_name, fs::read_to_string(&skill)?))
+            }
+            None => None,
+        };
+        Ok(Self {
+            name: plugin.manifest.name.as_str().to_owned(),
+            manifest,
+            skill,
+        })
+    }
+
+    fn bundled(name: &str) -> Result<Self, CliError> {
+        let mut names = Vec::new();
+        for (bundled_name, manifest, skill) in BUNDLED {
+            if *bundled_name == name {
+                return Ok(Self {
+                    name: (*bundled_name).to_owned(),
+                    manifest: (*manifest).to_owned(),
+                    skill: Some(("SKILL.md".to_owned(), (*skill).to_owned())),
+                });
+            }
+            names.push(*bundled_name);
+        }
+        Err(usage_error(format!(
+            "{name} is neither a directory with {MANIFEST_FILE} nor a bundled plugin ({})",
+            names.join(", ")
+        )))
+    }
+
+    /// Writes the files under `root` and returns the plugin's directory.
+    fn write_into(self, root: &Path) -> Result<PathBuf, CliError> {
+        let target = root.join(&self.name);
+        fs::create_dir_all(&target)?;
+        fs::write(target.join(MANIFEST_FILE), self.manifest)?;
+        if let Some((file_name, text)) = self.skill {
+            fs::write(target.join(file_name), text)?;
+        }
+        Ok(target)
+    }
+}
+
+/// What an account already connected for a plugin's provider grants it.
+enum Coverage {
+    /// No account is connected.
+    NoAccount,
+    /// This account grants every scope the plugin needs.
+    Covered(String),
+    /// This account is connected but must consent to more scopes.
+    Partial(String),
+}
+
+fn existing_coverage(manifest: &ansi_plugin::PluginManifest) -> Result<Coverage, CliError> {
+    let key = key_of(manifest);
+    let store = credentials()?;
+    let accounts = store.accounts(&key).map_err(session_backend_error)?;
+    let Some(account) = accounts.first() else {
+        return Ok(Coverage::NoAccount);
+    };
+    let Some(record) = store.read(&key, account).map_err(session_backend_error)? else {
+        return Ok(Coverage::Partial(account.clone()));
+    };
+    let granted = record.granted_scopes();
+    let mut covered = true;
+    for scope in &manifest.auth.scopes {
+        if !granted.contains(scope) {
+            covered = false;
+            break;
+        }
+    }
+    if covered {
+        return Ok(Coverage::Covered(account.clone()));
+    }
+    Ok(Coverage::Partial(account.clone()))
 }
 
 fn remove(name: &str) -> Result<u8, CliError> {
@@ -365,42 +404,16 @@ fn connect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
     let provider = manifest.auth.provider;
     let key = key_of(manifest);
     let store = credentials()?;
-    let connected = store.accounts(&key).map_err(session_backend_error)?;
-    let target = match (account, connected.as_slice()) {
-        (Some(named), _) => Some(named.to_owned()),
-        (None, []) => None,
-        (None, [only]) => Some(only.clone()),
-        (None, several) => {
-            return Err(usage_error(format!(
-                "{key} has several accounts; pass --account with one of: {}",
-                several.join(", ")
-            )));
-        }
-    };
+    let target = target_account(&key, &store, account)?;
     let existing = match &target {
         Some(account) => store.read(&key, account).map_err(session_backend_error)?,
         None => None,
     };
-    let mut scopes = manifest.auth.scopes.clone();
-    if let Some(record) = &existing {
-        for scope in record.granted_scopes() {
-            if !scopes.contains(&scope) {
-                scopes.push(scope);
-            }
-        }
-    }
+    let scopes = scopes_to_request(manifest, existing.as_ref());
     let registration = match provider {
-        OAuthProvider::Google => {
-            for scope in GOOGLE_IDENTITY_SCOPES {
-                if !scopes.iter().any(|granted| granted == scope) {
-                    scopes.push(scope.to_owned());
-                }
-            }
-            Some(google_registration().map_err(session_backend_error)?)
-        }
+        OAuthProvider::Google => Some(google_registration().map_err(session_backend_error)?),
         OAuthProvider::Mcp => existing.as_ref().map(|record| record.registration.clone()),
     };
-
     let mut stderr = io::stderr().lock();
     let _written = writeln!(
         stderr,
@@ -419,35 +432,7 @@ fn connect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
         )
         .await
         .map_err(session_backend_error)?;
-        let Some(token) = authorized.credentials.token_response.as_ref() else {
-            return Err(session_backend_error("the flow produced no token"));
-        };
-        let bearer = token.access_token().secret().clone();
-        let identity = match (provider, &manifest.auth.identity) {
-            (OAuthProvider::Google, _) => google_identity(&bearer)
-                .await
-                .map_err(session_backend_error)?,
-            (OAuthProvider::Mcp, Some(identity)) => {
-                let client = McpClient::connect(&manifest.server.url, &bearer, &[])
-                    .await
-                    .map_err(session_backend_error)?;
-                let result = client
-                    .call_tool(&identity.tool, &serde_json::json!({}))
-                    .await;
-                client.close().await;
-                let result = result.map_err(session_backend_error)?;
-                match result.get(&identity.field) {
-                    Some(serde_json::Value::String(account)) => account.clone(),
-                    Some(_) | None => {
-                        return Err(session_backend_error(format!(
-                            "{} did not name the account: {} has no {} field",
-                            manifest.name, identity.tool, identity.field
-                        )));
-                    }
-                }
-            }
-            (OAuthProvider::Mcp, None) => "default".to_owned(),
-        };
+        let identity = learn_identity(manifest, &authorized).await?;
         Ok((authorized, identity))
     })?;
     if let Some(expected) = &target
@@ -466,12 +451,101 @@ fn connect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
             .map_err(session_backend_error)?,
     };
     store.write(&key, &record).map_err(session_backend_error)?;
+    report_connection(manifest, &key, &identity)
+}
+
+/// Which account the flow must end up with: the named one, the only one,
+/// or none yet.
+fn target_account(
+    key: &ProviderKey,
+    store: &CredentialStore,
+    account: Option<&str>,
+) -> Result<Option<String>, CliError> {
+    let connected = store.accounts(key).map_err(session_backend_error)?;
+    match (account, connected.as_slice()) {
+        (Some(named), _) => Ok(Some(named.to_owned())),
+        (None, []) => Ok(None),
+        (None, [only]) => Ok(Some(only.clone())),
+        (None, several) => Err(usage_error(format!(
+            "{key} has several accounts; pass --account with one of: {}",
+            several.join(", ")
+        ))),
+    }
+}
+
+/// The plugin's scopes plus everything the account already granted, since
+/// Google's installed-app flow has no incremental consent, plus the
+/// identity scopes Google needs to name the account.
+fn scopes_to_request(
+    manifest: &ansi_plugin::PluginManifest,
+    existing: Option<&StoredCredential>,
+) -> Vec<String> {
+    let mut scopes = manifest.auth.scopes.clone();
+    if let Some(record) = existing {
+        for scope in record.granted_scopes() {
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+        }
+    }
+    match manifest.auth.provider {
+        OAuthProvider::Google => {
+            for scope in GOOGLE_IDENTITY_SCOPES {
+                if !scopes.iter().any(|granted| granted == scope) {
+                    scopes.push((*scope).to_owned());
+                }
+            }
+        }
+        OAuthProvider::Mcp => {}
+    }
+    scopes
+}
+
+/// Asks the provider which account the fresh token belongs to.
+async fn learn_identity(
+    manifest: &ansi_plugin::PluginManifest,
+    authorized: &Authorized,
+) -> Result<String, CliError> {
+    let Some(token) = authorized.credentials.token_response.as_ref() else {
+        return Err(session_backend_error("the flow produced no token"));
+    };
+    let bearer = token.access_token().secret().clone();
+    match (manifest.auth.provider, &manifest.auth.identity) {
+        (OAuthProvider::Google, _) => google_identity(&bearer)
+            .await
+            .map_err(session_backend_error),
+        (OAuthProvider::Mcp, Some(identity)) => {
+            let client = McpClient::connect(&manifest.server.url, &bearer, &[])
+                .await
+                .map_err(session_backend_error)?;
+            let result = client
+                .call_tool(&identity.tool, &serde_json::json!({}))
+                .await;
+            client.close().await;
+            let result = result.map_err(session_backend_error)?;
+            match result.get(&identity.field) {
+                Some(serde_json::Value::String(account)) => Ok(account.clone()),
+                Some(_) | None => Err(session_backend_error(format!(
+                    "{} did not name the account: {} has no {} field",
+                    manifest.name, identity.tool, identity.field
+                ))),
+            }
+        }
+        (OAuthProvider::Mcp, None) => Ok("default".to_owned()),
+    }
+}
+
+fn report_connection(
+    manifest: &ansi_plugin::PluginManifest,
+    key: &ProviderKey,
+    identity: &str,
+) -> Result<u8, CliError> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "✓ Connected {identity}")?;
     writeln!(stdout, "  Access: {}", access_summary(manifest))?;
     let mut siblings = Vec::new();
     for other in installed_plugins(&directory()?).map_err(session_backend_error)? {
-        if other.manifest.name != manifest.name && key_of(&other.manifest) == key {
+        if other.manifest.name != manifest.name && key_of(&other.manifest) == *key {
             siblings.push(other.manifest.name.as_str().to_owned());
         }
     }
