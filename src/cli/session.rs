@@ -12,7 +12,7 @@ use super::args::{CliSessionArgs, PersistenceArgs, SharedArgs};
 use super::job_client::{JobAction, JobClient};
 use super::jobs::configure_questions;
 use super::output::{CliOutput, submit_interpreter_request};
-use super::{CliError, session_backend_error, usage_error};
+use super::{CliError, io_error, session_backend_error, usage_error};
 use crate::host::{InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext};
 use crate::interpreter::{InterpreterRequest, SessionHost, StepBudget, TurnOutcome};
 use crate::ui::DetailHint;
@@ -242,8 +242,10 @@ pub(super) fn resolve_launch(
         (false, None) => RuntimeChoice::Automatic,
     };
     let (database, ephemeral) = if persistence.ephemeral {
-        let directory = tempfile::tempdir().map_err(|error| CliError::Io {
-            message: format!("could not create an ephemeral runtime directory: {error}"),
+        let directory = tempfile::tempdir().map_err(|error| {
+            io_error(format!(
+                "could not create an ephemeral runtime directory: {error}"
+            ))
         })?;
         (directory.path().join("ansi.sqlite"), Some(directory))
     } else {
@@ -268,11 +270,12 @@ pub(super) fn resolve_launch(
         session = SessionRequest::Resume(chosen);
     }
     let instructions = match instructions {
-        Some(path) => Some(
-            std::fs::read_to_string(&path).map_err(|error| CliError::Io {
-                message: format!("could not read instructions {}: {error}", path.display()),
-            })?,
-        ),
+        Some(path) => Some(std::fs::read_to_string(&path).map_err(|error| {
+            io_error(format!(
+                "could not read instructions {}: {error}",
+                path.display()
+            ))
+        })?),
         None => None,
     };
     let agent = match agent {
@@ -387,17 +390,12 @@ pub(super) fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, TurnH
 /// Returns the server socket when a server serves this database.
 pub(super) fn served_socket(database: &std::path::Path) -> Result<Option<PathBuf>, CliError> {
     let paths = crate::host::runtime_services::RuntimePaths::for_database(database)?;
-    let held =
-        super::serve::lease_is_held(&paths).map_err(|error| CliError::Io { message: error })?;
+    let held = super::serve::lease_is_held(&paths).map_err(io_error)?;
     if !held {
         return Ok(None);
     }
     let metadata =
-        crate::host::runtime_services::RuntimeMetadata::read(&paths).map_err(|error| {
-            CliError::Io {
-                message: error.to_string(),
-            }
-        })?;
+        crate::host::runtime_services::RuntimeMetadata::read(&paths).map_err(io_error)?;
     Ok(metadata
         .map(|metadata| metadata.socket)
         .filter(|socket| socket.exists()))
@@ -566,8 +564,7 @@ fn refuse_served_database(database: &std::path::Path) -> Result<(), CliError> {
     if paths.dispatch() != database {
         return Ok(());
     }
-    let held =
-        super::serve::lease_is_held(&paths).map_err(|error| CliError::Io { message: error })?;
+    let held = super::serve::lease_is_held(&paths).map_err(io_error)?;
     if held {
         return Err(usage_error(format!(
             "a runtime is serving {}; drop --local to attach to it, stop it with `ansi stop`, or pass --session-store PATH to use another database",

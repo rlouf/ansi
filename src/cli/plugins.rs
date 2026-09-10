@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use ansi_plugin::{AuthKind, OAuthProvider, Permission, PluginName};
 use clap::{Args, Subcommand};
 
-use super::{CliError, usage_error};
+use super::{CliError, session_backend_error, usage_error};
 use crate::host::McpClient;
 use crate::host::plugins::authorize::GOOGLE_IDENTITY_SCOPES;
 use crate::host::plugins::{
@@ -132,28 +132,20 @@ fn installed(name: &str) -> Result<InstalledPlugin, CliError> {
             "{name} is not installed; run: ansi plugins install {name}"
         )));
     }
-    read_plugin(&path).map_err(|error| CliError::Session {
-        message: error.to_string(),
-    })
+    read_plugin(&path).map_err(session_backend_error)
 }
 
 fn key_of(manifest: &ansi_plugin::PluginManifest) -> ProviderKey {
     ProviderKey::of(manifest.auth.provider, &manifest.server.url)
 }
 
-fn session_error(error: impl std::fmt::Display) -> CliError {
-    CliError::Session {
-        message: error.to_string(),
-    }
-}
-
 fn list(json: bool) -> Result<u8, CliError> {
-    let plugins = installed_plugins(&directory()?).map_err(session_error)?;
+    let plugins = installed_plugins(&directory()?).map_err(session_backend_error)?;
     let store = credentials()?;
     let mut rows = Vec::with_capacity(plugins.len());
     for plugin in &plugins {
         let key = key_of(&plugin.manifest);
-        let accounts = store.accounts(&key).map_err(session_error)?;
+        let accounts = store.accounts(&key).map_err(session_backend_error)?;
         rows.push(serde_json::json!({
             "name": plugin.manifest.name.as_str(),
             "version": plugin.manifest.version,
@@ -194,7 +186,9 @@ fn show(name: &str, json: bool) -> Result<u8, CliError> {
     let plugin = installed(name)?;
     let manifest = &plugin.manifest;
     let key = key_of(manifest);
-    let accounts = credentials()?.accounts(&key).map_err(session_error)?;
+    let accounts = credentials()?
+        .accounts(&key)
+        .map_err(session_backend_error)?;
     let mut commands = Vec::new();
     for (command, spec) in &manifest.commands {
         commands.push(serde_json::json!({
@@ -250,7 +244,7 @@ fn install(source: &str, no_connect: bool) -> Result<u8, CliError> {
     let root = directory()?;
     let source_path = Path::new(source);
     let (name, manifest_text, skill) = if source_path.join(MANIFEST_FILE).is_file() {
-        let plugin = read_plugin(source_path).map_err(session_error)?;
+        let plugin = read_plugin(source_path).map_err(session_backend_error)?;
         let manifest_text = fs::read_to_string(source_path.join(MANIFEST_FILE))?;
         let skill = match plugin.skill_path() {
             Some(path) => Some((
@@ -297,15 +291,19 @@ fn install(source: &str, no_connect: bool) -> Result<u8, CliError> {
     if let Some((file_name, text)) = skill {
         fs::write(target.join(file_name), text)?;
     }
-    let plugin = read_plugin(&target).map_err(session_error)?;
+    let plugin = read_plugin(&target).map_err(session_backend_error)?;
     println!("installed {} in {}", plugin.manifest.name, target.display());
     if no_connect {
         return Ok(0);
     }
     let key = key_of(&plugin.manifest);
-    let accounts = credentials()?.accounts(&key).map_err(session_error)?;
+    let accounts = credentials()?
+        .accounts(&key)
+        .map_err(session_backend_error)?;
     if let Some(account) = accounts.first() {
-        let record = credentials()?.read(&key, account).map_err(session_error)?;
+        let record = credentials()?
+            .read(&key, account)
+            .map_err(session_backend_error)?;
         let covered = record
             .map(|record| {
                 let granted = record.granted_scopes();
@@ -349,7 +347,7 @@ fn connect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
     let provider = manifest.auth.provider;
     let key = key_of(manifest);
     let store = credentials()?;
-    let connected = store.accounts(&key).map_err(session_error)?;
+    let connected = store.accounts(&key).map_err(session_backend_error)?;
     let target = match (account, connected.as_slice()) {
         (Some(named), _) => Some(named.to_owned()),
         (None, []) => None,
@@ -362,7 +360,7 @@ fn connect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
         }
     };
     let existing = match &target {
-        Some(account) => store.read(&key, account).map_err(session_error)?,
+        Some(account) => store.read(&key, account).map_err(session_backend_error)?,
         None => None,
     };
     let mut scopes = manifest.auth.scopes.clone();
@@ -380,7 +378,7 @@ fn connect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
                     scopes.push(scope.to_owned());
                 }
             }
-            Some(google_registration().map_err(session_error)?)
+            Some(google_registration().map_err(session_backend_error)?)
         }
         OAuthProvider::Mcp => existing.as_ref().map(|record| record.registration.clone()),
     };
@@ -395,7 +393,7 @@ fn connect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(session_error)?;
+        .map_err(session_backend_error)?;
     let (authorized, identity) = runtime
         .block_on(async {
             let authorized = authorize(
@@ -439,27 +437,28 @@ fn connect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
             };
             Ok::<_, String>((authorized, identity))
         })
-        .map_err(session_error)?;
+        .map_err(session_backend_error)?;
     if let Some(expected) = &target
         && expected != &identity
     {
-        return Err(CliError::Session {
-            message: format!("you authorized {identity}, not {expected}; nothing was saved"),
-        });
+        return Err(session_backend_error(format!(
+            "you authorized {identity}, not {expected}; nothing was saved"
+        )));
     }
     let record = StoredCredential {
         account: identity.clone(),
         provider,
         server: manifest.server.url.clone(),
         registration: authorized.registration,
-        credentials: serde_json::to_value(&authorized.credentials).map_err(session_error)?,
+        credentials: serde_json::to_value(&authorized.credentials)
+            .map_err(session_backend_error)?,
     };
-    store.write(&key, &record).map_err(session_error)?;
+    store.write(&key, &record).map_err(session_backend_error)?;
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "✓ Connected {identity}")?;
     writeln!(stdout, "  Access: {}", access_summary(manifest))?;
     let mut siblings = Vec::new();
-    for other in installed_plugins(&directory()?).map_err(session_error)? {
+    for other in installed_plugins(&directory()?).map_err(session_backend_error)? {
         if other.manifest.name != manifest.name && key_of(&other.manifest) == key {
             siblings.push(other.manifest.name.as_str().to_owned());
         }
@@ -482,7 +481,7 @@ fn disconnect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
     let plugin = installed(name)?;
     let key = key_of(&plugin.manifest);
     let store = credentials()?;
-    let accounts = store.accounts(&key).map_err(session_error)?;
+    let accounts = store.accounts(&key).map_err(session_backend_error)?;
     let account = match (account, accounts.as_slice()) {
         (Some(named), _) => named.to_owned(),
         (None, []) => {
@@ -497,7 +496,9 @@ fn disconnect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
             )));
         }
     };
-    let removed = store.remove(&key, &account).map_err(session_error)?;
+    let removed = store
+        .remove(&key, &account)
+        .map_err(session_backend_error)?;
     if removed {
         println!("disconnected {account} from {key}");
     } else {
@@ -509,7 +510,9 @@ fn disconnect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
 fn accounts(name: &str, json: bool) -> Result<u8, CliError> {
     let plugin = installed(name)?;
     let key = key_of(&plugin.manifest);
-    let accounts = credentials()?.accounts(&key).map_err(session_error)?;
+    let accounts = credentials()?
+        .accounts(&key)
+        .map_err(session_backend_error)?;
     if json {
         println!("{}", serde_json::json!(accounts));
         return Ok(0);

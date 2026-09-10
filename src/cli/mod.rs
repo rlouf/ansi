@@ -88,3 +88,9 @@ fn session_backend_error(error: impl fmt::Display) -> CliError {
         message: error.to_string(),
     }
 }
+
+fn io_error(error: impl fmt::Display) -> CliError {
+    CliError::Io {
+        message: error.to_string(),
+    }
+}

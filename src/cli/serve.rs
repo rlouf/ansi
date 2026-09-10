@@ -34,7 +34,7 @@ use crate::host::{
 
 use super::args::SharedArgs;
 use super::inspect::{canonical_workspace, database_path};
-use super::{CliError, session_backend_error, usage_error};
+use super::{CliError, io_error, session_backend_error, usage_error};
 
 /// `ansi serve` takes no options of its own yet.
 #[derive(Debug, Args)]
@@ -123,9 +123,7 @@ pub(super) fn run_serve(_args: ServeArgs, shared: SharedArgs) -> Result<u8, CliE
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|error| CliError::Io {
-            message: format!("cannot start the server runtime: {error}"),
-        })?;
+        .map_err(|error| io_error(format!("cannot start the server runtime: {error}")))?;
     runtime.block_on(serve(workspace, paths, RuntimeOwnerMode::Foreground))
 }
 
@@ -201,9 +199,7 @@ pub(super) fn run_status(shared: SharedArgs, json: bool) -> Result<u8, CliError>
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|error| CliError::Io {
-            message: format!("cannot start the status runtime: {error}"),
-        })?;
+        .map_err(|error| io_error(format!("cannot start the status runtime: {error}")))?;
     let mut report = runtime.block_on(probe_runtime(&paths));
     if report.status == DaemonStatus::Running {
         let query = runtime.block_on(async {
@@ -233,12 +229,7 @@ pub(super) fn run_status(shared: SharedArgs, json: bool) -> Result<u8, CliError>
         }
     }
     if json {
-        println!(
-            "{}",
-            serde_json::to_string(&report).map_err(|error| CliError::Io {
-                message: error.to_string(),
-            })?
-        );
+        println!("{}", serde_json::to_string(&report).map_err(io_error)?);
     } else {
         print_status(&report)?;
     }
@@ -254,9 +245,7 @@ pub(super) fn run_stop(shared: SharedArgs) -> Result<u8, CliError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|error| CliError::Io {
-            message: format!("cannot start the stop runtime: {error}"),
-        })?;
+        .map_err(|error| io_error(format!("cannot start the stop runtime: {error}")))?;
     runtime.block_on(stop(&paths))
 }
 
@@ -814,10 +803,6 @@ impl ControlClient {
 fn now_ms() -> Result<i64, CliError> {
     let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|error| CliError::Io {
-            message: error.to_string(),
-        })?;
-    i64::try_from(duration.as_millis()).map_err(|error| CliError::Io {
-        message: error.to_string(),
-    })
+        .map_err(io_error)?;
+    i64::try_from(duration.as_millis()).map_err(io_error)
 }

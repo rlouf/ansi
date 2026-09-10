@@ -21,7 +21,7 @@ use crate::ui::render_inspection;
 use crate::ui::terminal::{SessionChoice, SessionRow, prompt_for_session, session_line};
 
 use super::args::SharedArgs;
-use super::{CliError, session_backend_error, usage_error};
+use super::{CliError, io_error, session_backend_error, usage_error};
 
 /// `ansi sessions`: list the workspace's sessions or replay one.
 #[derive(Debug, Args)]
@@ -454,12 +454,10 @@ fn show_inspection(
 
 fn open_dispatch(database: &Path) -> Result<Dispatch, CliError> {
     if !database.exists() {
-        return Err(CliError::Session {
-            message: format!(
-                "runtime database {} does not exist; run ansi once to create it",
-                database.display()
-            ),
-        });
+        return Err(session_backend_error(format!(
+            "runtime database {} does not exist; run ansi once to create it",
+            database.display()
+        )));
     }
     Dispatch::open(database).map_err(session_backend_error)
 }
@@ -481,15 +479,12 @@ pub(super) fn database_path(explicit: Option<PathBuf>) -> Result<PathBuf, CliErr
 
 pub(super) fn canonical_workspace(path: Option<&Path>) -> Result<PathBuf, CliError> {
     let path = path.unwrap_or_else(|| Path::new("."));
-    std::fs::canonicalize(path).map_err(|error| CliError::Io {
-        message: format!("could not resolve workspace {}: {error}", path.display()),
+    std::fs::canonicalize(path).map_err(|error| {
+        io_error(format!(
+            "could not resolve workspace {}: {error}",
+            path.display()
+        ))
     })
-}
-
-fn io_error(error: impl std::fmt::Display) -> CliError {
-    CliError::Io {
-        message: error.to_string(),
-    }
 }
 
 pub(super) fn job_candidates(

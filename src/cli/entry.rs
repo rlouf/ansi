@@ -15,7 +15,7 @@ use super::serve::{run_restart, run_serve, run_status, run_stop};
 use super::session::run_session;
 use super::shell::{run_history, run_init, run_shell_control, shell_turn_lock};
 use super::shim::run_plugin_shim;
-use super::{CliError, usage_error};
+use super::{CliError, io_error, usage_error};
 use crate::ui::terminal::stderr_is_terminal;
 
 /// Runs the `ansi` command line and returns the process exit code.
@@ -219,9 +219,7 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
             if let Err(error) = io::stdout().write_all(&completion)
                 && error.kind() != io::ErrorKind::BrokenPipe
             {
-                return Err(CliError::Io {
-                    message: error.to_string(),
-                });
+                return Err(io_error(error));
             }
             render_completion_guidance(args.shell);
             Ok(0)
