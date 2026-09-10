@@ -393,7 +393,9 @@ fn service_staged(bridge: &mut Bridge, client: &crate::host::IpcClient) -> io::R
             "[nothing was written to ~result; to read the output, run: command |& tee ~result]"
                 .to_owned()
         };
-        let error = if pending.rejected || pending.edited.is_some() {
+        let error = if pending.failed_before_execution {
+            Some("zsh rejected the command before execution (parsing or expansion failed). No command output was captured. Correct the shell syntax and retry.")
+        } else if pending.rejected || pending.edited.is_some() {
             Some("the command was replaced or rejected by the person")
         } else {
             None
@@ -410,11 +412,7 @@ fn service_staged(bridge: &mut Bridge, client: &crate::host::IpcClient) -> io::R
                 "output": {
                     "status": status,
                     "stdout": output,
-                    "stderr": if pending.failed_before_execution {
-                        "zsh rejected the command before execution (parsing or expansion failed). No command output was captured. Correct the shell syntax and retry."
-                    } else {
-                        ""
-                    },
+                    "stderr": "",
                     "timed_out": false,
                     "duration_ms": u64::try_from(pending.began.elapsed().as_millis()).unwrap_or(u64::MAX),
                 },

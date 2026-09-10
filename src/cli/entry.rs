@@ -1275,8 +1275,8 @@ typeset -g _ANSI_LEASE='' _ANSI_PLUGIN_BIN=''
 typeset -gi _ANSI_BRIDGE_R=0 _ANSI_BRIDGE_W=0 _ANSI_BRIDGE_PID=0 _ANSI_TURN_ACTIVE=0 _ANSI_TURN_YOLO=0 _ANSI_STAGED_LINE=0
 typeset -g _ANSI_STAGED_ID='' _ANSI_STAGED_CMD='' _ANSI_RUNNING_ID=''
 typeset -gi _ANSI_TURN_INTERRUPTED=0
-typeset -gi _ANSI_ACCEPTED_STAGED=0 _ANSI_RESTORE_BANGHIST=0
-typeset -g _ANSI_SUBMITTED_ID=''
+typeset -gi _ANSI_ACCEPTED_STAGED=0 _ANSI_RESTORE_HISTCHARS=0
+typeset -g _ANSI_SUBMITTED_ID='' _ANSI_SAVED_HISTCHARS=''
 typeset -g _ANSI_STATUS='' _ANSI_STATUS_DISPLAY=''
 typeset -gi _ANSI_INTERRUPT_NOTICE=0 _ANSI_NOTICE_FD=0
 zmodload zsh/datetime
@@ -1490,17 +1490,18 @@ _ansi_accept_line() {
   if [[ -n $_ANSI_STAGED_ID && $BUFFER == "$_ANSI_STAGED_CMD" ]]; then
     _ANSI_SUBMITTED_ID=$_ANSI_STAGED_ID
     if [[ -o banghist ]]; then
-      _ANSI_RESTORE_BANGHIST=1
-      unsetopt banghist
+      _ANSI_RESTORE_HISTCHARS=1
+      _ANSI_SAVED_HISTCHARS=$histchars
+      histchars=''
     fi
   fi
   zle _ansi_original_accept_line -- "$@"
 }
 
 _ansi_restore_history_expansion() {
-  if (( _ANSI_RESTORE_BANGHIST )); then
-    setopt banghist
-    _ANSI_RESTORE_BANGHIST=0
+  if (( _ANSI_RESTORE_HISTCHARS )); then
+    histchars=$_ANSI_SAVED_HISTCHARS
+    _ANSI_RESTORE_HISTCHARS=0
   fi
 }
 
