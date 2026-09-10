@@ -92,23 +92,11 @@ pub(super) fn protect_root_command_typos(cli: &Cli, literal_prompt: bool) -> Res
     };
     let mut suggestion = None;
     let mut best_distance = usize::MAX;
-    for command in [
-        "init",
-        "history",
-        "web",
-        "completions",
-        "serve",
-        "status",
-        "stop",
-        "sessions",
-        "agents",
-        "events",
-        "queue",
-        "plugins",
-    ] {
-        let distance = edit_distance(prompt, command);
+    for subcommand in Cli::command().get_subcommands() {
+        let name = subcommand.get_name();
+        let distance = edit_distance(prompt, name);
         if distance <= 2 && distance < best_distance {
-            suggestion = Some(command);
+            suggestion = Some(name.to_owned());
             best_distance = distance;
         }
     }
