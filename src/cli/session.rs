@@ -4,7 +4,7 @@
 
 use std::env;
 use std::io::{self, IsTerminal};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -35,6 +35,14 @@ impl PersistenceArgs {
         match &self.resume {
             Some(query) => SessionRequest::Resume(query.clone()),
             None => SessionRequest::Fresh,
+        }
+    }
+
+    fn runtime(&self) -> RuntimeChoice {
+        match (self.local, &self.attach) {
+            (true, _attach) => RuntimeChoice::Local,
+            (false, Some(socket)) => RuntimeChoice::Attach(socket.clone()),
+            (false, None) => RuntimeChoice::Automatic,
         }
     }
 }
@@ -198,9 +206,74 @@ pub(super) fn resolve_launch(
     if let Some(workspace) = &shared.workspace {
         require_workspace_directory(workspace)?;
     }
-    let invocation = match (&shell_session, &shell_workspace) {
+    let invocation = shell_invocation(
+        shell_session.as_deref(),
+        shell_workspace.as_deref(),
+        prompt.as_deref(),
+        &persistence,
+        shell_stage.is_some(),
+    )?;
+    let PromptInput {
+        prompt,
+        evidence: input,
+    } = resolve_prompt_input(prompt, io::stdin().is_terminal(), || {
+        read_prompt_input(&mut io::stdin().lock(), cancelled)
+    })?;
+    let (database, ephemeral) = session_database(&persistence, &shared)?;
+    let session = match shell_session {
+        Some(session) => SessionRequest::Resume(session),
+        None if persistence.choose => {
+            SessionRequest::Resume(choose_session_from_menu(&database, &shared)?)
+        }
+        None => persistence.request(),
+    };
+    let instructions = match instructions {
+        Some(path) => Some(read_instructions(&path)?),
+        None => None,
+    };
+    let agent = match agent {
+        Some(slug) => InteractiveAgent::Declared(slug),
+        None => InteractiveAgent::BuiltIn { instructions },
+    };
+    let step_budget = match max_steps {
+        Some(limit) => StepBudget::Limited(limit),
+        None => StepBudget::Unlimited,
+    };
+    let runtime = persistence.runtime();
+    let launch = SessionLaunch {
+        input,
+        invocation,
+        workspace: shell_workspace
+            .or(shared.workspace)
+            .unwrap_or_else(|| PathBuf::from(".")),
+        database,
+        ephemeral,
+        agent,
+        model: model.map(ansi_manifest::ModelSpec::new),
+        session,
+        name: persistence.name,
+        step_budget,
+        runtime,
+    };
+    let turn = TurnRequest {
+        prompt,
+        format: EventFormat::from_json_flag(jsonl),
+    };
+    Ok((launch, turn))
+}
+
+/// Decides whether the run is bound to a shell, and how, from the hidden
+/// `--shell-*` options and the environment an integrated shell sets.
+fn shell_invocation(
+    shell_session: Option<&str>,
+    shell_workspace: Option<&Path>,
+    prompt: Option<&str>,
+    persistence: &PersistenceArgs,
+    staged: bool,
+) -> Result<Option<InvocationContext>, CliError> {
+    match (shell_session, shell_workspace) {
         (Some(session), Some(_workspace)) => {
-            if std::env::var("ANSI_SESSION").ok().as_deref() != Some(session) {
+            if env::var("ANSI_SESSION").ok().as_deref() != Some(session) {
                 return Err(usage_error("shell session does not match ANSI_SESSION"));
             }
             if prompt.is_none() {
@@ -216,112 +289,72 @@ pub(super) fn resolve_launch(
                     "shell-bound prompts cannot select another session",
                 ));
             }
-            Some(InvocationContext::Shell {
-                cwd: std::env::current_dir()?,
+            let external_execution = if staged {
+                Some(super::bridge::execution_policy())
+            } else {
+                None
+            };
+            Ok(Some(InvocationContext::Shell {
+                cwd: env::current_dir()?,
                 strict_filter: runs_as_filter(),
-                external_execution: shell_stage
-                    .as_ref()
-                    .map(|_| super::bridge::execution_policy()),
-            })
+                external_execution,
+            }))
         }
         (None, None) => {
             if background_process()
-                || std::env::var_os("ANSI_SESSION").is_some_and(|session| !session.is_empty())
+                || env::var_os("ANSI_SESSION").is_some_and(|session| !session.is_empty())
             {
-                Some(InvocationContext::Shell {
-                    cwd: std::env::current_dir()?,
+                Ok(Some(InvocationContext::Shell {
+                    cwd: env::current_dir()?,
                     strict_filter: runs_as_filter(),
                     external_execution: None,
-                })
+                }))
             } else {
-                None
+                Ok(None)
             }
         }
-        (Some(_), None) | (None, Some(_)) => {
-            return Err(usage_error(
-                "shell binding requires both a session and workspace",
-            ));
-        }
-    };
-    let input = resolve_prompt_input(prompt, io::stdin().is_terminal(), || {
-        read_prompt_input(&mut io::stdin().lock(), cancelled)
-    })?;
-    let PromptInput {
-        prompt,
-        evidence: input,
-    } = input;
-    let mut session = match shell_session {
-        Some(session) => SessionRequest::Resume(session),
-        None => persistence.request(),
-    };
-    let name = persistence.name.clone();
-    let runtime = match (persistence.local, persistence.attach.clone()) {
-        (true, _attach) => RuntimeChoice::Local,
-        (false, Some(socket)) => RuntimeChoice::Attach(socket),
-        (false, None) => RuntimeChoice::Automatic,
-    };
-    let (database, ephemeral) = if persistence.ephemeral {
-        let directory = tempfile::tempdir().map_err(|error| {
-            io_error(format!(
-                "could not create an ephemeral runtime directory: {error}"
-            ))
-        })?;
-        (directory.path().join("ansi.sqlite"), Some(directory))
-    } else {
-        (shared.database()?, None)
-    };
-    if persistence.choose {
-        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-            return Err(usage_error(
-                "--choose requires a terminal; pass --resume SESSION instead",
-            ));
-        }
-        let workspace = shared.workspace()?;
-        let sessions = super::inspect::recent_sessions(&database, &workspace)?;
-        let chosen = super::inspect::choose_session(
-            &sessions,
-            &mut io::stdin().lock(),
-            &mut io::stdout().lock(),
-        )?;
-        session = SessionRequest::Resume(chosen);
+        (Some(_), None) | (None, Some(_)) => Err(usage_error(
+            "shell binding requires both a session and workspace",
+        )),
     }
-    let instructions = match instructions {
-        Some(path) => Some(std::fs::read_to_string(&path).map_err(|error| {
-            io_error(format!(
-                "could not read instructions {}: {error}",
-                path.display()
-            ))
-        })?),
-        None => None,
-    };
-    let agent = match agent {
-        Some(slug) => InteractiveAgent::Declared(slug),
-        None => InteractiveAgent::BuiltIn { instructions },
-    };
-    let step_budget = match max_steps {
-        Some(limit) => StepBudget::Limited(limit),
-        None => StepBudget::Unlimited,
-    };
-    let launch = SessionLaunch {
-        input,
-        invocation,
-        workspace: shell_workspace
-            .or(shared.workspace)
-            .unwrap_or_else(|| PathBuf::from(".")),
-        database,
-        ephemeral,
-        agent,
-        model: model.map(ansi_manifest::ModelSpec::new),
-        session,
-        name,
-        step_budget,
-        runtime,
-    };
-    let turn = TurnRequest {
-        prompt,
-        format: EventFormat::from_json_flag(jsonl),
-    };
-    Ok((launch, turn))
+}
+
+/// The database the session lives in, with the temporary directory that
+/// holds it when the run is ephemeral.
+fn session_database(
+    persistence: &PersistenceArgs,
+    shared: &SharedArgs,
+) -> Result<(PathBuf, Option<tempfile::TempDir>), CliError> {
+    if !persistence.ephemeral {
+        return Ok((shared.database()?, None));
+    }
+    let directory = tempfile::tempdir().map_err(|error| {
+        io_error(format!(
+            "could not create an ephemeral runtime directory: {error}"
+        ))
+    })?;
+    Ok((directory.path().join("ansi.sqlite"), Some(directory)))
+}
+
+/// Shows the numbered session menu on the terminal and returns the pick.
+fn choose_session_from_menu(database: &Path, shared: &SharedArgs) -> Result<String, CliError> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(usage_error(
+            "--choose requires a terminal; pass --resume SESSION instead",
+        ));
+    }
+    let workspace = shared.workspace()?;
+    let sessions = super::inspect::recent_sessions(database, &workspace)?;
+    super::inspect::choose_session(&sessions, &mut io::stdin().lock(), &mut io::stdout().lock())
+}
+
+fn read_instructions(path: &Path) -> Result<String, CliError> {
+    std::fs::read_to_string(path).map_err(|error| {
+        io_error(format!(
+            "could not read instructions {}: {error}",
+            path.display()
+        ))
+    })
 }
 
 /// Opens the host on the requested session and returns the prompt header.
