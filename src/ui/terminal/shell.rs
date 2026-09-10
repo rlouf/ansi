@@ -133,36 +133,24 @@ impl<T: Write, W: Write> ShellOutput<T, W> {
 
     /// Routes one event to the narration or the pending answer.
     pub(crate) fn render(&mut self, event: &InterpreterEvent) -> io::Result<()> {
-        match event {
-            InterpreterEvent::TurnStarted {
-                turn,
-                input: _input,
-            } => self.begin_submission(*turn),
-            InterpreterEvent::AssistantText(text) => {
+        if let InterpreterEvent::TurnStarted {
+            turn,
+            input: _input,
+        } = event
+        {
+            return self.begin_submission(*turn);
+        }
+        match route(event) {
+            Route::ReplaceAnswer(text) => {
                 self.assistant.clear();
                 self.append(text)
             }
-            InterpreterEvent::AssistantDelta(text) => self.append(text),
-            InterpreterEvent::ShellCommand(_)
-            | InterpreterEvent::FileEdited(_)
-            | InterpreterEvent::ActionStarted(_)
-            | InterpreterEvent::Status(_)
-            | InterpreterEvent::Inspection(_) => {
+            Route::ExtendAnswer(text) => self.append(text),
+            Route::ActionResetsAnswer => {
                 self.assistant.clear();
                 self.trace.render(event)
             }
-            InterpreterEvent::ActionFinished(_)
-            | InterpreterEvent::TurnFinished {
-                turn: _,
-                outcome: _,
-                steps: _,
-                elapsed_millis: _,
-            }
-            | InterpreterEvent::CommandResult(_)
-            | InterpreterEvent::Activity(_)
-            | InterpreterEvent::ActivityFinished(_)
-            | InterpreterEvent::Notice(_)
-            | InterpreterEvent::Error(_) => self.trace.render(event),
+            Route::Narrate => self.trace.render(event),
         }
     }
 
@@ -225,6 +213,44 @@ impl<T: Write, W: Write> ShellOutput<T, W> {
     }
 }
 
+/// What a shell presenter does with one event.
+enum Route<'a> {
+    /// A complete assistant message replaces the pending answer.
+    ReplaceAnswer(&'a str),
+    /// A streamed fragment extends the pending answer.
+    ExtendAnswer(&'a str),
+    /// A tool action: what the model said before it was commentary, so the
+    /// pending answer resets and the action is narrated.
+    ActionResetsAnswer,
+    /// Narrated without touching the pending answer.
+    Narrate,
+}
+
+fn route(event: &InterpreterEvent) -> Route<'_> {
+    match event {
+        InterpreterEvent::AssistantText(text) => Route::ReplaceAnswer(text),
+        InterpreterEvent::AssistantDelta(text) => Route::ExtendAnswer(text),
+        InterpreterEvent::ShellCommand(_)
+        | InterpreterEvent::FileEdited(_)
+        | InterpreterEvent::ActionStarted(_)
+        | InterpreterEvent::Status(_)
+        | InterpreterEvent::Inspection(_) => Route::ActionResetsAnswer,
+        InterpreterEvent::TurnStarted { turn: _, input: _ }
+        | InterpreterEvent::ActionFinished(_)
+        | InterpreterEvent::TurnFinished {
+            turn: _,
+            outcome: _,
+            steps: _,
+            elapsed_millis: _,
+        }
+        | InterpreterEvent::CommandResult(_)
+        | InterpreterEvent::Activity(_)
+        | InterpreterEvent::ActivityFinished(_)
+        | InterpreterEvent::Notice(_)
+        | InterpreterEvent::Error(_) => Route::Narrate,
+    }
+}
+
 /// Narrates on stderr and keeps only the assistant text that follows the
 /// last tool activity for stdout.
 ///
@@ -251,37 +277,21 @@ impl PipeOutput {
 
     /// Routes one event to the narration or the pending answer.
     pub(crate) fn render(&mut self, output: &InterpreterEvent) -> io::Result<()> {
-        match output {
-            InterpreterEvent::AssistantText(text) => {
+        match route(output) {
+            Route::ReplaceAnswer(text) => {
                 self.assistant.clear();
                 self.assistant.push_str(text);
                 Ok(())
             }
-            InterpreterEvent::AssistantDelta(text) => {
+            Route::ExtendAnswer(text) => {
                 self.assistant.push_str(text);
                 Ok(())
             }
-            InterpreterEvent::ShellCommand(_)
-            | InterpreterEvent::FileEdited(_)
-            | InterpreterEvent::ActionStarted(_)
-            | InterpreterEvent::Status(_)
-            | InterpreterEvent::Inspection(_) => {
+            Route::ActionResetsAnswer => {
                 self.assistant.clear();
                 self.trace.render(output)
             }
-            InterpreterEvent::TurnStarted { turn: _, input: _ }
-            | InterpreterEvent::ActionFinished(_)
-            | InterpreterEvent::TurnFinished {
-                turn: _,
-                outcome: _,
-                steps: _,
-                elapsed_millis: _,
-            }
-            | InterpreterEvent::CommandResult(_)
-            | InterpreterEvent::Activity(_)
-            | InterpreterEvent::ActivityFinished(_)
-            | InterpreterEvent::Notice(_)
-            | InterpreterEvent::Error(_) => self.trace.render(output),
+            Route::Narrate => self.trace.render(output),
         }
     }
 
