@@ -331,53 +331,25 @@ async fn serve(
     let lease = match RuntimeLease::acquire(paths.clone()) {
         Ok(lease) => lease,
         Err(error) if error.kind() == RuntimeLifecycleErrorKind::LeaseHeld => {
-            if mode == RuntimeOwnerMode::Detached {
-                return Ok(0);
-            }
-            let report = probe_runtime(&paths).await;
-            return match report.pid {
-                Some(pid) if report.status == DaemonStatus::Running => {
-                    let client = crate::host::IpcClient::connect(paths.socket())
-                        .map_err(session_backend_error)?;
-                    client
-                        .request("ansi.runtime.serve", Map::new())
-                        .map_err(session_backend_error)?;
-                    println!("Runtime is already running.\nPID: {pid}");
-                    Ok(0)
-                }
-                _other => Err(session_backend_error(report.detail.unwrap_or_else(|| {
-                    format!("the runtime is {}", report.status.name())
-                }))),
-            };
+            return join_running_runtime(&paths, mode).await;
         }
         Err(error) => return Err(session_backend_error(error)),
     };
     lease
         .reconcile_stale_sockets()
         .map_err(session_backend_error)?;
-    let state = Arc::new(
-        match mode {
-            RuntimeOwnerMode::Foreground => ApplicationState::start(&workspace, &paths),
-            RuntimeOwnerMode::Detached => ApplicationState::start_sessions(&workspace, &paths),
-        }
-        .map_err(session_backend_error)?,
-    );
-    let revision = state.revision().map_err(session_backend_error)?;
+    let state = match mode {
+        RuntimeOwnerMode::Foreground => ApplicationState::start(&workspace, &paths),
+        RuntimeOwnerMode::Detached => ApplicationState::start_sessions(&workspace, &paths),
+    };
+    let state = Arc::new(state.map_err(session_backend_error)?);
     if mode == RuntimeOwnerMode::Foreground {
-        match check_project_models(&revision).await {
-            Ok(warnings) => {
-                for warning in warnings {
-                    eprintln!("warning: {warning}");
-                }
-            }
-            Err(error) => eprintln!("warning: {error}"),
-        }
+        warn_about_models(&state).await?;
     }
     let instance_id = uuid::Uuid::new_v4().to_string();
     let server = Server::bind(Arc::clone(&state), &paths, &instance_id)
         .await
         .map_err(session_backend_error)?;
-    let started_at_ms = now_ms()?;
     let mut metadata = RuntimeMetadata::new(
         &instance_id,
         std::process::id(),
@@ -385,7 +357,7 @@ async fn serve(
         RuntimePhase::Running,
         &workspace,
         &paths,
-        started_at_ms,
+        now_ms()?,
     );
     lease
         .write_metadata(&metadata)
@@ -410,6 +382,46 @@ async fn serve(
     remove_result.map_err(session_backend_error)?;
     println!("Runtime stopped.");
     Ok(0)
+}
+
+/// What `ansi serve` does when another process already holds the lease:
+/// a detached start quietly yields, a foreground one asks the running
+/// runtime to serve this workspace's agents.
+async fn join_running_runtime(
+    paths: &RuntimePaths,
+    mode: RuntimeOwnerMode,
+) -> Result<u8, CliError> {
+    if mode == RuntimeOwnerMode::Detached {
+        return Ok(0);
+    }
+    let report = probe_runtime(paths).await;
+    match report.pid {
+        Some(pid) if report.status == DaemonStatus::Running => {
+            let client =
+                crate::host::IpcClient::connect(paths.socket()).map_err(session_backend_error)?;
+            client
+                .request("ansi.runtime.serve", Map::new())
+                .map_err(session_backend_error)?;
+            println!("Runtime is already running.\nPID: {pid}");
+            Ok(0)
+        }
+        _other => Err(session_backend_error(report.detail.unwrap_or_else(|| {
+            format!("the runtime is {}", report.status.name())
+        }))),
+    }
+}
+
+async fn warn_about_models(state: &ApplicationState) -> Result<(), CliError> {
+    let revision = state.revision().map_err(session_backend_error)?;
+    match check_project_models(&revision).await {
+        Ok(warnings) => {
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+        }
+        Err(error) => eprintln!("warning: {error}"),
+    }
+    Ok(())
 }
 
 async fn wait_for_shutdown(
