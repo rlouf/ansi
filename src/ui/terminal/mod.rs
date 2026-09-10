@@ -6,9 +6,13 @@
 //! the presenters in the parent module stay generic over [`Write`](std::io::Write).
 
 mod input;
+mod picker;
+mod question;
 mod shell;
 
 pub(crate) use input::read_prompt_input;
+pub(crate) use picker::{SessionChoice, SessionRow, prompt_for_session, session_line};
+pub(crate) use question::TerminalQuestion;
 pub(crate) use shell::{JobOutput, PipeOutput, ShellOutput};
 
 use std::io::{self, IsTerminal};
