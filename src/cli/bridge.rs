@@ -41,7 +41,7 @@ use crate::interpreter::{
     InterpreterError, InterpreterEvent, SessionHost as _, StepBudget, TurnOutcome,
 };
 
-use super::entry::job_call;
+use super::jobs::job_call;
 use super::{CliError, session_backend_error};
 
 /// Supplies the integrated shell's command execution policy.

@@ -7,6 +7,7 @@ mod args;
 mod bridge;
 mod entry;
 mod inspect;
+mod jobs;
 mod output;
 mod plugins;
 mod serve;
