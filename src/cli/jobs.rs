@@ -3,7 +3,7 @@
 //! commands that list, show, cancel, and message jobs.
 
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -13,8 +13,8 @@ use serde_json::Value;
 
 use super::args::{CliSessionArgs, SharedArgs};
 use super::job_client::{
-    Admission, JobAction, JobClient, LEASE_VARIABLE, QuestionClaim, job_id, job_workspace,
-    open_question,
+    Admission, JobAction, JobClient, JobReply, LEASE_VARIABLE, QuestionClaim, job_id,
+    job_workspace, open_question,
 };
 use super::output::{CliOutput, EventEncoding};
 use super::session::{
@@ -140,10 +140,8 @@ pub(super) fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result
         strict_filter: runs_as_filter(),
     }))?;
     drop(host);
-    let id = job_id(&job)
-        .ok_or_else(|| usage_error("the runtime returned no job ID"))?
-        .to_owned();
-    client.while_waiting_on(&id, || {
+    let job = JobReply::parse(&job)?;
+    client.while_waiting_on(&job.id, || {
         follow_job_client(&database, &client, &job, format, &cancelled, &received)
     })
 }
@@ -343,10 +341,7 @@ pub(super) fn run_job_attachment(
     let database = shared.database()?;
     let workspace = shared.workspace()?;
     let client = JobClient::ensure(&workspace, &database)?;
-    let job = client.call(JobAction::Show { id })?;
-    let id = job_id(&job)
-        .ok_or_else(|| usage_error("job response has no stable ID"))?
-        .to_owned();
+    let job = JobReply::parse(&client.call(JobAction::Show { id })?)?;
     let cancelled = Arc::new(AtomicBool::new(false));
     let received = Arc::new(AtomicUsize::new(0));
     let _signal = CancellationSignal::register(
@@ -354,7 +349,7 @@ pub(super) fn run_job_attachment(
         Arc::clone(&received),
         Signals::InterruptAndTerminate,
     )?;
-    client.while_waiting_on(&id, || {
+    client.while_waiting_on(&job.id, || {
         follow_job_client(&database, &client, &job, format, &cancelled, &received)
     })
 }
@@ -362,20 +357,18 @@ pub(super) fn run_job_attachment(
 fn follow_job_client(
     database: &Path,
     client: &JobClient,
-    job: &Value,
+    job: &JobReply,
     format: EventEncoding,
     cancelled: &AtomicBool,
     received: &Arc<AtomicUsize>,
 ) -> Result<u8, CliError> {
-    let id = job_id(job).ok_or_else(|| usage_error("the runtime returned no job ID"))?;
-    let workspace = job_workspace(job).ok_or_else(|| usage_error("the job has no workspace"))?;
     let mut host = InteractiveHost::attach(
         InteractiveConfig {
             model: None,
-            workspace: PathBuf::from(workspace),
+            workspace: job.workspace.clone(),
             database: database.to_path_buf(),
             agent: InteractiveAgent::BuiltIn { instructions: None },
-            session: Some(id.to_owned()),
+            session: Some(job.id.clone()),
             name: None,
             step_budget: StepBudget::Unlimited,
         },
@@ -392,10 +385,10 @@ fn follow_job_client(
     let mut completion = TurnOutcome::Failed;
     let mut rendering = Ok(());
     let result = host.follow_job(
-        job,
+        &job.follow,
         &mut || {
             let _status = client
-                .call(JobAction::Show { id })
+                .call(JobAction::Show { id: &job.id })
                 .map_err(|error| SessionError::invalid(error.to_string()))?;
             Ok(())
         },

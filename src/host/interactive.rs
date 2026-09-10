@@ -396,6 +396,15 @@ pub struct InteractiveConfig {
     pub step_budget: StepBudget,
 }
 
+/// A job to follow: its queue item and run, and the objective shown as the
+/// turn's input.
+#[derive(Clone, Debug)]
+pub(crate) struct JobRef {
+    pub(crate) queue_item_id: String,
+    pub(crate) run_id: String,
+    pub(crate) objective: String,
+}
+
 /// Runs interactive sessions on the runtime without a server.
 pub struct InteractiveHost {
     backend: Backend,
@@ -790,28 +799,21 @@ impl InteractiveHost {
 
     pub(crate) fn follow_job(
         &mut self,
-        job: &Value,
+        job: &JobRef,
         poll: &mut dyn FnMut() -> Result<(), InterpreterError>,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
-        let queue = job
-            .get("queue_item_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| session_error("the job has no queue identity"))?;
-        let run = job
-            .get("run_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| session_error("the job has no run identity"))?;
         let submitted = super::SubmittedTurn {
-            queue_item_id: queue
+            queue_item_id: job
+                .queue_item_id
                 .parse::<QueueItemId>()
                 .map_err(|error| session_error(error.to_string()))?,
-            run_id: run.to_owned(),
+            run_id: job.run_id.clone(),
         };
         let turn = self.next_turn().saturating_sub(1).max(1);
         emit(InterpreterEvent::TurnStarted {
             turn,
-            input: job["objective"].as_str().unwrap_or_default().to_owned(),
+            input: job.objective.clone(),
         });
         self.follow_submitted(
             submitted,

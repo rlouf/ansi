@@ -36,7 +36,9 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::host::{InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext};
+use crate::host::{
+    InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext, JobRef,
+};
 use crate::interpreter::{
     InterpreterError, InterpreterEvent, SessionHost as _, StepBudget, TurnOutcome,
 };
@@ -375,7 +377,11 @@ fn follow_turn(
         None,
     )
     .map_err(session_backend_error)?;
-    let job = serde_json::json!({"queue_item_id": queue, "run_id": run, "objective": ""});
+    let job = JobRef {
+        queue_item_id: queue,
+        run_id: run,
+        objective: String::new(),
+    };
     let poll_bridge = Rc::clone(bridge);
     let poll_client = &client;
     let cancellation = host.cancellation_flag();

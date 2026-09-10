@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 use super::{CliError, session_backend_error};
-use crate::host::IpcClient;
+use crate::host::{IpcClient, JobRef};
 
 /// The variable that carries an executor lease token into a child process.
 pub(super) const LEASE_VARIABLE: &str = "ANSI_EXECUTOR_LEASE";
@@ -312,12 +312,44 @@ impl JobClient {
     }
 }
 
-/// The stable id of a job the runtime described.
+/// What the runtime says about one job, as far as following it needs.
+pub(super) struct JobReply {
+    pub(super) id: String,
+    pub(super) workspace: PathBuf,
+    pub(super) follow: JobRef,
+}
+
+impl JobReply {
+    /// Reads a `show` or `admit` reply.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] when the reply lacks the job's id, workspace,
+    /// queue item, or run.
+    pub(super) fn parse(reply: &Value) -> Result<Self, CliError> {
+        let field = |name: &str, value: &Value| {
+            value.as_str().map(str::to_owned).ok_or_else(|| {
+                session_backend_error(format!("the runtime's job reply has no {name}"))
+            })
+        };
+        Ok(Self {
+            id: field("id", &reply["id"])?,
+            workspace: PathBuf::from(field("workspace", &reply["workspace"]["directory"])?),
+            follow: JobRef {
+                queue_item_id: field("queue item", &reply["queue_item_id"])?,
+                run_id: field("run", &reply["run_id"])?,
+                objective: reply["objective"].as_str().unwrap_or_default().to_owned(),
+            },
+        })
+    }
+}
+
+/// The stable id of a job in a listing.
 pub(super) fn job_id(job: &Value) -> Option<&str> {
     job["id"].as_str()
 }
 
-/// The worktree a job runs in.
+/// The worktree of a job in a listing.
 pub(super) fn job_workspace(job: &Value) -> Option<&Path> {
     job["workspace"]["directory"].as_str().map(Path::new)
 }
