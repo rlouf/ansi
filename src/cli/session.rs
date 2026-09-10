@@ -251,10 +251,7 @@ pub(super) fn resolve_launch(
         })?;
         (directory.path().join("ansi.sqlite"), Some(directory))
     } else {
-        match shared.session_store {
-            Some(database) => (database, None),
-            None => (super::inspect::database_path(None)?, None),
-        }
+        (shared.database()?, None)
     };
     if persistence.choose {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -262,7 +259,7 @@ pub(super) fn resolve_launch(
                 "--choose requires a terminal; pass --resume SESSION instead",
             ));
         }
-        let workspace = super::inspect::canonical_workspace(shared.workspace.as_deref())?;
+        let workspace = shared.workspace()?;
         let sessions = super::inspect::recent_sessions(&database, &workspace)?;
         let chosen = super::inspect::choose_session(
             &sessions,

@@ -33,7 +33,6 @@ use crate::host::{
 };
 
 use super::args::SharedArgs;
-use super::inspect::{canonical_workspace, database_path};
 use super::{CliError, block_on, io_error, session_backend_error, usage_error};
 
 /// `ansi serve` takes no options of its own yet.
@@ -118,8 +117,8 @@ impl StatusReport {
 }
 
 pub(super) fn run_serve(_args: ServeArgs, shared: SharedArgs) -> Result<u8, CliError> {
-    let workspace = canonical_workspace(shared.workspace.as_deref())?;
-    let paths = runtime_paths(shared.session_store)?;
+    let workspace = shared.workspace()?;
+    let paths = runtime_paths(&shared)?;
     block_on(serve(workspace, paths, RuntimeOwnerMode::Foreground))
 }
 
@@ -188,7 +187,7 @@ pub(super) fn ensure_job_runtime(workspace: &Path, database: &Path) -> Result<Pa
 }
 
 pub(super) fn run_status(shared: SharedArgs, json: bool) -> Result<u8, CliError> {
-    let paths = runtime_paths(shared.session_store)?;
+    let paths = runtime_paths(&shared)?;
     let report = block_on(async { Ok(status_report(&paths).await) })?;
     if json {
         println!("{}", serde_json::to_string(&report).map_err(io_error)?);
@@ -240,12 +239,12 @@ async fn query_running_runtime(
 }
 
 pub(super) fn run_stop(shared: SharedArgs) -> Result<u8, CliError> {
-    let paths = runtime_paths(shared.session_store)?;
+    let paths = runtime_paths(&shared)?;
     block_on(stop(&paths))
 }
 
 pub(super) fn run_restart(shared: SharedArgs) -> Result<u8, CliError> {
-    let paths = runtime_paths(shared.session_store)?;
+    let paths = runtime_paths(&shared)?;
     let report = block_on(async { Ok(probe_runtime(&paths).await) })?;
     match report.status {
         DaemonStatus::Stopped | DaemonStatus::Stale => {
@@ -273,9 +272,8 @@ pub(super) fn run_restart(shared: SharedArgs) -> Result<u8, CliError> {
     Ok(0)
 }
 
-fn runtime_paths(explicit: Option<PathBuf>) -> Result<RuntimePaths, CliError> {
-    let database = database_path(explicit)?;
-    Ok(RuntimePaths::for_database(database)?)
+fn runtime_paths(shared: &SharedArgs) -> Result<RuntimePaths, CliError> {
+    Ok(RuntimePaths::for_database(shared.database()?)?)
 }
 
 fn print_status(report: &StatusReport) -> Result<(), CliError> {

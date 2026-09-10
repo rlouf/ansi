@@ -115,8 +115,8 @@ pub(super) struct EventsArgs {
 }
 
 pub(super) fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8, CliError> {
-    let database = database_path(shared.session_store)?;
-    let workspace = canonical_workspace(shared.workspace.as_deref())?;
+    let database = shared.database()?;
+    let workspace = shared.workspace()?;
     let dispatch = open_dispatch(&database)?;
     let projection = Projection::new(&dispatch);
     let revisions = revision_store(&database);
@@ -195,7 +195,7 @@ pub(super) fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8,
 }
 
 pub(super) fn run_agents(shared: SharedArgs, json: bool) -> Result<u8, CliError> {
-    let workspace = canonical_workspace(shared.workspace.as_deref())?;
+    let workspace = shared.workspace()?;
     let project = Project::open(&workspace).map_err(session_backend_error)?;
     let revision = project.revision().map_err(session_backend_error)?;
     let status = revision.status();
@@ -217,7 +217,7 @@ pub(super) fn run_agents(shared: SharedArgs, json: bool) -> Result<u8, CliError>
 }
 
 pub(super) fn run_events(args: EventsArgs, shared: SharedArgs) -> Result<u8, CliError> {
-    let database = database_path(shared.session_store)?;
+    let database = shared.database()?;
     let dispatch = open_dispatch(&database)?;
     let events = dispatch
         .list_events(&EventFilter {
@@ -240,7 +240,7 @@ pub(super) fn run_events(args: EventsArgs, shared: SharedArgs) -> Result<u8, Cli
 }
 
 pub(super) fn run_queue(shared: SharedArgs, json: bool) -> Result<u8, CliError> {
-    let database = database_path(shared.session_store)?;
+    let database = shared.database()?;
     let dispatch = open_dispatch(&database)?;
     let projection = Projection::new(&dispatch);
     let mut items = dispatch.list_queue_items().map_err(session_backend_error)?;
@@ -303,7 +303,7 @@ pub(super) fn recent_sessions(
     }
     let dispatch = open_dispatch(database)?;
     let projection = Projection::new(&dispatch);
-    let revisions = revision_store(&database);
+    let revisions = revision_store(database);
     let mut sessions = workspace_sessions(&projection, &revisions, workspace)?;
     sessions.sort_by_key(|row| std::cmp::Reverse(row.latest_cursor));
     Ok(sessions)
@@ -442,7 +442,7 @@ fn show_inspection(
     Ok(InterpreterInspection::Turn(Box::new(turn)))
 }
 
-fn open_dispatch(database: &Path) -> Result<Dispatch, CliError> {
+pub(super) fn open_dispatch(database: &Path) -> Result<Dispatch, CliError> {
     if !database.exists() {
         return Err(session_backend_error(format!(
             "runtime database {} does not exist; run ansi once to create it",

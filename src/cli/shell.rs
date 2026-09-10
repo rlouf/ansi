@@ -17,6 +17,7 @@ use clap_complete::Shell;
 
 use super::args::{Cli, CliSessionArgs, HistoryArgs, InitArgs, SharedArgs};
 use super::entry::{completion_script, protect_root_command_typos, reject_run_options};
+use super::inspect::open_dispatch;
 use super::session::served_socket;
 use super::{CliError, session_backend_error, usage_error};
 use crate::host::{
@@ -28,8 +29,8 @@ const JOB_EXECUTOR_SCRIPT: &str = include_str!("shell/executor.bash");
 
 pub(super) fn run_init(args: InitArgs, shared: SharedArgs) -> Result<u8, CliError> {
     let executable = env::current_exe()?;
-    let workspace = super::inspect::canonical_workspace(shared.workspace.as_deref())?;
-    let database = std::path::absolute(super::inspect::database_path(shared.session_store)?)?;
+    let workspace = shared.workspace()?;
+    let database = std::path::absolute(shared.database()?)?;
     let selected = args.session.unwrap_or_default();
     let script = ZSH_INTEGRATION
         .replace(
@@ -206,8 +207,8 @@ fn rotate_session(arguments: &[&str]) -> Result<u8, CliError> {
         return Err(usage_error("turn options with --new require a prompt"));
     }
     let _guard = shell_turn_lock(&cli.session, &cli.shared)?;
-    let database = super::inspect::database_path(cli.shared.session_store)?;
-    let workspace = super::inspect::canonical_workspace(cli.shared.workspace.as_deref())?;
+    let database = cli.shared.database()?;
+    let workspace = cli.shared.workspace()?;
     bind_shell(&database, &workspace, "")?;
     println!("ansi_new_prompt={}", u8::from(has_prompt));
     Ok(0)
@@ -435,7 +436,7 @@ pub(super) fn shell_turn_lock(
     let Some(session) = args.shell_session.as_deref() else {
         return Ok(None);
     };
-    let database = super::inspect::database_path(shared.session_store.clone())?;
+    let database = shared.database()?;
     let dispatch = Dispatch::open(&database).map_err(session_backend_error)?;
     if !Projection::new(&dispatch)
         .shell_bindings()
@@ -464,26 +465,16 @@ fn shell_records(
     session: &str,
     after: u64,
 ) -> Result<Vec<ShellCommandRecord>, CliError> {
-    if !database.exists() {
-        return Err(usage_error(
-            "runtime database does not exist; initialize a shell first",
-        ));
-    }
-    let dispatch = Dispatch::open(database).map_err(session_backend_error)?;
+    let dispatch = open_dispatch(database)?;
     Projection::new(&dispatch)
         .shell_commands(session, after)
         .map_err(session_backend_error)
 }
 
 pub(super) fn run_history(args: HistoryArgs, shared: SharedArgs) -> Result<u8, CliError> {
-    let database = super::inspect::database_path(shared.session_store)?;
+    let database = shared.database()?;
     if let Some(address) = args.object {
-        if !database.exists() {
-            return Err(usage_error(
-                "runtime database does not exist; initialize a shell first",
-            ));
-        }
-        let dispatch = Dispatch::open(&database).map_err(session_backend_error)?;
+        let dispatch = open_dispatch(&database)?;
         let object = dispatch
             .trace_object(&address)
             .map_err(session_backend_error)?

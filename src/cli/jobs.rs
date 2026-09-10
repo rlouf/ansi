@@ -83,7 +83,7 @@ pub(super) fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result
         .clone()
         .or_else(|| env::var("ANSI_SESSION").ok());
     if !leased && let Some(parent) = &parent {
-        let database = super::inspect::database_path(shared.session_store.clone())?;
+        let database = shared.database()?;
         if !database.exists()
             || !Projection::new(&Dispatch::open(&database).map_err(session_backend_error)?)
                 .shell_bindings()
@@ -279,8 +279,8 @@ pub(super) fn run_job_admin(
     command: JobCommand,
     json: bool,
 ) -> Result<u8, CliError> {
-    let database = super::inspect::database_path(shared.session_store)?;
-    let workspace = super::inspect::canonical_workspace(shared.workspace.as_deref())?;
+    let database = shared.database()?;
+    let workspace = shared.workspace()?;
     let client = JobClient::ensure(&workspace, &database)?;
     let value = match &command {
         JobCommand::List => client.call(JobAction::List)?,
@@ -333,8 +333,8 @@ fn print_job_listing(value: &Value) {
 }
 
 pub(super) fn run_job_attachment(shared: SharedArgs, id: &str, json: bool) -> Result<u8, CliError> {
-    let database = super::inspect::database_path(shared.session_store)?;
-    let workspace = super::inspect::canonical_workspace(shared.workspace.as_deref())?;
+    let database = shared.database()?;
+    let workspace = shared.workspace()?;
     let client = JobClient::ensure(&workspace, &database)?;
     let job = client.call(JobAction::Show { id })?;
     let id = job_id(&job)

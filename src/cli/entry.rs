@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use clap::{CommandFactory, FromArgMatches};
 use clap_complete::Shell;
 
-use super::args::{Cli, CliSessionArgs, Command};
+use super::args::{Cli, CliSessionArgs, Command, SharedArgs};
 use super::inspect::{run_agents, run_events, run_queue, run_sessions};
 use super::jobs::{JobCommand, delegates, run_delegation, run_job_admin, run_job_attachment};
 use super::plugins::run_plugins;
@@ -151,70 +151,46 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
         command,
         session,
     } = cli;
+    let Some(command) = command else {
+        return run_root(session, shared);
+    };
+    reject_run_options(&session)?;
     match command {
-        Some(Command::Init(args)) => {
-            reject_run_options(&session)?;
-            run_init(args, shared)
-        }
-        Some(Command::History(args)) => {
-            reject_run_options(&session)?;
-            run_history(args, shared)
-        }
-        Some(Command::Jobs(args)) => {
-            reject_run_options(&session)?;
-            run_job_admin(shared, JobCommand::List, args.json)
-        }
-        Some(Command::Show(args)) => {
-            reject_run_options(&session)?;
-            run_job_admin(shared, JobCommand::Show { id: args.id }, args.json)
-        }
-        Some(Command::Cancel(args)) => {
-            reject_run_options(&session)?;
+        Command::Init(args) => run_init(args, shared),
+        Command::History(args) => run_history(args, shared),
+        Command::Jobs(args) => run_job_admin(shared, JobCommand::List, args.json),
+        Command::Show(args) => run_job_admin(shared, JobCommand::Show { id: args.id }, args.json),
+        Command::Cancel(args) => {
             run_job_admin(shared, JobCommand::Cancel { id: args.id }, args.json)
         }
-        Some(Command::Attach(args)) | Some(Command::Wait(args)) => {
-            reject_run_options(&session)?;
+        Command::Attach(args) | Command::Wait(args) => {
             run_job_attachment(shared, &args.id, args.json)
         }
-        Some(Command::Send(args)) => {
-            reject_run_options(&session)?;
-            run_job_admin(
-                shared,
-                JobCommand::Send {
-                    id: args.id,
-                    text: args.text,
-                },
-                false,
-            )
-        }
-        Some(Command::Answer(args)) => {
-            reject_run_options(&session)?;
-            run_job_admin(
-                shared,
-                JobCommand::Answer {
-                    id: args.id,
-                    text: args.text,
-                },
-                false,
-            )
-        }
-        Some(Command::Ask(args)) => {
-            reject_run_options(&session)?;
-            run_job_admin(
-                shared,
-                JobCommand::Ask {
-                    text: args.question,
-                },
-                false,
-            )
-        }
-        Some(Command::Completions(args)) => {
-            reject_run_options(&session)?;
-            if shared.workspace.is_some() || shared.session_store.is_some() {
-                return Err(usage_error(
-                    "completions does not accept workspace or session-store selection",
-                ));
-            }
+        Command::Send(args) => run_job_admin(
+            shared,
+            JobCommand::Send {
+                id: args.id,
+                text: args.text,
+            },
+            false,
+        ),
+        Command::Answer(args) => run_job_admin(
+            shared,
+            JobCommand::Answer {
+                id: args.id,
+                text: args.text,
+            },
+            false,
+        ),
+        Command::Ask(args) => run_job_admin(
+            shared,
+            JobCommand::Ask {
+                text: args.question,
+            },
+            false,
+        ),
+        Command::Completions(args) => {
+            reject_shared_options(&shared, "completions")?;
             let completion = completion_script(args.shell);
             if let Err(error) = io::stdout().write_all(&completion)
                 && error.kind() != io::ErrorKind::BrokenPipe
@@ -224,60 +200,42 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
             render_completion_guidance(args.shell);
             Ok(0)
         }
-        Some(Command::Serve(args)) => {
-            reject_run_options(&session)?;
-            run_serve(args, shared)
-        }
-        Some(Command::Status(args)) => {
-            reject_run_options(&session)?;
-            run_status(shared, args.json)
-        }
-        Some(Command::Stop) => {
-            reject_run_options(&session)?;
-            run_stop(shared)
-        }
-        Some(Command::Restart) => {
-            reject_run_options(&session)?;
-            run_restart(shared)
-        }
-        Some(Command::Sessions(args)) => {
-            reject_run_options(&session)?;
-            run_sessions(args, shared)
-        }
-        Some(Command::Plugins(args)) => {
-            reject_run_options(&session)?;
-            if shared.workspace.is_some() || shared.session_store.is_some() {
-                return Err(usage_error(
-                    "plugins does not accept workspace or session-store selection",
-                ));
-            }
+        Command::Serve(args) => run_serve(args, shared),
+        Command::Status(args) => run_status(shared, args.json),
+        Command::Stop => run_stop(shared),
+        Command::Restart => run_restart(shared),
+        Command::Sessions(args) => run_sessions(args, shared),
+        Command::Plugins(args) => {
+            reject_shared_options(&shared, "plugins")?;
             run_plugins(args)
         }
-        Some(Command::Agents(args)) => {
-            reject_run_options(&session)?;
-            run_agents(shared, args.json)
-        }
-        Some(Command::Events(args)) => {
-            reject_run_options(&session)?;
-            run_events(args, shared)
-        }
-        Some(Command::Queue(args)) => {
-            reject_run_options(&session)?;
-            run_queue(shared, args.json)
-        }
-        None => {
-            if session.persistence.new_session {
-                return Err(usage_error(
-                    "--new requires the ansi function in an integrated interactive zsh",
-                ));
-            }
-            if delegates(&session) {
-                return run_delegation(session, shared);
-            }
-            let _guard = shell_turn_lock(&session, &shared)?;
-            run_session(session, shared)
-        }
+        Command::Agents(args) => run_agents(shared, args.json),
+        Command::Events(args) => run_events(args, shared),
+        Command::Queue(args) => run_queue(shared, args.json),
     }
+}
+
+/// Runs the root command: a prompt, delegated or in the foreground.
+fn run_root(session: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError> {
+    if session.persistence.new_session {
+        return Err(usage_error(
+            "--new requires the ansi function in an integrated interactive zsh",
+        ));
+    }
+    if delegates(&session) {
+        return run_delegation(session, shared);
+    }
+    let _guard = shell_turn_lock(&session, &shared)?;
+    run_session(session, shared)
+}
+
+fn reject_shared_options(shared: &SharedArgs, command: &str) -> Result<(), CliError> {
+    if shared.workspace.is_some() || shared.session_store.is_some() {
+        return Err(usage_error(format!(
+            "{command} does not accept workspace or session-store selection"
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn reject_run_options(args: &CliSessionArgs) -> Result<(), CliError> {

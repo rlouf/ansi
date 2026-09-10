@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 use clap_complete::Shell;
 
+use super::CliError;
 use super::inspect::{EventsArgs, SessionsArgs};
 use super::serve::ServeArgs;
 
@@ -46,6 +47,18 @@ pub(super) struct SharedArgs {
         help = "Override the default $HOME/.ansi/ansi.sqlite runtime database"
     )]
     pub(super) session_store: Option<PathBuf>,
+}
+
+impl SharedArgs {
+    /// The runtime database this invocation reads and writes.
+    pub(super) fn database(&self) -> Result<PathBuf, CliError> {
+        super::inspect::database_path(self.session_store.clone())
+    }
+
+    /// The selected workspace, canonicalized.
+    pub(super) fn workspace(&self) -> Result<PathBuf, CliError> {
+        super::inspect::canonical_workspace(self.workspace.as_deref())
+    }
 }
 
 #[derive(Debug, Subcommand)]
