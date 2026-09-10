@@ -8,6 +8,7 @@
 mod input;
 mod oneshot;
 mod picker;
+mod prompt_link;
 mod question;
 mod shell;
 pub(crate) mod zsh;
@@ -15,6 +16,7 @@ pub(crate) mod zsh;
 pub(crate) use input::{MAX_STDIN_BYTES, read_prompt_input};
 pub(crate) use oneshot::{TurnHeader, print_resume_guidance, print_turn_opening};
 pub(crate) use picker::{SessionChoice, SessionRow, prompt_for_session, session_line};
+pub(crate) use prompt_link::{ControlLine, PromptLink, control_lines, parse_control, parse_follow};
 pub(crate) use question::TerminalQuestion;
 pub(crate) use shell::{AnswerPlacement, JobOutput, PipeOutput, ShellOutput};
 

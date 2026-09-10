@@ -15,26 +15,16 @@
 //! the terminal stays the person's, and the model redirects what it needs
 //! to read, the way a person uses a pipe.
 //!
-//! Messages to the shell are single lines on stdout:
-//!
-//! - `ready` once the bridge accepts control lines.
-//! - `status TEXT` for a transient status line.
-//! - `stage REQUEST RECORD COMMAND_FILE RESULT_FILE` to stage the command
-//!   stored in `COMMAND_FILE`, with `~result` pointed at `RESULT_FILE`.
-//! - `answer FILE` to print the final answer stored in `FILE`.
-//! - `error TEXT` for a failure the person should see.
-//! - `done OUTCOME` when the turn ends.
-//!
-//! Lines from the shell arrive on stdin: `follow QUEUE RUN`, `begin REQUEST`,
-//! `edited REQUEST FILE`, `reject REQUEST`, `done REQUEST STATUS CWD`, and
-//! `cancel`.
+//! The lines exchanged with the line editor are defined by
+//! [`PromptLink`](crate::ui::terminal::PromptLink); this module decides
+//! what to stage and reports results to the runtime.
 
 use std::cell::RefCell;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::host::{
     InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext, JobRef,
@@ -42,6 +32,7 @@ use crate::host::{
 use crate::interpreter::{
     InterpreterError, InterpreterEvent, SessionHost as _, StepBudget, TurnOutcome,
 };
+use crate::ui::terminal::{ControlLine, PromptLink, control_lines, parse_control, parse_follow};
 
 use super::job_client::{ExecutionOutput, JobAction, JobClient};
 use super::{CliError, session_backend_error};
@@ -55,8 +46,6 @@ pub(super) fn execution_policy() -> crate::host::interactive::ExternalExecution 
 
 /// Result text kept per command before the runner bounds it further.
 const RESULT_LIMIT: u64 = 4 * 1024 * 1024;
-/// How often the status line may change.
-const STATUS_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Runs the bridge for one integrated shell until that shell closes the pipe.
 ///
@@ -69,45 +58,21 @@ pub(super) fn run_shell_bridge(
     workspace: &Path,
     session: &str,
 ) -> Result<u8, CliError> {
-    let (control_sender, control) = mpsc::channel::<String>();
-    std::thread::Builder::new()
-        .name("ansi-bridge-control".to_owned())
-        .spawn(move || {
-            let stdin = io::stdin();
-            for line in stdin.lock().lines() {
-                let Ok(line) = line else {
-                    break;
-                };
-                if control_sender.send(line).is_err() {
-                    break;
-                }
-            }
-        })?;
+    let control = control_lines()?;
     let bridge = Rc::new(RefCell::new(Bridge::new(session.to_owned())?));
-    bridge.borrow_mut().send("ready")?;
+    bridge.borrow_mut().link.ready()?;
     loop {
         let Ok(line) = control.recv() else {
             return Ok(0);
         };
-        let mut parts = line.split_whitespace();
-        if parts.next() != Some("follow") {
-            continue;
-        }
-        let (Some(queue), Some(run)) = (parts.next(), parts.next()) else {
+        let Some((queue, run)) = parse_follow(&line) else {
             continue;
         };
-        if let Err(error) = follow_turn(
-            &bridge,
-            &control,
-            database,
-            workspace,
-            session,
-            queue.to_owned(),
-            run.to_owned(),
-        ) {
+        if let Err(error) = follow_turn(&bridge, &control, database, workspace, session, queue, run)
+        {
             let mut bridge = bridge.borrow_mut();
-            bridge.send(&format!("error {}", one_line(&error.to_string())))?;
-            bridge.send("done failed")?;
+            bridge.link.error(&error.to_string())?;
+            bridge.link.done(TurnOutcome::Failed)?;
         }
     }
 }
@@ -146,67 +111,12 @@ enum Disposition {
     Rejected,
 }
 
-/// One line the shell sent on the control pipe.
-#[derive(Debug, Eq, PartialEq)]
-enum ControlLine {
-    Begin {
-        request: String,
-    },
-    Cancel,
-    Reject {
-        request: String,
-    },
-    Edited {
-        request: String,
-        path: String,
-    },
-    Done {
-        request: String,
-        status: i64,
-        cwd: String,
-    },
-}
-
-/// Parses `begin REQUEST`, `cancel`, `reject REQUEST`, `edited REQUEST FILE`,
-/// and `done REQUEST STATUS CWD`; anything else is ignored.
-fn parse_control(line: &str) -> Option<ControlLine> {
-    let mut parts = line.splitn(4, ' ');
-    let command = parts.next()?;
-    if command == "cancel" {
-        return Some(ControlLine::Cancel);
-    }
-    let request = parts.next()?.to_owned();
-    match command {
-        "begin" => Some(ControlLine::Begin { request }),
-        "reject" => Some(ControlLine::Reject { request }),
-        "edited" => Some(ControlLine::Edited {
-            request,
-            path: parts.next().unwrap_or_default().to_owned(),
-        }),
-        "done" => {
-            let status = parts
-                .next()
-                .and_then(|status| status.parse::<i64>().ok())
-                .unwrap_or(-1);
-            let cwd = parts.next().unwrap_or_default().to_owned();
-            Some(ControlLine::Done {
-                request,
-                status,
-                cwd,
-            })
-        }
-        _other => None,
-    }
-}
-
+/// One shell's bridge: the link to its line editor and the turn in flight.
 struct Bridge {
-    out: io::Stdout,
+    link: PromptLink,
+    session: String,
     pending: Option<Staged>,
     announced_commands: Vec<String>,
-    last_status: Option<(String, Instant)>,
-    answer: Option<String>,
-    session: String,
-    scratch: tempfile::TempDir,
     /// The shell asked for the running turn to be cancelled.
     cancel_requested: bool,
 }
@@ -214,51 +124,12 @@ struct Bridge {
 impl Bridge {
     fn new(session: String) -> io::Result<Self> {
         Ok(Self {
-            out: io::stdout(),
+            link: PromptLink::open()?,
+            session,
             pending: None,
             announced_commands: Vec::new(),
-            last_status: None,
-            answer: None,
-            session,
-            scratch: tempfile::Builder::new().prefix("ansi-bridge-").tempdir()?,
             cancel_requested: false,
         })
-    }
-
-    fn flush_commentary(&mut self) -> io::Result<()> {
-        if let Some(text) = self.answer.take()
-            && !text.is_empty()
-        {
-            let path = self.spill("commentary", &text)?;
-            self.send(&format!("commentary {}", path.display()))?;
-        }
-        Ok(())
-    }
-
-    fn send(&mut self, line: &str) -> io::Result<()> {
-        let mut out = self.out.lock();
-        writeln!(out, "{line}")?;
-        out.flush()
-    }
-
-    fn status(&mut self, text: &str) -> io::Result<()> {
-        let now = Instant::now();
-        if let Some((last, at)) = &self.last_status
-            && (last == text || now.duration_since(*at) < STATUS_INTERVAL)
-        {
-            return Ok(());
-        }
-        self.last_status = Some((text.to_owned(), now));
-        self.send(&format!("status {text}"))
-    }
-
-    fn spill(&self, name: &str, text: &str) -> io::Result<PathBuf> {
-        let path = self
-            .scratch
-            .path()
-            .join(format!("{name}-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::write(&path, text)?;
-        Ok(path)
     }
 
     /// Applies every control line the shell has sent so far.
@@ -402,7 +273,10 @@ fn follow_turn(
             return;
         }
         let mut bridge = emit_bridge.borrow_mut();
-        rendering = render(&mut bridge, event);
+        if let InterpreterEvent::ShellCommand(command) = &event {
+            bridge.announced_commands.push(command.clone());
+        }
+        rendering = bridge.link.render(&event);
     };
     let result = host.follow_job(&job, &mut poll, &mut emit);
     let mut bridge = bridge.borrow_mut();
@@ -412,64 +286,12 @@ fn follow_turn(
             request: &pending.request,
         });
     }
-    bridge.last_status = None;
+    bridge.link.reset();
     bridge.cancel_requested = false;
     bridge.announced_commands.clear();
     rendering?;
     result.map_err(session_backend_error)?;
     Ok(())
-}
-
-fn render(bridge: &mut Bridge, event: InterpreterEvent) -> io::Result<()> {
-    match event {
-        InterpreterEvent::Activity(activity) => {
-            let seconds = activity.elapsed_millis / 1000;
-            let text = match activity.kind {
-                crate::interpreter::ActivityKind::Thinking { .. } => {
-                    format!("thinking · {seconds}s")
-                }
-                crate::interpreter::ActivityKind::Running => String::new(),
-            };
-            bridge.status(&text)
-        }
-        InterpreterEvent::AssistantText(text) => {
-            bridge.answer = Some(text);
-            Ok(())
-        }
-        InterpreterEvent::ShellCommand(command) => {
-            bridge.flush_commentary()?;
-            bridge.announced_commands.push(command);
-            Ok(())
-        }
-        InterpreterEvent::ActionStarted(_) => bridge.flush_commentary(),
-        InterpreterEvent::Error(text) | InterpreterEvent::Notice(text) => {
-            let line = format!("error {}", one_line(&text));
-            bridge.send(&line)
-        }
-        InterpreterEvent::TurnFinished { outcome, .. } => {
-            if let Some(answer) = bridge.answer.take()
-                && !answer.is_empty()
-            {
-                let path = bridge.spill("answer", &answer)?;
-                bridge.send(&format!("answer {}", path.display()))?;
-            }
-            let outcome = match outcome {
-                TurnOutcome::Succeeded => "succeeded",
-                TurnOutcome::Failed => "failed",
-                TurnOutcome::Blocked => "blocked",
-                TurnOutcome::Cancelled => "cancelled",
-            };
-            bridge.send(&format!("done {outcome}"))
-        }
-        InterpreterEvent::TurnStarted { .. }
-        | InterpreterEvent::AssistantDelta(_)
-        | InterpreterEvent::ActionFinished(_)
-        | InterpreterEvent::CommandResult(_)
-        | InterpreterEvent::ActivityFinished(_)
-        | InterpreterEvent::FileEdited(_)
-        | InterpreterEvent::Status(_)
-        | InterpreterEvent::Inspection(_) => Ok(()),
-    }
 }
 
 /// Fetches the next command the runtime wants staged, and posts the result
@@ -551,20 +373,15 @@ fn service_staged(bridge: &mut Bridge, client: &JobClient) -> io::Result<()> {
         return Ok(());
     };
     bridge.announced_commands.remove(announced);
-    let path = bridge.spill("command", command)?;
-    let result = bridge.spill("result", "")?;
     client
         .call(JobAction::ExecutionAccepted {
             id: &bridge.session,
             request: &id,
         })
         .map_err(io::Error::other)?;
-    bridge.pending = Some(Staged::new(id.clone(), result.clone()));
-    bridge.send(&format!(
-        "stage {id} {record} {} {}",
-        path.display(),
-        result.display()
-    ))
+    let result = bridge.link.stage(&id, &record, command)?;
+    bridge.pending = Some(Staged::new(id, result));
+    Ok(())
 }
 
 /// Reads what a command left in its `~result`, and whether it wrote at all.
@@ -582,54 +399,13 @@ fn read_result(path: &Path) -> io::Result<(String, bool)> {
     Ok((String::from_utf8_lossy(&bytes).into_owned(), written))
 }
 
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 fn interpreter_error(error: io::Error) -> InterpreterError {
     InterpreterError::from(crate::transcript::SessionError::invalid(error.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ControlLine, Disposition, Progress, Staged, parse_control};
-
-    #[test]
-    fn control_lines_parse_into_their_parts() {
-        assert_eq!(
-            parse_control("begin req-1"),
-            Some(ControlLine::Begin {
-                request: "req-1".to_owned()
-            })
-        );
-        assert_eq!(parse_control("cancel"), Some(ControlLine::Cancel));
-        assert_eq!(
-            parse_control("edited req-1 /tmp/edit"),
-            Some(ControlLine::Edited {
-                request: "req-1".to_owned(),
-                path: "/tmp/edit".to_owned()
-            })
-        );
-        assert_eq!(
-            parse_control("done req-1 0 /home/me/with space"),
-            Some(ControlLine::Done {
-                request: "req-1".to_owned(),
-                status: 0,
-                cwd: "/home/me/with space".to_owned()
-            })
-        );
-        assert_eq!(
-            parse_control("done req-1 nope"),
-            Some(ControlLine::Done {
-                request: "req-1".to_owned(),
-                status: -1,
-                cwd: String::new()
-            })
-        );
-        assert_eq!(parse_control("begin"), None);
-        assert_eq!(parse_control("follow q r"), None);
-        assert_eq!(parse_control(""), None);
-    }
+    use super::{ControlLine, Disposition, Progress, Staged};
 
     #[test]
     fn a_staged_command_tracks_its_start_and_disposition() {
