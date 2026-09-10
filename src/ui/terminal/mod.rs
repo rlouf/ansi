@@ -6,11 +6,13 @@
 //! the presenters in the parent module stay generic over [`Write`](std::io::Write).
 
 mod input;
+mod oneshot;
 mod picker;
 mod question;
 mod shell;
 
 pub(crate) use input::read_prompt_input;
+pub(crate) use oneshot::{TurnHeader, print_resume_guidance, print_turn_opening};
 pub(crate) use picker::{SessionChoice, SessionRow, prompt_for_session, session_line};
 pub(crate) use question::TerminalQuestion;
 pub(crate) use shell::{JobOutput, PipeOutput, ShellOutput};
@@ -20,6 +22,11 @@ use std::os::fd::AsFd;
 
 use nix::poll::{PollFd, PollFlags, poll};
 use nix::sys::stat::{SFlag, fstat};
+
+/// Reports whether stderr reaches a person rather than a file or pipe.
+pub(crate) fn stderr_is_terminal() -> bool {
+    io::stderr().is_terminal()
+}
 
 /// Reports whether another job owns the foreground of the controlling terminal.
 ///
