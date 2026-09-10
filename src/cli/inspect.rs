@@ -18,6 +18,7 @@ use crate::host::{
 };
 use crate::interpreter::InterpreterInspection;
 use crate::ui::render_inspection;
+use crate::ui::terminal::{SessionChoice, SessionRow, prompt_for_session, session_line};
 
 use super::args::SharedArgs;
 use super::{CliError, session_backend_error, usage_error};
@@ -293,31 +294,6 @@ fn queue_item_value(item: &QueueItem, projection: &Projection<'_>) -> Result<Val
     }))
 }
 
-/// One session of the selected workspace, as `sessions list` shows it.
-#[derive(Clone, Debug)]
-pub(super) struct SessionRow {
-    id: String,
-    name: Option<String>,
-    agent: String,
-    turns: usize,
-    preview: String,
-    latest_cursor: u64,
-}
-
-fn session_line(session: &SessionRow) -> String {
-    let turns = if session.turns == 1 { "turn" } else { "turns" };
-    let label = match &session.name {
-        Some(name) => format!("{name}  {}", session.id),
-        None => session.id.clone(),
-    };
-    format!(
-        "{label}  {}  {} {turns}  {}",
-        session.agent,
-        session.turns,
-        session.preview.lines().next().unwrap_or_default()
-    )
-}
-
 /// Lists the workspace's sessions, most recent first, for `--choose`.
 ///
 /// # Errors
@@ -360,25 +336,16 @@ pub(super) fn choose_session(
             "no sessions exist in this workspace yet; run ansi without --choose to start one",
         ));
     }
-    writeln!(output, "Select a session:\n")?;
-    for (index, session) in sessions.iter().enumerate() {
-        writeln!(output, "  {}) {}", index + 1, session_line(session))?;
+    match prompt_for_session(sessions, input, output)? {
+        SessionChoice::Default => Ok(sessions[0].id.clone()),
+        SessionChoice::Number(number) => {
+            match number.checked_sub(1).and_then(|index| sessions.get(index)) {
+                Some(session) => Ok(session.id.clone()),
+                None => Err(usage_error(format!("invalid session selection {number}"))),
+            }
+        }
+        SessionChoice::Selector(selector) => resolve_session(sessions, &selector),
     }
-    write!(output, "\nSession [1]: ")?;
-    output.flush()?;
-    let mut answer = String::new();
-    input.read_line(&mut answer)?;
-    let answer = answer.trim();
-    if answer.is_empty() {
-        return Ok(sessions[0].id.clone());
-    }
-    if let Ok(number) = answer.parse::<usize>() {
-        return match number.checked_sub(1).and_then(|index| sessions.get(index)) {
-            Some(session) => Ok(session.id.clone()),
-            None => Err(usage_error(format!("invalid session selection {answer}"))),
-        };
-    }
-    resolve_session(sessions, answer)
 }
 
 fn workspace_sessions(
@@ -595,16 +562,5 @@ mod tests {
                 .unwrap_err()
                 .contains("no sessions exist")
         );
-    }
-
-    #[test]
-    fn the_menu_numbers_sessions_and_shows_their_names() {
-        let sessions = [row("session-aaaa", Some("auth fix"))];
-        let mut input = io::Cursor::new(b"1\n".to_vec());
-        let mut output = Vec::new();
-        choose_session(&sessions, &mut input, &mut output).unwrap();
-        let output = String::from_utf8(output).unwrap();
-        assert!(output.contains("  1) auth fix  session-aaaa  interactive  1 turn  hello"));
-        assert!(output.ends_with("Session [1]: "));
     }
 }

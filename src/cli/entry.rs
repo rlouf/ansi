@@ -25,7 +25,9 @@ use crate::host::{
 };
 use crate::interpreter::{InterpreterRequest, SessionHost, StepBudget, TurnOutcome};
 use crate::ui::DetailHint;
-use crate::ui::terminal::{background_process, read_prompt_input, runs_as_filter};
+use crate::ui::terminal::{
+    TerminalQuestion, background_process, read_prompt_input, runs_as_filter,
+};
 use ansi_dispatch::Dispatch;
 
 /// Runs the `ansi` command line and returns the process exit code.
@@ -477,11 +479,7 @@ struct QuestionClient {
     client: crate::host::IpcClient,
     owner: String,
     cancellation: Arc<AtomicBool>,
-    reader: Option<(
-        serde_json::Value,
-        std::sync::mpsc::Receiver<io::Result<String>>,
-    )>,
-    printed: bool,
+    pending: Option<(serde_json::Value, TerminalQuestion)>,
 }
 
 impl QuestionClient {
@@ -490,8 +488,7 @@ impl QuestionClient {
             client: crate::host::IpcClient::connect(socket).map_err(session_backend_error)?,
             owner: uuid::Uuid::new_v4().to_string(),
             cancellation,
-            reader: None,
-            printed: false,
+            pending: None,
         })
     }
 
@@ -504,35 +501,21 @@ impl QuestionClient {
         if self.cancellation.load(Ordering::SeqCst) {
             return Ok(());
         }
-        if let Some((question, reader)) = &self.reader {
-            if !self.printed && !background_process() {
-                let mut terminal = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open("/dev/tty")
-                    .map_err(|cause| error(cause.to_string()))?;
-                writeln!(
-                    terminal,
-                    "\n✦ {}",
-                    question["text"].as_str().unwrap_or_default()
-                )
-                .map_err(|cause| error(cause.to_string()))?;
-                terminal.flush().map_err(|cause| error(cause.to_string()))?;
-                self.printed = true;
-            }
-            match reader.try_recv() {
-                Ok(answer) => {
-                    let answer = answer.map_err(|cause| error(cause.to_string()))?;
-                    job_call(&self.client, serde_json::json!({"action": "answer", "id": session,
-                        "question_id": question["question_id"], "owner": self.owner, "text": answer}))
-                        .map_err(|cause| error(cause.to_string()))?;
-                    self.reader = None;
-                    self.printed = false;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    return Err(error("the terminal input reader stopped".to_owned()));
-                }
-            }
+        if let Some((question, dialog)) = &mut self.pending {
+            dialog.show().map_err(|cause| error(cause.to_string()))?;
+            let Some(answer) = dialog
+                .try_answer()
+                .map_err(|cause| error(cause.to_string()))?
+            else {
+                return Ok(());
+            };
+            job_call(
+                &self.client,
+                serde_json::json!({"action": "answer", "id": session,
+                "question_id": question["question_id"], "owner": self.owner, "text": answer}),
+            )
+            .map_err(|cause| error(cause.to_string()))?;
+            self.pending = None;
             return Ok(());
         }
         let value = job_call(
@@ -551,10 +534,10 @@ impl QuestionClient {
         else {
             return Ok(());
         };
+        let text = question["text"].as_str().unwrap_or_default().to_owned();
         if env::var_os("ANSI_EXECUTOR_LEASE").is_some() {
             return Err(error(format!(
-                "job-needs-input: {session}: {}. Use ansi answer {session} 'answer', then ansi wait {session}; escalate with ansi ask if needed.",
-                question["text"].as_str().unwrap_or_default()
+                "job-needs-input: {session}: {text}. Use ansi answer {session} 'answer', then ansi wait {session}; escalate with ansi ask if needed."
             )));
         }
         let claim = job_call(
@@ -568,8 +551,8 @@ impl QuestionClient {
             }
             return Err(error(cause.to_string()));
         }
-        let terminal = match std::fs::File::open("/dev/tty") {
-            Ok(terminal) => terminal,
+        let dialog = match TerminalQuestion::open(text) {
+            Ok(dialog) => dialog,
             Err(cause) => {
                 let _cancelled = self.client.request("session.cancel", serde_json::json!({
                     "session_id": session, "run_id": question["run"], "reason": "no controlling terminal is available for the question",
@@ -579,27 +562,7 @@ impl QuestionClient {
                 )));
             }
         };
-        let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("ansi-question".to_owned())
-            .spawn(move || {
-                use std::io::BufRead as _;
-                let mut line = String::new();
-                let result = io::BufReader::new(terminal)
-                    .read_line(&mut line)
-                    .and_then(|count| {
-                        if count == 0 {
-                            return Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "terminal input closed",
-                            ));
-                        }
-                        Ok(line.trim_end_matches(['\r', '\n']).to_owned())
-                    });
-                let _sent = sender.send(result);
-            })
-            .map_err(|cause| error(cause.to_string()))?;
-        self.reader = Some((question, receiver));
+        self.pending = Some((question, dialog));
         Ok(())
     }
 }
