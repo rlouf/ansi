@@ -122,27 +122,49 @@ pub(super) struct EventsArgs {
 pub(super) fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8, CliError> {
     let database = shared.database()?;
     let workspace = shared.workspace()?;
-    let dispatch = open_dispatch(&database)?;
-    let projection = Projection::new(&dispatch);
+    let mut dispatch = open_dispatch(&database)?;
     let revisions = revision_store(&database);
     match args.command {
         SessionsCommand::List(list) => {
-            let mut sessions = workspace_sessions(&projection, &revisions, &workspace)?;
-            sessions.sort_by_key(|row| std::cmp::Reverse(row.latest_cursor));
-            if list.json {
-                let mut values = Vec::new();
-                for session in &sessions {
-                    values.push(json!({
-                        "id": session.id,
-                        "name": session.name,
-                        "agent": session.agent,
-                        "turns": session.turns,
-                        "preview": session.preview,
-                    }));
-                }
-                println!("{}", serde_json::to_string(&values).map_err(io_error)?);
-                return Ok(0);
+            let sessions = workspace_sessions(&Projection::new(&dispatch), &revisions, &workspace)?;
+            list_sessions(
+                sessions,
+                &workspace,
+                OutputFormat::from_json_flag(list.json),
+            )
+        }
+        SessionsCommand::Rename(rename) => {
+            let sessions = workspace_sessions(&Projection::new(&dispatch), &revisions, &workspace)?;
+            rename_session(&mut dispatch, &sessions, &rename)
+        }
+        SessionsCommand::Show(show) => {
+            let projection = Projection::new(&dispatch);
+            show_session(&projection, &revisions, &workspace, &show)
+        }
+    }
+}
+
+fn list_sessions(
+    mut sessions: Vec<SessionRow>,
+    workspace: &Path,
+    format: OutputFormat,
+) -> Result<u8, CliError> {
+    sessions.sort_by_key(|row| std::cmp::Reverse(row.latest_cursor));
+    match format {
+        OutputFormat::Json => {
+            let mut values = Vec::new();
+            for session in &sessions {
+                values.push(json!({
+                    "id": session.id,
+                    "name": session.name,
+                    "agent": session.agent,
+                    "turns": session.turns,
+                    "preview": session.preview,
+                }));
             }
+            println!("{}", serde_json::to_string(&values).map_err(io_error)?);
+        }
+        OutputFormat::Text => {
             if sessions.is_empty() {
                 println!("no sessions in {}", workspace.display());
                 return Ok(0);
@@ -151,52 +173,61 @@ pub(super) fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8,
             for session in sessions {
                 writeln!(stdout, "{}", session_line(&session))?;
             }
-            Ok(0)
-        }
-        SessionsCommand::Rename(rename) => {
-            let sessions = workspace_sessions(&projection, &revisions, &workspace)?;
-            let session = resolve_session(&sessions, &rename.session)?;
-            let name = validate_session_name(&rename.name).map_err(session_backend_error)?;
-            let taken = sessions
-                .iter()
-                .any(|row| row.id != session && row.name.as_deref() == Some(name.as_str()));
-            if taken {
-                return Err(usage_error(format!(
-                    "session name {name} is already in use"
-                )));
-            }
-            let now_ms = i64::try_from(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(io_error)?
-                    .as_millis(),
-            )
-            .unwrap_or(i64::MAX);
-            let mut dispatch = dispatch;
-            dispatch
-                .append_trusted_event(session_name_event(&session, Some(&name), now_ms))
-                .map_err(session_backend_error)?;
-            println!("session {session} named {name}");
-            Ok(0)
-        }
-        SessionsCommand::Show(show) => {
-            let exact = projection.first_turns().map_err(session_backend_error)?;
-            let session = if exact.contains_key(&show.session) {
-                show.session.clone()
-            } else {
-                let sessions = workspace_sessions(&projection, &revisions, &workspace)?;
-                resolve_session(&sessions, &show.session)?
-            };
-            let inspection = show_inspection(&projection, &session, &show)?;
-            if show.json {
-                let view = json!({"session": session, "view": inspection});
-                println!("{}", serde_json::to_string(&view).map_err(io_error)?);
-                return Ok(0);
-            }
-            println!("{}", render_inspection(&inspection));
-            Ok(0)
         }
     }
+    Ok(0)
+}
+
+fn rename_session(
+    dispatch: &mut Dispatch,
+    sessions: &[SessionRow],
+    args: &RenameArgs,
+) -> Result<u8, CliError> {
+    let session = resolve_session(sessions, &args.session)?;
+    let name = validate_session_name(&args.name).map_err(session_backend_error)?;
+    let taken = sessions
+        .iter()
+        .any(|row| row.id != session && row.name.as_deref() == Some(name.as_str()));
+    if taken {
+        return Err(usage_error(format!(
+            "session name {name} is already in use"
+        )));
+    }
+    let now_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io_error)?
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX);
+    dispatch
+        .append_trusted_event(session_name_event(&session, Some(&name), now_ms))
+        .map_err(session_backend_error)?;
+    println!("session {session} named {name}");
+    Ok(0)
+}
+
+fn show_session(
+    projection: &Projection<'_>,
+    revisions: &ProjectRevisionStore,
+    workspace: &Path,
+    show: &ShowArgs,
+) -> Result<u8, CliError> {
+    let exact = projection.first_turns().map_err(session_backend_error)?;
+    let session = if exact.contains_key(&show.session) {
+        show.session.clone()
+    } else {
+        let sessions = workspace_sessions(projection, revisions, workspace)?;
+        resolve_session(&sessions, &show.session)?
+    };
+    let inspection = show_inspection(projection, &session, show)?;
+    if show.json {
+        let view = json!({"session": session, "view": inspection});
+        println!("{}", serde_json::to_string(&view).map_err(io_error)?);
+        return Ok(0);
+    }
+    println!("{}", render_inspection(&inspection));
+    Ok(0)
 }
 
 pub(super) fn run_agents(shared: SharedArgs, format: OutputFormat) -> Result<u8, CliError> {
