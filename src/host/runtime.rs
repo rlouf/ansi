@@ -1368,6 +1368,9 @@ fn run_actor(
                 .map(Received::Command)
                 .unwrap_or(Received::Closed),
         };
+        let _renewed = renew_due_agents(&mut dispatch, &mut state).and_then(|agents| {
+            renew_due_egress(&mut dispatch, &mut state).map(|egress| agents || egress)
+        });
         match received {
             Received::Command(RuntimeCommand::ExecutorOpen {
                 session,
@@ -1753,15 +1756,23 @@ fn refresh_actor_state(
     sender: &mpsc::Sender<RuntimeCommand>,
     agent_runner: Option<&Arc<AgentRunner>>,
 ) -> Result<bool, RuntimeError> {
+    let renewed_agents = renew_due_agents(dispatch, state)?;
+    let renewed_egress = renew_due_egress(dispatch, state)?;
     let joined = record_job_results(dispatch, state)?;
     if state.stopping.is_some() {
-        return Ok(joined);
+        return Ok(joined || renewed_agents || renewed_egress);
     }
     let advanced = advance_actor_state(dispatch, &state.routes)?;
     let planned = plan_pending_egress(dispatch, state)?;
     let claimed_agents = fill_agent_lane(dispatch, state, sender, agent_runner)?;
     let claimed_egress = fill_egress_lane(dispatch, state, sender)?;
-    Ok(joined || advanced || planned || claimed_agents || claimed_egress)
+    Ok(joined
+        || renewed_agents
+        || renewed_egress
+        || advanced
+        || planned
+        || claimed_agents
+        || claimed_egress)
 }
 
 fn advance_actor_state(dispatch: &mut Dispatch, routes: &[Route]) -> Result<bool, RuntimeError> {
@@ -4162,6 +4173,27 @@ fn renew_due_agents(dispatch: &mut Dispatch, state: &mut ActorState) -> Result<b
             let _cancelled = active
                 .cancellation
                 .cancel(ansi_agent::AbortReason::Cancelled);
+            append_job_fact(
+                dispatch,
+                "interrupted",
+                &active.session,
+                &active.session,
+                serde_json::json!({"run": active.run, "reason": "runtime lease expired; inspect before continuing"}),
+                Some(format!("job-interrupted:{}", active.run)),
+            )?;
+            dispatch
+                .cancel_queue_item(
+                    active.claim.queue_item_id(),
+                    Some(&active.session),
+                    Some("runtime lease expired; inspect before continuing"),
+                    ansi_dispatch::CancellationIdentities::new(
+                        runtime_identity(now_ms),
+                        runtime_identity(now_ms),
+                    ),
+                )
+                .map_err(|error| RuntimeError::new(error.to_string()))?;
+            active.heartbeat_at_ms = now_ms.saturating_add(AGENT_HEARTBEAT_MS);
+            changed = true;
         }
     }
     Ok(changed)
@@ -5011,6 +5043,49 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn expired_active_turn_is_cancelled_before_it_can_be_reclaimed() {
+        let temporary = TempDir::new().unwrap();
+        let database = temporary.path().join("ansi.sqlite");
+        let (started, received) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let released = Arc::new(Mutex::new(released));
+        let runtime = Runtime::start_with_test_agent_runner(
+            &database,
+            project(temporary.path()),
+            Arc::new(move |task, cancellation| {
+                started.send((task.queue_item_id, cancellation)).unwrap();
+                let _released = released.lock().unwrap().recv_timeout(Duration::from_secs(30));
+                completed_agent_execution()
+            }),
+        )
+        .unwrap();
+        runtime.ingest(draft(0)).unwrap();
+        let (item, cancellation) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        let paused_database = database.clone();
+        runtime
+            .mutate(move |_dispatch| {
+                let connection = rusqlite::Connection::open(paused_database).unwrap();
+                connection
+                    .execute("UPDATE queue_claims SET claimed_until = claimed_at + 1", [])
+                    .unwrap();
+                thread::sleep(Duration::from_millis(AGENT_HEARTBEAT_MS as u64 + 100));
+            })
+            .unwrap();
+        runtime.status().unwrap();
+        assert_eq!(
+            ansi_agent::AbortSignal::reason(&cancellation),
+            Some(ansi_agent::AbortReason::Cancelled)
+        );
+        assert!(received.try_recv().is_err(), "the expired turn must not restart");
+        let dispatch = Dispatch::open(&database).unwrap();
+        let item = dispatch.queue_item(&item.parse().unwrap()).unwrap().unwrap();
+        assert_eq!(item.attempt_count(), 1);
+        assert!(item.cancellation_requested_event_id().is_some());
+        release.send(()).unwrap();
+        runtime.shutdown().unwrap();
+    }
 
     #[test]
     fn overdue_deadline_still_receives_queued_commands() {

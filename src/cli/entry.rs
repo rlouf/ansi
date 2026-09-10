@@ -1437,7 +1437,16 @@ _ansi_bridge_handle() {
       builtin zf_rm -f -- "$ansi_parts[2]"
       ;;
     error)  zle -I; builtin print -ru2 -- "ansi: ${ansi_line#error }" ;;
-    done)   _ANSI_TURN_ACTIVE=0 _ANSI_TURN_YOLO=0; zle -M -- '' ;;
+    done)
+      _ANSI_TURN_ACTIVE=0 _ANSI_TURN_YOLO=0
+      if [[ -n $_ANSI_STAGED_ID ]]; then
+        if [[ $BUFFER == "$_ANSI_STAGED_CMD" ]]; then
+          BUFFER='' CURSOR=0
+        fi
+        _ANSI_STAGED_ID='' _ANSI_STAGED_CMD='' _ANSI_STAGED_LINE=0
+      fi
+      zle -M -- ''
+      ;;
   esac
   return 0
 }
