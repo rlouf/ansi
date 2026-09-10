@@ -26,7 +26,8 @@ use crate::host::{
 use crate::interpreter::{InterpreterRequest, SessionHost, StepBudget, TurnOutcome};
 use crate::ui::DetailHint;
 use crate::ui::terminal::{
-    TerminalQuestion, background_process, read_prompt_input, runs_as_filter,
+    TerminalQuestion, TurnHeader, background_process, print_resume_guidance, print_turn_opening,
+    read_prompt_input, runs_as_filter, stderr_is_terminal,
 };
 use ansi_dispatch::Dispatch;
 
@@ -333,7 +334,7 @@ _ansi_job_ids() {
 "#;
 
 fn render_completion_guidance(shell: Shell) {
-    if !super::is_human_stderr() {
+    if !stderr_is_terminal() {
         return;
     }
     let guidance = match shell {
@@ -1984,7 +1985,7 @@ fn resolve_launch(
 }
 
 /// Opens the host on the requested session and returns the prompt header.
-fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, String), CliError> {
+fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, TurnHeader), CliError> {
     let SessionLaunch {
         prompt: _prompt,
         input,
@@ -2046,16 +2047,22 @@ fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, String), CliErro
             .map_err(session_backend_error)?,
         None => host.set_input_evidence(input),
     }
-    let mut header = host.workspace().display().to_string();
-    if let Some(model) = host.model_name() {
-        header.push_str(&format!(" · {model}"));
-    }
-    if host.agent_slug() != crate::host::INTERACTIVE_AGENT {
-        header.push_str(&format!(" · {}", host.agent_slug()));
-    }
-    if host.backend_description() != "local" {
-        header.push_str(&format!(" · {}", host.backend_description()));
-    }
+    let agent = if host.agent_slug() == crate::host::INTERACTIVE_AGENT {
+        None
+    } else {
+        Some(host.agent_slug().to_owned())
+    };
+    let backend = if host.backend_description() == "local" {
+        None
+    } else {
+        Some(host.backend_description().to_owned())
+    };
+    let header = TurnHeader {
+        workspace: host.workspace().display().to_string(),
+        model: host.model_name(),
+        agent,
+        backend,
+    };
     Ok((host.keep(ephemeral), header))
 }
 
@@ -2080,17 +2087,14 @@ fn served_socket(database: &std::path::Path) -> Result<Option<PathBuf>, CliError
 
 fn run_one_shot(
     backend: &mut dyn SessionHost,
-    header: &str,
+    header: &TurnHeader,
     output: &mut CliOutput,
     prompt: String,
     shell_bound: bool,
 ) -> Result<u8, CliError> {
     let turn = backend.next_turn();
     if output.is_human() {
-        let mut stdout = io::stdout().lock();
-        writeln!(stdout, "{header}\n")?;
-        writeln!(stdout, "{turn} │ {prompt}")?;
-        stdout.flush()?;
+        print_turn_opening(header, turn, &prompt)?;
     }
     let action = submit_interpreter_request(
         backend,
@@ -2111,13 +2115,9 @@ fn run_one_shot(
     };
     output.finish()?;
     if output.is_human() {
-        render_resume_guidance(backend.session_display_name());
+        print_resume_guidance(backend.session_display_name());
     }
     Ok(exit_code)
-}
-
-fn render_resume_guidance(session: &str) {
-    println!("\nSession {session}.\nResume it with: ansi --resume {session}");
 }
 
 struct PromptInput {

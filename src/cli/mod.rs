@@ -16,7 +16,7 @@ pub use self::entry::run_coding_cli;
 
 use std::error::Error;
 use std::fmt;
-use std::io::{self, IsTerminal};
+use std::io;
 
 /// Reports a failed command-line invocation.
 #[derive(Debug)]
@@ -83,8 +83,4 @@ fn session_backend_error(error: impl fmt::Display) -> CliError {
     CliError::Session {
         message: error.to_string(),
     }
-}
-
-fn is_human_stderr() -> bool {
-    io::stderr().is_terminal()
 }
