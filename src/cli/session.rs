@@ -124,27 +124,10 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
     let database = launch.database.clone();
     let (mut backend, header) = open_host(launch)?;
     if let Some(stage) = shell_stage {
-        let submitted = backend.submit_text(prompt).map_err(session_backend_error)?;
-        std::fs::write(
-            &stage,
-            format!(
-                "{} {}\n",
-                submitted.queue_item_id.as_str(),
-                submitted.run_id
-            ),
-        )?;
-        return Ok(0);
+        return stage_for_shell(&mut backend, &stage, prompt);
     }
-    if caller == Caller::IntegratedShell
-        && let Some(socket) = served_socket(&database)?
-    {
-        configure_questions(&mut backend, &socket)?;
-        if let Some(notice) = &shell_history_notice {
-            JobClient::connect(&socket)?.call(JobAction::HistoryNotice {
-                id: backend.session_name(),
-                path: notice,
-            })?;
-        }
+    if caller == Caller::IntegratedShell {
+        attach_shell_services(&mut backend, &database, shell_history_notice.as_deref())?;
     }
     let _signal =
         CancellationSignal::register(backend.cancellation_flag(), Arc::clone(&received), signals)?;
@@ -357,6 +340,45 @@ fn read_instructions(path: &Path) -> Result<String, CliError> {
     })
 }
 
+/// Submits the prompt and leaves the queue item and run for the shell to
+/// follow through its bridge, instead of running the turn here.
+fn stage_for_shell(
+    backend: &mut InteractiveHost,
+    stage: &Path,
+    prompt: String,
+) -> Result<u8, CliError> {
+    let submitted = backend.submit_text(prompt).map_err(session_backend_error)?;
+    std::fs::write(
+        stage,
+        format!(
+            "{} {}\n",
+            submitted.queue_item_id.as_str(),
+            submitted.run_id
+        ),
+    )?;
+    Ok(0)
+}
+
+/// Lets a served runtime ask the person questions and tells it where the
+/// shell wants its history notice, when a runtime is serving.
+fn attach_shell_services(
+    backend: &mut InteractiveHost,
+    database: &Path,
+    history_notice: Option<&Path>,
+) -> Result<(), CliError> {
+    let Some(socket) = served_socket(database)? else {
+        return Ok(());
+    };
+    configure_questions(backend, &socket)?;
+    if let Some(notice) = history_notice {
+        JobClient::connect(&socket)?.call(JobAction::HistoryNotice {
+            id: backend.session_name(),
+            path: notice,
+        })?;
+    }
+    Ok(())
+}
+
 /// Opens the host on the requested session and returns the prompt header.
 pub(super) fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, TurnHeader), CliError> {
     let SessionLaunch {
@@ -376,20 +398,7 @@ pub(super) fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, TurnH
         SessionRequest::Resume(query) => Some(query.clone()),
         SessionRequest::Fresh | SessionRequest::Continue => None,
     };
-    let socket = match runtime {
-        RuntimeChoice::Attach(socket) => Some(socket),
-        RuntimeChoice::Local => {
-            refuse_served_database(&database)?;
-            None
-        }
-        RuntimeChoice::Automatic => {
-            if invocation.as_ref().is_some_and(InvocationContext::is_shell) {
-                Some(super::serve::ensure_job_runtime(&workspace, &database)?)
-            } else {
-                served_socket(&database)?
-            }
-        }
-    };
+    let socket = runtime_socket(runtime, invocation.as_ref(), &workspace, &database)?;
     let config = InteractiveConfig {
         workspace,
         database,
@@ -418,6 +427,35 @@ pub(super) fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, TurnH
             .map_err(session_backend_error)?,
         None => host.set_input_evidence(input),
     }
+    let header = turn_header(&host);
+    Ok((host.keep(ephemeral), header))
+}
+
+/// The socket to attach to, if any: the named one, none for a local run,
+/// or whatever serves the database, started on demand for a shell turn.
+fn runtime_socket(
+    runtime: RuntimeChoice,
+    invocation: Option<&InvocationContext>,
+    workspace: &Path,
+    database: &Path,
+) -> Result<Option<PathBuf>, CliError> {
+    match runtime {
+        RuntimeChoice::Attach(socket) => Ok(Some(socket)),
+        RuntimeChoice::Local => {
+            refuse_served_database(database)?;
+            Ok(None)
+        }
+        RuntimeChoice::Automatic => {
+            if invocation.is_some_and(InvocationContext::is_shell) {
+                return Ok(Some(super::serve::ensure_job_runtime(workspace, database)?));
+            }
+            served_socket(database)
+        }
+    }
+}
+
+/// The header above a turn: only what differs from the defaults.
+fn turn_header(host: &InteractiveHost) -> TurnHeader {
     let agent = if host.agent_slug() == crate::host::INTERACTIVE_AGENT {
         None
     } else {
@@ -428,13 +466,12 @@ pub(super) fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, TurnH
     } else {
         Some(host.backend_description().to_owned())
     };
-    let header = TurnHeader {
+    TurnHeader {
         workspace: host.workspace().display().to_string(),
         model: host.model_name(),
         agent,
         backend,
-    };
-    Ok((host.keep(ephemeral), header))
+    }
 }
 
 /// Returns the server socket when a server serves this database.
