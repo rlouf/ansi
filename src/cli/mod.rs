@@ -78,6 +78,21 @@ impl From<io::Error> for CliError {
     }
 }
 
+/// How a command prints what it found.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OutputFormat {
+    /// Lines for a person.
+    Text,
+    /// One JSON document.
+    Json,
+}
+
+impl OutputFormat {
+    const fn from_json_flag(json: bool) -> Self {
+        if json { Self::Json } else { Self::Text }
+    }
+}
+
 fn usage_error(message: impl Into<String>) -> CliError {
     CliError::Usage {
         message: message.into(),

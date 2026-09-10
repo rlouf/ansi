@@ -67,25 +67,42 @@ impl<W: Write + IsTerminal + AsFd> Write for JobOutput<W> {
     }
 }
 
+/// Where a shell turn's final answer goes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AnswerPlacement {
+    /// Indented under the narration on stderr, for a person watching both streams.
+    Inline,
+    /// Verbatim on stdout, for a pipeline to consume.
+    Stream,
+}
+
+impl AnswerPlacement {
+    /// Shows the answer inline only when both standard streams reach a terminal.
+    pub(crate) const fn for_streams(stdout_terminal: bool, stderr_terminal: bool) -> Self {
+        if stdout_terminal && stderr_terminal {
+            Self::Inline
+        } else {
+            Self::Stream
+        }
+    }
+}
+
 /// Keeps generated artifacts composable while the shell displays agent activity.
 pub(crate) struct ShellOutput<T, W> {
     trace: HumanTurnPresenter<T>,
     writer: W,
     assistant: String,
-    terminal_answer: bool,
+    answer: AnswerPlacement,
 }
 
 impl<T: Write, W: Write> ShellOutput<T, W> {
-    /// Narrates on `trace` and delivers the answer on `writer`, unless both
-    /// standard streams are terminals, in which case the answer is shown
-    /// inline under the narration.
+    /// Narrates on `trace` and delivers the answer where `answer` says.
     pub(crate) fn new(
         trace: T,
         writer: W,
         turn: u64,
         style: OutputStyle,
-        stdout_terminal: bool,
-        stderr_terminal: bool,
+        answer: AnswerPlacement,
     ) -> Self {
         Self {
             trace: HumanTurnPresenter::new(trace, turn, style)
@@ -93,7 +110,7 @@ impl<T: Write, W: Write> ShellOutput<T, W> {
                 .with_durable_plain_activity(),
             writer,
             assistant: String::new(),
-            terminal_answer: stdout_terminal && stderr_terminal,
+            answer,
         }
     }
 
@@ -163,25 +180,29 @@ impl<T: Write, W: Write> ShellOutput<T, W> {
     /// Delivers the answer and closes the narration for the turn.
     pub(crate) fn finish_turn(&mut self, completion: TurnOutcome) -> io::Result<()> {
         self.trace.retain_completed_activity()?;
-        let needs_separator = match completion {
-            TurnOutcome::Succeeded => {
-                !self.terminal_answer
-                    && !self.assistant.is_empty()
-                    && !self.assistant.ends_with('\n')
+        let needs_separator = match (completion, self.answer) {
+            (TurnOutcome::Succeeded, AnswerPlacement::Stream) => {
+                !self.assistant.is_empty() && !self.assistant.ends_with('\n')
             }
-            TurnOutcome::Failed | TurnOutcome::Blocked | TurnOutcome::Cancelled => false,
+            (TurnOutcome::Succeeded, AnswerPlacement::Inline)
+            | (
+                TurnOutcome::Failed | TurnOutcome::Blocked | TurnOutcome::Cancelled,
+                AnswerPlacement::Inline | AnswerPlacement::Stream,
+            ) => false,
         };
-        match completion {
-            TurnOutcome::Succeeded => {
-                if self.terminal_answer {
-                    if !self.assistant.is_empty() {
-                        self.trace.render_shell_answer(&self.assistant)?;
-                    }
-                } else {
-                    self.writer.write_all(self.assistant.as_bytes())?;
+        match (completion, self.answer) {
+            (TurnOutcome::Succeeded, AnswerPlacement::Inline) => {
+                if !self.assistant.is_empty() {
+                    self.trace.render_shell_answer(&self.assistant)?;
                 }
             }
-            TurnOutcome::Failed | TurnOutcome::Blocked | TurnOutcome::Cancelled => {}
+            (TurnOutcome::Succeeded, AnswerPlacement::Stream) => {
+                self.writer.write_all(self.assistant.as_bytes())?;
+            }
+            (
+                TurnOutcome::Failed | TurnOutcome::Blocked | TurnOutcome::Cancelled,
+                AnswerPlacement::Inline | AnswerPlacement::Stream,
+            ) => {}
         }
         self.assistant.clear();
         self.writer.flush()?;
@@ -284,7 +305,7 @@ impl PipeOutput {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_ASSISTANT_BYTES, ShellOutput, TurnOutcome};
+    use super::{AnswerPlacement, MAX_ASSISTANT_BYTES, ShellOutput, TurnOutcome};
     use crate::interpreter::InterpreterEvent;
 
     fn screen(bytes: &[u8]) -> String {
@@ -330,8 +351,7 @@ mod tests {
                 Vec::new(),
                 1,
                 crate::ui::OutputStyle::Ansi,
-                terminal_answer,
-                true,
+                AnswerPlacement::for_streams(terminal_answer, true),
             );
             output.begin_submission(1).unwrap();
             for command in 1..=7 {
@@ -412,8 +432,7 @@ mod tests {
                 Vec::new(),
                 1,
                 crate::ui::OutputStyle::Ansi,
-                true,
-                true,
+                AnswerPlacement::Inline,
             );
             output.begin_submission(1).unwrap();
             for event in completed_command("done-command", CommandOutcome::Succeeded) {
@@ -447,8 +466,7 @@ mod tests {
             Vec::new(),
             1,
             crate::ui::OutputStyle::Ansi,
-            true,
-            true,
+            AnswerPlacement::Inline,
         );
         output
             .render(&InterpreterEvent::TurnStarted {
@@ -480,8 +498,7 @@ mod tests {
             Vec::new(),
             1,
             crate::ui::OutputStyle::Plain,
-            false,
-            false,
+            AnswerPlacement::Stream,
         );
         output.begin_submission(1).unwrap();
         output
@@ -517,8 +534,7 @@ mod tests {
             Vec::new(),
             1,
             crate::ui::OutputStyle::Ansi,
-            false,
-            false,
+            AnswerPlacement::Stream,
         );
         output.begin_submission(1).unwrap();
         for event in [
@@ -555,8 +571,7 @@ mod tests {
             Vec::new(),
             1,
             crate::ui::OutputStyle::Ansi,
-            false,
-            false,
+            AnswerPlacement::Stream,
         );
         output.begin_submission(1).unwrap();
         output
@@ -598,8 +613,7 @@ mod tests {
                 Vec::new(),
                 1,
                 crate::ui::OutputStyle::Plain,
-                false,
-                false,
+                AnswerPlacement::Stream,
             );
             output.begin_submission(1).unwrap();
             output
@@ -630,8 +644,7 @@ mod tests {
                 Vec::new(),
                 1,
                 stderr_style,
-                stdout_terminal,
-                stderr_terminal,
+                AnswerPlacement::for_streams(stdout_terminal, stderr_terminal),
             );
             output.begin_submission(1).unwrap();
             let answer = "First line\n\nDeuxième line";
@@ -674,8 +687,7 @@ mod tests {
             Vec::new(),
             1,
             crate::ui::OutputStyle::Plain,
-            false,
-            false,
+            AnswerPlacement::Stream,
         );
         output.begin_submission(1).unwrap();
         output
@@ -703,8 +715,7 @@ mod tests {
             Vec::new(),
             1,
             crate::ui::OutputStyle::Plain,
-            false,
-            false,
+            AnswerPlacement::Stream,
         );
         output.begin_submission(1).unwrap();
         output
@@ -730,8 +741,7 @@ mod tests {
             Vec::new(),
             1,
             crate::ui::OutputStyle::Plain,
-            false,
-            false,
+            AnswerPlacement::Stream,
         );
         output.begin_submission(1).unwrap();
         let error = output

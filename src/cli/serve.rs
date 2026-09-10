@@ -33,7 +33,7 @@ use crate::host::{
 };
 
 use super::args::SharedArgs;
-use super::{CliError, block_on, io_error, session_backend_error, usage_error};
+use super::{CliError, OutputFormat, block_on, io_error, session_backend_error, usage_error};
 
 /// `ansi serve` takes no options of its own yet.
 #[derive(Debug, Args)]
@@ -186,13 +186,12 @@ pub(super) fn ensure_job_runtime(workspace: &Path, database: &Path) -> Result<Pa
     }
 }
 
-pub(super) fn run_status(shared: SharedArgs, json: bool) -> Result<u8, CliError> {
+pub(super) fn run_status(shared: SharedArgs, format: OutputFormat) -> Result<u8, CliError> {
     let paths = runtime_paths(&shared)?;
     let report = block_on(async { Ok(status_report(&paths).await) })?;
-    if json {
-        println!("{}", serde_json::to_string(&report).map_err(io_error)?);
-    } else {
-        print_status(&report)?;
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string(&report).map_err(io_error)?),
+        OutputFormat::Text => print_status(&report)?,
     }
     Ok(if report.status == DaemonStatus::Running {
         0

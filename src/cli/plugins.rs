@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use ansi_plugin::{AuthKind, OAuthProvider, Permission, PluginName};
 use clap::{Args, Subcommand};
 
-use super::{CliError, block_on, session_backend_error, usage_error};
+use super::{CliError, OutputFormat, block_on, session_backend_error, usage_error};
 use crate::host::McpClient;
 use crate::host::plugins::authorize::GOOGLE_IDENTITY_SCOPES;
 use crate::host::plugins::{
@@ -105,13 +105,22 @@ pub(super) struct AccountArgs {
 
 pub(super) fn run_plugins(args: PluginsArgs) -> Result<u8, CliError> {
     match args.command {
-        PluginsCommand::List(args) => list(args.json),
-        PluginsCommand::Show(args) => show(&args.name, args.json),
-        PluginsCommand::Install(args) => install(&args.source, args.no_connect),
+        PluginsCommand::List(args) => list(OutputFormat::from_json_flag(args.json)),
+        PluginsCommand::Show(args) => show(&args.name, OutputFormat::from_json_flag(args.json)),
+        PluginsCommand::Install(args) => {
+            let then = if args.no_connect {
+                AfterInstall::Stop
+            } else {
+                AfterInstall::Connect
+            };
+            install(&args.source, then)
+        }
         PluginsCommand::Remove(args) => remove(&args.name),
         PluginsCommand::Connect(args) => connect(&args.name, args.account.as_deref()),
         PluginsCommand::Disconnect(args) => disconnect(&args.name, args.account.as_deref()),
-        PluginsCommand::Accounts(args) => accounts(&args.name, args.json),
+        PluginsCommand::Accounts(args) => {
+            accounts(&args.name, OutputFormat::from_json_flag(args.json))
+        }
     }
 }
 
@@ -139,7 +148,7 @@ fn key_of(manifest: &ansi_plugin::PluginManifest) -> ProviderKey {
     ProviderKey::of(manifest.auth.provider, &manifest.server.url)
 }
 
-fn list(json: bool) -> Result<u8, CliError> {
+fn list(format: OutputFormat) -> Result<u8, CliError> {
     let plugins = installed_plugins(&directory()?).map_err(session_backend_error)?;
     let store = credentials()?;
     let mut rows = Vec::with_capacity(plugins.len());
@@ -154,7 +163,7 @@ fn list(json: bool) -> Result<u8, CliError> {
             "accounts": accounts,
         }));
     }
-    if json {
+    if format == OutputFormat::Json {
         println!("{}", serde_json::Value::Array(rows));
         return Ok(0);
     }
@@ -182,7 +191,7 @@ fn list(json: bool) -> Result<u8, CliError> {
     Ok(0)
 }
 
-fn show(name: &str, json: bool) -> Result<u8, CliError> {
+fn show(name: &str, format: OutputFormat) -> Result<u8, CliError> {
     let plugin = installed(name)?;
     let manifest = &plugin.manifest;
     let key = key_of(manifest);
@@ -196,7 +205,7 @@ fn show(name: &str, json: bool) -> Result<u8, CliError> {
             "permission": spec.permission.name(),
         }));
     }
-    if json {
+    if format == OutputFormat::Json {
         println!(
             "{}",
             serde_json::json!({
@@ -240,7 +249,15 @@ fn show(name: &str, json: bool) -> Result<u8, CliError> {
     Ok(0)
 }
 
-fn install(source: &str, no_connect: bool) -> Result<u8, CliError> {
+/// What `ansi plugins install` does once the files are in place.
+enum AfterInstall {
+    /// Open the browser to connect an account.
+    Connect,
+    /// Leave connecting for later.
+    Stop,
+}
+
+fn install(source: &str, then: AfterInstall) -> Result<u8, CliError> {
     let root = directory()?;
     let source_path = Path::new(source);
     let (name, manifest_text, skill) = if source_path.join(MANIFEST_FILE).is_file() {
@@ -293,8 +310,9 @@ fn install(source: &str, no_connect: bool) -> Result<u8, CliError> {
     }
     let plugin = read_plugin(&target).map_err(session_backend_error)?;
     println!("installed {} in {}", plugin.manifest.name, target.display());
-    if no_connect {
-        return Ok(0);
+    match then {
+        AfterInstall::Stop => return Ok(0),
+        AfterInstall::Connect => {}
     }
     let key = key_of(&plugin.manifest);
     let accounts = credentials()?
@@ -501,13 +519,13 @@ fn disconnect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
     Ok(0)
 }
 
-fn accounts(name: &str, json: bool) -> Result<u8, CliError> {
+fn accounts(name: &str, format: OutputFormat) -> Result<u8, CliError> {
     let plugin = installed(name)?;
     let key = key_of(&plugin.manifest);
     let accounts = credentials()?
         .accounts(&key)
         .map_err(session_backend_error)?;
-    if json {
+    if format == OutputFormat::Json {
         println!("{}", serde_json::json!(accounts));
         return Ok(0);
     }

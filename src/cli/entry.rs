@@ -10,12 +10,13 @@ use clap_complete::Shell;
 use super::args::{Cli, CliSessionArgs, Command, SharedArgs};
 use super::inspect::{run_agents, run_events, run_queue, run_sessions};
 use super::jobs::{JobCommand, delegates, run_delegation, run_job_admin, run_job_attachment};
+use super::output::EventFormat;
 use super::plugins::run_plugins;
 use super::serve::{run_restart, run_serve, run_status, run_stop};
 use super::session::run_session;
 use super::shell::{run_history, run_init, run_shell_control, shell_turn_lock};
 use super::shim::run_plugin_shim;
-use super::{CliError, io_error, usage_error};
+use super::{CliError, OutputFormat, io_error, usage_error};
 use crate::ui::terminal::stderr_is_terminal;
 
 /// Runs the `ansi` command line and returns the process exit code.
@@ -158,13 +159,23 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
     match command {
         Command::Init(args) => run_init(args, shared),
         Command::History(args) => run_history(args, shared),
-        Command::Jobs(args) => run_job_admin(shared, JobCommand::List, args.json),
-        Command::Show(args) => run_job_admin(shared, JobCommand::Show { id: args.id }, args.json),
-        Command::Cancel(args) => {
-            run_job_admin(shared, JobCommand::Cancel { id: args.id }, args.json)
-        }
+        Command::Jobs(args) => run_job_admin(
+            shared,
+            JobCommand::List,
+            OutputFormat::from_json_flag(args.json),
+        ),
+        Command::Show(args) => run_job_admin(
+            shared,
+            JobCommand::Show { id: args.id },
+            OutputFormat::from_json_flag(args.json),
+        ),
+        Command::Cancel(args) => run_job_admin(
+            shared,
+            JobCommand::Cancel { id: args.id },
+            OutputFormat::from_json_flag(args.json),
+        ),
         Command::Attach(args) | Command::Wait(args) => {
-            run_job_attachment(shared, &args.id, args.json)
+            run_job_attachment(shared, &args.id, EventFormat::from_json_flag(args.json))
         }
         Command::Send(args) => run_job_admin(
             shared,
@@ -172,7 +183,7 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
                 id: args.id,
                 text: args.text,
             },
-            false,
+            OutputFormat::Text,
         ),
         Command::Answer(args) => run_job_admin(
             shared,
@@ -180,14 +191,14 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
                 id: args.id,
                 text: args.text,
             },
-            false,
+            OutputFormat::Text,
         ),
         Command::Ask(args) => run_job_admin(
             shared,
             JobCommand::Ask {
                 text: args.question,
             },
-            false,
+            OutputFormat::Text,
         ),
         Command::Completions(args) => {
             reject_shared_options(&shared, "completions")?;
@@ -201,7 +212,7 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
             Ok(0)
         }
         Command::Serve(args) => run_serve(args, shared),
-        Command::Status(args) => run_status(shared, args.json),
+        Command::Status(args) => run_status(shared, OutputFormat::from_json_flag(args.json)),
         Command::Stop => run_stop(shared),
         Command::Restart => run_restart(shared),
         Command::Sessions(args) => run_sessions(args, shared),
@@ -209,9 +220,9 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
             reject_shared_options(&shared, "plugins")?;
             run_plugins(args)
         }
-        Command::Agents(args) => run_agents(shared, args.json),
+        Command::Agents(args) => run_agents(shared, OutputFormat::from_json_flag(args.json)),
         Command::Events(args) => run_events(args, shared),
-        Command::Queue(args) => run_queue(shared, args.json),
+        Command::Queue(args) => run_queue(shared, OutputFormat::from_json_flag(args.json)),
     }
 }
 

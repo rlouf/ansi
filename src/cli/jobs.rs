@@ -15,12 +15,12 @@ use super::job_client::{
     Admission, JobAction, JobClient, LEASE_VARIABLE, QuestionClaim, job_id, job_workspace,
     open_question,
 };
-use super::output::CliOutput;
+use super::output::{CliOutput, EventFormat};
 use super::session::{
     CancellationSignal, EXIT_BLOCKED, Signals, exit_code, interruption_exit_code, open_host,
     resolve_launch,
 };
-use super::{CliError, session_backend_error, usage_error};
+use super::{CliError, OutputFormat, session_backend_error, usage_error};
 use crate::host::{
     Backend, InteractiveAgent, InteractiveConfig, InteractiveHost, Projection, shell_binding_event,
 };
@@ -103,15 +103,14 @@ pub(super) fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result
         Arc::clone(&received),
         Signals::InterruptAndTerminate,
     )?;
-    let launch = resolve_launch(args, shared, &cancelled)?;
-    let prompt = launch
+    let (launch, turn) = resolve_launch(args, shared, &cancelled)?;
+    let prompt = turn
         .prompt
-        .clone()
         .ok_or_else(|| usage_error("a job requires a quoted objective"))?;
     let input = launch.input.clone();
     let database = std::path::absolute(&launch.database)?;
     let workspace = std::fs::canonicalize(&launch.workspace)?;
-    let jsonl = launch.jsonl;
+    let format = turn.format;
     let client = JobClient::ensure(&workspace, &database)?;
     let parent = match parent {
         Some(parent) => parent,
@@ -141,7 +140,7 @@ pub(super) fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result
         .ok_or_else(|| usage_error("the runtime returned no job ID"))?
         .to_owned();
     client.while_waiting_on(&id, || {
-        follow_job_client(&database, &client, &job, jsonl, &cancelled, &received)
+        follow_job_client(&database, &client, &job, format, &cancelled, &received)
     })
 }
 
@@ -277,7 +276,7 @@ fn run_ask(client: &JobClient, text: &str) -> Result<u8, CliError> {
 pub(super) fn run_job_admin(
     shared: SharedArgs,
     command: JobCommand,
-    json: bool,
+    format: OutputFormat,
 ) -> Result<u8, CliError> {
     let database = shared.database()?;
     let workspace = shared.workspace()?;
@@ -302,7 +301,7 @@ pub(super) fn run_job_admin(
         | JobCommand::Answer { .. }
         | JobCommand::Ask { .. } => false,
     };
-    if listing && !json {
+    if listing && format == OutputFormat::Text {
         print_job_listing(&value);
         return Ok(0);
     }
@@ -332,7 +331,11 @@ fn print_job_listing(value: &Value) {
     }
 }
 
-pub(super) fn run_job_attachment(shared: SharedArgs, id: &str, json: bool) -> Result<u8, CliError> {
+pub(super) fn run_job_attachment(
+    shared: SharedArgs,
+    id: &str,
+    format: EventFormat,
+) -> Result<u8, CliError> {
     let database = shared.database()?;
     let workspace = shared.workspace()?;
     let client = JobClient::ensure(&workspace, &database)?;
@@ -348,7 +351,7 @@ pub(super) fn run_job_attachment(shared: SharedArgs, id: &str, json: bool) -> Re
         Signals::InterruptAndTerminate,
     )?;
     client.while_waiting_on(&id, || {
-        follow_job_client(&database, &client, &job, json, &cancelled, &received)
+        follow_job_client(&database, &client, &job, format, &cancelled, &received)
     })
 }
 
@@ -356,7 +359,7 @@ fn follow_job_client(
     database: &Path,
     client: &JobClient,
     job: &Value,
-    json: bool,
+    format: EventFormat,
     cancelled: &AtomicBool,
     received: &Arc<AtomicUsize>,
 ) -> Result<u8, CliError> {
@@ -381,7 +384,7 @@ fn follow_job_client(
         Arc::clone(received),
         Signals::InterruptAndTerminate,
     )?;
-    let mut output = CliOutput::job(1, json);
+    let mut output = CliOutput::job(1, format);
     let mut completion = TurnOutcome::Failed;
     let mut rendering = Ok(());
     let result = host.follow_job(

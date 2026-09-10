@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use super::args::{CliSessionArgs, PersistenceArgs, SharedArgs};
 use super::job_client::{JobAction, JobClient};
 use super::jobs::configure_questions;
-use super::output::{CliOutput, submit_interpreter_request};
+use super::output::{CliOutput, EventFormat, submit_interpreter_request};
 use super::{CliError, io_error, session_backend_error, usage_error};
 use crate::host::{InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext};
 use crate::interpreter::{InterpreterRequest, SessionHost, StepBudget, TurnOutcome};
@@ -41,7 +41,6 @@ impl PersistenceArgs {
 
 /// Everything resolved from the command line before the host exists.
 pub(super) struct SessionLaunch {
-    pub(super) prompt: Option<String>,
     pub(super) input: Option<String>,
     pub(super) invocation: Option<InvocationContext>,
     pub(super) workspace: PathBuf,
@@ -52,8 +51,22 @@ pub(super) struct SessionLaunch {
     pub(super) session: SessionRequest,
     pub(super) name: Option<String>,
     pub(super) step_budget: StepBudget,
-    pub(super) jsonl: bool,
     pub(super) runtime: RuntimeChoice,
+}
+
+/// What the run will do once the host is open.
+pub(super) struct TurnRequest {
+    pub(super) prompt: Option<String>,
+    pub(super) format: EventFormat,
+}
+
+/// Who invoked this run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Caller {
+    /// A person at a plain terminal, or a script.
+    Terminal,
+    /// The integrated zsh, which binds the session and may send SIGTERM.
+    IntegratedShell,
 }
 
 /// Where the session's turns run.
@@ -68,19 +81,22 @@ pub(super) enum RuntimeChoice {
 
 /// Runs one prompt in the foreground on the requested session.
 pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError> {
-    let shell_bound = args.shell_session.is_some();
+    let caller = if args.shell_session.is_some() {
+        Caller::IntegratedShell
+    } else {
+        Caller::Terminal
+    };
     let shell_history_notice = args.shell_history_notice.clone();
     let shell_stage = args.shell_stage.clone();
     let cancelled = Arc::new(AtomicBool::new(false));
     let received = Arc::new(AtomicUsize::new(0));
-    let signals = if shell_bound {
-        Signals::InterruptAndTerminate
-    } else {
-        Signals::Interrupt
+    let signals = match caller {
+        Caller::IntegratedShell => Signals::InterruptAndTerminate,
+        Caller::Terminal => Signals::Interrupt,
     };
     let input_signal =
         CancellationSignal::register(Arc::clone(&cancelled), Arc::clone(&received), signals)?;
-    let launch = match resolve_launch(args, shared, &cancelled) {
+    let (launch, turn) = match resolve_launch(args, shared, &cancelled) {
         Ok(launch) => launch,
         Err(_error) if cancelled.load(Ordering::SeqCst) => {
             return Ok(interruption_exit_code(&received));
@@ -90,8 +106,8 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
     if cancelled.load(Ordering::SeqCst) {
         return Ok(interruption_exit_code(&received));
     }
-    let jsonl = launch.jsonl;
-    let Some(prompt) = launch.prompt.clone() else {
+    let format = turn.format;
+    let Some(prompt) = turn.prompt else {
         return Err(usage_error(
             "provide a quoted prompt: ansi 'prompt'; or load the shell integration with eval \"$(ansi init zsh)\"",
         ));
@@ -111,7 +127,9 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
         )?;
         return Ok(0);
     }
-    if shell_bound && let Some(socket) = served_socket(&database)? {
+    if caller == Caller::IntegratedShell
+        && let Some(socket) = served_socket(&database)?
+    {
         configure_questions(&mut backend, &socket)?;
         if let Some(notice) = &shell_history_notice {
             JobClient::connect(&socket)?.call(JobAction::HistoryNotice {
@@ -134,15 +152,14 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
         DetailHint::Omitted
     };
     let next_turn = backend.next_turn();
-    let mut output = if shell_bound {
-        CliOutput::shell(next_turn, jsonl)
-    } else {
-        CliOutput::new(next_turn, jsonl, hint)
+    let mut output = match caller {
+        Caller::IntegratedShell => CliOutput::shell(next_turn, format),
+        Caller::Terminal => CliOutput::new(next_turn, format, hint),
     };
     if let Some(notice) = shell_history_notice {
         std::fs::File::create(notice)?;
     }
-    let exit_code = run_one_shot(&mut backend, &header, &mut output, prompt, shell_bound)?;
+    let exit_code = run_one_shot(&mut backend, &header, &mut output, prompt, caller)?;
     output.finish()?;
     if received.load(Ordering::SeqCst) != 0 {
         return Ok(interruption_exit_code(&received));
@@ -154,7 +171,7 @@ pub(super) fn resolve_launch(
     args: CliSessionArgs,
     shared: SharedArgs,
     cancelled: &AtomicBool,
-) -> Result<SessionLaunch, CliError> {
+) -> Result<(SessionLaunch, TurnRequest), CliError> {
     if env::var_os("ANSI_AGENT_EXECUTION").is_some() && env::var_os("ANSI_EXECUTOR_LEASE").is_none()
     {
         return Err(usage_error(
@@ -285,8 +302,7 @@ pub(super) fn resolve_launch(
         Some(limit) => StepBudget::Limited(limit),
         None => StepBudget::Unlimited,
     };
-    Ok(SessionLaunch {
-        prompt,
+    let launch = SessionLaunch {
         input,
         invocation,
         workspace: shell_workspace
@@ -299,15 +315,18 @@ pub(super) fn resolve_launch(
         session,
         name,
         step_budget,
-        jsonl,
         runtime,
-    })
+    };
+    let turn = TurnRequest {
+        prompt,
+        format: EventFormat::from_json_flag(jsonl),
+    };
+    Ok((launch, turn))
 }
 
 /// Opens the host on the requested session and returns the prompt header.
 pub(super) fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, TurnHeader), CliError> {
     let SessionLaunch {
-        prompt: _prompt,
         input,
         invocation,
         workspace,
@@ -318,7 +337,6 @@ pub(super) fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, TurnH
         session,
         name,
         step_budget,
-        jsonl: _jsonl,
         runtime,
     } = launch;
     let resume = match &session {
@@ -405,7 +423,7 @@ fn run_one_shot(
     header: &TurnHeader,
     output: &mut CliOutput,
     prompt: String,
-    shell_bound: bool,
+    caller: Caller,
 ) -> Result<u8, CliError> {
     let turn = backend.next_turn();
     if output.is_human() {
@@ -418,7 +436,7 @@ fn run_one_shot(
         turn,
         output,
     )?;
-    let exit_code = if shell_bound && action.action.is_err() {
+    let exit_code = if caller == Caller::IntegratedShell && action.action.is_err() {
         1
     } else {
         exit_code(action.completion)

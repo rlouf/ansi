@@ -21,7 +21,7 @@ use crate::ui::render_inspection;
 use crate::ui::terminal::{SessionChoice, SessionRow, prompt_for_session, session_line};
 
 use super::args::SharedArgs;
-use super::{CliError, io_error, session_backend_error, usage_error};
+use super::{CliError, OutputFormat, io_error, session_backend_error, usage_error};
 
 /// `ansi sessions`: list the workspace's sessions or replay one.
 #[derive(Debug, Args)]
@@ -194,12 +194,12 @@ pub(super) fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8,
     }
 }
 
-pub(super) fn run_agents(shared: SharedArgs, json: bool) -> Result<u8, CliError> {
+pub(super) fn run_agents(shared: SharedArgs, format: OutputFormat) -> Result<u8, CliError> {
     let workspace = shared.workspace()?;
     let project = Project::open(&workspace).map_err(session_backend_error)?;
     let revision = project.revision().map_err(session_backend_error)?;
     let status = revision.status();
-    if json {
+    if format == OutputFormat::Json {
         println!("{}", serde_json::to_string(&status).map_err(io_error)?);
         return Ok(0);
     }
@@ -239,13 +239,13 @@ pub(super) fn run_events(args: EventsArgs, shared: SharedArgs) -> Result<u8, Cli
     Ok(0)
 }
 
-pub(super) fn run_queue(shared: SharedArgs, json: bool) -> Result<u8, CliError> {
+pub(super) fn run_queue(shared: SharedArgs, format: OutputFormat) -> Result<u8, CliError> {
     let database = shared.database()?;
     let dispatch = open_dispatch(&database)?;
     let projection = Projection::new(&dispatch);
     let mut items = dispatch.list_queue_items().map_err(session_backend_error)?;
     items.sort_by_key(QueueItem::input_cursor);
-    if json {
+    if format == OutputFormat::Json {
         let mut values = Vec::new();
         for item in &items {
             values.push(queue_item_value(item, &projection)?);

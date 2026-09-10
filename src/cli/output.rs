@@ -14,10 +14,31 @@ use crate::interpreter::{
     InterpreterError, InterpreterEvent, InterpreterOutcome, InterpreterRequest,
     RUNTIME_EVENT_SCHEMA, SessionHost, TurnOutcome, runtime_event_value,
 };
-use crate::ui::terminal::{JobOutput, PipeOutput, ShellOutput, require_open_output};
+use crate::ui::terminal::{
+    AnswerPlacement, JobOutput, PipeOutput, ShellOutput, require_open_output,
+};
 use crate::ui::{DetailHint, HumanTurnPresenter, OutputStyle, PresentationMode};
 
 use super::CliError;
+
+/// How a run's events reach the caller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum EventFormat {
+    /// Rendered for a person or narrated for a pipe.
+    Rendered,
+    /// Versioned newline-delimited JSON.
+    JsonLines,
+}
+
+impl EventFormat {
+    pub(super) const fn from_json_flag(json: bool) -> Self {
+        if json {
+            Self::JsonLines
+        } else {
+            Self::Rendered
+        }
+    }
+}
 
 pub(super) enum CliOutput {
     Human(HumanTurnPresenter<io::Stdout>),
@@ -28,9 +49,10 @@ pub(super) enum CliOutput {
 }
 
 impl CliOutput {
-    pub(super) fn new(turn: u64, json: bool, hint: DetailHint) -> Self {
-        if json {
-            return Self::Json;
+    pub(super) fn new(turn: u64, format: EventFormat, hint: DetailHint) -> Self {
+        match format {
+            EventFormat::JsonLines => return Self::Json,
+            EventFormat::Rendered => {}
         }
         let stdout = io::stdout();
         if stdout.is_terminal() {
@@ -44,36 +66,29 @@ impl CliOutput {
         Self::Pipe(PipeOutput::new(turn, OutputStyle::Plain))
     }
 
-    pub(super) fn shell(turn: u64, json: bool) -> Self {
-        if json {
-            return Self::Json;
+    pub(super) fn shell(turn: u64, format: EventFormat) -> Self {
+        match format {
+            EventFormat::JsonLines => return Self::Json,
+            EventFormat::Rendered => {}
         }
         let stdout = io::stdout();
         let stderr = io::stderr();
-        let stdout_terminal = stdout.is_terminal();
-        let stderr_terminal = stderr.is_terminal();
+        let answer = AnswerPlacement::for_streams(stdout.is_terminal(), stderr.is_terminal());
         let style = OutputStyle::detect(&stderr);
         Self::Shell(
-            ShellOutput::new(
-                stderr,
-                stdout,
-                turn,
-                style,
-                stdout_terminal,
-                stderr_terminal,
-            )
-            .with_terminal(&io::stderr(), Arc::default()),
+            ShellOutput::new(stderr, stdout, turn, style, answer)
+                .with_terminal(&io::stderr(), Arc::default()),
         )
     }
 
-    pub(super) fn job(turn: u64, json: bool) -> Self {
-        if json {
-            return Self::Json;
+    pub(super) fn job(turn: u64, format: EventFormat) -> Self {
+        match format {
+            EventFormat::JsonLines => return Self::Json,
+            EventFormat::Rendered => {}
         }
         let stdout = io::stdout();
         let stderr = io::stderr();
-        let stdout_terminal = stdout.is_terminal();
-        let stderr_terminal = stderr.is_terminal();
+        let answer = AnswerPlacement::for_streams(stdout.is_terminal(), stderr.is_terminal());
         let style = OutputStyle::detect(&stderr);
         let invalidated = Arc::default();
         Self::Job(
@@ -82,8 +97,7 @@ impl CliOutput {
                 JobOutput::new(stdout, "ANSI_CAPTURE_STDOUT", Arc::clone(&invalidated)),
                 turn,
                 style,
-                stdout_terminal,
-                stderr_terminal,
+                answer,
             )
             .with_terminal(&io::stderr(), invalidated),
         )

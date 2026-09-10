@@ -15,7 +15,7 @@ pub(crate) use input::read_prompt_input;
 pub(crate) use oneshot::{TurnHeader, print_resume_guidance, print_turn_opening};
 pub(crate) use picker::{SessionChoice, SessionRow, prompt_for_session, session_line};
 pub(crate) use question::TerminalQuestion;
-pub(crate) use shell::{JobOutput, PipeOutput, ShellOutput};
+pub(crate) use shell::{AnswerPlacement, JobOutput, PipeOutput, ShellOutput};
 
 use std::io::{self, IsTerminal};
 use std::os::fd::AsFd;
