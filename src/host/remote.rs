@@ -34,10 +34,14 @@ pub struct RemoteError {
 }
 
 impl RemoteError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
         }
+    }
+
+    pub(crate) fn from_display(error: impl std::fmt::Display) -> Self {
+        Self::new(error.to_string())
     }
 }
 

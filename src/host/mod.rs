@@ -24,6 +24,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 pub mod backend;
 mod codex_auth;
+mod control;
 mod host_model;
 pub mod interactive;
 pub mod mcp;
@@ -38,6 +39,7 @@ mod timeline;
 
 pub use backend::{Backend, BackendError, ProgressSource, SubmittedTurn, TurnProgress};
 pub use codex_auth::{CodexAuthError, CredentialStore, codex_credentials};
+pub(crate) use control::ControlClient;
 pub use interactive::{
     INTERACTIVE_AGENT, InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext,
     ShellCommandRecord, append_session_event, instructions_with_skills, session_name_event,
