@@ -24,9 +24,8 @@ use super::{CliError, session_backend_error, usage_error};
 use crate::host::{
     Backend, Projection, ShellCommandRecord, shell_binding_event, shell_command_event,
 };
-use crate::ui::terminal::MAX_STDIN_BYTES;
+use crate::ui::terminal::{MAX_STDIN_BYTES, zsh};
 
-const ZSH_INTEGRATION: &str = include_str!("shell/integration.zsh");
 const JOB_EXECUTOR_SCRIPT: &str = include_str!("shell/executor.bash");
 
 /// How long tab completion waits for job candidates before giving up.
@@ -47,20 +46,7 @@ pub(super) fn run_init(args: InitArgs, shared: SharedArgs) -> Result<u8, CliErro
     let workspace = shared.workspace()?;
     let database = std::path::absolute(shared.database()?)?;
     let selected = args.session.unwrap_or_default();
-    let script = ZSH_INTEGRATION
-        .replace(
-            "@EXECUTABLE@",
-            &shell_words::quote(&executable.to_string_lossy()),
-        )
-        .replace(
-            "@DATABASE@",
-            &shell_words::quote(&database.to_string_lossy()),
-        )
-        .replace(
-            "@WORKSPACE@",
-            &shell_words::quote(&workspace.to_string_lossy()),
-        )
-        .replace("@SESSION@", &shell_words::quote(&selected));
+    let script = zsh::integration_script(&executable, &database, &workspace, &selected);
     let result = io::stdout()
         .write_all(script.as_bytes())
         .and_then(|()| io::stdout().write_all(&completion_script(Shell::Zsh)));
@@ -144,10 +130,7 @@ fn complete_jobs(database: &str) -> Result<u8, CliError> {
         let _sent = sender.send(super::inspect::job_candidates(&database));
     });
     if let Ok(Ok(candidates)) = receiver.recv_timeout(COMPLETION_TIMEOUT) {
-        let mut stdout = io::stdout().lock();
-        for (id, description) in candidates {
-            write!(stdout, "{id}\0{description}\0")?;
-        }
+        zsh::write_job_candidates(&mut io::stdout().lock(), &candidates)?;
     }
     Ok(0)
 }
@@ -209,8 +192,7 @@ fn rotate_session(arguments: &[&str]) -> Result<u8, CliError> {
     if !cli.session.persistence.new_session || cli.session.shell_session.is_none() {
         return Err(usage_error("session rotation requires an integrated shell"));
     }
-    let has_prompt = cli.session.prompt.is_some();
-    if !has_prompt
+    if cli.session.prompt.is_none()
         && (cli.session.max_steps.is_some()
             || cli.session.agent.is_some()
             || cli.session.model.is_some()
@@ -225,7 +207,7 @@ fn rotate_session(arguments: &[&str]) -> Result<u8, CliError> {
     let database = cli.shared.database()?;
     let workspace = cli.shared.workspace()?;
     bind_shell(&database, &workspace, "")?;
-    println!("ansi_new_prompt={}", u8::from(has_prompt));
+    println!("{}", zsh::new_session_reply(cli.session.prompt.as_deref()));
     Ok(0)
 }
 
@@ -277,11 +259,10 @@ fn bind_shell(database: &Path, workspace: &Path, selected: &str) -> Result<u8, C
             return Err(error);
         }
     }
+    let binding = uuid::Uuid::new_v4().simple().to_string();
     println!(
-        "typeset -g _ANSI_SESSION={} _ANSI_WORKSPACE={} _ANSI_BINDING={}",
-        shell_words::quote(&session),
-        shell_words::quote(&workspace.to_string_lossy()),
-        uuid::Uuid::new_v4().simple()
+        "{}",
+        zsh::binding_assignments(&session, &workspace, &binding)
     );
     Ok(0)
 }
@@ -334,13 +315,7 @@ fn lease_plugins(database: &str, session: &str, pid: &str) -> Result<u8, CliErro
     ) else {
         return Err(session_backend_error("lease file: missing fields"));
     };
-    println!(
-        "typeset -gx ANSI_PLUGIN_SOCKET={} ANSI_PLUGIN_TOKEN={}\ntypeset -g _ANSI_LEASE={} _ANSI_PLUGIN_BIN={}\npath=(\"$_ANSI_PLUGIN_BIN\" $path)",
-        shell_words::quote(socket),
-        shell_words::quote(token),
-        shell_words::quote(lease_id),
-        shell_words::quote(bin),
-    );
+    println!("{}", zsh::lease_assignments(socket, token, lease_id, bin));
     Ok(0)
 }
 
@@ -431,18 +406,15 @@ fn export_history(database: &Path, session: &str, after: &str) -> Result<u8, Cli
     let after = after
         .parse()
         .map_err(|error| usage_error(format!("invalid cursor: {error}")))?;
-    let mut output = io::stdout().lock();
-    for record in shell_records(database, session, after)? {
+    let records = shell_records(database, session, after)?;
+    let mut completed = Vec::new();
+    for record in &records {
         if record.actor != "agent" || !record.executed || record.completed_ms.is_none() {
             continue;
         }
-        write!(
-            output,
-            "{}\0{}\0{}\0",
-            record.cursor, record.id, record.command
-        )?;
+        completed.push((record.cursor, record.id.as_str(), record.command.as_str()));
     }
-    write!(output, "done\0\0\0")?;
+    zsh::write_history_export(&mut io::stdout().lock(), completed)?;
     Ok(0)
 }
 

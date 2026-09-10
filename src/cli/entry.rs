@@ -17,7 +17,7 @@ use super::session::run_session;
 use super::shell::{run_history, run_init, run_shell_control, shell_turn_lock};
 use super::shim::run_plugin_shim;
 use super::{CliError, OutputFormat, io_error, usage_error};
-use crate::ui::terminal::stderr_is_terminal;
+use crate::ui::terminal::{stderr_is_terminal, zsh};
 
 /// Runs the `ansi` command line and returns the process exit code.
 ///
@@ -271,23 +271,9 @@ pub(super) fn completion_script(shell: Shell) -> Vec<u8> {
         return completion;
     }
     let completion = String::from_utf8(completion).expect("clap emits UTF-8 completion scripts");
-    let completion = completion
-        .replace(":job_id -- Job ID or unique prefix:_default", ":job_id -- Job ID or unique prefix:_ansi_job_ids")
-        .replace("'::prompt -- Prompt to run; omit for interactive mode:_default' \\\n", "")
-        .replacen("$line[2]", "$line[1]", 3)
-        .replacen("    case $state in", "    local ansi_completion_database=${_ANSI_DATABASE-}\n    if [[ -n ${opt_args[--session-store]-} ]]; then\n        ansi_completion_database=${(Q)opt_args[--session-store]}\n    fi\n    case $state in", 1)
-        .replace("else\n    compdef _ansi ansi\nfi", "elif (( $+functions[compdef] )); then\n    compdef _ansi ansi\nfi");
     let executable = env::current_exe().expect("the CLI executable was resolved at startup");
-    let helper = ZSH_JOB_COMPLETION.replace(
-        "@EXECUTABLE@",
-        &shell_words::quote(&executable.to_string_lossy()),
-    );
-    completion
-        .replacen("#compdef ansi\n", &format!("#compdef ansi\n\n{helper}"), 1)
-        .into_bytes()
+    zsh::completion_script(&completion, &executable).into_bytes()
 }
-
-const ZSH_JOB_COMPLETION: &str = include_str!("shell/completion.zsh");
 
 fn render_completion_guidance(shell: Shell) {
     if !stderr_is_terminal() {

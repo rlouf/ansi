@@ -10,6 +10,7 @@ mod oneshot;
 mod picker;
 mod question;
 mod shell;
+pub(crate) mod zsh;
 
 pub(crate) use input::{MAX_STDIN_BYTES, read_prompt_input};
 pub(crate) use oneshot::{TurnHeader, print_resume_guidance, print_turn_opening};
