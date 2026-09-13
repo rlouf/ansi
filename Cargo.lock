@@ -44,6 +44,7 @@ dependencies = [
  "ansi-ipc",
  "ansi-journal",
  "ansi-manifest",
+ "ansi-ninep",
  "ansi-plugin",
  "ansi-substrate",
  "async-trait",
@@ -145,6 +146,16 @@ dependencies = [
  "serde_json",
  "tempfile",
  "yaml_serde",
+]
+
+[[package]]
+name = "ansi-ninep"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "rs9p",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -365,6 +376,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e"
 
 [[package]]
+name = "byteorder"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+
+[[package]]
 name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -413,7 +430,7 @@ checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
  "js-sys",
- "num-traits",
+ "num-traits 0.2.19",
  "serde",
  "wasm-bindgen",
  "windows-link",
@@ -714,6 +731,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e079f19b08ca6239f47f8ba8509c11cf3ea30095831f7fed61441475edd8c449"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "enum_primitive"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be4551092f4d519593039259a9ed8daedf0da12e5109c5280338073eaeb81180"
+dependencies = [
+ "num-traits 0.1.43",
 ]
 
 [[package]]
@@ -1342,7 +1368,7 @@ dependencies = [
  "idna",
  "itoa",
  "num-cmp",
- "num-traits",
+ "num-traits 0.2.19",
  "once_cell",
  "percent-encoding",
  "referencing",
@@ -1551,7 +1577,7 @@ dependencies = [
  "num-integer",
  "num-iter",
  "num-rational",
- "num-traits",
+ "num-traits 0.2.19",
 ]
 
 [[package]]
@@ -1561,7 +1587,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
 dependencies = [
  "num-integer",
- "num-traits",
+ "num-traits 0.2.19",
 ]
 
 [[package]]
@@ -1576,7 +1602,7 @@ version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495"
 dependencies = [
- "num-traits",
+ "num-traits 0.2.19",
 ]
 
 [[package]]
@@ -1591,7 +1617,7 @@ version = "0.1.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
 dependencies = [
- "num-traits",
+ "num-traits 0.2.19",
 ]
 
 [[package]]
@@ -1601,7 +1627,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c92800bd69a1eac91786bcfe9da64a897eb72911b8dc3095decbd07429e8048b"
 dependencies = [
  "num-integer",
- "num-traits",
+ "num-traits 0.2.19",
 ]
 
 [[package]]
@@ -1612,7 +1638,16 @@ checksum = "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824"
 dependencies = [
  "num-bigint",
  "num-integer",
- "num-traits",
+ "num-traits 0.2.19",
+]
+
+[[package]]
+name = "num-traits"
+version = "0.1.43"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92e5113e9fd4cc14ded8e499429f396a20f98c772a47cc8622a736e1ec843c31"
+dependencies = [
+ "num-traits 0.2.19",
 ]
 
 [[package]]
@@ -1768,7 +1803,7 @@ dependencies = [
  "bit-set",
  "bit-vec",
  "bitflags",
- "num-traits",
+ "num-traits 0.2.19",
  "rand 0.9.5",
  "rand_chacha 0.9.0",
  "rand_xorshift",
@@ -2151,6 +2186,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "rs9p"
+version = "0.13.0"
+source = "git+ssh://git@github.com/dottxt-ai/rs9p.git?rev=41798ff37df637f42fbf429677c0a9cc526df584#41798ff37df637f42fbf429677c0a9cc526df584"
+dependencies = [
+ "async-trait",
+ "bitflags",
+ "byteorder",
+ "bytes",
+ "enum_primitive",
+ "futures",
+ "nix 0.30.1",
+ "num-traits 0.2.19",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "rusqlite"
 version = "0.40.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2290,7 +2344,7 @@ dependencies = [
  "bitflags",
  "itertools",
  "num-bigint",
- "num-traits",
+ "num-traits 0.2.19",
  "rustpython-literal",
 ]
 
@@ -2303,7 +2357,7 @@ dependencies = [
  "hexf-parse",
  "is-macro",
  "lexical-parse-float",
- "num-traits",
+ "num-traits 0.2.19",
  "unic-ucd-category",
 ]
 
@@ -2803,6 +2857,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "libc",
  "pin-project-lite",
  "tokio",
 ]

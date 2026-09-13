@@ -5280,3 +5280,88 @@ fn staged_command_with_history_metacharacters_runs_literally() {
     );
     shell.type_line("exit");
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+fn shell_backend_routes_model_commands_through_the_controller() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = FakeServer::new(vec![
+        tool_call_stream(
+            "vm-first",
+            "bash",
+            json!({"command":"printf host-would-run"}),
+        ),
+        tool_call_stream("vm-second", "bash", json!({"command":"true"})),
+        assistant_stream("VM result received."),
+    ]);
+    let workspace = Workspace::new(&server);
+    let project = workspace.path().join("demo");
+    fs::create_dir(&project).unwrap();
+    fs::copy(
+        workspace.path().join("ansi.toml"),
+        project.join("ansi.toml"),
+    )
+    .unwrap();
+    let controller = workspace.home.path().join("controller");
+    fs::write(
+        &controller,
+        r#"#!/usr/bin/env python3
+import json,sys,pathlib
+log=pathlib.Path(__file__).with_suffix('.jsonl')
+for line in sys.stdin:
+ r=json.loads(line)
+ with log.open('a') as f: f.write(json.dumps(r)+'\n')
+ kind=r['type']
+ if kind=='hello': out={'type':'ready','version':1}
+ elif kind=='shutdown':
+  print(json.dumps({'type':'shutdown_complete'}),flush=True)
+  break
+ elif kind=='open': out={'type':'opened','id':r['id'],'session':r['session']}
+ elif kind=='exec':
+  out={'type':'result','id':r['id'],'session':r['session'],'exit_code':0}
+  if r['command']!='true': out['output']='guest-response' if r['command']!='cd /workspace' else ''
+ else: raise RuntimeError('unexpected frame')
+ print(json.dumps(out),flush=True)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&controller, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = workspace
+        .command()
+        .env("ANSI_SHELL_CONTROLLER", &controller)
+        .env("ANSI_SHELL_WORKSPACE_ROOT", workspace.path())
+        .arg("-C")
+        .arg(&project)
+        .args(["--ephemeral", "Run the two commands."])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let requests = server.finish(3);
+    assert!(requests[0].to_string().contains("/workspace"));
+    assert!(
+        !requests[0]
+            .to_string()
+            .contains("Each Bash call runs in a separate shell")
+    );
+    assert!(requests[1].to_string().contains("guest-response"));
+    let log = fs::read_to_string(controller.with_extension("jsonl")).unwrap();
+    let mut opened = 0;
+    let mut executed = Vec::new();
+    let mut shutdown = false;
+    for line in log.lines() {
+        let frame: Value = serde_json::from_str(line).unwrap();
+        if frame["type"] == "open" {
+            opened += 1;
+        }
+        if frame["type"] == "exec" {
+            executed.push(frame["command"].as_str().unwrap().to_owned());
+        }
+        if frame["type"] == "shutdown" {
+            shutdown = true;
+        }
+    }
+    assert_eq!(opened, 1);
+    assert_eq!(executed, ["cd /workspace", "printf host-would-run", "true"]);
+    assert!(shutdown);
+}

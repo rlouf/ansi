@@ -35,6 +35,7 @@ pub mod remote;
 pub mod runtime;
 pub mod runtime_services;
 pub mod server;
+mod shell_backend;
 mod timeline;
 
 pub use backend::{Backend, BackendError, ProgressSource, SubmittedTurn, TurnProgress};
