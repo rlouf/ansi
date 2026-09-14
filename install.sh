@@ -140,7 +140,7 @@ else
     fi
     [ "${actual%% *}" = "$expected" ] || fail 'Release checksum mismatch; installation aborted.'
     tar -xzf "$temporary_directory/$archive" -C "$temporary_directory" ansi || fail 'Cannot extract the release binary.'
-    for companion in minimal-nfs-workspace ansi-shell-guest; do
+    for companion in ansi-shell ansi-shell-guest; do
         if tar -tzf "$temporary_directory/$archive" | grep -Fx "$companion" >/dev/null; then
             tar -xzf "$temporary_directory/$archive" -C "$temporary_directory" "$companion" || fail "Cannot extract $companion."
             [ -f "$temporary_directory/$companion" ] && [ ! -L "$temporary_directory/$companion" ] || fail "Invalid $companion in release."
@@ -162,7 +162,7 @@ if [ "$mode" = release ]; then
     chmod 755 "$binary_temporary"
     mv -f "$binary_temporary" "$installed_binary" || fail 'Cannot install the binary.'
     binary_temporary=
-    for companion in minimal-nfs-workspace ansi-shell-guest; do
+    for companion in ansi-shell ansi-shell-guest; do
         if [ -f "$temporary_directory/$companion" ]; then
             binary_temporary=$(mktemp "$install_root/bin/.ansi-install.XXXXXX") || fail 'Cannot prepare companion installation.'
             cp "$temporary_directory/$companion" "$binary_temporary"

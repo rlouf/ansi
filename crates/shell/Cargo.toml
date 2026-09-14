@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [[bin]]
-name = "minimal-nfs-workspace"
+name = "ansi-shell"
 path = "src/main.rs"
 
 [dependencies]

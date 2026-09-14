@@ -537,7 +537,7 @@ mod tests {
             let parent = std::env::temp_dir().canonicalize().unwrap();
             let process = std::process::id();
             for suffix in 0..u16::MAX {
-                let root = parent.join(format!("minimal-nfs-shell-test-{process}-{suffix}"));
+                let root = parent.join(format!("ansi-shell-shell-test-{process}-{suffix}"));
                 match fs::create_dir(&root) {
                     Ok(()) => {
                         let mount = root.join("mount");

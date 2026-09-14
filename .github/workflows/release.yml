@@ -53,8 +53,8 @@ jobs:
           rustup +stable target add aarch64-unknown-linux-musl
           cargo +stable build --release --locked -p ansi-shell --target aarch64-apple-darwin
           cargo +stable zigbuild --release --locked -p ansi-shell --target aarch64-unknown-linux-musl
-          cp target/aarch64-unknown-linux-musl/release/minimal-nfs-workspace target/aarch64-apple-darwin/release/ansi-shell-guest
-          codesign --sign - --force target/aarch64-apple-darwin/release/minimal-nfs-workspace
+          cp target/aarch64-unknown-linux-musl/release/ansi-shell target/aarch64-apple-darwin/release/ansi-shell-guest
+          codesign --sign - --force target/aarch64-apple-darwin/release/ansi-shell
       - name: Sign ad hoc
         if: runner.os == 'macOS'
         run: codesign --sign - --force target/${{ matrix.target }}/release/ansi
@@ -67,7 +67,7 @@ jobs:
           mkdir -p dist
           files=(ansi)
           if [[ '${{ matrix.target }}' == aarch64-apple-darwin ]]; then
-            files+=(minimal-nfs-workspace ansi-shell-guest)
+            files+=(ansi-shell ansi-shell-guest)
           fi
           tar -C "target/${{ matrix.target }}/release" -czf "dist/${name}.tar.gz" "${files[@]}"
           (cd dist && shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256")

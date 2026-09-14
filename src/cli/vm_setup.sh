@@ -17,13 +17,13 @@ install_formula() {
 if [ -z "${ANSI_SHELL_CONTROLLER:-}" ] && [ ! -x /opt/homebrew/bin/vfkit ]; then
     install_formula vfkit
 fi
-controller=${ANSI_SHELL_CONTROLLER:-$binary_directory/minimal-nfs-workspace}
+controller=${ANSI_SHELL_CONTROLLER:-$binary_directory/ansi-shell}
 executor=${MINIMAL_VM_EXECUTOR:-$binary_directory/ansi-shell-guest}
 if [ -f "$source_directory/crates/shell/Cargo.toml" ]; then
     if [ -z "${ANSI_SHELL_CONTROLLER:-}" ]; then
         progress 'checking VM controller build'
         cargo build --manifest-path "$source_directory/Cargo.toml" --target-dir "$source_directory/target" -p ansi-shell >&2
-        controller=$source_directory/target/debug/minimal-nfs-workspace
+        controller=$source_directory/target/debug/ansi-shell
     fi
     if [ -z "${MINIMAL_VM_EXECUTOR:-}" ]; then
         command -v zig >/dev/null || install_formula zig
@@ -34,7 +34,7 @@ if [ -f "$source_directory/crates/shell/Cargo.toml" ]; then
         rustup target add aarch64-unknown-linux-musl >&2
         progress 'checking Linux executor build'
         cargo zigbuild --manifest-path "$source_directory/Cargo.toml" --target-dir "$source_directory/target" -p ansi-shell --release --target aarch64-unknown-linux-musl >&2
-        executor=$source_directory/target/aarch64-unknown-linux-musl/release/minimal-nfs-workspace
+        executor=$source_directory/target/aarch64-unknown-linux-musl/release/ansi-shell
     fi
 fi
 [ -x "$controller" ] || fail "VM controller missing beside ANSI; reinstall an ANSI build that includes VM support"

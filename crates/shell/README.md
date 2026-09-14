@@ -35,11 +35,11 @@ receives no network device or inherited host environment.
 
 This crate was imported from `macstudio:~/projects/shell`, including its
 uncommitted working-tree changes, on 2026-09-13. Source HEAD was
-`88fd4f3` (`Add ANSI actor filesystem views`). Historical design notes are
-retained alongside this README. The original checkout is unchanged.
+`88fd4f3` (`Add ANSI actor filesystem views`). Design notes are retained
+alongside this README. The original checkout is unchanged.
 
-The Cargo package is `ansi-shell`; the executable remains
-`minimal-nfs-workspace` to preserve the existing image and launch contract.
+The Cargo package and its executable are both `ansi-shell`. The same binary
+is the macOS controller and, built for Linux, the guest executor.
 From the ANSI repository root:
 
 ```sh
@@ -81,7 +81,7 @@ Download the latest Debian 13 generic ARM64 archive and its published
 SHA-512 list from the same release directory:
 
 ```console
-image_cache="$HOME/Library/Caches/minimal-nfs-workspace"
+image_cache="$HOME/Library/Caches/ansi-shell"
 image_base_url="https://cloud.debian.org/images/cloud/trixie/latest"
 mkdir -p "$image_cache"
 curl --fail --location \
@@ -122,8 +122,8 @@ cargo build --release
 Derive the local runtime base once from the verified official image:
 
 ```console
-image_cache="$HOME/Library/Caches/minimal-nfs-workspace"
-./target/release/minimal-nfs-workspace prepare-image \
+image_cache="$HOME/Library/Caches/ansi-shell"
+./target/release/ansi-shell prepare-image \
   "$image_cache/debian-13-generic-arm64.official.raw" \
   "$image_cache/debian-13-generic-arm64.prepared.raw"
 ```
@@ -157,10 +157,10 @@ paths:
 
 ```console
 cd /path/to/agent-worktrees
-export MINIMAL_VM_IMAGE="$HOME/Library/Caches/minimal-nfs-workspace/debian-13-generic-arm64.prepared.raw"
-export MINIMAL_VM_EXECUTOR="/path/to/minimal-nfs-workspace/target/aarch64-unknown-linux-musl/release/minimal-nfs-workspace"
+export MINIMAL_VM_IMAGE="$HOME/Library/Caches/ansi-shell/debian-13-generic-arm64.prepared.raw"
+export MINIMAL_VM_EXECUTOR="/path/to/ansi/target/aarch64-unknown-linux-musl/release/ansi-shell"
 export MINIMAL_VM_9P_SOCKET="/path/to/service.sock"
-/path/to/minimal-nfs-workspace/target/release/minimal-nfs-workspace
+/path/to/ansi/target/release/ansi-shell
 ```
 
 The 9P service must bind `MINIMAL_VM_9P_SOCKET` before the controller starts and
@@ -385,7 +385,7 @@ printf '%s\n' \
   '{"type":"open","id":"1","session":"agent-a","actor":"p-42","workspace":"agent_a"}' \
   '{"type":"exec","id":"2","session":"agent-a","command":"pwd; ls /workspace"}' \
   '{"type":"close","id":"3","session":"agent-a"}' |
-  /path/to/minimal-nfs-workspace/target/release/minimal-nfs-workspace
+  /path/to/ansi/target/release/ansi-shell
 ```
 
 SIGINT and SIGTERM also clean up the VM and its private disk clone.

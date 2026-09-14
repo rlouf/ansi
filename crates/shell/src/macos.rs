@@ -35,7 +35,7 @@ fn parse_invocation(arguments: impl IntoIterator<Item = OsString>) -> io::Result
     if command != "prepare-image" {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: minimal-nfs-workspace [prepare-image OFFICIAL.raw PREPARED.raw]",
+            "usage: ansi-shell [prepare-image OFFICIAL.raw PREPARED.raw]",
         ));
     }
     let Some(source) = arguments.next() else {
@@ -513,7 +513,7 @@ mod tests {
         fn create() -> Self {
             let sequence = NEXT_TEST_SOCKET.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "minimal-nfs-macos-test-{}-{sequence}.sock",
+                "ansi-shell-macos-test-{}-{sequence}.sock",
                 std::process::id()
             ));
             Self(path)

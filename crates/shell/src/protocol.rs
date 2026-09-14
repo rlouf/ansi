@@ -1758,7 +1758,7 @@ mod tests {
             let parent = std::env::temp_dir().canonicalize().unwrap();
             let process = std::process::id();
             for suffix in 0..u16::MAX {
-                let root = parent.join(format!("minimal-nfs-protocol-test-{process}-{suffix}"));
+                let root = parent.join(format!("ansi-shell-protocol-test-{process}-{suffix}"));
                 match fs::create_dir(&root) {
                     Ok(()) => return Self { root },
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,

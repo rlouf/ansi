@@ -168,7 +168,7 @@ pub(crate) struct SessionPaths {
 impl SessionPaths {
     pub(crate) fn create(inputs: &VmInputs) -> io::Result<Self> {
         let parent = std::env::temp_dir().canonicalize()?;
-        let root = create_private_child(&parent, "minimal-nfs-vm")?;
+        let root = create_private_child(&parent, "ansi-shell-vm")?;
 
         let paths = Self::from_root(root);
         if let Err(error) = paths.initialize(inputs) {
@@ -234,7 +234,7 @@ impl PreparationPaths {
                 "prepared VM image has no parent directory",
             ));
         };
-        let root = create_private_child(parent, ".minimal-nfs-prepare")?;
+        let root = create_private_child(parent, ".ansi-shell-prepare")?;
         let paths = Self::from_root(root);
         if let Err(error) = paths.initialize() {
             let _cleanup = fs::remove_dir_all(&paths.root);
@@ -640,7 +640,7 @@ mod tests {
         fn create() -> Self {
             let sequence = NEXT_TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "minimal-nfs-vm-test-{}-{sequence}",
+                "ansi-shell-vm-test-{}-{sequence}",
                 std::process::id()
             ));
             fs::create_dir(&path).unwrap();
