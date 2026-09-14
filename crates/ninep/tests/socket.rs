@@ -314,3 +314,81 @@ fn incomplete_and_multiple_requests_do_not_admit_work() {
     };
     assert_eq!(service.calls.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn slow_admission_does_not_block_reads_or_flush_and_keeps_its_receipt() {
+    struct Slow {
+        inner: Deferred,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        first: std::sync::atomic::AtomicBool,
+    }
+    impl ansi_ninep::Service for Slow {
+        fn help(&self) -> String {
+            self.inner.help()
+        }
+        fn schema(&self) -> serde_json::Value {
+            self.inner.schema()
+        }
+        fn call(
+            &self,
+            key: &str,
+            input: serde_json::Value,
+        ) -> std::io::Result<Arc<ansi_ninep::Invocation>> {
+            if self.first.swap(false, Ordering::SeqCst) {
+                self.entered.send(()).unwrap();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            }
+            self.inner.call(key, input)
+        }
+    }
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let server = ansi_ninep::Server::bind(directory.path().join("view.sock")).unwrap();
+    server.add_actor("a", "Actor A\n").unwrap();
+    server.add_actor("b", "Actor B\n").unwrap();
+    let (entered, entry) = std::sync::mpsc::channel();
+    let (release, receiver) = std::sync::mpsc::channel();
+    let service = Arc::new(Slow {
+        inner: Deferred::default(),
+        entered,
+        release: std::sync::Mutex::new(receiver),
+        first: std::sync::atomic::AtomicBool::new(true),
+    });
+    server
+        .add_service("a", "web", "search", service.clone())
+        .unwrap();
+    let mut stream = connect(server.socket());
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    open(&mut stream, 1, "a/tools/web/search/call", 2);
+    open(&mut stream, 2, "b/help", 0);
+    send(
+        &mut stream,
+        50,
+        FCall::TWrite {
+            fid: 1,
+            offset: 0,
+            data: rs9p::Data(b"{\"id\":\"slow\",\"input\":{}}\n".to_vec()),
+        },
+    );
+    entry
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(read(&mut stream, 2, 0), b"Actor B\n");
+    send(&mut stream, 51, FCall::TFlush { oldtag: 50 });
+    let reply = receive(&mut stream);
+    assert_eq!(reply.tag, 51);
+    let FCall::RFlush = reply.body else {
+        panic!("flush failed");
+    };
+    release.send(()).unwrap();
+    open(&mut stream, 3, "a/tools/web/search/call", 2);
+    write(&mut stream, 3, b"{\"id\":\"slow\",\"input\":{}}\n");
+    assert_eq!(read(&mut stream, 1, 0), read(&mut stream, 3, 0));
+    assert_eq!(service.inner.calls.load(Ordering::SeqCst), 1);
+}

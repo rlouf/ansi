@@ -25,8 +25,9 @@ conversation and persistent Bash session survive between turns. Pipes and
 
 The model stays on macOS. Its Bash calls run in a persistent guest session,
 initially in `/workspace`. `/help`, `/self`, `/skills`, and `/tools` are provided
-by ANSI over 9P. The initial skill and tool indexes are empty. Host CLI commands,
-plugin shims, and network services are not available in the guest yet.
+by ANSI over 9P. The host mounts authorized tools, currently web search for Codex Responses
+models. Host CLI commands, plugin shims, and direct network access are not
+available in the guest.
 
 One controller and one VM are shared across agent sessions in that runtime.
 Different sessions can execute concurrently, while each has its own Bash state
@@ -66,3 +67,21 @@ The opt-in test reads `ANSI_SHELL_CONTROLLER`, `MINIMAL_VM_EXECUTOR`, and
 `MINIMAL_VM_IMAGE`. It uses two temporary workspaces and one VM, checks actor
 discovery, persistent state, concurrent commands, read-only help, interrupted
 execution, reopening, and shutdown. It needs no model credentials.
+
+## Ownership
+
+The host `environment` module owns the 9P server, actor views, service mounts,
+and their lifetime. It supplies `ShellBackend` with the filesystem socket and
+an actor binding. `ShellBackend` owns only VM/controller and Bash session state;
+it does not register tools or own a 9P server.
+
+The host `services` module supplies shared admission, idempotency, execution,
+cancellation, journal/CAS retention, and recovery. An operation supplies help,
+an input schema, validation, and execution. Web search is one such operation;
+its adapter owns only the web client and provider-specific result handling.
+
+9P runs synchronous admission in a bounded blocking pool, outside its serving
+thread. Reads and flushes remain responsive during journal writes. Once a
+write enters that pool, flushing its response does not undo admission; its
+receipt remains recoverable with the same key. The global admission bound is
+32, and its permits remain held until the actual writes finish.

@@ -195,10 +195,13 @@ async fn dispatch(
             )
             .await;
     }
-    if let FCall::TWrite { fid, offset, data } = body {
-        return fs
-            .rwrite(get(&handles, fid).await?.as_ref(), offset, &data)
-            .await;
+    if let FCall::TWrite {
+        fid,
+        offset: _offset,
+        data,
+    } = body
+    {
+        return fs.rwrite(get(&handles, fid).await?, data).await;
     }
     if let FCall::TSetAttr { fid, valid, stat } = body {
         return fs

@@ -17,6 +17,9 @@ pub trait Service: Send + Sync {
     fn schema(&self) -> Value;
     /// Admits a request or returns its existing invocation on an identical retry.
     ///
+    /// Runs in a bounded blocking pool so persistence may block without stopping
+    /// protocol dispatch. Flushing a dispatched write does not cancel admission.
+    ///
     /// # Errors
     ///
     /// Returns an error when input, authority, idempotency, or admission fails.

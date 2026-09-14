@@ -10,7 +10,7 @@ use serde_json::Value;
 #[derive(Default)]
 pub(crate) struct Handle {
     state: Mutex<HandleState>,
-    operation: tokio::sync::Mutex<()>,
+    operation: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -24,7 +24,10 @@ struct HandleState {
 }
 
 #[derive(Clone)]
-pub(crate) struct ActorFilesystem(pub(crate) Arc<Mutex<Tree>>);
+pub(crate) struct ActorFilesystem(
+    pub(crate) Arc<Mutex<Tree>>,
+    pub(crate) Arc<tokio::sync::Semaphore>,
+);
 
 #[derive(Clone)]
 enum Content {
@@ -436,13 +439,23 @@ impl ActorFilesystem {
         }
     }
 
-    pub(crate) async fn rwrite(
-        &self,
-        fid: &Handle,
-        _offset: u64,
-        data: &Data,
-    ) -> rs9p::Result<FCall> {
-        let _operation = fid.operation.lock().await;
+    pub(crate) async fn rwrite(&self, fid: Arc<Handle>, data: Data) -> rs9p::Result<FCall> {
+        let operation = Arc::clone(&fid.operation).lock_owned().await;
+        let permit = Arc::clone(&self.1)
+            .acquire_owned()
+            .await
+            .map_err(|_error| Error::No(rs9p::errno::EIO))?;
+        let filesystem = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _operation = operation;
+            let _permit = permit;
+            filesystem.write(&fid, &data)
+        })
+        .await
+        .map_err(|_error| Error::No(rs9p::errno::EIO))?
+    }
+
+    fn write(&self, fid: &Handle, data: &Data) -> rs9p::Result<FCall> {
         let content = self.0.lock().unwrap_or_else(PoisonError::into_inner).0[fid.node()]
             .content
             .clone();

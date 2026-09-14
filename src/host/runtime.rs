@@ -378,7 +378,7 @@ type EgressRunner =
 #[derive(Clone)]
 struct AgentExecutor {
     database: PathBuf,
-    shell: Option<Arc<super::shell_backend::ShellBackend>>,
+    environment: Option<Arc<super::environment::Environment>>,
 }
 
 impl AgentExecutor {
@@ -399,7 +399,7 @@ impl AgentExecutor {
                 ));
             }
         };
-        let vm_shell = self.shell.is_some() && task.invocation.external_execution().is_none();
+        let vm_shell = self.environment.is_some() && task.invocation.external_execution().is_none();
         let base_directory = task.invocation.cwd();
         let Some(base_directory) = base_directory.to_str() else {
             return AgentExecution::Failed(AgentExecutionError::new(
@@ -575,17 +575,18 @@ impl AgentExecutor {
                 AttemptFailureCode::AgentExecutionFailed,
             ));
         };
-        if vm_shell && let Some(shell) = &self.shell {
-            let context = web_search
-                .clone()
-                .map(|config| super::shell_backend::WebContext {
-                    config,
-                    session: task.session_id.clone(),
-                    run: task.run_id.clone(),
-                    database: self.database.clone(),
-                    sink: task.event_sink.clone(),
-                });
-            if let Err(error) = shell.configure_web(&task.session_id, context) {
+        if vm_shell && let Some(environment) = &self.environment {
+            let context = super::services::Context {
+                session: task.session_id.clone(),
+                run: task.run_id.clone(),
+                database: self.database.clone(),
+                sink: task.event_sink.clone(),
+            };
+            let operation = web_search.clone().map(|config| {
+                Arc::new(super::services::web::WebSearch::new(config))
+                    as Arc<dyn super::services::Operation>
+            });
+            if let Err(error) = environment.configure_tool("web", "search", context, operation) {
                 return AgentExecution::Failed(AgentExecutionError::new(
                     error.to_string(),
                     AttemptFailureCode::AgentExecutionFailed,
@@ -606,16 +607,20 @@ impl AgentExecutor {
                 ));
             }
         };
-        let commands =
-            match PluginShellRunner::new(plugins, &task, &self.database, self.shell.clone()) {
-                Ok(commands) => commands,
-                Err(error) => {
-                    return AgentExecution::Failed(AgentExecutionError::new(
-                        format!("cannot prepare shell inspection: {error}"),
-                        AttemptFailureCode::AgentExecutionFailed,
-                    ));
-                }
-            };
+        let commands = match PluginShellRunner::new(
+            plugins,
+            &task,
+            &self.database,
+            self.environment.clone(),
+        ) {
+            Ok(commands) => commands,
+            Err(error) => {
+                return AgentExecution::Failed(AgentExecutionError::new(
+                    format!("cannot prepare shell inspection: {error}"),
+                    AttemptFailureCode::AgentExecutionFailed,
+                ));
+            }
+        };
         let mut executor = ansi_agent::ShellExecutor::new(commands);
         let mut observer = RuntimeAgentObserver::new(&task);
         let mut recorder = RuntimeDraftRecorder::new(task.event_sink.clone());
@@ -683,9 +688,12 @@ fn built_in_agent_runner(database: &Path) -> Result<Arc<AgentRunner>, RuntimeErr
     let database = std::path::absolute(database).map_err(|error| {
         RuntimeError::new(format!("cannot resolve the runtime database: {error}"))
     })?;
-    let shell = super::shell_backend::ShellBackend::from_environment()
+    let environment = super::environment::Environment::from_environment()
         .map_err(|error| RuntimeError::new(format!("cannot configure shell backend: {error}")))?;
-    let executor = AgentExecutor { database, shell };
+    let executor = AgentExecutor {
+        database,
+        environment,
+    };
     Ok(Arc::new(move |task, cancellation| {
         executor.execute(task, cancellation)
     }))
@@ -4409,7 +4417,7 @@ fn runtime_identity(now_ms: i64) -> RuntimeEventIdentity {
 struct PluginShellRunner {
     plugins: Option<(Arc<PluginService>, LeaseRequest)>,
     system: ansi_agent::SystemCommandRunner,
-    shell: Option<Arc<super::shell_backend::ShellBackend>>,
+    environment: Option<Arc<super::environment::Environment>>,
     session: String,
     run: String,
     external: bool,
@@ -4423,7 +4431,7 @@ impl PluginShellRunner {
         plugins: Option<(Arc<PluginService>, LeaseRequest)>,
         task: &AgentTask,
         database: &Path,
-        shell: Option<Arc<super::shell_backend::ShellBackend>>,
+        environment: Option<Arc<super::environment::Environment>>,
     ) -> std::io::Result<Self> {
         let database = database
             .to_str()
@@ -4439,7 +4447,7 @@ impl PluginShellRunner {
         Ok(PluginShellRunner {
             plugins,
             system: ansi_agent::SystemCommandRunner,
-            shell,
+            environment,
             session: task.session_id.clone(),
             run: task.run_id.clone(),
             external: task.invocation.external_execution().is_some(),
@@ -4459,7 +4467,7 @@ impl ansi_agent::CommandRunner for PluginShellRunner {
         timeout: std::time::Duration,
         abort: &dyn ansi_agent::AbortSignal,
     ) -> std::io::Result<ansi_agent::CommandOutput> {
-        let plugins = if self.shell.is_some() && !self.external {
+        let plugins = if self.environment.is_some() && !self.external {
             None
         } else {
             self.plugins.as_ref()
@@ -4543,8 +4551,8 @@ impl ansi_agent::CommandRunner for PluginShellRunner {
                 abort,
                 &mut started,
             )
-        } else if let Some(shell) = &self.shell {
-            shell.run(
+        } else if let Some(environment) = &self.environment {
+            environment.run(
                 &self.session,
                 base_directory,
                 command,
@@ -6634,7 +6642,7 @@ mod tests {
         };
         let execution = AgentExecutor {
             database: temporary.path().join("ansi.sqlite"),
-            shell: None,
+            environment: None,
         }
         .execute(task, CancellationToken::new());
         let AgentExecution::Completed(completion) = execution else {

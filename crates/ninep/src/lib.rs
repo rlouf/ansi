@@ -55,7 +55,10 @@ impl Server {
             Err(error) => return Err(error),
         }
         let tree = Arc::new(Mutex::new(filesystem::Tree::new()));
-        let filesystem = filesystem::ActorFilesystem(Arc::clone(&tree));
+        let filesystem = filesystem::ActorFilesystem(
+            Arc::clone(&tree),
+            Arc::new(tokio::sync::Semaphore::new(32)),
+        );
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let (ready, readiness) = mpsc::sync_channel(1);
         let socket = path.clone();

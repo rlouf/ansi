@@ -25,6 +25,7 @@ use tokio::task::{JoinHandle, JoinSet};
 pub mod backend;
 mod codex_auth;
 mod control;
+mod environment;
 mod host_model;
 pub mod interactive;
 pub mod mcp;
@@ -35,6 +36,7 @@ pub mod remote;
 pub mod runtime;
 pub mod runtime_services;
 pub mod server;
+mod services;
 mod shell_backend;
 mod timeline;
 
