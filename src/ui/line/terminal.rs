@@ -26,6 +26,8 @@ pub struct TerminalRepl {
     prompt_displayed: bool,
     piped_consumed: bool,
     editor_file: Option<PathBuf>,
+    observer: Option<Observation>,
+    observed_turn: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl TerminalRepl {
@@ -80,6 +82,39 @@ impl TerminalRepl {
             prompt_displayed: false,
             piped_consumed: false,
             editor_file,
+            observer: None,
+            observed_turn: std::sync::Arc::default(),
+        }
+    }
+
+    pub(crate) fn observe(&mut self, mut poll: Box<dyn FnMut() -> (Vec<String>, u64) + Send>) {
+        if let Some(editor) = self.editor.take() {
+            let printer = reedline::ExternalPrinter::default();
+            let sender = printer.sender();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stopping = std::sync::Arc::clone(&stop);
+            let turn = std::sync::Arc::clone(&self.observed_turn);
+            let thread = std::thread::spawn(move || {
+                let mut pending = None;
+                while !stopping.load(std::sync::atomic::Ordering::Relaxed) {
+                    let message = pending.take().unwrap_or_else(|| {
+                        let (lines, next) = poll();
+                        turn.store(next, std::sync::atomic::Ordering::Relaxed);
+                        lines.join("\n")
+                    });
+                    if !message.is_empty()
+                        && let Err(error) = sender.try_send(message)
+                    {
+                        pending = Some(error.into_inner());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            });
+            self.observer = Some(Observation {
+                stop,
+                thread: Some(thread),
+            });
+            self.editor = Some(editor.with_external_printer(printer));
         }
     }
 
@@ -121,17 +156,22 @@ impl TerminalRepl {
         let Some(editor) = self.editor.as_mut() else {
             return Err(io::Error::other("interactive editor disappeared"));
         };
-        let prompt = TurnPrompt::new(session.next_turn());
+        let mut prompt = TurnPrompt::new(session.next_turn());
+        if self.observer.is_some() {
+            self.observed_turn
+                .store(session.next_turn(), std::sync::atomic::Ordering::Relaxed);
+            prompt.live = Some(std::sync::Arc::clone(&self.observed_turn));
+        }
         loop {
             let signal = editor.read_line(&prompt)?;
             if let Signal::Success(input) = &signal {
-                return match parse_event(input, session.next_turn()) {
+                return match parse_event(input, prompt.number()) {
                     Ok(Some(event)) => Ok(event),
                     Ok(None) => continue,
                     Err(error) => Ok(ReplEvent::ParseError(error)),
                 };
             }
-            return decode_signal(signal, session.next_turn());
+            return decode_signal(signal, prompt.number());
         }
     }
 
@@ -166,6 +206,19 @@ impl TerminalRepl {
         output.flush()?;
         self.displayed_header = Some(header);
         Ok(true)
+    }
+}
+
+struct Observation {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for Observation {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _joined = thread.join();
+        }
     }
 }
 
@@ -248,19 +301,33 @@ fn clone_command(command: &Command) -> Command {
 struct TurnPrompt {
     turn: String,
     indentation: String,
+    live: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl TurnPrompt {
     fn new(turn: u64) -> Self {
         let turn = turn.to_string();
         let indentation = format!("{}│ ", " ".repeat(turn.len() + 1));
-        Self { turn, indentation }
+        Self {
+            turn,
+            indentation,
+            live: None,
+        }
+    }
+}
+
+impl TurnPrompt {
+    fn number(&self) -> u64 {
+        match &self.live {
+            Some(turn) => turn.load(std::sync::atomic::Ordering::Relaxed),
+            None => self.turn.parse().unwrap_or(1),
+        }
     }
 }
 
 impl Prompt for TurnPrompt {
     fn render_prompt_left(&self) -> Cow<'_, str> {
-        Cow::Borrowed(&self.turn)
+        Cow::Owned(self.number().to_string())
     }
 
     fn render_prompt_right(&self) -> Cow<'_, str> {

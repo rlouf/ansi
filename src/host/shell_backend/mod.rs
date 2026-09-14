@@ -1,6 +1,7 @@
 //! Connects the host to one shared VM with persistent per-session Bash shells.
 
 mod controller;
+mod ownership;
 
 use std::collections::BTreeMap;
 use std::io;
@@ -18,6 +19,7 @@ pub(crate) struct ShellBackend {
     root: PathBuf,
     state: Mutex<Option<SharedVm>>,
     socket: PathBuf,
+    ownership: Mutex<BTreeMap<String, Arc<ownership::Ownership>>>,
 }
 
 struct SharedVm {
@@ -30,6 +32,7 @@ struct Session {
     workspace: String,
     opened: bool,
     reset: bool,
+    attached: bool,
 }
 
 impl ShellBackend {
@@ -40,6 +43,7 @@ impl ShellBackend {
             root: PathBuf::from("/"),
             state: Mutex::new(None),
             socket,
+            ownership: Mutex::default(),
         }
     }
 
@@ -66,6 +70,7 @@ impl ShellBackend {
             root,
             state: Mutex::new(None),
             socket,
+            ownership: Mutex::default(),
         })))
     }
 
@@ -120,9 +125,115 @@ impl ShellBackend {
             workspace: name.to_owned(),
             opened: false,
             reset: false,
+            attached: false,
         }));
         state.sessions.insert(id.to_owned(), Arc::clone(&session));
         Ok((Arc::clone(&state.controller), session))
+    }
+
+    fn ownership(&self, id: &str) -> io::Result<Arc<ownership::Ownership>> {
+        let mut owners = self.ownership.lock().map_err(super::services::poison)?;
+        Ok(Arc::clone(
+            owners
+                .entry(id.into())
+                .or_insert_with(|| Arc::new(ownership::Ownership::new())),
+        ))
+    }
+
+    pub(super) fn attach(
+        &self,
+        binding: &str,
+        initial: super::terminal::Frame,
+        connection: &mut std::io::BufReader<std::os::unix::net::UnixStream>,
+    ) -> io::Result<()> {
+        let (controller, session) = {
+            let state = self.state.lock().map_err(super::services::poison)?;
+            let state = state
+                .as_ref()
+                .ok_or_else(|| io::Error::other("VM is not running"))?;
+            let session = state
+                .sessions
+                .get(binding)
+                .ok_or_else(|| io::Error::other("session has no running Bash"))?;
+            (Arc::clone(&state.controller), Arc::clone(session))
+        };
+        let ownership = self.ownership(binding)?;
+        let frontend = format!("frontend-{}", uuid::Uuid::new_v4());
+        let generation = ownership.claim(&frontend)?;
+        let result = (|| {
+            let mut session = loop {
+                ownership.renew(&frontend, generation)?;
+                use std::os::fd::AsFd;
+                let mut descriptors = [nix::poll::PollFd::new(
+                    connection.get_ref().as_fd(),
+                    nix::poll::PollFlags::POLLIN,
+                )];
+                nix::poll::poll(&mut descriptors, 0_u16).map_err(io::Error::from)?;
+                if descriptors[0].revents().is_some_and(|flags| {
+                    flags.intersects(nix::poll::PollFlags::POLLHUP | nix::poll::PollFlags::POLLERR)
+                }) {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+                match session.try_lock() {
+                    Ok(session) => break session,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        std::thread::sleep(Duration::from_millis(25))
+                    }
+                    Err(std::sync::TryLockError::Poisoned(error)) => {
+                        return Err(super::services::poison(error));
+                    }
+                }
+            };
+            if !session.opened {
+                return Err(io::Error::other(
+                    "Bash has exited; run an agent command to reopen it",
+                ));
+            }
+            let request = |action: &str,
+                           frame: &super::terminal::Frame|
+             -> io::Result<(Vec<u8>, bool)> {
+                let response = expect(controller.request(json!({"type":"terminal", "session":binding,"action":action,"generation":generation,"data":frame.data,"rows":frame.rows,"columns":frame.columns}))?.wait(Duration::from_secs(5))?, "result")?;
+                let bytes = serde_json::from_str(
+                    response["output"]
+                        .as_str()
+                        .ok_or_else(|| io::Error::other("missing terminal output"))?,
+                )
+                .map_err(io::Error::other)?;
+                Ok((bytes, response["exit_code"].as_i64() == Some(0)))
+            };
+            let action = if session.attached { "poll" } else { "attach" };
+            let (data, _ready) = request(action, &initial)?;
+            session.attached = true;
+            super::terminal::send(
+                connection,
+                &json!({"data":data,"attached":true,"generation":generation,"frontend":frontend}),
+            )?;
+            loop {
+                let frame = super::terminal::receive(connection)?;
+                if frame.generation != Some(generation) {
+                    return Err(io::Error::other("stale shell ownership generation"));
+                }
+                ownership.renew(&frontend, generation)?;
+                if frame.data.len() > 8192 || (frame.action != "poll" && frame.action != "detach") {
+                    return Err(io::Error::other("invalid terminal input"));
+                }
+                let (data, ready) = request(&frame.action, &frame)?;
+                if frame.action == "detach" && ready {
+                    session.attached = false;
+                    ownership.release(&frontend, generation, true)?;
+                    super::terminal::send(connection, &json!({"data":data,"detached":true}))?;
+                    return Ok(());
+                }
+                super::terminal::send(
+                    connection,
+                    &json!({"data":data,"detaching":frame.action == "detach"}),
+                )?;
+            }
+        })();
+        if result.is_err() {
+            let _released = ownership.release(&frontend, generation, false);
+        }
+        result
     }
 
     pub(crate) fn run(
@@ -138,9 +249,14 @@ impl ShellBackend {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let (controller, session) = self.session(id, directory)?;
-        let mut session = session
-            .lock()
-            .map_err(|error| io::Error::other(error.to_string()))?;
+        let ownership = self.ownership(id)?;
+        let (mut session, generation) = loop {
+            let generation = ownership.executor(abort)?;
+            let session = session.lock().map_err(super::services::poison)?;
+            if ownership.validate_executor(generation)? {
+                break (session, generation);
+            }
+        };
         if directory
             .canonicalize()?
             .strip_prefix(&self.root)
@@ -170,7 +286,7 @@ impl ShellBackend {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let begin = Instant::now();
-        let reply = controller.request(json!({"type":"exec","session":session.actor,"command":command,"timeout_ms":timeout_ms}))?;
+        let reply = controller.request(json!({"type":"exec","session":session.actor,"command":command,"generation":generation,"timeout_ms":timeout_ms}))?;
         if let Err(error) = started() {
             let response = controller
                 .request(json!({"type":"abort","session":session.actor}))?

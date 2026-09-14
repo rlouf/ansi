@@ -44,6 +44,11 @@ pub trait SessionHost {
     /// Returns the flag a signal handler may set to cancel the in-flight request.
     fn cancellation_flag(&self) -> Arc<AtomicBool>;
 
+    /// Returns the flag that ends observation when the frontend disconnects.
+    fn disconnection_flag(&self) -> Arc<AtomicBool> {
+        self.cancellation_flag()
+    }
+
     /// Lists the skills the session may activate, for completion and help.
     fn skill_names(&self) -> Vec<String>;
 

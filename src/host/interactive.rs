@@ -159,7 +159,11 @@ impl InvocationContext {
         let Some(value) = value else {
             return Ok(None);
         };
-        let context: Self = serde_json::from_value(value.clone())
+        let mut value = value.clone();
+        if let Value::Object(fields) = &mut value {
+            fields.remove("frontend_id");
+        }
+        let context: Self = serde_json::from_value(value)
             .map_err(|error| format!("invalid invocation context: {error}"))?;
         if !context.cwd().is_absolute() {
             return Err("invocation cwd must be absolute".to_owned());
@@ -408,6 +412,7 @@ pub(crate) struct JobRef {
 /// Runs interactive sessions on the runtime without a server.
 pub struct InteractiveHost {
     backend: Backend,
+    frontend: String,
     revision: ProjectRevision,
     revisions: ProjectRevisionStore,
     workspace: PathBuf,
@@ -416,6 +421,7 @@ pub struct InteractiveHost {
     name: Option<String>,
     pending_name: Option<String>,
     cancellation: Arc<AtomicBool>,
+    disconnected: Arc<AtomicBool>,
     skills: SkillCatalog,
     pending_notices: Vec<String>,
     guard: Option<tempfile::TempDir>,
@@ -448,6 +454,96 @@ impl InteractiveHost {
     /// the requested session does not exist.
     pub fn attach(config: InteractiveConfig, socket: &Path) -> Result<Self, InterpreterError> {
         Self::start(config, Some(socket.to_path_buf()))
+    }
+
+    /// Attaches a frontend using the session's retained project and execution context.
+    pub(crate) fn connect_session(
+        database: &Path,
+        selector: &str,
+        socket: &Path,
+    ) -> Result<Self, InterpreterError> {
+        let backend =
+            Backend::attach(socket, database).map_err(|error| session_error(error.to_string()))?;
+        let selector = selector.to_owned();
+        let (session, item, event) = backend
+            .query(move |dispatch| {
+                let projection = Projection::new(dispatch);
+                let sessions = projection.first_turns()?;
+                let names = projection.session_names()?;
+                let mut found = None;
+                for (id, item) in sessions {
+                    if id == selector {
+                        found = Some((id, item));
+                        break;
+                    }
+                    if id.starts_with(&selector) || names.get(&id) == Some(&selector) {
+                        if found.is_some() {
+                            return Err(DispatchError::InvalidCoordinationInput {
+                                field: "ambiguous session",
+                            });
+                        }
+                        found = Some((id, item));
+                    }
+                }
+                let (id, item) = found.ok_or(DispatchError::InvalidCoordinationInput {
+                    field: "session not found",
+                })?;
+                let event = dispatch.get_event(item.event_id())?.ok_or({
+                    DispatchError::InvalidCoordinationInput {
+                        field: "session input missing",
+                    }
+                })?;
+                Ok((id, item, event))
+            })
+            .map_err(|error| session_error(error.to_string()))?;
+        let revisions = ProjectRevisionStore::new(
+            database
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("revisions"),
+        );
+        let revision = revisions
+            .load(
+                item.project_revision()
+                    .ok_or_else(|| session_error("session revision missing"))?,
+            )
+            .map_err(|error| session_error(error.to_string()))?
+            .ok_or_else(|| session_error("session revision unavailable"))?;
+        let agent = revision
+            .agent(item.target_agent())
+            .cloned()
+            .ok_or_else(|| session_error("session agent missing"))?;
+        let workspace = revision.project_root().to_owned();
+        let invocation = InvocationContext::from_value(event.payload.get("context"))
+            .map_err(session_error)?
+            .unwrap_or_else(|| InvocationContext::Standalone {
+                cwd: super::runtime::agent_base_directory(&agent, &workspace),
+            });
+        let mut host = Self {
+            backend,
+            frontend: format!("frontend-{}", Uuid::new_v4()),
+            revision,
+            revisions,
+            skills: discover_skills(&workspace),
+            workspace,
+            agent,
+            session,
+            invocation,
+            name: None,
+            pending_name: None,
+            cancellation: Arc::default(),
+            disconnected: Arc::default(),
+            pending_notices: Vec::new(),
+            guard: None,
+            input_evidence: None,
+            question_poll: None,
+        };
+        host.name = host.current_name()?;
+        Ok(host)
+    }
+
+    pub(crate) fn frontend_id(&self) -> &str {
+        &self.frontend
     }
 
     fn start(
@@ -569,6 +665,7 @@ impl InteractiveHost {
                 },
             },
             backend,
+            frontend: format!("frontend-{}", Uuid::new_v4()),
             revision,
             revisions,
             workspace,
@@ -577,6 +674,7 @@ impl InteractiveHost {
             name: None,
             pending_name,
             cancellation: Arc::new(AtomicBool::new(false)),
+            disconnected: Arc::default(),
             skills,
             pending_notices: Vec::new(),
             guard: None,
@@ -773,6 +871,7 @@ impl InteractiveHost {
                 &self.session,
                 self.revision.revision_id(),
                 &self.invocation,
+                &self.frontend,
             )
             .map_err(|error| session_error(error.to_string()))?;
         self.follow_submitted(submitted, source, turn, started, &mut || Ok(()), emit)
@@ -793,6 +892,7 @@ impl InteractiveHost {
                 &self.session,
                 self.revision.revision_id(),
                 &self.invocation,
+                &self.frontend,
             )
             .map_err(|error| session_error(error.to_string()))
     }
@@ -847,6 +947,9 @@ impl InteractiveHost {
         let mut activity = ActivityTracker::new();
         activity.start(ActivityKind::Thinking { attempt: 1 }, emit);
         let attempt = loop {
+            if self.disconnected.load(Ordering::SeqCst) {
+                return Ok(InterpreterOutcome::Continue);
+            }
             poll()?;
             if let Some(poll) = &mut self.question_poll {
                 poll(&self.session)?;
@@ -1442,6 +1545,10 @@ impl SessionHost for InteractiveHost {
 
     fn cancel(&mut self) {
         self.cancellation.store(true, Ordering::SeqCst);
+    }
+
+    fn disconnection_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.disconnected)
     }
 
     fn cancellation_flag(&self) -> Arc<AtomicBool> {

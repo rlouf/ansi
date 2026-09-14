@@ -601,3 +601,43 @@ selected project at `/workspace` and ANSI's 9P environment at `/help`, `/self`,
 `--continue` to resume a previous conversation. On a terminal, the REPL stays
 open for follow-ups; Ctrl-D or `/quit` exits. Bash state lasts until the runtime exits.
 See [the backend notes](src/host/shell_backend/README.md) for scope and overrides.
+
+Persistent REPLs are clients of a background runtime. Closing a frontend leaves
+its session and VM Bash alive. Explicit `--local` and `--ephemeral` runs keep their
+process lifetime. Stop the VM runtime with:
+
+```bash
+ansi --session-store ~/.ansi/vm.sqlite stop
+```
+
+Attach another conversational frontend or take control of an existing VM Bash:
+
+```bash
+ansi repl --session SESSION_ID
+ansi shell --session SESSION_ID
+```
+
+Both commands accept an unambiguous session ID prefix. They locate sessions in
+the default host and VM journals; use `--session-store PATH` before the command
+for a custom journal. REPL attachment loads the session's retained project,
+agent and execution context, even from a different current directory. Multiple
+REPLs can submit queued messages and observe activity. Inputs record their
+frontend ID in the journal. Attaching does not move execution to another environment.
+
+A VM session must have executed Bash at least once before terminal attachment.
+Shell control transfers after the current command finishes. The process,
+unexported variables, functions, and working directory are preserved. Agent
+commands wait while you control the shell; other sessions can continue.
+
+**Ctrl-]** explicitly returns execution to the agent at the next command boundary.
+It does not interrupt a running command. **Ctrl-C** is the separate interruption
+action. A lost terminal connection leaves execution unowned: reconnect with
+`ansi shell --session SESSION_ID`, inspect the shell, then use Ctrl-] to return
+control. Lease generations reject stale input and queued execution after handoff.
+Typing `exit` ends Bash and loses its process state.
+
+Terminal attachment is separate from staged mode. Existing host zsh proposals,
+edits, and `> ~result` rules remain unchanged; VM staged integration is a separate
+increment. Raw human terminal input is not inserted into the model conversation.
+
+See [the frontend and ownership design](src/host/shell_backend/FRONTENDS.md).

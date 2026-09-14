@@ -25,6 +25,7 @@ time = { version = "0.3", features = ["formatting", "parsing"] }
 yaml_serde = "0.10"
 
 [dependencies]
+crossterm = "0.29"
 ansi-agent = { path = "crates/agent" }
 ansi-executor = { path = "crates/executor" }
 ansi-ninep = { path = "crates/ninep" }
@@ -44,9 +45,9 @@ clap = { version = "4", features = ["derive", "env", "string"] }
 clap_complete = "4"
 croner = "3"
 fs2 = "0.4"
-nix = { version = "0.30", features = ["fs", "poll", "process", "signal", "socket", "term"] }
+nix = { version = "0.30", features = ["fs", "poll", "process", "signal", "socket", "term", "user"] }
 nu-ansi-term = "0.50"
-reedline = "0.49"
+reedline = { version = "0.49", features = ["external_printer"] }
 oauth2 = { version = "5", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rmcp = { version = "3.2.0", default-features = false, features = ["auth", "client", "reqwest", "transport-streamable-http-client-reqwest"] }

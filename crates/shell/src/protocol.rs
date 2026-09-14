@@ -57,6 +57,19 @@ enum CommandRequest {
         session: String,
         command: String,
         timeout_ms: Option<u64>,
+        #[serde(default)]
+        generation: u64,
+    },
+    Terminal {
+        id: String,
+        session: String,
+        action: String,
+        #[serde(default)]
+        data: Vec<u8>,
+        rows: u16,
+        columns: u16,
+        #[serde(default)]
+        generation: u64,
     },
     Close {
         id: String,
@@ -431,6 +444,15 @@ enum SessionRequest {
         id: String,
         command: String,
         deadline: Duration,
+        generation: u64,
+    },
+    Terminal {
+        id: String,
+        action: String,
+        data: Vec<u8>,
+        rows: u16,
+        columns: u16,
+        generation: u64,
     },
     Close {
         id: Option<String>,
@@ -568,6 +590,8 @@ async fn run_session(
     responses: mpsc::Sender<CommandResponse>,
 ) -> io::Result<()> {
     let mut terminal_error: Option<String> = None;
+    let mut current_generation = 0;
+    let mut attached = false;
     let mut operation = Ok(());
     let mut abort_availability = AbortAvailability::Available;
     let end = loop {
@@ -582,7 +606,22 @@ async fn run_session(
                 id,
                 command,
                 deadline,
+                generation,
             } => {
+                if generation < current_generation || attached {
+                    send_response(
+                        &responses,
+                        CommandResponse::request_error(
+                            Some(id),
+                            Some(session.0.clone()),
+                            ErrorCode::InvalidRequest,
+                            "stale shell ownership generation",
+                        ),
+                    )
+                    .await?;
+                    continue;
+                }
+                current_generation = generation;
                 let response = match &terminal_error {
                     Some(error) => CommandResponse::execution_error(id, &session, error.clone()),
                     None => {
@@ -612,6 +651,42 @@ async fn run_session(
                     break SessionEnd::InputClosed;
                 }
             }
+            SessionRequest::Terminal {
+                id,
+                action,
+                data,
+                rows,
+                columns,
+                generation,
+            } => {
+                if generation < current_generation {
+                    send_response(
+                        &responses,
+                        CommandResponse::request_error(
+                            Some(id),
+                            Some(session.0.clone()),
+                            ErrorCode::InvalidRequest,
+                            "stale shell ownership generation",
+                        ),
+                    )
+                    .await?;
+                    continue;
+                }
+                current_generation = generation;
+                let response = match shell.terminal(&action, &data, rows, columns).await {
+                    Ok(output) => {
+                        if action == "attach" {
+                            attached = true;
+                        }
+                        if action == "detach" && output.exit_code == 0 {
+                            attached = false;
+                        }
+                        CommandResponse::execution(id, &session, output)
+                    }
+                    Err(error) => CommandResponse::execution_error(id, &session, error.to_string()),
+                };
+                send_response(&responses, response).await?;
+            }
             SessionRequest::Close { id } => {
                 break SessionEnd::Close(id);
             }
@@ -626,6 +701,15 @@ async fn run_session(
                         id,
                         command: _,
                         deadline: _,
+                        generation: _,
+                    } => ids.push(id),
+                    SessionRequest::Terminal {
+                        id,
+                        action: _,
+                        data: _,
+                        rows: _,
+                        columns: _,
+                        generation: _,
                     } => ids.push(id),
                     SessionRequest::Close { id: _ } => {
                         if operation.is_ok() {
@@ -826,6 +910,16 @@ where
             session: _,
             command: _,
             timeout_ms: _,
+            generation: _,
+        }
+        | CommandRequest::Terminal {
+            id: _,
+            session: _,
+            action: _,
+            data: _,
+            rows: _,
+            columns: _,
+            generation: _,
         }
         | CommandRequest::Close { id: _, session: _ }
         | CommandRequest::Abort { id: _, session: _ }
@@ -1240,6 +1334,7 @@ where
                 session,
                 command,
                 timeout_ms,
+                generation,
             } => {
                 let session = match SessionId::parse(&session) {
                     Ok(session) => session,
@@ -1321,6 +1416,7 @@ where
                         id,
                         command,
                         deadline,
+                        generation,
                     })
                     .map_err(|error| {
                         io::Error::new(
@@ -1328,6 +1424,45 @@ where
                             format!("session worker rejected command: {error}"),
                         )
                     })?;
+            }
+            CommandRequest::Terminal {
+                id,
+                session,
+                action,
+                data,
+                rows,
+                columns,
+                generation,
+            } => {
+                let session = SessionId(session);
+                let request = SessionRequest::Terminal {
+                    id: id.clone(),
+                    action,
+                    data,
+                    rows,
+                    columns,
+                    generation,
+                };
+                let error = match sessions.entries.get(&session) {
+                    Some(entry) => entry
+                        .requests
+                        .try_send(request)
+                        .err()
+                        .map(|error| error.to_string()),
+                    None => Some("session is not open".into()),
+                };
+                if let Some(error) = error {
+                    send_response(
+                        responses,
+                        CommandResponse::request_error(
+                            Some(id),
+                            Some(session.0),
+                            ErrorCode::InvalidRequest,
+                            error,
+                        ),
+                    )
+                    .await?;
+                }
             }
             CommandRequest::Close { id, session } => {
                 let session = match SessionId::parse(&session) {
@@ -1961,6 +2096,31 @@ mod tests {
         assert_eq!(response(&responses, "4").output, p_42.to_string_lossy());
         assert_eq!(response(&responses, "5").output, p_73.to_string_lossy());
         assert_eq!(response(&responses, "6").output, p_42.to_string_lossy());
+    }
+
+    #[tokio::test]
+    async fn execution_is_fenced_when_a_new_generation_has_run() {
+        let root = TestDirectory::create();
+        create_workspace(&root.root, "alpha");
+        let responses = run_protocol_with_defaults(
+            &root.root,
+            br#"{"type":"open","id":"open","session":"one","actor":"p-42","workspace":"alpha"}
+{"type":"exec","id":"new","session":"one","command":"printf current","generation":4}
+{"type":"exec","id":"stale","session":"one","command":"touch stale","generation":3}
+{"type":"exec","id":"next","session":"one","command":"test ! -e stale","generation":4}
+{"type":"shutdown"}
+"#,
+        )
+        .await;
+        assert_eq!(response(&responses, "new").output.as_str(), "current");
+        assert!(
+            response(&responses, "stale")
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("stale shell ownership")
+        );
+        assert_eq!(response(&responses, "next").exit_code, Some(0));
     }
 
     #[tokio::test]

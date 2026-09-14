@@ -150,17 +150,19 @@ impl Backend {
         session: &str,
         revision_id: &str,
         context: &super::InvocationContext,
+        frontend: &str,
     ) -> Result<SubmittedTurn, BackendError> {
         if !context.cwd().is_absolute() {
             return Err(BackendError("invocation cwd must be absolute".to_owned()));
         }
         let context =
             serde_json::to_value(context).map_err(|error| BackendError(error.to_string()))?;
-        let Value::Object(context) = context else {
+        let Value::Object(mut context) = context else {
             return Err(BackendError(
                 "invocation context must be an object".to_owned(),
             ));
         };
+        context.insert("frontend_id".into(), Value::String(frontend.into()));
         match self {
             Self::Local(runtime) => {
                 let run_id = format!("run-{}", Uuid::new_v4());

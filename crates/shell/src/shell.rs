@@ -11,9 +11,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::{Child, ChildStdin, ChildStdout, Command},
-    task::JoinHandle,
+    process::{Child, Command},
     time::timeout,
 };
 
@@ -25,7 +23,7 @@ use crate::{
 
 pub(crate) const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const SHELL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
-const SHELL_BOOTSTRAP: &str = "exec 2>&1; exec /bin/bash --noprofile --norc";
+const SHELL_BOOTSTRAP: &str = "export PS1= PS2= BASH_SILENCE_DEPRECATION_WARNING=1 TERM=xterm-256color; exec /bin/bash --noprofile --norc --noediting -i";
 
 pub(crate) fn sandboxed_shell_command(workspace: &Path, actor: &Path) -> io::Result<Command> {
     if workspace == Path::new(WORKSPACE_ROOT)
@@ -63,7 +61,6 @@ pub(crate) fn sandboxed_shell_command(workspace: &Path, actor: &Path) -> io::Res
             "--cap-drop",
             "ALL",
             "--die-with-parent",
-            "--new-session",
             "--ro-bind",
             "/",
             "/",
@@ -146,13 +143,14 @@ enum ShellState {
 
 pub(crate) struct PersistentShell {
     child: Child,
-    input: Option<ChildStdin>,
-    output: ChildStdout,
-    startup_errors: Option<JoinHandle<io::Result<Vec<u8>>>>,
+    terminal: crate::pty::Terminal,
     token: String,
     sequence: u64,
     pending: Vec<u8>,
     state: ShellState,
+    at_prompt: bool,
+    prompt_count: u64,
+    terminal_pending: Vec<u8>,
 }
 
 fn random_token() -> io::Result<String> {
@@ -208,57 +206,162 @@ fn parse_marker(buffer: &[u8], prefix: &[u8]) -> io::Result<Option<(usize, usize
         return Ok(None);
     };
     let status_start = start + prefix.len();
-    let Some(relative_end) = find_bytes(&buffer[status_start..], b"\x1f\n") else {
+    let Some(relative_end) = find_bytes(&buffer[status_start..], b"\x1f") else {
         return Ok(None);
     };
     let status_end = status_start + relative_end;
+    let ending = if buffer.get(status_end + 1) == Some(&b'\r') {
+        3
+    } else {
+        2
+    };
+    if buffer.get(status_end + ending - 1) != Some(&b'\n') {
+        return Ok(None);
+    }
     let status = std::str::from_utf8(&buffer[status_start..status_end])
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let status = status
         .parse::<i32>()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    Ok(Some((start, status_end + 2, status)))
+    Ok(Some((start, status_end + ending, status)))
 }
 
 impl PersistentShell {
     pub(crate) async fn spawn(mut command: Command) -> io::Result<Self> {
         let token = random_token()?;
+        let pty = nix::pty::openpty(None, None)?;
+        let terminal = crate::pty::Terminal::new(pty.master)?;
         command
             .arg("-c")
             .arg(SHELL_BOOTSTRAP)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
+            .stdin(Stdio::from(pty.slave.try_clone()?))
+            .stdout(Stdio::from(pty.slave.try_clone()?))
+            .stderr(Stdio::from(pty.slave.try_clone()?))
             .kill_on_drop(true);
-        let mut child = command.spawn()?;
-        let Some(input) = child.stdin.take() else {
-            child.kill().await?;
-            return Err(io::Error::other("agent Bash has no stdin pipe"));
-        };
-        let Some(output) = child.stdout.take() else {
-            child.kill().await?;
-            return Err(io::Error::other("agent Bash has no stdout pipe"));
-        };
-        let Some(mut errors) = child.stderr.take() else {
-            child.kill().await?;
-            return Err(io::Error::other("agent Bash has no stderr pipe"));
-        };
-        let startup_errors = tokio::spawn(async move {
-            let mut output = Vec::new();
-            errors.read_to_end(&mut output).await?;
-            Ok(output)
-        });
+        unsafe {
+            command.pre_exec(|| {
+                if nix::libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if nix::libc::ioctl(0, nix::libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn()?;
+        drop(pty.slave);
         Ok(Self {
             child,
-            input: Some(input),
-            output,
-            startup_errors: Some(startup_errors),
+            terminal,
             token,
             sequence: 0,
             pending: Vec::new(),
             state: ShellState::Running,
+            at_prompt: false,
+            prompt_count: 0,
+            terminal_pending: Vec::new(),
         })
+    }
+
+    pub(crate) async fn terminal(
+        &mut self,
+        action: &str,
+        data: &[u8],
+        rows: u16,
+        columns: u16,
+    ) -> io::Result<ShellOutput> {
+        if data.len() > 8192 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut output = Vec::new();
+        if action == "attach" {
+            let initial_prompts = self.prompt_count;
+            let marker = format!("\\036{}:prompt\\037", self.token);
+            self.execute(
+                &format!("__ansi_saved_ps1=$PS1; __ansi_saved_ps2=$PS2; __ansi_saved_prompt=$(declare -p PROMPT_COMMAND 2>/dev/null || :); PS1='ansi \\w \\$ '; PROMPT_COMMAND=(\"builtin printf '{marker}'\" \"${{PROMPT_COMMAND[@]}}\")"),
+                Duration::from_secs(3),
+            ).await?;
+            timeout(Duration::from_secs(3), async {
+                while self.prompt_count == initial_prompts {
+                    let _output = self.read_terminal().await?;
+                }
+                Ok::<(), io::Error>(())
+            })
+            .await
+            .map_err(|_error| io::Error::other("Bash did not reach a prompt"))??;
+            self.terminal.human_mode(rows, columns)?;
+            self.terminal.write(b"set -o emacs\n").await?;
+            timeout(Duration::from_secs(3), async {
+                while self.prompt_count < initial_prompts + 2 {
+                    output.extend(self.read_terminal().await?);
+                }
+                Ok::<(), io::Error>(())
+            })
+            .await
+            .map_err(|_error| io::Error::other("Bash did not enable terminal editing"))??;
+        } else if action != "poll" && action != "detach" {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        output.extend(self.read_terminal().await?);
+        if action == "detach" && self.at_prompt {
+            self.terminal.write(b"\x15set +o emacs +o vi; PS1=$__ansi_saved_ps1; PS2=$__ansi_saved_ps2; unset PROMPT_COMMAND; eval \"$__ansi_saved_prompt\"; unset __ansi_saved_ps1 __ansi_saved_ps2 __ansi_saved_prompt\n").await?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            self.execute(":", Duration::from_secs(3)).await?;
+            self.pending.clear();
+            self.terminal_pending.clear();
+            self.at_prompt = false;
+            return Ok(ShellOutput {
+                exit_code: 0,
+                output: serde_json::to_vec(&output)?,
+            });
+        }
+        self.terminal.resize(rows, columns)?;
+        if data.contains(&b'\n') || data.contains(&b'\r') || data.contains(&3) {
+            self.at_prompt = false;
+        }
+        self.terminal.write(data).await?;
+        output.extend(self.read_terminal().await?);
+        Ok(ShellOutput {
+            exit_code: if action == "detach" { 75 } else { 0 },
+            output: serde_json::to_vec(&output)?,
+        })
+    }
+
+    async fn read_terminal(&mut self) -> io::Result<Vec<u8>> {
+        let mut output = std::mem::take(&mut self.pending);
+        let mut bytes = [0; 8192];
+        if output.is_empty() {
+            match timeout(Duration::from_millis(20), self.terminal.read(&mut bytes)).await {
+                Ok(Ok(0)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "attached Bash exited",
+                    ));
+                }
+                Ok(Ok(count)) => output.extend_from_slice(&bytes[..count]),
+                Ok(Err(error)) => return Err(error),
+                Err(_elapsed) => {}
+            }
+        }
+        self.terminal_pending.extend_from_slice(&output);
+        let marker = format!("\x1e{}:prompt\x1f", self.token);
+        output.clear();
+        while let Some(start) = find_bytes(&self.terminal_pending, marker.as_bytes()) {
+            output.extend_from_slice(&self.terminal_pending[..start]);
+            self.terminal_pending.drain(..start + marker.len());
+            self.at_prompt = true;
+            self.prompt_count += 1;
+        }
+        let mut keep = 0;
+        for size in 1..marker.len().min(self.terminal_pending.len() + 1) {
+            if self.terminal_pending.ends_with(&marker.as_bytes()[..size]) {
+                keep = size;
+            }
+        }
+        let ready = self.terminal_pending.len() - keep;
+        output.extend(self.terminal_pending.drain(..ready));
+        Ok(output)
     }
 
     pub(crate) async fn execute(
@@ -296,17 +399,8 @@ impl PersistentShell {
             "builtin eval -- {command}; builtin printf '\\036{}:{sequence}:%d\\037\\n' \"$?\"\n",
             self.token
         );
-        let Some(input) = self.input.as_mut() else {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "agent Bash stdin is closed",
-            ));
-        };
-        if let Err(error) = input.write_all(wrapper.as_bytes()).await {
-            let _termination = self.terminate().await;
-            return Err(error);
-        }
-        if let Err(error) = input.flush().await {
+        self.terminal.agent_mode()?;
+        if let Err(error) = self.terminal.write(wrapper.as_bytes()).await {
             let _termination = self.terminate().await;
             return Err(error);
         }
@@ -359,15 +453,10 @@ impl PersistentShell {
                 ));
             }
             let mut chunk = [0_u8; 8192];
-            let count = self.output.read(&mut chunk).await?;
+            let count = self.terminal.read(&mut chunk).await?;
             if count == 0 {
-                let errors = self.take_startup_errors().await?;
-                let errors = String::from_utf8_lossy(&errors);
-                let mut message = if errors.is_empty() {
-                    "agent Bash exited before reporting command completion".to_string()
-                } else {
-                    format!("agent Bash exited: {}", errors.trim())
-                };
+                let mut message =
+                    "agent Bash exited before reporting command completion".to_owned();
                 if !output.is_empty() {
                     let end = output.len().min(output_limit);
                     message.push_str("\nCaptured command output:\n");
@@ -376,16 +465,6 @@ impl PersistentShell {
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, message));
             }
             output.extend_from_slice(&chunk[..count]);
-        }
-    }
-
-    async fn take_startup_errors(&mut self) -> io::Result<Vec<u8>> {
-        let Some(task) = self.startup_errors.take() else {
-            return Ok(Vec::new());
-        };
-        match task.await {
-            Ok(result) => result,
-            Err(error) => Err(io::Error::other(error)),
         }
     }
 
@@ -403,15 +482,13 @@ impl PersistentShell {
             ShellState::Terminated => return Ok(()),
         }
         let Some(id) = self.child.id() else {
-            self.input.take();
             self.child.wait().await?;
             self.state = ShellState::Terminated;
             return Ok(());
         };
         let id =
             i32::try_from(id).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        let kill_result = kill(Pid::from_raw(-id), Signal::SIGKILL);
-        self.input.take();
+        let kill_result = kill(Pid::from_raw(-id), Signal::SIGHUP);
         let kill_error = match kill_result {
             Ok(()) => None,
             Err(Errno::ESRCH) => None,
@@ -523,7 +600,6 @@ mod tests {
                 "--cap-drop",
                 "ALL",
                 "--die-with-parent",
-                "--new-session",
                 "--ro-bind",
                 "/",
                 "/",
@@ -662,6 +738,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn detach_does_not_feed_control_commands_to_a_program_reading_stdin() {
+        let directory = TestDirectory::create();
+        let mut shell = persistent_shell(&directory).await;
+        shell.terminal("attach", &[], 24, 80).await.unwrap();
+        shell
+            .terminal(
+                "poll",
+                b"read -r ANSWER; printf 'READ:%s\\n' \"$ANSWER\"\n",
+                24,
+                80,
+            )
+            .await
+            .unwrap();
+        for _attempt in 0..5 {
+            let result = shell.terminal("detach", &[], 24, 80).await.unwrap();
+            assert_eq!(result.exit_code, 75);
+        }
+        shell
+            .terminal("poll", b"human-answer\n", 24, 80)
+            .await
+            .unwrap();
+        for _attempt in 0..100 {
+            if shell
+                .terminal("detach", &[], 24, 80)
+                .await
+                .unwrap()
+                .exit_code
+                == 0
+            {
+                break;
+            }
+        }
+        let result = shell
+            .execute("printf '%s' \"$ANSWER\"", Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(result.output, b"human-answer");
+        shell.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn detach_waits_for_a_foreground_command_without_cancelling_it() {
+        let directory = TestDirectory::create();
+        let mut shell = persistent_shell(&directory).await;
+        shell.terminal("attach", &[], 24, 80).await.unwrap();
+        shell
+            .terminal("poll", b"sleep 0.4; printf FINISHED\n", 24, 80)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        loop {
+            let response = shell.terminal("detach", &[], 24, 80).await.unwrap();
+            if response.exit_code == 0 {
+                break;
+            }
+        }
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        let result = shell
+            .execute("printf preserved", Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(result.output, b"preserved");
+        shell.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_attachment_preserves_shell_state_and_returns_control() {
+        let directory = TestDirectory::create();
+        let mut shell = persistent_shell(&directory).await;
+        shell
+            .execute(
+                "LOCAL=before; hello() { printf function; }",
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        shell.terminal("attach", &[], 30, 100).await.unwrap();
+        let mut transcript = Vec::new();
+        let response = shell.terminal("poll", b"printf 'state:%s:' \"$LOCAL\"; hello; LOCAL=after; cd /tmp; printf '\\nREADY\\n'\n", 30, 100).await.unwrap();
+        transcript.extend(serde_json::from_slice::<Vec<u8>>(&response.output).unwrap());
+        for _attempt in 0..100 {
+            let response = shell.terminal("poll", &[], 30, 100).await.unwrap();
+            transcript.extend(serde_json::from_slice::<Vec<u8>>(&response.output).unwrap());
+            if String::from_utf8_lossy(&transcript).contains("state:before:function") {
+                break;
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&transcript).contains("state:before:function"),
+            "{}",
+            String::from_utf8_lossy(&transcript)
+        );
+        for attempt in 0..100 {
+            if shell
+                .terminal("detach", &[], 30, 100)
+                .await
+                .unwrap()
+                .exit_code
+                == 0
+            {
+                break;
+            }
+            assert!(attempt < 99);
+        }
+        let result = shell
+            .execute("printf '%s:' \"$LOCAL\"; pwd", Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8(result.output).unwrap(), "after:/tmp\n");
+        shell.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn persistent_shell_timeout_terminates_the_session() {
         let directory = TestDirectory::create();
         let mut shell = persistent_shell(&directory).await;
@@ -736,7 +925,13 @@ mod tests {
             exit_code: _,
             output,
         } = result;
-        let process = String::from_utf8(output).unwrap().parse::<u32>().unwrap();
+        let process = String::from_utf8(output)
+            .unwrap()
+            .split_whitespace()
+            .last()
+            .unwrap()
+            .parse::<u32>()
+            .unwrap();
 
         shell.shutdown().await.unwrap();
         let status = std::process::Command::new("/bin/kill")

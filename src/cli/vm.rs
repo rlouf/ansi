@@ -11,7 +11,7 @@ use super::CliError;
 
 pub(super) fn launch(
     arguments: &[OsString],
-    local: bool,
+    _local: bool,
     default_store: bool,
 ) -> Result<u8, CliError> {
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -68,9 +68,6 @@ pub(super) fn launch(
         .env("ANSI_SHELL_CONTROLLER", controller)
         .env("MINIMAL_VM_EXECUTOR", executor)
         .env("MINIMAL_VM_IMAGE", image);
-    if !local {
-        command.arg("--local");
-    }
     if default_store {
         command
             .arg("--session-store")

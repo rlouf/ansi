@@ -39,7 +39,7 @@ impl PersistenceArgs {
     }
 
     fn runtime(&self) -> RuntimeChoice {
-        match (self.local, &self.attach) {
+        match (self.local || self.ephemeral, &self.attach) {
             (true, _attach) => RuntimeChoice::Local,
             (false, Some(socket)) => RuntimeChoice::Attach(socket.clone()),
             (false, None) => RuntimeChoice::Automatic,
@@ -104,7 +104,7 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
     };
     let input_signal =
         CancellationSignal::register(Arc::clone(&cancelled), Arc::clone(&received), signals)?;
-    let (launch, turn) = match resolve_launch(args, shared, &cancelled) {
+    let (mut launch, turn) = match resolve_launch(args, shared, &cancelled) {
         Ok(launch) => launch,
         Err(_error) if cancelled.load(Ordering::SeqCst) => {
             return Ok(interruption_exit_code(&received));
@@ -126,6 +126,15 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
     let prompt = turn.prompt;
     let persistent = launch.ephemeral.is_none();
     let database = launch.database.clone();
+    if interactive
+        && persistent
+        && let RuntimeChoice::Automatic = launch.runtime
+    {
+        launch.runtime = RuntimeChoice::Attach(super::serve::ensure_job_runtime(
+            &launch.workspace,
+            &database,
+        )?);
+    }
     let (mut backend, header) = open_host(launch)?;
     if let Some(stage) = shell_stage {
         return stage_for_shell(
@@ -159,12 +168,14 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
         std::fs::File::create(notice)?;
     }
     if interactive {
+        let frontend = backend.frontend_id().to_owned();
         super::repl::run_interactive(
             &mut backend,
             header.to_string(),
             &mut output,
             prompt,
             &received,
+            Some((&database, &frontend)),
         )?;
         output.finish()?;
         return Ok(0);
@@ -468,7 +479,9 @@ fn runtime_socket(
             Ok(None)
         }
         RuntimeChoice::Automatic => {
-            if invocation.is_some_and(InvocationContext::is_shell) {
+            if invocation.is_some_and(InvocationContext::is_shell)
+                || env::var_os("ANSI_SHELL_CONTROLLER").is_some()
+            {
                 return Ok(Some(super::serve::ensure_job_runtime(workspace, database)?));
             }
             served_socket(database)
@@ -683,6 +696,49 @@ fn refuse_served_database(database: &std::path::Path) -> Result<(), CliError> {
         )));
     }
     Ok(())
+}
+
+/// Resolves an existing session without choosing or changing its environment.
+pub(super) fn attachment_database(
+    explicit: Option<PathBuf>,
+    selector: &str,
+) -> Result<PathBuf, CliError> {
+    if explicit.is_some() || env::var_os("ANSI_SESSION_STORE").is_some() {
+        return super::inspect::database_path(explicit);
+    }
+    let default = super::inspect::database_path(None)?;
+    let mut candidates = vec![default.clone()];
+    if let Some(parent) = default.parent() {
+        candidates.push(parent.join("vm.sqlite"));
+    }
+    let mut found = None;
+    for database in candidates {
+        if !database.exists() {
+            continue;
+        }
+        let dispatch = ansi_dispatch::Dispatch::open(&database).map_err(session_backend_error)?;
+        let projection = crate::host::projection::Projection::new(&dispatch);
+        let names = projection.session_names().map_err(session_backend_error)?;
+        let sessions = projection.first_turns().map_err(session_backend_error)?;
+        for id in sessions.keys() {
+            if id == selector
+                || (!selector.is_empty() && id.starts_with(selector))
+                || names.get(id).is_some_and(|name| name == selector)
+            {
+                if found.as_ref().is_some_and(|previous| previous != &database) {
+                    return Err(usage_error(
+                        "session selector matches multiple journals; pass --session-store PATH",
+                    ));
+                }
+                found = Some(database.clone());
+            }
+        }
+    }
+    found.ok_or_else(|| {
+        usage_error(
+            "session not found; use its session ID and --session-store PATH for a custom journal",
+        )
+    })
 }
 
 #[cfg(test)]

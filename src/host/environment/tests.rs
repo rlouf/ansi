@@ -64,6 +64,7 @@ fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
     let mount = tempfile::tempdir_in("/tmp").unwrap();
     let server = ansi_ninep::Server::bind(mount.path().join("view.sock")).unwrap();
     let backend = Arc::new(Environment {
+        terminal: Mutex::new(None),
         shell: Arc::new(ShellBackend::for_test(
             executable,
             server.socket().to_owned(),
@@ -149,6 +150,154 @@ fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
     assert!(first.stdout.starts_with("/workspace\n"));
     assert!(first.stdout.contains("ANSI environment"));
     assert_eq!(std::fs::read_to_string(a.join("proof")).unwrap(), "alpha");
+    drop(ansi_dispatch::Dispatch::open(&database).unwrap());
+    backend.serve_terminal(&database).unwrap();
+    assert_eq!(
+        run("first", &a, "LOCAL=before; hello() { printf function; }").status,
+        0
+    );
+    {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixStream;
+        let socket = super::super::terminal::socket_path(&database).unwrap();
+        let mut connection = BufReader::new(UnixStream::connect(socket).unwrap());
+        connection
+            .get_mut()
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let exchange = |connection: &mut BufReader<UnixStream>, value: serde_json::Value| {
+            super::super::terminal::send(connection, &value).unwrap();
+            let mut line = String::new();
+            connection.read_line(&mut line).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert!(value.get("error").is_none(), "{value}");
+            value
+        };
+        let attached = exchange(
+            &mut connection,
+            serde_json::json!({"action":"attach","session":"first","rows":33,"columns":101}),
+        );
+        let generation = attached["generation"].as_u64().unwrap();
+        let input =
+            b"printf 'state:%s:' \"$LOCAL\"; hello; LOCAL=after; stty size; printf '\\nREADY\\n'\n";
+        let response = exchange(
+            &mut connection,
+            serde_json::json!({"action":"poll","generation":generation,"data":input.to_vec(),"rows":33,"columns":101}),
+        );
+        let mut transcript: Vec<u8> = serde_json::from_value(response["data"].clone()).unwrap();
+        for _attempt in 0..100 {
+            let response = exchange(
+                &mut connection,
+                serde_json::json!({"action":"poll","generation":generation,"rows":33,"columns":101}),
+            );
+            transcript.extend(serde_json::from_value::<Vec<u8>>(response["data"].clone()).unwrap());
+            if String::from_utf8_lossy(&transcript).contains("state:before:function33 101") {
+                break;
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&transcript).contains("state:before:function33 101"),
+            "{}",
+            String::from_utf8_lossy(&transcript)
+        );
+        let waiting = Arc::clone(&backend);
+        let directory = a.clone();
+        let (done, completion) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let output = waiting
+                .run(
+                    "first",
+                    &directory,
+                    "printf '%s' \"$LOCAL\"",
+                    Duration::from_secs(10),
+                    &Active,
+                    &mut || Ok(()),
+                )
+                .unwrap();
+            done.send(output).unwrap();
+        });
+        assert!(completion.recv_timeout(Duration::from_millis(100)).is_err());
+        assert_eq!(run("second", &b, "printf peer").stdout, "peer");
+        for attempt in 0..100 {
+            let response = exchange(
+                &mut connection,
+                serde_json::json!({"action":"detach","generation":generation}),
+            );
+            if response["detached"].as_bool() == Some(true) {
+                break;
+            }
+            assert!(attempt < 99);
+        }
+        assert_eq!(
+            completion
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .stdout,
+            "after"
+        );
+        worker.join().unwrap();
+    }
+    {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixStream;
+        let socket = super::super::terminal::socket_path(&database).unwrap();
+        let mut connection = BufReader::new(UnixStream::connect(socket).unwrap());
+        connection
+            .get_mut()
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        super::super::terminal::send(
+            &mut connection,
+            &serde_json::json!({"action":"attach","session":"first"}),
+        )
+        .unwrap();
+        let mut response = String::new();
+        connection.read_line(&mut response).unwrap();
+        assert!(response.contains("attached"), "{response}");
+    }
+    assert!(
+        backend
+            .run(
+                "first",
+                &a,
+                "printf forbidden",
+                Duration::from_secs(10),
+                &Deadline(Instant::now()),
+                &mut || Ok(())
+            )
+            .is_err()
+    );
+    {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixStream;
+        let socket = super::super::terminal::socket_path(&database).unwrap();
+        let mut connection = BufReader::new(UnixStream::connect(socket).unwrap());
+        super::super::terminal::send(
+            &mut connection,
+            &serde_json::json!({"action":"attach","session":"first"}),
+        )
+        .unwrap();
+        let mut response = String::new();
+        connection.read_line(&mut response).unwrap();
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        let generation = response["generation"].as_u64().unwrap();
+        for attempt in 0..100 {
+            super::super::terminal::send(
+                &mut connection,
+                &serde_json::json!({"action":"detach","generation":generation}),
+            )
+            .unwrap();
+            let mut response = String::new();
+            connection.read_line(&mut response).unwrap();
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert!(response.get("error").is_none(), "{response}");
+            if response["detached"].as_bool() == Some(true) {
+                break;
+            }
+            assert!(attempt < 99);
+        }
+    }
+    assert_eq!(run("first", &a, "printf '%s' \"$LOCAL\"").stdout, "after");
     let command = r#"exec 3<> /tools/web/search/call
 printf '%s\n' '{"id":"vm-test","input":{"query":"9P"}}' >&3
 read -r invocation <&3

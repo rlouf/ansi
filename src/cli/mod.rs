@@ -9,6 +9,7 @@ mod entry;
 mod inspect;
 mod job_client;
 mod jobs;
+mod observer;
 mod output;
 mod plugins;
 mod repl;
@@ -16,6 +17,7 @@ mod serve;
 mod session;
 mod shell;
 mod shim;
+mod terminal;
 mod vm;
 
 pub use self::entry::run_coding_cli;

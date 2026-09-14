@@ -3,6 +3,8 @@ mod macos;
 #[cfg(any(test, target_os = "linux"))]
 mod protocol;
 #[cfg(any(test, target_os = "linux"))]
+mod pty;
+#[cfg(any(test, target_os = "linux"))]
 mod shell;
 #[cfg(target_os = "macos")]
 mod vm;

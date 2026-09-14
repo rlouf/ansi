@@ -12,10 +12,22 @@ pub(super) fn run_interactive(
     output: &mut CliOutput,
     mut initial: Option<String>,
     received: &std::sync::atomic::AtomicUsize,
+    observation: Option<(&std::path::Path, &str)>,
 ) -> Result<(), CliError> {
     let mut session = ReplSession::new(header, backend.next_turn());
     let mut terminal = TerminalRepl::with_skill_names(&backend.skill_names());
+    let selected = std::sync::Arc::new(std::sync::Mutex::new(backend.session_name().to_owned()));
+    if let Some((database, frontend)) = observation {
+        let mut observer =
+            super::observer::Observer::new(database, frontend, std::sync::Arc::clone(&selected))?;
+        terminal.observe(Box::new(move || observer.poll()));
+    }
     loop {
+        *selected
+            .lock()
+            .map_err(|error| std::io::Error::other(error.to_string()))? =
+            backend.session_name().to_owned();
+        session.set_next_turn(backend.next_turn());
         received.store(0, std::sync::atomic::Ordering::SeqCst);
         backend
             .cancellation_flag()
@@ -83,4 +95,43 @@ fn terminal_input_error(error: impl std::fmt::Display) -> CliError {
     CliError::Io {
         message: error.to_string(),
     }
+}
+
+pub(super) fn attach(
+    args: super::args::TerminalArgs,
+    shared: super::args::SharedArgs,
+) -> Result<u8, CliError> {
+    use super::session::{CancellationSignal, Signals};
+    use std::sync::{Arc, atomic::AtomicUsize};
+    let database = super::session::attachment_database(shared.session_store, &args.session)?;
+    let socket = super::session::served_socket(&database)?.ok_or_else(|| {
+        std::io::Error::other("no runtime serves this session; start its runtime before attaching")
+    })?;
+    let mut host = crate::host::InteractiveHost::connect_session(&database, &args.session, &socket)
+        .map_err(super::session_backend_error)?;
+    let received = Arc::new(AtomicUsize::new(0));
+    let _signals = CancellationSignal::register(
+        host.cancellation_flag(),
+        Arc::clone(&received),
+        Signals::Interrupt,
+    )?;
+    let mut output = CliOutput::new(
+        host.next_turn(),
+        super::output::EventEncoding::Rendered,
+        crate::ui::DetailHint::SessionsShow {
+            session: host.session_name().into(),
+        },
+    );
+    let header = format!("{} · {}", host.workspace().display(), host.session_name());
+    let frontend = host.frontend_id().to_owned();
+    run_interactive(
+        &mut host,
+        header,
+        &mut output,
+        None,
+        &received,
+        Some((&database, &frontend)),
+    )?;
+    output.finish()?;
+    Ok(0)
 }

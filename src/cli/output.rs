@@ -189,7 +189,7 @@ pub(super) fn submit_interpreter_request(
 ) -> Result<SubmissionOutcome, CliError> {
     let mode = presentation_mode(&request);
     output.begin_submission(turn.unwrap_or(fallback_turn), mode)?;
-    let cancellation = backend.cancellation_flag();
+    let disconnected = backend.disconnection_flag();
     let mut render_error = None;
     let mut finished = None;
     let mut emit = |event| {
@@ -208,7 +208,7 @@ pub(super) fn submit_interpreter_request(
             return;
         }
         if let Err(error) = output.render(&event) {
-            cancellation.store(true, Ordering::SeqCst);
+            disconnected.store(true, Ordering::SeqCst);
             render_error = Some(error);
         }
     };

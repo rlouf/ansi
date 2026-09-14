@@ -63,6 +63,10 @@ impl SharedArgs {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum Command {
+    #[command(about = "Attach the conversational frontend to an existing session")]
+    Repl(TerminalArgs),
+    #[command(about = "Attach your terminal to an existing VM Bash session")]
+    Shell(TerminalArgs),
     #[command(about = "Emit integration for the current interactive zsh")]
     Init(InitArgs),
     #[command(about = "Inspect recorded human and agent commands without running a turn")]
@@ -328,4 +332,10 @@ pub(super) struct PersistenceArgs {
         help = "Attach to the server listening on this socket instead of the default"
     )]
     pub(super) attach: Option<PathBuf>,
+}
+
+#[derive(Debug, clap::Args)]
+pub(super) struct TerminalArgs {
+    #[arg(long, help = "Running agent session ID or unambiguous prefix")]
+    pub(super) session: String,
 }

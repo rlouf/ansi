@@ -690,6 +690,11 @@ fn built_in_agent_runner(database: &Path) -> Result<Arc<AgentRunner>, RuntimeErr
     })?;
     let environment = super::environment::Environment::from_environment()
         .map_err(|error| RuntimeError::new(format!("cannot configure shell backend: {error}")))?;
+    if let Some(environment) = &environment {
+        environment
+            .serve_terminal(&database)
+            .map_err(|error| RuntimeError::new(error.to_string()))?;
+    }
     let executor = AgentExecutor {
         database,
         environment,

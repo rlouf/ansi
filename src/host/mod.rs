@@ -38,6 +38,7 @@ pub mod runtime_services;
 pub mod server;
 pub mod services;
 mod shell_backend;
+pub(crate) mod terminal;
 mod timeline;
 
 pub use backend::{Backend, BackendError, ProgressSource, SubmittedTurn, TurnProgress};

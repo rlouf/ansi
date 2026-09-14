@@ -491,3 +491,29 @@ caller-owned service and socket alive after VM shutdown.
 - Background-process output emitted after a command marker may appear in the
   next response. All remaining shell processes are killed when the session
   ends.
+
+### Terminal attachment
+
+The controller also relays `terminal` requests for an open session:
+
+```json
+{"type":"terminal","id":"attach-1","session":"s1","generation":1,"action":"attach","rows":24,"columns":80}
+{"type":"terminal","id":"poll-1","session":"s1","generation":1,"action":"poll","data":[112,119,100,13],"rows":24,"columns":80}
+{"type":"terminal","id":"detach-1","session":"s1","generation":1,"action":"detach","rows":24,"columns":80}
+```
+
+These return ordinary `result` responses whose `output` is a JSON byte array.
+Polling returns available terminal bytes, waiting at most 20 ms for output;
+input is limited to 8192 bytes per request. Attach enables editing on the same
+Bash PTY. Detach returns exit status 75 while waiting for a prompt boundary; the
+client continues polling detach until status 0. Only explicit terminal Ctrl-C
+interrupts the foreground command. Losing a connection leaves Bash intact and
+does not return execution ownership to the agent.
+
+Both `exec` and `terminal` carry a monotonic `generation` (legacy default 0).
+The guest rejects stale generations when dequeuing and rejects executor commands
+while terminal control is active. The host issues generations from the shell's
+ownership lease and validates every terminal frame. The host lease is renewed by
+terminal requests, expires after 15 seconds, and never resumes autonomous work
+on expiry. A new attachment can claim an unowned shell; explicit detach returns
+it to the executor with a new generation.

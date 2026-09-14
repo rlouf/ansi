@@ -9,6 +9,7 @@ import pty
 import select
 import signal
 import struct
+import subprocess
 import tempfile
 import termios
 import threading
@@ -38,7 +39,7 @@ def main():
             if request["messages"][-1]["role"] != "tool":
                 command = "export REPL_PROOF=retained; printf first"
                 if "second" in text:
-                    command = "printf '%s' \"${REPL_PROOF-missing}\""
+                    command = "printf '%s:%s' \"${REPL_PROOF-missing}\" \"${HUMAN_LOCAL-missing}\""
                 if "interrupt" in text:
                     command = "touch /workspace/started; sleep 30" if args.vm else "touch started; sleep 30"
                 if "recover" in text:
@@ -71,7 +72,7 @@ def main():
             os.environ.pop("ANSI_SESSION", None)
             command = [binary, "--ephemeral"]
             if args.vm:
-                command.extend(["--vm", "first"])
+                command = [binary, "--session-store", str(root / "vm.sqlite"), "--vm", "first"]
             os.execv(binary, command)
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
         transcript = bytearray()
@@ -79,6 +80,8 @@ def main():
         def pump(duration=0.1):
             if select.select([fd], [], [], duration)[0]:
                 chunk = os.read(fd, 65536)
+                if not chunk:
+                    raise EOFError(transcript.decode(errors="replace"))
                 transcript.extend(chunk)
                 if b"\x1b[6n" in chunk:
                     os.write(fd, b"\x1b[1;1R")
@@ -101,11 +104,43 @@ def main():
             wait("FIRST_DONE", 90)
             if args.vm:
                 assert b"\x1b[96m1 " in transcript or b"\x1b[38;5;14m1 " in transcript, "initial numbered prompt is not cyan"
+            if args.vm:
+                attach_pid, attach_fd = pty.fork()
+                if attach_pid == 0:
+                    os.chdir(root)
+                    os.execv(binary, [binary, "--session-store", str(root / "vm.sqlite"), "shell", "--session", "session-"])
+                attached = bytearray()
+                def attach_wait(expected):
+                    deadline = time.monotonic() + 15
+                    while expected not in attached:
+                        assert time.monotonic() < deadline, attached.decode(errors="replace")
+                        if select.select([attach_fd], [], [], .1)[0]:
+                            attached.extend(os.read(attach_fd, 65536))
+                try:
+                    attach_wait(b"ansi ")
+                    os.write(attach_fd, b"printf 'human:%s\\n' \"$REPL_PROOF\"; HUMAN_LOCAL=shared\r")
+                    attach_wait(b"human:retained")
+                    os.write(attach_fd, b"sleep 30\r")
+                    time.sleep(.2)
+                    os.write(attach_fd, b"\x03")
+                    os.write(attach_fd, b"printf INTERRUPT_OK\\n\r")
+                    attach_wait(b"INTERRUPT_OK")
+                    os.write(attach_fd, b"\x1d")
+                    attach_wait(b"Detached.")
+                    _, status = os.waitpid(attach_pid, 0)
+                    assert os.waitstatus_to_exitcode(status) == 0
+                finally:
+                    os.close(attach_fd)
+                    try:
+                        os.kill(attach_pid, signal.SIGKILL)
+                        os.waitpid(attach_pid, 0)
+                    except ProcessLookupError:
+                        pass
             os.write(fd, b"second\r")
             wait("SECOND_DONE")
             assert "first" in json.dumps(requests[2]["messages"])
             if args.vm:
-                assert "retained" in json.dumps(requests[3]["messages"])
+                assert "retained:shared" in json.dumps(requests[3]["messages"])
             os.write(fd, b"interrupt\r")
             deadline = time.monotonic() + 15
             while not (root / "started").exists():
@@ -128,13 +163,22 @@ def main():
                     break
                 assert time.monotonic() < deadline
                 try:
-                    pump()
-                except OSError:
+                    if fd is not None:
+                        pump()
+                    else:
+                        time.sleep(.1)
+                except (OSError, EOFError):
+                    if fd is not None:
+                        os.close(fd)
+                        fd = None
                     time.sleep(0.1)
             print("PASS: multi-turn terminal conversation, interrupt, recovery, explicit exit" + (", persistent VM Bash" if args.vm else ""))
         finally:
             Path("/tmp/ansi-repl-terminal.log").write_bytes(transcript)
-            os.close(fd)
+            if fd is not None:
+                os.close(fd)
+            if args.vm:
+                subprocess.run([binary, "--session-store", str(root / "vm.sqlite"), "stop"], cwd=root, capture_output=True, timeout=20)
             try:
                 os.kill(pid, signal.SIGKILL)
                 os.waitpid(pid, 0)

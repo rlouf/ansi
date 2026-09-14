@@ -125,7 +125,7 @@ pub(super) fn protect_root_command_typos(cli: &Cli, literal_prompt: bool) -> Res
 /// How many edits away from a command name a prompt may be before it is
 /// taken for a typo: short names are one edit from ordinary words.
 const fn tolerated_distance(name: &str) -> usize {
-    if name.len() <= 4 { 1 } else { 2 }
+    if name.len() <= 5 { 1 } else { 2 }
 }
 
 fn edit_distance(left: &str, right: &str) -> usize {
@@ -164,6 +164,8 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
     };
     reject_run_options(&session)?;
     match command {
+        Command::Repl(args) => super::repl::attach(args, shared),
+        Command::Shell(args) => super::terminal::run(args, shared),
         Command::Init(args) => run_init(args, shared),
         Command::History(args) => run_history(args, shared),
         Command::Jobs(args) => run_job_admin(
