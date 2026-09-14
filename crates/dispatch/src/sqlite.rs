@@ -462,6 +462,12 @@ pub enum DispatchError {
         field: &'static str,
     },
     /// A trace value does not match its claimed immutable address.
+    /// A journal read travelled through a transport that failed or answered
+    /// with something the reader could not decode.
+    Transport {
+        /// Describes the failed read.
+        detail: String,
+    },
     InvalidTrace {
         /// Carries the claimed immutable address.
         identifier: String,
@@ -574,6 +580,7 @@ impl DispatchError {
                 "cancellation_authority_mismatch"
             }
             DispatchError::InvalidCompletion { field: _field } => "invalid_completion",
+            DispatchError::Transport { detail: _detail } => "transport",
             DispatchError::InvalidTrace {
                 identifier: _identifier,
                 field: _field,
@@ -640,6 +647,7 @@ impl fmt::Display for DispatchError {
                 formatter,
                 "runtime lifecycle event {event_id:?} has invalid field {field:?}"
             ),
+            DispatchError::Transport { detail } => formatter.write_str(detail),
             DispatchError::InvalidTrace { identifier, field } => write!(
                 formatter,
                 "trace value {identifier:?} has invalid field {field:?}"
@@ -774,6 +782,7 @@ impl std::error::Error for DispatchError {
             DispatchError::CancellationResourceNotFound { handle: _handle } => None,
             DispatchError::CancellationAuthorityMismatch { handle: _handle } => None,
             DispatchError::InvalidCompletion { field: _field } => None,
+            DispatchError::Transport { detail: _detail } => None,
             DispatchError::InvalidTrace {
                 identifier: _identifier,
                 field: _field,

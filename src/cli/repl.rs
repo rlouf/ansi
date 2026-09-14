@@ -12,14 +12,14 @@ pub(super) fn run_interactive(
     output: &mut CliOutput,
     mut initial: Option<String>,
     received: &std::sync::atomic::AtomicUsize,
-    observation: Option<(&std::path::Path, &str)>,
+    observation: Option<(Box<dyn crate::host::JournalRead + Send>, &str)>,
 ) -> Result<(), CliError> {
     let mut session = ReplSession::new(header, backend.next_turn());
     let mut terminal = TerminalRepl::with_skill_names(&backend.skill_names());
     let selected = std::sync::Arc::new(std::sync::Mutex::new(backend.session_name().to_owned()));
-    if let Some((database, frontend)) = observation {
+    if let Some((journal, frontend)) = observation {
         let observer =
-            super::observer::Observer::new(database, frontend, std::sync::Arc::clone(&selected))?;
+            super::observer::Observer::new(journal, frontend, std::sync::Arc::clone(&selected))?;
         terminal.observe(Box::new(observer));
     }
     loop {
@@ -98,16 +98,24 @@ fn terminal_input_error(error: impl std::fmt::Display) -> CliError {
 }
 
 pub(super) fn attach(
-    args: super::args::TerminalArgs,
+    args: super::args::ReplArgs,
     shared: super::args::SharedArgs,
 ) -> Result<u8, CliError> {
     use super::session::{CancellationSignal, Signals};
     use std::sync::{Arc, atomic::AtomicUsize};
-    let database = super::session::attachment_database(shared.session_store, &args.session)?;
-    let socket = super::session::served_socket(&database)?.ok_or_else(|| {
-        std::io::Error::other("no runtime serves this session; start its runtime before attaching")
-    })?;
-    let mut host = crate::host::InteractiveHost::connect_session(&database, &args.session, &socket)
+    let socket = match args.attach {
+        Some(socket) => socket,
+        None => {
+            let database =
+                super::session::attachment_database(shared.session_store, &args.session)?;
+            super::session::served_socket(&database)?.ok_or_else(|| {
+                std::io::Error::other(
+                    "no runtime serves this session; start its runtime before attaching",
+                )
+            })?
+        }
+    };
+    let mut host = crate::host::InteractiveHost::connect_session(&socket, &args.session)
         .map_err(super::session_backend_error)?;
     let received = Arc::new(AtomicUsize::new(0));
     let _signals = CancellationSignal::register(
@@ -124,13 +132,16 @@ pub(super) fn attach(
     );
     let header = format!("{} · {}", host.workspace().display(), host.session_name());
     let frontend = host.frontend_id().to_owned();
+    let journal = host
+        .observer_journal(None)
+        .map_err(super::session_backend_error)?;
     run_interactive(
         &mut host,
         header,
         &mut output,
         None,
         &received,
-        Some((&database, &frontend)),
+        Some((journal, &frontend)),
     )?;
     output.finish()?;
     Ok(0)

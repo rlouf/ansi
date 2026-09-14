@@ -520,7 +520,7 @@ fn append_shell_event_within(
         std::fs::create_dir_all(parent)?;
     }
     if let Some(socket) = served_socket(database)? {
-        let backend = Backend::attach_with_timeout(&socket, database, deadline)
+        let backend = Backend::attach_with_timeout(&socket, deadline)
             .map_err(session_backend_error)?;
         backend.append(event).map_err(session_backend_error)?;
     } else {

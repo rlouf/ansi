@@ -1,8 +1,8 @@
 //! Reads bounded journal batches independently of frontend rendering.
 
+use super::journal_read::JournalRead;
 use super::projection::{Projection, recorded_output};
 use crate::interpreter::RecordedOutput;
-use ansi_dispatch::Dispatch;
 use ansi_journal::{Event, EventFilter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -13,7 +13,7 @@ pub(crate) struct Events {
 }
 
 pub(crate) fn read_events(
-    dispatch: &Dispatch,
+    dispatch: &dyn JournalRead,
     session: Option<&str>,
     after: u64,
 ) -> io::Result<Events> {
@@ -66,7 +66,7 @@ impl Subscription {
 
     pub(crate) fn read(
         &self,
-        dispatch: &Dispatch,
+        dispatch: &dyn JournalRead,
         session: &str,
         frontend: &str,
     ) -> io::Result<Option<Batch>> {
@@ -176,6 +176,7 @@ impl Subscription {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ansi_dispatch::Dispatch;
     use ansi_journal::DraftEvent;
     use serde_json::json;
 

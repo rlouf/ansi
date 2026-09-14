@@ -28,6 +28,7 @@ mod control;
 mod environment;
 mod host_model;
 pub mod interactive;
+pub mod journal_read;
 pub mod mcp;
 pub mod plugins;
 pub mod project_revision;
@@ -46,6 +47,7 @@ pub use backend::{Backend, BackendError, ProgressSource, SubmittedTurn, TurnProg
 pub use codex_auth::{CodexAuthError, CredentialStore, codex_credentials};
 pub(crate) use control::ControlClient;
 pub(crate) use interactive::JobRef;
+pub use journal_read::{JournalRead, RemoteJournal};
 pub use interactive::{
     INTERACTIVE_AGENT, InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext,
     ShellCommandRecord, append_session_event, instructions_with_skills, session_name_event,
@@ -566,7 +568,10 @@ async fn serve_local_connection(
                     "ansi.runtime.serve",
                     "ansi.jobs",
                     "ansi.plugin.lease",
-                    "ansi.plugin.release"
+                    "ansi.plugin.release",
+                    "ansi.journal.read",
+                    "ansi.project.revision",
+                    "ansi.project.record"
                 ]),
             );
             ShutdownDirection::Disabled

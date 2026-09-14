@@ -117,7 +117,9 @@ pub(crate) fn job_questions(
     Ok(questions.into_values().collect())
 }
 
-pub(crate) fn job_contexts(dispatch: &Dispatch) -> Result<Vec<JobContext>, DispatchError> {
+pub(crate) fn job_contexts(
+    dispatch: &dyn crate::host::JournalRead,
+) -> Result<Vec<JobContext>, DispatchError> {
     let mut jobs = BTreeMap::new();
     for event in dispatch.list_events(&EventFilter {
         event_type: Some("session.message.requested".to_owned()),

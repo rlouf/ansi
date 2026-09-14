@@ -494,6 +494,29 @@ action tool is Bash in every mode. When
 context is absent, the host uses ordinary agent behavior and the queued
 revision's agent directory. It never inherits mode from earlier turns.
 
+### `ansi.journal.read`, `ansi.project.revision`, and `ansi.project.record`
+
+An attached frontend never opens the shared store, the revision archive, or
+the workspace. It reads through these client-role methods, so a socket
+forwarded from another machine is a complete connection.
+
+`ansi.journal.read` takes `read`, one of `list_events`, `get_event`,
+`list_queue_items`, `queue_item`, `list_attempts`, `list_sessions`,
+`session_status`, or `trace_object`, and `params`, an object holding that
+read's arguments: `filter` (an event filter object), `event_id`, `id`,
+`session_id`, or `identifier`. It returns `{"result": ...}` carrying the same
+JSON the runtime's own projections use. An unknown read or a malformed
+parameter is an application error, never a transport violation.
+
+`ansi.project.revision` takes `revision_id` and returns `revision`, the
+retained project revision, with `skills` and `diagnostics` discovered at that
+revision's project root on the host. The active revision and every archived
+revision are available; an unknown id is rejected.
+
+`ansi.project.record` takes `revision`, a complete project revision, retains
+it in the host's archive, and returns its `revision_id`, so a frontend that
+compiled a revision elsewhere can pin turns to it.
+
 ### `ansi.jobs`
 
 The host advertises this client-role method. `action` selects the operation;

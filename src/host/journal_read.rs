@@ -1,0 +1,226 @@
+//! Read-only journal access shared by local and attached frontends.
+//!
+//! A frontend that owns its runtime reads the journal through the runtime's
+//! own dispatch connection. A frontend attached to a server never opens the
+//! store: every read becomes an `ansi.journal.read` request, so the same
+//! projections work over a forwarded socket on another machine.
+
+use std::borrow::Borrow;
+
+use ansi_dispatch::{Attempt, Dispatch, DispatchError, QueueItem, QueueItemId, Session, SessionId};
+use ansi_journal::{Event, EventFilter};
+use ansi_substrate::Object;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
+
+use super::remote::IpcClient;
+
+/// The journal reads a frontend needs, independent of where the store lives.
+pub trait JournalRead {
+    /// Lists events matching `filter` in cursor order.
+    fn list_events(&self, filter: &EventFilter) -> Result<Vec<Event>, DispatchError>;
+    /// Returns one event by id.
+    fn get_event(&self, event_id: &str) -> Result<Option<Event>, DispatchError>;
+    /// Lists every queue item.
+    fn list_queue_items(&self) -> Result<Vec<QueueItem>, DispatchError>;
+    /// Returns one queue item by id.
+    fn queue_item(&self, id: &QueueItemId) -> Result<Option<QueueItem>, DispatchError>;
+    /// Lists every attempt.
+    fn list_attempts(&self) -> Result<Vec<Attempt>, DispatchError>;
+    /// Lists session projections.
+    fn list_sessions(&self) -> Result<Vec<Session>, DispatchError>;
+    /// Returns one session projection.
+    fn session_status(&self, session_id: &SessionId) -> Result<Session, DispatchError>;
+    /// Returns one retained trace object by address.
+    fn trace_object(&self, identifier: &str) -> Result<Option<Object>, DispatchError>;
+}
+
+impl JournalRead for Dispatch {
+    fn list_events(&self, filter: &EventFilter) -> Result<Vec<Event>, DispatchError> {
+        Dispatch::list_events(self, filter)
+    }
+
+    fn get_event(&self, event_id: &str) -> Result<Option<Event>, DispatchError> {
+        Dispatch::get_event(self, event_id)
+    }
+
+    fn list_queue_items(&self) -> Result<Vec<QueueItem>, DispatchError> {
+        Dispatch::list_queue_items(self)
+    }
+
+    fn queue_item(&self, id: &QueueItemId) -> Result<Option<QueueItem>, DispatchError> {
+        Dispatch::queue_item(self, id)
+    }
+
+    fn list_attempts(&self) -> Result<Vec<Attempt>, DispatchError> {
+        Dispatch::list_attempts(self)
+    }
+
+    fn list_sessions(&self) -> Result<Vec<Session>, DispatchError> {
+        Dispatch::list_sessions(self)
+    }
+
+    fn session_status(&self, session_id: &SessionId) -> Result<Session, DispatchError> {
+        Dispatch::session_status(self, session_id)
+    }
+
+    fn trace_object(&self, identifier: &str) -> Result<Option<Object>, DispatchError> {
+        Dispatch::trace_object(self, identifier)
+    }
+}
+
+/// The ipc method that answers journal reads for attached frontends.
+pub const JOURNAL_READ_METHOD: &str = "ansi.journal.read";
+
+/// Reads the journal through a server's `ansi.journal.read` method.
+///
+/// The client may be borrowed, as the backend does while a turn runs, or
+/// owned, as a background observer with its own connection does.
+pub struct RemoteJournal<C = IpcClient> {
+    client: C,
+}
+
+impl<C> RemoteJournal<C>
+where
+    C: Borrow<IpcClient>,
+{
+    /// Reads through `client`.
+    pub fn new(client: C) -> Self {
+        Self { client }
+    }
+
+    fn read<T>(&self, read: &str, params: Map<String, Value>) -> Result<T, DispatchError>
+    where
+        T: DeserializeOwned,
+    {
+        let mut request = Map::new();
+        request.insert("read".to_owned(), Value::String(read.to_owned()));
+        request.insert("params".to_owned(), Value::Object(params));
+        let response = self
+            .client
+            .borrow()
+            .request(JOURNAL_READ_METHOD, request)
+            .map_err(|error| transport(read, error))?;
+        let Some(result) = response.get("result") else {
+            return Err(transport(read, "the server returned no result"));
+        };
+        serde_json::from_value(result.clone()).map_err(|error| transport(read, error))
+    }
+}
+
+fn transport(read: &str, error: impl std::fmt::Display) -> DispatchError {
+    DispatchError::Transport {
+        detail: format!("journal read {read} failed: {error}"),
+    }
+}
+
+impl<C> JournalRead for RemoteJournal<C>
+where
+    C: Borrow<IpcClient>,
+{
+    fn list_events(&self, filter: &EventFilter) -> Result<Vec<Event>, DispatchError> {
+        let filter =
+            serde_json::to_value(filter).map_err(|error| transport("list_events", error))?;
+        self.read("list_events", object(json!({"filter": filter})))
+    }
+
+    fn get_event(&self, event_id: &str) -> Result<Option<Event>, DispatchError> {
+        self.read("get_event", object(json!({"event_id": event_id})))
+    }
+
+    fn list_queue_items(&self) -> Result<Vec<QueueItem>, DispatchError> {
+        self.read("list_queue_items", Map::new())
+    }
+
+    fn queue_item(&self, id: &QueueItemId) -> Result<Option<QueueItem>, DispatchError> {
+        self.read("queue_item", object(json!({"id": id.as_str()})))
+    }
+
+    fn list_attempts(&self) -> Result<Vec<Attempt>, DispatchError> {
+        self.read("list_attempts", Map::new())
+    }
+
+    fn list_sessions(&self) -> Result<Vec<Session>, DispatchError> {
+        self.read("list_sessions", Map::new())
+    }
+
+    fn session_status(&self, session_id: &SessionId) -> Result<Session, DispatchError> {
+        self.read(
+            "session_status",
+            object(json!({"session_id": session_id.as_str()})),
+        )
+    }
+
+    fn trace_object(&self, identifier: &str) -> Result<Option<Object>, DispatchError> {
+        self.read("trace_object", object(json!({"identifier": identifier})))
+    }
+}
+
+/// Answers one `ansi.journal.read` request against a dispatch connection.
+///
+/// # Errors
+///
+/// Returns [`DispatchError`] when the read itself fails; an unknown read name
+/// or malformed parameters are reported as [`DispatchError::Transport`].
+pub fn answer_journal_read(
+    dispatch: &Dispatch,
+    read: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, DispatchError> {
+    fn encode<T: serde::Serialize>(value: T) -> Result<Value, DispatchError> {
+        serde_json::to_value(value).map_err(|error| DispatchError::Transport {
+            detail: format!("journal read result cannot be encoded: {error}"),
+        })
+    }
+    fn string<'a>(params: &'a Map<String, Value>, field: &str) -> Result<&'a str, DispatchError> {
+        params
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| DispatchError::Transport {
+                detail: format!("journal read parameter {field:?} is missing"),
+            })
+    }
+    match read {
+        "list_events" => {
+            let filter: EventFilter =
+                serde_json::from_value(params.get("filter").cloned().unwrap_or(json!({})))
+                    .map_err(|error| DispatchError::Transport {
+                        detail: format!("journal read filter is invalid: {error}"),
+                    })?;
+            encode(dispatch.list_events(&filter)?)
+        }
+        "get_event" => encode(dispatch.get_event(string(params, "event_id")?)?),
+        "list_queue_items" => encode(dispatch.list_queue_items()?),
+        "queue_item" => {
+            let id: QueueItemId =
+                string(params, "id")?
+                    .parse()
+                    .map_err(|_error| DispatchError::Transport {
+                        detail: "journal read queue item id is invalid".to_owned(),
+                    })?;
+            encode(dispatch.queue_item(&id)?)
+        }
+        "list_attempts" => encode(dispatch.list_attempts()?),
+        "list_sessions" => encode(dispatch.list_sessions()?),
+        "session_status" => {
+            let id: SessionId = string(params, "session_id")?.parse().map_err(|_error| {
+                DispatchError::Transport {
+                    detail: "journal read session id is invalid".to_owned(),
+                }
+            })?;
+            encode(dispatch.session_status(&id)?)
+        }
+        "trace_object" => encode(dispatch.trace_object(string(params, "identifier")?)?),
+        other => Err(DispatchError::Transport {
+            detail: format!("unknown journal read {other:?}"),
+        }),
+    }
+}
+
+fn object(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}

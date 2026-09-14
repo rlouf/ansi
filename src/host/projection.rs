@@ -9,8 +9,9 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use super::journal_read::JournalRead;
 use ansi_agent::CapabilityId;
-use ansi_dispatch::{Dispatch, DispatchError, QueueItem, SessionId};
+use ansi_dispatch::{DispatchError, QueueItem, SessionId};
 use ansi_journal::{Event, EventFilter};
 use ansi_substrate::Object;
 use serde_json::{Map, Value};
@@ -35,13 +36,13 @@ pub(crate) const TURN_FAILED_EVENT: &str = "zeta.turn.failed";
 
 /// Reads one dispatch database as transcripts.
 pub struct Projection<'a> {
-    dispatch: &'a Dispatch,
+    dispatch: &'a dyn JournalRead,
 }
 
 impl<'a> Projection<'a> {
-    /// Projects through one dispatch connection.
+    /// Projects through one journal reader, local or attached.
     #[must_use]
-    pub fn new(dispatch: &'a Dispatch) -> Self {
+    pub fn new(dispatch: &'a dyn JournalRead) -> Self {
         Self { dispatch }
     }
 
@@ -772,6 +773,7 @@ fn command_from_result(result: &Map<String, Value>) -> Option<CommandFinished> {
 
 #[cfg(test)]
 mod tests {
+    use ansi_dispatch::Dispatch;
     use ansi_dispatch::{RuntimeEventIdentity, SessionMessageIdentities, SessionMessageRequest};
     use ansi_journal::DraftEvent;
     use serde_json::json;

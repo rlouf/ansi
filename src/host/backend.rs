@@ -9,10 +9,12 @@
 use std::path::Path;
 use std::str::FromStr;
 
+use super::journal_read::{JournalRead, RemoteJournal};
+use crate::interpreter::SkillSummary;
 use ansi_agent::Observation;
 use ansi_dispatch::{
-    CancellationIdentities, Dispatch, DispatchError, QueueItemId, RunId, RuntimeEventIdentity,
-    SessionId, SessionMessageIdentities, SessionMessageRequest,
+    CancellationIdentities, DispatchError, QueueItemId, RunId, RuntimeEventIdentity, SessionId,
+    SessionMessageIdentities, SessionMessageRequest,
 };
 use ansi_journal::Event;
 use serde_json::{Map, Value, json};
@@ -41,12 +43,11 @@ pub struct SubmittedTurn {
 pub enum Backend {
     /// The runtime actor lives in this process.
     Local(Runtime),
-    /// A server owns the runtime; this process talks ipc-v0 and reads the database.
+    /// A server owns the runtime; this process talks ipc-v0 only and never
+    /// opens the store.
     Remote {
         /// The socket client.
         client: IpcClient,
-        /// A read-only view of the shared database.
-        dispatch: Dispatch,
         /// The server's instance id, for error messages.
         instance_id: String,
     },
@@ -83,19 +84,16 @@ impl From<RemoteError> for BackendError {
 }
 
 impl Backend {
-    /// Attaches to the server at `socket`, reading the journal from `database`.
+    /// Attaches to the server at `socket`; every journal read goes through it.
     ///
     /// # Errors
     ///
-    /// Returns [`BackendError`] when the socket refuses the connection or the
-    /// database cannot be opened.
-    pub fn attach(socket: &Path, database: &Path) -> Result<Self, BackendError> {
+    /// Returns [`BackendError`] when the socket refuses the connection.
+    pub fn attach(socket: &Path) -> Result<Self, BackendError> {
         let client = IpcClient::connect(socket)?;
         let instance_id = client.instance_id().unwrap_or("unknown").to_owned();
-        let dispatch = Dispatch::open(database)?;
         Ok(Self::Remote {
             client,
-            dispatch,
             instance_id,
         })
     }
@@ -103,39 +101,96 @@ impl Backend {
     /// Keeps metadata capture from waiting as long as an interactive client.
     pub(crate) fn attach_with_timeout(
         socket: &Path,
-        database: &Path,
         timeout: std::time::Duration,
     ) -> Result<Self, BackendError> {
         let client = IpcClient::connect_with_timeout(socket, timeout)?;
         let instance_id = client.instance_id().unwrap_or("unknown").to_owned();
-        let dispatch = Dispatch::open(database)?;
         Ok(Self::Remote {
             client,
-            dispatch,
             instance_id,
         })
     }
 
     /// Runs one read against the journal.
     ///
+    /// Locally the runtime actor answers from its own dispatch connection;
+    /// attached, every read inside `query` becomes a request to the server.
+    ///
     /// # Errors
     ///
-    /// Returns [`BackendError`] when the runtime actor or the database is unavailable.
+    /// Returns [`BackendError`] when the runtime actor or the server is unavailable.
     pub fn query<T>(
         &self,
-        query: impl FnOnce(&Dispatch) -> Result<T, DispatchError> + Send + 'static,
+        query: impl FnOnce(&dyn JournalRead) -> Result<T, DispatchError> + Send + 'static,
     ) -> Result<T, BackendError>
     where
         T: Send + 'static,
     {
         match self {
-            Self::Local(runtime) => Ok(runtime.query(query)??),
+            Self::Local(runtime) => Ok(runtime.query(move |dispatch| query(dispatch))??),
             Self::Remote {
-                client: _,
-                dispatch,
+                client,
                 instance_id: _,
-            } => Ok(query(dispatch)?),
+            } => Ok(query(&RemoteJournal::new(client))?),
         }
+    }
+
+    /// Loads a retained revision and the skills at its project root from the
+    /// server, so an attached frontend needs neither the archive nor the
+    /// workspace on its own disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] locally, where the caller owns the archive, or
+    /// when the server does not retain the revision.
+    pub fn fetch_revision(
+        &self,
+        revision_id: &str,
+    ) -> Result<(super::ProjectRevision, Vec<SkillSummary>, Vec<String>), BackendError> {
+        let Self::Remote { client, .. } = self else {
+            return Err(BackendError(
+                "a local runtime reads revisions from its own archive".to_owned(),
+            ));
+        };
+        let mut params = Map::new();
+        params.insert(
+            "revision_id".to_owned(),
+            Value::String(revision_id.to_owned()),
+        );
+        let result = client.request("ansi.project.revision", params)?;
+        let decode = |field: &str| {
+            result
+                .get(field)
+                .cloned()
+                .ok_or_else(|| BackendError(format!("the server returned no {field}")))
+        };
+        let revision = serde_json::from_value(decode("revision")?)
+            .map_err(|error| BackendError(format!("the server's revision is invalid: {error}")))?;
+        let skills = serde_json::from_value(decode("skills")?)
+            .map_err(|error| BackendError(format!("the server's skills are invalid: {error}")))?;
+        let diagnostics = serde_json::from_value(decode("diagnostics")?).map_err(|error| {
+            BackendError(format!("the server's diagnostics are invalid: {error}"))
+        })?;
+        Ok((revision, skills, diagnostics))
+    }
+
+    /// Retains `revision` where turns can pin it: a local runtime already
+    /// shares the caller's archive, a server receives it over the socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the server rejects the revision.
+    pub fn record_revision(&self, revision: &super::ProjectRevision) -> Result<(), BackendError> {
+        let Self::Remote { client, .. } = self else {
+            return Ok(());
+        };
+        let mut params = Map::new();
+        params.insert(
+            "revision".to_owned(),
+            serde_json::to_value(revision).map_err(|error| BackendError(error.to_string()))?,
+        );
+        client.request("ansi.project.record", params)?;
+        Ok(())
     }
 
     /// Queues one user message as a turn on `session`, run as `agent`.
@@ -191,12 +246,11 @@ impl Backend {
             }
             Self::Remote {
                 client,
-                dispatch,
                 instance_id: _,
             } => {
                 let started = {
                     let session = session.to_owned();
-                    let mut items = dispatch.list_queue_items()?;
+                    let mut items = RemoteJournal::new(client).list_queue_items()?;
                     items.retain(|item| {
                         item.session_id().map(SessionId::as_str) == Some(session.as_str())
                     });
@@ -259,7 +313,6 @@ impl Backend {
             }
             Self::Remote {
                 client,
-                dispatch: _,
                 instance_id: _,
             } => {
                 let params = json!({
@@ -290,7 +343,6 @@ impl Backend {
             }
             Self::Remote {
                 client,
-                dispatch: _,
                 instance_id: _,
             } => {
                 let params = json!({
@@ -320,11 +372,10 @@ impl Backend {
         match self {
             Self::Local(runtime) => ProgressSource::Local(runtime.subscribe_progress()),
             Self::Remote {
-                client: _,
-                dispatch,
+                client,
                 instance_id: _,
             } => ProgressSource::Remote {
-                after: dispatch
+                after: RemoteJournal::new(client)
                     .list_events(&ansi_journal::EventFilter {
                         newest_first: true,
                         limit: Some(1),
@@ -365,20 +416,20 @@ impl Backend {
             (
                 Self::Remote {
                     client,
-                    dispatch,
                     instance_id: _,
                 },
                 ProgressSource::Remote { after },
             ) => {
                 let mut progress = Vec::new();
                 let _notifications = client.drain_events();
+                let dispatch = RemoteJournal::new(client);
                 let session = dispatch
                     .queue_item(queue_item_id)
                     .ok()
                     .flatten()
                     .and_then(|item| item.session_id().map(|id| id.as_str().to_owned()));
                 let Ok(batch) =
-                    super::observation::read_events(dispatch, session.as_deref(), *after)
+                    super::observation::read_events(&dispatch, session.as_deref(), *after)
                 else {
                     return progress;
                 };
@@ -392,7 +443,6 @@ impl Backend {
             (
                 Self::Remote {
                     client: _,
-                    dispatch: _,
                     instance_id: _,
                 },
                 ProgressSource::Local(_receiver),
@@ -410,7 +460,6 @@ impl Backend {
             Self::Local(runtime) => Ok(runtime.shutdown()?),
             Self::Remote {
                 client,
-                dispatch: _,
                 instance_id: _,
             } => {
                 drop(client);
@@ -426,7 +475,6 @@ impl Backend {
             Self::Local(_runtime) => "local".to_owned(),
             Self::Remote {
                 client: _,
-                dispatch: _,
                 instance_id,
             } => format!("attached to {instance_id}"),
         }

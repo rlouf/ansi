@@ -64,7 +64,7 @@ impl SharedArgs {
 #[derive(Debug, Subcommand)]
 pub(super) enum Command {
     #[command(about = "Attach the conversational frontend to an existing session")]
-    Repl(TerminalArgs),
+    Repl(ReplArgs),
     #[command(about = "Attach your terminal to an existing VM Bash session")]
     Shell(TerminalArgs),
     #[command(about = "Emit integration for the current interactive zsh")]
@@ -338,4 +338,17 @@ pub(super) struct PersistenceArgs {
 pub(super) struct TerminalArgs {
     #[arg(long, help = "Running agent session ID or unambiguous prefix")]
     pub(super) session: String,
+}
+
+/// `ansi repl` selects a served session and, optionally, the socket that serves it.
+#[derive(Debug, clap::Args)]
+pub(super) struct ReplArgs {
+    #[arg(long, help = "Running agent session ID or unambiguous prefix")]
+    pub(super) session: String,
+    #[arg(
+        long,
+        value_name = "SOCKET",
+        help = "Attach through this runtime socket instead of the local store's; the REPL then reads nothing from disk, so an ssh-forwarded socket suffices"
+    )]
+    pub(super) attach: Option<PathBuf>,
 }

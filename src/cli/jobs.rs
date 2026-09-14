@@ -102,7 +102,7 @@ pub(super) fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result
     let client = JobClient::ensure(&workspace, &database)?;
     let parent = match parent {
         Some(parent) => parent,
-        None => bind_anonymous_shell(&client, &workspace, &database)?,
+        None => bind_anonymous_shell(&client, &workspace)?,
     };
     let (host, _header) = open_host(launch)?;
     let job = client.call(JobAction::Admit(Admission {
@@ -181,14 +181,10 @@ fn require_registered_shell(shared: &SharedArgs, parent: &str) -> Result<(), Cli
 
 /// Records a shell binding for a delegation that has no shell, so the job
 /// still has a parent to report to.
-fn bind_anonymous_shell(
-    client: &JobClient,
-    workspace: &Path,
-    database: &Path,
-) -> Result<String, CliError> {
+fn bind_anonymous_shell(client: &JobClient, workspace: &Path) -> Result<String, CliError> {
     let parent = format!("shell-{}", uuid::Uuid::new_v4());
     let event = shell_binding_event(&parent, workspace, chrono::Utc::now().timestamp_millis());
-    let backend = Backend::attach(client.socket(), database).map_err(session_backend_error)?;
+    let backend = Backend::attach(client.socket()).map_err(session_backend_error)?;
     backend.append(event).map_err(session_backend_error)?;
     Ok(parent)
 }

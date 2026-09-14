@@ -1377,7 +1377,7 @@ impl Drop for ServedRuntime {
 fn shell_remote_capture_persists_cas_records_without_model_work() {
     let fixture = Fixture::new(Vec::new());
     let server = ServedRuntime::start(&fixture.workspace(), &fixture.root.path().join("state"));
-    let backend = ansi::host::Backend::attach(&server.socket, &fixture.database()).unwrap();
+    let backend = ansi::host::Backend::attach(&server.socket).unwrap();
     let mut record: ShellCommandRecord = serde_json::from_value(json!({
         "id": "remote-command", "actor": "human", "session": "remote-session",
         "command": "false", "cwd": fixture.workspace(), "started_ms": 10,
@@ -1938,5 +1938,88 @@ fn the_host_names_its_model_without_touching_the_provider() {
     assert_eq!(host.model_name().as_deref(), Some("scripted-model"));
     assert_eq!(host.agent_slug(), "interactive");
     host.shutdown().expect("clean shutdown");
+    fixture.requests();
+}
+
+#[test]
+fn an_attached_frontend_reads_the_session_through_the_socket_alone() {
+    use ansi::host::{IpcClient, JournalRead, RemoteJournal};
+    let fixture = Fixture::new(vec![
+        answer_stream(&["Served."]),
+        answer_stream(&["Rejoined."]),
+    ]);
+    let state_dir = fixture.root.path().join("state");
+    let server = ServedRuntime::start(&fixture.workspace(), &state_dir);
+    // The first frontend's own store lives elsewhere, so the revision it
+    // compiles can reach the server only over the socket.
+    let mut host = InteractiveHost::attach(
+        InteractiveConfig {
+            model: None,
+            workspace: fixture.workspace(),
+            database: fixture.root.path().join("elsewhere").join("ansi.sqlite"),
+            agent: InteractiveAgent::BuiltIn { instructions: None },
+            session: None,
+            name: None,
+            step_budget: StepBudget::Unlimited,
+        },
+        &server.socket,
+    )
+    .expect("the host attaches");
+    let first = text(&mut host, "hello");
+    assert_eq!(assistant_text(&first), "Served.");
+    let session = host.session_name().to_owned();
+    let workspace = host.workspace().to_path_buf();
+    host.shutdown().expect("detaching is clean");
+
+    // A second frontend knows only the socket and a session prefix: the
+    // session, its pinned revision, and its skills all come from the server.
+    let prefix: String = session.chars().take(12).collect();
+    let mut rejoined = InteractiveHost::connect_session(&server.socket, &prefix)
+        .expect("the session is found through the socket");
+    assert!(rejoined.backend_description().starts_with("attached to"));
+    assert_eq!(rejoined.session_name(), session);
+    assert_eq!(rejoined.workspace(), workspace);
+    assert_eq!(rejoined.next_turn(), 2);
+    let second = text(&mut rejoined, "again");
+    assert_eq!(assistant_text(&second), "Rejoined.");
+    assert_eq!(rejoined.next_turn(), 3);
+
+    // Its background observer opens a second connection rather than the store.
+    let observer = rejoined
+        .observer_journal(None)
+        .expect("an observer journal over the socket");
+    let sessions = observer.list_sessions().expect("sessions over the socket");
+    assert!(
+        sessions
+            .iter()
+            .any(|listed| listed.session_id().as_str() == session),
+        "{sessions:?}"
+    );
+    rejoined.shutdown().expect("detaching is clean");
+
+    // The journal read method answers the projections' primitive reads.
+    let client = IpcClient::connect(&server.socket).expect("a client connects");
+    let journal = RemoteJournal::new(&client);
+    assert_eq!(
+        journal
+            .get_event("no-such-event")
+            .expect("a missing event reads"),
+        None
+    );
+    let events = journal
+        .list_events(&ansi_journal::EventFilter {
+            session_id: Some(session.clone()),
+            ..ansi_journal::EventFilter::default()
+        })
+        .expect("session events over the socket");
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "session.message.requested")
+    );
+    let missing = InteractiveHost::connect_session(&server.socket, "session-nope");
+    assert!(missing.is_err(), "an unknown session is refused");
+    drop(client);
+    drop(server);
     fixture.requests();
 }

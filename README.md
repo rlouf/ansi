@@ -625,6 +625,20 @@ ansi repl --session SESSION_ID
 ansi shell --session SESSION_ID
 ```
 
+An attached REPL reads nothing from disk: the session's turns, history, pinned
+project, and skills all arrive through the runtime's socket. `--attach SOCKET`
+names that socket directly, which is enough to drive a runtime on another
+machine through an SSH-forwarded Unix socket:
+
+```bash
+ssh -N -L /tmp/ansi.sock:/home/me/.ansi/runtime/ansi.sock build-box &
+ansi repl --session SESSION_ID --attach /tmp/ansi.sock
+```
+
+The remote socket path is the `Socket:` line of `ansi status` on that machine.
+Turns still run where the runtime runs; `ansi shell` and the staged zsh
+integration remain local to the runtime's host.
+
 Both commands accept an unambiguous session ID prefix. They locate sessions in
 the default host and VM journals; use `--session-store PATH` before the command
 for a custom journal. REPL attachment loads the session's retained project,

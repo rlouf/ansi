@@ -31,7 +31,7 @@ use crate::host::projection::{
     recorded_output, tool_finished, tool_started,
 };
 use crate::host::timeline::{self, FORK_EVENT, NAME_EVENT};
-use crate::host::{ProjectRevision, ProjectRevisionStore, Runtime, host_model};
+use crate::host::{JournalRead, ProjectRevision, ProjectRevisionStore, Runtime, host_model};
 use crate::interpreter::RecordedOutput;
 use crate::interpreter::{
     ActivityKind, InterpreterActivity, InterpreterCommand, InterpreterError, InterpreterEvent,
@@ -411,7 +411,10 @@ pub struct InteractiveHost {
     backend: Backend,
     frontend: String,
     revision: ProjectRevision,
-    revisions: ProjectRevisionStore,
+    /// The socket an attached frontend reads through; `None` with a local runtime.
+    attached_socket: Option<PathBuf>,
+    /// The revision archive beside a local runtime's store; `None` when attached.
+    archive: Option<ProjectRevisionStore>,
     workspace: PathBuf,
     agent: AgentSpec,
     session: String,
@@ -453,14 +456,17 @@ impl InteractiveHost {
         Self::start(config, Some(socket.to_path_buf()))
     }
 
-    /// Attaches a frontend using the session's retained project and execution context.
-    pub(crate) fn connect_session(
-        database: &Path,
-        selector: &str,
-        socket: &Path,
-    ) -> Result<Self, InterpreterError> {
-        let backend =
-            Backend::attach(socket, database).map_err(|error| session_error(error.to_string()))?;
+    /// Attaches a frontend using the session's retained project and execution
+    /// context, reading everything through the server at `socket`: the store,
+    /// the revision archive, and the workspace stay wherever the server runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InterpreterError`] when the server refuses the connection,
+    /// the selector matches no session or several, or the session's pinned
+    /// revision is no longer retained.
+    pub fn connect_session(socket: &Path, selector: &str) -> Result<Self, InterpreterError> {
+        let backend = Backend::attach(socket).map_err(|error| session_error(error.to_string()))?;
         let selector = selector.to_owned();
         let (session, item, event) = backend
             .query(move |dispatch| {
@@ -493,19 +499,12 @@ impl InteractiveHost {
                 Ok((id, item, event))
             })
             .map_err(|error| session_error(error.to_string()))?;
-        let revisions = ProjectRevisionStore::new(
-            database
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("revisions"),
-        );
-        let revision = revisions
-            .load(
+        let (revision, skills, diagnostics) = backend
+            .fetch_revision(
                 item.project_revision()
                     .ok_or_else(|| session_error("session revision missing"))?,
             )
-            .map_err(|error| session_error(error.to_string()))?
-            .ok_or_else(|| session_error("session revision unavailable"))?;
+            .map_err(|error| session_error(error.to_string()))?;
         let agent = revision
             .agent(item.target_agent())
             .cloned()
@@ -520,8 +519,12 @@ impl InteractiveHost {
             backend,
             frontend: format!("frontend-{}", Uuid::new_v4()),
             revision,
-            revisions,
-            skills: discover_skills(&workspace),
+            attached_socket: Some(socket.to_path_buf()),
+            archive: None,
+            skills: SkillCatalog {
+                skills,
+                diagnostics,
+            },
             workspace,
             agent,
             session,
@@ -541,6 +544,38 @@ impl InteractiveHost {
 
     pub(crate) fn frontend_id(&self) -> &str {
         &self.frontend
+    }
+
+    /// Opens an independent journal reader for a background observer.
+    ///
+    /// A local runtime reads its own store at `database`; an attached host
+    /// opens a second connection to its server and reads nothing from disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InterpreterError`] when the store or the server is unavailable,
+    /// or when a local runtime is given no database path.
+    pub fn observer_journal(
+        &self,
+        database: Option<&Path>,
+    ) -> Result<Box<dyn JournalRead + Send>, InterpreterError> {
+        match (&self.backend, &self.attached_socket) {
+            (Backend::Remote { .. }, Some(socket)) => {
+                let client = super::remote::IpcClient::connect(socket)
+                    .map_err(|error| session_error(error.to_string()))?;
+                Ok(Box::new(super::journal_read::RemoteJournal::new(client)))
+            }
+            (Backend::Remote { .. }, None) => Err(session_error(
+                "an attached host has no socket to observe through",
+            )),
+            (Backend::Local(_runtime), _socket) => {
+                let database = database
+                    .ok_or_else(|| session_error("a local runtime observes its own store"))?;
+                Ok(Box::new(
+                    Dispatch::open(database).map_err(|error| session_error(error.to_string()))?,
+                ))
+            }
+        }
     }
 
     fn start(
@@ -643,9 +678,15 @@ impl InteractiveHost {
         revisions
             .record(&revision)
             .map_err(|error| session_error(error.to_string()))?;
-        let backend = match attach_to {
-            Some(socket) => Backend::attach(&socket, &database)
-                .map_err(|error| session_error(error.to_string()))?,
+        let backend = match &attach_to {
+            Some(socket) => {
+                let backend =
+                    Backend::attach(socket).map_err(|error| session_error(error.to_string()))?;
+                backend
+                    .record_revision(&revision)
+                    .map_err(|error| session_error(error.to_string()))?;
+                backend
+            }
             None => Backend::Local(
                 Runtime::start_interactive(&database, revision.clone())
                     .map_err(|error| session_error(error.to_string()))?,
@@ -664,7 +705,8 @@ impl InteractiveHost {
             backend,
             frontend: format!("frontend-{}", Uuid::new_v4()),
             revision,
-            revisions,
+            attached_socket: attach_to,
+            archive: Some(revisions),
             workspace,
             agent,
             session: String::new(),
@@ -1316,10 +1358,16 @@ impl InteractiveHost {
         if revision_id == self.revision.revision_id() {
             return Ok(true);
         }
-        let revision = self
-            .revisions
-            .load(revision_id)
-            .map_err(|error| session_error(error.to_string()))?;
+        let revision = match &self.archive {
+            Some(archive) => archive
+                .load(revision_id)
+                .map_err(|error| session_error(error.to_string()))?,
+            None => self
+                .backend
+                .fetch_revision(revision_id)
+                .ok()
+                .map(|(revision, _skills, _diagnostics)| revision),
+        };
         Ok(revision.is_some_and(|revision| revision.project_root() == self.workspace))
     }
 

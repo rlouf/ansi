@@ -1,15 +1,14 @@
 //! Renders accepted session observation batches through the terminal presenter.
 
+use crate::host::JournalRead;
 use crate::host::observation::{Batch, Item, Subscription};
 use crate::interpreter::InterpreterEvent;
 use crate::ui::line::BackgroundObserver;
 use crate::ui::{HumanTurnPresenter, OutputStyle};
-use ansi_dispatch::Dispatch;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 pub(super) struct Observer {
-    dispatch: Dispatch,
+    dispatch: Box<dyn JournalRead + Send>,
     frontend: String,
     selected: Arc<Mutex<String>>,
     subscription: Subscription,
@@ -19,12 +18,12 @@ pub(super) struct Observer {
 
 impl Observer {
     pub(super) fn new(
-        database: &Path,
+        journal: Box<dyn JournalRead + Send>,
         frontend: &str,
         selected: Arc<Mutex<String>>,
     ) -> Result<Self, super::CliError> {
         Ok(Self {
-            dispatch: Dispatch::open(database).map_err(super::session_backend_error)?,
+            dispatch: journal,
             frontend: frontend.into(),
             selected,
             subscription: Subscription::default(),
@@ -47,9 +46,9 @@ impl Observer {
             self.pending = None;
         }
         if self.pending.is_none() {
-            self.pending = self
-                .subscription
-                .read(&self.dispatch, &session, &self.frontend)?;
+            self.pending =
+                self.subscription
+                    .read(self.dispatch.as_ref(), &session, &self.frontend)?;
         }
         let Some(batch) = &self.pending else {
             self.next_turn = self.subscription.next_turn(&session);

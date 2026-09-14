@@ -156,6 +156,9 @@ impl ApplicationState {
             "session.status" => self.session_status(request.params),
             "session.list" => self.session_list(),
             "session.cancel" => self.session_cancel(request.params),
+            "ansi.journal.read" => self.journal_read(request.params),
+            "ansi.project.revision" => self.project_revision(request.params),
+            "ansi.project.record" => self.project_record(request.params),
             _other => Err(ErrorObject::new(METHOD_NOT_FOUND, "Method not found", None)),
         }
     }
@@ -343,6 +346,63 @@ impl ApplicationState {
             .map_err(|error| application_error("dispatch_status_unavailable", error))?;
         serde_json::to_value(status)
             .map_err(|error| application_error("dispatch_status_encoding_failed", error))
+    }
+
+    /// Answers one journal read for an attached frontend that never opens the store.
+    fn journal_read(&self, params: Map<String, Value>) -> Result<Value, ErrorObject> {
+        let read = required_string(&params, "read")?;
+        let arguments = params
+            .get("params")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let result = self
+            .runtime
+            .query(move |dispatch| {
+                super::journal_read::answer_journal_read(dispatch, &read, &arguments)
+            })
+            .map_err(|error| application_error("dispatch_unavailable", error))?
+            .map_err(|error| application_error("journal_read_failed", error))?;
+        Ok(json!({"result": result}))
+    }
+
+    /// Returns one retained revision with the skills its project root offers,
+    /// so an attached frontend can load a session's pinned context without
+    /// reading the archive or the workspace itself.
+    fn project_revision(&self, params: Map<String, Value>) -> Result<Value, ErrorObject> {
+        let revision_id = required_string(&params, "revision_id")?;
+        let active = self
+            .revision()
+            .map_err(|error| application_error("project_state_poisoned", error))?;
+        let revision = if active.revision_id() == revision_id {
+            active
+        } else {
+            self.revisions
+                .load(&revision_id)
+                .map_err(|error| application_error("revision_unavailable", error))?
+                .ok_or_else(|| application_error("revision_unknown", &revision_id))?
+        };
+        let skills = super::interactive::discover_skills(revision.project_root());
+        Ok(json!({
+            "revision": revision,
+            "skills": skills.skills,
+            "diagnostics": skills.diagnostics,
+        }))
+    }
+
+    /// Retains a revision an attached frontend compiled, so its turns can pin it.
+    fn project_record(&self, params: Map<String, Value>) -> Result<Value, ErrorObject> {
+        let revision: ProjectRevision = params
+            .get("revision")
+            .cloned()
+            .ok_or_else(|| invalid_parameter("revision"))
+            .and_then(|value| {
+                serde_json::from_value(value).map_err(|_error| invalid_parameter("revision"))
+            })?;
+        self.revisions
+            .record(&revision)
+            .map_err(|error| application_error("revision_rejected", error))?;
+        Ok(json!({"revision_id": revision.revision_id()}))
     }
 
     fn session_start(&self, params: Map<String, Value>) -> Result<Value, ErrorObject> {
