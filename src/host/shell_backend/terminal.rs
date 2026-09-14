@@ -63,7 +63,7 @@ impl ShellBackend {
         connection: &mut impl Connection,
     ) -> io::Result<()> {
         let (controller, session) = {
-            let state = self.state.lock().map_err(super::super::services::poison)?;
+            let state = self.state.lock().map_err(super::poison)?;
             let state = state
                 .as_ref()
                 .ok_or_else(|| io::Error::other("VM is not running"))?;
@@ -87,7 +87,7 @@ impl ShellBackend {
                         std::thread::sleep(Duration::from_millis(25))
                     }
                     Err(std::sync::TryLockError::Poisoned(error)) => {
-                        return Err(super::super::services::poison(error));
+                        return Err(super::poison(error));
                     }
                 }
             };

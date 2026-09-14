@@ -185,7 +185,7 @@ impl Ownership {
 
     /// Reserves terminal ownership before waiting for the current command.
     pub(super) fn claim(&self, frontend: &str) -> io::Result<Lease> {
-        let mut state = self.state.lock().map_err(super::super::services::poison)?;
+        let mut state = self.state.lock().map_err(super::poison)?;
         let result = state.claim(FrontendId(frontend.into()), Instant::now());
         self.changed.notify_all();
         result
@@ -193,7 +193,7 @@ impl Ownership {
 
     /// Applies an event only to the current lease.
     pub(super) fn transition(&self, lease: &Lease, event: Event) -> io::Result<()> {
-        let mut state = self.state.lock().map_err(super::super::services::poison)?;
+        let mut state = self.state.lock().map_err(super::poison)?;
         let result = state.transition(lease, event, Instant::now());
         self.changed.notify_all();
         result
@@ -201,7 +201,7 @@ impl Ownership {
 
     /// Waits for executor authority without holding the shell execution lock.
     pub(super) fn executor(&self, abort: &dyn AbortSignal) -> io::Result<Generation> {
-        let mut state = self.state.lock().map_err(super::super::services::poison)?;
+        let mut state = self.state.lock().map_err(super::poison)?;
         loop {
             if abort.reason().is_some() {
                 return Err(io::ErrorKind::Interrupted.into());
@@ -213,13 +213,13 @@ impl Ownership {
             (state, _) = self
                 .changed
                 .wait_timeout(state, Duration::from_millis(25))
-                .map_err(super::super::services::poison)?;
+                .map_err(super::poison)?;
         }
     }
 
     /// Rechecks admission after acquiring the shell execution lock.
     pub(super) fn validate_executor(&self, generation: Generation) -> io::Result<bool> {
-        let state = self.state.lock().map_err(super::super::services::poison)?;
+        let state = self.state.lock().map_err(super::poison)?;
         Ok(state.executor() == Some(generation))
     }
 }

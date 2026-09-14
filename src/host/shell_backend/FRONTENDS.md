@@ -127,3 +127,10 @@ that a human saw the output before a terminal crash.
 Turn numbering uses the existing turn projection, which can be ahead of an event
 batch while more journal entries are being replayed. No new cross-query snapshot
 or journal retention guarantee is introduced by this refactor.
+
+Runtime shutdown closes active terminal sockets as well as the listening socket.
+Each connection retains the environment during its operation, so the filesystem
+server cannot disappear before that operation releases its shell reference.
+Shutdown wakes blocked socket readers; their normal failure path revokes ownership.
+Shell synchronization errors are handled within the shell module, with no dependency
+on filesystem tool services.

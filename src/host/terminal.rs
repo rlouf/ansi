@@ -7,7 +7,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -75,6 +75,7 @@ pub(crate) struct Server {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     path: PathBuf,
+    connections: Arc<Mutex<Vec<Weak<UnixStream>>>>,
 }
 impl Server {
     pub(super) fn start(
@@ -95,12 +96,23 @@ impl Server {
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
+        let connections: Arc<Mutex<Vec<Weak<UnixStream>>>> = Arc::default();
+        let connected = Arc::clone(&connections);
         let thread = std::thread::spawn(move || {
             while !stopping.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _address)) => {
+                        let shutdown = match stream.try_clone() {
+                            Ok(stream) => Arc::new(stream),
+                            Err(_error) => continue,
+                        };
+                        if let Ok(mut connections) = connected.lock() {
+                            connections.retain(|connection| connection.strong_count() > 0);
+                            connections.push(Arc::downgrade(&shutdown));
+                        }
                         let environment = environment.clone();
                         std::thread::spawn(move || {
+                            let _shutdown = shutdown;
                             let mut connection = BufReader::new(stream);
                             if let Err(error) = serve(&environment, &mut connection) {
                                 let _sent = send(
@@ -121,6 +133,7 @@ impl Server {
             stop,
             thread: Some(thread),
             path,
+            connections,
         })
     }
 }
@@ -129,6 +142,13 @@ impl Drop for Server {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
             let _joined = thread.join();
+        }
+        if let Ok(connections) = self.connections.lock() {
+            for connection in connections.iter() {
+                if let Some(connection) = connection.upgrade() {
+                    let _closed = connection.shutdown(std::net::Shutdown::Both);
+                }
+            }
         }
         let _removed = std::fs::remove_file(&self.path);
     }
@@ -152,7 +172,6 @@ fn serve(
         .upgrade()
         .ok_or_else(|| io::Error::other("runtime stopped"))?;
     let (shell, binding) = environment.terminal_binding(&frame.session)?;
-    drop(environment);
     let input = frame.input()?;
     shell.attach(&binding, input, &mut SocketConnection(connection))
 }
@@ -252,6 +271,25 @@ impl Connection for SocketConnection<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_shutdown_disconnects_clients_waiting_for_input() {
+        use std::io::Read;
+        let directory = tempfile::tempdir().unwrap();
+        let server = Server::start(Weak::new(), &directory.path().join("journal")).unwrap();
+        let mut client = UnixStream::connect(&server.path).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while server.connections.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(server);
+        let mut byte = [0];
+        assert_eq!(client.read(&mut byte).unwrap(), 0);
+    }
 
     #[test]
     fn malformed_commands_are_rejected_before_shell_dispatch() {

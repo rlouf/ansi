@@ -1,12 +1,9 @@
-//! Runs interactive sessions on the dispatch-backed runtime, in this process.
+//! Connects interactive session clients to local or detached runtimes.
 //!
-//! The REPL talks to a [`SessionHost`]; this is the host that needs no
-//! server. It starts the runtime actor over the shared database with the
-//! interactive agent, submits each user message as a session turn, follows
-//! the run through the runtime's progress stream, and answers inspection
-//! commands from the journal and the trace objects the runner stored. It
-//! serves interactive sessions only: it never fires schedules and never
-//! drains work another process is responsible for.
+//! The interpreter uses the same session operations for submission, inspection,
+//! interruption, and observation in either mode. Local execution can deliver live
+//! model deltas; remote execution follows retained journal events. Frontend
+//! disconnection is independent of turn cancellation and runtime lifetime.
 
 use std::collections::BTreeMap;
 use std::fs;

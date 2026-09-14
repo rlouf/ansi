@@ -1,8 +1,8 @@
 # Simplifying ANSI without removing capabilities
 
-Status: Phase 1 ownership transitions implemented; validation is recorded in
-FRONTENDS.md and the ownership/frontend tests. Phases 2–5 remain planned.
-This document authorizes no change to public behavior. Implement the phases as small, independently reviewable commits.
+Status: all five phases implemented. The execution notes and boundary contracts
+are recorded in [FRONTENDS.md](FRONTENDS.md). The phase descriptions below retain
+the original acceptance criteria and rationale.
 
 The objective is to reduce how many places must change to implement or understand
 one behavior. Preserve persistent sessions, shared frontends, host staged commands,
@@ -178,8 +178,28 @@ disconnect/reconnect, interrupt/queue/multi-turn behavior, and filesystem `call`
 Run focused tests for each phase, then the existing host and VM interaction tests
 at affected boundaries. Do not replace real interaction coverage with mocks.
 
-Start with Phase 1 only. Each subsequent phase must build on the previous one and
-remove the path it supersedes in the same reviewable increment. Preserve the CLI,
-filesystem paths, journal compatibility, and one-VM architecture throughout. Any
-necessary public behavior change should be proposed separately with its concrete
-before/after behavior, rather than hidden inside this refactor.
+The implementation was delivered incrementally, preserving the CLI, filesystem
+paths, journal compatibility, and one-VM architecture. VM staged mode remains a
+separate feature as specified above; it is not outstanding refactoring work.
+
+## Outcome
+
+| Phase | Result |
+| --- | --- |
+| Ownership | One transition core authorizes attaching, attached, detaching, expiry, and revocation; deterministic tests supply time |
+| Transport | Typed terminal connection interface supports Unix and in-process clients; runtime owns listener and connection shutdown |
+| Recovery | One live binding contains process and ownership state; replacement retires the process address while preserving service identity |
+| Observation | Shared bounded journal reader; structured background projection; explicit acknowledgement after frontend queue acceptance |
+| Cleanup | Removed socket coupling, the extra ownership map, duplicated journal reads, and the shell's dependency on tool-service error helpers |
+
+The remaining state in the guest is deliberate enforcement and physical process
+state, not another owner allocator. Local live model deltas deliberately retain
+their broadcast transport because they are not yet journal events. A disconnected
+controller remains unavailable until runtime restart, preserving the existing
+contract instead of silently replaying uncertain work.
+
+Validation covers deterministic ownership and replay tests, a full display queue,
+malformed terminal frames, socket shutdown, real VM and in-process shell clients,
+retired-process rejection, filesystem tool recovery, two simultaneous REPLs, and
+multi-turn interruption/reconnection. These are tests of the resulting boundaries,
+not a claim of crash-proof terminal presentation or durable Bash process state.

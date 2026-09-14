@@ -190,7 +190,7 @@ impl ShellBackend {
         let ownership = &session.ownership;
         let (mut session, generation) = loop {
             let generation = ownership.executor(abort)?;
-            let session = session.process.lock().map_err(super::services::poison)?;
+            let session = session.process.lock().map_err(poison)?;
             if ownership.validate_executor(generation)? {
                 break (session, generation);
             }
@@ -312,6 +312,10 @@ fn expect(response: Value, kind: &str) -> io::Result<Value> {
         ));
     }
     Ok(response)
+}
+
+fn poison(error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(error.to_string())
 }
 
 #[cfg(test)]
