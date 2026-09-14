@@ -19,7 +19,7 @@ impl PluginService {
     ///
     /// Reuses host credentials and connections. Unknown tools, HTTP-only policies,
     /// and policies requiring human approval are not exposed to model callers.
-    /// Call from synchronous host code, outside a Tokio task.
+    /// Discovery runs on the plugin runtime; this synchronous call waits for its result.
     ///
     /// # Errors
     /// Returns an error if an authorized plugin cannot authenticate or discover tools.
@@ -34,84 +34,99 @@ impl PluginService {
                 "plugin runtime has stopped",
             )
         })?;
-        runtime.block_on(async {
-            let mut mounted = Vec::new();
-            for installed in self.inner.installed().map_err(|error| {
-                PluginError::new(ErrorCode::ConnectorUnavailable, error.to_string())
-            })? {
-                let manifest = installed.manifest;
-                let Some(grants) = grants.get(manifest.name.as_str()) else {
-                    continue;
-                };
-                let mut allowed: BTreeMap<String, Vec<ToolPolicy>> = BTreeMap::new();
-                for (name, policies) in &manifest.tools {
-                    for policy in policies {
-                        match decide(policy.permission, grants, source) {
-                            Decision::Denied | Decision::ApprovalRequired => continue,
-                            Decision::Allowed => {}
-                        }
-                        allowed
-                            .entry(name.clone())
-                            .or_default()
-                            .push(policy.clone());
-                    }
-                }
-                if allowed.is_empty() {
-                    continue;
-                }
-                let credentials = self.inner.config.credentials.as_ref().ok_or_else(|| {
-                    PluginError::new(
-                        ErrorCode::AuthenticationRequired,
-                        "no credential store; HOME is not set",
-                    )
-                })?;
-                let key = ProviderKey::of(manifest.auth.provider, &manifest.server.url);
-                let account = credentials.resolve_account(&manifest, &key, None)?;
-                let connection = self
-                    .inner
-                    .connection(credentials, &manifest, &key, &account)
-                    .await?;
-                let client = connection.client.native();
-                let tools = match client.list_tools().await {
-                    Ok(tools) => tools,
-                    Err(error) => {
-                        let error = PluginError::from(crate::host::mcp::McpError::from(error));
-                        self.inner.forget(&manifest, &account, &error).await;
-                        return Err(error);
-                    }
-                };
-                for tool in tools {
-                    let name = tool.name.to_string();
-                    let Some(policies) = allowed.remove(&name) else {
+        let runtime = Arc::clone(runtime);
+        let service = Arc::clone(self);
+        let grants = grants.clone();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        runtime.handle().clone().spawn(async move {
+            let result = async {
+                let mut mounted = Vec::new();
+                for installed in service.inner.installed().map_err(|error| {
+                    PluginError::new(ErrorCode::ConnectorUnavailable, error.to_string())
+                })? {
+                    let manifest = installed.manifest;
+                    let Some(grants) = grants.get(manifest.name.as_str()) else {
                         continue;
                     };
-                    let operation = McpTool::shared(
-                        tool,
-                        Arc::clone(&client),
-                        runtime.handle().clone(),
-                        runtime.clone(),
-                    );
-                    mounted.push(MountedTool {
-                        server: manifest.name.to_string(),
-                        tool: name,
-                        operation: Arc::new(AuthorizedOperation {
-                            operation,
-                            policies,
-                        }),
-                    });
+                    let mut allowed: BTreeMap<String, Vec<ToolPolicy>> = BTreeMap::new();
+                    for (name, policies) in &manifest.tools {
+                        for policy in policies {
+                            match decide(policy.permission, grants, source) {
+                                Decision::Denied | Decision::ApprovalRequired => continue,
+                                Decision::Allowed => {}
+                            }
+                            allowed
+                                .entry(name.clone())
+                                .or_default()
+                                .push(policy.clone());
+                        }
+                    }
+                    if allowed.is_empty() {
+                        continue;
+                    }
+                    let credentials =
+                        service.inner.config.credentials.as_ref().ok_or_else(|| {
+                            PluginError::new(
+                                ErrorCode::AuthenticationRequired,
+                                "no credential store; HOME is not set",
+                            )
+                        })?;
+                    let key = ProviderKey::of(manifest.auth.provider, &manifest.server.url);
+                    let account = credentials.resolve_account(&manifest, &key, None)?;
+                    let connection = service
+                        .inner
+                        .connection(credentials, &manifest, &key, &account)
+                        .await?;
+                    let client = connection.client.native();
+                    let tools = match client.list_tools().await {
+                        Ok(tools) => tools,
+                        Err(error) => {
+                            let error = PluginError::from(crate::host::mcp::McpError::from(error));
+                            service.inner.forget(&manifest, &account, &error).await;
+                            return Err(error);
+                        }
+                    };
+                    for tool in tools {
+                        let name = tool.name.to_string();
+                        let Some(policies) = allowed.remove(&name) else {
+                            continue;
+                        };
+                        let operation = McpTool::shared(
+                            tool,
+                            Arc::clone(&client),
+                            runtime.handle().clone(),
+                            runtime.clone(),
+                        );
+                        mounted.push(MountedTool {
+                            server: manifest.name.to_string(),
+                            tool: name,
+                            operation: Arc::new(AuthorizedOperation {
+                                operation,
+                                policies,
+                            }),
+                        });
+                    }
+                    if !allowed.is_empty() {
+                        return Err(PluginError::new(
+                            ErrorCode::ToolUnavailable,
+                            format!(
+                                "{}: an authorized manifest tool is absent from the MCP catalogue",
+                                manifest.name
+                            ),
+                        ));
+                    }
                 }
-                if !allowed.is_empty() {
-                    return Err(PluginError::new(
-                        ErrorCode::ToolUnavailable,
-                        format!(
-                            "{}: an authorized manifest tool is absent from the MCP catalogue",
-                            manifest.name
-                        ),
-                    ));
-                }
+                Ok(mounted)
             }
-            Ok(mounted)
-        })
+            .await;
+            let _sent = sender.send(result);
+        });
+        receiver.recv().map_err(|error| {
+            PluginError::new(
+                ErrorCode::ConnectorUnavailable,
+                format!("tool discovery stopped before returning a result: {error}"),
+            )
+        })?
     }
 }
 

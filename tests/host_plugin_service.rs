@@ -985,6 +985,39 @@ fn call_over_ninep(socket: &std::path::Path, path: &str, input: &Value) -> Value
 }
 
 #[test]
+fn native_call_can_acquire_a_lease_inside_an_async_executor() {
+    for runtime in [
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap(),
+    ] {
+        let fixture = Fixture::new();
+        fixture.connect("remi@example.test");
+        let service = fixture.service();
+        runtime.block_on(async {
+            let request = fixture.request(Source::Model, &read_only());
+            let (code, output, error) = fixture.run_shell(
+                &service,
+                request,
+                r#"call gmail/search_threads '{"query":"hello","view":"THREAD_VIEW_MINIMAL"}'"#,
+            );
+            assert_eq!(code, 0, "{error}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&output).unwrap()["structuredContent"]["threads"][0]
+                    ["id"],
+                "18c4"
+            );
+        });
+    }
+}
+
+#[test]
 fn native_call_discovers_submits_recovers_and_saves_atomically() {
     let fixture = Fixture::new();
     fixture.connect("remi@example.test");
