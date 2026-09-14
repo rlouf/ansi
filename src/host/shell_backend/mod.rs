@@ -1,6 +1,8 @@
 //! Connects the host to one shared VM with persistent per-session Bash shells.
 
 mod controller;
+mod web;
+pub(super) use web::WebContext;
 
 use std::collections::BTreeMap;
 use std::io;
@@ -13,12 +15,13 @@ use serde_json::{Value, json};
 
 use controller::Controller;
 
-const HELP: &str = "ANSI environment\n\n/workspace is your writable project. Bash starts there and preserves its working directory and variables across calls and model turns while this host is alive. /tmp is private scratch space. /self identifies this actor. Read /skills/help and /tools/help for available capabilities. No host CLI, plugin socket, or network is available in this first backend. If a command terminates the shell, its state is lost; the next call opens a fresh shell.\n";
+const HELP: &str = "ANSI environment\n\n/workspace is your writable project. Bash starts there and preserves its working directory and variables across calls and model turns while this host is alive. /tmp is private scratch space. /self identifies this actor. Read /skills/help and /tools/help for available capabilities. Host tools listed under /tools execute through ANSI; credentials stay on the host. No host CLI, plugin socket, or direct network is available. If a command terminates the shell, its state is lost; the next call opens a fresh shell.\n";
 
 pub(crate) struct ShellBackend {
     executable: PathBuf,
     root: PathBuf,
     state: Mutex<Option<SharedVm>>,
+    web: Mutex<BTreeMap<String, Arc<web::WebService>>>,
 }
 
 struct SharedVm {
@@ -58,7 +61,27 @@ impl ShellBackend {
             executable,
             root,
             state: Mutex::new(None),
+            web: Mutex::default(),
         })))
+    }
+
+    pub(super) fn configure_web(
+        &self,
+        session: &str,
+        context: Option<WebContext>,
+    ) -> io::Result<()> {
+        let mut services = self
+            .web
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        if let Some(service) = services.get(session) {
+            service.configure(context);
+            return Ok(());
+        }
+        if let Some(context) = context {
+            services.insert(session.to_owned(), Arc::new(web::WebService::new(context)));
+        }
+        Ok(())
     }
 
     fn session(
@@ -66,6 +89,12 @@ impl ShellBackend {
         id: &str,
         directory: &Path,
     ) -> io::Result<(Arc<Controller>, Arc<Mutex<Session>>)> {
+        let web = self
+            .web
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .get(id)
+            .cloned();
         let directory = directory.canonicalize()?;
         let name = directory
             .strip_prefix(&self.root)
@@ -103,10 +132,25 @@ impl ShellBackend {
             unreachable!()
         };
         if let Some(session) = state.sessions.get(id) {
+            if let Some(web) = web {
+                let actor = session
+                    .lock()
+                    .map_err(|error| io::Error::other(error.to_string()))?
+                    .actor
+                    .clone();
+                if let Err(error) = state.server.add_service(&actor, "web", "search", web)
+                    && error.kind() != io::ErrorKind::AlreadyExists
+                {
+                    return Err(error);
+                }
+            }
             return Ok((Arc::clone(&state.controller), Arc::clone(session)));
         }
         let actor = format!("p-{}", uuid::Uuid::new_v4());
         state.server.add_actor(&actor, HELP)?;
+        if let Some(web) = web {
+            state.server.add_service(&actor, "web", "search", web)?;
+        }
         let session = Arc::new(Mutex::new(Session {
             actor,
             workspace: name.to_owned(),
@@ -299,6 +343,7 @@ mod tests {
             executable,
             root: PathBuf::from("/"),
             state: Mutex::new(None),
+            web: Mutex::default(),
         });
         let run = |id: &str, directory: &Path, command: &str| {
             backend
@@ -312,6 +357,39 @@ mod tests {
                 )
                 .unwrap()
         };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/responses", listener.local_addr().unwrap());
+        let database = root_path.join("tools.sqlite");
+        backend
+            .configure_web(
+                "first",
+                Some(WebContext {
+                    config: ansi_agent::WebSearchConfig::from_responses_endpoint(
+                        &endpoint, "test", "first",
+                    )
+                    .unwrap(),
+                    session: "first".into(),
+                    run: "run-1".into(),
+                    database: database.clone(),
+                    sink: None,
+                }),
+            )
+            .unwrap();
+        let provider = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for attempt in 0..3 {
+                let (mut stream, _address) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = [0; 8192];
+                let count = stream.read(&mut request).unwrap();
+                assert!(String::from_utf8_lossy(&request[..count]).contains("/alpha/search"));
+                std::thread::sleep(Duration::from_millis(if attempt == 0 { 200 } else { 2000 }));
+                let body = r#"{"output":"VM search proof","results":[{"url":"https://example.test","title":"VM result"}]}"#;
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap_or(());
+            }
+        });
         let first = run(
             "first",
             &a,
@@ -330,6 +408,41 @@ mod tests {
         assert!(first.stdout.starts_with("/workspace\n"));
         assert!(first.stdout.contains("ANSI environment"));
         assert_eq!(std::fs::read_to_string(a.join("proof")).unwrap(), "alpha");
+        let command = r#"exec 3<> /tools/web/search/call
+printf '%s\n' '{"id":"vm-test","input":{"query":"9P"}}' >&3
+read -r invocation <&3
+exec 3>&-
+printf '%s\n' "$invocation"
+cat "$invocation/result"
+cat "$invocation/status""#;
+        let search = run("first", &a, command);
+        assert_eq!(search.status, 0, "{} {}", search.stdout, search.stderr);
+        assert!(
+            search.stdout.contains("VM result"),
+            "{} {}",
+            search.stdout,
+            search.stderr
+        );
+        assert!(search.stdout.contains("succeeded"));
+        assert_eq!(run("first", &a, command).stdout, search.stdout);
+        let dispatch = ansi_dispatch::Dispatch::open(&database).unwrap();
+        let events = dispatch
+            .list_events(&ansi_journal::EventFilter {
+                event_type: Some("ansi.filesystem.tool.finished".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(
+            dispatch
+                .trace_object(events[0].payload["result_id"].as_str().unwrap())
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            run("second", &b, "test ! -e /tools/web/search/call").status,
+            0
+        );
         let next = run("first", &a, "printf '%s:' \"$TOKEN\"; pwd");
         assert_eq!(next.stdout, "retained:/tmp\n");
         let peer = run(
@@ -340,6 +453,48 @@ mod tests {
         assert!(peer.stdout.starts_with("unset:/workspace\n"));
         assert_eq!(run("second", &b, "true").stdout, "");
         assert_ne!(run("second", &b, "printf bad > /help").status, 0);
+        let submit = r#"exec 3<> /tools/web/search/call
+printf '%s\n' '{"id":"slow","input":{"query":"9P"}}' >&3
+read -r invocation <&3
+exec 3>&-
+printf '%s' "$invocation""#;
+        let invocation = run("first", &a, submit).stdout;
+        let interrupted = backend
+            .run(
+                "first",
+                &a,
+                &format!("cat {invocation}/result"),
+                Duration::from_secs(10),
+                &Deadline(Instant::now()),
+                &mut || Ok(()),
+            )
+            .err()
+            .expect("expected interruption");
+        assert_eq!(interrupted.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(run("second", &b, "cat /self").status, 0);
+        let result = run("first", &a, &format!("cat {invocation}/result"));
+        assert!(
+            result.stdout.contains("VM result"),
+            "{} {}",
+            result.stdout,
+            result.stderr
+        );
+        let invocation = run("first", &a, &submit.replace("\"slow\"", "\"cancelled\"")).stdout;
+        let result = run(
+            "first",
+            &a,
+            &format!(
+                "printf 'cancel\\n' > {invocation}/ctl; cat {invocation}/result; cat {invocation}/status"
+            ),
+        );
+        assert_eq!(result.status, 0, "{} {}", result.stdout, result.stderr);
+        assert!(
+            result.stdout.contains("cancelled"),
+            "{} {}",
+            result.stdout,
+            result.stderr
+        );
+        provider.join().unwrap();
         let (one, _session) = backend.session("first", &a).unwrap();
         let (two, _session) = backend.session("second", &b).unwrap();
         assert!(Arc::ptr_eq(&one, &two));

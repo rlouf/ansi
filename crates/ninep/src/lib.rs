@@ -1,12 +1,16 @@
-//! Serves passive actor views over 9P2000.L.
+//! Serves actor views and host-provided services over 9P2000.L.
 //!
 //! The host supplies actor identities and content. This transport does not
-//! execute tools, authenticate actors from pathnames, or own runtime state.
-//! The current shared attachment is suitable only for passive discovery.
+//! authenticate actors from pathnames or own runtime state. The host provides
+//! service execution and persistence. A trusted broker must expose only the
+//! appropriate actor subtree; the shared attachment is not an authentication boundary.
 
 #![warn(missing_docs)]
 
 mod filesystem;
+mod server;
+mod service;
+pub use service::{Invocation, Service};
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,7 +18,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// Owns a passive filesystem provider and its serving thread.
+/// Owns a filesystem provider and its serving thread.
 ///
 /// # Examples
 ///
@@ -61,7 +65,7 @@ impl Server {
                 Err(error) => { let _sent = ready.send(Err(error)); return; }
             };
             runtime.block_on(async move {
-                let serving = rs9p::srv::srv_async_unix(filesystem, &socket);
+                let serving = server::serve(filesystem, &socket);
                 tokio::pin!(serving);
                 let startup = async {
                     for _attempt in 0..200 {
@@ -109,6 +113,24 @@ impl Server {
             .lock()
             .map_err(|error| io::Error::other(error.to_string()))?
             .add_actor(actor, help)
+    }
+
+    /// Mounts a host-authorized service in one actor's tool namespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid names, missing actors, or duplicate mounts.
+    pub fn add_service(
+        &self,
+        actor: &str,
+        server: &str,
+        tool: &str,
+        service: Arc<dyn Service>,
+    ) -> io::Result<()> {
+        self.tree
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .add_service(actor, server, tool, service)
     }
 
     /// Returns the provider's Unix socket path.

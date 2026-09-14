@@ -8,8 +8,10 @@ publish = false
 
 [dependencies]
 async-trait = "0.1"
+serde.workspace = true
+serde_json.workspace = true
 rs9p = { git = "ssh://git@github.com/dottxt-ai/rs9p.git", rev = "41798ff37df637f42fbf429677c0a9cc526df584" }
-tokio = { version = "1", features = ["rt", "net", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt", "io-util", "net", "sync", "time", "macros"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -2,23 +2,48 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use async_trait::async_trait;
-use rs9p::srv::{FId, Filesystem};
+use crate::{Invocation, Service};
 use rs9p::{Data, DirEntry, DirEntryData, Error, FCall, GetAttrMask, QId, QIdType, Stat, Time};
+use serde::Deserialize;
+use serde_json::Value;
 
 #[derive(Default)]
-pub(crate) struct Handle(Mutex<usize>);
+pub(crate) struct Handle {
+    state: Mutex<HandleState>,
+    operation: tokio::sync::Mutex<()>,
+}
+
+#[derive(Default)]
+struct HandleState {
+    node: usize,
+    opened: Option<u32>,
+    input: Vec<u8>,
+    reply: Option<Vec<u8>>,
+    read_base: Option<u64>,
+    snapshot: Option<Arc<Vec<u8>>>,
+}
 
 #[derive(Clone)]
 pub(crate) struct ActorFilesystem(pub(crate) Arc<Mutex<Tree>>);
 
+#[derive(Clone)]
 enum Content {
     Directory(BTreeMap<String, usize>),
     File(Vec<u8>),
+    Call {
+        service: Arc<dyn Service>,
+        parent: usize,
+        path: String,
+    },
+    Input(Arc<Invocation>),
+    Status(Arc<Invocation>),
+    Result(Arc<Invocation>),
+    Control(Arc<Invocation>),
 }
 
 struct Node {
     parent: usize,
+    actor: Option<usize>,
     content: Content,
 }
 
@@ -28,6 +53,7 @@ impl Tree {
     pub(crate) fn new() -> Self {
         Self(vec![Node {
             parent: 0,
+            actor: None,
             content: Content::Directory(BTreeMap::new()),
         }])
     }
@@ -51,6 +77,7 @@ impl Tree {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let actor_node = self.insert(0, actor, Content::Directory(BTreeMap::new()));
+        self.0[actor_node].actor = Some(actor_node);
         self.insert(actor_node, "help", Content::File(help.as_bytes().to_vec()));
         self.insert(
             actor_node,
@@ -68,9 +95,92 @@ impl Tree {
         Ok(())
     }
 
+    pub(crate) fn add_service(
+        &mut self,
+        actor: &str,
+        server: &str,
+        tool: &str,
+        service: Arc<dyn Service>,
+    ) -> io::Result<()> {
+        for name in [server, tool] {
+            if name.is_empty()
+                || name.len() > 64
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid service name",
+                ));
+            }
+        }
+        let actor = self
+            .walk(0, actor)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let tools = self
+            .walk(actor, "tools")
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let group = match self.walk(tools, server) {
+            Ok(group) => group,
+            Err(_) => self.insert(tools, server, Content::Directory(BTreeMap::new())),
+        };
+        if self.walk(group, tool).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let node = self.insert(group, tool, Content::Directory(BTreeMap::new()));
+        self.insert(node, "help", Content::File(service.help().into_bytes()));
+        self.insert(
+            node,
+            "input.schema.json",
+            Content::File(format!("{}\n", service.schema()).into_bytes()),
+        );
+        self.insert(
+            node,
+            "call",
+            Content::Call {
+                service,
+                parent: node,
+                path: format!("/tools/{server}/{tool}"),
+            },
+        );
+        let help = self
+            .walk(tools, "help")
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        self.0[help].content = Content::File(
+            b"Read each /tools/SERVER/TOOL/help to discover mounted services.\n".to_vec(),
+        );
+        Ok(())
+    }
+
+    fn add_invocation(&mut self, parent: usize, invocation: Arc<Invocation>) -> rs9p::Result<()> {
+        let id = invocation.id();
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        {
+            return Err(Error::No(rs9p::errno::EINVAL));
+        }
+        if self.walk(parent, id).is_ok() {
+            return Ok(());
+        }
+        let node = self.insert(parent, id, Content::Directory(BTreeMap::new()));
+        self.insert(node, "input", Content::Input(Arc::clone(&invocation)));
+        self.insert(node, "status", Content::Status(Arc::clone(&invocation)));
+        self.insert(node, "result", Content::Result(Arc::clone(&invocation)));
+        self.insert(node, "ctl", Content::Control(invocation));
+        Ok(())
+    }
+
     fn insert(&mut self, parent: usize, name: &str, content: Content) -> usize {
         let id = self.0.len();
-        self.0.push(Node { parent, content });
+        self.0.push(Node {
+            parent,
+            actor: self.0[parent].actor,
+            content,
+        });
         let Content::Directory(children) = &mut self.0[parent].content else {
             unreachable!()
         };
@@ -79,7 +189,11 @@ impl Tree {
     }
 
     fn walk(&self, node: usize, name: &str) -> rs9p::Result<usize> {
-        let Node { parent, content } = &self.0[node];
+        let Node {
+            parent,
+            actor,
+            content,
+        } = &self.0[node];
         let Content::Directory(children) = content else {
             return Err(Error::No(rs9p::errno::ENOTDIR));
         };
@@ -87,7 +201,7 @@ impl Tree {
             return Ok(node);
         }
         if name == ".." {
-            return Ok(*parent);
+            return Ok(if *actor == Some(node) { node } else { *parent });
         }
         children
             .get(name)
@@ -98,7 +212,12 @@ impl Tree {
     fn qid(&self, id: usize) -> QId {
         let typ = match &self.0[id].content {
             Content::Directory(_) => QIdType::DIR,
-            Content::File(_) => QIdType::FILE,
+            Content::File(_)
+            | Content::Call { .. }
+            | Content::Input(_)
+            | Content::Status(_)
+            | Content::Result(_)
+            | Content::Control(_) => QIdType::FILE,
         };
         QId {
             typ,
@@ -111,6 +230,9 @@ impl Tree {
         let (mode, nlink, size) = match &self.0[id].content {
             Content::Directory(_) => (0o040555, 2, 0),
             Content::File(bytes) => (0o100444, 1, bytes.len() as u64),
+            Content::Call { .. } | Content::Control(_) => (0o100666, 1, 0),
+            Content::Input(call) => (0o100444, 1, call.input().len() as u64),
+            Content::Status(_) | Content::Result(_) => (0o100444, 1, 0),
         };
         let epoch = Time { sec: 0, nsec: 0 };
         Stat {
@@ -128,6 +250,7 @@ impl Tree {
         }
     }
 
+    #[cfg(test)]
     fn read(&self, id: usize, offset: u64, count: u32) -> rs9p::Result<Data> {
         let Content::File(bytes) = &self.0[id].content else {
             return Err(Error::No(rs9p::errno::EISDIR));
@@ -142,21 +265,24 @@ impl Tree {
 
 impl Handle {
     fn node(&self) -> usize {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .node
     }
     fn set(&self, node: usize) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = node;
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .node = node;
     }
 }
 
-#[async_trait]
-impl Filesystem for ActorFilesystem {
-    type FId = Handle;
-
-    async fn rattach(
+impl ActorFilesystem {
+    pub(crate) async fn rattach(
         &self,
-        fid: &FId<Handle>,
-        _afid: Option<&FId<Handle>>,
+        fid: &Handle,
+        _afid: Option<&Handle>,
         _uname: &str,
         aname: &str,
         _n_uname: u32,
@@ -164,20 +290,20 @@ impl Filesystem for ActorFilesystem {
         if !aname.is_empty() {
             return Err(Error::No(rs9p::errno::EACCES));
         }
-        fid.aux.set(0);
+        fid.set(0);
         Ok(FCall::RAttach {
             qid: self.0.lock().unwrap_or_else(PoisonError::into_inner).qid(0),
         })
     }
 
-    async fn rwalk(
+    pub(crate) async fn rwalk(
         &self,
-        fid: &FId<Handle>,
-        newfid: &FId<Handle>,
+        fid: &Handle,
+        newfid: &Handle,
         names: &[String],
     ) -> rs9p::Result<FCall> {
         let tree = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut node = fid.aux.node();
+        let mut node = fid.node();
         let mut wqids = Vec::new();
         for name in names {
             match tree.walk(node, name) {
@@ -189,16 +315,36 @@ impl Filesystem for ActorFilesystem {
                 Err(_error) => break,
             }
         }
-        newfid.aux.set(node);
+        newfid.set(node);
         Ok(FCall::RWalk { wqids })
     }
 
-    async fn rlopen(&self, fid: &FId<Handle>, flags: u32) -> rs9p::Result<FCall> {
-        if flags & (3 | 0o100 | 0o1000 | 0o2000) != 0 {
+    pub(crate) async fn rlopen(&self, fid: &Handle, flags: u32) -> rs9p::Result<FCall> {
+        let content = self.0.lock().unwrap_or_else(PoisonError::into_inner).0[fid.node()]
+            .content
+            .clone();
+        let writable = match content {
+            Content::Call { .. } | Content::Control(_) => true,
+            Content::Directory(_)
+            | Content::File(_)
+            | Content::Input(_)
+            | Content::Status(_)
+            | Content::Result(_) => false,
+        };
+        if flags & 3 == 3 || flags & 0o2000 != 0 {
+            return Err(Error::No(rs9p::errno::EINVAL));
+        }
+        if !writable && flags & (3 | 0o100 | 0o1000) != 0 {
             return Err(Error::No(rs9p::errno::EROFS));
         }
+        let mut state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.opened.is_some() {
+            return Err(Error::No(rs9p::errno::EBADF));
+        }
+        state.opened = Some(flags & 3);
+        drop(state);
         let tree = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let node = fid.aux.node();
+        let node = fid.node();
         if flags & 0o200000 != 0 && tree.qid(node).typ != QIdType::DIR {
             return Err(Error::No(rs9p::errno::ENOTDIR));
         }
@@ -208,19 +354,172 @@ impl Filesystem for ActorFilesystem {
         })
     }
 
-    async fn rread(&self, fid: &FId<Handle>, offset: u64, count: u32) -> rs9p::Result<FCall> {
+    pub(crate) async fn rread(&self, fid: &Handle, offset: u64, count: u32) -> rs9p::Result<FCall> {
+        if count == 0 {
+            return Ok(FCall::RRead {
+                data: Data(Vec::new()),
+            });
+        }
+        let _operation = fid.operation.lock().await;
+        let content = self.0.lock().unwrap_or_else(PoisonError::into_inner).0[fid.node()]
+            .content
+            .clone();
+        let (opened, snapshot) = {
+            let state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
+            (state.opened, state.snapshot.clone())
+        };
+        if opened.is_none() || opened == Some(1) {
+            return Err(Error::No(rs9p::errno::EBADF));
+        }
+        let bytes = match content {
+            Content::Directory(_) => return Err(Error::No(rs9p::errno::EISDIR)),
+            Content::File(bytes) => Arc::new(bytes),
+            Content::Input(call) => Arc::new(call.input()),
+            Content::Status(call) => snapshot.unwrap_or_else(|| Arc::new(call.status())),
+            Content::Result(call) => match snapshot {
+                Some(bytes) => bytes,
+                None => call
+                    .result()
+                    .await
+                    .map_err(|_| Error::No(rs9p::errno::EIO))?,
+            },
+            Content::Control(_) => Arc::new(b"cancel\n".to_vec()),
+            Content::Call { service, .. } => {
+                if opened == Some(0) {
+                    return Ok(FCall::RRead {
+                        data: slice(service.help().as_bytes(), offset, count),
+                    });
+                }
+                let mut state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.reply.is_none() {
+                    return Err(Error::No(rs9p::errno::EAGAIN));
+                }
+                let base = *state.read_base.get_or_insert(offset);
+                let Some(reply) = &state.reply else {
+                    return Err(Error::No(rs9p::errno::EAGAIN));
+                };
+                return Ok(FCall::RRead {
+                    data: slice(reply, offset.saturating_sub(base), count),
+                });
+            }
+        };
+        fid.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .snapshot = Some(Arc::clone(&bytes));
         Ok(FCall::RRead {
-            data: self.0.lock().unwrap_or_else(PoisonError::into_inner).read(
-                fid.aux.node(),
-                offset,
-                count,
-            )?,
+            data: slice(&bytes, offset, count),
         })
     }
 
-    async fn rgetattr(&self, fid: &FId<Handle>, requested: GetAttrMask) -> rs9p::Result<FCall> {
+    pub(crate) async fn rsetattr(
+        &self,
+        fid: &Handle,
+        valid: rs9p::SetAttrMask,
+        stat: rs9p::SetAttr,
+    ) -> rs9p::Result<FCall> {
+        let allowed = rs9p::SetAttrMask::SIZE | rs9p::SetAttrMask::MTIME | rs9p::SetAttrMask::CTIME;
+        if !valid.contains(rs9p::SetAttrMask::SIZE)
+            || !(valid - allowed).is_empty()
+            || stat.size != 0
+        {
+            return Err(Error::No(rs9p::errno::EROFS));
+        }
         let tree = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let node = fid.aux.node();
+        match &tree.0[fid.node()].content {
+            Content::Call { .. } | Content::Control(_) => Ok(FCall::RSetAttr),
+            Content::Directory(_)
+            | Content::File(_)
+            | Content::Input(_)
+            | Content::Status(_)
+            | Content::Result(_) => Err(Error::No(rs9p::errno::EROFS)),
+        }
+    }
+
+    pub(crate) async fn rwrite(
+        &self,
+        fid: &Handle,
+        _offset: u64,
+        data: &Data,
+    ) -> rs9p::Result<FCall> {
+        let _operation = fid.operation.lock().await;
+        let content = self.0.lock().unwrap_or_else(PoisonError::into_inner).0[fid.node()]
+            .content
+            .clone();
+        let mut state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.opened != Some(1) && state.opened != Some(2) {
+            return Err(Error::No(rs9p::errno::EBADF));
+        }
+        if state.reply.is_some() {
+            return Err(Error::No(rs9p::errno::EBUSY));
+        }
+        if state.input.len().saturating_add(data.0.len()) > 65536 {
+            return Err(Error::No(rs9p::errno::EFBIG));
+        }
+        state.input.extend_from_slice(&data.0);
+        let Some(end) = state.input.iter().position(|byte| *byte == b'\n') else {
+            return Ok(FCall::RWrite {
+                count: data.0.len() as u32,
+            });
+        };
+        if end + 1 != state.input.len() {
+            state.input.clear();
+            return Err(Error::No(rs9p::errno::EINVAL));
+        }
+        match content {
+            Content::Call {
+                service,
+                parent,
+                path,
+            } => {
+                let request: CallRequest = match serde_json::from_slice(&state.input) {
+                    Ok(request) => request,
+                    Err(_) => {
+                        state.input.clear();
+                        return Err(Error::No(rs9p::errno::EINVAL));
+                    }
+                };
+                if request.id.is_empty() || request.id.len() > 128 {
+                    state.input.clear();
+                    return Err(Error::No(rs9p::errno::EINVAL));
+                }
+                state.input.clear();
+                let invocation = service
+                    .call(&request.id, request.input)
+                    .map_err(service_error)?;
+                let reply = format!("{path}/{}\n", invocation.id());
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .add_invocation(parent, invocation)?;
+                state.reply = Some(reply.into_bytes());
+            }
+            Content::Control(invocation) => {
+                if state.input != b"cancel\n" {
+                    state.input.clear();
+                    return Err(Error::No(rs9p::errno::EINVAL));
+                }
+                invocation.cancel();
+                state.reply = Some(Vec::new());
+            }
+            Content::Directory(_)
+            | Content::File(_)
+            | Content::Input(_)
+            | Content::Status(_)
+            | Content::Result(_) => return Err(Error::No(rs9p::errno::EROFS)),
+        }
+        Ok(FCall::RWrite {
+            count: data.0.len() as u32,
+        })
+    }
+
+    pub(crate) async fn rgetattr(
+        &self,
+        fid: &Handle,
+        requested: GetAttrMask,
+    ) -> rs9p::Result<FCall> {
+        let tree = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let node = fid.node();
         Ok(FCall::RGetAttr {
             valid: requested & GetAttrMask::BASIC,
             qid: tree.qid(node),
@@ -228,9 +527,14 @@ impl Filesystem for ActorFilesystem {
         })
     }
 
-    async fn rreaddir(&self, fid: &FId<Handle>, offset: u64, count: u32) -> rs9p::Result<FCall> {
+    pub(crate) async fn rreaddir(
+        &self,
+        fid: &Handle,
+        offset: u64,
+        count: u32,
+    ) -> rs9p::Result<FCall> {
         let tree = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let node = fid.aux.node();
+        let node = fid.node();
         let Content::Directory(children) = &tree.0[node].content else {
             return Err(Error::No(rs9p::errno::ENOTDIR));
         };
@@ -246,7 +550,12 @@ impl Filesystem for ActorFilesystem {
             }
             let typ = match &tree.0[child].content {
                 Content::Directory(_) => 4,
-                Content::File(_) => 8,
+                Content::File(_)
+                | Content::Call { .. }
+                | Content::Input(_)
+                | Content::Status(_)
+                | Content::Result(_)
+                | Content::Control(_) => 8,
             };
             let entry = DirEntry {
                 qid: tree.qid(child),
@@ -262,7 +571,7 @@ impl Filesystem for ActorFilesystem {
         Ok(FCall::RReadDir { data })
     }
 
-    async fn rclunk(&self, _fid: &FId<Handle>) -> rs9p::Result<FCall> {
+    pub(crate) async fn rclunk(&self, _fid: &Handle) -> rs9p::Result<FCall> {
         Ok(FCall::RClunk)
     }
 }
@@ -290,4 +599,33 @@ mod tests {
         assert!(tree.add_actor("../escape", "bad").is_err());
         assert!(tree.walk(help, "..").is_err());
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CallRequest {
+    id: String,
+    input: Value,
+}
+
+fn slice(bytes: &[u8], offset: u64, count: u32) -> Data {
+    let start = usize::try_from(offset)
+        .unwrap_or(usize::MAX)
+        .min(bytes.len());
+    let end = start.saturating_add(count as usize).min(bytes.len());
+    Data(bytes[start..end].to_vec())
+}
+
+fn service_error(error: io::Error) -> Error {
+    let kind = error.kind();
+    let code = if kind == io::ErrorKind::PermissionDenied {
+        rs9p::errno::EACCES
+    } else if kind == io::ErrorKind::InvalidInput {
+        rs9p::errno::EINVAL
+    } else if kind == io::ErrorKind::AlreadyExists {
+        rs9p::errno::EEXIST
+    } else {
+        rs9p::errno::EIO
+    };
+    Error::No(code)
 }

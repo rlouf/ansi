@@ -85,3 +85,232 @@ fn serves_actor_added_after_attachment_and_rejects_writes() {
     drop(server);
     assert!(!path.exists());
 }
+use ansi_ninep::{Invocation, Service};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct Deferred {
+    calls: AtomicUsize,
+    invocations: Mutex<BTreeMap<String, Arc<Invocation>>>,
+}
+impl Service for Deferred {
+    fn help(&self) -> String {
+        "Search help\n".into()
+    }
+    fn schema(&self) -> Value {
+        json!({"type":"object"})
+    }
+    fn call(&self, key: &str, input: Value) -> std::io::Result<Arc<Invocation>> {
+        let mut calls = self.invocations.lock().unwrap();
+        if let Some(call) = calls.get(key) {
+            return Ok(Arc::clone(call));
+        }
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let call = Arc::new(Invocation::new(key, input));
+        calls.insert(key.into(), Arc::clone(&call));
+        Ok(call)
+    }
+}
+
+fn send(stream: &mut UnixStream, tag: u16, body: FCall) {
+    let mut bytes = Vec::new();
+    rs9p::serialize::write_msg(&mut bytes, &Msg { tag, body }).unwrap();
+    stream
+        .write_all(&(bytes.len() as u32 + 4).to_le_bytes())
+        .unwrap();
+    stream.write_all(&bytes).unwrap();
+}
+fn receive(stream: &mut UnixStream) -> Msg {
+    let mut size = [0; 4];
+    stream.read_exact(&mut size).unwrap();
+    let mut bytes = vec![0; u32::from_le_bytes(size) as usize - 4];
+    stream.read_exact(&mut bytes).unwrap();
+    rs9p::serialize::read_msg(&mut bytes.as_slice()).unwrap()
+}
+fn connect(path: &std::path::Path) -> UnixStream {
+    let mut stream = UnixStream::connect(path).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    exchange(
+        &mut stream,
+        FCall::TVersion {
+            msize: 8192,
+            version: "9P2000.L".into(),
+        },
+    );
+    exchange(
+        &mut stream,
+        FCall::TAttach {
+            fid: 0,
+            afid: u32::MAX,
+            uname: "untrusted-name".into(),
+            aname: "".into(),
+            n_uname: 0,
+        },
+    );
+    stream
+}
+fn open(stream: &mut UnixStream, fid: u32, path: &str, flags: u32) {
+    let mut names = Vec::new();
+    for name in path.split('/') {
+        names.push(name.into());
+    }
+    let reply = exchange(
+        stream,
+        FCall::TWalk {
+            fid: 0,
+            newfid: fid,
+            wnames: names.clone(),
+        },
+    );
+    let FCall::RWalk { wqids } = reply else {
+        panic!("walk: {reply:?}");
+    };
+    assert_eq!(wqids.len(), names.len());
+    let reply = exchange(stream, FCall::TlOpen { fid, flags });
+    let FCall::RlOpen { qid: _, iounit: _ } = reply else {
+        panic!("{reply:?}");
+    };
+}
+fn write(stream: &mut UnixStream, fid: u32, bytes: &[u8]) -> FCall {
+    exchange(
+        stream,
+        FCall::TWrite {
+            fid,
+            offset: 0,
+            data: rs9p::Data(bytes.to_vec()),
+        },
+    )
+}
+fn read(stream: &mut UnixStream, fid: u32, offset: u64) -> Vec<u8> {
+    let reply = exchange(
+        stream,
+        FCall::TRead {
+            fid,
+            offset,
+            count: 4096,
+        },
+    );
+    let FCall::RRead { data } = reply else {
+        panic!("read: {reply:?}");
+    };
+    data.0
+}
+
+#[test]
+fn complete_writes_admit_and_blocked_reads_can_be_flushed_independently() {
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let server = ansi_ninep::Server::bind(directory.path().join("view.sock")).unwrap();
+    server.add_actor("a", "Actor A\n").unwrap();
+    server.add_actor("b", "Actor B\n").unwrap();
+    let service = Arc::new(Deferred::default());
+    server
+        .add_service("a", "web", "search", service.clone())
+        .unwrap();
+    let mut stream = connect(server.socket());
+    open(&mut stream, 1, "a/tools/web/search/call", 0);
+    assert_eq!(read(&mut stream, 1, 0), b"Search help\n");
+    assert_eq!(service.calls.load(Ordering::SeqCst), 0);
+    open(&mut stream, 2, "a/tools/web/search/call", 2);
+    write(&mut stream, 2, b"{\"id\":\"42\",");
+    assert_eq!(service.calls.load(Ordering::SeqCst), 0);
+    write(&mut stream, 2, b"\"input\":{\"query\":\"9P\"}}\n");
+    let receipt = read(&mut stream, 2, 47);
+    assert_eq!(receipt, b"/tools/web/search/42\n");
+    assert_eq!(read(&mut stream, 2, 47 + receipt.len() as u64), b"");
+    assert_eq!(service.calls.load(Ordering::SeqCst), 1);
+    open(&mut stream, 3, "a/tools/web/search/call", 2);
+    write(
+        &mut stream,
+        3,
+        b"{\"id\":\"42\",\"input\":{\"query\":\"9P\"}}\n",
+    );
+    assert_eq!(service.calls.load(Ordering::SeqCst), 1);
+    open(&mut stream, 4, "a/tools/web/search/42/result", 0);
+    open(&mut stream, 5, "b/help", 0);
+    send(
+        &mut stream,
+        50,
+        FCall::TRead {
+            fid: 4,
+            offset: 0,
+            count: 4096,
+        },
+    );
+    send(
+        &mut stream,
+        51,
+        FCall::TRead {
+            fid: 5,
+            offset: 0,
+            count: 4096,
+        },
+    );
+    let response = receive(&mut stream);
+    assert_eq!(response.tag, 51);
+    send(&mut stream, 52, FCall::TFlush { oldtag: 50 });
+    assert_eq!(receive(&mut stream).tag, 52);
+    let call = Arc::clone(service.invocations.lock().unwrap().get("42").unwrap());
+    assert!(!call.cancellation().load(Ordering::SeqCst));
+    call.finish(json!({"ok":true}), "succeeded");
+    send(
+        &mut stream,
+        50,
+        FCall::TRead {
+            fid: 4,
+            offset: 0,
+            count: 4096,
+        },
+    );
+    let response = receive(&mut stream);
+    assert_eq!(response.tag, 50);
+    let FCall::RRead { data } = response.body else {
+        panic!("result");
+    };
+    assert_eq!(
+        serde_json::from_slice::<Value>(&data.0).unwrap(),
+        json!({"ok":true})
+    );
+    assert!(read(&mut stream, 4, data.0.len() as u64).is_empty());
+    let reply = exchange(
+        &mut stream,
+        FCall::TWalk {
+            fid: 0,
+            newfid: 8,
+            wnames: vec!["a".into(), "..".into(), "b".into()],
+        },
+    );
+    let FCall::RWalk { wqids } = reply else {
+        panic!("walk");
+    };
+    assert_eq!(
+        wqids.len(),
+        2,
+        "actor-root parent must not expose another actor"
+    );
+}
+
+#[test]
+fn incomplete_and_multiple_requests_do_not_admit_work() {
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let server = ansi_ninep::Server::bind(directory.path().join("view.sock")).unwrap();
+    server.add_actor("a", "help").unwrap();
+    let service = Arc::new(Deferred::default());
+    server
+        .add_service("a", "web", "search", service.clone())
+        .unwrap();
+    let mut stream = connect(server.socket());
+    open(&mut stream, 1, "a/tools/web/search/call", 2);
+    write(&mut stream, 1, b"{\"id\":\"lost\"");
+    exchange(&mut stream, FCall::TClunk { fid: 1 });
+    open(&mut stream, 2, "a/tools/web/search/call", 2);
+    let response = write(&mut stream, 2, b"{}\n{}\n");
+    let FCall::RlError { ecode: _ } = response else {
+        panic!("expected rejection");
+    };
+    assert_eq!(service.calls.load(Ordering::SeqCst), 0);
+}

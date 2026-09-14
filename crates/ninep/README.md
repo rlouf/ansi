@@ -1,8 +1,9 @@
 # ANSI 9P provider
 
-`ansi-ninep` serves a passive actor filesystem over a private Unix socket using
-the pinned `rs9p` transport already tested by the shell prototype. ANSI owns the
-provider; `ansi-shell` supplies the VM, mount, and Bash execution.
+`ansi-ninep` serves actor views and host-provided services over a private Unix
+socket. It reuses the pinned `rs9p` wire codec, with concurrent request dispatch
+so blocking result reads do not hold up unrelated requests or flushes.
+`ansi-shell` supplies the shared VM, mounts, and Bash execution.
 
 ```text
 /
@@ -10,29 +11,58 @@ provider; `ansi-shell` supplies the VM, mount, and Bash execution.
     help
     self
     skills/help
-    tools/help
+    tools/
+      help
+      web/search/
+        help
+        input.schema.json
+        call
+        <invocation-id>/
+          input
+          status
+          result
+          ctl
 ```
 
-The host may add actor views after the guest attaches. The shell mounts this
-root once and binds only the selected actor directory into each session.
-All current files are immutable and read-only, including through a writable
-kernel mount. Names are host-assigned; a client-provided pathname or 9P user
-name is not actor authentication.
+The broker mounts this root once and binds only the selected actor subtree into
+each session. The shared attachment itself is privileged: neither pathnames nor
+9P user names authenticate a caller. The host binds a service instance to each
+authorized actor; the guest cannot supply a different session ID in the input.
+The broker mount and its socket must remain inaccessible to agent processes.
 
-The host starts one provider and one VM per runtime, lazily on first use, and
-keeps per-session Bash state across model turns. Provider and controller stop
-with the owning runtime. Workspaces remain ordinary host directories.
+A read-only open of `call` returns help. A writable open allocates nothing.
+Writing one complete JSON line admits an invocation; reading the same handle
+returns its path. Close the handle after reading the receipt. Requests are
+bounded to 64 KiB and carry an idempotency key:
 
-This slice does not implement `call`, agent management, or tool persistence.
-Those operations belong to ANSI's runtime/service layer, not to the shell
-runner. The older `ansi-filesystem` exchange executes on read and is not used
-as the new keyed `call` protocol. No second execution scheduler or journal is
-introduced here.
+```sh
+exec 3<> /tools/web/search/call
+printf '%s\n' '{"id":"search-1","input":{"query":"9P filesystem services"}}' >&3
+read -r invocation <&3
+exec 3>&-
+jq '.metadata.sources' "$invocation/result"
+```
 
-Before writable services are exposed, replace the shared-attachment identity
-assumption with a trusted actor binding. The pinned rs9p server also serializes
-requests per connection; blocking results require cancellable concurrent
-request dispatch so they cannot block unrelated reads or flushes.
+Reusing the key with the same input recovers the invocation; changing the input
+is rejected. `result` blocks until completion, then returns a JSON document and
+EOF. Cancelling a read or closing the receipt handle does not cancel the work.
+Write `cancel` followed by a newline to `ctl` to request cancellation. Status and
+result reads are stable within an open handle. Synthetic files report size zero;
+read them to EOF rather than using their stat size. Linux mounts use `cache=none`.
+
+ANSI currently mounts web search for Codex Responses models, reusing its existing
+host web client and authentication. Credentials never enter the VM. Admission is
+journaled before execution, and completion before publishing the result. Inputs
+and results live in the existing content-addressed object store; journal events
+reference their addresses. Bash can filter results without sending the full
+result to the model. Reissuing a key after a runtime restart restores its retained
+result; an admission with no completion reports an unknown outcome and is not
+replayed. Invocation directories are restored on demand by reissuing the key.
+There is currently a limit of 128 retained invocations per live session.
+
+The host keeps one provider and one VM per runtime. Workspaces remain ordinary
+host directories. Agent management and MCP adapters are not implemented here.
+Execution and persistence belong to the host service, not to this transport.
 
 ```sh
 cargo test -p ansi-ninep

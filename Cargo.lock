@@ -156,6 +156,8 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "rs9p",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
 ]

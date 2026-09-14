@@ -110,7 +110,7 @@ pub struct AgentProgress {
 
 /// Sends one agent worker's facts and observations to the runtime actor.
 #[derive(Clone, Debug)]
-struct AgentEventSink {
+pub(super) struct AgentEventSink {
     sender: mpsc::Sender<RuntimeCommand>,
 }
 
@@ -147,7 +147,11 @@ impl AgentEventSink {
             .recv()
             .map_err(|_error| RuntimeError::new("the runtime actor stopped"))?
     }
-    fn record(&self, event_id: &str, draft: &DraftEvent) -> Result<String, ansi_agent::AgentError> {
+    pub(super) fn record(
+        &self,
+        event_id: &str,
+        draft: &DraftEvent,
+    ) -> Result<String, ansi_agent::AgentError> {
         let (reply, receiver) = mpsc::channel();
         self.sender
             .send(RuntimeCommand::RecordAgentDraft {
@@ -172,7 +176,10 @@ impl AgentEventSink {
         let _sent = self.sender.send(RuntimeCommand::AgentProgress { progress });
     }
 
-    fn record_trace(&self, trace: &ansi_agent::TraceBatch) -> Result<(), ansi_agent::AgentError> {
+    pub(super) fn record_trace(
+        &self,
+        trace: &ansi_agent::TraceBatch,
+    ) -> Result<(), ansi_agent::AgentError> {
         let (reply, receiver) = mpsc::channel();
         self.sender
             .send(RuntimeCommand::RecordAgentTrace {
@@ -568,6 +575,23 @@ impl AgentExecutor {
                 AttemptFailureCode::AgentExecutionFailed,
             ));
         };
+        if vm_shell && let Some(shell) = &self.shell {
+            let context = web_search
+                .clone()
+                .map(|config| super::shell_backend::WebContext {
+                    config,
+                    session: task.session_id.clone(),
+                    run: task.run_id.clone(),
+                    database: self.database.clone(),
+                    sink: task.event_sink.clone(),
+                });
+            if let Err(error) = shell.configure_web(&task.session_id, context) {
+                return AgentExecution::Failed(AgentExecutionError::new(
+                    error.to_string(),
+                    AttemptFailureCode::AgentExecutionFailed,
+                ));
+            }
+        }
         let plugin_request = if vm_shell {
             Ok(None)
         } else {
