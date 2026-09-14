@@ -505,6 +505,12 @@ impl ProjectRevision {
             let agent = load_agent(&path).map_err(|error| {
                 ProjectError::new(format!("cannot load agent '{}': {error}", path.display()))
             })?;
+            if let Some((key, _value)) = agent.extensions.iter().next() {
+                return Err(ProjectError::new(format!(
+                    "cannot load agent '{}': unknown frontmatter key {key:?}",
+                    path.display()
+                )));
+            }
             let slug = agent.slug.clone();
             if agents.insert(slug.clone(), agent).is_some() {
                 return Err(ProjectError::new(format!(

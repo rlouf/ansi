@@ -94,9 +94,13 @@ fn complete_agent_matches_python_declaration_behavior() {
         egress,
         locks,
         plugins,
+        jobs,
+        max_model_calls,
         extensions,
     } = spec;
     assert!(plugins.is_empty());
+    assert_eq!(jobs, None);
+    assert_eq!(max_model_calls, None);
 
     assert_eq!(slug, "slack-qa");
     assert_eq!(name, "Slack Q&A");
@@ -726,6 +730,13 @@ fn every_core_declaration_rejects_the_wrong_shape() {
         ("retry:\n  jitter: true\n", "retry"),
         ("base_dir: ''\n", "base_dir"),
         ("base_dir: false\n", "base_dir"),
+        ("jobs: 3\n", "jobs"),
+        ("jobs:\n  max_depth: 0\n", "jobs.max_depth"),
+        ("jobs:\n  max_outstanding: many\n", "jobs.max_outstanding"),
+        ("jobs:\n  max_executing: -1\n", "jobs.max_executing"),
+        ("jobs:\n  max_tokens: 1\n", "jobs"),
+        ("max_model_calls: 0\n", "max_model_calls"),
+        ("max_model_calls: unlimited\n", "max_model_calls"),
     ];
 
     for (declaration, expected_field) in cases {
@@ -734,6 +745,37 @@ fn every_core_declaration_rejects_the_wrong_shape() {
         assert_eq!(error.kind(), SpecErrorKind::InvalidField);
         assert_eq!(error.field(), Some(*expected_field));
     }
+}
+
+#[test]
+fn job_limits_and_model_call_budgets_are_typed_fields() {
+    let spec = parse_agent(
+        "worker",
+        b"---\nname: Worker\ndescription: Works.\njobs:\n  max_depth: 2\n  max_executing: 1\nmax_model_calls: 7\n---\nWork.\n",
+    )
+    .unwrap();
+    assert_eq!(
+        spec.jobs,
+        Some(ansi_manifest::JobsSpec {
+            max_depth: Some(2),
+            max_outstanding: None,
+            max_executing: Some(1),
+        })
+    );
+    assert_eq!(spec.max_model_calls, Some(7));
+    assert!(spec.extensions.is_empty());
+
+    let json = serde_json::to_value(&spec).unwrap();
+    assert_eq!(json["jobs"]["max_depth"], 2);
+    assert_eq!(json["max_model_calls"], 7);
+    let plain = parse_agent(
+        "worker",
+        b"---\nname: Worker\ndescription: Works.\n---\nWork.\n",
+    )
+    .unwrap();
+    let plain = serde_json::to_value(&plain).unwrap();
+    assert!(plain.get("jobs").is_none());
+    assert!(plain.get("max_model_calls").is_none());
 }
 
 #[test]

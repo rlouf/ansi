@@ -532,9 +532,7 @@ impl AgentExecutor {
             },
             max_model_calls: task
                 .agent
-                .extensions
-                .get("max_model_calls")
-                .and_then(Value::as_u64)
+                .max_model_calls
                 .and_then(|calls| usize::try_from(calls).ok())
                 .unwrap_or(25),
             model_name: Some(model.name),

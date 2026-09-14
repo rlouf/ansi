@@ -14,8 +14,8 @@ use yaml_serde::Value as YamlValue;
 
 use crate::error::{AgentSpecError, ManifestError, ManifestErrorKind, SpecErrorKind};
 use crate::spec::{
-    scheduled_event_type, AgentSpec, EgressBinding, ExecutorSpec, IngressBinding, ModelSpec,
-    RetrySpec, ScheduleEntry,
+    scheduled_event_type, AgentSpec, EgressBinding, ExecutorSpec, IngressBinding, JobsSpec,
+    ModelSpec, RetrySpec, ScheduleEntry,
 };
 
 /// Loads one authored agent from a Markdown file.
@@ -93,6 +93,8 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
     let base_dir = take_base_dir(&mut frontmatter)?;
     let locks = take_locks(&mut frontmatter)?;
     let plugins = take_plugins(&mut frontmatter)?;
+    let jobs = take_jobs(&mut frontmatter)?;
+    let max_model_calls = take_positive_integer(&mut frontmatter, "max_model_calls")?;
 
     if !schedules.is_empty() {
         let scheduled = scheduled_event_type(&slug);
@@ -124,8 +126,52 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
         egress,
         locks,
         plugins,
+        jobs,
+        max_model_calls,
         extensions: frontmatter,
     })
+}
+
+fn take_jobs(values: &mut Map<String, Value>) -> Result<Option<JobsSpec>, AgentSpecError> {
+    let Some(value) = values.remove("jobs") else {
+        return Ok(None);
+    };
+    if value == Value::Null {
+        return Ok(None);
+    }
+    let Value::Object(mut value) = value else {
+        return Err(invalid_field("jobs", "expected an object"));
+    };
+    reject_unknown_fields(
+        &value,
+        &["max_depth", "max_outstanding", "max_executing"],
+        "jobs",
+    )?;
+    let max_depth = take_positive_integer(&mut value, "jobs.max_depth")?;
+    let max_outstanding = take_positive_integer(&mut value, "jobs.max_outstanding")?;
+    let max_executing = take_positive_integer(&mut value, "jobs.max_executing")?;
+    Ok(Some(JobsSpec {
+        max_depth,
+        max_outstanding,
+        max_executing,
+    }))
+}
+
+/// Removes `field` (its last dotted segment names the map key) and requires
+/// a positive integer when it is present.
+fn take_positive_integer(
+    values: &mut Map<String, Value>,
+    field: &'static str,
+) -> Result<Option<u64>, AgentSpecError> {
+    let key = field.rsplit('.').next().unwrap_or(field);
+    match values.remove(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => match number.as_u64() {
+            Some(number) if number > 0 => Ok(Some(number)),
+            _ => Err(invalid_field(field, "must be a positive integer")),
+        },
+        Some(_) => Err(invalid_field(field, "must be a positive integer")),
+    }
 }
 
 /// Stores one flat authored skill with its content identity.

@@ -1878,12 +1878,12 @@ fn declared_agents_see_the_skills_they_declare() {
     write_agent(
         &workspace,
         "map",
-        "---\nname: Map\ndescription: Maps.\ntools: [read]\nskills: [tidy]\n---\nDraw maps.\n",
+        "---\nname: Map\ndescription: Maps.\nskills: [tidy]\n---\nDraw maps.\n",
     );
     write_agent(
         &workspace,
         "plain",
-        "---\nname: Plain\ndescription: Plain.\ntools: [read]\nskills: []\n---\nDo plain things.\n",
+        "---\nname: Plain\ndescription: Plain.\nskills: []\n---\nDo plain things.\n",
     );
     for slug in ["map", "plain"] {
         let mut host = InteractiveHost::open(InteractiveConfig {
@@ -1913,7 +1913,7 @@ fn a_declared_agent_naming_an_unknown_skill_is_refused() {
     write_agent(
         &workspace,
         "map",
-        "---\nname: Map\ndescription: Maps.\ntools: [read]\nskills: [nope]\n---\nDraw maps.\n",
+        "---\nname: Map\ndescription: Maps.\nskills: [nope]\n---\nDraw maps.\n",
     );
     let error = InteractiveHost::open(InteractiveConfig {
         model: None,

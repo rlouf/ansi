@@ -66,16 +66,20 @@ impl Default for JobLimits {
 
 impl JobLimits {
     pub(crate) fn from_agent(agent: &AgentSpec) -> Result<Self, String> {
-        let limits: Self = match agent.extensions.get("jobs") {
-            Some(value) => {
-                serde_json::from_value(value.clone()).map_err(|error| error.to_string())?
-            }
-            None => Self::default(),
+        let defaults = Self::default();
+        let Some(jobs) = agent.jobs else {
+            return Ok(defaults);
         };
-        if limits.max_depth == 0 || limits.max_outstanding == 0 || limits.max_executing == 0 {
-            return Err("job limits must be positive".to_owned());
-        }
-        Ok(limits)
+        let limit = |authored: Option<u64>, default: usize| match authored {
+            None => Ok(default),
+            Some(0) => Err("job limits must be positive".to_owned()),
+            Some(value) => usize::try_from(value).map_err(|error| error.to_string()),
+        };
+        Ok(Self {
+            max_depth: limit(jobs.max_depth, defaults.max_depth)?,
+            max_outstanding: limit(jobs.max_outstanding, defaults.max_outstanding)?,
+            max_executing: limit(jobs.max_executing, defaults.max_executing)?,
+        })
     }
 }
 

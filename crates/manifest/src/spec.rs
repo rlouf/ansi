@@ -116,6 +116,31 @@ pub struct ScheduleEntry {
     pub catchup: Option<String>,
 }
 
+/// Bounds the delegated job tree rooted at one agent.
+///
+/// Each limit is a positive integer; an absent limit leaves the host default.
+///
+/// # Examples
+///
+/// ```
+/// let jobs = ansi_manifest::JobsSpec {
+///     max_depth: Some(2),
+///     max_outstanding: None,
+///     max_executing: Some(1),
+/// };
+/// assert_eq!(jobs.max_depth, Some(2));
+/// ```
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobsSpec {
+    /// Bounds how deep delegated jobs may nest.
+    pub max_depth: Option<u64>,
+    /// Bounds queued, waiting, and executing jobs together.
+    pub max_outstanding: Option<u64>,
+    /// Bounds concurrently executing jobs.
+    pub max_executing: Option<u64>,
+}
+
 /// Selects a named model profile for an authored agent.
 ///
 /// # Examples
@@ -308,6 +333,12 @@ pub struct AgentSpec {
     /// agent may run: `read`, `write`. Absent means no plugin at all.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugins: BTreeMap<String, Vec<String>>,
+    /// Bounds the delegated job tree rooted at this agent when authored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<JobsSpec>,
+    /// Bounds model calls per invocation when authored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_model_calls: Option<u64>,
     /// Preserves non-core frontmatter for later validation.
     pub extensions: Map<String, Value>,
 }

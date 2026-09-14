@@ -75,8 +75,6 @@ pub struct AgentValidationContext<'a> {
     pub events: Option<&'a EventRegistry>,
     /// Supplies known skill names when skill references should be checked.
     pub skill_names: Option<&'a BTreeSet<String>>,
-    /// Supplies known capabilities when tool references should be checked.
-    pub capabilities: Option<&'a BTreeMap<String, CapabilitySpec>>,
     /// Supplies connector ownership and binding schemas when bindings should be checked.
     pub connectors: Option<&'a BTreeMap<String, ConnectorSpec>>,
     /// Supplies known executor providers when provider references should be checked.
@@ -199,7 +197,6 @@ pub fn compile_project(input: AgentProjectInput) -> Result<AgentProject, Manifes
         let context = AgentValidationContext {
             events: Some(&events),
             skill_names: Some(&skill_names),
-            capabilities: Some(&capabilities_by_id),
             connectors: Some(&connectors_by_id),
             executor_providers: Some(&executor_providers_by_id),
         };
