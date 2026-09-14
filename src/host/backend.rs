@@ -377,16 +377,13 @@ impl Backend {
                     .ok()
                     .flatten()
                     .and_then(|item| item.session_id().map(|id| id.as_str().to_owned()));
-                let events = dispatch
-                    .list_events(&ansi_journal::EventFilter {
-                        session_id: session,
-                        after_cursor: Some(*after),
-                        limit: Some(256),
-                        ..ansi_journal::EventFilter::default()
-                    })
-                    .unwrap_or_default();
-                for event in events {
-                    *after = event.cursor.unwrap_or(*after);
+                let Ok(batch) =
+                    super::observation::read_events(dispatch, session.as_deref(), *after)
+                else {
+                    return progress;
+                };
+                *after = batch.next;
+                for event in batch.events {
                     progress.push(TurnProgress::Event(event));
                 }
                 progress

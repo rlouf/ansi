@@ -18,9 +18,9 @@ pub(super) fn run_interactive(
     let mut terminal = TerminalRepl::with_skill_names(&backend.skill_names());
     let selected = std::sync::Arc::new(std::sync::Mutex::new(backend.session_name().to_owned()));
     if let Some((database, frontend)) = observation {
-        let mut observer =
+        let observer =
             super::observer::Observer::new(database, frontend, std::sync::Arc::clone(&selected))?;
-        terminal.observe(Box::new(move || observer.poll()));
+        terminal.observe(Box::new(observer));
     }
     loop {
         *selected

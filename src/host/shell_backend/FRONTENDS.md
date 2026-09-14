@@ -105,3 +105,25 @@ Conversation and tool invocation records remain journal-backed. Process identiti
 leases, PTYs, and open flags are live resources and are never reconstructed from
 journal history. Workspace and service identities remain stable across Bash
 replacement, so existing invocation paths and recovery keys retain their meaning.
+
+## Observation and delivery
+
+`host::observation` reads bounded batches of up to 256 retained events after an
+explicit cursor. Remote foreground turn-following uses this reader too. Background
+subscriptions project those events into structured message/output items; they do
+not render terminal text. Existing local live observations still use the runtime's
+broadcast channel, since uncommitted model deltas are not retained journal events.
+Both paths reuse the existing output projection rather than changing event meaning.
+
+The CLI renders a pending batch and retains it until the external printer accepts
+it. A full queue neither advances the subscription cursor nor changes the prompt
+number. Rendering failure leaves the journal cursor unchanged. Switching sessions
+discards only an unaccepted batch, so returning to that session replays it. Accepted
+cursors and prompt numbers are tracked independently per session. A newly attached
+frontend replays retained history; a consumer retaining a cursor can reopen the
+shared reader from that cursor. This promises queue acceptance, not durable proof
+that a human saw the output before a terminal crash.
+
+Turn numbering uses the existing turn projection, which can be ahead of an event
+batch while more journal entries are being replayed. No new cross-query snapshot
+or journal retention guarantee is introduced by this refactor.

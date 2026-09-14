@@ -37,6 +37,7 @@ pub mod runtime;
 pub mod runtime_services;
 pub mod server;
 pub mod services;
+pub(crate) mod observation;
 mod shell_backend;
 pub(crate) mod terminal;
 mod timeline;

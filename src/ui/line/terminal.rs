@@ -30,6 +30,25 @@ pub struct TerminalRepl {
     observed_turn: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
+pub(crate) trait BackgroundObserver: Send {
+    fn poll(&mut self) -> (Vec<String>, u64);
+    fn acknowledge(&mut self);
+}
+
+fn publish_observation(
+    observer: &mut dyn BackgroundObserver,
+    mut send: impl FnMut(String) -> bool,
+) -> Option<u64> {
+    let (lines, next) = observer.poll();
+    let message = lines.join("\n");
+    if message.is_empty() || send(message) {
+        observer.acknowledge();
+        Some(next)
+    } else {
+        None
+    }
+}
+
 impl TerminalRepl {
     /// Creates a reedline editor with persistent history and bracketed paste.
     ///
@@ -87,7 +106,7 @@ impl TerminalRepl {
         }
     }
 
-    pub(crate) fn observe(&mut self, mut poll: Box<dyn FnMut() -> (Vec<String>, u64) + Send>) {
+    pub(crate) fn observe(&mut self, mut observer: Box<dyn BackgroundObserver>) {
         if let Some(editor) = self.editor.take() {
             let printer = reedline::ExternalPrinter::default();
             let sender = printer.sender();
@@ -95,17 +114,11 @@ impl TerminalRepl {
             let stopping = std::sync::Arc::clone(&stop);
             let turn = std::sync::Arc::clone(&self.observed_turn);
             let thread = std::thread::spawn(move || {
-                let mut pending = None;
                 while !stopping.load(std::sync::atomic::Ordering::Relaxed) {
-                    let message = pending.take().unwrap_or_else(|| {
-                        let (lines, next) = poll();
+                    if let Some(next) = publish_observation(observer.as_mut(), |message| {
+                        sender.try_send(message).is_ok()
+                    }) {
                         turn.store(next, std::sync::atomic::Ordering::Relaxed);
-                        lines.join("\n")
-                    });
-                    if !message.is_empty()
-                        && let Err(error) = sender.try_send(message)
-                    {
-                        pending = Some(error.into_inner());
                     }
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
@@ -399,5 +412,42 @@ mod tests {
             decode_signal(Signal::CtrlD, 12).unwrap(),
             ReplEvent::QuitRequested
         );
+    }
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+
+    #[test]
+    fn full_display_queue_does_not_acknowledge_or_advance_prompt() {
+        struct Observer {
+            accepted: usize,
+        }
+        impl BackgroundObserver for Observer {
+            fn poll(&mut self) -> (Vec<String>, u64) {
+                (vec!["hello".into()], 7)
+            }
+            fn acknowledge(&mut self) {
+                self.accepted += 1;
+            }
+        }
+        let printer = reedline::ExternalPrinter::default();
+        let sender = printer.sender();
+        while sender.try_send("occupied".into()).is_ok() {}
+        let mut observer = Observer { accepted: 0 };
+        assert_eq!(
+            publish_observation(&mut observer, |message| sender.try_send(message).is_ok()),
+            None
+        );
+        assert_eq!(observer.accepted, 0);
+        let receiver = printer.receiver();
+        while receiver.try_recv().is_ok() {}
+        assert_eq!(
+            publish_observation(&mut observer, |message| sender.try_send(message).is_ok()),
+            Some(7)
+        );
+        assert_eq!(observer.accepted, 1);
+        assert_eq!(receiver.try_recv().unwrap(), "hello");
     }
 }
