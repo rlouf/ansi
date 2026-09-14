@@ -1655,3 +1655,50 @@ fn skill_markdown_rejects_invalid_names_and_missing_descriptions() {
     assert_eq!(missing_description.subject(), Some("code-review"));
     assert_eq!(missing_description.field(), Some("description"));
 }
+
+#[test]
+fn execution_verification_preserves_project_validation_and_error_precedence() {
+    let project = ansi_manifest::compile_project(manifest_project_input(false)).unwrap();
+    let project = ansi_manifest::project_manifest(&project).unwrap();
+    let execution = ansi_manifest::execution_manifest(
+        &ansi_manifest::restore_project_manifest(&serde_json::to_value(&project).unwrap())
+            .unwrap()
+            .1,
+        &project.id,
+        "worker",
+    )
+    .unwrap();
+    ansi_manifest::verify_execution_manifest(&execution, &project).unwrap();
+
+    let mut altered_source = project.clone();
+    altered_source
+        .agents
+        .get_mut("worker")
+        .unwrap()
+        .source
+        .push_str("changed");
+    let mut altered_normalization = project.clone();
+    altered_normalization
+        .agents
+        .get_mut("worker")
+        .unwrap()
+        .skills
+        .clear();
+    let mut altered_skill = project.clone();
+    altered_skill
+        .skill_resources
+        .get_mut("review")
+        .unwrap()
+        .body
+        .push_str("changed");
+    let mut invalid_execution = execution.clone();
+    invalid_execution.version += 1;
+    for project in [altered_source, altered_normalization, altered_skill] {
+        let expected = ansi_manifest::verify_project_manifest(&project).unwrap_err();
+        for execution in [&execution, &invalid_execution] {
+            let error = ansi_manifest::verify_execution_manifest(execution, &project).unwrap_err();
+            assert_eq!(error.kind(), expected.kind());
+            assert_eq!(error.to_string(), expected.to_string());
+        }
+    }
+}

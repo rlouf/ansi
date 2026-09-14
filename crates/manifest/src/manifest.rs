@@ -508,7 +508,7 @@ pub fn verify_execution_manifest(
     manifest: &ExecutionManifest,
     project_manifest_value: &ProjectManifest,
 ) -> Result<(), ManifestError> {
-    verify_project_manifest(project_manifest_value)?;
+    let project = compile_project_manifest(project_manifest_value)?;
     validate_manifest_header(
         &manifest.schema,
         manifest.version,
@@ -533,15 +533,6 @@ pub fn verify_execution_manifest(
             "execution manifest names a different project revision",
         ));
     }
-    let value = serde_json::to_value(project_manifest_value).map_err(|error| {
-        ManifestError::new(
-            ManifestErrorKind::InvalidManifest,
-            None,
-            None,
-            error.to_string(),
-        )
-    })?;
-    let (_manifest, project) = restore_project_manifest(&value)?;
     let expected = execution_manifest(&project, &project_manifest_value.id, &manifest.agent.slug)?;
     if &expected != manifest {
         return Err(ManifestError::new(
