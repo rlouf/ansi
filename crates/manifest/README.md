@@ -6,15 +6,17 @@ deterministic for every runtime host.
 
 ## Contents
 
-- Agent, model, executor, retry, schedule, and plugin-grant declarations.
-- Ingress and egress connector bindings.
+- Agent, model, executor, retry, schedule, job-limit, and plugin-grant
+  declarations.
+- Ingress and egress connector binding syntax. No host in this repository
+  installs a connector provider, so a binding that names a connector is
+  parsed here and rejected when the workspace loads.
 - Draft 2020-12 event schemas and returned-event schema derivation.
 - Jinja-compatible prompt validation and rendering against `event`.
 - Flat skill resources and pure `SKILL.md` declaration parsing.
 - Language-neutral connector descriptions with stable implementation
   fingerprints.
-- Whole-project reference validation and deterministic capability/skill
-  inheritance.
+- Whole-project reference validation and skill inheritance.
 - Strict version 1 project and per-agent execution manifests.
 - YAML frontmatter validation with JSON-shaped extension values.
 - Exact Markdown body preservation.
@@ -102,11 +104,12 @@ discovery and execution.
 ## Project compilation and manifests
 
 `compile_project` accepts declarations the host has already discovered. It
-merges event schemas, adds scheduled events, resolves tool aliases to canonical
-capability ids, applies skill and capability inheritance, grants agent-owned
-capabilities only to their owner, and validates every prompt, event reference,
-executor provider, extension, and connector binding. Disabled agents remain in
-the normalized project.
+merges event schemas, adds scheduled events, applies skill inheritance, and
+validates every prompt, event reference, executor provider, extension, and
+connector binding. Capabilities are checked for well-formed ids, schemas, and
+owners; `execution_manifest` then selects the capabilities owned by one agent.
+There is no alias resolution or capability inheritance. Disabled agents remain
+in the normalized project.
 
 ```rust
 let agent = ansi_manifest::parse_agent(
@@ -148,10 +151,10 @@ execution projections. Manifests contain declarations and stable
 implementation fingerprints, never connector launch commands, reflected
 Python callables, source paths, environment state, or secrets.
 
-The native `zeta` host converts a verified execution manifest into
-`zeta-agent`'s resolved invocation types. Neither crate depends on the other,
-and authoring manifests are audit/compilation values rather than runtime
-services.
+The `ansi` host loads agents with `parse_agent` and reads the typed fields
+directly; it does not yet project execution manifests into `ansi-agent`
+invocations. Neither crate depends on the other, and authoring manifests are
+audit/compilation values rather than runtime services.
 
 ## Test
 

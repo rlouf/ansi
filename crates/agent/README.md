@@ -9,7 +9,8 @@ content-addressed trace.
 - Ordered prompt construction, history repair, and compaction.
 - Chat Completions and Responses model streams.
 - Capability grants and JSON Schema validation.
-- Native file, search, shell, URL, and web-search tools.
+- One native tool, `bash`, plus a web-search client for Codex Responses
+  models.
 - Content queries, transforms, and finish operations.
 - Publish, wait, and cancel proposals.
 - Durable lifecycle records for side effects.
@@ -43,28 +44,20 @@ assert!(prompt.prompt_object_id.starts_with("b3:"));
 `AgentRunner` uses the same prompt path inside a complete scripted or live
 invocation.
 
-## Capability aliases
+## Capabilities
 
-Hosts that project authored manifests resolve each capability with its authored
-model-facing name. This keeps canonical routing identity separate from the name
-shown to the model:
+The model sees one tool. Its canonical id is `zeta.bash` and its model-facing
+name is `bash`; a host grants it by listing the id in the invocation's
+`allowed_capabilities`:
 
 ```rust
-use ansi_agent::{native_capabilities, ToolProfile};
-
-let capabilities = native_capabilities();
-let authored = ToolProfile::Native.resolve_capability(&capabilities[0], "search_code");
-assert_eq!(authored.model_name, "search_code");
-
-let codex_builtin =
-    ToolProfile::Codex.resolve_capability(&capabilities[1], "run_shell");
-assert_eq!(codex_builtin.model_name, "exec_command");
+let bash = ansi_agent::bash_capability();
+assert_eq!(bash.id.as_str(), "zeta.bash");
+assert_eq!(bash.id.model_name(), "bash");
 ```
 
-Ordinary aliases also survive Codex resolution. Codex built-ins override an
-authored alias when their adapter requires a canonical model name or argument
-rewrite; for example, `zeta.bash` is exposed as `exec_command` and maps `cmd`
-back to canonical `command`.
+Hosts may declare further capabilities with their own executors; the runner
+rejects calls to anything outside the invocation's grants.
 
 ## Test
 

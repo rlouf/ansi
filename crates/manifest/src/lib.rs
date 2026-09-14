@@ -7,6 +7,10 @@
 //! discovery, process launch, model calls, execution, and persistence remain
 //! host concerns.
 
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;
+
 mod connector;
 mod error;
 mod event;

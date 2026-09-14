@@ -10,6 +10,8 @@ watching.
 
 ## See it work
 
+![The ansi REPL answering a request and staging commands](demo/repl-demo.gif)
+
 ```console
 $ cd my-project
 $ cargo test 2>&1 | ansi 'Fix the failing parser tests'
@@ -178,9 +180,11 @@ replay execution hooks or write to Atuin's database. Other history products
 retain their own policies.
 
 Shell-bound model turns have one action tool: Bash. File operations are real
-commands, installed service plugins remain leased CLIs, and enabled web access
-uses `web search 'query'`, `web open URL`, or `web find URL PATTERN` inside the
-agent's shell. Like plugin commands, `web` is an executable shim that forwards
+commands and installed service plugins remain leased CLIs. When the selected
+model profile uses `api = "codex-responses"`, the agent's shell also has `web
+search 'query'`, `web open URL`, and `web find URL PATTERN`; search runs
+through the Responses endpoint, so chat-completions profiles have no `web`
+program. Like plugin commands, `web` is an executable shim that forwards
 arguments through the shell's lease; provider credentials stay in the broker.
 When `ansi 'prompt'` runs at an interactive prompt, the turn's commands are
 staged in that same zsh: each one is typed into your line editor and waits
@@ -365,13 +369,10 @@ jobs:
 ```
 
 The first use pins these positive limits for the root session; descendants
-share them. There is no shared token budget.
-
-V2 adds bare prompts, rewriting, and cyan tint; v1 does not customize ZLE. V3
-owns spawn-environment controls, redaction before persistence, and forgetting.
-Persistent executor shells remain later work. Approval applies to staged
-commands at an interactive prompt; turns whose stdout is not a terminal still
-run their commands without asking.
+share them. There is no shared token budget. Spawn-environment controls,
+redaction before persistence, forgetting, and persistent executor shells are
+not implemented. Approval applies to staged commands at an interactive prompt;
+turns whose stdout is not a terminal still run their commands without asking.
 
 ### Connect a model
 
@@ -426,16 +427,21 @@ frontmatter under `agents/`:
 ---
 name: Map
 description: Keeps the repository map current.
-tools: [read, ls, grep, edit, write]
 schedules:
   - cron: "30 21 * * 0"
 ---
 Refresh MAP.md so it describes every top-level directory.
 ```
 
-`ansi --agent map` opens a session as that agent, with its instructions and
-its tool selection. `--instructions FILE` replaces the built-in agent's
-instructions for one run. Skills are `skills/<name>/SKILL.md` files in the
+Frontmatter accepts `name`, `description`, `enabled`, `session`, `model`,
+`executor`, `accepts`, `publishes`, `returns`, `skills`, `schedules`, `retry`,
+`base_dir`, `locks`, `plugins`, `jobs`, and `max_model_calls`. Any other key
+is an error when the workspace loads. There is no `tools` key: every agent has
+the same Bash tool, and plugins and web access are granted as programs.
+
+`ansi --agent map` opens a session as that agent, with its instructions.
+`--instructions FILE` replaces the built-in agent's instructions for one
+run. Skills are `skills/<name>/SKILL.md` files in the
 workspace or under `~/.ansi/skills`; `/skills` lists them, with a note for any
 that do not parse or are shadowed. Every agent is told where its skills are
 and reads the ones it needs: the built-in agent sees all of them, and a

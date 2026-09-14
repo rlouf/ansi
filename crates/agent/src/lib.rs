@@ -1,5 +1,9 @@
 //! Executes one resolved agent invocation through injected model and tool boundaries.
 
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;
+
 mod capability;
 mod control;
 mod error;
