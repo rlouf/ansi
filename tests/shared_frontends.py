@@ -36,6 +36,8 @@ class Model(http.server.BaseHTTPRequestHandler):
                 command = "STATE=agent; helper() { printf function; }; printf initialized"
             if text == "disconnect":
                 command = "touch /workspace/model-start; sleep 1; touch /workspace/model-finish; printf survived"
+            if text == "handoff-loss":
+                command = "touch /workspace/handoff-start; sleep 2; touch /workspace/handoff-finish"
             if text == "blocked":
                 command = "touch /workspace/agent-ran; printf resumed"
             delta.update(content="Checking now.", tool_calls=[{
@@ -154,6 +156,29 @@ with tempfile.TemporaryDirectory(prefix="ansi-shared-") as directory:
         recovery.wait("Detached.")
         owner.wait("DONE:blocked")
         assert (root / "agent-ran").exists()
+        recovery.close()
+        owner.send("handoff-loss\r")
+        deadline = time.monotonic() + 10
+        while not (root / "handoff-start").exists():
+            assert time.monotonic() < deadline
+            owner.pump()
+        pending = terminal("shell", "--session", "session-")
+        pending.wait("Waiting for shell control")
+        pending.close()
+        owner.wait("DONE:handoff-loss")
+        assert (root / "handoff-finish").exists(), "pending handoff loss interrupted the command"
+        (root / "agent-ran").unlink()
+        owner.send("blocked\r")
+        time.sleep(.8)
+        assert not (root / "agent-ran").exists(), "pending handoff loss resumed execution"
+        recovery = terminal("shell", "--session", "session-")
+        recovery.wait("ansi ")
+        recovery.send("\x1d")
+        recovery.wait("Detached.")
+        deadline = time.monotonic() + 10
+        while not (root / "agent-ran").exists():
+            assert time.monotonic() < deadline
+            owner.pump()
         recovery.close()
         peer.send("disconnect\r")
         deadline = time.monotonic() + 10

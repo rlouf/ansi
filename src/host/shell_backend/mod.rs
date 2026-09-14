@@ -13,6 +13,7 @@ use ansi_executor::{AbortSignal, CommandOutput};
 use serde_json::{Value, json};
 
 use controller::Controller;
+use ownership::Event;
 
 pub(crate) struct ShellBackend {
     executable: PathBuf,
@@ -159,10 +160,11 @@ impl ShellBackend {
         };
         let ownership = self.ownership(binding)?;
         let frontend = format!("frontend-{}", uuid::Uuid::new_v4());
-        let generation = ownership.claim(&frontend)?;
+        let lease = ownership.claim(&frontend)?;
+        let generation = lease.generation().wire();
         let result = (|| {
             let mut session = loop {
-                ownership.renew(&frontend, generation)?;
+                ownership.transition(&lease, Event::Renew)?;
                 use std::os::fd::AsFd;
                 let mut descriptors = [nix::poll::PollFd::new(
                     connection.get_ref().as_fd(),
@@ -204,6 +206,7 @@ impl ShellBackend {
             let action = if session.attached { "poll" } else { "attach" };
             let (data, _ready) = request(action, &initial)?;
             session.attached = true;
+            ownership.transition(&lease, Event::Attached)?;
             super::terminal::send(
                 connection,
                 &json!({"data":data,"attached":true,"generation":generation,"frontend":frontend}),
@@ -213,14 +216,17 @@ impl ShellBackend {
                 if frame.generation != Some(generation) {
                     return Err(io::Error::other("stale shell ownership generation"));
                 }
-                ownership.renew(&frontend, generation)?;
+                ownership.transition(&lease, Event::Renew)?;
                 if frame.data.len() > 8192 || (frame.action != "poll" && frame.action != "detach") {
                     return Err(io::Error::other("invalid terminal input"));
+                }
+                if frame.action == "detach" {
+                    ownership.transition(&lease, Event::RequestDetach)?;
                 }
                 let (data, ready) = request(&frame.action, &frame)?;
                 if frame.action == "detach" && ready {
                     session.attached = false;
-                    ownership.release(&frontend, generation, true)?;
+                    ownership.transition(&lease, Event::Detached)?;
                     super::terminal::send(connection, &json!({"data":data,"detached":true}))?;
                     return Ok(());
                 }
@@ -231,7 +237,7 @@ impl ShellBackend {
             }
         })();
         if result.is_err() {
-            let _released = ownership.release(&frontend, generation, false);
+            let _released = ownership.transition(&lease, Event::Disconnected);
         }
         result
     }
@@ -286,7 +292,7 @@ impl ShellBackend {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let begin = Instant::now();
-        let reply = controller.request(json!({"type":"exec","session":session.actor,"command":command,"generation":generation,"timeout_ms":timeout_ms}))?;
+        let reply = controller.request(json!({"type":"exec","session":session.actor,"command":command,"generation":generation.wire(),"timeout_ms":timeout_ms}))?;
         if let Err(error) = started() {
             let response = controller
                 .request(json!({"type":"abort","session":session.actor}))?

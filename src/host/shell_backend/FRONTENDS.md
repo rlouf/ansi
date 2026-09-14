@@ -40,3 +40,39 @@ Validation includes two simultaneous REPLs, preserved unexported shell state,
 waiting at foreground-command boundaries, lease revocation, stale generations,
 explicit recovery, and conversation continuation after all original frontends
 have disconnected.
+
+See [the refactoring plan](REFACTORING.md) for consolidating ownership, transport,
+recovery, and observation while preserving these behaviors.
+
+## Ownership transition core
+
+The host represents a terminal lease as attaching, attached, or detaching.
+Claiming a lease enters attaching immediately and fences later executor work.
+Only the guest's attachment response activates the lease. A detach request enters
+detaching; a busy response leaves it there. Only a successful guest detach response
+returns executor authority. Connection loss or a failed attachment/detachment
+effect revokes the lease to unowned. Expiry cannot be reversed by a late response.
+
+`ownership::State` contains these decisions and accepts monotonic time supplied
+by its caller. It performs no I/O or waiting. `Ownership` supplies synchronization
+and the clock; `ShellBackend::attach` performs process and socket effects and feeds
+acknowledgements back to the state machine. Lease tokens bind frontend identity to
+a typed generation. Wire generations remain unchanged.
+
+The relevant lock and acknowledgement order is:
+
+1. Resolve the controller and session under the VM registry lock, then release it.
+2. Claim ownership under its short-lived lock, then release it before waiting for
+   the session execution lock. No ownership transition waits for a session lock.
+3. Hold the session lock across the current command or terminal attachment. While
+   holding it, short ownership checks and transitions are allowed. An executor
+   obtains a generation before taking this lock and revalidates it afterward.
+4. Send the guest request and wait without holding the ownership lock. Apply its
+   acknowledgement before replying to the frontend. Failed frontend delivery after
+   acknowledged explicit detach does not undo the deliberate return of control.
+
+The host controls admission; the guest still rejects stale generations at dequeue
+and tracks whether Bash is physically attached. Revocation does not undo a command
+already admitted. Terminal process errors use the same conservative revocation
+path as connection failure. Existing Bash exit/reset reporting remains in the
+execution layer; consolidating live binding recovery belongs to Phase 3.
