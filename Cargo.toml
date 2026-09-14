@@ -28,6 +28,7 @@ yaml_serde = "0.10"
 crossterm = "0.29"
 ansi-agent = { path = "crates/agent" }
 ansi-executor = { path = "crates/executor" }
+ansi-filesystem = { path = "crates/filesystem" }
 ansi-ninep = { path = "crates/ninep" }
 ansi-dispatch = { path = "crates/dispatch" }
 ansi-ipc = { path = "crates/ipc" }

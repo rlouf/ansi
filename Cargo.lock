@@ -41,6 +41,7 @@ dependencies = [
  "ansi-agent",
  "ansi-dispatch",
  "ansi-executor",
+ "ansi-filesystem",
  "ansi-ipc",
  "ansi-journal",
  "ansi-manifest",
@@ -120,6 +121,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "ansi-filesystem"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

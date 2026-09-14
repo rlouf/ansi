@@ -26,6 +26,7 @@ pub mod backend;
 mod codex_auth;
 mod control;
 mod environment;
+pub mod filesystem;
 mod host_model;
 pub mod interactive;
 pub mod mcp;
