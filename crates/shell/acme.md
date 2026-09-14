@@ -1,7 +1,7 @@
 # Acme-style tool interface
 
 An Acme-style interface is a strong fit for agents, but the design should
-borrow Acme's model rather than copy its wire semantics literally onto NFS.
+borrow Acme's model rather than copy its wire semantics literally.
 
 Acme exposes each window as files such as `ctl`, `body`, `event`, `addr`, and
 `data`. External programs manipulate the UI with ordinary reads and writes.
@@ -38,7 +38,7 @@ Example usage:
 cat /tools/search/help
 
 printf '%s\n' \
-  '{"id":"request-42","query":"Rust NFS servers"}' \
+  '{"id":"request-42","query":"Rust 9P servers"}' \
   > /tools/search/ctl
 
 cat /tools/search/jobs/request-42/status
@@ -54,25 +54,26 @@ This works well for an agent because:
 - tool implementations and credentials remain outside the sandbox;
 - no tool SDK needs to be injected into the agent environment.
 
-## Adaptation for NFS
+## Adaptation for 9P
 
-Acme used 9P, which has stateful file identifiers. NFSv3 is substantially more
-stateless and aggressively caches and retries operations. Literal Acme patterns
-such as reading `new` and then using state associated with that open file are
-therefore a poor fit for NFS.
-
-The NFS interface should use path-addressed, idempotent jobs instead.
+Acme used 9P, and so does ANSI: the host serves the tool namespace into the
+Linux VM over one 9P attachment per participant. 9P has stateful file
+identifiers, so a private read/write handle can carry one request from
+submission to reply, as `call` does today. The job directories below still
+use path-addressed, idempotent operations rather than per-open state, because
+guest page caching, interrupted writes, and reconnection after a lost
+attachment must neither duplicate nor lose work.
 
 ### Caller-generated request IDs
 
 A write cannot conveniently return a generated ID, so the caller supplies one:
 
 ```json
-{"id":"request-42","query":"Rust NFS servers"}
+{"id":"request-42","query":"Rust 9P servers"}
 ```
 
-The server deduplicates by ID. If NFS retries the write, the tool still runs
-only once.
+The server deduplicates by ID. If the write is repeated after an interruption,
+the tool still runs only once.
 
 The rules are:
 
@@ -109,17 +110,16 @@ After completion:
 {"state":"completed","exit_code":0}
 ```
 
-A blocking `event` file sounds Acme-like, but NFS retries, read-ahead, offsets,
-and caching make it a poor correctness boundary. An event stream could be added
-later for observation, while job paths and status remain authoritative.
+A blocking `event` file sounds Acme-like, but client retries, read-ahead,
+offsets, and caching make it a poor correctness boundary. An event stream could
+be added later for observation, while job paths and status remain authoritative.
 
 ### Newline-framed control messages
 
-NFS may split one user write into multiple RPC writes. The server must assemble
-bytes by offset and submit only a complete newline-terminated request.
-
-Submission must remain idempotent even if the client repeats an identical NFS
-write.
+A client may split one user write into several protocol writes. The server
+must assemble bytes by offset and submit only a complete newline-terminated
+request. Submission must remain idempotent even if the client repeats an
+identical write.
 
 ### Errors as data
 
@@ -160,9 +160,9 @@ write ctl
 ```
 
 The Acme model is the right product metaphor. Immutable job directories are
-the right NFS adaptation.
+the right adaptation for a caching, reconnecting client.
 
 If exact Acme semantics become important, including per-open state and event
-streams, 9P would be the more natural protocol. With NFS, path-addressed,
-idempotent jobs retain the file-based interface while providing substantially
-more reliable behavior.
+streams, 9P's file identifiers make them possible. Path-addressed, idempotent
+jobs retain the file-based interface while providing substantially more
+reliable behavior.

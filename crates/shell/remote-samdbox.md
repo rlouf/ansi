@@ -15,7 +15,7 @@ current session semantics:
 - workspace files survive for the intended lifetime;
 - provider credentials never enter the untrusted environment.
 
-The local NFS symlink is not useful remotely. An absolute symlink is resolved
+The local workspace symlink is not useful remotely. An absolute symlink is resolved
 inside the remote filesystem, where the host working directory does not exist.
 Remote backends need an explicit workspace transfer or persistent storage
 mechanism.
