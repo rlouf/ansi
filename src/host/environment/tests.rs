@@ -205,6 +205,27 @@ printf '%s' "$invocation""#;
         ));
     }
 
+    let failed = run(
+        "first",
+        &a,
+        &format!(
+            "set -euo pipefail\n{command}\ncat \"$invocation/result\" > /workspace/search-copy.json\nansi_missing_test_command"
+        ),
+    );
+    assert_ne!(failed.status, 0);
+    assert!(
+        failed
+            .stderr
+            .contains("ansi_missing_test_command: command not found"),
+        "{} {}",
+        failed.stdout,
+        failed.stderr
+    );
+    assert!(
+        std::fs::read_to_string(a.join("search-copy.json"))
+            .unwrap()
+            .contains("VM result")
+    );
     let worker = Arc::clone(&backend);
     let workspace = a.clone();
     let slow = std::thread::spawn(move || {

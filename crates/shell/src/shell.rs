@@ -363,11 +363,16 @@ impl PersistentShell {
             if count == 0 {
                 let errors = self.take_startup_errors().await?;
                 let errors = String::from_utf8_lossy(&errors);
-                let message = if errors.is_empty() {
+                let mut message = if errors.is_empty() {
                     "agent Bash exited before reporting command completion".to_string()
                 } else {
                     format!("agent Bash exited: {}", errors.trim())
                 };
+                if !output.is_empty() {
+                    let end = output.len().min(output_limit);
+                    message.push_str("\nCaptured command output:\n");
+                    message.push_str(&String::from_utf8_lossy(&output[..end]));
+                }
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, message));
             }
             output.extend_from_slice(&chunk[..count]);
@@ -682,6 +687,23 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+        assert!(shell.is_terminated());
+        shell.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn errexit_retains_the_diagnostic_and_completed_file_write() {
+        let directory = TestDirectory::create();
+        let mut shell = persistent_shell(&directory).await;
+        let error = shell.execute("set -e; printf saved > proof; printf 'saved before failure\\n'; ansi_missing_test_command", Duration::from_secs(2)).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        let message = error.to_string();
+        assert!(message.contains("saved before failure"), "{message}");
+        assert!(
+            message.contains("ansi_missing_test_command: command not found"),
+            "{message}"
+        );
+        assert_eq!(fs::read(directory.mount.join("proof")).unwrap(), b"saved");
         assert!(shell.is_terminated());
         shell.shutdown().await.unwrap();
     }
