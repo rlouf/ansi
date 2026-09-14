@@ -572,3 +572,61 @@ async fn an_unreachable_server_is_unavailable() {
     assert_eq!(error.code, ErrorCode::ConnectorUnavailable);
     assert!(!error.message.contains("secret-token"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_mcp_client_preserves_catalogue_metadata_and_complete_error_results() {
+    let server = FakeServer::start(|request| {
+        if let Some(reply) = handshake(request) {
+            return reply;
+        }
+        if request.method() == "tools/list" {
+            return Reply::result(
+                request,
+                json!({"tools":[{
+                    "name":"inspect", "title":"Inspect a resource", "description":"Inspect.",
+                    "inputSchema":{"type":"object"}, "outputSchema":{"type":"object"},
+                    "annotations":{"readOnlyHint":true}, "_meta":{"source":"fixture"}
+                }]}),
+            );
+        }
+        Reply::result(
+            request,
+            json!({
+                "content":[
+                    {"type":"text","text":"Could not complete"},
+                    {"type":"image","mimeType":"image/png","data":"aW1hZ2U="},
+                    {"type":"resource_link","uri":"file:///report","name":"report"}
+                ],
+                "structuredContent":{"partial":true},
+                "isError":true,
+                "_meta":{"request":"42"}
+            }),
+        )
+    });
+    let client = ansi_mcp::McpClient::connect(&server.url, "secret-token", &[])
+        .await
+        .unwrap();
+    let tools = client.list_tools().await.unwrap();
+    assert_eq!(tools.len(), 1);
+    let tool = serde_json::to_value(&tools[0]).unwrap();
+    assert_eq!(tool["title"], "Inspect a resource");
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool["outputSchema"], json!({"type":"object"}));
+    assert_eq!(tool["_meta"]["source"], "fixture");
+    let result = client.call_tool("inspect", &json!({})).await.unwrap();
+    assert_eq!(result.is_error, Some(true));
+    let result = serde_json::to_value(result).unwrap();
+    assert_eq!(result["content"].as_array().unwrap().len(), 3);
+    assert_eq!(result["content"][1]["data"], "aW1hZ2U=");
+    assert_eq!(result["content"][2]["uri"], "file:///report");
+    assert_eq!(result["structuredContent"]["partial"], true);
+    assert_eq!(result["_meta"]["request"], "42");
+    let before = server.received().len();
+    let error = client
+        .call_tool("inspect", &json!([1, 2]))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ansi_mcp::ErrorKind::InvalidArguments);
+    assert_eq!(server.received().len(), before);
+    client.close().await;
+}

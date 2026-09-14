@@ -33,6 +33,7 @@ ansi-ipc = { path = "crates/ipc" }
 ansi-journal = { path = "crates/journal" }
 ansi-manifest = { path = "crates/manifest" }
 ansi-plugin = { path = "crates/plugin" }
+ansi-mcp = { path = "crates/mcp" }
 ansi-substrate = { path = "crates/substrate" }
 async-trait = "0.1"
 base64 = "0.22"

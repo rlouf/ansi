@@ -44,6 +44,7 @@ dependencies = [
  "ansi-ipc",
  "ansi-journal",
  "ansi-manifest",
+ "ansi-mcp",
  "ansi-ninep",
  "ansi-plugin",
  "ansi-substrate",
@@ -148,6 +149,16 @@ dependencies = [
  "serde_json",
  "tempfile",
  "yaml_serde",
+]
+
+[[package]]
+name = "ansi-mcp"
+version = "0.1.0"
+dependencies = [
+ "reqwest 0.13.4",
+ "rmcp",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
