@@ -430,8 +430,20 @@ runcmd:
       systemctl mask systemd-networkd-wait-online.service
       export DEBIAN_FRONTEND=noninteractive
       apt-get update
-      apt-get install --yes --no-install-recommends bubblewrap
+      apt-get install --yes --no-install-recommends bubblewrap jq ripgrep fd-find curl ca-certificates unzip
+      install -d /usr/local/bin
+      ln -sf /usr/bin/fdfind /usr/local/bin/fd
+      curl --fail --location --retry 3 https://github.com/ast-grep/ast-grep/releases/download/0.45.3/app-aarch64-unknown-linux-gnu.zip -o /tmp/ast-grep.zip
+      printf '%s  %s\n' b39cfbc58da4b869a88b8a4bc57bd5deb0d24541e704cf7c257da7b53ec81c8f /tmp/ast-grep.zip | sha256sum -c -
+      unzip -p /tmp/ast-grep.zip ast-grep > /usr/local/bin/ast-grep
+      chmod 0755 /usr/local/bin/ast-grep
+      ln -sf /usr/local/bin/ast-grep /usr/local/bin/sg
+      rm /tmp/ast-grep.zip
       /usr/bin/bwrap --version
+      jq --version
+      rg --version
+      /usr/local/bin/fd --version
+      /usr/local/bin/ast-grep --version
       apt-get clean
       find /var/lib/apt/lists -mindepth 1 -delete
       mkdir -p {GUEST_PREPARATION_MOUNT}

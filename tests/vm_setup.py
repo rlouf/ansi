@@ -71,7 +71,7 @@ fi
     def test_prepares_once_and_reuses_cache(self):
         first = self.run_setup()
         self.assertEqual(first.returncode, 0, first.stderr)
-        self.assertEqual((self.cache / "debian-13.prepared.raw").read_text(), "prepared")
+        self.assertEqual((self.cache / "debian-13.tools-v1.raw").read_text(), "prepared")
         self.assertEqual((self.root / "log").read_text(), "download\ndownload\nprepare\n")
         second = self.run_setup()
         self.assertEqual(second.returncode, 0, second.stderr)
@@ -79,17 +79,26 @@ fi
         self.assertEqual(len((self.root / "config").read_text().splitlines()), 3)
         self.assertEqual(list(self.cache.glob("setup.*")), [])
 
+    def test_upgrades_existing_image_without_downloading(self):
+        original = self.cache / "debian-13.prepared.raw"
+        original.write_text("disk")
+        result = self.run_setup()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "log").read_text(), "prepare\n")
+        self.assertEqual(original.read_text(), "disk")
+        self.assertEqual((self.cache / "debian-13.tools-v1.raw").read_text(), "prepared")
+
     def test_bad_checksum_never_prepares(self):
         result = self.run_setup(FIXTURE_CHECKSUM="0" * 128)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("prepare", (self.root / "log").read_text())
-        self.assertFalse((self.cache / "debian-13.prepared.raw").exists())
+        self.assertFalse((self.cache / "debian-13.tools-v1.raw").exists())
         self.assertEqual(list(self.cache.glob("setup.*")), [])
 
     def test_failed_preparation_can_be_retried(self):
         first = self.run_setup(FAIL_PREPARE="1")
         self.assertNotEqual(first.returncode, 0)
-        self.assertFalse((self.cache / "debian-13.prepared.raw").exists())
+        self.assertFalse((self.cache / "debian-13.tools-v1.raw").exists())
         second = self.run_setup()
         self.assertEqual(second.returncode, 0, second.stderr)
 

@@ -23,6 +23,13 @@ Use Ctrl-C to interrupt a running turn, Ctrl-D or `/quit` to exit. Both the
 conversation and persistent Bash session survive between turns. Pipes and
 `--jsonl` remain one-shot.
 
+The prepared image includes `jq`, `rg` (ripgrep), `fd`, and `ast-grep` (also
+available as `sg`). Debian supplies the first three; ast-grep 0.45.3 comes from
+its pinned official ARM64 release with SHA-256 verification. Existing default
+images are upgraded once into `debian-13.tools-v1.raw`, leaving the previous
+image intact. Explicit `MINIMAL_VM_IMAGE` overrides remain caller-managed.
+Restart the VM runtime after upgrading to use the new image.
+
 The model stays on macOS. Its Bash calls run in a persistent guest session,
 initially in `/workspace`. `/help`, `/self`, `/skills`, and `/tools` are provided
 by ANSI over 9P. The host mounts authorized tools, currently web search for Codex Responses

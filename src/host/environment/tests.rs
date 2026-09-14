@@ -226,6 +226,26 @@ printf '%s' "$invocation""#;
             .unwrap()
             .contains("VM result")
     );
+    let tools = run(
+        "second",
+        &b,
+        "jq --version && rg --version && fd --version && ast-grep --version && sg --version",
+    );
+    assert_eq!(tools.status, 0, "{} {}", tools.stdout, tools.stderr);
+    eprintln!("{}", tools.stdout);
+    let filtered = run(
+        "second",
+        &b,
+        "printf '{\"answer\":42}' | jq -r .answer; printf 'fn main() {}\\n' | ast-grep run --lang rust --pattern 'fn $NAME() { $$$BODY }' --stdin",
+    );
+    assert_eq!(
+        filtered.status, 0,
+        "{} {}",
+        filtered.stdout, filtered.stderr
+    );
+    assert!(filtered.stdout.contains("42"));
+    assert!(filtered.stdout.contains("fn main()"));
+
     let worker = Arc::clone(&backend);
     let workspace = a.clone();
     let slow = std::thread::spawn(move || {
