@@ -465,13 +465,13 @@ impl<W: Write> ReplRenderer<W> {
         match (kind, self.output_kind) {
             (ActivityKind::Thinking { attempt: _ }, Some(OutputKind::Action))
             | (ActivityKind::Thinking { attempt: _ }, Some(OutputKind::Assistant))
-            | (ActivityKind::Thinking { attempt: _ }, Some(OutputKind::ShellCommand)) => {
+            | (ActivityKind::Thinking { attempt: _ }, Some(OutputKind::ShellCommand))
+            | (ActivityKind::Running, Some(OutputKind::Assistant)) => {
                 self.writer.write_all(b"\n")?;
             }
             (ActivityKind::Thinking { attempt: _ }, None)
             | (ActivityKind::Running, None)
             | (ActivityKind::Running, Some(OutputKind::Action))
-            | (ActivityKind::Running, Some(OutputKind::Assistant))
             | (ActivityKind::Running, Some(OutputKind::ShellCommand)) => {}
         }
         Ok(())
@@ -739,6 +739,30 @@ mod tests {
     use unicode_width::UnicodeWidthStr as _;
 
     use super::{InterpreterEvent, OutputStyle, ReplRenderer, command_preview};
+
+    #[test]
+    fn intermediate_text_has_a_blank_line_before_activity() {
+        for style in [OutputStyle::Ansi, OutputStyle::Monochrome] {
+            for text in ["I will inspect this.", "I will inspect this.\n"] {
+                let mut renderer = ReplRenderer::new(Vec::new(), 1, style);
+                renderer
+                    .render(&InterpreterEvent::AssistantDelta(text.into()))
+                    .unwrap();
+                renderer
+                    .render_transient_stack(&["◌ thinking".into()])
+                    .unwrap();
+                renderer
+                    .render_transient_stack(&["◌ running · $ ls".into()])
+                    .unwrap();
+                let output = String::from_utf8(renderer.into_inner().unwrap()).unwrap();
+                assert!(
+                    output.contains("I will inspect this.\n\n\r\x1b[2K"),
+                    "{output:?}"
+                );
+                assert!(!output.contains("\n\n\n"), "{output:?}");
+            }
+        }
+    }
 
     #[test]
     fn terminal_style_separates_color_from_cursor_controls() {
