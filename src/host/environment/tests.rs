@@ -38,10 +38,13 @@ impl super::super::services::Operation for HelperOperation {
     fn execute(
         &self,
         input: serde_json::Value,
-        _cancel: Arc<std::sync::atomic::AtomicBool>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
     ) -> io::Result<super::super::services::Outcome> {
         if input.get("slow").is_some() {
             std::thread::sleep(Duration::from_secs(2));
+        }
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(super::super::services::Outcome::Cancelled(input));
         }
         if input.get("fail").is_some() {
             return Ok(super::super::services::Outcome::Failed(input));
@@ -450,7 +453,7 @@ printf '%s' "$invocation""#;
     let options = run(
         "first",
         &a,
-        r#"call /tools/test/echo '{"options":true}' --key after-json -o /workspace/options.json"#,
+        r#"call /tools/test/echo '{"options":true}' --key after-json -o /workspace/options.json 2>/tmp/save-diagnostics"#,
     );
     assert_eq!(options.status, 0, "{} {}", options.stdout, options.stderr);
     assert!(options.stdout.is_empty());
@@ -463,6 +466,21 @@ printf '%s' "$invocation""#;
         "-42\n"
     );
     assert_eq!(run("first", &a, "call /tools/test/echo -id old '{}' >/tmp/call-out 2>/tmp/call-errors; test $? = 2 && test ! -s /tmp/call-out").status, 0);
+    let interface = run(
+        "first",
+        &a,
+        include_str!("../../../tests/call_interface.sh"),
+    );
+    assert_eq!(
+        interface.status, 0,
+        "{} {}",
+        interface.stdout, interface.stderr
+    );
+    assert!(
+        interface
+            .stdout
+            .contains("Saved result to /workspace/async.json")
+    );
     let helper = run(
         "first",
         &a,
@@ -484,7 +502,7 @@ printf '%s' "$invocation""#;
     let atomic = run(
         "first",
         &a,
-        r#"call -o /workspace/helper.json --key save /tools/test/echo '{"saved":true}'"#,
+        r#"call -o /workspace/helper.json --key save /tools/test/echo '{"saved":true}' 2>/tmp/save-diagnostics"#,
     );
     assert_eq!(atomic.status, 0, "{} {}", atomic.stdout, atomic.stderr);
     assert_eq!(atomic.stdout, "");
@@ -495,7 +513,7 @@ printf '%s' "$invocation""#;
     let failures = run(
         "first",
         &a,
-        r#"call -o /workspace/helper.json /tools/test/echo '{"fail":true}' >/tmp/helper-out 2>/tmp/helper-err
+        r#"call --force -o /workspace/helper.json /tools/test/echo '{"fail":true}' >/tmp/helper-out 2>/tmp/helper-err
 code=$?
 test "$code" = 1 && test ! -s /tmp/helper-out && grep -q 'request key:' /tmp/helper-err && grep -q 'invocation:' /tmp/helper-err"#,
     );
@@ -513,7 +531,7 @@ test "$code" = 1 && test ! -s /tmp/helper-out && grep -q 'request key:' /tmp/hel
     let interrupted = run(
         "first",
         &a,
-        r#"call -o /workspace/helper.json --key slow-helper /tools/test/echo '{"slow":true}' >/tmp/helper-out 2>/tmp/helper-err &
+        r#"call --force -o /workspace/helper.json --key slow-helper /tools/test/echo '{"slow":true}' >/tmp/helper-out 2>/tmp/helper-err &
 pid=$!
 sleep 0.3
 kill -TERM "$pid"
