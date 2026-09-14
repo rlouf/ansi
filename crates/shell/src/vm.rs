@@ -6,7 +6,7 @@ use std::{
     io,
     os::unix::{
         ffi::OsStrExt,
-        fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+        fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     process::Stdio,
@@ -72,11 +72,11 @@ impl VmInputs {
             ));
         }
         validate_vfkit_path(&workspace)?;
-        let agent_uid = AgentUid(fs::metadata(&workspace)?.uid());
+        let agent_uid = AgentUid(nix::unistd::geteuid().as_raw());
         if agent_uid == AgentUid(0) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "the workspace must not be owned by root",
+                "the VM controller must not run as root",
             ));
         }
         let nine_p_socket = canonical_unix_socket(&nine_p_socket)?;

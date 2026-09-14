@@ -5296,8 +5296,8 @@ fn shell_backend_routes_model_commands_through_the_controller() {
         assistant_stream("VM result received."),
     ]);
     let workspace = Workspace::new(&server);
-    let project = workspace.path().join("demo");
-    fs::create_dir(&project).unwrap();
+    let project = workspace.path().join("nested/My project");
+    fs::create_dir_all(&project).unwrap();
     fs::copy(
         workspace.path().join("ansi.toml"),
         project.join("ansi.toml"),
@@ -5330,7 +5330,7 @@ for line in sys.stdin:
     let output = workspace
         .command()
         .env("ANSI_SHELL_CONTROLLER", &controller)
-        .env("ANSI_SHELL_WORKSPACE_ROOT", workspace.path())
+        .env_remove("ANSI_SHELL_WORKSPACE_ROOT")
         .arg("-C")
         .arg(&project)
         .args(["--ephemeral", "Run the two commands."])
@@ -5352,6 +5352,16 @@ for line in sys.stdin:
     for line in log.lines() {
         let frame: Value = serde_json::from_str(line).unwrap();
         if frame["type"] == "open" {
+            assert_eq!(
+                frame["workspace"],
+                project
+                    .canonicalize()
+                    .unwrap()
+                    .strip_prefix("/")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+            );
             opened += 1;
         }
         if frame["type"] == "exec" {

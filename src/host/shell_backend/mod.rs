@@ -46,12 +46,7 @@ impl ShellBackend {
             ));
         }
         let executable = PathBuf::from(executable).canonicalize()?;
-        let root = std::env::var_os("ANSI_SHELL_WORKSPACE_ROOT").ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "ANSI_SHELL_WORKSPACE_ROOT must name the shared parent of agent workspaces",
-            )
-        })?;
+        let root = std::env::var_os("ANSI_SHELL_WORKSPACE_ROOT").unwrap_or_else(|| "/".into());
         let root = PathBuf::from(root).canonicalize()?;
         if !root.is_dir() {
             return Err(io::Error::new(
@@ -72,27 +67,17 @@ impl ShellBackend {
         directory: &Path,
     ) -> io::Result<(Arc<Controller>, Arc<Mutex<Session>>)> {
         let directory = directory.canonicalize()?;
-        if directory.parent() != Some(self.root.as_path()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "shell workspace must be a direct child of ANSI_SHELL_WORKSPACE_ROOT",
-            ));
-        }
         let name = directory
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| io::Error::other("invalid workspace name"))?;
-        if name.is_empty()
-            || name.len() > 64
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "shell workspace name must contain 1–64 ASCII letters, digits, hyphens or underscores",
-            ));
-        }
+            .strip_prefix(&self.root)
+            .ok()
+            .and_then(Path::to_str)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "shell workspace must be beneath the shared host root",
+                )
+            })?;
         let mut state = self
             .state
             .lock()
@@ -150,8 +135,9 @@ impl ShellBackend {
             .map_err(|error| io::Error::other(error.to_string()))?;
         if directory
             .canonicalize()?
-            .file_name()
-            .and_then(|name| name.to_str())
+            .strip_prefix(&self.root)
+            .ok()
+            .and_then(Path::to_str)
             != Some(session.workspace.as_str())
         {
             return Err(io::Error::new(
@@ -305,13 +291,13 @@ mod tests {
         );
         let root = tempfile::tempdir_in("/tmp").unwrap();
         let root_path = root.path().canonicalize().unwrap();
-        let a = root_path.join("alpha");
+        let a = root_path.join("nested/My project");
         let b = root_path.join("beta");
-        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir(&b).unwrap();
         let backend = Arc::new(ShellBackend {
             executable,
-            root: root_path,
+            root: PathBuf::from("/"),
             state: Mutex::new(None),
         });
         let run = |id: &str, directory: &Path, command: &str| {
@@ -332,6 +318,15 @@ mod tests {
             "pwd; cat /help; cat /self; cat /skills/help; export TOKEN=retained; cd /tmp; printf alpha > /workspace/proof",
         );
         assert_eq!(first.status, 0);
+        assert_eq!(
+            run(
+                "first",
+                &a,
+                "test ! -e /run/agent-workspaces && test ! -e /run/agent-9p-mount"
+            )
+            .status,
+            0
+        );
         assert!(first.stdout.starts_with("/workspace\n"));
         assert!(first.stdout.contains("ANSI environment"));
         assert_eq!(std::fs::read_to_string(a.join("proof")).unwrap(), "alpha");

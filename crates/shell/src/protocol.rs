@@ -295,7 +295,21 @@ struct WorkspaceName(String);
 
 impl WorkspaceName {
     fn parse(value: &str) -> Result<Self, String> {
-        validate_identifier(value, "workspace")?;
+        if value.is_empty() || value.len() > 4096 {
+            return Err("workspace must contain 1–4096 bytes".into());
+        }
+        for component in value.split('/') {
+            if component.is_empty()
+                || component == "."
+                || component == ".."
+                || component.contains('\0')
+            {
+                return Err(
+                    "workspace must be a relative path without empty, dot or parent components"
+                        .into(),
+                );
+            }
+        }
         Ok(Self(value.to_string()))
     }
 }
@@ -314,8 +328,8 @@ fn select_workspace(root: &Path, workspace: &WorkspaceName) -> Result<PathBuf, S
     let workspace = workspace
         .canonicalize()
         .map_err(|error| format!("workspace could not be resolved: {error}"))?;
-    if workspace.parent() != Some(root) {
-        return Err("workspace must be a direct child of the workspace root".to_string());
+    if workspace == root || !workspace.starts_with(root) {
+        return Err("workspace must remain beneath the workspace root".to_string());
     }
     Ok(workspace)
 }
@@ -2337,6 +2351,24 @@ mod tests {
         assert!(SessionId::parse("../agent").is_err());
         assert!(WorkspaceName::parse("alpha").is_ok());
         assert!(WorkspaceName::parse("..").is_err());
+        for invalid in [
+            "/alpha",
+            "alpha/../beta",
+            "alpha//beta",
+            "./alpha",
+            "alpha/",
+            "a\0b",
+        ] {
+            assert!(WorkspaceName::parse(invalid).is_err(), "{invalid:?}");
+        }
+        fs::create_dir_all(root.join("nested/My project")).unwrap();
+        assert!(
+            select_workspace(root, &WorkspaceName::parse("nested/My project").unwrap()).is_ok()
+        );
+        let outside = TestDirectory::create();
+        symlink(outside.root.as_path(), root.join("escape")).unwrap();
+        fs::create_dir(outside.root.as_path().join("child")).unwrap();
+        assert!(select_workspace(root, &WorkspaceName::parse("escape/child").unwrap()).is_err());
         assert!(select_workspace(root, &WorkspaceName::parse("alpha").unwrap()).is_ok());
         assert!(select_workspace(root, &WorkspaceName::parse("alias").unwrap()).is_err());
     }

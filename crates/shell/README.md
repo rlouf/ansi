@@ -23,7 +23,7 @@ host workspace root -- VirtioFS -- worktree-a                    worktree-b
 private APFS disk clone -----------------------------------------> guest /
 ```
 
-The controller's working directory is a common root containing one direct-child
+The controller's working directory is a common root containing one selected
 worktree per agent. Each shell sees only its selected worktree at `/workspace`
 and its ANSI-assigned actor view at `/agent`. `/help`, `/self`, `/skills`, and
 `/tools` are stable aliases into that view. The 9P provider decides which files
@@ -143,7 +143,7 @@ command; the tool never overwrites an existing destination.
 
 ## Run
 
-Create a common directory whose direct children are the agent worktrees. Names
+Create a common directory containing the agent worktrees. Session and actor names
 must contain only ASCII letters, digits, `-`, and `_`:
 
 ```console
@@ -263,10 +263,11 @@ and closes the connection. No lifecycle request is accepted before `ready`.
 | `abort` | `id`, `session` | `aborted` |
 | `shutdown` | none | `shutdown_complete` |
 
-Request IDs are opaque strings and must be unique while outstanding. Session,
-actor, and workspace names contain 1–64 ASCII letters, digits, hyphens, or
-underscores. A workspace must be a real direct-child directory of the exported
-workspace root. An actor must be a complete direct-child view of the external
+Request IDs are opaque strings and must be unique while outstanding. Session
+and actor names contain 1–64 ASCII letters, digits, hyphens, or
+underscores. Workspace selectors are relative paths (up to 4096 bytes), including
+spaces and nested directories. Empty, dot, and parent components are rejected.
+Resolved workspaces must remain beneath the exported workspace root. An actor must be a complete direct-child view of the external
 9P root. ANSI assigns actor IDs; this runner does not derive them from sessions.
 
 ### Canonical lifecycle vector
@@ -391,7 +392,7 @@ SIGINT and SIGTERM also clean up the VM and its private disk clone.
 
 ## Isolation boundary
 
-The VM protects macOS. Inside it, every agent runs at the workspace owner's UID
+The VM protects macOS. Inside it, every agent runs at the controller user's UID
 in a separate Bubblewrap namespace with:
 
 - the Debian root mounted read-only;
@@ -429,9 +430,9 @@ intentionally writable, so its agent can damage files inside it.
 
 The prepared image, executor, and workspace root must exist before launch. The
 executor must have an execute bit, the image must have a `.raw` extension, the
-workspace root must not be root-owned, and vfkit device paths cannot contain
-commas. Each selected workspace must be a real direct-child directory, not a
-symlink. Each actor view must also be a real direct-child directory containing
+controller must not run as root, and vfkit device paths cannot contain
+commas. Each selected workspace must resolve beneath the exported root; a
+selected directory cannot itself be a symlink. Each actor view must also be a real direct-child directory containing
 regular `help` and `self` files, a real `skills` directory, and a regular
 `skills/help` file. Startup and session opening fail closed when a requirement
 is not met, including when Bubblewrap is absent or the 9P modules cannot load.

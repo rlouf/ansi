@@ -28,10 +28,15 @@ const SHELL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const SHELL_BOOTSTRAP: &str = "exec 2>&1; exec /bin/bash --noprofile --norc";
 
 pub(crate) fn sandboxed_shell_command(workspace: &Path, actor: &Path) -> io::Result<Command> {
-    if workspace.parent() != Some(Path::new(WORKSPACE_ROOT)) {
+    if workspace == Path::new(WORKSPACE_ROOT)
+        || !workspace.starts_with(WORKSPACE_ROOT)
+        || workspace
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "sandbox workspace must be a direct child of the guest workspace root",
+            "sandbox workspace must remain beneath the guest workspace root",
         ));
     }
     if actor.parent() != Some(Path::new(ACTOR_ROOT)) {
