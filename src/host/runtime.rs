@@ -377,6 +377,7 @@ type EgressRunner =
 /// Runs one agent with the built-in model gateway and native tools.
 #[derive(Clone)]
 struct AgentExecutor {
+    _terminal: Option<Arc<super::terminal::Server>>,
     database: PathBuf,
     environment: Option<Arc<super::environment::Environment>>,
 }
@@ -690,12 +691,15 @@ fn built_in_agent_runner(database: &Path) -> Result<Arc<AgentRunner>, RuntimeErr
     })?;
     let environment = super::environment::Environment::from_environment()
         .map_err(|error| RuntimeError::new(format!("cannot configure shell backend: {error}")))?;
-    if let Some(environment) = &environment {
-        environment
-            .serve_terminal(&database)
-            .map_err(|error| RuntimeError::new(error.to_string()))?;
-    }
+    let terminal = match &environment {
+        Some(environment) => Some(Arc::new(
+            super::terminal::Server::start(Arc::downgrade(environment), &database)
+                .map_err(|error| RuntimeError::new(error.to_string()))?,
+        )),
+        None => None,
+    };
     let executor = AgentExecutor {
+        _terminal: terminal,
         database,
         environment,
     };
@@ -6646,6 +6650,7 @@ mod tests {
             plugins: None,
         };
         let execution = AgentExecutor {
+            _terminal: None,
             database: temporary.path().join("ansi.sqlite"),
             environment: None,
         }

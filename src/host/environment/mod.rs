@@ -14,7 +14,6 @@ use std::time::Duration;
 const HELP: &str = "ANSI environment\n\n/workspace is your writable project. Bash starts there and preserves its working directory and variables across calls and model turns while this host is alive. /tmp is private scratch space. jq, rg (ripgrep), fd, ast-grep (also sg), and Python 3 are available. /self identifies this actor. Read /skills/help and /tools/help for available capabilities. Use call SERVICE JSON (or call -o FILE --key KEY SERVICE JSON) for tools listed under /tools; credentials stay on the host. No host CLI, plugin socket, or direct network is available. If a command terminates the shell, its state is lost; the next call opens a fresh shell.\n";
 
 pub(crate) struct Environment {
-    terminal: Mutex<Option<super::terminal::Server>>,
     shell: Arc<ShellBackend>,
     server: ansi_ninep::Server,
     _directory: tempfile::TempDir,
@@ -39,7 +38,6 @@ impl Environment {
             return Ok(None);
         };
         Ok(Some(Arc::new(Self {
-            terminal: Mutex::new(None),
             shell,
             server,
             _directory: directory,
@@ -47,12 +45,6 @@ impl Environment {
         })))
     }
 
-    pub(super) fn serve_terminal(self: &Arc<Self>, database: &Path) -> io::Result<()> {
-        *self.terminal.lock().map_err(super::services::poison)? = Some(
-            super::terminal::Server::start(Arc::downgrade(self), database)?,
-        );
-        Ok(())
-    }
     pub(super) fn terminal_binding(&self, id: &str) -> io::Result<(Arc<ShellBackend>, String)> {
         let actors = self.actors.lock().map_err(super::services::poison)?;
         if let Some(actor) = actors.get(id) {

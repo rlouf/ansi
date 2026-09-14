@@ -2,6 +2,7 @@
 
 mod controller;
 mod ownership;
+pub(super) mod terminal;
 
 use std::collections::BTreeMap;
 use std::io;
@@ -13,7 +14,6 @@ use ansi_executor::{AbortSignal, CommandOutput};
 use serde_json::{Value, json};
 
 use controller::Controller;
-use ownership::Event;
 
 pub(crate) struct ShellBackend {
     executable: PathBuf,
@@ -139,107 +139,6 @@ impl ShellBackend {
                 .entry(id.into())
                 .or_insert_with(|| Arc::new(ownership::Ownership::new())),
         ))
-    }
-
-    pub(super) fn attach(
-        &self,
-        binding: &str,
-        initial: super::terminal::Frame,
-        connection: &mut std::io::BufReader<std::os::unix::net::UnixStream>,
-    ) -> io::Result<()> {
-        let (controller, session) = {
-            let state = self.state.lock().map_err(super::services::poison)?;
-            let state = state
-                .as_ref()
-                .ok_or_else(|| io::Error::other("VM is not running"))?;
-            let session = state
-                .sessions
-                .get(binding)
-                .ok_or_else(|| io::Error::other("session has no running Bash"))?;
-            (Arc::clone(&state.controller), Arc::clone(session))
-        };
-        let ownership = self.ownership(binding)?;
-        let frontend = format!("frontend-{}", uuid::Uuid::new_v4());
-        let lease = ownership.claim(&frontend)?;
-        let generation = lease.generation().wire();
-        let result = (|| {
-            let mut session = loop {
-                ownership.transition(&lease, Event::Renew)?;
-                use std::os::fd::AsFd;
-                let mut descriptors = [nix::poll::PollFd::new(
-                    connection.get_ref().as_fd(),
-                    nix::poll::PollFlags::POLLIN,
-                )];
-                nix::poll::poll(&mut descriptors, 0_u16).map_err(io::Error::from)?;
-                if descriptors[0].revents().is_some_and(|flags| {
-                    flags.intersects(nix::poll::PollFlags::POLLHUP | nix::poll::PollFlags::POLLERR)
-                }) {
-                    return Err(io::ErrorKind::ConnectionAborted.into());
-                }
-                match session.try_lock() {
-                    Ok(session) => break session,
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        std::thread::sleep(Duration::from_millis(25))
-                    }
-                    Err(std::sync::TryLockError::Poisoned(error)) => {
-                        return Err(super::services::poison(error));
-                    }
-                }
-            };
-            if !session.opened {
-                return Err(io::Error::other(
-                    "Bash has exited; run an agent command to reopen it",
-                ));
-            }
-            let request = |action: &str,
-                           frame: &super::terminal::Frame|
-             -> io::Result<(Vec<u8>, bool)> {
-                let response = expect(controller.request(json!({"type":"terminal", "session":binding,"action":action,"generation":generation,"data":frame.data,"rows":frame.rows,"columns":frame.columns}))?.wait(Duration::from_secs(5))?, "result")?;
-                let bytes = serde_json::from_str(
-                    response["output"]
-                        .as_str()
-                        .ok_or_else(|| io::Error::other("missing terminal output"))?,
-                )
-                .map_err(io::Error::other)?;
-                Ok((bytes, response["exit_code"].as_i64() == Some(0)))
-            };
-            let action = if session.attached { "poll" } else { "attach" };
-            let (data, _ready) = request(action, &initial)?;
-            session.attached = true;
-            ownership.transition(&lease, Event::Attached)?;
-            super::terminal::send(
-                connection,
-                &json!({"data":data,"attached":true,"generation":generation,"frontend":frontend}),
-            )?;
-            loop {
-                let frame = super::terminal::receive(connection)?;
-                if frame.generation != Some(generation) {
-                    return Err(io::Error::other("stale shell ownership generation"));
-                }
-                ownership.transition(&lease, Event::Renew)?;
-                if frame.data.len() > 8192 || (frame.action != "poll" && frame.action != "detach") {
-                    return Err(io::Error::other("invalid terminal input"));
-                }
-                if frame.action == "detach" {
-                    ownership.transition(&lease, Event::RequestDetach)?;
-                }
-                let (data, ready) = request(&frame.action, &frame)?;
-                if frame.action == "detach" && ready {
-                    session.attached = false;
-                    ownership.transition(&lease, Event::Detached)?;
-                    super::terminal::send(connection, &json!({"data":data,"detached":true}))?;
-                    return Ok(());
-                }
-                super::terminal::send(
-                    connection,
-                    &json!({"data":data,"detaching":frame.action == "detach"}),
-                )?;
-            }
-        })();
-        if result.is_err() {
-            let _released = ownership.transition(&lease, Event::Disconnected);
-        }
-        result
     }
 
     pub(crate) fn run(

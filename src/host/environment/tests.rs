@@ -67,7 +67,6 @@ fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
     let mount = tempfile::tempdir_in("/tmp").unwrap();
     let server = ansi_ninep::Server::bind(mount.path().join("view.sock")).unwrap();
     let backend = Arc::new(Environment {
-        terminal: Mutex::new(None),
         shell: Arc::new(ShellBackend::for_test(
             executable,
             server.socket().to_owned(),
@@ -154,7 +153,8 @@ fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
     assert!(first.stdout.contains("ANSI environment"));
     assert_eq!(std::fs::read_to_string(a.join("proof")).unwrap(), "alpha");
     drop(ansi_dispatch::Dispatch::open(&database).unwrap());
-    backend.serve_terminal(&database).unwrap();
+    let terminal =
+        super::super::terminal::Server::start(Arc::downgrade(&backend), &database).unwrap();
     assert_eq!(
         run("first", &a, "LOCAL=before; hello() { printf function; }").status,
         0
@@ -301,6 +301,9 @@ fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
         }
     }
     assert_eq!(run("first", &a, "printf '%s' \"$LOCAL\"").stdout, "after");
+    let (shell, binding) = backend.terminal_binding("first").unwrap();
+    super::super::shell_backend::terminal::check_in_process_connection(&shell, &binding);
+    drop(shell);
     let command = r#"exec 3<> /tools/web/search/call
 printf '%s\n' '{"id":"vm-test","input":{"query":"9P"}}' >&3
 read -r invocation <&3
@@ -603,6 +606,7 @@ test "$code" = 4 && test ! -s /tmp/helper-out && grep -q 'slow-helper' /tmp/help
         "still-alive"
     );
     let socket = backend.server.socket().to_owned();
+    drop(terminal);
     drop(backend);
     assert!(!socket.exists());
 }

@@ -76,3 +76,10 @@ and tracks whether Bash is physically attached. Revocation does not undo a comma
 already admitted. Terminal process errors use the same conservative revocation
 path as connection failure. Existing Bash exit/reset reporting remains in the
 execution layer; consolidating live binding recovery belongs to Phase 3.
+
+Terminal coordination now accepts typed `Input`, `Request`, and `Reply` values
+through a `Connection` interface. The Unix adapter validates frames and owns
+framing, connection checks, and reply encoding. The shell backend no longer
+accepts sockets. Tests exercise both the socket adapter and an in-process client
+against the same VM shell operations. The runtime owns listener lifetime;
+Environment provides binding resolution without owning the frontend server.

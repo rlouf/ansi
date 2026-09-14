@@ -1,5 +1,6 @@
 //! Connects a local terminal to an existing VM Bash session.
 
+use super::shell_backend::terminal::{Action, Connection, Input, Reply, Request};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -152,7 +153,8 @@ fn serve(
         .ok_or_else(|| io::Error::other("runtime stopped"))?;
     let (shell, binding) = environment.terminal_binding(&frame.session)?;
     drop(environment);
-    shell.attach(&binding, frame, connection)
+    let input = frame.input()?;
+    shell.attach(&binding, input, &mut SocketConnection(connection))
 }
 pub(crate) fn receive(connection: &mut impl BufRead) -> io::Result<Frame> {
     let mut line = String::new();
@@ -172,4 +174,115 @@ pub(crate) fn send(
     serde_json::to_writer(connection.get_mut(), value)?;
     connection.get_mut().write_all(b"\n")?;
     connection.get_mut().flush()
+}
+
+impl Frame {
+    fn input(&self) -> io::Result<Input> {
+        if self.data.len() > 8192 {
+            return Err(io::Error::other("invalid terminal input"));
+        }
+        Ok(Input {
+            data: self.data.clone(),
+            rows: self.rows,
+            columns: self.columns,
+        })
+    }
+
+    fn request(&self) -> io::Result<Request> {
+        let action = match self.action.as_str() {
+            "poll" => Action::Poll,
+            "detach" => Action::Detach,
+            action => {
+                return Err(io::Error::other(format!(
+                    "invalid terminal action: {action}"
+                )));
+            }
+        };
+        let generation = self
+            .generation
+            .ok_or_else(|| io::Error::other("missing shell ownership generation"))?;
+        Ok(Request {
+            action,
+            generation,
+            input: self.input()?,
+        })
+    }
+}
+
+struct SocketConnection<'a>(&'a mut BufReader<UnixStream>);
+
+impl Connection for SocketConnection<'_> {
+    fn check_connected(&mut self) -> io::Result<()> {
+        use std::os::fd::AsFd;
+        let mut descriptors = [nix::poll::PollFd::new(
+            self.0.get_ref().as_fd(),
+            nix::poll::PollFlags::POLLIN,
+        )];
+        nix::poll::poll(&mut descriptors, 0_u16).map_err(io::Error::from)?;
+        if descriptors[0].revents().is_some_and(|flags| {
+            flags.intersects(nix::poll::PollFlags::POLLHUP | nix::poll::PollFlags::POLLERR)
+        }) {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self) -> io::Result<Request> {
+        receive(self.0)?.request()
+    }
+
+    fn send(&mut self, reply: Reply) -> io::Result<()> {
+        let value = match reply {
+            Reply::Attached {
+                data,
+                generation,
+                frontend,
+            } => {
+                serde_json::json!({"data":data,"generation":generation,"frontend":frontend,"attached":true})
+            }
+            Reply::Progress { data, detaching } => {
+                serde_json::json!({"data":data,"detaching":detaching})
+            }
+            Reply::Detached { data } => serde_json::json!({"data":data,"detached":true}),
+        };
+        send(self.0, &value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_commands_are_rejected_before_shell_dispatch() {
+        for value in [
+            serde_json::json!({"action":"poll"}),
+            serde_json::json!({"action":"attach","generation":1}),
+            serde_json::json!({"action":"unknown","generation":1}),
+            serde_json::json!({"action":"poll","generation":1,"data":vec![0;8193]}),
+        ] {
+            let frame: Frame = serde_json::from_value(value).unwrap();
+            assert!(frame.request().is_err());
+        }
+    }
+
+    #[test]
+    fn typed_replies_preserve_the_existing_wire_protocol() {
+        let (server, client) = UnixStream::pair().unwrap();
+        let mut server = BufReader::new(server);
+        let mut client = BufReader::new(client);
+        SocketConnection(&mut server)
+            .send(Reply::Attached {
+                data: vec![65],
+                generation: 4,
+                frontend: "one".into(),
+            })
+            .unwrap();
+        let mut line = String::new();
+        client.read_line(&mut line).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            serde_json::json!({"attached":true,"generation":4,"frontend":"one","data":[65]})
+        );
+    }
 }
