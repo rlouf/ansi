@@ -1,0 +1,326 @@
+//! Integrates the host-facing REPL events with reedline.
+
+use std::borrow::Cow;
+use std::env;
+use std::fs;
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::PathBuf;
+use std::process::Command;
+
+use nu_ansi_term::Color as AnsiColor;
+use reedline::{
+    Color, DefaultCompleter, FileBackedHistory, Prompt, PromptEditMode, PromptHistorySearch,
+    Reedline, Signal,
+};
+
+use super::{
+    InterruptContext, ReplEvent, ReplInput, ReplSession, ReplSubmission, interrupt_event,
+    magic_command_completions, parse_event,
+};
+
+/// Reads edited terminal input without owning any runtime behavior.
+pub struct TerminalRepl {
+    editor: Option<Reedline>,
+    ansi: bool,
+    displayed_header: Option<String>,
+    prompt_displayed: bool,
+    piped_consumed: bool,
+    editor_file: Option<PathBuf>,
+}
+
+impl TerminalRepl {
+    /// Creates a reedline editor with persistent history and bracketed paste.
+    ///
+    /// ANSI prompt styling is automatically disabled when standard output is
+    /// not a terminal. Ctrl-O delegates the current buffer to `$VISUAL` or
+    /// `$EDITOR` when either variable is configured.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use ansi::ui::line::TerminalRepl;
+    ///
+    /// let mut repl = TerminalRepl::new();
+    /// let _ = &mut repl;
+    /// ```
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_skill_names(&[])
+    }
+
+    /// Creates an editor that also completes selected `$skill-name` mentions.
+    #[must_use]
+    pub fn with_skill_names(skill_names: &[String]) -> Self {
+        let ansi = super::OutputStyle::detect(&io::stdout()) == super::OutputStyle::Ansi;
+        let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+        let (editor, editor_file) = if interactive {
+            let mut commands = magic_command_completions();
+            for name in skill_names {
+                commands.push("$".to_owned() + name);
+            }
+            let mut editor = Reedline::create()
+                .use_bracketed_paste(true)
+                .with_ansi_colors(ansi)
+                .with_completer(Box::new(DefaultCompleter::new_with_wordlen(commands, 1)));
+            if let Some(history) = persistent_history() {
+                editor = editor.with_history(Box::new(history));
+            }
+            let editor_file = external_editor();
+            if let Some((command, path)) = &editor_file {
+                editor = editor.with_buffer_editor(clone_command(command), path.clone());
+            }
+            (Some(editor), editor_file.map(|(_command, path)| path))
+        } else {
+            (None, None)
+        };
+        Self {
+            editor,
+            ansi,
+            displayed_header: None,
+            prompt_displayed: false,
+            piped_consumed: false,
+            editor_file,
+        }
+    }
+
+    /// Reads one host-facing event at the current session prompt.
+    ///
+    /// A successful text or shell submission receives the session's next turn
+    /// number. Redirected stdin is consumed in full as one submission. Magic
+    /// commands receive no turn. Ctrl-C reports
+    /// [`ReplEvent::InputCancelled`], and Ctrl-D on the empty reedline buffer
+    /// reports [`ReplEvent::QuitRequested`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if reedline cannot read the terminal or write the
+    /// session header.
+    pub fn read_event(&mut self, session: &ReplSession) -> io::Result<ReplEvent> {
+        if self.editor.is_none() {
+            if self.piped_consumed {
+                return Ok(ReplEvent::QuitRequested);
+            }
+            let mut input = String::new();
+            io::stdin().read_to_string(&mut input)?;
+            self.piped_consumed = true;
+            if input.is_empty() {
+                return Ok(ReplEvent::QuitRequested);
+            }
+            return Ok(ReplEvent::Submitted(ReplSubmission::new(
+                ReplInput::Text(input),
+                session.next_turn(),
+            )));
+        }
+        let header_displayed = self.display_header(session)?;
+        if self.prompt_displayed && !header_displayed {
+            let mut output = io::stdout().lock();
+            writeln!(output)?;
+            output.flush()?;
+        }
+        self.prompt_displayed = true;
+        let Some(editor) = self.editor.as_mut() else {
+            return Err(io::Error::other("interactive editor disappeared"));
+        };
+        let prompt = TurnPrompt::new(session.next_turn());
+        loop {
+            let signal = editor.read_line(&prompt)?;
+            if let Signal::Success(input) = &signal {
+                return match parse_event(input, session.next_turn()) {
+                    Ok(Some(event)) => Ok(event),
+                    Ok(None) => continue,
+                    Err(error) => Ok(ReplEvent::ParseError(error)),
+                };
+            }
+            return decode_signal(signal, session.next_turn());
+        }
+    }
+
+    pub(crate) fn display_submission(
+        &mut self,
+        session: &ReplSession,
+        input: &str,
+    ) -> io::Result<()> {
+        self.display_header(session)?;
+        println!("{} │ {input}", session.next_turn());
+        self.prompt_displayed = true;
+        Ok(())
+    }
+
+    fn display_header(&mut self, session: &ReplSession) -> io::Result<bool> {
+        let header = session.display_header();
+        if self.displayed_header.as_deref() == Some(&header) {
+            return Ok(false);
+        }
+        let mut output = io::stdout().lock();
+        if self.ansi {
+            writeln!(output, "\x1b[2m{header}\x1b[0m")?;
+        } else {
+            writeln!(output, "{header}")?;
+        }
+        writeln!(output)?;
+        output.flush()?;
+        self.displayed_header = Some(header);
+        Ok(true)
+    }
+}
+
+impl Drop for TerminalRepl {
+    fn drop(&mut self) {
+        if let Some(path) = &self.editor_file {
+            let _result = fs::remove_file(path);
+        }
+    }
+}
+
+impl Default for TerminalRepl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn decode_signal(signal: Signal, next_turn: u64) -> io::Result<ReplEvent> {
+    if let Signal::Success(input) = &signal {
+        return match parse_event(input, next_turn) {
+            Ok(Some(event)) => Ok(event),
+            Ok(None) => Ok(ReplEvent::InputCancelled),
+            Err(error) => Ok(ReplEvent::ParseError(error)),
+        };
+    }
+    if let Signal::CtrlC = signal {
+        return Ok(interrupt_event(InterruptContext::Editing));
+    }
+    if let Signal::CtrlD = signal {
+        return Ok(ReplEvent::QuitRequested);
+    }
+    if let Signal::HostCommand(command) = &signal {
+        return match parse_event(command, next_turn) {
+            Ok(Some(event)) => Ok(event),
+            Ok(None) => Ok(ReplEvent::InputCancelled),
+            Err(error) => Ok(ReplEvent::ParseError(error)),
+        };
+    }
+    if let Signal::ExternalBreak(_buffer) = signal {
+        return Ok(ReplEvent::CancelRequested);
+    }
+    Err(io::Error::other("reedline returned an unsupported signal"))
+}
+
+fn persistent_history() -> Option<FileBackedHistory> {
+    let path = if let Some(state) = env::var_os("XDG_STATE_HOME") {
+        PathBuf::from(state).join("ansi/history")
+    } else {
+        let home = env::var_os("HOME")?;
+        PathBuf::from(home).join(".local/state/ansi/history")
+    };
+    let parent = path.parent()?;
+    fs::create_dir_all(parent).ok()?;
+    FileBackedHistory::with_file(1_000, path).ok()
+}
+
+fn external_editor() -> Option<(Command, PathBuf)> {
+    let editor = env::var("VISUAL")
+        .ok()
+        .or_else(|| env::var("EDITOR").ok())?;
+    let editor = shell_words::split(&editor).ok()?;
+    let (program, arguments) = editor.split_first()?;
+    let mut command = Command::new(program);
+    command.args(arguments);
+    let file = tempfile::Builder::new()
+        .prefix("ansi-editor-")
+        .suffix(".md")
+        .tempfile()
+        .ok()?;
+    let (_file, path) = file.keep().ok()?;
+    Some((command, path))
+}
+
+fn clone_command(command: &Command) -> Command {
+    let mut clone = Command::new(command.get_program());
+    clone.args(command.get_args());
+    clone
+}
+
+struct TurnPrompt {
+    turn: String,
+    indentation: String,
+}
+
+impl TurnPrompt {
+    fn new(turn: u64) -> Self {
+        let turn = turn.to_string();
+        let indentation = format!("{}│ ", " ".repeat(turn.len() + 1));
+        Self { turn, indentation }
+    }
+}
+
+impl Prompt for TurnPrompt {
+    fn render_prompt_left(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.turn)
+    }
+
+    fn render_prompt_right(&self) -> Cow<'_, str> {
+        Cow::Borrowed("")
+    }
+
+    fn render_prompt_indicator(&self, _prompt_mode: PromptEditMode) -> Cow<'_, str> {
+        Cow::Borrowed(" │ ")
+    }
+
+    fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.indentation)
+    }
+
+    fn render_prompt_history_search_indicator(
+        &self,
+        history_search: PromptHistorySearch,
+    ) -> Cow<'_, str> {
+        Cow::Owned(format!("(reverse-search: {}) ", history_search.term))
+    }
+
+    fn get_indicator_color(&self) -> Color {
+        Color::Cyan
+    }
+
+    fn get_prompt_multiline_color(&self) -> AnsiColor {
+        AnsiColor::LightCyan
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use reedline::{Prompt, PromptEditMode, Signal};
+
+    use super::{AnsiColor, TurnPrompt, decode_signal};
+    use crate::ui::line::ReplEvent;
+
+    #[test]
+    fn turn_prompt_uses_a_continuous_multiline_rail() {
+        let prompt = TurnPrompt::new(12);
+        assert_eq!(prompt.render_prompt_left().as_ref(), "12");
+        assert_eq!(
+            prompt
+                .render_prompt_indicator(PromptEditMode::Default)
+                .as_ref(),
+            " │ "
+        );
+        assert_eq!(prompt.render_prompt_multiline_indicator().as_ref(), "   │ ");
+        assert_eq!(prompt.get_indicator_color(), reedline::Color::Cyan);
+        assert_eq!(prompt.get_prompt_multiline_color(), AnsiColor::LightCyan);
+    }
+
+    #[test]
+    fn ctrl_c_cancels_editing_without_quitting() {
+        assert_eq!(
+            decode_signal(Signal::CtrlC, 12).unwrap(),
+            ReplEvent::InputCancelled
+        );
+    }
+
+    #[test]
+    fn ctrl_d_requests_quit_without_terminating() {
+        assert_eq!(
+            decode_signal(Signal::CtrlD, 12).unwrap(),
+            ReplEvent::QuitRequested
+        );
+    }
+}

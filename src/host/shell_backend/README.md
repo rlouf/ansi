@@ -18,7 +18,10 @@ The runtime runs in the foreground. VM sessions use `~/.ansi/vm.sqlite` by
 default so an existing native runtime cannot capture the invocation. Use
 `--continue` or `--resume` to continue a recorded conversation, `--ephemeral`
 for a disposable run, or `--session-store` to choose another store. An explicitly
-selected store already served by another runtime is rejected. Provide a prompt or pipe one on stdin.
+selected store already served by another runtime is rejected. On a terminal, the shared numbered REPL stays open after the initial prompt.
+Use Ctrl-C to interrupt a running turn, Ctrl-D or `/quit` to exit. Both the
+conversation and persistent Bash session survive between turns. Pipes and
+`--jsonl` remain one-shot.
 
 The model stays on macOS. Its Bash calls run in a persistent guest session,
 initially in `/workspace`. `/help`, `/self`, `/skills`, and `/tools` are provided

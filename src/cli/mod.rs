@@ -11,6 +11,7 @@ mod job_client;
 mod jobs;
 mod output;
 mod plugins;
+mod repl;
 mod serve;
 mod session;
 mod shell;

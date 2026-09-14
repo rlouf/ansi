@@ -5380,3 +5380,21 @@ for line in sys.stdin:
     assert_eq!(executed, ["cd /workspace", "printf host-would-run", "true"]);
     assert!(shutdown);
 }
+
+#[test]
+fn repl_terminal_keeps_conversation_open_after_completion_and_interrupt() {
+    let output = Command::new("python3")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/repl_terminal.py"))
+        .arg(env!("CARGO_BIN_EXE_ansi"))
+        .env_remove("ANSI_SHELL_CONTROLLER")
+        .env_remove("ANSI_EXECUTOR_LEASE")
+        .env_remove("ANSI_AGENT_EXECUTION")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        stdout_of(&output),
+        stderr_of(&output)
+    );
+}

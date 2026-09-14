@@ -598,5 +598,6 @@ Homebrew is required for vfkit. Source builds also prepare the Linux executor
 automatically. One VM serves all agent sessions within the runtime, with the
 selected project at `/workspace` and ANSI's 9P environment at `/help`, `/self`,
 `/skills`, and `/tools`. VM conversations use `~/.ansi/vm.sqlite`; add
-`--continue` to resume a previous conversation. Bash state lasts until the runtime exits.
+`--continue` to resume a previous conversation. On a terminal, the REPL stays
+open for follow-ups; Ctrl-D or `/quit` exits. Bash state lasts until the runtime exits.
 See [the backend notes](src/host/shell_backend/README.md) for scope and overrides.

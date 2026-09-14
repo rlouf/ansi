@@ -115,16 +115,24 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
         return Ok(interruption_exit_code(&received));
     }
     let format = turn.format;
-    let Some(prompt) = turn.prompt else {
-        return Err(usage_error(
-            "provide a quoted prompt: ansi 'prompt'; or load the shell integration with eval \"$(ansi init zsh)\"",
-        ));
-    };
+    let interactive = caller == Caller::Terminal
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && match format {
+            EventEncoding::Rendered => true,
+            EventEncoding::JsonLines => false,
+        }
+        && (turn.prompt.is_none() || env::var_os("ANSI_SHELL_CONTROLLER").is_some());
+    let prompt = turn.prompt;
     let persistent = launch.ephemeral.is_none();
     let database = launch.database.clone();
     let (mut backend, header) = open_host(launch)?;
     if let Some(stage) = shell_stage {
-        return stage_for_shell(&mut backend, &stage, prompt);
+        return stage_for_shell(
+            &mut backend,
+            &stage,
+            prompt.ok_or_else(|| usage_error("provide a prompt"))?,
+        );
     }
     if caller == Caller::IntegratedShell {
         attach_shell_services(&mut backend, &database, shell_history_notice.as_deref())?;
@@ -150,6 +158,19 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
     if let Some(notice) = shell_history_notice {
         std::fs::File::create(notice)?;
     }
+    if interactive {
+        super::repl::run_interactive(
+            &mut backend,
+            header.to_string(),
+            &mut output,
+            prompt,
+            &received,
+        )?;
+        output.finish()?;
+        return Ok(0);
+    }
+    let prompt =
+        prompt.ok_or_else(|| usage_error("provide a quoted prompt or run ansi in a terminal"))?;
     let exit_code = run_one_shot(&mut backend, &header, &mut output, prompt, caller)?;
     output.finish()?;
     if received.load(Ordering::SeqCst) != 0 {
