@@ -4810,6 +4810,8 @@ impl InteractiveZsh {
             .env("ZDOTDIR", workspace.home.path())
             .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
             .env("TERM", "xterm")
+            .env("PAGER", "cat")
+            .env("GIT_PAGER", "cat")
             .env_remove("ANSI_SESSION")
             .env_remove("ANSI_SESSION_STORE")
             .env_remove("ANSI_AGENT_EXECUTION")
@@ -5397,4 +5399,145 @@ fn repl_terminal_keeps_conversation_open_after_completion_and_interrupt() {
         stdout_of(&output),
         stderr_of(&output)
     );
+}
+
+#[test]
+fn unknown_frontmatter_keys_are_rejected_when_the_workspace_loads() {
+    let server = FakeServer::new(vec![]);
+    let workspace = Workspace::new(&server);
+    fs::create_dir(workspace.path().join("agents")).unwrap();
+    fs::write(
+        workspace.path().join("agents/map.md"),
+        "---\nname: Map\ndescription: Maps the workspace.\ntools: [read, grep]\n---\nYou draw maps.\n",
+    )
+    .unwrap();
+    let output = workspace
+        .command()
+        .args(["--ephemeral", "--agent", "map", "draw"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "stdout: {}", stdout_of(&output));
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("unknown frontmatter key \"tools\""),
+        "stderr: {stderr}"
+    );
+    server.finish(0);
+}
+
+#[test]
+fn history_object_returns_the_retained_record_without_a_session() {
+    let source = "printf '%s\\n' RETAINED_BY_ADDRESS";
+    let server = FakeServer::new(vec![
+        tool_call_stream("retained-command", "bash", json!({"command": source})),
+        shell_answer_stream("Done"),
+    ]);
+    let workspace = Workspace::new(&server);
+    let output = Command::new("zsh")
+        .args([
+            "-fic",
+            r#"
+source <("$ANSI_TEST_BINARY" init zsh) || exit 61
+ansi 'Run a command to retain' || exit 62
+ansi history --json > retained.json || exit 63
+"#,
+        ])
+        .current_dir(workspace.path())
+        .env("HOME", workspace.home.path())
+        .env("ZDOTDIR", workspace.home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
+        .env_remove("ANSI_SESSION")
+        .env_remove("ANSI_SESSION_STORE")
+        .env_remove("ANSI_AGENT_EXECUTION")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let records: Value =
+        serde_json::from_slice(&fs::read(workspace.path().join("retained.json")).unwrap()).unwrap();
+    let address = records[0]["object_id"].as_str().unwrap().to_owned();
+    assert!(address.starts_with("b3:"), "{address}");
+
+    let object = workspace
+        .command()
+        .args(["history", "--object", &address])
+        .env_remove("ANSI_SESSION")
+        .output()
+        .unwrap();
+    assert!(object.status.success(), "{}", stderr_of(&object));
+    let object: Value = serde_json::from_slice(&object.stdout).unwrap();
+    assert_eq!(object["schema"], "ansi.shell_command.v1");
+    assert_eq!(object["data"]["command"], source, "{object}");
+
+    let missing = workspace
+        .command()
+        .args([
+            "history",
+            "--object",
+            "b3:0000000000000000000000000000000000000000000000000000000000000000",
+        ])
+        .env_remove("ANSI_SESSION")
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(2), "{}", stderr_of(&missing));
+    assert!(stderr_of(&missing).contains("no retained history object"));
+    server.finish(2);
+}
+
+#[test]
+fn attach_names_the_server_socket_explicitly() {
+    let server_model = FakeServer::new(vec![
+        assistant_stream("Verified."),
+        assistant_stream("Attached by socket."),
+    ]);
+    let workspace = Workspace::new(&server_model);
+    let mut server = workspace
+        .command()
+        .arg("serve")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    for _attempt in 0..100 {
+        if workspace
+            .command()
+            .arg("status")
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let status = workspace
+        .command()
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "{}", stderr_of(&status));
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    let socket = status["socket"].as_str().unwrap().to_owned();
+
+    let attached = workspace
+        .command()
+        .args(["--attach", &socket, "hello over the named socket"])
+        .output()
+        .unwrap();
+    assert!(attached.status.success(), "{}", stderr_of(&attached));
+    assert_eq!(stdout_of(&attached), "Attached by socket.\n");
+
+    let missing = workspace
+        .command()
+        .args(["--attach", "/nonexistent/ansi.sock", "hello"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success(), "{}", stdout_of(&missing));
+
+    let stop = workspace.command().arg("stop").output().unwrap();
+    assert!(stop.status.success(), "stderr: {}", stderr_of(&stop));
+    assert!(server.wait().unwrap().success());
+    server_model.finish(2);
 }
