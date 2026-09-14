@@ -141,7 +141,12 @@ impl TerminalRepl {
         input: &str,
     ) -> io::Result<()> {
         self.display_header(session)?;
-        println!("{} │ {input}", session.next_turn());
+        let rail = format!("{} │", session.next_turn());
+        if self.ansi {
+            println!("{} {input}", AnsiColor::LightCyan.paint(rail));
+        } else {
+            println!("{rail} {input}");
+        }
         self.prompt_displayed = true;
         Ok(())
     }
@@ -277,6 +282,10 @@ impl Prompt for TurnPrompt {
         Cow::Owned(format!("(reverse-search: {}) ", history_search.term))
     }
 
+    fn get_prompt_color(&self) -> Color {
+        Color::Cyan
+    }
+
     fn get_indicator_color(&self) -> Color {
         Color::Cyan
     }
@@ -304,6 +313,7 @@ mod tests {
             " │ "
         );
         assert_eq!(prompt.render_prompt_multiline_indicator().as_ref(), "   │ ");
+        assert_eq!(prompt.get_prompt_color(), reedline::Color::Cyan);
         assert_eq!(prompt.get_indicator_color(), reedline::Color::Cyan);
         assert_eq!(prompt.get_prompt_multiline_color(), AnsiColor::LightCyan);
     }

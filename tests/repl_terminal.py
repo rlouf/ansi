@@ -99,6 +99,8 @@ def main():
                     pump()
                 os.write(fd, b"first\r")
             wait("FIRST_DONE", 90)
+            if args.vm:
+                assert b"\x1b[96m1 " in transcript or b"\x1b[38;5;14m1 " in transcript, "initial numbered prompt is not cyan"
             os.write(fd, b"second\r")
             wait("SECOND_DONE")
             assert "first" in json.dumps(requests[2]["messages"])
