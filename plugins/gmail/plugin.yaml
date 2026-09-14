@@ -1,87 +1,53 @@
+---
 name: gmail
-version: 2
+version: 3
 description: Search and read Gmail, download attachments.
 skill: SKILL.md
-
 server:
   transport: http
   url: https://gmailmcp.googleapis.com/mcp/v1
-
 auth:
   provider: google
   scopes:
-    - https://www.googleapis.com/auth/gmail.readonly
-
-commands:
-  search:
-    tool: search_threads
+  - https://www.googleapis.com/auth/gmail.readonly
+tools:
+  search_threads:
     permission: read
-    args:
-      - field: query
-        positional: true
-      - field: pageSize
-        flag: limit
-        kind: int
-        default: 20
-        max: 50
-      - field: pageToken
-        flag: cursor
-    fixed:
-      view: THREAD_VIEW_MINIMAL
-    output:
-      table: [id, date, from, subject, labelIds]
-      rows: threads
-      cursor: nextPageToken
-
-  thread.get:
-    tool: get_thread
+    input_schema:
+      type: object
+      properties:
+        view:
+          const: THREAD_VIEW_MINIMAL
+        query: {}
+        pageSize:
+          type: integer
+          maximum: 50
+        pageToken: {}
+      required:
+      - view
+      - query
+      additionalProperties: false
+  get_thread:
     permission: read
-    args:
-      - field: threadId
-        positional: true
-    fixed:
-      messageFormat: FULL_CONTENT
-    output:
-      thread:
-        messages: messages
-        id: id
-        date: date
-        from: sender
-        to: toRecipients
-        subject: subject
-        body: plaintextBody
-        attachments: attachments
-
-  message.get:
-    tool: get_message
+    input_schema:
+      type: object
+      properties:
+        messageFormat:
+          const: FULL_CONTENT
+        threadId: {}
+      required:
+      - messageFormat
+      - threadId
+      additionalProperties: false
+  get_message:
     permission: read
-    args:
-      - field: messageId
-        positional: true
-    fixed:
-      messageFormat: FULL_CONTENT
-    output:
-      thread:
-        messages: "."
-        id: id
-        date: date
-        from: sender
-        to: toRecipients
-        subject: subject
-        body: plaintextBody
-        attachments: attachments
-
-  attachment.download:
-    http:
-      method: GET
-      url: "https://gmail.googleapis.com/gmail/v1/users/me/messages/{messageId}/attachments/{id}"
-    permission: read
-    args:
-      - field: messageId
-        positional: true
-      - field: id
-        positional: true
-    output:
-      file: data
-      encoding: base64url
-      flag: output
+    input_schema:
+      type: object
+      properties:
+        messageFormat:
+          const: FULL_CONTENT
+        messageId: {}
+      required:
+      - messageFormat
+      - messageId
+      additionalProperties: false

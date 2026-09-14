@@ -52,7 +52,7 @@ pub(super) struct PluginsArgs {
 pub(super) enum PluginsCommand {
     #[command(about = "List installed plugins and their connected accounts")]
     List(super::args::JsonArgs),
-    #[command(about = "Show a plugin's commands and accounts")]
+    #[command(about = "Show a plugin's tools and accounts")]
     Show(PluginNameArgs),
     #[command(
         about = "Install a bundled plugin or one from a directory, then connect it",
@@ -198,12 +198,9 @@ fn show(name: &str, format: OutputFormat) -> Result<u8, CliError> {
     let accounts = credentials()?
         .accounts(&key)
         .map_err(session_backend_error)?;
-    let mut commands = Vec::new();
-    for (command, spec) in &manifest.commands {
-        commands.push(serde_json::json!({
-            "command": command.replace('.', " "),
-            "permission": spec.permission.name(),
-        }));
+    let mut tools = Vec::new();
+    for (tool, policies) in &manifest.tools {
+        tools.push(serde_json::json!({"tool":tool, "policies":policies}));
     }
     if format == OutputFormat::Json {
         println!(
@@ -216,7 +213,7 @@ fn show(name: &str, format: OutputFormat) -> Result<u8, CliError> {
                 "provider": key.as_str(),
                 "scopes": manifest.auth.scopes,
                 "skill": plugin.skill_path(),
-                "commands": commands,
+                "tools": tools,
                 "accounts": accounts,
             })
         );
@@ -236,14 +233,13 @@ fn show(name: &str, format: OutputFormat) -> Result<u8, CliError> {
         )?,
         several => writeln!(stdout, "accounts  {}", several.join(", "))?,
     }
-    writeln!(stdout, "commands")?;
-    for command in commands {
+    writeln!(stdout, "tools")?;
+    for tool in tools {
         writeln!(
             stdout,
-            "  {} {}  {}",
+            "  /tools/{}/{}",
             manifest.name,
-            command["command"].as_str().unwrap_or(""),
-            command["permission"].as_str().unwrap_or("")
+            tool["tool"].as_str().unwrap_or_default()
         )?;
     }
     Ok(0)
@@ -552,12 +548,11 @@ fn report_connection(
     if !siblings.is_empty() {
         writeln!(stdout, "  Shared with: {}", siblings.join(", "))?;
     }
-    if let Some((command, _spec)) = manifest.commands.iter().next() {
+    if let Some((tool, _policies)) = manifest.tools.iter().next() {
         writeln!(
             stdout,
-            "  Try in ansi: !!{} {} --help",
-            manifest.name,
-            command.replace('.', " ")
+            "  Try in ansi: call /tools/{}/{} --schema",
+            manifest.name, tool
         )?;
     }
     Ok(0)
@@ -625,10 +620,12 @@ fn provider_name(provider: OAuthProvider) -> &'static str {
 
 fn access_summary(manifest: &ansi_plugin::PluginManifest) -> String {
     let mut classes = Vec::new();
-    for spec in manifest.commands.values() {
-        let class = spec.permission;
-        if !classes.contains(&class) {
-            classes.push(class);
+    for policies in manifest.tools.values() {
+        for policy in policies {
+            let class = policy.permission;
+            if !classes.contains(&class) {
+                classes.push(class);
+            }
         }
     }
     classes.sort();

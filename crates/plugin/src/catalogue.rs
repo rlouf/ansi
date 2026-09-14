@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::command::Backend;
 use crate::invocation::{ErrorCode, PluginError};
 use crate::manifest::PluginManifest;
 
@@ -99,16 +98,13 @@ impl ToolCatalogue {
     /// Returns [`ErrorCode::ToolUnavailable`] naming the first command whose
     /// tool is missing.
     pub fn covers(&self, manifest: &PluginManifest) -> Result<(), PluginError> {
-        for (name, command) in &manifest.commands {
-            let Backend::Tool { tool, .. } = &command.backend else {
-                continue;
-            };
+        for tool in manifest.tools.keys() {
             if self.tools.contains_key(tool) {
                 continue;
             }
             return Err(PluginError::new(
                 ErrorCode::ToolUnavailable,
-                format!("command {name} maps onto {tool}, which the server does not list"),
+                format!("{tool} is declared but the server does not list it"),
             ));
         }
         Ok(())

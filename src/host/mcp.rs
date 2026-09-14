@@ -7,6 +7,7 @@ use ansi_plugin::{ErrorCode, PluginError, ToolCatalogue, ToolSpec};
 use rmcp::transport::streamable_http_client::StreamableHttpClient;
 use serde_json::Value;
 use std::fmt;
+use std::sync::Arc;
 
 /// Why an MCP exchange failed, classified for the caller.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,10 +59,14 @@ impl From<ansi_mcp::McpError> for McpError {
 /// Adapts an MCP connection for the existing plugin API.
 #[derive(Debug)]
 pub struct McpClient {
-    client: ansi_mcp::McpClient,
+    client: Arc<ansi_mcp::McpClient>,
 }
 
 impl McpClient {
+    pub(crate) fn native(&self) -> Arc<ansi_mcp::McpClient> {
+        Arc::clone(&self.client)
+    }
+
     /// Connects with host-supplied credentials.
     ///
     /// # Errors
@@ -73,7 +78,7 @@ impl McpClient {
         extra_headers: &[(String, String)],
     ) -> Result<Self, McpError> {
         Ok(Self {
-            client: ansi_mcp::McpClient::connect(url, bearer_token, extra_headers).await?,
+            client: Arc::new(ansi_mcp::McpClient::connect(url, bearer_token, extra_headers).await?),
         })
     }
 
@@ -91,7 +96,7 @@ impl McpClient {
         C: StreamableHttpClient + Send + Sync + 'static,
     {
         Ok(Self {
-            client: ansi_mcp::McpClient::connect_with(http, url, extra_headers).await?,
+            client: Arc::new(ansi_mcp::McpClient::connect_with(http, url, extra_headers).await?),
         })
     }
 
@@ -123,14 +128,12 @@ impl McpClient {
         tool_result(self.client.call_tool(name, arguments).await?)
     }
 
-    /// Closes the underlying MCP connection.
+    /// Releases this client, closing the connection if no shared users remain.
     pub async fn close(self) {
-        self.client.close().await;
+        if let Ok(client) = Arc::try_unwrap(self.client) {
+            client.close().await;
+        }
     }
-}
-
-pub(crate) fn status_error(status: u16) -> McpError {
-    ansi_mcp::status_error(status).into()
 }
 
 fn tool_result(result: CallToolResult) -> Result<Value, McpError> {

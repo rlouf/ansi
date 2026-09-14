@@ -1,8 +1,4 @@
-//! What a plugin shim and the broker say to each other.
-//!
-//! One connection carries one request and one reply, framed as ipc-v0
-//! JSON-RPC lines. The shim sends `ansi.plugin.invoke`; the broker answers
-//! with the text to print, the exit status, and at most one file to write.
+//! Frames leased filesystem requests and bounded result chunks for host shells.
 
 use std::io::{Read, Write};
 
@@ -44,25 +40,22 @@ pub struct InvokeReply {
     pub stdout: String,
     /// Text for stderr.
     pub stderr: String,
-    /// A file to write, relative to the request's working directory.
+    /// A bounded binary chunk from the service filesystem.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file: Option<ReplyFile>,
+    pub data: Option<ReplyData>,
 }
 
-/// Bytes the shim writes to a path.
+/// Encodes a filesystem response without altering its bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReplyFile {
-    /// The path as the caller gave it.
-    pub path: String,
+pub struct ReplyData {
     /// The content, standard base64.
     pub bytes_base64: String,
 }
 
-impl ReplyFile {
+impl ReplyData {
     /// Encodes bytes for the wire.
-    pub fn new(path: impl Into<String>, bytes: &[u8]) -> Self {
-        ReplyFile {
-            path: path.into(),
+    pub fn new(bytes: &[u8]) -> Self {
+        ReplyData {
             bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
         }
     }

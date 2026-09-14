@@ -449,47 +449,6 @@ print -r -- "$ANSI_SESSION"
     );
 }
 
-#[test]
-fn shell_plugins_become_programs_at_the_prompt_once_a_runtime_serves() {
-    let server = FakeServer::new(vec![shell_answer_stream("hello")]);
-    let workspace = Workspace::new(&server);
-    let script = r#"
-source <("$ANSI_TEST_BINARY" init zsh)
-command "$ANSI_TEST_BINARY" plugins install linear --no-connect >/dev/null || exit 30
-linear --help >/dev/null 2>&1 && exit 31
-ansi 'say hello' >/dev/null || exit 32
-_ansi_precmd
-[[ -n $ANSI_PLUGIN_TOKEN && -n $_ANSI_LEASE ]] || exit 33
-linear --help
-print -r -- "lease=$_ANSI_LEASE"
-ansi stop >/dev/null
-"#;
-    let output = Command::new("zsh")
-        .args(["-fic", script])
-        .current_dir(workspace.path())
-        .env("HOME", workspace.home.path())
-        .env("ZDOTDIR", workspace.home.path())
-        .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
-        .env_remove("ANSI_SESSION")
-        .env_remove("ANSI_SESSION_STORE")
-        .env_remove("ANSI_AGENT_EXECUTION")
-        .env_remove("ANSI_PLUGIN_SOCKET")
-        .env_remove("ANSI_PLUGIN_TOKEN")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "status {:?}, stderr: {}",
-        output.status.code(),
-        stderr_of(&output)
-    );
-    let stdout = stdout_of(&output);
-    assert!(stdout.contains("Usage: linear"), "{stdout}");
-    assert!(stdout.contains("lease="), "{stdout}");
-    server.finish(1);
-}
-
 /// A fake MCP server answering one tool, so a person's plugin call can be
 /// journaled end to end.
 fn fake_mcp_server() -> (String, JoinHandle<()>) {
@@ -577,7 +536,7 @@ fn fake_mcp_server() -> (String, JoinHandle<()>) {
 }
 
 #[test]
-fn a_persons_plugin_call_at_the_prompt_is_journaled_as_user() {
+fn a_persons_call_at_the_prompt_uses_the_shared_tool_journal() {
     let server = FakeServer::new(vec![shell_answer_stream("hello")]);
     let workspace = Workspace::new(&server);
     let (base, _mcp) = fake_mcp_server();
@@ -625,7 +584,7 @@ fn a_persons_plugin_call_at_the_prompt_is_journaled_as_user() {
 source <("$ANSI_TEST_BINARY" init zsh)
 ansi 'say hello' >/dev/null || exit 32
 _ansi_precmd
-mailbox search pilot || exit 34
+call /tools/mailbox/search_threads '{"query":"pilot"}' || exit 34
 print -r -- '=== events'
 ansi events || exit 35
 ansi stop >/dev/null
@@ -659,13 +618,13 @@ ansi stop >/dev/null
     for line in events.lines() {
         let event: Value = serde_json::from_str(line).unwrap();
         let text = event.to_string();
-        if text.contains("ansi.plugin.call.") {
+        if text.contains("ansi.filesystem.tool.") {
             facts.push(text);
         }
     }
     assert!(facts.len() >= 2, "{stdout}");
     for fact in &facts {
-        assert!(fact.contains("\"user\""), "{fact}");
+        assert!(fact.contains("session_id"), "{fact}");
         assert!(!fact.contains("at-fresh"), "{fact}");
     }
     server.finish(1);

@@ -33,6 +33,8 @@ pub(crate) struct ActorFilesystem(
 enum Content {
     Directory(BTreeMap<String, usize>),
     File(Vec<u8>),
+    Help(Arc<dyn Service>),
+    Schema(Arc<dyn Service>),
     Call {
         service: Arc<dyn Service>,
         parent: usize,
@@ -107,10 +109,12 @@ impl Tree {
     ) -> io::Result<()> {
         for name in [server, tool] {
             if name.is_empty()
-                || name.len() > 64
-                || !name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+                || name.len() > 128
+                || name == "."
+                || name == ".."
+                || !name.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.'
+                })
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -132,11 +136,11 @@ impl Tree {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let node = self.insert(group, tool, Content::Directory(BTreeMap::new()));
-        self.insert(node, "help", Content::File(service.help().into_bytes()));
+        self.insert(node, "help", Content::Help(Arc::clone(&service)));
         self.insert(
             node,
             "input.schema.json",
-            Content::File(format!("{}\n", service.schema()).into_bytes()),
+            Content::Schema(Arc::clone(&service)),
         );
         self.insert(
             node,
@@ -216,6 +220,8 @@ impl Tree {
         let typ = match &self.0[id].content {
             Content::Directory(_) => QIdType::DIR,
             Content::File(_)
+            | Content::Help(_)
+            | Content::Schema(_)
             | Content::Call { .. }
             | Content::Input(_)
             | Content::Status(_)
@@ -235,7 +241,9 @@ impl Tree {
             Content::File(bytes) => (0o100444, 1, bytes.len() as u64),
             Content::Call { .. } | Content::Control(_) => (0o100666, 1, 0),
             Content::Input(call) => (0o100444, 1, call.input().len() as u64),
-            Content::Status(_) | Content::Result(_) => (0o100444, 1, 0),
+            Content::Help(_) | Content::Schema(_) | Content::Status(_) | Content::Result(_) => {
+                (0o100444, 1, 0)
+            }
         };
         let epoch = Time { sec: 0, nsec: 0 };
         Stat {
@@ -330,6 +338,8 @@ impl ActorFilesystem {
             Content::Call { .. } | Content::Control(_) => true,
             Content::Directory(_)
             | Content::File(_)
+            | Content::Help(_)
+            | Content::Schema(_)
             | Content::Input(_)
             | Content::Status(_)
             | Content::Result(_) => false,
@@ -377,6 +387,12 @@ impl ActorFilesystem {
         let bytes = match content {
             Content::Directory(_) => return Err(Error::No(rs9p::errno::EISDIR)),
             Content::File(bytes) => Arc::new(bytes),
+            Content::Help(service) => {
+                snapshot.unwrap_or_else(|| Arc::new(service.help().into_bytes()))
+            }
+            Content::Schema(service) => {
+                snapshot.unwrap_or_else(|| Arc::new(format!("{}\n", service.schema()).into_bytes()))
+            }
             Content::Input(call) => Arc::new(call.input()),
             Content::Status(call) => snapshot.unwrap_or_else(|| Arc::new(call.status())),
             Content::Result(call) => match snapshot {
@@ -433,6 +449,8 @@ impl ActorFilesystem {
             Content::Call { .. } | Content::Control(_) => Ok(FCall::RSetAttr),
             Content::Directory(_)
             | Content::File(_)
+            | Content::Help(_)
+            | Content::Schema(_)
             | Content::Input(_)
             | Content::Status(_)
             | Content::Result(_) => Err(Error::No(rs9p::errno::EROFS)),
@@ -517,6 +535,8 @@ impl ActorFilesystem {
             }
             Content::Directory(_)
             | Content::File(_)
+            | Content::Help(_)
+            | Content::Schema(_)
             | Content::Input(_)
             | Content::Status(_)
             | Content::Result(_) => return Err(Error::No(rs9p::errno::EROFS)),
@@ -564,6 +584,8 @@ impl ActorFilesystem {
             let typ = match &tree.0[child].content {
                 Content::Directory(_) => 4,
                 Content::File(_)
+                | Content::Help(_)
+                | Content::Schema(_)
                 | Content::Call { .. }
                 | Content::Input(_)
                 | Content::Status(_)

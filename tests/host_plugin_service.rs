@@ -9,9 +9,9 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ansi::host::plugins::{
-    CALL_COMPLETED_EVENT, CALL_FAILED_EVENT, CALL_STARTED_EVENT, CredentialStore, InvokeRequest,
-    LazyPluginService, LeaseRequest, PluginJournal, PluginService, ProviderKey, Registration,
-    ServiceConfig, StoredCredential, WEB_COMPLETED_EVENT, WEB_STARTED_EVENT,
+    CredentialStore, InvokeRequest, LazyPluginService, LeaseRequest, PluginJournal, PluginService,
+    ProviderKey, Registration, ServiceConfig, StoredCredential, WEB_COMPLETED_EVENT,
+    WEB_STARTED_EVENT,
 };
 use ansi_agent::{AbortReason, AbortSignal, CommandRunner, ShellContext, SystemCommandRunner};
 use ansi_journal::DraftEvent;
@@ -28,8 +28,6 @@ impl AbortSignal for Active {
 
 #[derive(Clone, Debug)]
 struct Received {
-    method: String,
-    path: String,
     bearer: Option<String>,
     message: Value,
 }
@@ -60,21 +58,6 @@ impl FakeServer {
 
     fn received(&self) -> Vec<Received> {
         self.received.lock().unwrap().clone()
-    }
-
-    fn methods(&self) -> Vec<String> {
-        let mut methods = Vec::new();
-        for request in self.received() {
-            if request.method == "POST" {
-                methods.push(
-                    request.message["method"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                );
-            }
-        }
-        methods
     }
 }
 
@@ -109,8 +92,6 @@ fn serve_one(mut stream: TcpStream, log: &Mutex<Vec<Received>>) {
     reader.read_exact(&mut body).unwrap();
     let message: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     log.lock().unwrap().push(Received {
-        method: method.clone(),
-        path: path.clone(),
         bearer: bearer.clone(),
         message: message.clone(),
     });
@@ -148,13 +129,15 @@ fn serve_one(mut stream: TcpStream, log: &Mutex<Vec<Received>>) {
             ),
             "tools/call" => {
                 let name = message["params"]["name"].as_str().unwrap_or("");
-                let result = match name {
+                let result = if message["params"]["arguments"]["query"] == "large" {
+                    json!({"structuredContent":{"text":"é".repeat(4_300_000)}, "content":[]})
+                } else { match name {
                     "search_threads" => json!({"structuredContent": {
                         "threads": [{"id": "18c4", "subject": "Updated pilot scope"}],
                         "nextPageToken": "page2",
                     }, "content": []}),
                     _ => json!({"isError": true, "content": [{"type": "text", "text": format!("no tool {name}")}]}),
-                };
+                }};
                 (
                     200,
                     json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
@@ -256,7 +239,6 @@ impl Fixture {
         let config = ServiceConfig {
             plugins_dir: Some(plugins_dir),
             credentials: Some(store.clone()),
-            cache_dir: Some(root.path().join("cache")),
             runtime_dir,
             shim_executable: PathBuf::from(env!("CARGO_BIN_EXE_ansi")),
         };
@@ -312,6 +294,11 @@ impl Fixture {
         }
         LeaseRequest {
             session_id: "session-1".to_owned(),
+            tool_context: ansi::host::services::Context::new(
+                "session-1".into(),
+                "run-1".into(),
+                self._root.path().join("journal.sqlite"),
+            ),
             source,
             source_label: match source {
                 Source::Model => "agent:interactive".to_owned(),
@@ -326,7 +313,7 @@ impl Fixture {
 
     fn run_shell(
         &self,
-        service: &PluginService,
+        service: &Arc<PluginService>,
         request: LeaseRequest,
         command: &str,
     ) -> (i32, String, String) {
@@ -360,241 +347,6 @@ fn read_only() -> Vec<Permission> {
 }
 
 #[test]
-fn a_shell_finds_the_plugin_on_its_path_and_the_call_is_journaled() {
-    let fixture = Fixture::new();
-    fixture.connect("remi@example.test");
-    let service = fixture.service();
-    let (status, stdout, stderr) = fixture.run_shell(
-        &service,
-        fixture.request(Source::Model, &read_only()),
-        "gmail search pilot --limit 5",
-    );
-    assert_eq!(status, 0, "stderr: {stderr}");
-    assert_eq!(
-        stdout,
-        "ID    SUBJECT\n18c4  Updated pilot scope\nnext: --cursor page2\n"
-    );
-    let calls: Vec<Received> = fixture
-        .server
-        .received()
-        .into_iter()
-        .filter(|request| request.message["method"] == "tools/call")
-        .collect();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].bearer.as_deref(), Some("Bearer at-fresh"));
-    assert_eq!(
-        calls[0].message["params"]["arguments"],
-        json!({"query": "pilot", "pageSize": 5, "view": "THREAD_VIEW_MINIMAL"})
-    );
-
-    let events = fixture.events();
-    assert_eq!(events.len(), 2);
-    let (started_id, started) = &events[0];
-    assert_eq!(started.event_type, CALL_STARTED_EVENT);
-    assert_eq!(started.source, "agent:interactive");
-    assert_eq!(started.session_id.as_deref(), Some("session-1"));
-    assert_eq!(started.caused_by.as_deref(), Some("tool_call:bash-1"));
-    assert_eq!(started.payload["plugin"], "gmail");
-    assert_eq!(started.payload["account"], "remi@example.test");
-    assert_eq!(started.payload["command"], "search");
-    assert_eq!(started.payload["tool"], "search_threads");
-    assert_eq!(started.payload["permission"], "read");
-    assert!(started_id.starts_with(CALL_STARTED_EVENT));
-    let (_, completed) = &events[1];
-    assert_eq!(completed.event_type, CALL_COMPLETED_EVENT);
-    assert_eq!(completed.caused_by.as_deref(), Some(started_id.as_str()));
-    assert!(completed.payload["duration_ms"].is_u64());
-    assert_eq!(completed.payload["result"]["stdout_chars"], 61);
-    let text = serde_json::to_string(&events).unwrap();
-    assert!(!text.contains("at-fresh"));
-}
-
-#[test]
-fn connections_and_catalogues_are_kept_across_calls_and_processes() {
-    let fixture = Fixture::new();
-    fixture.connect("remi@example.test");
-    let service = fixture.service();
-    for _ in 0..2 {
-        let (status, _stdout, stderr) = fixture.run_shell(
-            &service,
-            fixture.request(Source::Model, &read_only()),
-            "gmail search pilot",
-        );
-        assert_eq!(status, 0, "stderr: {stderr}");
-    }
-    let methods = fixture.server.methods();
-    assert_eq!(
-        methods
-            .iter()
-            .filter(|method| *method == "initialize")
-            .count(),
-        1,
-        "{methods:?}"
-    );
-    assert_eq!(
-        methods
-            .iter()
-            .filter(|method| *method == "tools/list")
-            .count(),
-        1,
-        "{methods:?}"
-    );
-    assert_eq!(
-        methods
-            .iter()
-            .filter(|method| *method == "tools/call")
-            .count(),
-        2
-    );
-    drop(service);
-
-    let service = fixture.service();
-    let (status, _stdout, stderr) = fixture.run_shell(
-        &service,
-        fixture.request(Source::Model, &read_only()),
-        "gmail search pilot",
-    );
-    assert_eq!(status, 0, "stderr: {stderr}");
-    let methods = fixture.server.methods();
-    assert_eq!(
-        methods
-            .iter()
-            .filter(|method| *method == "tools/list")
-            .count(),
-        1,
-        "the catalogue came from the cache on disk: {methods:?}"
-    );
-    assert_eq!(
-        methods
-            .iter()
-            .filter(|method| *method == "initialize")
-            .count(),
-        2
-    );
-}
-
-#[test]
-fn help_needs_no_credential() {
-    let fixture = Fixture::new();
-    let service = fixture.service();
-    let (status, stdout, _stderr) = fixture.run_shell(
-        &service,
-        fixture.request(Source::Model, &read_only()),
-        "gmail --help",
-    );
-    assert_eq!(status, 0);
-    assert!(stdout.contains("search"));
-    assert!(stdout.contains("attachment"));
-    assert!(fixture.events().is_empty());
-    assert!(fixture.server.received().is_empty());
-}
-
-#[test]
-fn a_disconnected_plugin_asks_for_authentication() {
-    let fixture = Fixture::new();
-    let service = fixture.service();
-    let (status, _stdout, stderr) = fixture.run_shell(
-        &service,
-        fixture.request(Source::Model, &read_only()),
-        "gmail search pilot",
-    );
-    assert_eq!(status, ErrorCode::AuthenticationRequired.exit_code());
-    assert!(stderr.contains("authentication_required"));
-    assert!(stderr.contains("ansi plugins connect gmail"));
-    assert!(fixture.events().is_empty());
-}
-
-#[test]
-fn a_file_result_lands_in_the_shell_working_directory_with_the_bearer_attached() {
-    let fixture = Fixture::new();
-    fixture.connect("remi@example.test");
-    let service = fixture.service();
-    let (status, stdout, stderr) = fixture.run_shell(
-        &service,
-        fixture.request(Source::Model, &read_only()),
-        "mkdir out && gmail attachment download m1 ATT1 --output out/proposal.pdf",
-    );
-    assert_eq!(status, 0, "stderr: {stderr}");
-    assert_eq!(stdout, "wrote 5 bytes to out/proposal.pdf\n");
-    assert_eq!(
-        fs::read(fixture.workspace.join("out/proposal.pdf")).unwrap(),
-        b"hello"
-    );
-    let gets: Vec<Received> = fixture
-        .server
-        .received()
-        .into_iter()
-        .filter(|request| request.method == "GET" && request.path.starts_with("/attachments/"))
-        .collect();
-    assert_eq!(gets.len(), 1);
-    assert_eq!(gets[0].path, "/attachments/m1/ATT1");
-    assert_eq!(gets[0].bearer.as_deref(), Some("Bearer at-fresh"));
-    let events = fixture.events();
-    assert_eq!(events[1].1.payload["result"]["file_bytes"], 5);
-}
-
-#[test]
-fn the_model_is_refused_what_it_was_not_granted() {
-    let fixture = Fixture::new();
-    fixture.connect("remi@example.test");
-    let service = fixture.service();
-    let (status, _stdout, stderr) = fixture.run_shell(
-        &service,
-        fixture.request(Source::Model, &read_only()),
-        "gmail draft send r-1",
-    );
-    assert_eq!(status, ErrorCode::PermissionDenied.exit_code());
-    assert!(stderr.contains("permission_denied"));
-    let (status, _stdout, stderr) = fixture.run_shell(
-        &service,
-        fixture.request(Source::Model, &[Permission::Read, Permission::Write]),
-        "gmail draft send 'r 1'",
-    );
-    assert_eq!(status, ErrorCode::ApprovalRequired.exit_code());
-    assert!(stderr.contains("approval_required"));
-    assert!(stderr.contains("!!gmail draft send 'r 1'"));
-    assert!(
-        fixture
-            .server
-            .methods()
-            .iter()
-            .all(|method| method != "tools/call")
-    );
-}
-
-#[test]
-fn a_person_running_the_command_is_its_own_approval() {
-    let fixture = Fixture::new();
-    fixture.connect("remi@example.test");
-    let service = fixture.service();
-    let mut request = fixture.request(Source::Human, &[]);
-    request.event_id = None;
-    let lease = service.lease(request).unwrap();
-    let reply = service.invoke(&InvokeRequest {
-        token: lease.token,
-        plugin: "gmail".to_owned(),
-        argv: vec!["draft".to_owned(), "send".to_owned(), "r-1".to_owned()],
-        cwd: fixture.workspace.display().to_string(),
-    });
-    assert_eq!(
-        reply.exit_code,
-        ErrorCode::ConnectorUnavailable.exit_code(),
-        "{}",
-        reply.stderr
-    );
-    assert!(reply.stderr.contains("no tool send_draft"));
-    let events = fixture.events();
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[0].1.source, "user");
-    assert_eq!(events[0].1.caused_by, None);
-    assert_eq!(events[1].1.event_type, CALL_FAILED_EVENT);
-    assert_eq!(
-        events[1].1.payload["error"]["code"],
-        "connector_unavailable"
-    );
-}
-
-#[test]
 fn a_forged_or_released_token_is_refused() {
     let fixture = Fixture::new();
     fixture.connect("remi@example.test");
@@ -617,7 +369,9 @@ fn a_forged_or_released_token_is_refused() {
         cwd: String::new(),
     });
     assert_eq!(reply.exit_code, ErrorCode::PermissionDenied.exit_code());
-    assert!(fixture.server.received().is_empty());
+    for received in fixture.server.received() {
+        assert_ne!(received.message["method"], "tools/call");
+    }
 }
 
 #[test]
@@ -649,7 +403,10 @@ fn the_shim_refuses_to_run_outside_ansi() {
             .expect("the binary runs");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success());
-        assert!(stderr.contains("only available inside ansi"), "{stderr}");
+        assert!(
+            stderr.contains("only available inside ansi") || stderr.contains("replaced"),
+            "{stderr}"
+        );
     }
 }
 
@@ -733,7 +490,7 @@ fn web_needs_enabled_search_and_a_live_shell_lease() {
     assert_ne!(reply.exit_code, 0);
     assert!(reply.stdout.is_empty());
     assert!(
-        reply.stderr.contains("web is not an installed plugin"),
+        reply.stderr.contains("web search is unavailable"),
         "{}",
         reply.stderr
     );
@@ -822,34 +579,6 @@ fn web_search_open_and_find_reach_the_provider_with_credentials_kept_in_the_serv
         assert_eq!(events[1].1.event_type, WEB_COMPLETED_EVENT);
         assert_eq!(events[1].1.caused_by.as_deref(), Some(events[0].0.as_str()));
         assert!(!format!("{events:?}").contains("provider-secret"));
-    }
-}
-
-#[test]
-fn a_plugin_named_web_only_conflicts_when_builtin_web_access_is_on() {
-    for enabled in [false, true] {
-        let mut fixture = Fixture::new();
-        let plugins_dir = fixture.config.plugins_dir.clone().unwrap();
-        fs::create_dir_all(plugins_dir.join("web")).unwrap();
-        fs::write(
-            plugins_dir.join("web").join("plugin.yaml"),
-            manifest(&fixture.server.base).replace("name: gmail", "name: web"),
-        )
-        .unwrap();
-        fixture.web_search = enabled.then(|| web_config("http://127.0.0.1:1/responses"));
-        let service = fixture.service();
-        let mut request = fixture.request(Source::Model, &[]);
-        request
-            .grants
-            .insert("web".to_owned(), Grants::new([Permission::Read]));
-        if enabled {
-            let error = service.lease(request).err().unwrap().to_string();
-            assert!(error.contains("conflicts with built-in web"), "{error}");
-        } else {
-            let (status, stdout, stderr) = fixture.run_shell(&service, request, "web --help");
-            assert_eq!(status, 0, "{stderr}");
-            assert!(stdout.contains("download"), "{stdout}");
-        }
     }
 }
 
@@ -1014,6 +743,7 @@ fn starting_sweeps_the_roots_of_dead_processes_and_keeps_the_rest() {
 fn an_owned_lease_ends_with_its_process_or_by_its_id() {
     use std::os::unix::fs::PermissionsExt as _;
     let fixture = Fixture::new();
+    fixture.connect("remi@example.test");
     let service = fixture.service();
     let dead_pid = u32::try_from(i32::MAX - 1).unwrap();
     let dead = service
@@ -1032,7 +762,7 @@ fn an_owned_lease_ends_with_its_process_or_by_its_id() {
     );
     assert!(
         PathBuf::from(file["path"].as_str().unwrap())
-            .join("gmail")
+            .join("call")
             .exists()
     );
 
@@ -1054,4 +784,282 @@ fn an_owned_lease_ends_with_its_process_or_by_its_id() {
 
     service.release_owned(&live.id);
     assert!(!live.path.exists());
+}
+
+#[test]
+fn filesystem_tools_share_auth_and_enforce_manifest_grants() {
+    let fixture = Fixture::new();
+    fixture.connect("remi@example.test");
+    let service = fixture.service();
+    assert!(
+        service
+            .filesystem_tools(&BTreeMap::new(), Source::Model)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(fixture.server.received().is_empty());
+    let request = fixture.request(Source::Model, &[Permission::Read, Permission::Write]);
+    let tools = service
+        .filesystem_tools(&request.grants, request.source)
+        .unwrap();
+    assert_eq!(
+        tools.len(),
+        1,
+        "HTTP and sensitive commands must not become MCP mounts"
+    );
+    let tool = &tools[0];
+    assert_eq!((&*tool.server, &*tool.tool), ("gmail", "search_threads"));
+    for input in [
+        json!({"query":"hello"}),
+        json!({"query":"hello","view":"UNRESTRICTED"}),
+        json!({"query":"hello","view":"THREAD_VIEW_MINIMAL","pageSize":51}),
+        json!({"query":"hello","view":"THREAD_VIEW_MINIMAL","undeclared":true}),
+    ] {
+        assert!(tool.operation.validate(&input).is_err());
+    }
+    let input = json!({"query":"hello","view":"THREAD_VIEW_MINIMAL","pageSize":5});
+    tool.operation.validate(&input).unwrap();
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let ninep = ansi_ninep::Server::bind(directory.path().join("tools.sock")).unwrap();
+    ninep.add_actor("actor", "Read /tools/help").unwrap();
+    ninep
+        .add_service(
+            "actor",
+            &tool.server,
+            &tool.tool,
+            Arc::new(ansi::host::services::JournaledService::for_session(
+                "gmail/search_threads".into(),
+                "session".into(),
+                "run".into(),
+                directory.path().join("journal.sqlite"),
+                Arc::clone(&tool.operation),
+            )),
+        )
+        .unwrap();
+    let result = call_over_ninep(ninep.socket(), "actor/tools/gmail/search_threads", &input);
+    assert!(result["content"].is_array());
+    let (status, _stdout, stderr) = fixture.run_shell(
+        &service,
+        request.clone(),
+        r#"call gmail/search_threads '{"query":"hello","view":"THREAD_VIEW_MINIMAL"}'"#,
+    );
+    assert_eq!(status, 0, "{stderr}");
+    let tools = service
+        .filesystem_tools(&request.grants, request.source)
+        .unwrap();
+    assert_eq!(tools.len(), 1);
+    let mut initialized = 0;
+    let mut calls = Vec::new();
+    for received in fixture.server.received() {
+        if received.message["method"] == "initialize" {
+            initialized += 1;
+        }
+        if received.message["method"] == "tools/call" {
+            assert_eq!(received.bearer.as_deref(), Some("Bearer at-fresh"));
+            calls.push(received.message);
+        }
+    }
+    assert_eq!(
+        initialized, 1,
+        "CLI and filesystem must share their connection"
+    );
+    assert_eq!(calls[0]["params"]["arguments"], input);
+}
+
+fn call_over_ninep(socket: &std::path::Path, path: &str, input: &Value) -> Value {
+    use rs9p::{FCall, Msg};
+    use std::os::unix::net::UnixStream;
+    fn exchange(stream: &mut UnixStream, body: FCall) -> FCall {
+        let mut bytes = Vec::new();
+        rs9p::serialize::write_msg(&mut bytes, &Msg { tag: 1, body }).unwrap();
+        stream
+            .write_all(&(bytes.len() as u32 + 4).to_le_bytes())
+            .unwrap();
+        stream.write_all(&bytes).unwrap();
+        let mut size = [0; 4];
+        stream.read_exact(&mut size).unwrap();
+        let mut bytes = vec![0; u32::from_le_bytes(size) as usize - 4];
+        stream.read_exact(&mut bytes).unwrap();
+        rs9p::serialize::read_msg(&mut bytes.as_slice())
+            .unwrap()
+            .body
+    }
+    fn open(stream: &mut UnixStream, fid: u32, path: &str, flags: u32) {
+        let mut wnames = Vec::new();
+        for name in path.split('/') {
+            wnames.push(name.into());
+        }
+        let count = wnames.len();
+        let reply = exchange(
+            stream,
+            FCall::TWalk {
+                fid: 0,
+                newfid: fid,
+                wnames,
+            },
+        );
+        let FCall::RWalk { wqids } = reply else {
+            panic!("{reply:?}");
+        };
+        assert_eq!(wqids.len(), count);
+        let reply = exchange(stream, FCall::TlOpen { fid, flags });
+        let FCall::RlOpen {
+            qid: _qid,
+            iounit: _iounit,
+        } = reply
+        else {
+            panic!("{reply:?}");
+        };
+    }
+    fn read(stream: &mut UnixStream, fid: u32) -> Vec<u8> {
+        let reply = exchange(
+            stream,
+            FCall::TRead {
+                fid,
+                offset: 0,
+                count: 8192,
+            },
+        );
+        let FCall::RRead { data } = reply else {
+            panic!("{reply:?}");
+        };
+        data.0
+    }
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    exchange(
+        &mut stream,
+        FCall::TVersion {
+            msize: 16384,
+            version: "9P2000.L".into(),
+        },
+    );
+    exchange(
+        &mut stream,
+        FCall::TAttach {
+            fid: 0,
+            afid: u32::MAX,
+            uname: "agent".into(),
+            aname: "".into(),
+            n_uname: 0,
+        },
+    );
+    open(&mut stream, 1, &format!("{path}/input.schema.json"), 0);
+    let schema: Value = serde_json::from_slice(&read(&mut stream, 1)).unwrap();
+    assert_eq!(
+        schema["allOf"][1]["anyOf"][0]["properties"]["view"]["const"],
+        "THREAD_VIEW_MINIMAL"
+    );
+    open(&mut stream, 2, &format!("{path}/call"), 2);
+    let request = format!("{}\n", json!({"id":"ninep-key", "input":input}));
+    let reply = exchange(
+        &mut stream,
+        FCall::TWrite {
+            fid: 2,
+            offset: 0,
+            data: rs9p::Data(request.into_bytes()),
+        },
+    );
+    let FCall::RWrite { count: _count } = reply else {
+        panic!("{reply:?}");
+    };
+    let receipt = String::from_utf8(read(&mut stream, 2)).unwrap();
+    open(
+        &mut stream,
+        3,
+        &format!("actor{}/result", receipt.trim()),
+        0,
+    );
+    let result = serde_json::from_slice(&read(&mut stream, 3)).unwrap();
+    open(
+        &mut stream,
+        4,
+        &format!("actor{}/status", receipt.trim()),
+        0,
+    );
+    let status: Value = serde_json::from_slice(&read(&mut stream, 4)).unwrap();
+    assert_eq!(status["state"], "succeeded");
+    result
+}
+
+#[test]
+fn native_call_discovers_submits_recovers_and_saves_atomically() {
+    let fixture = Fixture::new();
+    fixture.connect("remi@example.test");
+    let service = fixture.service();
+    let request = fixture.request(Source::Model, &read_only());
+    let run = |command: &str| fixture.run_shell(&service, request.clone(), command);
+    let (code, listing, error) = run("call --list");
+    assert_eq!(code, 0, "{error}");
+    assert_eq!(listing, "/tools/gmail/search_threads\n");
+    let (code, schema, error) = run("call gmail/search_threads --schema");
+    assert_eq!(code, 0, "{error}");
+    assert!(schema.contains("THREAD_VIEW_MINIMAL"));
+    let command =
+        r#"call gmail/search_threads --key saved '{"query":"hello","view":"THREAD_VIEW_MINIMAL"}'"#;
+    let (code, first, error) = run(command);
+    assert_eq!(code, 0, "{error}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&first).unwrap()["structuredContent"]["threads"][0]["id"],
+        "18c4"
+    );
+    let (code, output, error) = run(&format!("{command} -o result.json"));
+    assert_eq!(code, 0, "{error}");
+    assert!(output.is_empty());
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join("result.json")).unwrap(),
+        first
+    );
+    let (code, _output, _error) = run(&format!("{command} -o result.json"));
+    assert_ne!(code, 0);
+    let (code, _output, error) = run(&format!("{command} -o result.json --force"));
+    assert_eq!(code, 0, "{error}");
+    let mut calls = 0;
+    for received in fixture.server.received() {
+        if received.message["method"] == "tools/call" {
+            calls += 1;
+        }
+    }
+    assert_eq!(
+        calls, 1,
+        "invocations survive lease release and recover without replay"
+    );
+    let (code, receipt, error) = run(
+        r#"call gmail/search_threads --no-wait '{"query":"other","view":"THREAD_VIEW_MINIMAL"}'"#,
+    );
+    assert_eq!(code, 0, "{error}");
+    let (code, result, error) = run(&format!("call wait {}", receipt.trim()));
+    assert_eq!(code, 0, "{error}");
+    assert!(serde_json::from_str::<Value>(&result).unwrap()["content"].is_array());
+    let (code, _output, _error) =
+        run(r#"call gmail/search_threads '{"query":"hello","view":"unsafe"}'"#);
+    assert_ne!(code, 0);
+    let (code, _output, _error) = run("command -v gmail");
+    assert_ne!(code, 0, "plugin CLI must not be installed on PATH");
+    let socket = service.socket_path().to_path_buf();
+    drop(service);
+    assert!(
+        !socket.exists(),
+        "namespace ownership must not retain the plugin broker"
+    );
+}
+
+#[test]
+fn native_call_streams_large_unicode_results_without_ipc_frame_limits() {
+    let fixture = Fixture::new();
+    fixture.connect("remi@example.test");
+    let service = fixture.service();
+    let (code, output, error) = fixture.run_shell(&service, fixture.request(Source::Model, &read_only()),
+        r#"call -o large.json gmail/search_threads '{"query":"large","view":"THREAD_VIEW_MINIMAL"}'"#);
+    assert_eq!(code, 0, "{error}");
+    assert!(output.is_empty());
+    let bytes = fs::read(fixture.workspace.join("large.json")).unwrap();
+    assert!(bytes.len() > ansi_ipc::MAX_FRAME_BYTES);
+    let result: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        result["structuredContent"]["text"].as_str().unwrap(),
+        "é".repeat(4_300_000)
+    );
 }

@@ -180,7 +180,7 @@ replay execution hooks or write to Atuin's database. Other history products
 retain their own policies.
 
 Shell-bound model turns have one action tool: Bash. File operations are real
-commands and installed service plugins remain leased CLIs. When the selected
+commands, and installed services are reached with `call /tools/...`. When the selected
 model profile uses `api = "codex-responses"`, the agent's shell also has `web
 search 'query'`, `web open URL`, and `web find URL PATTERN`; search runs
 through the Responses endpoint, so chat-completions profiles have no `web`
@@ -419,8 +419,8 @@ the final-answer phase as the completed answer.
 Every turn has one action tool, Bash: the model reads, searches, edits, and runs
 by writing shell commands. It runs `/bin/bash --noprofile --norc -c`, without
 your dotfiles, in the turn's directory, with bounded capture and a timeout. Web
-access and installed plugins reach it as programs on the shell's PATH, not as
-extra tools. A workspace may declare its own agents as Markdown files with YAML
+access uses shell commands; installed services use `call /tools/...`, rather than
+extra model tools. A workspace may declare its own agents as Markdown files with YAML
 frontmatter under `agents/`:
 
 ```markdown
@@ -437,7 +437,7 @@ Frontmatter accepts `name`, `description`, `enabled`, `session`, `model`,
 `executor`, `accepts`, `publishes`, `returns`, `skills`, `schedules`, `retry`,
 `base_dir`, `locks`, `plugins`, `jobs`, and `max_model_calls`. Any other key
 is an error when the workspace loads. There is no `tools` key: every agent has
-the same Bash tool, and plugins and web access are granted as programs.
+the same Bash tool, and service access follows the agent's grants.
 
 `ansi --agent map` opens a session as that agent, with its instructions.
 `--instructions FILE` replaces the built-in agent's instructions for one
@@ -451,39 +451,32 @@ workspace loads.
 
 ### Plugins
 
-A plugin makes an external service available to the model as a program in
-its shell, backed by the service's MCP server. Install one and connect an
-account in the browser once:
+A plugin packages an MCP server, authentication, tool permissions, and help.
+Install one and connect an account once:
 
-```console
-$ ansi plugins install gmail
-installed gmail in ~/.ansi/plugins/gmail
-gmail needs access to your Google account.
-Opening your browser to authorize…
-✓ Connected remi@example.com
-  Access: read
+```bash
+ansi plugins install gmail
 ```
 
-Inside a session the agent runs `gmail search 'from:ilvens newer_than:30d'`,
-`gmail thread get THREAD_ID`, or `gmail attachment download MESSAGE_ID
-ATTACHMENT_ID --output proposal.pdf` in its shell, and reads the plugin's
-skill for the rest. At your own zsh prompt the same programs are available once
-a runtime is serving the session, so `gmail search 'is:unread'` runs as you, and
-`gmail --help` describes every command. The token stays in
-`~/.ansi/credentials`, attached by ansi after the command passes policy;
-the shell never sees it. `ansi plugins list`, `show`, `accounts`,
-`connect`, `disconnect`, and `remove` manage what is installed.
+Both the VM REPL and a host shell connected to an ANSI session use the same
+interface:
 
-One plugin service per `ansi` process serves every shell in it. It keeps
-the connection to each server open across turns and caches the server's
-tool catalogue for a day, so a command pays a handshake once. Credentials
-belong to the provider, not the plugin: Gmail and Drive share one Google
-connection, and connecting the second asks Google again for both sets of
-scopes. Plugins on servers of their own, like Linear and Granola, are
-connected one by one.
+```bash
+call --list
+call /tools/gmail/search_threads --schema
+call /tools/gmail/search_threads '{"query":"is:unread","view":"THREAD_VIEW_MINIMAL"}'
+call -o search.json /tools/gmail/search_threads <request.json
+```
 
-The built-in agent may use every installed plugin. A declared agent names
-what it may use in its frontmatter, `read` by default:
+In the VM, `call` operates on mounted files. In the host shell, it accesses the
+same 9P service objects through a session lease; macOS needs no filesystem mount.
+Both paths preserve complete MCP results, invocation IDs, and journaled recovery.
+Host-side `call` needs Bash and jq. Results can be filtered locally or saved without
+entering the model's context. `-o` saves atomically; add `--force` to replace an
+existing file. `--no-wait` returns an invocation path for `call status`, `call wait`,
+or `call cancel`. Interrupting a wait does not cancel remote work.
+
+The built-in agent may use installed plugins. Declared agents select their grants:
 
 ```yaml
 plugins:
@@ -491,14 +484,23 @@ plugins:
   linear: [read]
 ```
 
-Commands that act toward other people, such as sending, are never run for
-the model; they return `approval_required` with the line to run, and the person
-runs it at their own prompt. Four read-only plugins ship with ansi: `gmail`, `drive`,
-`linear`, and `granola`. Linear and Granola connect with a browser sign-in
-and nothing else, because their servers register clients dynamically.
-Connecting Gmail or Drive needs a Google OAuth client: set `ANSI_GOOGLE_CLIENT_ID` and
-`ANSI_GOOGLE_CLIENT_SECRET`, or write `~/.ansi/oauth/google.json` with
-`client_id` and `client_secret`, until a maintained registration ships.
+Only tools covered by allowed policies are exposed. Read the service's help and
+schema for fixed fields and limits; `call` does not insert defaults. Tools requiring
+human approval are not exposed through this interface. Changing grants revokes new
+admissions through existing handles. Credentials stay on the host, and MCP
+connections are shared across calls.
+
+`ansi plugins list`, `show`, `accounts`, `connect`, `disconnect`, and `remove`
+manage packages and connected accounts. Version-three manifests declare `tools`
+with permissions and optional input JSON Schemas. Existing version-two manifests
+are converted to tool policies when loaded; their program names and CLI renderers
+are retired. Legacy HTTP-only commands are not mounted as MCP tools.
+
+The bundled packages are `gmail`, `drive`, `linear`, and `granola`. Gmail and Drive
+share a Google credential; Linear and Granola register with their own servers.
+Connecting Gmail or Drive requires `ANSI_GOOGLE_CLIENT_ID` and
+`ANSI_GOOGLE_CLIENT_SECRET`, or `~/.ansi/oauth/google.json` containing `client_id`
+and `client_secret`, until a maintained registration ships.
 
 ### One-shot tasks and pipelines
 

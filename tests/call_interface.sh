@@ -1,5 +1,6 @@
 (
 set -e
+call --list | grep -Fx /tools/test/echo
 call test/echo --help > /tmp/service-help
 cmp /tmp/service-help /tools/test/echo/help
 call test/echo --schema > /tmp/service-schema

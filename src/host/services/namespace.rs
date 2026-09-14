@@ -1,0 +1,182 @@
+//! Shares mounted service objects between native shell clients and the VM.
+
+use super::{Context, JournaledService, Operation, poison};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+pub(in crate::host) const HELP: &str = "ANSI environment\n\n/workspace is your project in the VM and /tmp is private scratch space. Read /tools/help and tool help/schema files. Use call SERVICE JSON for tools. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
+
+pub(in crate::host) struct Namespace {
+    pub(in crate::host) server: ansi_ninep::Server,
+    _directory: tempfile::TempDir,
+    pub(in crate::host) actors: Mutex<BTreeMap<String, Actor>>,
+}
+pub(in crate::host) struct Actor {
+    pub(in crate::host) binding: String,
+    pub(in crate::host) services: BTreeMap<(String, String), Arc<JournaledService>>,
+    mcp_services: BTreeSet<(String, String)>,
+}
+
+impl Namespace {
+    pub(in crate::host) fn has_services(&self, id: &str) -> io::Result<bool> {
+        Ok(self
+            .actors
+            .lock()
+            .map_err(poison)?
+            .get(id)
+            .is_some_and(|actor| !actor.services.is_empty()))
+    }
+    pub(in crate::host) fn listing(&self, id: &str) -> io::Result<String> {
+        use ansi_ninep::Service;
+        let actors = self.actors.lock().map_err(poison)?;
+        let mut text = String::new();
+        if let Some(actor) = actors.get(id) {
+            for ((server, tool), service) in &actor.services {
+                if service.schema() != serde_json::Value::Bool(false) {
+                    text.push_str(&format!("/tools/{server}/{tool}\n"));
+                }
+            }
+        }
+        Ok(text)
+    }
+
+    pub(in crate::host) fn shared(database: &Path) -> io::Result<Arc<Self>> {
+        static NAMESPACES: OnceLock<Mutex<BTreeMap<PathBuf, Weak<Namespace>>>> = OnceLock::new();
+        let database = std::path::absolute(database)?;
+        let database = if database.exists() {
+            std::fs::canonicalize(database)?
+        } else {
+            let parent = database
+                .parent()
+                .ok_or_else(|| io::Error::other("database has no parent"))?;
+            let name = database
+                .file_name()
+                .ok_or_else(|| io::Error::other("database has no name"))?;
+            std::fs::canonicalize(parent)?.join(name)
+        };
+        let mut namespaces = NAMESPACES
+            .get_or_init(Mutex::default)
+            .lock()
+            .map_err(poison)?;
+        if let Some(namespace) = namespaces.get(&database).and_then(Weak::upgrade) {
+            return Ok(namespace);
+        }
+        let directory = tempfile::Builder::new()
+            .prefix("ansi-9p-")
+            .tempdir_in("/tmp")?;
+        let namespace = Arc::new(Self {
+            server: ansi_ninep::Server::bind(directory.path().join("view.sock"))?,
+            _directory: directory,
+            actors: Mutex::default(),
+        });
+        namespaces.insert(database, Arc::downgrade(&namespace));
+        Ok(namespace)
+    }
+
+    pub(in crate::host) fn binding(&self, id: &str) -> io::Result<String> {
+        let mut actors = self.actors.lock().map_err(poison)?;
+        Ok(self.actor(&mut actors, id)?.binding.clone())
+    }
+    pub(in crate::host) fn resolve(&self, id: &str) -> io::Result<String> {
+        let actors = self.actors.lock().map_err(poison)?;
+        if let Some(actor) = actors.get(id) {
+            return Ok(actor.binding.clone());
+        }
+        let mut found = None;
+        for (name, actor) in actors.iter() {
+            if name.starts_with(id) && !id.is_empty() {
+                if found.is_some() {
+                    return Err(io::Error::other("ambiguous session prefix"));
+                }
+                found = Some(actor.binding.clone());
+            }
+        }
+        found.ok_or_else(|| io::Error::other("session has no shell in this runtime"))
+    }
+    fn actor<'a>(
+        &self,
+        actors: &'a mut BTreeMap<String, Actor>,
+        id: &str,
+    ) -> io::Result<&'a mut Actor> {
+        if !actors.contains_key(id) {
+            let binding = format!("p-{}", uuid::Uuid::new_v4());
+            self.server.add_actor(&binding, HELP)?;
+            actors.insert(
+                id.to_owned(),
+                Actor {
+                    binding,
+                    services: BTreeMap::new(),
+                    mcp_services: BTreeSet::new(),
+                },
+            );
+        }
+        actors
+            .get_mut(id)
+            .ok_or_else(|| io::Error::other("actor was not created"))
+    }
+
+    pub(in crate::host) fn configure_tool(
+        &self,
+        group: &str,
+        name: &str,
+        context: Context,
+        operation: Option<Arc<dyn Operation>>,
+    ) -> io::Result<()> {
+        let mut actors = self.actors.lock().map_err(super::poison)?;
+        let actor = self.actor(&mut actors, &context.session)?;
+        let key = (group.to_owned(), name.to_owned());
+        if let Some(service) = actor.services.get(&key) {
+            service.configure(operation.map(|operation| (context, operation)));
+            return Ok(());
+        }
+        let Some(operation) = operation else {
+            return Ok(());
+        };
+        let service = Arc::new(JournaledService::new(
+            format!("{group}/{name}"),
+            context,
+            operation,
+        ));
+        self.server
+            .add_service(&actor.binding, group, name, service.clone())?;
+        actor.services.insert(key, service);
+        Ok(())
+    }
+
+    pub(in crate::host) fn configure_mcp(
+        &self,
+        context: Context,
+        tools: Vec<crate::host::plugins::service::MountedTool>,
+    ) -> io::Result<()> {
+        {
+            let mut actors = self.actors.lock().map_err(super::poison)?;
+            let actor = self.actor(&mut actors, &context.session)?;
+            for key in &actor.mcp_services {
+                if let Some(service) = actor.services.get(key) {
+                    service.configure(None);
+                }
+            }
+        }
+        for tool in tools {
+            if tool.server == "web" && tool.tool == "search" {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "MCP tool collides with native web/search",
+                ));
+            }
+            self.configure_tool(
+                &tool.server,
+                &tool.tool,
+                context.clone(),
+                Some(tool.operation),
+            )?;
+            let mut actors = self.actors.lock().map_err(super::poison)?;
+            self.actor(&mut actors, &context.session)?
+                .mcp_services
+                .insert((tool.server, tool.tool));
+        }
+        Ok(())
+    }
+}

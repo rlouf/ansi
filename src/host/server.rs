@@ -33,6 +33,7 @@ const NOTIFY_POLL: Duration = Duration::from_millis(50);
 
 /// The runtime actor plus everything the application socket answers with.
 pub struct ApplicationState {
+    database: PathBuf,
     workspace: PathBuf,
     active_project: PathBuf,
     revision: Mutex<ProjectRevision>,
@@ -81,6 +82,7 @@ impl ApplicationState {
             .map_err(|error| RuntimeError::new(error.to_string()))?;
         let runtime = start(paths.dispatch(), revision.clone())?;
         Ok(Self {
+            database: paths.dispatch().to_path_buf(),
             workspace,
             active_project: paths.active_project().to_path_buf(),
             revision: Mutex::new(revision),
@@ -244,6 +246,11 @@ impl ApplicationState {
         }
         let request = crate::host::plugins::LeaseRequest {
             session_id: session.to_owned(),
+            tool_context: crate::host::services::Context::new(
+                session.to_owned(),
+                "human".into(),
+                self.database.clone(),
+            ),
             source: ansi_plugin::Source::Human,
             source_label: "user".to_owned(),
             grants,

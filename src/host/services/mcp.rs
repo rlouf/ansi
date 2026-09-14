@@ -43,7 +43,8 @@ use std::time::Duration;
 pub struct McpTool {
     tool: Tool,
     client: Arc<McpClient>,
-    runtime: Arc<tokio::runtime::Runtime>,
+    runtime: tokio::runtime::Handle,
+    _owner: Arc<dyn Send + Sync>,
 }
 
 impl McpTool {
@@ -71,10 +72,25 @@ impl McpTool {
             operations.push(Self {
                 tool,
                 client: Arc::clone(&client),
-                runtime: Arc::clone(&runtime),
+                runtime: runtime.handle().clone(),
+                _owner: runtime.clone(),
             });
         }
         Ok(operations)
+    }
+
+    pub(crate) fn shared(
+        tool: Tool,
+        client: Arc<McpClient>,
+        runtime: tokio::runtime::Handle,
+        owner: Arc<dyn Send + Sync>,
+    ) -> Self {
+        Self {
+            tool,
+            client,
+            runtime,
+            _owner: owner,
+        }
     }
 
     /// Returns the unmodified MCP descriptor, including metadata and annotations.

@@ -64,6 +64,7 @@ dependencies = [
  "reedline",
  "reqwest 0.13.4",
  "rmcp",
+ "rs9p",
  "rusqlite",
  "rustix 0.38.44",
  "serde",
@@ -179,8 +180,6 @@ name = "ansi-plugin"
 version = "0.1.0"
 dependencies = [
  "ansi-substrate",
- "base64 0.22.1",
- "clap",
  "jsonschema",
  "serde",
  "serde_json",

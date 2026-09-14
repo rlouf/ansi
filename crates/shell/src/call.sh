@@ -3,8 +3,11 @@ set -u
 umask 077
 export LC_ALL=C
 
+service_read() {
+    if [ "${ANSI_CALL_TRANSPORT:-}" = host ]; then ansi-fs read "$1"; else cat -- "$1"; fi
+}
 usage() {
-    printf '%s\n' 'usage: call [-o FILE] [--force] [--key KEY] [--no-wait] SERVICE [JSON]' '       call SERVICE --help|--schema' '       call status|wait|cancel INVOCATION [-o FILE] [--force]'
+    printf '%s\n' 'usage: call [-o FILE] [--force] [--key KEY] [--no-wait] SERVICE [JSON]' '       call SERVICE --help|--schema' '       call --list' '       call status|wait|cancel INVOCATION [-o FILE] [--force]'
 }
 fail() {
     local code=$1
@@ -22,6 +25,7 @@ Call a filesystem service and wait for its result.
   --force           Allow atomic replacement of an existing output file.
   --no-wait         Submit and print the invocation path without waiting.
   --schema          Print the service input schema without submitting.
+  --list            List the available service paths.
   --key KEY         Recover the same invocation when repeated with identical input.
   -h, --help        Show command help, or service help when SERVICE is supplied.
   --                Treat remaining arguments as SERVICE and JSON, not options.
@@ -71,6 +75,7 @@ while [ "$#" -gt 0 ]; do
             --) options=false; shift; continue ;;
             --help|-h) discovery=help; shift; continue ;;
             --schema) discovery=input.schema.json; shift; continue ;;
+            --list) discovery=list; shift; continue ;;
             --force) force=true; shift; continue ;;
             --no-wait) no_wait=true; shift; continue ;;
             -*) usage >&2; fail 2 "unknown option: $1" ;;
@@ -79,6 +84,17 @@ while [ "$#" -gt 0 ]; do
     positional+=("$1")
     shift
 done
+if [ "$discovery" = list ]; then
+    [ "${#positional[@]}" -eq 0 ] && [ -z "$output" ] && [ -z "$key" ] && [ "$no_wait" = false ] && [ "$force" = false ] || fail 2 'list does not accept execution options'
+    if [ "${ANSI_CALL_TRANSPORT:-}" = host ]; then ansi-fs list; else
+        for path in /tools/*/*/call; do
+            [ -e "$path" ] || continue
+            [ "$(cat "${path%/call}/input.schema.json")" != false ] || continue
+            printf '%s\n' "${path%/call}"
+        done
+    fi
+    exit $?
+fi
 if [ "${#positional[@]}" -eq 0 ] && [ "$discovery" = help ]; then
     help
     exit 0
@@ -101,7 +117,7 @@ else
 fi
 if [ -n "$discovery" ]; then
     [ "$#" -eq 0 ] && [ -z "$output" ] && [ -z "$key" ] && [ "$force" = false ] && [ "$no_wait" = false ] || fail 2 'discovery does not accept input or execution options'
-    cat -- "$service/$discovery" || fail 3 "$service: cannot read $discovery"
+    service_read "$service/$discovery" || fail 3 "$service: cannot read $discovery"
     exit 0
 fi
 [ "$force" = false ] || [ -n "$output" ] || fail 2 '--force requires --output'
@@ -110,9 +126,9 @@ case "$action" in
     status|cancel)
         [ -z "$output" ] || fail 2 "$action does not accept --output"
         if [ "$action" = status ]; then
-            cat -- "$service/status" || fail 3 "$service: cannot read status"
+            service_read "$service/status" || fail 3 "$service: cannot read status"
         else
-            printf 'cancel\n' > "$service/ctl" || fail 3 "$service: cannot request cancellation"
+            if [ "${ANSI_CALL_TRANSPORT:-}" = host ]; then ansi-fs write "$service/ctl" $'cancel\n'; else printf 'cancel\n' > "$service/ctl"; fi || fail 3 "$service: cannot request cancellation"
         fi
         exit 0 ;;
 esac
@@ -164,7 +180,7 @@ if [ "$action" = call ]; then
     [ "$(wc -c < "$scratch/input")" -le 65536 ] || fail 2 'request exceeds 64 KiB'
     jq -e -s 'length == 1' "$scratch/input" >/dev/null || fail 2 'input must contain exactly one valid JSON value'
     if [ -z "$key" ]; then
-        key=$(cat /proc/sys/kernel/random/uuid) || fail 3 'cannot generate request key'
+        if [ "${ANSI_CALL_TRANSPORT:-}" = host ]; then key=$(ansi-fs key); else key=$(cat /proc/sys/kernel/random/uuid); fi || fail 3 'cannot generate request key'
     fi
     [ "${#key}" -le 128 ] || fail 2 'request key exceeds 128 bytes'
     jq -c -s --arg id "$key" '{id:$id,input:.[0]}' "$scratch/input" > "$scratch/frame" || fail 2 'cannot encode request'
@@ -181,11 +197,16 @@ else
     staged=$scratch/result
 fi
 if [ "$action" = call ]; then
+    if [ "${ANSI_CALL_TRANSPORT:-}" = host ]; then
+        submitted=true
+        invocation=$(ansi-fs submit "$service" "$(cat "$scratch/frame")"$'\n') || fail 3 "$service: submission failed"
+    else
     exec 3<> "$service/call" || fail 3 "$service: cannot open call"
     submitted=true
     run cat "$scratch/frame" >&3 || fail 3 "$service: submission failed or was rejected; inspect call $service --schema for accepted fields"
     IFS= read -r invocation <&3 || fail 3 "$service: cannot read invocation receipt"
     exec 3>&-
+    fi
     [ -n "$invocation" ] && [ "${invocation#/}" != "$invocation" ] || fail 3 "$service: invalid invocation receipt"
     if [ "$no_wait" = true ]; then
         printf '%s\n' "$invocation" || fail 3 'submitted but cannot write invocation path'
@@ -194,8 +215,8 @@ if [ "$action" = call ]; then
 else
     invocation=$service
 fi
-run cat "$invocation/result" > "$scratch/result" || fail 3 "$invocation: cannot retrieve and buffer result"
-state=$(jq -er '.state | strings' "$invocation/status") || fail 3 "$invocation: cannot read terminal status"
+run service_read "$invocation/result" > "$scratch/result" || fail 3 "$invocation: cannot retrieve and buffer result"
+state=$(service_read "$invocation/status" | jq -er '.state | strings') || fail 3 "$invocation: cannot read terminal status"
 case "$state" in
     succeeded) ;;
     failed|unknown|cancelled)
@@ -207,7 +228,9 @@ case "$state" in
 esac
 if [ -n "$output" ]; then
     run cat "$scratch/result" > "$staged" || fail 3 "$output: result obtained but writing temporary output failed"
-    if [ "$force" = true ]; then
+    if [ "${ANSI_CALL_TRANSPORT:-}" = host ]; then
+        ansi-fs publish "$staged" "$output" "$force" || fail 3 "$output: result obtained but atomic output publication failed"
+    elif [ "$force" = true ]; then
         mv -fT -- "$staged" "$output" || fail 3 "$output: result obtained but atomic output replacement failed"
     else
         # A hard link publishes the complete file atomically and fails on EEXIST.

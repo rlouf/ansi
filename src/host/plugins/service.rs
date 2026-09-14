@@ -1,12 +1,9 @@
-//! The plugin service: one per host process, serving every shell that runs
-//! in it.
-//!
-//! It listens on a Unix socket, hands each shell a lease token in its
-//! environment, and answers the shim that connects back with that token.
-//! It keeps one connection per plugin and account across turns, caches
-//! each server's tool catalogue, and asks rmcp's authorization manager for
-//! tokens, so credentials never enter a shell and no turn pays a handshake
-//! the previous one already paid.
+//! Owns installed-service credentials, shared connections, and native shell leases.
+//! Filesystem operations use the same journaled objects as the VM's 9P mount.
+
+#[path = "mounts.rs"]
+mod mounts;
+pub use mounts::MountedTool;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -18,27 +15,24 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use ansi_agent::{AbortReason, AbortSignal, WebSearchClient};
 use ansi_journal::DraftEvent;
-use ansi_plugin::{
-    BackendCall, Decision, ErrorCode, Grants, ParsedArgv, Plan, Planned, PluginError,
-    PluginManifest, Source, ToolCatalogue, decide, parse_argv, plan, render,
-};
+use ansi_plugin::{ErrorCode, Grants, PluginError, PluginManifest, Source};
 use clap::{Parser, Subcommand};
-use rmcp::transport::auth::{AuthClient, AuthorizationManager};
-use serde::{Deserialize, Serialize};
+use rmcp::transport::auth::AuthClient;
+
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::credentials::{CredentialStore, ProviderKey};
 use super::protocol::{
-    InvokeReply, InvokeRequest, ReplyFile, SOCKET_VARIABLE, TOKEN_VARIABLE, read_request,
-    write_failure, write_reply,
+    InvokeReply, InvokeRequest, SOCKET_VARIABLE, TOKEN_VARIABLE, read_request, write_failure,
+    write_reply,
 };
 use super::store::{InstalledPlugin, PluginStoreError, installed_plugins};
-use crate::host::mcp::{McpClient, status_error};
+use crate::host::mcp::McpClient;
 
 /// The journal fact recorded when a plugin call begins.
 pub const CALL_STARTED_EVENT: &str = "ansi.plugin.call.started";
@@ -60,9 +54,7 @@ const WEB_CAPABILITY: &str = "zeta.web_search";
 /// short enough for a Unix socket even under a long temporary directory.
 const ROOT_PREFIX: &str = "ansi-plugins-";
 static NEXT_ROOT: AtomicU64 = AtomicU64::new(1);
-const CATALOGUE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Records the service's facts in a journal.
 pub trait PluginJournal: Send + Sync {
@@ -81,8 +73,6 @@ pub struct ServiceConfig {
     pub plugins_dir: Option<PathBuf>,
     /// The connected accounts.
     pub credentials: Option<CredentialStore>,
-    /// Where tool catalogues are cached between processes.
-    pub cache_dir: Option<PathBuf>,
     /// Where the socket and the shim directories are created.
     pub runtime_dir: PathBuf,
     /// The executable the shim symlinks point at.
@@ -105,9 +95,6 @@ impl ServiceConfig {
             credentials: home
                 .as_ref()
                 .map(|home| CredentialStore::new(home.join(".ansi").join("credentials"))),
-            cache_dir: home
-                .as_ref()
-                .map(|home| home.join(".ansi").join("cache").join("catalogues")),
             runtime_dir: crate::host::runtime_services::runtime_dir(),
             shim_executable: std::env::current_exe()?,
         })
@@ -119,6 +106,8 @@ impl ServiceConfig {
 pub struct LeaseRequest {
     /// The session the calls belong to.
     pub session_id: String,
+    /// Binds tool objects to the session journal and content store.
+    pub tool_context: crate::host::services::Context,
     /// Who the calls come from.
     pub source: Source,
     /// The journal source label, such as `user` or `agent:worker`.
@@ -220,6 +209,7 @@ struct Owner {
 
 struct Leased {
     request: LeaseRequest,
+    namespace: Arc<crate::host::services::namespace::Namespace>,
     owner: Option<Owner>,
 }
 
@@ -256,13 +246,6 @@ impl From<io::Error> for ServiceError {
 
 struct Connection {
     client: McpClient,
-    manager: Arc<tokio::sync::Mutex<AuthorizationManager>>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct CachedCatalogue {
-    fetched_at: u64,
-    catalogue: ToolCatalogue,
 }
 
 struct Inner {
@@ -271,8 +254,8 @@ struct Inner {
     socket_path: PathBuf,
     leases: Mutex<BTreeMap<String, Leased>>,
     shim_dirs: Mutex<BTreeMap<String, PathBuf>>,
+    namespaces: Mutex<BTreeMap<PathBuf, Arc<crate::host::services::namespace::Namespace>>>,
     connections: tokio::sync::Mutex<BTreeMap<String, Arc<Connection>>>,
-    catalogues: Mutex<BTreeMap<String, CachedCatalogue>>,
     stopping: AtomicBool,
 }
 
@@ -282,8 +265,23 @@ struct Inner {
 /// directories.
 pub struct PluginService {
     inner: Arc<Inner>,
-    runtime: Option<tokio::runtime::Runtime>,
+    runtime: Option<Arc<RuntimeOwner>>,
     listener: Option<thread::JoinHandle<()>>,
+}
+
+struct RuntimeOwner(Option<tokio::runtime::Runtime>);
+impl std::ops::Deref for RuntimeOwner {
+    type Target = tokio::runtime::Runtime;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("runtime is live until drop")
+    }
+}
+impl Drop for RuntimeOwner {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 impl fmt::Debug for PluginService {
@@ -324,8 +322,8 @@ impl PluginService {
             socket_path,
             leases: Mutex::new(BTreeMap::new()),
             shim_dirs: Mutex::new(BTreeMap::new()),
+            namespaces: Mutex::default(),
             connections: tokio::sync::Mutex::new(BTreeMap::new()),
-            catalogues: Mutex::new(BTreeMap::new()),
             stopping: AtomicBool::new(false),
         });
         let serving = Arc::clone(&inner);
@@ -335,7 +333,7 @@ impl PluginService {
             .spawn(move || serve(serving, handle, listener))?;
         Ok(Arc::new(PluginService {
             inner,
-            runtime: Some(runtime),
+            runtime: Some(Arc::new(RuntimeOwner(Some(runtime)))),
             listener: Some(thread),
         }))
     }
@@ -354,17 +352,12 @@ impl PluginService {
         installed_under(&self.inner.config)
     }
 
-    /// Issues a lease for one shell.
-    ///
-    /// The shell's PATH gains a directory holding one symlink per granted
-    /// plugin, and one for `web` when the lease carries web access, so it
-    /// finds `gmail` and nothing else.
+    /// Issues a session-scoped lease and puts call on the shell's PATH.
     ///
     /// # Errors
-    ///
-    /// Returns the error when a granted plugin is named `web` while web
-    /// access is on, or when the shim directory cannot be laid out.
-    pub fn lease(&self, request: LeaseRequest) -> io::Result<ShellLease> {
+    /// Returns an error if authentication, tool discovery, namespace setup, or
+    /// creation of the helper directory fails.
+    pub fn lease(self: &Arc<Self>, request: LeaseRequest) -> io::Result<ShellLease> {
         let (lease, _bin_dir) = self.issue(request, None)?;
         Ok(lease)
     }
@@ -377,7 +370,11 @@ impl PluginService {
     ///
     /// As [`PluginService::lease`], and when the lease file cannot be
     /// written.
-    pub fn lease_owned(&self, request: LeaseRequest, pid: u32) -> io::Result<OwnedLease> {
+    pub fn lease_owned(
+        self: &Arc<Self>,
+        request: LeaseRequest,
+        pid: u32,
+    ) -> io::Result<OwnedLease> {
         let id = Uuid::new_v4().simple().to_string();
         let path = self.inner.root.join(format!("lease-{id}.json"));
         let owner = Owner {
@@ -408,7 +405,7 @@ impl PluginService {
     }
 
     fn issue(
-        &self,
+        self: &Arc<Self>,
         request: LeaseRequest,
         owner: Option<Owner>,
     ) -> io::Result<(ShellLease, PathBuf)> {
@@ -416,6 +413,35 @@ impl PluginService {
             return Err(io::Error::other(
                 "plugin web conflicts with built-in web access",
             ));
+        }
+        let namespace =
+            crate::host::services::namespace::Namespace::shared(&request.tool_context.database)?;
+        self.inner
+            .namespaces
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .insert(
+                request.tool_context.database.clone(),
+                Arc::clone(&namespace),
+            );
+        if request.tool_context.session != request.session_id {
+            return Err(io::Error::other("tool context and lease session differ"));
+        }
+        if request.source == Source::Model || !namespace.has_services(&request.session_id)? {
+            let tools = self
+                .filesystem_tools(&request.grants, Source::Model)
+                .map_err(io::Error::other)?;
+            namespace.configure_mcp(request.tool_context.clone(), tools)?;
+            if let Some(config) = &request.web_search {
+                namespace.configure_tool(
+                    "web",
+                    "search",
+                    request.tool_context.clone(),
+                    Some(Arc::new(crate::host::services::web::WebSearch::new(
+                        config.clone(),
+                    ))),
+                )?;
+            }
         }
         self.inner.sweep_dead_owners();
         let bin_dir = self
@@ -427,7 +453,14 @@ impl PluginService {
             .leases
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        leases.insert(token.clone(), Leased { request, owner });
+        leases.insert(
+            token.clone(),
+            Leased {
+                request,
+                owner,
+                namespace,
+            },
+        );
         let mut environment = BTreeMap::new();
         let path = match std::env::var("PATH") {
             Ok(existing) if !existing.is_empty() => format!("{}:{existing}", bin_dir.display()),
@@ -610,7 +643,7 @@ impl Drop for PluginService {
             let _joined = handle.join();
         }
         if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
+            drop(runtime);
         }
         let _removed = fs::remove_dir_all(&self.inner.root);
     }
@@ -680,11 +713,8 @@ impl Inner {
 
     /// Lays out, once per grant set, the directory of symlinks a shell with
     /// those grants sees on its PATH.
-    fn shim_dir(&self, grants: &BTreeMap<String, Grants>, web: bool) -> io::Result<PathBuf> {
-        let mut names = Vec::with_capacity(grants.len() + 1);
-        for name in grants.keys() {
-            names.push(name.as_str());
-        }
+    fn shim_dir(&self, _grants: &BTreeMap<String, Grants>, web: bool) -> io::Result<PathBuf> {
+        let mut names = vec!["call", "ansi-fs"];
         if web {
             names.push(WEB_PROGRAM);
         }
@@ -713,13 +743,13 @@ impl Inner {
             cwd: _cwd,
         } = request;
         self.sweep_dead_owners();
-        let lease = {
+        let (lease, namespace) = {
             let leases = self
                 .leases
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match leases.get(token) {
-                Some(leased) => leased.request.clone(),
+                Some(leased) => (leased.request.clone(), Arc::clone(&leased.namespace)),
                 None => {
                     return failure(&PluginError::new(
                         ErrorCode::PermissionDenied,
@@ -728,168 +758,63 @@ impl Inner {
                 }
             }
         };
-        if plugin == WEB_PROGRAM && lease.web_search.is_some() {
+        if plugin == "ansi-fs" {
+            let argv = argv.clone();
+            let session = lease.session_id.clone();
+            let response = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+                if argv.as_slice() == ["list"] {
+                    return Ok(namespace.listing(&session)?.into_bytes());
+                }
+                let mut client = ansi_ninep::Client::connect(
+                    namespace.server.socket(),
+                    &namespace.binding(&session)?,
+                )?;
+                match argv.as_slice() {
+                    [action, path, offset] if action == "read" => client.read_at(
+                        path,
+                        offset
+                            .parse()
+                            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
+                    ),
+                    [action, path, data] if action == "write" => {
+                        client.write(path, data.as_bytes())?;
+                        Ok(Vec::new())
+                    }
+                    [action, path, frame] if action == "submit" => {
+                        client.submit(path, frame.as_bytes())
+                    }
+                    arguments => Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid filesystem request ({} arguments)", arguments.len()),
+                    )),
+                }
+            })
+            .await;
+            let result = response.map_err(io::Error::other).and_then(|result| result);
+            return match result {
+                Ok(bytes) => InvokeReply {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    data: Some(super::protocol::ReplyData::new(&bytes)),
+                },
+                Err(error) => InvokeReply {
+                    exit_code: 3,
+                    stdout: String::new(),
+                    stderr: format!("call: {error}\n"),
+                    data: None,
+                },
+            };
+        }
+        if plugin == WEB_PROGRAM {
             return self.invoke_web(request, &lease).await;
         }
-        let installed = match self.installed() {
-            Ok(installed) => installed,
-            Err(error) => {
-                return failure(&PluginError::new(
-                    ErrorCode::ConnectorUnavailable,
-                    format!("plugin store: {error}"),
-                ));
-            }
-        };
-        let mut found = None;
-        for candidate in installed {
-            if candidate.manifest.name.as_str() == plugin {
-                found = Some(candidate);
-                break;
-            }
-        }
-        let Some(installed) = found else {
-            return failure(&PluginError::new(
-                ErrorCode::InvalidArguments,
-                format!("{plugin} is not an installed plugin"),
-            ));
-        };
-        let manifest = &installed.manifest;
-        let grants = lease.grants.get(plugin).cloned().unwrap_or_default();
-        let parsed = match parse_argv(manifest, argv) {
-            Ok(ParsedArgv::Help(text)) => return help(text),
-            Ok(ParsedArgv::Command(parsed)) => parsed,
-            Err(error) => return failure(&error),
-        };
-        let Some(credentials) = &self.config.credentials else {
-            return failure(&PluginError::new(
-                ErrorCode::AuthenticationRequired,
-                "no credential store; HOME is not set",
-            ));
-        };
-        let key = ProviderKey::of(manifest.auth.provider, &manifest.server.url);
-        let account = match credentials.resolve_account(manifest, &key, parsed.account.as_deref()) {
-            Ok(account) => account,
-            Err(error) => return failure(&error),
-        };
-        let connection = match self.connection(credentials, manifest, &key, &account).await {
-            Ok(connection) => connection,
-            Err(error) => return failure(&error),
-        };
-        let catalogue = match self.catalogue(&connection, manifest, &account).await {
-            Ok(catalogue) => catalogue,
-            Err(error) => {
-                self.forget(manifest, &account, &error).await;
-                return failure(&error);
-            }
-        };
-        let plan = match plan(manifest, &catalogue, argv) {
-            Ok(Planned::Call(plan)) => plan,
-            Ok(Planned::Help(text)) => return help(text),
-            Err(error) => return failure(&error),
-        };
-        match decide(plan.permission, &grants, lease.source) {
-            Decision::Allowed => {}
-            Decision::Denied => {
-                return failure(&PluginError::new(
-                    ErrorCode::PermissionDenied,
-                    format!(
-                        "{plugin} {} is a {} command this agent may not run",
-                        plan.command,
-                        plan.permission.name()
-                    ),
-                ));
-            }
-            Decision::ApprovalRequired => {
-                let mut line = format!("!!{plugin}");
-                for argument in argv {
-                    line.push(' ');
-                    line.push_str(&shell_words::quote(argument));
-                }
-                return failure(&PluginError::new(
-                    ErrorCode::ApprovalRequired,
-                    format!(
-                        "{plugin} {} needs a person to run it; from the REPL: {line}",
-                        plan.command
-                    ),
-                ));
-            }
-        }
-
-        let call_id = format!("plugin_{}", Uuid::new_v4().simple());
-        let started = Instant::now();
-        let mut payload = call_payload(manifest, &account, &plan);
-        payload.insert("call_id".to_owned(), Value::String(call_id.clone()));
-        let started_event_id = format!("{CALL_STARTED_EVENT}:{call_id}");
-        if let Err(message) = self
-            .record(
-                &lease,
-                &started_event_id,
-                CALL_STARTED_EVENT,
-                payload.clone(),
-                lease.event_id.clone(),
-            )
-            .await
-        {
-            return failure(&PluginError::new(ErrorCode::ConnectorUnavailable, message));
-        }
-        let outcome = self.perform(&connection, &plan).await;
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        payload.insert("duration_ms".to_owned(), Value::from(duration_ms));
-        let rendered = match outcome.and_then(|result| render(&plan, &result)) {
-            Ok(rendered) => rendered,
-            Err(error) => {
-                self.forget(manifest, &account, &error).await;
-                payload.insert(
-                    "error".to_owned(),
-                    json!({"code": error.code.name(), "message": error.message}),
-                );
-                let _recorded = self
-                    .record(
-                        &lease,
-                        &format!("{CALL_FAILED_EVENT}:{call_id}"),
-                        CALL_FAILED_EVENT,
-                        payload,
-                        Some(started_event_id),
-                    )
-                    .await;
-                return failure(&error);
-            }
-        };
-        let mut meta = Map::new();
-        meta.insert(
-            "stdout_chars".to_owned(),
-            Value::from(rendered.stdout.chars().count()),
-        );
-        if let Some(file) = &rendered.file {
-            meta.insert("file_bytes".to_owned(), Value::from(file.bytes.len()));
-            meta.insert(
-                "file_path".to_owned(),
-                Value::String(file.path.display().to_string()),
-            );
-        }
-        payload.insert("result".to_owned(), Value::Object(meta));
-        let _recorded = self
-            .record(
-                &lease,
-                &format!("{CALL_COMPLETED_EVENT}:{call_id}"),
-                CALL_COMPLETED_EVENT,
-                payload,
-                Some(started_event_id),
-            )
-            .await;
-        let file = rendered
-            .file
-            .map(|file| ReplyFile::new(file.path.display().to_string(), &file.bytes));
-        InvokeReply {
-            exit_code: 0,
-            stdout: rendered.stdout,
-            stderr: String::new(),
-            file,
-        }
+        failure(&PluginError::new(
+            ErrorCode::InvalidArguments,
+            "plugin commands were replaced by call /tools/SERVER/TOOL JSON",
+        ))
     }
 
-    /// Runs the `web` program: the run's web-search capability, reached
-    /// through the shell like a plugin so its credentials stay here.
     async fn invoke_web(&self, request: &InvokeRequest, lease: &LeaseRequest) -> InvokeReply {
         let Some(config) = &lease.web_search else {
             return failure(&PluginError::new(
@@ -912,7 +837,7 @@ impl Inner {
                     exit_code,
                     stdout,
                     stderr,
-                    file: None,
+                    data: None,
                 };
             }
         };
@@ -987,14 +912,14 @@ impl Inner {
                 exit_code: 0,
                 stdout: output,
                 stderr: String::new(),
-                file: None,
+                data: None,
             }
         } else {
             InvokeReply {
                 exit_code: 1,
                 stdout: String::new(),
                 stderr: output,
-                file: None,
+                data: None,
             }
         }
     }
@@ -1021,9 +946,8 @@ impl Inner {
                 PluginError::new(ErrorCode::ConnectorUnavailable, error.to_string())
             })?;
         let authorized = AuthClient::new(http, manager);
-        let manager = Arc::clone(&authorized.auth_manager);
         let client = McpClient::connect_with(authorized, &manifest.server.url, &[]).await?;
-        let connection = Arc::new(Connection { client, manager });
+        let connection = Arc::new(Connection { client });
         connections.insert(connection_key, Arc::clone(&connection));
         Ok(connection)
     }
@@ -1049,88 +973,6 @@ impl Inner {
         }
         let mut connections = self.connections.lock().await;
         connections.remove(&connection_key(manifest, account));
-    }
-
-    async fn catalogue(
-        &self,
-        connection: &Connection,
-        manifest: &PluginManifest,
-        account: &str,
-    ) -> Result<ToolCatalogue, PluginError> {
-        let key = catalogue_key(manifest, account);
-        if let Some(catalogue) = self.cached_catalogue(&key, manifest) {
-            return Ok(catalogue);
-        }
-        let catalogue = connection.client.list_tools().await?;
-        catalogue.covers(manifest)?;
-        let cached = CachedCatalogue {
-            fetched_at: unix_now(),
-            catalogue: catalogue.clone(),
-        };
-        if let Some(cache_dir) = &self.config.cache_dir
-            && let Ok(text) = serde_json::to_string(&cached)
-            && fs::create_dir_all(cache_dir).is_ok()
-        {
-            let _written = fs::write(cache_dir.join(format!("{key}.json")), text);
-        }
-        self.catalogues
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(key, cached);
-        Ok(catalogue)
-    }
-
-    fn cached_catalogue(&self, key: &str, manifest: &PluginManifest) -> Option<ToolCatalogue> {
-        let fresh = |cached: &CachedCatalogue| {
-            unix_now().saturating_sub(cached.fetched_at) < CATALOGUE_TTL.as_secs()
-                && cached.catalogue.covers(manifest).is_ok()
-        };
-        {
-            let catalogues = self
-                .catalogues
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(cached) = catalogues.get(key)
-                && fresh(cached)
-            {
-                return Some(cached.catalogue.clone());
-            }
-        }
-        let cache_dir = self.config.cache_dir.as_ref()?;
-        let bytes = fs::read(cache_dir.join(format!("{key}.json"))).ok()?;
-        let cached: CachedCatalogue = serde_json::from_slice(&bytes).ok()?;
-        if !fresh(&cached) {
-            return None;
-        }
-        let catalogue = cached.catalogue.clone();
-        self.catalogues
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(key.to_owned(), cached);
-        Some(catalogue)
-    }
-
-    async fn perform(&self, connection: &Connection, plan: &Plan) -> Result<Value, PluginError> {
-        match &plan.call {
-            BackendCall::Tool { name, input } => {
-                Ok(connection.client.call_tool(name, input).await?)
-            }
-            BackendCall::Http {
-                method: _method,
-                url,
-            } => {
-                let bearer = connection
-                    .manager
-                    .lock()
-                    .await
-                    .get_access_token()
-                    .await
-                    .map_err(|error| {
-                        PluginError::new(ErrorCode::AuthenticationRequired, error.to_string())
-                    })?;
-                http_get(url, &bearer).await
-            }
-        }
     }
 
     async fn record(
@@ -1159,49 +1001,6 @@ impl Inner {
     }
 }
 
-async fn http_get(url: &str, bearer: &str) -> Result<Value, PluginError> {
-    let client = reqwest::Client::builder()
-        .timeout(HTTP_TIMEOUT)
-        .build()
-        .map_err(|error| PluginError::new(ErrorCode::ConnectorUnavailable, error.to_string()))?;
-    let response = client
-        .get(url)
-        .bearer_auth(bearer)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|error| {
-            PluginError::new(
-                ErrorCode::ConnectorUnavailable,
-                format!("the request failed: {error}"),
-            )
-        })?;
-    let status = response.status().as_u16();
-    if !(200..300).contains(&status) {
-        return Err(status_error(status).into());
-    }
-    let bytes = response.bytes().await.map_err(|error| {
-        PluginError::new(
-            ErrorCode::ConnectorUnavailable,
-            format!("the response could not be read: {error}"),
-        )
-    })?;
-    if bytes.len() > MAX_BODY_BYTES {
-        return Err(PluginError::new(
-            ErrorCode::OutputTruncated,
-            "the response is larger than the service accepts",
-        ));
-    }
-    serde_json::from_slice(&bytes).map_err(|error| {
-        PluginError::new(
-            ErrorCode::ConnectorUnavailable,
-            format!("the response is not JSON: {error}"),
-        )
-    })
-}
-
-/// Cancels a web call the moment its shell's lease is released or the
-/// service stops.
 struct WebAbort<'a> {
     inner: &'a Inner,
     token: &'a str,
@@ -1229,65 +1028,11 @@ fn connection_key(manifest: &PluginManifest, account: &str) -> String {
     format!("{}:{account}", manifest.name)
 }
 
-fn catalogue_key(manifest: &PluginManifest, account: &str) -> String {
-    let material = format!(
-        "{}\n{}\n{account}",
-        manifest.content_address, manifest.server.url
-    );
-    blake3::hash(material.as_bytes()).to_hex()[..32].to_owned()
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
-}
-
-fn call_payload(manifest: &PluginManifest, account: &str, plan: &Plan) -> Map<String, Value> {
-    let mut payload = Map::new();
-    payload.insert(
-        "plugin".to_owned(),
-        Value::String(manifest.name.as_str().to_owned()),
-    );
-    payload.insert("version".to_owned(), Value::from(manifest.version));
-    payload.insert(
-        "manifest".to_owned(),
-        Value::String(manifest.content_address.to_string()),
-    );
-    payload.insert("account".to_owned(), Value::String(account.to_owned()));
-    payload.insert("command".to_owned(), Value::String(plan.command.clone()));
-    payload.insert(
-        "permission".to_owned(),
-        Value::String(plan.permission.name().to_owned()),
-    );
-    match &plan.call {
-        BackendCall::Tool { name, input } => {
-            payload.insert("tool".to_owned(), Value::String(name.clone()));
-            payload.insert("input".to_owned(), input.clone());
-        }
-        BackendCall::Http { method, url } => {
-            payload.insert("method".to_owned(), Value::String(method.clone()));
-            payload.insert("url".to_owned(), Value::String(url.clone()));
-        }
-    }
-    payload
-}
-
-fn help(text: String) -> InvokeReply {
-    InvokeReply {
-        exit_code: 0,
-        stdout: text,
-        stderr: String::new(),
-        file: None,
-    }
-}
-
 fn failure(error: &PluginError) -> InvokeReply {
     InvokeReply {
         exit_code: error.code.exit_code(),
         stdout: String::new(),
         stderr: format!("{error}\n"),
-        file: None,
+        data: None,
     }
 }

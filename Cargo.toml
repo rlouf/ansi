@@ -65,6 +65,7 @@ uuid = { version = "1", features = ["v4"] }
 yaml_serde.workspace = true
 
 [dev-dependencies]
+rs9p = { git = "ssh://git@github.com/dottxt-ai/rs9p.git", rev = "41798ff37df637f42fbf429677c0a9cc526df584" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 vt100 = "0.16.2"
 

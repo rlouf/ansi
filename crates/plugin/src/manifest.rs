@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use ansi_substrate::{hash_bytes, Hash};
+use ansi_substrate::{Hash, hash_bytes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -13,7 +13,7 @@ use crate::command::{
 use crate::permission::Permission;
 
 /// The manifest format this crate reads.
-pub const MANIFEST_VERSION: u32 = 2;
+pub const MANIFEST_VERSION: u32 = 3;
 
 /// Why a manifest document is not a valid plugin declaration.
 ///
@@ -205,11 +205,11 @@ pub enum AuthKind {
 /// "#;
 /// let manifest = ansi_plugin::parse_manifest(source).unwrap();
 /// assert_eq!(manifest.name.as_str(), "echo");
-/// assert!(manifest.commands.contains_key("say"));
+/// assert!(manifest.tools.contains_key("say"));
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginManifest {
-    /// The plugin name, also the program name.
+    /// The package name and filesystem tool namespace.
     pub name: PluginName,
     /// The manifest format version.
     pub version: u32,
@@ -221,8 +221,8 @@ pub struct PluginManifest {
     pub server: ServerSpec,
     /// The authentication.
     pub auth: AuthSpec,
-    /// The curated commands by dotted name.
-    pub commands: BTreeMap<String, CommandSpec>,
+    /// The permissions and input restrictions keyed by MCP tool name.
+    pub tools: BTreeMap<String, Vec<crate::ToolPolicy>>,
     /// The identity of the exact manifest bytes.
     pub content_address: Hash,
 }
@@ -236,7 +236,10 @@ struct ManifestDocument {
     skill: Option<String>,
     server: ServerDocument,
     auth: AuthDocument,
+    #[serde(default)]
     commands: BTreeMap<String, CommandDocument>,
+    #[serde(default)]
+    tools: BTreeMap<String, crate::tool::ToolDocument>,
 }
 
 #[derive(Deserialize)]
@@ -345,13 +348,14 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         server,
         auth,
         commands,
+        tools,
     } = document;
 
     let name = PluginName::new(name)?;
-    if version != MANIFEST_VERSION {
+    if version != 2 && version != MANIFEST_VERSION {
         return Err(ManifestError::new(
             Some("version"),
-            format!("must be {MANIFEST_VERSION}"),
+            format!("must be 2 or {MANIFEST_VERSION}"),
         ));
     }
     if description.trim().is_empty() {
@@ -396,17 +400,60 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         scopes,
         identity,
     };
-    if commands.is_empty() {
+    if commands.is_empty() && tools.is_empty() {
         return Err(ManifestError::new(
             Some("commands"),
-            "must declare at least one command",
+            "must declare at least one tool",
         ));
     }
-    let mut validated = BTreeMap::new();
+    if version == 3 && !commands.is_empty() {
+        return Err(ManifestError::new(
+            Some("commands"),
+            "version 3 uses tools, not CLI commands",
+        ));
+    }
+    if !tools.is_empty() && !commands.is_empty() {
+        return Err(ManifestError::new(
+            Some("tools"),
+            "cannot mix tools and legacy commands",
+        ));
+    }
+    let mut policies: BTreeMap<String, Vec<crate::ToolPolicy>> = BTreeMap::new();
+    for (name, document) in tools {
+        if name.is_empty()
+            || name.len() > 128
+            || name == "."
+            || name == ".."
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        {
+            return Err(ManifestError::new(Some("tools"), "invalid tool name"));
+        }
+        let entries = match document {
+            crate::tool::ToolDocument::One(policy) => vec![policy],
+            crate::tool::ToolDocument::Several(policies) => policies,
+        };
+        if entries.is_empty() {
+            return Err(ManifestError::new(
+                Some("tools"),
+                "tool policy must not be empty",
+            ));
+        }
+        for policy in &entries {
+            jsonschema::options()
+                .with_draft(jsonschema::Draft::Draft202012)
+                .build(&policy.input_schema)
+                .map_err(|error| ManifestError::new(Some("tools"), error.to_string()))?;
+        }
+        policies.insert(name, entries);
+    }
     for (command_name, document) in commands {
         validate_command_name(&command_name)?;
         let command = validate_command(&command_name, document)?;
-        validated.insert(command_name, command);
+        if let Some((tool, policy)) = crate::tool::legacy_policy(&command) {
+            policies.entry(tool).or_default().push(policy);
+        }
     }
 
     Ok(PluginManifest {
@@ -416,7 +463,7 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         skill,
         server,
         auth,
-        commands: validated,
+        tools: policies,
         content_address,
     })
 }

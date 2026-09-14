@@ -392,3 +392,48 @@ fn slow_admission_does_not_block_reads_or_flush_and_keeps_its_receipt() {
     assert_eq!(read(&mut stream, 1, 0), read(&mut stream, 3, 0));
     assert_eq!(service.inner.calls.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn service_discovery_refreshes_on_reopen_and_accepts_dotted_tool_names() {
+    struct Mutable(std::sync::atomic::AtomicBool);
+    impl Service for Mutable {
+        fn help(&self) -> String {
+            if self.0.load(Ordering::SeqCst) {
+                "Unavailable\n".into()
+            } else {
+                "Available\n".into()
+            }
+        }
+        fn schema(&self) -> Value {
+            json!(!self.0.load(Ordering::SeqCst))
+        }
+        fn call(&self, _key: &str, _input: Value) -> std::io::Result<Arc<Invocation>> {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }
+    }
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let server = ansi_ninep::Server::bind(directory.path().join("view.sock")).unwrap();
+    server.add_actor("a", "help").unwrap();
+    let service = Arc::new(Mutable(std::sync::atomic::AtomicBool::new(false)));
+    server
+        .add_service("a", "example", "tools.search", service.clone())
+        .unwrap();
+    assert!(
+        server
+            .add_service("a", "example", "..", service.clone())
+            .is_err()
+    );
+    let mut stream = connect(server.socket());
+    open(&mut stream, 1, "a/tools/example/tools.search/help", 0);
+    assert_eq!(read(&mut stream, 1, 0), b"Available\n");
+    service.0.store(true, Ordering::SeqCst);
+    open(&mut stream, 2, "a/tools/example/tools.search/help", 0);
+    assert_eq!(read(&mut stream, 2, 0), b"Unavailable\n");
+    open(
+        &mut stream,
+        3,
+        "a/tools/example/tools.search/input.schema.json",
+        0,
+    );
+    assert_eq!(read(&mut stream, 3, 0), b"false\n");
+}

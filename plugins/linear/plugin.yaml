@@ -1,126 +1,136 @@
+---
 name: linear
-version: 2
+version: 3
 description: Read issues, projects, documents, and teams in Linear.
 skill: SKILL.md
-
 server:
   transport: http
   url: https://mcp.linear.app/mcp
-
 auth:
   provider: mcp
   scopes:
-    - read
-
-commands:
-  issues:
-    tool: list_issues
+  - read
+tools:
+  list_issues:
     permission: read
-    args:
-      - field: query
-      - field: assignee
-      - field: state
-      - field: project
-      - field: team
-      - field: label
-      - field: updatedAt
-        flag: updated-after
-      - field: limit
-        kind: int
-        default: 25
-        max: 250
-      - field: cursor
-    fixed:
-      fields: [id, title, status, assignee, priority, updatedAt, url]
-    output:
-      table: [id, title, status, assignee, priority, updatedAt]
-      rows: issues
-      cursor: cursor
-
-  issue.get:
-    tool: get_issue
+    input_schema:
+      type: object
+      properties:
+        fields:
+          const:
+          - id
+          - title
+          - status
+          - assignee
+          - priority
+          - updatedAt
+          - url
+        query: {}
+        assignee: {}
+        state: {}
+        project: {}
+        team: {}
+        label: {}
+        updatedAt: {}
+        limit:
+          type: integer
+          maximum: 250
+        cursor: {}
+      required:
+      - fields
+      additionalProperties: false
+  get_issue:
     permission: read
-    args:
-      - field: id
-        positional: true
-      - field: includeRelations
-        flag: relations
-        kind: bool
-    output: text
-
-  issue.comments:
-    tool: list_comments
+    input_schema:
+      type: object
+      properties:
+        id: {}
+        includeRelations: {}
+      required:
+      - id
+      additionalProperties: false
+  list_comments:
     permission: read
-    args:
-      - field: issueId
-        positional: true
-      - field: limit
-        kind: int
-        default: 50
-        max: 250
-      - field: cursor
-    output: text
-
-  projects:
-    tool: list_projects
+    input_schema:
+      type: object
+      properties:
+        issueId: {}
+        limit:
+          type: integer
+          maximum: 250
+        cursor: {}
+      required:
+      - issueId
+      additionalProperties: false
+  list_projects:
     permission: read
-    args:
-      - field: query
-      - field: team
-      - field: state
-      - field: limit
-        kind: int
-        default: 25
-        max: 50
-      - field: cursor
-    fixed:
-      fields: [id, name, status, lead, targetDate, updatedAt, url]
-    output:
-      table: [id, name, status, lead, targetDate, updatedAt]
-      rows: projects
-      cursor: cursor
-
-  project.get:
-    tool: get_project
+    input_schema:
+      type: object
+      properties:
+        fields:
+          const:
+          - id
+          - name
+          - status
+          - lead
+          - targetDate
+          - updatedAt
+          - url
+        query: {}
+        team: {}
+        state: {}
+        limit:
+          type: integer
+          maximum: 50
+        cursor: {}
+      required:
+      - fields
+      additionalProperties: false
+  get_project:
     permission: read
-    args:
-      - field: query
-        positional: true
-      - field: includeMilestones
-        flag: milestones
-        kind: bool
-    output: text
-
-  teams:
-    tool: list_teams
+    input_schema:
+      type: object
+      properties:
+        query: {}
+        includeMilestones: {}
+      required:
+      - query
+      additionalProperties: false
+  list_teams:
     permission: read
-    args:
-      - field: query
-    output: text
-
-  documents:
-    tool: list_documents
+    input_schema:
+      type: object
+      properties:
+        query: {}
+      required: []
+      additionalProperties: false
+  list_documents:
     permission: read
-    args:
-      - field: query
-      - field: projectId
-        flag: project
-      - field: limit
-        kind: int
-        default: 25
-        max: 250
-      - field: cursor
-    fixed:
-      fields: [id, title, project, updatedAt, url]
-    output:
-      table: [id, title, project, updatedAt]
-      rows: documents
-      cursor: cursor
-
-  document.get:
-    tool: get_document
+    input_schema:
+      type: object
+      properties:
+        fields:
+          const:
+          - id
+          - title
+          - project
+          - updatedAt
+          - url
+        query: {}
+        projectId: {}
+        limit:
+          type: integer
+          maximum: 250
+        cursor: {}
+      required:
+      - fields
+      additionalProperties: false
+  get_document:
     permission: read
-    args:
-      - field: id
-        positional: true
-    output: text
+    input_schema:
+      type: object
+      properties:
+        id: {}
+      required:
+      - id
+      additionalProperties: false

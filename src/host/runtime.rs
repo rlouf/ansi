@@ -434,6 +434,7 @@ impl AgentExecutor {
             system_prompt.push_str("Each Bash call runs in a separate shell in the current invocation directory; shell variables and directory changes do not persist. ");
         }
         if !vm_shell {
+            system_prompt.push_str("Use call --list to discover installed service tools, call SERVICE --help or --schema to inspect them, and call SERVICE JSON to invoke them. Plugin-specific commands are not installed. ");
             system_prompt.push_str("Use ansi history to inspect older retained command records, and ansi sessions show \"$ANSI_SESSION\" --turn N --output for retained command output.");
         }
         if !vm_shell
@@ -524,18 +525,21 @@ impl AgentExecutor {
                 Arc::new(super::services::web::WebSearch::new(config))
                     as Arc<dyn super::services::Operation>
             });
-            if let Err(error) = environment.configure_tool("web", "search", context, operation) {
+            if let Err(error) = environment
+                .configure_mcp(context.clone(), Vec::new())
+                .and_then(|()| environment.configure_tool("web", "search", context, operation))
+            {
                 return AgentExecution::Failed(AgentExecutionError::new(
                     error.to_string(),
                     AttemptFailureCode::AgentExecutionFailed,
                 ));
             }
         }
-        let plugin_request = if vm_shell {
-            Ok(None)
-        } else {
-            plugin_lease_request(&task, web_search.clone())
-        };
+        let plugin_request = plugin_lease_request(
+            &task,
+            if vm_shell { None } else { web_search.clone() },
+            &self.database,
+        );
         let plugins = match plugin_request {
             Ok(plugins) => plugins,
             Err(message) => {
@@ -544,6 +548,34 @@ impl AgentExecutor {
                     AttemptFailureCode::AgentExecutionFailed,
                 ));
             }
+        };
+        let plugins = if vm_shell {
+            if let Some(environment) = &self.environment {
+                let context = super::services::Context {
+                    session: task.session_id.clone(),
+                    run: task.run_id.clone(),
+                    database: self.database.clone(),
+                    sink: task.event_sink.clone(),
+                };
+                let mounted = (|| {
+                    let tools = match &plugins {
+                        Some((service, request)) => service
+                            .filesystem_tools(&request.grants, request.source)
+                            .map_err(std::io::Error::other)?,
+                        None => Vec::new(),
+                    };
+                    environment.configure_mcp(context, tools)
+                })();
+                if let Err(error) = mounted {
+                    return AgentExecution::Failed(AgentExecutionError::new(
+                        format!("cannot mount MCP tools: {error}"),
+                        AttemptFailureCode::AgentExecutionFailed,
+                    ));
+                }
+            }
+            None
+        } else {
+            plugins
         };
         let commands = match PluginShellRunner::new(
             plugins,
@@ -626,7 +658,7 @@ fn built_in_agent_runner(database: &Path) -> Result<Arc<AgentRunner>, RuntimeErr
     let database = std::path::absolute(database).map_err(|error| {
         RuntimeError::new(format!("cannot resolve the runtime database: {error}"))
     })?;
-    let environment = super::environment::Environment::from_environment()
+    let environment = super::environment::Environment::from_environment(&database)
         .map_err(|error| RuntimeError::new(format!("cannot configure shell backend: {error}")))?;
     let terminal = match &environment {
         Some(environment) => Some(Arc::new(
@@ -2849,6 +2881,7 @@ fn plugin_grants(
 fn plugin_lease_request(
     task: &AgentTask,
     web_search: Option<ansi_agent::WebSearchConfig>,
+    database: &Path,
 ) -> Result<Option<(Arc<PluginService>, LeaseRequest)>, String> {
     let (Some(plugins), Some(sink)) = (task.plugins.clone(), task.event_sink.clone()) else {
         return Ok(None);
@@ -2865,6 +2898,12 @@ fn plugin_lease_request(
         .map_err(|error| format!("the plugin service cannot start: {error}"))?;
     let request = LeaseRequest {
         session_id: task.session_id.clone(),
+        tool_context: super::services::Context {
+            session: task.session_id.clone(),
+            run: task.run_id.clone(),
+            database: database.to_path_buf(),
+            sink: task.event_sink.clone(),
+        },
         source: ansi_plugin::Source::Model,
         source_label: format!("agent:{}", task.agent.slug),
         grants,
@@ -3485,7 +3524,6 @@ mod tests {
             plugins: Arc::new(LazyPluginService::new(ServiceConfig {
                 plugins_dir: None,
                 credentials: None,
-                cache_dir: None,
                 runtime_dir: temporary.path().join("run"),
                 shim_executable: std::env::current_exe().unwrap(),
             })),
@@ -4353,12 +4391,12 @@ mod tests {
             plugins: Some(Arc::new(LazyPluginService::new(ServiceConfig {
                 plugins_dir: Some(plugins_dir),
                 credentials: None,
-                cache_dir: None,
                 runtime_dir: temporary.path().join("run"),
                 shim_executable: std::env::current_exe().expect("this executable"),
             }))),
         };
-        let Err(error) = plugin_lease_request(&task, None) else {
+        let Err(error) = plugin_lease_request(&task, None, &temporary.path().join("ansi.sqlite"))
+        else {
             panic!("the store is broken");
         };
         assert!(

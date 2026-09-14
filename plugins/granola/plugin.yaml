@@ -1,66 +1,68 @@
+---
 name: granola
-version: 2
+version: 3
 description: Read meeting notes and transcripts from Granola.
 skill: SKILL.md
-
 server:
   transport: http
   url: https://mcp.granola.ai/mcp
-
 auth:
   provider: mcp
   scopes:
-    - mcp
+  - mcp
   identity:
     tool: get_account_info
     field: email
-
-commands:
-  meetings:
-    tool: list_meetings
+tools:
+  list_meetings:
     permission: read
-    args:
-      - field: time_range
-        flag: range
-        default: last_30_days
-      - field: custom_start
-        flag: from
-      - field: custom_end
-        flag: to
-      - field: folder_id
-        flag: folder
-    output: text
-
-  meeting.get:
-    tool: get_meetings
+    input_schema:
+      type: object
+      properties:
+        time_range: {}
+        custom_start: {}
+        custom_end: {}
+        folder_id: {}
+      required: []
+      additionalProperties: false
+  get_meetings:
     permission: read
-    args:
-      - field: meeting_ids
-        positional: true
-    output: text
-
-  transcript:
-    tool: get_meeting_transcript
+    input_schema:
+      type: object
+      properties:
+        meeting_ids: {}
+      required:
+      - meeting_ids
+      additionalProperties: false
+  get_meeting_transcript:
     permission: read
-    args:
-      - field: meeting_id
-        positional: true
-    output: text
-
-  folders:
-    tool: list_meeting_folders
+    input_schema:
+      type: object
+      properties:
+        meeting_id: {}
+      required:
+      - meeting_id
+      additionalProperties: false
+  list_meeting_folders:
     permission: read
-    output: text
-
-  ask:
-    tool: query_granola_meetings
+    input_schema:
+      type: object
+      properties: {}
+      required: []
+      additionalProperties: false
+  query_granola_meetings:
     permission: read
-    args:
-      - field: query
-        positional: true
-    output: text
-
-  whoami:
-    tool: get_account_info
+    input_schema:
+      type: object
+      properties:
+        query: {}
+      required:
+      - query
+      additionalProperties: false
+  get_account_info:
     permission: read
-    output: text
+    input_schema:
+      type: object
+      properties: {}
+      required: []
+      additionalProperties: false

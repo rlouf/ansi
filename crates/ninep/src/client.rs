@@ -1,0 +1,171 @@
+//! A synchronous client for host-side access to the same mounted files.
+
+use rs9p::{Data, FCall, Msg};
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+
+/// Reads and submits service files beneath a host-selected actor root.
+pub struct Client {
+    stream: UnixStream,
+    next: u32,
+}
+impl Client {
+    /// Connects to a private server and selects the actor subtree.
+    ///
+    /// # Errors
+    /// Returns socket or protocol errors.
+    pub fn connect(socket: &Path, actor: &str) -> io::Result<Self> {
+        let mut client = Self {
+            stream: UnixStream::connect(socket)?,
+            next: 1,
+        };
+        client.exchange(FCall::TVersion {
+            msize: 65536,
+            version: "9P2000.L".into(),
+        })?;
+        client.exchange(FCall::TAttach {
+            fid: 0,
+            afid: u32::MAX,
+            uname: "host".into(),
+            aname: "".into(),
+            n_uname: 0,
+        })?;
+        client.walk(0, 1, &[actor])?;
+        client.next = 2;
+        Ok(client)
+    }
+    fn exchange(&mut self, body: FCall) -> io::Result<FCall> {
+        let mut bytes = Vec::new();
+        rs9p::serialize::write_msg(&mut bytes, &Msg { tag: 1, body }).map_err(io::Error::other)?;
+        self.stream
+            .write_all(&(bytes.len() as u32 + 4).to_le_bytes())?;
+        self.stream.write_all(&bytes)?;
+        let mut size = [0; 4];
+        self.stream.read_exact(&mut size)?;
+        let size = u32::from_le_bytes(size) as usize;
+        if !(7..=65536).contains(&size) {
+            return Err(io::Error::other("invalid 9P response length"));
+        }
+        let mut bytes = vec![0; size - 4];
+        self.stream.read_exact(&mut bytes)?;
+        let message = rs9p::serialize::read_msg(&mut bytes.as_slice()).map_err(io::Error::other)?;
+        if let FCall::RlError { ecode } = message.body {
+            return Err(io::Error::from_raw_os_error(ecode as i32));
+        }
+        Ok(message.body)
+    }
+    fn walk(&mut self, fid: u32, newfid: u32, names: &[&str]) -> io::Result<()> {
+        let mut wnames = Vec::new();
+        for name in names {
+            wnames.push((*name).to_owned());
+        }
+        let reply = self.exchange(FCall::TWalk {
+            fid,
+            newfid,
+            wnames,
+        })?;
+        let FCall::RWalk { wqids } = reply else {
+            return Err(io::Error::other("expected 9P walk reply"));
+        };
+        if wqids.len() != names.len() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(())
+    }
+    fn open(&mut self, path: &str, flags: u32) -> io::Result<u32> {
+        let mut names = Vec::new();
+        for name in path.trim_start_matches('/').split('/') {
+            if name.is_empty() || name == "." || name == ".." {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            names.push(name);
+        }
+        if names.first() != Some(&"tools") {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let fid = self.next;
+        self.next += 1;
+        self.walk(1, fid, &names)?;
+        self.exchange(FCall::TlOpen { fid, flags })?;
+        Ok(fid)
+    }
+    fn read_fid(&mut self, fid: u32) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        loop {
+            let reply = self.exchange(FCall::TRead {
+                fid,
+                offset: bytes.len() as u64,
+                count: 60000,
+            })?;
+            let FCall::RRead { data } = reply else {
+                return Err(io::Error::other("expected 9P read reply"));
+            };
+            if data.0.is_empty() {
+                break;
+            }
+            bytes.extend(data.0);
+        }
+        Ok(bytes)
+    }
+    fn write_fid(&mut self, fid: u32, bytes: &[u8]) -> io::Result<()> {
+        let mut offset = 0;
+        for chunk in bytes.chunks(60000) {
+            let reply = self.exchange(FCall::TWrite {
+                fid,
+                offset,
+                data: Data(chunk.to_vec()),
+            })?;
+            let FCall::RWrite { count } = reply else {
+                return Err(io::Error::other("expected 9P write reply"));
+            };
+            if count as usize != chunk.len() {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            offset += u64::from(count);
+        }
+        Ok(())
+    }
+    /// Reads a bounded chunk without buffering the entire result.
+    ///
+    /// # Errors
+    /// Returns path, transport, or service errors.
+    pub fn read_at(&mut self, path: &str, offset: u64) -> io::Result<Vec<u8>> {
+        let fid = self.open(path, 0)?;
+        let reply = self.exchange(FCall::TRead {
+            fid,
+            offset,
+            count: 60000,
+        })?;
+        let FCall::RRead { data } = reply else {
+            return Err(io::Error::other("expected 9P read reply"));
+        };
+        Ok(data.0)
+    }
+
+    /// Reads a file through EOF, blocking when the service requires it.
+    ///
+    /// # Errors
+    /// Returns path, transport, or service errors.
+    pub fn read(&mut self, path: &str) -> io::Result<Vec<u8>> {
+        let fid = self.open(path, 0)?;
+        self.read_fid(fid)
+    }
+    /// Writes a file, including invocation control files.
+    ///
+    /// # Errors
+    /// Returns path, transport, or service errors.
+    pub fn write(&mut self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        let fid = self.open(path, 1)?;
+        self.write_fid(fid, bytes)
+    }
+    /// Submits a complete request frame and returns its invocation receipt.
+    ///
+    /// # Errors
+    /// Returns path, transport, or admission errors.
+    pub fn submit(&mut self, service: &str, frame: &[u8]) -> io::Result<Vec<u8>> {
+        let fid = self.open(&format!("{service}/call"), 2)?;
+        self.write_fid(fid, frame)?;
+        self.read_fid(fid)
+    }
+}

@@ -1,88 +1,75 @@
+---
 name: drive
-version: 2
+version: 3
 description: Search and read Google Drive files, download their content.
 skill: SKILL.md
-
 server:
   transport: http
   url: https://drivemcp.googleapis.com/mcp/v1
-
 auth:
   provider: google
   scopes:
-    - https://www.googleapis.com/auth/drive.readonly
-
-commands:
-  search:
-    tool: search_files
+  - https://www.googleapis.com/auth/drive.readonly
+tools:
+  search_files:
     permission: read
-    args:
-      - field: query
-        positional: true
-      - field: pageSize
-        flag: limit
-        kind: int
-        default: 10
-        max: 50
-      - field: pageToken
-        flag: cursor
-    fixed:
-      excludeContentSnippets: true
-    output:
-      table: [id, title, mimeType, modifiedTime, owner]
-      rows: files
-      cursor: nextPageToken
-
-  recent:
-    tool: list_recent_files
+    input_schema:
+      type: object
+      properties:
+        excludeContentSnippets:
+          const: true
+        query: {}
+        pageSize:
+          type: integer
+          maximum: 50
+        pageToken: {}
+      required:
+      - excludeContentSnippets
+      - query
+      additionalProperties: false
+  list_recent_files:
     permission: read
-    args:
-      - field: pageSize
-        flag: limit
-        kind: int
-        default: 10
-        max: 50
-      - field: pageToken
-        flag: cursor
-    fixed:
-      excludeContentSnippets: true
-    output:
-      table: [id, title, mimeType, modifiedTime, owner]
-      rows: files
-      cursor: nextPageToken
-
-  file.get:
-    tool: get_file_metadata
+    input_schema:
+      type: object
+      properties:
+        excludeContentSnippets:
+          const: true
+        pageSize:
+          type: integer
+          maximum: 50
+        pageToken: {}
+      required:
+      - excludeContentSnippets
+      additionalProperties: false
+  get_file_metadata:
     permission: read
-    args:
-      - field: fileId
-        positional: true
-    fixed:
-      excludeContentSnippets: true
-    output:
-      fields: [id, title, mimeType, fileSize, createdTime, modifiedTime, owner, parentId, viewUrl, description]
-
-  file.read:
-    tool: read_file_content
+    input_schema:
+      type: object
+      properties:
+        excludeContentSnippets:
+          const: true
+        fileId: {}
+      required:
+      - excludeContentSnippets
+      - fileId
+      additionalProperties: false
+  read_file_content:
     permission: read
-    args:
-      - field: fileId
-        positional: true
-      - field: includeComments
-        flag: comments
-        kind: bool
-    output:
-      text: fileContent
-
-  file.download:
-    tool: download_file_content
+    input_schema:
+      type: object
+      properties:
+        fileId: {}
+        includeComments: {}
+      required:
+      - fileId
+      additionalProperties: false
+  download_file_content:
     permission: read
-    args:
-      - field: fileId
-        positional: true
-      - field: exportMimeType
-        flag: export
-    output:
-      file: content
-      encoding: base64
-      flag: output
+    input_schema:
+      type: object
+      properties:
+        fileId: {}
+        exportMimeType: {}
+      required:
+      - fileId
+      additionalProperties: false

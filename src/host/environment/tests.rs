@@ -64,16 +64,13 @@ fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
     let b = root_path.join("beta");
     std::fs::create_dir_all(&a).unwrap();
     std::fs::create_dir(&b).unwrap();
-    let mount = tempfile::tempdir_in("/tmp").unwrap();
-    let server = ansi_ninep::Server::bind(mount.path().join("view.sock")).unwrap();
+    let namespace = Namespace::shared(&root_path.join("tools.sqlite")).unwrap();
     let backend = Arc::new(Environment {
         shell: Arc::new(ShellBackend::for_test(
             executable,
-            server.socket().to_owned(),
+            namespace.server.socket().to_owned(),
         )),
-        server,
-        _directory: mount,
-        actors: Mutex::default(),
+        namespace,
     });
     let run = |id: &str, directory: &Path, command: &str| {
         backend
@@ -392,7 +389,7 @@ printf '%s' "$invocation""#;
     );
     provider.join().unwrap();
     {
-        let actors = backend.actors.lock().unwrap();
+        let actors = backend.namespace.actors.lock().unwrap();
         assert!(backend.shell.shares_controller(
             (&actors["first"].binding, &a),
             (&actors["second"].binding, &b)
@@ -608,8 +605,80 @@ test "$code" = 4 && test ! -s /tmp/helper-out && grep -q 'slow-helper' /tmp/help
         run("second", &b, "printf still-alive").stdout,
         "still-alive"
     );
-    let socket = backend.server.socket().to_owned();
+    let socket = backend.namespace.server.socket().to_owned();
     drop(terminal);
     drop(backend);
     assert!(!socket.exists());
+}
+
+#[test]
+fn mcp_mounts_are_scoped_and_old_handles_lose_admission_after_revocation() {
+    use ansi_ninep::Service;
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let database = directory.path().join("journal.sqlite");
+    let namespace = Namespace::shared(&database).unwrap();
+    assert!(Arc::ptr_eq(
+        &namespace,
+        &Namespace::shared(&database).unwrap()
+    ));
+    let environment = Environment {
+        shell: Arc::new(ShellBackend::for_test(
+            "/unused-controller".into(),
+            namespace.server.socket().to_owned(),
+        )),
+        namespace,
+    };
+    let context = Context {
+        session: "first".into(),
+        run: "run".into(),
+        database,
+        sink: None,
+    };
+    environment
+        .configure_mcp(
+            context.clone(),
+            vec![super::super::plugins::service::MountedTool {
+                server: "example".into(),
+                tool: "inspect".into(),
+                operation: Arc::new(HelperOperation),
+            }],
+        )
+        .unwrap();
+    let key = ("example".to_owned(), "inspect".to_owned());
+    let service = environment.namespace.actors.lock().unwrap()["first"].services[&key].clone();
+    let mut peer = context.clone();
+    peer.session = "second".into();
+    environment.configure_mcp(peer, Vec::new()).unwrap();
+    assert!(
+        environment.namespace.actors.lock().unwrap()["second"]
+            .services
+            .is_empty()
+    );
+    environment
+        .configure_mcp(context.clone(), Vec::new())
+        .unwrap();
+    assert_eq!(
+        service
+            .call("denied", serde_json::json!({}))
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(service.schema(), serde_json::json!(false));
+    environment
+        .configure_mcp(
+            context,
+            vec![super::super::plugins::service::MountedTool {
+                server: "example".into(),
+                tool: "inspect".into(),
+                operation: Arc::new(HelperOperation),
+            }],
+        )
+        .unwrap();
+    assert_eq!(service.schema(), serde_json::json!(true));
+    assert!(Arc::ptr_eq(
+        &service,
+        &environment.namespace.actors.lock().unwrap()["first"].services[&key]
+    ));
 }

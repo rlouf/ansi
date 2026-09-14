@@ -15,7 +15,7 @@ use super::plugins::run_plugins;
 use super::serve::{run_restart, run_serve, run_status, run_stop};
 use super::session::run_session;
 use super::shell::{run_history, run_init, run_shell_control, shell_turn_lock};
-use super::shim::run_plugin_shim;
+use super::shim::run_shell_helper;
 use super::{CliError, OutputFormat, io_error, usage_error};
 use crate::ui::terminal::{stderr_is_terminal, zsh};
 
@@ -37,12 +37,12 @@ pub fn run_coding_cli() -> ExitCode {
         Err(error) => return report_result(Err(error.into())),
     }
     let arguments = env::args_os().collect::<Vec<_>>();
-    if let Some(program) = plugin_program(&arguments) {
+    if let Some(program) = helper_program(&arguments) {
         let mut argv = Vec::with_capacity(arguments.len().saturating_sub(1));
         for argument in arguments.iter().skip(1) {
             argv.push(argument.to_string_lossy().into_owned());
         }
-        return run_plugin_shim(&program, argv);
+        return run_shell_helper(&program, argv);
     }
     let literal_prompt = arguments.iter().any(|argument| argument == "--");
     if let Some(command) = arguments.get(1).and_then(|argument| argument.to_str())
@@ -80,14 +80,13 @@ fn report_result(result: Result<u8, CliError>) -> ExitCode {
     ExitCode::from(exit_code)
 }
 
-/// Run under a plugin's name, the binary is that plugin's shim; under its
-/// own name it is `ansi`. A shell the broker equipped finds the plugin
-/// through a symlink, and a stale symlink in an ordinary terminal reports
-/// that plugins are only available inside ansi rather than starting a
-/// session by surprise.
-fn plugin_program(arguments: &[std::ffi::OsString]) -> Option<String> {
+/// Recognizes shell helper aliases; retired plugin aliases report migration guidance.
+fn helper_program(arguments: &[std::ffi::OsString]) -> Option<String> {
     let program = arguments.first()?;
     let program = std::path::Path::new(program).file_name()?.to_str()?;
+    if program == "ansi-fs" {
+        return Some(program.to_owned());
+    }
     if program == "ansi" || program.starts_with("ansi-") {
         return None;
     }

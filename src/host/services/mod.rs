@@ -1,6 +1,7 @@
 //! Owns admission, execution, cancellation, and retention for mounted operations.
 
 pub mod mcp;
+pub(in crate::host) mod namespace;
 mod tests;
 pub(super) mod web;
 
@@ -22,8 +23,9 @@ use super::runtime::AgentEventSink;
 const ADMITTED: &str = "ansi.filesystem.tool.admitted";
 const FINISHED: &str = "ansi.filesystem.tool.finished";
 
+/// Identifies a service invocation's conversation and durable store.
 #[derive(Clone)]
-pub(in crate::host) struct Context {
+pub struct Context {
     pub(in crate::host) session: String,
     pub(in crate::host) run: String,
     pub(in crate::host) database: PathBuf,
@@ -315,6 +317,16 @@ fn finish(
 }
 
 impl Context {
+    /// Creates context for calls recorded directly in the durable store.
+    pub fn new(session: String, run: String, database: PathBuf) -> Self {
+        Self {
+            session,
+            run,
+            database,
+            sink: None,
+        }
+    }
+
     fn persist(&self, id: &str, object: Object) -> io::Result<()> {
         if let Some(sink) = &self.sink {
             return sink

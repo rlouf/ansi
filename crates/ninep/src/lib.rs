@@ -7,6 +7,8 @@
 
 #![warn(missing_docs)]
 
+mod client;
+pub use client::Client;
 mod filesystem;
 mod server;
 mod service;

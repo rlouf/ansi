@@ -1,13 +1,8 @@
 //! The stable request, result, and failure types a plugin call crosses.
 
 use std::fmt;
-use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-
-use crate::command::OutputSpec;
-use crate::permission::Permission;
 
 /// Classifies why a plugin call did not produce a result.
 ///
@@ -136,83 +131,3 @@ impl fmt::Display for PluginError {
 }
 
 impl std::error::Error for PluginError {}
-
-/// How a result is rendered for the caller.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format {
-    /// The manifest's declared renderer.
-    Rendered,
-    /// The structured result, pretty-printed.
-    Json,
-}
-
-/// The backend request a command projects onto.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum BackendCall {
-    /// A call to one catalogued tool.
-    Tool {
-        /// The tool name as the server lists it.
-        name: String,
-        /// The validated input object.
-        input: Value,
-    },
-    /// One authenticated HTTP request against the account.
-    Http {
-        /// The HTTP method.
-        method: String,
-        /// The fully substituted URL.
-        url: String,
-    },
-}
-
-/// A parsed command line ready to be checked and executed.
-///
-/// The broker checks `permission`, resolves `account`, performs `call`, and
-/// hands the result back to [`render`].
-///
-/// [`render`]: crate::render
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Plan {
-    /// The dotted command name, such as `thread.get`.
-    pub command: String,
-    /// The command's declared permission class.
-    pub permission: Permission,
-    /// The account named on the command line, if any.
-    pub account: Option<String>,
-    /// How the result is rendered.
-    pub format: Format,
-    /// The backend request.
-    pub call: BackendCall,
-    /// The declared renderer.
-    pub output: OutputSpec,
-    /// Where a file result is written, when the command produces one.
-    pub output_path: Option<PathBuf>,
-}
-
-/// What a command line resolves to before anything is executed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Planned {
-    /// A request to execute.
-    Call(Box<Plan>),
-    /// Help text the caller asked for; nothing to execute.
-    Help(String),
-}
-
-/// A rendered result: text for stdout and, optionally, bytes for a file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Rendered {
-    /// The text written to stdout.
-    pub stdout: String,
-    /// A file the caller writes, when the command produces one.
-    pub file: Option<RenderedFile>,
-}
-
-/// Bytes a command produced for a caller-chosen path.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RenderedFile {
-    /// The path the caller asked for.
-    pub path: PathBuf,
-    /// The decoded content.
-    pub bytes: Vec<u8>,
-}

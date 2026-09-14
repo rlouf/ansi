@@ -1,12 +1,6 @@
-//! External-service plugins: installed manifests, the service that serves
-//! them to shells, and the wire between a shim and the service.
-//!
-//! The model reaches a plugin as a program on its shell's PATH. That program
-//! is the `ansi` binary run under the plugin's name, which forwards the
-//! command line over a Unix socket to the service in this process. The service
-//! checks policy, attaches the credential, performs the call against the
-//! plugin's MCP server, renders the result, and journals the call under the
-//! shell's own tool-call event.
+//! Installs service packages, manages credentials, and leases filesystem access.
+//! MCP execution uses the shared journaled service namespace. The native call
+//! helper reaches that namespace through this broker; the VM uses its 9P mount.
 
 pub mod authorize;
 pub mod credentials;
@@ -22,7 +16,7 @@ pub use credentials::{
     CredentialError, CredentialStore, FileCredentialStore, PendingCredentialStore, ProviderKey,
     StoredCredential,
 };
-pub use protocol::{InvokeReply, InvokeRequest, ReplyFile, SOCKET_VARIABLE, TOKEN_VARIABLE};
+pub use protocol::{InvokeReply, InvokeRequest, ReplyData, SOCKET_VARIABLE, TOKEN_VARIABLE};
 pub use service::{
     CALL_COMPLETED_EVENT, CALL_FAILED_EVENT, CALL_STARTED_EVENT, LazyPluginService, LeaseRequest,
     OwnedLease, PluginJournal, PluginService, ServiceConfig, ServiceError, ShellLease,
