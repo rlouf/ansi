@@ -630,3 +630,112 @@ async fn native_mcp_client_preserves_catalogue_metadata_and_complete_error_resul
     assert_eq!(server.received().len(), before);
     client.close().await;
 }
+
+#[test]
+fn mcp_service_mount_retains_results_and_recovers_without_remote_reexecution() {
+    use ansi::host::services::{JournaledService, Operation, mcp::McpTool};
+    use ansi_ninep::Service;
+    use std::time::{Duration, Instant};
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("journal.sqlite");
+    let server = FakeServer::start(|request| {
+        if let Some(reply) = handshake(request) {
+            return reply;
+        }
+        if request.method() == "tools/list" {
+            return Reply::result(
+                request,
+                json!({"tools":[{
+                    "name":"inspect", "description":"Inspect a resource.",
+                    "inputSchema":{"type":"object"}
+                }]}),
+            );
+        }
+        assert_eq!(request.method(), "tools/call");
+        Reply::result(
+            request,
+            json!({
+                "content":[{"type":"image","mimeType":"image/png","data":"aW1hZ2U="}],
+                "structuredContent":{"partial":true}, "isError":true, "_meta":{"request":"42"}
+            }),
+        )
+    });
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    let client = Arc::new(
+        runtime
+            .block_on(ansi_mcp::McpClient::connect(&server.url, "token", &[]))
+            .unwrap(),
+    );
+    let mut tools = McpTool::discover(client, runtime).unwrap();
+    let operation = Arc::new(tools.remove(0));
+    assert_eq!(operation.descriptor().name, "inspect");
+    assert_eq!(operation.schema(), json!({"type":"object"}));
+    let cancelled = operation
+        .execute(
+            json!({}),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        )
+        .unwrap();
+    match cancelled {
+        ansi::host::services::Outcome::Cancelled(value) => {
+            assert_eq!(value["error"]["code"], "cancelled")
+        }
+        ansi::host::services::Outcome::Succeeded(value)
+        | ansi::host::services::Outcome::Failed(value) => panic!("unexpected outcome: {value}"),
+    }
+    for request in server.received() {
+        assert_ne!(
+            request.method(),
+            "tools/call",
+            "cancelled work must not be submitted"
+        );
+    }
+    let create = || {
+        Arc::new(JournaledService::for_session(
+            "fixture/inspect".into(),
+            "session".into(),
+            "run".into(),
+            database.clone(),
+            operation.clone(),
+        ))
+    };
+    let service = create();
+    let ninep = ansi_ninep::Server::bind(directory.path().join("9p.sock")).unwrap();
+    ninep.add_actor("actor", "test").unwrap();
+    ninep
+        .add_service("actor", "fixture", "inspect", service.clone())
+        .unwrap();
+    assert!(service.call("invalid", json!([])).is_err());
+    let call = service.call("key", json!({})).unwrap();
+    let dispatch = ansi_dispatch::Dispatch::open(&database).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    let event = loop {
+        if let Some(event) = dispatch
+            .get_event(&format!("ansi.filesystem.tool.finished:{}", call.id()))
+            .unwrap()
+        {
+            break event;
+        }
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(event.payload["state"], "failed");
+    let result = dispatch
+        .trace_object(event.payload["result_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.data["result"]["content"][0]["data"], "aW1hZ2U=");
+    assert_eq!(result.data["result"]["structuredContent"]["partial"], true);
+    assert_eq!(result.data["result"]["_meta"]["request"], "42");
+    assert!(service.call("key", json!({"different":true})).is_err());
+    let recovered = create().call("key", json!({})).unwrap();
+    assert_eq!(recovered.id(), call.id());
+    let mut calls = 0;
+    for request in server.received() {
+        if request.method() == "tools/call" {
+            calls += 1;
+        }
+    }
+    assert_eq!(calls, 1);
+}

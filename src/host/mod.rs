@@ -36,7 +36,7 @@ pub mod remote;
 pub mod runtime;
 pub mod runtime_services;
 pub mod server;
-mod services;
+pub mod services;
 mod shell_backend;
 mod timeline;
 

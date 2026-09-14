@@ -1,5 +1,6 @@
 //! Owns admission, execution, cancellation, and retention for mounted operations.
 
+pub mod mcp;
 mod tests;
 pub(super) mod web;
 
@@ -29,13 +30,34 @@ pub(in crate::host) struct Context {
     pub(in crate::host) sink: Option<AgentEventSink>,
 }
 
-pub(super) struct JournaledService {
+/// Retains service invocations in the journal and exposes them to filesystem transports.
+pub struct JournaledService {
     name: String,
     context: Mutex<Option<(Context, Arc<dyn Operation>)>>,
     calls: Mutex<BTreeMap<String, Arc<Invocation>>>,
 }
 
 impl JournaledService {
+    /// Creates a mounted service with session-scoped idempotency and durable results.
+    pub fn for_session(
+        name: String,
+        session: String,
+        run: String,
+        database: PathBuf,
+        operation: Arc<dyn Operation>,
+    ) -> Self {
+        Self::new(
+            name,
+            Context {
+                session,
+                run,
+                database,
+                sink: None,
+            },
+            operation,
+        )
+    }
+
     pub(super) fn new(name: String, context: Context, operation: Arc<dyn Operation>) -> Self {
         Self {
             name,
@@ -203,16 +225,31 @@ fn same_input(event: &Event, input_id: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) trait Operation: Send + Sync {
+/// Defines execution independently of filesystem transport and invocation persistence.
+pub trait Operation: Send + Sync {
+    /// Returns operation discovery text.
     fn help(&self) -> String;
+    /// Returns the JSON input schema.
     fn schema(&self) -> Value;
+    /// Checks input before durable admission.
+    ///
+    /// # Errors
+    /// Returns an error for locally invalid input.
     fn validate(&self, input: &Value) -> io::Result<()>;
+    /// Executes on a dedicated worker after durable admission.
+    ///
+    /// # Errors
+    /// Returns an error when execution cannot produce an outcome.
     fn execute(&self, input: Value, cancellation: Arc<AtomicBool>) -> io::Result<Outcome>;
 }
 
-pub(super) enum Outcome {
+/// Carries retained output and the invocation terminal state.
+pub enum Outcome {
+    /// Contains successful output.
     Succeeded(Value),
+    /// Contains service error output.
     Failed(Value),
+    /// Contains cancellation output.
     Cancelled(Value),
 }
 
