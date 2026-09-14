@@ -585,3 +585,18 @@ supported Rust version.
 ## License
 
 Apache-2.0
+
+## Linux VM execution (Apple Silicon)
+
+```sh
+cd /path/to/project
+ansi --vm 'Read /help, then inspect this project'
+```
+
+ANSI prepares and caches the VM on first use; subsequent runs reuse the image.
+Homebrew is required for vfkit. Source builds also prepare the Linux executor
+automatically. One VM serves all agent sessions within the runtime, with the
+selected project at `/workspace` and ANSI's 9P environment at `/help`, `/self`,
+`/skills`, and `/tools`. VM conversations use `~/.ansi/vm.sqlite`; add
+`--continue` to resume a previous conversation. Bash state lasts until the runtime exits.
+See [the backend notes](src/host/shell_backend/README.md) for scope and overrides.

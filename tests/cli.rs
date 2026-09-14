@@ -5282,7 +5282,7 @@ fn staged_command_with_history_metacharacters_runs_literally() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn shell_backend_routes_model_commands_through_the_controller() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -5327,13 +5327,18 @@ for line in sys.stdin:
     )
     .unwrap();
     fs::set_permissions(&controller, fs::Permissions::from_mode(0o700)).unwrap();
+    let image = workspace.home.path().join("test.raw");
+    fs::write(&image, "fixture").unwrap();
     let output = workspace
         .command()
+        .env("ANSI_SESSION", "shell-existing-zsh-session")
         .env("ANSI_SHELL_CONTROLLER", &controller)
+        .env("MINIMAL_VM_EXECUTOR", &controller)
+        .env("MINIMAL_VM_IMAGE", &image)
         .env_remove("ANSI_SHELL_WORKSPACE_ROOT")
         .arg("-C")
         .arg(&project)
-        .args(["--ephemeral", "Run the two commands."])
+        .args(["--vm", "--ephemeral", "Run the two commands."])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr_of(&output));

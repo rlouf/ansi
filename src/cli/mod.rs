@@ -15,6 +15,7 @@ mod serve;
 mod session;
 mod shell;
 mod shim;
+mod vm;
 
 pub use self::entry::run_coding_cli;
 

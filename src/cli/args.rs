@@ -205,6 +205,9 @@ pub(super) struct CompletionArgs {
 /// Everything the root command accepts when it runs a session.
 #[derive(Debug, Args)]
 pub(super) struct CliSessionArgs {
+    #[arg(long, conflicts_with_all = ["attach", "shell_session", "new_session"], help_heading = "Runtime",
+        help = "Run Bash in a shared Linux VM (Apple Silicon); prepare it automatically on first use")]
+    pub(super) vm: bool,
     #[arg(
         value_name = "PROMPT",
         help = "Prompt to run; omit for interactive mode",

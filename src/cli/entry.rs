@@ -50,8 +50,21 @@ pub fn run_coding_cli() -> ExitCode {
     {
         return report_result(run_shell_control(command, &arguments[2..]));
     }
-    let matches = Cli::command().get_matches_from(arguments);
+    let matches = Cli::command().get_matches_from(&arguments);
     let cli = Cli::from_arg_matches(&matches).expect("clap matches must decode into the CLI");
+    if cli.session.vm && cli.command.is_none() {
+        if let Err(error) = protect_root_command_typos(&cli, literal_prompt) {
+            return report_result(Err(error));
+        }
+        if let Err(error) = cli.shared.workspace() {
+            return report_result(Err(error));
+        }
+        return report_result(super::vm::launch(
+            &arguments,
+            cli.session.persistence.local,
+            !cli.session.persistence.ephemeral && cli.shared.session_store.is_none(),
+        ));
+    }
     let result = protect_root_command_typos(&cli, literal_prompt).and_then(|()| execute(cli));
     report_result(result)
 }
@@ -245,7 +258,8 @@ fn reject_shared_options(shared: &SharedArgs, command: &str) -> Result<(), CliEr
 
 pub(super) fn reject_run_options(args: &CliSessionArgs) -> Result<(), CliError> {
     let persistence = &args.persistence;
-    if args.prompt.is_some()
+    if args.vm
+        || args.prompt.is_some()
         || persistence.new_session
         || persistence.resume.is_some()
         || persistence.continue_session

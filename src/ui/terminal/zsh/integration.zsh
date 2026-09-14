@@ -37,6 +37,7 @@ ansi() {
     (( ++ansi_index ))
     case $ansi_argument in
       --) break ;;
+      --vm) command "$_ANSI_EXE" "$@"; return $? ;;
       --session-store|--session-store=*) ansi_store=() ;;
       --new) ansi_new=$ansi_index ;;
       --yolo) ansi_yolo=1 ;;

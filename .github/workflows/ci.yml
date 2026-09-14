@@ -43,6 +43,8 @@ jobs:
         run: rustup toolchain install stable --profile minimal
       - name: Run tests
         run: cargo +stable test --workspace --all-targets --locked
+      - name: Test VM setup and retry behavior
+        run: python3 tests/vm_setup.py
       - name: Run doctests
         run: cargo +stable test --workspace --doc --locked
 

@@ -170,6 +170,7 @@ pub(super) fn resolve_launch(
         ));
     }
     let CliSessionArgs {
+        vm: _vm,
         prompt,
         max_steps,
         agent,
