@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const HELP: &str = "ANSI environment\n\n/workspace is your writable project. Bash starts there and preserves its working directory and variables across calls and model turns while this host is alive. /tmp is private scratch space. jq, rg (ripgrep), fd, ast-grep (also sg), and Python 3 are available. /self identifies this actor. Read /skills/help and /tools/help for available capabilities. Host tools listed under /tools execute through ANSI; credentials stay on the host. No host CLI, plugin socket, or direct network is available. If a command terminates the shell, its state is lost; the next call opens a fresh shell.\n";
+const HELP: &str = "ANSI environment\n\n/workspace is your writable project. Bash starts there and preserves its working directory and variables across calls and model turns while this host is alive. /tmp is private scratch space. jq, rg (ripgrep), fd, ast-grep (also sg), and Python 3 are available. /self identifies this actor. Read /skills/help and /tools/help for available capabilities. Use call SERVICE JSON (or call -o FILE --key KEY SERVICE JSON) for tools listed under /tools; credentials stay on the host. No host CLI, plugin socket, or direct network is available. If a command terminates the shell, its state is lost; the next call opens a fresh shell.\n";
 
 pub(crate) struct Environment {
     shell: Arc<ShellBackend>,

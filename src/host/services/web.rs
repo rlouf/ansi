@@ -19,7 +19,19 @@ impl WebSearch {
 
 impl Operation for WebSearch {
     fn help(&self) -> String {
-        "Search the web using ANSI's existing authenticated web client.\n\nRead input.schema.json for arguments. Opening call has no effects. Write one complete JSON line, then read the invocation path from the same handle:\n\nexec 3<> /tools/web/search/call\nprintf '%s\\n' '{\"id\":\"search-1\",\"input\":{\"query\":\"Rust 9P servers\"}}' >&3\nread -r invocation <&3\nexec 3>&-\njq '.metadata.sources' \"$invocation/result\"\n\nReuse the same id and input to recover a receipt without repeating the search. A different input with the same id is rejected. Each invocation contains input, status, result, and ctl. result blocks until completion; cancelling a read does not cancel the search. Write cancel followed by a newline to ctl to request cancellation. Inputs and results are retained in ANSI's journal and object store. After a runtime interruption, unfinished calls report an unknown outcome and are never replayed automatically.\n".into()
+        r#"Search the web using ANSI's authenticated web client.
+
+Read input.schema.json for arguments. Use JSON input with the call helper:
+
+call /tools/web/search '{"query":"Rust 9P servers"}'
+call -o /workspace/search.json --key search-1 /tools/web/search '{"query":"Rust 9P servers"}'
+
+call waits for completion and emits only successful result JSON. -o saves atomically and leaves stdout empty. JSON may also come from stdin. Reuse --key with identical input to recover an invocation; different input is rejected. Without --key each call starts fresh. Failures print the key and available invocation path to stderr for recovery.
+
+Interrupting call stops the local wait; it does not cancel remote work. Invocation directories contain input, status, result, and ctl. Write cancel followed by a newline to ctl to request cancellation. Inputs and results are retained in the journal and object store.
+
+The underlying descriptor protocol remains available: open call bidirectionally, write one JSON line {"id":"key","input":{...}}, and read the invocation path from the same descriptor. Opening alone has no effects; result blocks until completion.
+"#.into()
     }
 
     fn schema(&self) -> Value {

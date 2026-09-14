@@ -24,6 +24,32 @@ impl AbortSignal for Deadline {
     }
 }
 
+struct HelperOperation;
+impl super::super::services::Operation for HelperOperation {
+    fn help(&self) -> String {
+        "Helper fixture".into()
+    }
+    fn schema(&self) -> serde_json::Value {
+        serde_json::json!(true)
+    }
+    fn validate(&self, _input: &serde_json::Value) -> io::Result<()> {
+        Ok(())
+    }
+    fn execute(
+        &self,
+        input: serde_json::Value,
+        _cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> io::Result<super::super::services::Outcome> {
+        if input.get("slow").is_some() {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        if input.get("fail").is_some() {
+            return Ok(super::super::services::Outcome::Failed(input));
+        }
+        Ok(super::super::services::Outcome::Succeeded(input))
+    }
+}
+
 #[test]
 #[ignore = "requires macOS, vfkit, prepared image, and the Linux guest executable"]
 fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
@@ -75,6 +101,19 @@ fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
                 ansi_agent::WebSearchConfig::from_responses_endpoint(&endpoint, "test", "first")
                     .unwrap(),
             ))),
+        )
+        .unwrap();
+    backend
+        .configure_tool(
+            "test",
+            "echo",
+            Context {
+                session: "first".into(),
+                run: "run-1".into(),
+                database: database.clone(),
+                sink: None,
+            },
+            Some(Arc::new(HelperOperation)),
         )
         .unwrap();
     let provider = std::thread::spawn(move || {
@@ -245,6 +284,112 @@ printf '%s' "$invocation""#;
     );
     assert!(filtered.stdout.contains("42"));
     assert!(filtered.stdout.contains("fn main()"));
+
+    let web = run(
+        "first",
+        &a,
+        r#"call --key vm-test /tools/web/search '{"query":"9P"}'"#,
+    );
+    assert_eq!(web.status, 0, "{} {}", web.stdout, web.stderr);
+    assert!(web.stdout.contains("VM result"));
+    let help = run(
+        "first",
+        &a,
+        "call --help >/tmp/call-help 2>/tmp/call-errors; test ! -s /tmp/call-errors && grep -q 'Examples:' /tmp/call-help",
+    );
+    assert_eq!(help.status, 0, "{} {}", help.stdout, help.stderr);
+    let options = run(
+        "first",
+        &a,
+        r#"call /tools/test/echo '{"options":true}' --key after-json -o /workspace/options.json"#,
+    );
+    assert_eq!(options.status, 0, "{} {}", options.stdout, options.stderr);
+    assert!(options.stdout.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(a.join("options.json")).unwrap(),
+        "{\"options\":true}\n"
+    );
+    assert_eq!(
+        run("first", &a, "call /tools/test/echo -- -42").stdout,
+        "-42\n"
+    );
+    assert_eq!(run("first", &a, "call /tools/test/echo -id old '{}' >/tmp/call-out 2>/tmp/call-errors; test $? = 2 && test ! -s /tmp/call-out").status, 0);
+    let helper = run(
+        "first",
+        &a,
+        r#"call /tools/test/echo '{"n":42,"b":false,"s":"001","a":[1,null]}'"#,
+    );
+    assert_eq!(helper.status, 0, "{} {}", helper.stdout, helper.stderr);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&helper.stdout).unwrap(),
+        serde_json::json!({"n":42,"b":false,"s":"001","a":[1,null]})
+    );
+    assert_eq!(
+        run("first", &a, "printf null | call /tools/test/echo").stdout,
+        "null\n"
+    );
+    assert_eq!(
+        run("first", &a, "printf invalid | call /tools/test/echo false").stdout,
+        "false\n"
+    );
+    let atomic = run(
+        "first",
+        &a,
+        r#"call -o /workspace/helper.json --key save /tools/test/echo '{"saved":true}'"#,
+    );
+    assert_eq!(atomic.status, 0, "{} {}", atomic.stdout, atomic.stderr);
+    assert_eq!(atomic.stdout, "");
+    assert_eq!(
+        std::fs::read_to_string(a.join("helper.json")).unwrap(),
+        "{\"saved\":true}\n"
+    );
+    let failures = run(
+        "first",
+        &a,
+        r#"call -o /workspace/helper.json /tools/test/echo '{"fail":true}' >/tmp/helper-out 2>/tmp/helper-err
+code=$?
+test "$code" = 1 && test ! -s /tmp/helper-out && grep -q 'request key:' /tmp/helper-err && grep -q 'invocation:' /tmp/helper-err"#,
+    );
+    assert_eq!(
+        failures.status, 0,
+        "{} {}",
+        failures.stdout, failures.stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(a.join("helper.json")).unwrap(),
+        "{\"saved\":true}\n"
+    );
+    assert_eq!(run("first", &a, "call /tools/test/echo 'null true' >/tmp/helper-out 2>/tmp/helper-err; test $? = 2 && test ! -s /tmp/helper-out").status, 0);
+    assert_eq!(run("first", &a, "call -o /missing/result /tools/test/echo '{}' >/tmp/helper-out 2>/tmp/helper-err; test $? = 3 && test ! -s /tmp/helper-out").status, 0);
+    let interrupted = run(
+        "first",
+        &a,
+        r#"call -o /workspace/helper.json --key slow-helper /tools/test/echo '{"slow":true}' >/tmp/helper-out 2>/tmp/helper-err &
+pid=$!
+sleep 0.3
+kill -TERM "$pid"
+wait "$pid"
+code=$?
+test "$code" = 4 && test ! -s /tmp/helper-out && grep -q 'slow-helper' /tmp/helper-err && test -z "$(find /workspace -maxdepth 1 -name '.ansi-call.*' -print)""#,
+    );
+    assert_eq!(
+        interrupted.status, 0,
+        "{} {}",
+        interrupted.stdout, interrupted.stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(a.join("helper.json")).unwrap(),
+        "{\"saved\":true}\n"
+    );
+    assert_eq!(
+        run(
+            "first",
+            &a,
+            r#"call --key slow-helper /tools/test/echo '{"slow":true}'"#
+        )
+        .stdout,
+        "{\"slow\":true}\n"
+    );
 
     let worker = Arc::clone(&backend);
     let workspace = a.clone();

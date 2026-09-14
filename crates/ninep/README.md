@@ -30,6 +30,15 @@ each session. The shared attachment itself is privileged: neither pathnames nor
 authorized actor; the guest cannot supply a different session ID in the input.
 The broker mount and its socket must remain inaccessible to agent processes.
 
+The VM's `call` command wraps this protocol without changing it:
+
+```sh
+call /tools/web/search '{"query":"9P filesystem services"}'
+call -o /workspace/search.json --key search-1 /tools/web/search <request.json
+```
+
+See [the command contract](../shell/CALL.md) for output and recovery behavior.
+
 A read-only open of `call` returns help. A writable open allocates nothing.
 Writing one complete JSON line admits an invocation; reading the same handle
 returns its path. Close the handle after reading the receipt. Requests are

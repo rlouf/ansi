@@ -198,6 +198,7 @@ impl SessionPaths {
         validate_socket_path(&self.nine_p_socket)?;
         create_private_directory(&self.runtime)?;
         copy_private_executable(&inputs.executor, &self.executor)?;
+        fs::write(self.runtime.join("call"), include_str!("call.sh"))?;
         fs::write(&self.user_data, cloud_init_user_data(inputs.agent_uid))?;
         let instance = self
             .root
@@ -401,6 +402,7 @@ runcmd:
       ln -s /agent/tools /tools
       mount -t virtiofs {WORKSPACE_MOUNT_TAG} {GUEST_WORKSPACE_ROOT}
       mount -t virtiofs -o ro {RUNTIME_MOUNT_TAG} /run/agent-runtime
+      install -m 0755 /run/agent-runtime/call /usr/local/bin/call
       setpriv --reuid=agent --regid=agent --init-groups --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all env -i PATH=/usr/local/bin:/usr/bin:/bin {GUEST_EXECUTOR} --guest-9p-adapter {GUEST_NINE_P_SOCKET} &
       adapter_pid=$!
       trap 'kill "$adapter_pid" 2>/dev/null || true' EXIT
