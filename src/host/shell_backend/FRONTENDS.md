@@ -83,3 +83,25 @@ framing, connection checks, and reply encoding. The shell backend no longer
 accepts sockets. Tests exercise both the socket adapter and an in-process client
 against the same VM shell operations. The runtime owns listener lifetime;
 Environment provides binding resolution without owning the frontend server.
+
+## Retained state and live process recovery
+
+A live `Binding` now contains both its ownership state and its process mutex.
+There is no separate ownership registry that can outlive or disagree with the
+controller's session registry. The environment's actor identity continues to
+address the workspace and services; each Bash process has a separate, unique
+controller session identity. Confirmed close or abort retires that identity.
+Even a delayed request with a newer generation cannot address the replacement
+through the retired process identity.
+
+`Session::reconcile` is the single executor path for opening Bash in `/workspace`.
+`Session::lost` clears physical attachment and open state, retires the process
+identity, and records that the next result must report state loss. Frontend
+reconnection does not take this path when Bash is still alive. Neither path
+replays an uncertain command. A failed controller remains unavailable until the
+runtime is restarted; it is not silently replaced during a request.
+
+Conversation and tool invocation records remain journal-backed. Process identities,
+leases, PTYs, and open flags are live resources and are never reconstructed from
+journal history. Workspace and service identities remain stable across Bash
+replacement, so existing invocation paths and recovery keys retain their meaning.

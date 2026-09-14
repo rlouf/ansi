@@ -73,7 +73,7 @@ impl ShellBackend {
                 .ok_or_else(|| io::Error::other("session has no running Bash"))?;
             (Arc::clone(&state.controller), Arc::clone(session))
         };
-        let ownership = self.ownership(binding)?;
+        let ownership = &session.ownership;
         let frontend = format!("frontend-{}", uuid::Uuid::new_v4());
         let lease = ownership.claim(&frontend)?;
         let generation = lease.generation().wire();
@@ -81,7 +81,7 @@ impl ShellBackend {
             let mut session = loop {
                 ownership.transition(&lease, Event::Renew)?;
                 connection.check_connected()?;
-                match session.try_lock() {
+                match session.process.try_lock() {
                     Ok(session) => break session,
                     Err(std::sync::TryLockError::WouldBlock) => {
                         std::thread::sleep(Duration::from_millis(25))
@@ -96,8 +96,9 @@ impl ShellBackend {
                     "Bash has exited; run an agent command to reopen it",
                 ));
             }
+            let incarnation = session.incarnation.clone();
             let request = |action: &str, frame: &Input| -> io::Result<(Vec<u8>, bool)> {
-                let response = expect(controller.request(json!({"type":"terminal", "session":binding,"action":action,"generation":generation,"data":frame.data,"rows":frame.rows,"columns":frame.columns}))?.wait(Duration::from_secs(5))?, "result")?;
+                let response = expect(controller.request(json!({"type":"terminal", "session":incarnation,"action":action,"generation":generation,"data":frame.data,"rows":frame.rows,"columns":frame.columns}))?.wait(Duration::from_secs(5))?, "result")?;
                 let bytes = serde_json::from_str(
                     response["output"]
                         .as_str()

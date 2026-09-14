@@ -20,20 +20,60 @@ pub(crate) struct ShellBackend {
     root: PathBuf,
     state: Mutex<Option<SharedVm>>,
     socket: PathBuf,
-    ownership: Mutex<BTreeMap<String, Arc<ownership::Ownership>>>,
 }
 
 struct SharedVm {
     controller: Arc<Controller>,
-    sessions: BTreeMap<String, Arc<Mutex<Session>>>,
+    sessions: BTreeMap<String, Arc<Binding>>,
+}
+
+struct Binding {
+    ownership: ownership::Ownership,
+    process: Mutex<Session>,
 }
 
 struct Session {
+    incarnation: String,
     actor: String,
     workspace: String,
     opened: bool,
     reset: bool,
     attached: bool,
+}
+
+impl Session {
+    fn new(actor: String, workspace: String) -> Self {
+        Self {
+            incarnation: format!("shell-{}", uuid::Uuid::new_v4()),
+            actor,
+            workspace,
+            opened: false,
+            reset: false,
+            attached: false,
+        }
+    }
+
+    fn lost(&mut self) {
+        self.opened = false;
+        self.attached = false;
+        self.reset = true;
+        self.incarnation = format!("shell-{}", uuid::Uuid::new_v4());
+    }
+
+    fn reconcile(
+        &mut self,
+        controller: &Controller,
+        generation: ownership::Generation,
+    ) -> io::Result<()> {
+        if self.opened {
+            return Ok(());
+        }
+        expect(controller.request(json!({"type":"open","session":self.incarnation,"actor":self.actor,"workspace":self.workspace}))?.wait(Duration::from_secs(15))?, "opened")?;
+        let response = controller.request(json!({"type":"exec","session":self.incarnation,"command":"cd /workspace","generation":generation.wire(),"timeout_ms":5000}))?.wait(Duration::from_secs(10))?;
+        expect(response, "result")?;
+        self.opened = true;
+        Ok(())
+    }
 }
 
 impl ShellBackend {
@@ -44,7 +84,6 @@ impl ShellBackend {
             root: PathBuf::from("/"),
             state: Mutex::new(None),
             socket,
-            ownership: Mutex::default(),
         }
     }
 
@@ -71,7 +110,6 @@ impl ShellBackend {
             root,
             state: Mutex::new(None),
             socket,
-            ownership: Mutex::default(),
         })))
     }
 
@@ -82,11 +120,7 @@ impl ShellBackend {
         Arc::ptr_eq(&one, &two)
     }
 
-    fn session(
-        &self,
-        id: &str,
-        directory: &Path,
-    ) -> io::Result<(Arc<Controller>, Arc<Mutex<Session>>)> {
+    fn session(&self, id: &str, directory: &Path) -> io::Result<(Arc<Controller>, Arc<Binding>)> {
         let directory = directory.canonicalize()?;
         let name = directory
             .strip_prefix(&self.root)
@@ -121,24 +155,23 @@ impl ShellBackend {
             return Ok((Arc::clone(&state.controller), Arc::clone(session)));
         }
         let actor = id.to_owned();
-        let session = Arc::new(Mutex::new(Session {
-            actor,
-            workspace: name.to_owned(),
-            opened: false,
-            reset: false,
-            attached: false,
-        }));
+        let session = Arc::new(Binding {
+            ownership: ownership::Ownership::new(),
+            process: Mutex::new(Session::new(actor, name.to_owned())),
+        });
         state.sessions.insert(id.to_owned(), Arc::clone(&session));
         Ok((Arc::clone(&state.controller), session))
     }
 
-    fn ownership(&self, id: &str) -> io::Result<Arc<ownership::Ownership>> {
-        let mut owners = self.ownership.lock().map_err(super::services::poison)?;
-        Ok(Arc::clone(
-            owners
-                .entry(id.into())
-                .or_insert_with(|| Arc::new(ownership::Ownership::new())),
-        ))
+    #[cfg(test)]
+    pub(super) fn retirement_check(&self, id: &str, directory: &Path) -> impl FnOnce() {
+        let (controller, binding) = self.session(id, directory).unwrap();
+        let incarnation = binding.process.lock().unwrap().incarnation.clone();
+        move || {
+            assert_ne!(binding.process.lock().unwrap().incarnation, incarnation);
+            let response = controller.request(json!({"type":"exec","session":incarnation,"command":"printf forbidden","generation":u64::MAX,"timeout_ms":5000})).unwrap().wait(Duration::from_secs(5)).unwrap();
+            assert!(response.get("error").is_some(), "{response}");
+        }
     }
 
     pub(crate) fn run(
@@ -154,10 +187,10 @@ impl ShellBackend {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let (controller, session) = self.session(id, directory)?;
-        let ownership = self.ownership(id)?;
+        let ownership = &session.ownership;
         let (mut session, generation) = loop {
             let generation = ownership.executor(abort)?;
-            let session = session.lock().map_err(super::services::poison)?;
+            let session = session.process.lock().map_err(super::services::poison)?;
             if ownership.validate_executor(generation)? {
                 break (session, generation);
             }
@@ -181,35 +214,28 @@ impl ShellBackend {
                 "shell timeout must be between 1 and 900000 milliseconds",
             ));
         }
-        if !session.opened {
-            expect(controller.request(json!({"type":"open","session":session.actor,"actor":session.actor,"workspace":session.workspace}))?.wait(Duration::from_secs(15))?, "opened")?;
-            session.opened = true;
-            let response = controller.request(json!({"type":"exec","session":session.actor,"command":"cd /workspace","timeout_ms":5000}))?.wait(Duration::from_secs(10))?;
-            expect(response, "result")?;
-        }
+        session.reconcile(&controller, generation)?;
         if abort.reason().is_some() {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let begin = Instant::now();
-        let reply = controller.request(json!({"type":"exec","session":session.actor,"command":command,"generation":generation.wire(),"timeout_ms":timeout_ms}))?;
+        let reply = controller.request(json!({"type":"exec","session":session.incarnation,"command":command,"generation":generation.wire(),"timeout_ms":timeout_ms}))?;
         if let Err(error) = started() {
             let response = controller
-                .request(json!({"type":"abort","session":session.actor}))?
+                .request(json!({"type":"abort","session":session.incarnation}))?
                 .wait(Duration::from_secs(15))?;
             expect(response, "aborted")?;
-            session.opened = false;
-            session.reset = true;
+            session.lost();
             return Err(error);
         }
         let mut interrupted = false;
         let response = loop {
             if abort.reason().is_some() || begin.elapsed() > timeout + Duration::from_secs(5) {
                 let reason = controller
-                    .request(json!({"type":"abort","session":session.actor}))?
+                    .request(json!({"type":"abort","session":session.incarnation}))?
                     .wait(Duration::from_secs(15))?;
                 expect(reason, "aborted")?;
-                session.opened = false;
-                session.reset = true;
+                session.lost();
                 interrupted = true;
                 break reply.wait(Duration::from_secs(5))?;
             }
@@ -229,11 +255,10 @@ impl ShellBackend {
                 .and_then(Value::as_str)
                 .unwrap_or("shell terminated");
             let close = controller
-                .request(json!({"type":"close","session":session.actor}))?
+                .request(json!({"type":"close","session":session.incarnation}))?
                 .wait(Duration::from_secs(15))?;
             expect(close, "closed")?;
-            session.opened = false;
-            session.reset = true;
+            session.lost();
             return Ok(CommandOutput {
                 status: -1,
                 stdout: String::new(),
@@ -287,4 +312,24 @@ fn expect(response: Value, kind: &str) -> io::Result<Value> {
         ));
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_preserves_binding_but_retires_process_identity() {
+        let mut session = Session::new("actor".into(), "workspace".into());
+        session.opened = true;
+        session.attached = true;
+        let retired = session.incarnation.clone();
+        session.lost();
+        assert_ne!(session.incarnation, retired);
+        assert_eq!(session.actor, "actor");
+        assert_eq!(session.workspace, "workspace");
+        assert!(!session.opened);
+        assert!(!session.attached);
+        assert!(session.reset);
+    }
 }

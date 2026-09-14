@@ -585,6 +585,8 @@ test "$code" = 4 && test ! -s /tmp/helper-out && grep -q 'slow-helper' /tmp/help
     assert!(begin.elapsed() < Duration::from_secs(2));
     assert_eq!(slow.join().unwrap().stdout, "slow");
 
+    let (_, binding) = backend.terminal_binding("first").unwrap();
+    let retired = backend.shell.retirement_check(&binding, &a);
     let aborted = backend
         .run(
             "first",
@@ -601,6 +603,7 @@ test "$code" = 4 && test ! -s /tmp/helper-out && grep -q 'slow-helper' /tmp/help
     let reopened = run("first", &a, "printf '%s:' \"${TOKEN-unset}\"; pwd");
     assert_eq!(reopened.stdout, "unset:/workspace\n");
     assert!(reopened.stderr.contains("state were lost"));
+    retired();
     assert_eq!(
         run("second", &b, "printf still-alive").stdout,
         "still-alive"
