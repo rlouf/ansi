@@ -715,6 +715,25 @@ mod tests {
     use super::resolve_prompt_input;
 
     #[test]
+    fn bare_terminal_invocation_starts_fresh_without_a_turn() {
+        use clap::Parser;
+
+        let cli = crate::cli::args::Cli::try_parse_from(["ansi"]).unwrap();
+        match cli.session.persistence.request() {
+            super::SessionRequest::Fresh => {}
+            super::SessionRequest::Continue | super::SessionRequest::Resume(_) => {
+                panic!("bare ansi must start a fresh session")
+            }
+        }
+        let input = resolve_prompt_input(cli.session.prompt, true, || {
+            panic!("terminal stdin must remain available to the REPL")
+        })
+        .unwrap();
+        assert_eq!(input.prompt, None);
+        assert_eq!(input.evidence, None);
+    }
+
+    #[test]
     fn terminal_prompt_does_not_read_stdin() {
         let input = resolve_prompt_input(Some(String::from("review this")), true, || {
             panic!("terminal stdin must not be collected")

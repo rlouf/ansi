@@ -102,7 +102,9 @@ ansi attach tests
 ansi attach --shell tests
 ```
 
-A prompt runs one turn and returns its exit status. Plain `ansi` opens the REPL.
+A prompt runs one turn and returns its exit status. Plain `ansi` in a terminal
+starts a new session and attaches to it in the REPL, waiting for input before
+starting a model turn.
 Use `--continue` or `--resume SESSION` for a follow-up; ordinary invocations
 start a fresh conversation. `spawn` always starts a new background session in
 the selected workspace, without creating a separate Git worktree.
