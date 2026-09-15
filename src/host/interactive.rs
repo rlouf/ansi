@@ -93,11 +93,13 @@ pub enum InvocationContext {
         external_execution: Option<ExternalExecution>,
     },
     /// Runs an isolated child while retaining its explicit supervision lineage.
-    Job {
+    #[serde(alias = "job")]
+    Delegated {
         /// Keeps execution rooted in the child's snapshot.
         cwd: PathBuf,
         /// Makes admission facts atomic with the executable session message.
-        job: Box<super::runtime_services::JobContext>,
+        #[serde(rename = "delegation", alias = "job")]
+        job: Box<super::runtime_services::Delegation>,
     },
 }
 
@@ -125,13 +127,13 @@ where
 impl InvocationContext {
     pub(crate) fn cwd(&self) -> &Path {
         match self {
-            Self::Standalone { cwd } | Self::Shell { cwd, .. } | Self::Job { cwd, .. } => cwd,
+            Self::Standalone { cwd } | Self::Shell { cwd, .. } | Self::Delegated { cwd, .. } => cwd,
         }
     }
 
     pub(crate) fn is_shell(&self) -> bool {
         match self {
-            Self::Shell { .. } | Self::Job { .. } => true,
+            Self::Shell { .. } | Self::Delegated { .. } => true,
             Self::Standalone { .. } => false,
         }
     }
@@ -142,14 +144,14 @@ impl InvocationContext {
             Self::Shell {
                 external_execution, ..
             } => external_execution.as_ref(),
-            Self::Standalone { .. } | Self::Job { .. } => None,
+            Self::Standalone { .. } | Self::Delegated { .. } => None,
         }
     }
 
     pub(crate) fn strict_filter(&self) -> bool {
         match self {
             Self::Shell { strict_filter, .. } => *strict_filter,
-            Self::Job { job, .. } => job.strict_filter,
+            Self::Delegated { job, .. } => job.strict_filter,
             Self::Standalone { .. } => false,
         }
     }
@@ -402,7 +404,7 @@ pub struct InteractiveConfig {
 /// A job to follow: its queue item and run, and the objective shown as the
 /// turn's input.
 #[derive(Clone, Debug)]
-pub(crate) struct JobRef {
+pub(crate) struct FollowedTurn {
     pub(crate) queue_item_id: String,
     pub(crate) run_id: String,
     pub(crate) objective: String,
@@ -634,15 +636,15 @@ impl InteractiveHost {
             }
         };
         let retained_job = match session.as_deref() {
-            Some(id) if id.starts_with("job-") => {
+            Some(id) => {
                 let id = id.to_owned();
                 backend
-                    .query(|journal| super::runtime_services::job_contexts(journal))
+                    .query(|journal| super::runtime_services::delegations(journal))
                     .map_err(|error| session_error(error.to_string()))?
                     .into_iter()
-                    .find(|job| job.id == id)
+                    .find(|job| job.session_id == id)
             }
-            _ => None,
+            None => None,
         };
         let workspace = match &retained_job {
             Some(job) => fs::canonicalize(&job.workspace.directory).map_err(|error| {
@@ -693,7 +695,7 @@ impl InteractiveHost {
         };
         let mut host = Self {
             invocation: match retained_job {
-                Some(job) => InvocationContext::Job {
+                Some(job) => InvocationContext::Delegated {
                     cwd: job.workspace.cwd.clone(),
                     job: Box::new(job),
                 },
@@ -754,7 +756,7 @@ impl InteractiveHost {
         match &mut context {
             InvocationContext::Standalone { cwd: directory }
             | InvocationContext::Shell { cwd: directory, .. }
-            | InvocationContext::Job { cwd: directory, .. } => *directory = cwd,
+            | InvocationContext::Delegated { cwd: directory, .. } => *directory = cwd,
         }
         self.invocation = context;
         self.set_input_evidence(input);
@@ -945,43 +947,9 @@ impl InteractiveHost {
         Ok(submitted)
     }
 
-    pub(crate) fn follow_latest(
+    pub(crate) fn follow_turn(
         &mut self,
-        emit: &mut dyn FnMut(InterpreterEvent),
-    ) -> Result<InterpreterOutcome, InterpreterError> {
-        let session = self.session.clone();
-        let (item, input, run, number) = self.project(move |projection| {
-            let mut turns = projection.turns(&session)?;
-            let number = turns.len();
-            let item = turns
-                .pop()
-                .ok_or_else(|| ansi_dispatch::DispatchError::Transport {
-                    detail: "the session has no turns".to_owned(),
-                })?;
-            let input = projection.turn_input(&item)?;
-            let run = projection.turn_run(&item)?.unwrap_or_default();
-            Ok((item, input, run, number))
-        })?;
-        emit(InterpreterEvent::TurnStarted {
-            turn: number as u64,
-            input,
-        });
-        self.follow_submitted(
-            super::SubmittedTurn {
-                queue_item_id: item.id().clone(),
-                run_id: run,
-            },
-            super::backend::ProgressSource::replay(),
-            number as u64,
-            Instant::now(),
-            &mut || Ok(()),
-            emit,
-        )
-    }
-
-    pub(crate) fn follow_job(
-        &mut self,
-        job: &JobRef,
+        job: &FollowedTurn,
         poll: &mut dyn FnMut() -> Result<(), InterpreterError>,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {

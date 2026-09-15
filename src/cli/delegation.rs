@@ -11,13 +11,15 @@ use ansi_dispatch::Dispatch;
 use serde_json::Value;
 
 use super::args::{CliSessionArgs, SharedArgs};
-use super::job_client::{
-    Admission, JobAction, JobClient, JobReply, LEASE_VARIABLE, QuestionClaim, open_question,
-};
+
 use super::output::{CliOutput, EventEncoding};
 use super::session::{
     CancellationSignal, EXIT_BLOCKED, Signals, exit_code, interruption_exit_code, open_host,
     resolve_launch,
+};
+use super::session_control::{
+    Admission, LEASE_VARIABLE, QuestionClaim, SessionAction, SessionControlClient, SessionReply,
+    open_question,
 };
 use super::{CliError, OutputFormat, session_backend_error, usage_error};
 use crate::host::{
@@ -84,13 +86,13 @@ pub(super) fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result
     let database = std::path::absolute(&launch.database)?;
     let workspace = std::fs::canonicalize(&launch.workspace)?;
     let format = turn.format;
-    let client = JobClient::ensure(&workspace, &database)?;
+    let client = SessionControlClient::ensure(&workspace, &database)?;
     let parent = match parent {
         Some(parent) => parent,
         None => bind_anonymous_shell(&client, &workspace)?,
     };
     let (host, _header) = open_host(launch)?;
-    let job = client.call(JobAction::Admit(Admission {
+    let job = client.call(SessionAction::Admit(Admission {
         parent: &parent,
         objective: &prompt,
         stdin: input.as_deref(),
@@ -101,9 +103,9 @@ pub(super) fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result
         strict_filter: runs_as_filter(),
     }))?;
     drop(host);
-    let job = JobReply::parse(&job)?;
+    let job = SessionReply::parse(&job)?;
     client.while_waiting_on(&job.id, || {
-        follow_job_client(&database, &client, &job, format, &cancelled, &received)
+        follow_session_client(&database, &client, &job, format, &cancelled, &received)
     })
 }
 
@@ -165,7 +167,10 @@ fn require_registered_shell(shared: &SharedArgs, parent: &str) -> Result<(), Cli
 
 /// Records a shell binding for a delegation that has no shell, so the job
 /// still has a parent to report to.
-fn bind_anonymous_shell(client: &JobClient, workspace: &Path) -> Result<String, CliError> {
+fn bind_anonymous_shell(
+    client: &SessionControlClient,
+    workspace: &Path,
+) -> Result<String, CliError> {
     let parent = format!("shell-{}", uuid::Uuid::new_v4());
     let event = shell_binding_event(&parent, workspace, chrono::Utc::now().timestamp_millis());
     let backend = Backend::attach(client.socket()).map_err(session_backend_error)?;
@@ -174,7 +179,7 @@ fn bind_anonymous_shell(client: &JobClient, workspace: &Path) -> Result<String, 
 }
 
 struct QuestionClient {
-    client: JobClient,
+    client: SessionControlClient,
     owner: String,
     cancellation: Arc<AtomicBool>,
     pending: Option<(Value, TerminalQuestion)>,
@@ -183,7 +188,7 @@ struct QuestionClient {
 impl QuestionClient {
     fn new(socket: &Path, cancellation: Arc<AtomicBool>) -> Result<Self, CliError> {
         Ok(Self {
-            client: JobClient::connect(socket)?,
+            client: SessionControlClient::connect(socket)?,
             owner: uuid::Uuid::new_v4().to_string(),
             cancellation,
             pending: None,
@@ -199,7 +204,7 @@ impl QuestionClient {
         }
         let questions = self
             .client
-            .call(JobAction::Questions { id: session })
+            .call(SessionAction::Questions { id: session })
             .map_err(poll_error)?;
         let Some(question) = open_question(&questions).cloned() else {
             return Ok(());
@@ -210,7 +215,7 @@ impl QuestionClient {
                 "job-needs-input: {session}: {text}. Attach to the session to respond."
             )));
         }
-        let claim = self.client.call(JobAction::ClaimInput {
+        let claim = self.client.call(SessionAction::ClaimInput {
             id: session,
             claim: QuestionClaim {
                 question_id: question["question_id"].as_str().unwrap_or_default(),
@@ -250,7 +255,7 @@ impl QuestionClient {
             return Ok(());
         };
         self.client
-            .call(JobAction::Answer {
+            .call(SessionAction::Answer {
                 id: session,
                 text: &answer,
                 claim: Some(QuestionClaim {
@@ -280,12 +285,13 @@ pub(super) fn configure_questions(
 pub(super) fn run_cancel(
     shared: SharedArgs,
     id: &str,
+    cascade: bool,
     format: OutputFormat,
 ) -> Result<u8, CliError> {
     let database = super::session::attachment_database(shared.session_store.clone(), id)?;
     let workspace = shared.workspace()?;
-    let client = JobClient::ensure(&workspace, &database)?;
-    let value = client.call(JobAction::Cancel { id })?;
+    let client = SessionControlClient::ensure(&workspace, &database)?;
+    let value = client.call(SessionAction::Cancel { id, cascade })?;
     match format {
         OutputFormat::Json => println!(
             "{}",
@@ -296,15 +302,15 @@ pub(super) fn run_cancel(
     Ok(0)
 }
 
-pub(super) fn run_job_attachment(
+pub(super) fn run_session_attachment(
     shared: SharedArgs,
     id: &str,
     format: EventEncoding,
 ) -> Result<u8, CliError> {
     let database = shared.database()?;
     let workspace = shared.workspace()?;
-    let client = JobClient::ensure(&workspace, &database)?;
-    let job = JobReply::parse(&client.call(JobAction::Show { id })?)?;
+    let client = SessionControlClient::ensure(&workspace, &database)?;
+    let job = SessionReply::parse(&client.call(SessionAction::Show { id })?)?;
     let cancelled = Arc::new(AtomicBool::new(false));
     let received = Arc::new(AtomicUsize::new(0));
     let _signal = CancellationSignal::register(
@@ -313,14 +319,14 @@ pub(super) fn run_job_attachment(
         Signals::InterruptAndTerminate,
     )?;
     client.while_waiting_on(&job.id, || {
-        follow_job_client(&database, &client, &job, format, &cancelled, &received)
+        follow_session_client(&database, &client, &job, format, &cancelled, &received)
     })
 }
 
-fn follow_job_client(
+fn follow_session_client(
     database: &Path,
-    client: &JobClient,
-    job: &JobReply,
+    client: &SessionControlClient,
+    job: &SessionReply,
     format: EventEncoding,
     cancelled: &AtomicBool,
     received: &Arc<AtomicUsize>,
@@ -347,11 +353,11 @@ fn follow_job_client(
     let mut output = CliOutput::job(1, format);
     let mut completion = TurnOutcome::Failed;
     let mut rendering = Ok(());
-    let result = host.follow_job(
+    let result = host.follow_turn(
         &job.follow,
         &mut || {
             let _status = client
-                .call(JobAction::Show { id: &job.id })
+                .call(SessionAction::Show { id: &job.id })
                 .map_err(|error| SessionError::invalid(error.to_string()))?;
             Ok(())
         },
@@ -368,7 +374,7 @@ fn follow_job_client(
     output.finish()?;
     rendering?;
     if let Err(error) = result {
-        if error.to_string().contains("job-needs-input:") {
+        if error.to_string().contains("session-needs-input:") {
             eprintln!("{error}");
             return Ok(EXIT_BLOCKED);
         }

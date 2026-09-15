@@ -4,16 +4,16 @@
 //! the shared error type and the helpers every runner needs.
 
 mod args;
+mod delegation;
 mod entry;
 mod inspect;
-mod job_client;
-mod jobs;
 mod observer;
 mod output;
 mod plugins;
 mod repl;
 mod serve;
 mod session;
+mod session_control;
 mod shell;
 mod shim;
 mod terminal;

@@ -157,7 +157,7 @@ impl ApplicationState {
             "agents.list" => self.without_parameters(&request, Self::active_project),
             "project.reload" => self.without_parameters(&request, Self::reload),
             "ansi.runtime.serve" => self.without_parameters(&request, Self::serve_project),
-            "ansi.jobs" => {
+            "ansi.sessions" => {
                 if request
                     .params
                     .get("action")
@@ -165,13 +165,13 @@ impl ApplicationState {
                     .is_some_and(|action| action.starts_with('_'))
                 {
                     return Err(application_error(
-                        "job_request_rejected",
+                        "session_control_rejected",
                         "this operation belongs to the runtime executor",
                     ));
                 }
                 self.runtime
-                    .job_request(request.params)
-                    .map_err(|error| application_error("job_request_rejected", error))
+                    .session_control(request.params)
+                    .map_err(|error| application_error("session_control_rejected", error))
             }
             "ansi.plugin.lease" => self.plugin_lease(request.params),
             "ansi.plugin.release" => self.plugin_release(request.params),
@@ -549,7 +549,7 @@ impl ApplicationState {
                 .with_lock_keys(locks);
         let invocation = super::InvocationContext::from_value(context.as_ref())
             .map_err(|error| application_error("invalid_invocation_context", error))?;
-        if let Some(super::InvocationContext::Job { .. }) = invocation {
+        if let Some(super::InvocationContext::Delegated { .. }) = invocation {
             return Err(application_error(
                 "invalid_invocation_context",
                 "jobs require validated admission",

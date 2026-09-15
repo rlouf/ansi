@@ -52,18 +52,16 @@ impl JobLimits {
 
 /// Keeps delegation lineage separate from transcript forks and process identities.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct JobContext {
+pub struct Delegation {
     /// Remains addressable after the launching terminal disappears.
-    pub id: String,
+    #[serde(alias = "id")]
+    pub session_id: String,
     /// Deduplicates a retried admission request.
     pub key: String,
     /// Receives the compact result without importing the child's transcript.
     pub parent_session: String,
     /// Owns the shared history and resource allowance.
     pub root_session: String,
-    /// Preserves the supervision tree independently of native shell job numbers.
-    pub parent_job: Option<String>,
     /// Cancels only children of the interrupted turn when the foreground continues.
     pub parent_run: Option<String>,
     /// Excludes incomplete and subsequent parent turns from the child's brief.
@@ -117,47 +115,70 @@ pub(crate) fn job_questions(
     Ok(questions.into_values().collect())
 }
 
-pub(crate) fn job_contexts(
+pub(crate) fn delegations(
     dispatch: &dyn crate::host::JournalRead,
-) -> Result<Vec<JobContext>, DispatchError> {
+) -> Result<Vec<Delegation>, DispatchError> {
     let mut jobs = BTreeMap::new();
     for event in dispatch.list_events(&EventFilter {
         event_type: Some("session.message.requested".to_owned()),
         ..EventFilter::default()
     })? {
-        let Some(job) = job_context_of(&event)? else {
+        let Some(job) = delegation_of(&event)? else {
             continue;
         };
-        jobs.entry(job.id.clone()).or_insert(job);
+        jobs.entry(job.session_id.clone()).or_insert(job);
     }
     Ok(jobs.into_values().collect())
 }
 
 /// Reads the job a session request admitted, when the request was a job's.
-pub(crate) fn job_context_of(
+pub(crate) fn delegation_of(
     event: &ansi_journal::Event,
-) -> Result<Option<JobContext>, DispatchError> {
+) -> Result<Option<Delegation>, DispatchError> {
     if event.event_type != "session.message.requested" {
         return Ok(None);
     }
     let Some(context) = event.payload.get("context") else {
         return Ok(None);
     };
-    if context.get("mode").and_then(Value::as_str) != Some("job") {
+    if ![Some("job"), Some("delegated")].contains(&context.get("mode").and_then(Value::as_str)) {
         return Ok(None);
     }
-    let job: JobContext = serde_json::from_value(context["job"].clone()).map_err(|_error| {
-        DispatchError::CorruptJournal {
-            cursor: event.cursor,
-            field: "job.context",
-        }
+    let mut job: Delegation = serde_json::from_value(
+        context
+            .get("delegation")
+            .or_else(|| context.get("job"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    )
+    .map_err(|_error| DispatchError::CorruptJournal {
+        cursor: event.cursor,
+        field: "job.context",
     })?;
+    job.session_id = event
+        .session_id
+        .clone()
+        .ok_or(DispatchError::CorruptJournal {
+            cursor: event.cursor,
+            field: "delegation.session_id",
+        })?;
     Ok(Some(job))
 }
 
-pub(crate) fn job_status(dispatch: &Dispatch, job: &JobContext) -> Result<Value, DispatchError> {
+pub(crate) fn delegated_session_status(
+    dispatch: &Dispatch,
+    job: &Delegation,
+) -> Result<Value, DispatchError> {
+    session_status(dispatch, &job.session_id, Some(job))
+}
+
+pub(crate) fn session_status(
+    dispatch: &Dispatch,
+    session: &str,
+    delegation: Option<&Delegation>,
+) -> Result<Value, DispatchError> {
     let projection = crate::host::projection::Projection::new(dispatch);
-    let turns = projection.turns(&job.id)?;
+    let turns = projection.turns(session)?;
     let Some(turn) = turns.last() else {
         return Err(DispatchError::CorruptJournal {
             cursor: None,
@@ -181,14 +202,34 @@ pub(crate) fn job_status(dispatch: &Dispatch, job: &JobContext) -> Result<Value,
             cursor: None,
             field: "job.request",
         })?;
-    let run = projection.turn_run(turn)?.or(event.run_id);
-    let mut result = serde_json::to_value(job).expect("job fields serialize");
-    result["context"] = serde_json::to_value(job).expect("job fields serialize");
+    let run = projection.turn_run(turn)?.or(event.run_id.clone());
+    let mut result = match delegation {
+        Some(delegation) => serde_json::to_value(delegation).expect("delegation fields serialize"),
+        None => {
+            let cwd = event
+                .payload
+                .get("context")
+                .and_then(|context| context.get("cwd"))
+                .cloned();
+            serde_json::json!({
+                "workspace": {"directory": cwd, "cwd": cwd},
+                "objective": projection.turn_input(turn)?,
+                "agent": turn.target_agent(),
+                "parent_session": null,
+            })
+        }
+    };
+    result["id"] = Value::String(session.to_owned());
+    result["session_id"] = Value::String(session.to_owned());
+    result["context"] = match delegation {
+        Some(delegation) => serde_json::to_value(delegation).expect("delegation fields serialize"),
+        None => Value::Null,
+    };
     result["status"] = Value::String(status.to_owned());
     result["queue_item_id"] = Value::String(turn.id().as_str().to_owned());
     result["run_id"] = run.clone().map(Value::String).unwrap_or(Value::Null);
     result["answer"] = Value::Null;
-    result["questions"] = Value::Array(job_questions(dispatch, &job.id)?);
+    result["questions"] = Value::Array(job_questions(dispatch, session)?);
     if let Some(run) = run {
         let events = projection.run_events(&run)?;
         if events
@@ -215,8 +256,8 @@ pub(crate) fn job_status(dispatch: &Dispatch, job: &JobContext) -> Result<Value,
     {
         result["status"] = Value::String("waiting".to_owned());
     }
-    result["trace"] = Value::String(format!("ansi sessions show {} --json", job.id));
-    for event in projection.session_events(&job.id)? {
+    result["trace"] = Value::String(format!("ansi sessions show {session} --json"));
+    for event in projection.session_events(session)? {
         if event.event_type == "ansi.job.result"
             && event.payload.get("queue_item_id") == result.get("queue_item_id")
         {
@@ -224,4 +265,35 @@ pub(crate) fn job_status(dispatch: &Dispatch, job: &JobContext) -> Result<Value,
         }
     }
     Ok(result)
+}
+
+pub(crate) fn incomplete_delegations(
+    dispatch: &dyn crate::host::JournalRead,
+    jobs: &[crate::host::runtime_services::Delegation],
+) -> Result<Vec<Value>, DispatchError> {
+    let mut setups = BTreeMap::new();
+    for event in dispatch.list_events(&EventFilter {
+        event_type_prefix: Some("ansi.job.".to_owned()),
+        ..EventFilter::default()
+    })? {
+        if event.event_type != "ansi.job.preparing" && event.event_type != "ansi.job.setup_failed" {
+            continue;
+        }
+        let Some(id) = event
+            .payload
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        if jobs.iter().any(|job| job.session_id == id) {
+            continue;
+        }
+        let mut setup = Value::Object(event.payload);
+        setup["status"] = Value::String("setup_failed".to_owned());
+        setup["parent_session"] = event.session_id.map(Value::String).unwrap_or(Value::Null);
+        setups.insert(id, setup);
+    }
+    Ok(setups.into_values().collect())
 }

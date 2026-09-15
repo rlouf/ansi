@@ -335,7 +335,6 @@ impl Fixture {
         service.release(&lease.token);
         (output.status, output.stdout, output.stderr)
     }
-
 }
 
 fn read_only() -> Vec<Permission> {

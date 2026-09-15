@@ -49,7 +49,7 @@ mod timeline;
 pub use backend::{Backend, BackendError, ProgressSource, SubmittedTurn, TurnProgress};
 pub use codex_auth::{CodexAuthError, CredentialStore, codex_credentials};
 pub(crate) use control::ControlClient;
-pub(crate) use interactive::JobRef;
+pub(crate) use interactive::FollowedTurn;
 pub use interactive::{
     INTERACTIVE_AGENT, InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext,
     ShellCommandRecord, append_session_event, instructions_with_skills, session_name_event,
@@ -584,7 +584,7 @@ async fn serve_local_connection(
                 "client_methods".to_owned(),
                 serde_json::json!([
                     "ansi.runtime.serve",
-                    "ansi.jobs",
+                    "ansi.sessions",
                     "ansi.plugin.lease",
                     "ansi.plugin.release",
                     "ansi.journal.read",

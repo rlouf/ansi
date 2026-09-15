@@ -1,7 +1,7 @@
-//! A typed client for the runtime's `ansi.jobs` method.
+//! A typed client for the runtime's `ansi.sessions` method.
 //!
-//! Every request the CLI sends is a [`JobAction`], so the wire format is
-//! spelled out once, in [`JobAction::params`]. Replies stay JSON values
+//! Every request the CLI sends is a [`SessionAction`], so the wire format is
+//! spelled out once, in [`SessionAction::params`]. Replies stay JSON values
 //! because the runtime owns their shape; the accessors at the bottom name
 //! the few fields the CLI reads.
 
@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 use super::{CliError, session_backend_error};
-use crate::host::{IpcClient, JobRef};
+use crate::host::{FollowedTurn, IpcClient};
 
 /// The variable that carries an executor lease token into a child process.
 pub(super) const LEASE_VARIABLE: &str = "ANSI_EXECUTOR_LEASE";
@@ -21,14 +21,15 @@ pub(super) const LEASE_VARIABLE: &str = "ANSI_EXECUTOR_LEASE";
 const WAIT_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 
 /// One request to the runtime's job service.
-pub(super) enum JobAction<'a> {
+pub(super) enum SessionAction<'a> {
     /// Queues a new job.
     Admit(Admission<'a>),
+    /// Lists every job and every failed setup.
     /// Shows one job by id or unique prefix.
     Show { id: &'a str },
     /// Cancels a job and its descendants.
-    Cancel { id: &'a str },
-    /// Queues a follow-up in a delegated job.
+    Cancel { id: &'a str, cascade: bool },
+    /// Queues a follow-up in a job's worktree.
     Send { id: &'a str, text: &'a str },
     /// Answers a job's pending question; a terminal answer names the claim
     /// it fulfils, an administrative one does not.
@@ -71,7 +72,7 @@ pub(super) struct QuestionClaim<'a> {
     pub(super) owner: &'a str,
 }
 
-impl JobAction<'_> {
+impl SessionAction<'_> {
     fn params(&self) -> Map<String, Value> {
         let value = match self {
             Self::Admit(admission) => json!({
@@ -87,8 +88,10 @@ impl JobAction<'_> {
                 "strict_filter": admission.strict_filter,
             }),
             Self::Show { id } => json!({"action": "show", "id": id}),
+            Self::Cancel { id, cascade } => {
+                json!({"action": "cancel", "id": id, "cascade": cascade})
+            }
             Self::Send { id, text } => json!({"action": "send", "id": id, "text": text}),
-            Self::Cancel { id } => json!({"action": "cancel", "id": id}),
             Self::Answer { id, text, claim } => match claim {
                 Some(claim) => json!({
                     "action": "answer",
@@ -142,13 +145,13 @@ impl JobAction<'_> {
 }
 
 /// A connection to the job service of the runtime serving one database.
-pub(super) struct JobClient {
+pub(super) struct SessionControlClient {
     client: IpcClient,
     socket: PathBuf,
     lease: Option<String>,
 }
 
-impl JobClient {
+impl SessionControlClient {
     /// Connects to the runtime serving `database`, starting one for
     /// `workspace` first when none is.
     ///
@@ -191,7 +194,7 @@ impl JobClient {
     ///
     /// Returns [`CliError`] when the runtime rejects the request or the
     /// connection fails.
-    pub(super) fn call(&self, action: JobAction<'_>) -> Result<Value, CliError> {
+    pub(super) fn call(&self, action: SessionAction<'_>) -> Result<Value, CliError> {
         let mut params = action.params();
         if let Some(lease) = &self.lease {
             params.insert("lease".to_owned(), Value::String(lease.clone()));
@@ -199,7 +202,7 @@ impl JobClient {
         loop {
             let value = self
                 .client
-                .request("ansi.jobs", params.clone())
+                .request("ansi.sessions", params.clone())
                 .map_err(session_backend_error)?;
             if !action.retries_until_ready() || value["ready"] != false {
                 return Ok(value);
@@ -223,9 +226,9 @@ impl JobClient {
         if !self.delegated() {
             return follow();
         }
-        self.call(JobAction::WaitOn { id })?;
+        self.call(SessionAction::WaitOn { id })?;
         let result = follow();
-        let _released = self.call(JobAction::WaitOff { id });
+        let _released = self.call(SessionAction::WaitOff { id });
         result
     }
 
@@ -240,13 +243,13 @@ impl JobClient {
 }
 
 /// What the runtime says about one job, as far as following it needs.
-pub(super) struct JobReply {
+pub(super) struct SessionReply {
     pub(super) id: String,
     pub(super) workspace: PathBuf,
-    pub(super) follow: JobRef,
+    pub(super) follow: FollowedTurn,
 }
 
-impl JobReply {
+impl SessionReply {
     /// Reads a `show` or `admit` reply.
     ///
     /// # Errors
@@ -262,7 +265,7 @@ impl JobReply {
         Ok(Self {
             id: field("id", &reply["id"])?,
             workspace: PathBuf::from(field("workspace", &reply["workspace"]["directory"])?),
-            follow: JobRef {
+            follow: FollowedTurn {
                 queue_item_id: field("queue item", &reply["queue_item_id"])?,
                 run_id: field("run", &reply["run_id"])?,
                 objective: reply["objective"].as_str().unwrap_or_default().to_owned(),

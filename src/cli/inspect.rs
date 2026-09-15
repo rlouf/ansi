@@ -27,7 +27,9 @@ use super::{CliError, OutputFormat, io_error, session_backend_error, usage_error
 #[derive(Debug, Args)]
 pub(super) struct SessionsArgs {
     #[command(subcommand)]
-    pub(super) command: SessionsCommand,
+    pub(super) command: Option<SessionsCommand>,
+    #[command(flatten)]
+    pub(super) list: ListArgs,
 }
 
 #[derive(Debug, Subcommand)]
@@ -50,8 +52,14 @@ pub(super) struct RenameArgs {
 }
 
 /// `ansi sessions list` output selection.
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Default)]
 pub(super) struct ListArgs {
+    #[arg(
+        long,
+        value_name = "SESSION",
+        help = "List direct child sessions of this session"
+    )]
+    pub(super) children: Option<String>,
     #[arg(long, help_heading = "Output", help = "Print JSON instead of text")]
     pub(super) json: bool,
 }
@@ -119,11 +127,77 @@ pub(super) fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8,
     let workspace = shared.workspace()?;
     let dispatch = open_dispatch(&database)?;
     let revisions = revision_store(&database);
-    match args.command {
+    match args.command.unwrap_or(SessionsCommand::List(args.list)) {
         SessionsCommand::List(list) => {
-            let sessions = workspace_sessions(&Projection::new(&dispatch), &revisions, &workspace)?;
+            let projection = Projection::new(&dispatch);
+            let all = list.children.is_some();
+            let mut sessions = recorded_sessions(
+                &projection,
+                &revisions,
+                if all { None } else { Some(&workspace) },
+            )?;
+            let delegations = crate::host::runtime_services::delegations(&dispatch)
+                .map_err(session_backend_error)?;
+            let mut setups =
+                crate::host::runtime_services::incomplete_delegations(&dispatch, &delegations)
+                    .map_err(session_backend_error)?;
+            if let Some(parent) = &list.children {
+                let mut parents = std::collections::BTreeSet::new();
+                for session in &sessions {
+                    parents.insert(session.id.clone());
+                }
+                for delegation in &delegations {
+                    parents.insert(delegation.parent_session.clone());
+                }
+                for binding in projection
+                    .shell_bindings()
+                    .map_err(session_backend_error)?
+                    .keys()
+                {
+                    parents.insert(binding.clone());
+                }
+                let parent = if parents.contains(parent) {
+                    parent.clone()
+                } else if sessions
+                    .iter()
+                    .any(|session| session.name.as_deref() == Some(parent))
+                {
+                    resolve_session(&sessions, parent)?
+                } else {
+                    let mut selected = None;
+                    for candidate in parents {
+                        if candidate.starts_with(parent) {
+                            if selected.is_some() {
+                                return Err(usage_error(
+                                    "ambiguous parent session; use a longer prefix",
+                                ));
+                            }
+                            selected = Some(candidate);
+                        }
+                    }
+                    selected
+                        .ok_or_else(|| usage_error(format!("unknown parent session {parent:?}")))?
+                };
+                setups.retain(|setup| setup["parent_session"] == parent);
+                sessions.retain(|session| {
+                    delegations.iter().any(|delegation| {
+                        delegation.session_id == session.id && delegation.parent_session == parent
+                    })
+                });
+            }
+            if !all {
+                let bindings = projection.shell_bindings().map_err(session_backend_error)?;
+                setups.retain(|setup| {
+                    setup["parent_session"].as_str().is_some_and(|parent| {
+                        sessions.iter().any(|session| session.id == parent)
+                            || bindings.get(parent) == Some(&workspace)
+                    })
+                });
+            }
             list_sessions(
+                &dispatch,
                 sessions,
+                setups,
                 &workspace,
                 OutputFormat::from_json_flag(list.json),
             )
@@ -141,10 +215,22 @@ pub(super) fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8,
 }
 
 fn list_sessions(
+    dispatch: &Dispatch,
     mut sessions: Vec<SessionRow>,
+    setups: Vec<Value>,
     workspace: &Path,
     format: OutputFormat,
 ) -> Result<u8, CliError> {
+    let delegations =
+        crate::host::runtime_services::delegations(dispatch).map_err(session_backend_error)?;
+    for session in &mut sessions {
+        if let Some(delegation) = delegations
+            .iter()
+            .find(|delegation| delegation.session_id == session.id)
+        {
+            session.preview.clone_from(&delegation.objective);
+        }
+    }
     sessions.sort_by_key(|row| std::cmp::Reverse(row.latest_cursor));
     match format {
         OutputFormat::Json => {
@@ -156,18 +242,48 @@ fn list_sessions(
                     "agent": session.agent,
                     "turns": session.turns,
                     "preview": session.preview,
+                    "depth": delegations.iter().find(|delegation| delegation.session_id == session.id).map(|delegation| delegation.depth),
+                    "limits": delegations.iter().find(|delegation| delegation.session_id == session.id).map(|delegation| delegation.limits),
+                    "workspace": delegations.iter().find(|delegation| delegation.session_id == session.id).map(|delegation| &delegation.workspace),
+                    "objective": session.preview,
+                    "parent_session": delegations.iter().find(|delegation| delegation.session_id == session.id).map(|delegation| &delegation.parent_session),
+                    "status": crate::host::runtime_services::session_status(dispatch, &session.id, None).map_err(session_backend_error)?["status"],
                 }));
             }
+            values.extend(setups);
             println!("{}", serde_json::to_string(&values).map_err(io_error)?);
         }
         OutputFormat::Text => {
-            if sessions.is_empty() {
+            if sessions.is_empty() && setups.is_empty() {
                 println!("no sessions in {}", workspace.display());
                 return Ok(0);
             }
             let mut stdout = io::stdout().lock();
+            for setup in setups {
+                writeln!(
+                    stdout,
+                    "{}  setup_failed  {}",
+                    setup["id"].as_str().unwrap_or_default(),
+                    setup["directory"].as_str().unwrap_or_default()
+                )?;
+            }
             for session in sessions {
-                writeln!(stdout, "{}", session_line(&session))?;
+                let status =
+                    crate::host::runtime_services::session_status(dispatch, &session.id, None)
+                        .map_err(session_backend_error)?;
+                write!(
+                    stdout,
+                    "{}  {}",
+                    session_line(&session),
+                    status["status"].as_str().unwrap_or_default()
+                )?;
+                if let Some(delegation) = delegations
+                    .iter()
+                    .find(|delegation| delegation.session_id == session.id)
+                {
+                    write!(stdout, "  parent: {}", delegation.parent_session)?;
+                }
+                writeln!(stdout)?;
             }
         }
     }
@@ -326,6 +442,14 @@ fn workspace_sessions(
     revisions: &ProjectRevisionStore,
     workspace: &Path,
 ) -> Result<Vec<SessionRow>, CliError> {
+    recorded_sessions(projection, revisions, Some(workspace))
+}
+
+fn recorded_sessions(
+    projection: &Projection<'_>,
+    revisions: &ProjectRevisionStore,
+    workspace: Option<&Path>,
+) -> Result<Vec<SessionRow>, CliError> {
     let mut rows = Vec::new();
     let mut names = projection.session_names().map_err(session_backend_error)?;
     for (session, first) in projection.first_turns().map_err(session_backend_error)? {
@@ -333,7 +457,9 @@ fn workspace_sessions(
             continue;
         };
         let revision = revisions.load(revision_id).map_err(session_backend_error)?;
-        if !revision.is_some_and(|revision| revision.project_root() == workspace) {
+        if workspace.is_some_and(|workspace| {
+            !revision.is_some_and(|revision| revision.project_root() == workspace)
+        }) {
             continue;
         }
         rows.push(SessionRow {

@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::args::{CliSessionArgs, PersistenceArgs, SharedArgs};
-use super::job_client::{JobAction, JobClient};
-use super::jobs::configure_questions;
+use super::delegation::configure_questions;
 use super::output::{CliOutput, EventEncoding, submit_interpreter_request};
+use super::session_control::{SessionAction, SessionControlClient};
 use super::{CliError, io_error, session_backend_error, usage_error};
 use crate::host::{InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext};
 use crate::interpreter::{InterpreterRequest, SessionHost, StepBudget, TurnOutcome};
@@ -368,7 +368,7 @@ fn attach_shell_services(
     };
     configure_questions(backend, &socket)?;
     if let Some(notice) = history_notice {
-        JobClient::connect(&socket)?.call(JobAction::HistoryNotice {
+        SessionControlClient::connect(&socket)?.call(SessionAction::HistoryNotice {
             id: backend.session_name(),
             path: notice,
         })?;
@@ -709,26 +709,21 @@ fn connect_control(
     session: &str,
 ) -> Result<(InteractiveHost, PathBuf), CliError> {
     let database = attachment_database(shared.session_store.clone(), session)?;
-    let client = super::job_client::JobClient::ensure(&shared.workspace()?, &database)?;
+    let client =
+        super::session_control::SessionControlClient::ensure(&shared.workspace()?, &database)?;
     let host = InteractiveHost::connect_session(client.socket(), session)
         .map_err(session_backend_error)?;
     Ok((host, database))
 }
 
 pub(super) fn send(shared: SharedArgs, session: &str, text: String) -> Result<u8, CliError> {
-    let (mut host, database) = connect_control(&shared, session)?;
-    if host.session_name().starts_with("job-") {
-        let client = super::job_client::JobClient::ensure(&shared.workspace()?, &database)?;
-        client.call(super::job_client::JobAction::Send {
-            id: host.session_name(),
-            text: &text,
-        })?;
-    } else {
-        if std::env::var_os(super::job_client::LEASE_VARIABLE).is_some() {
-            return Err(usage_error("an agent cannot send to an unrelated session"));
-        }
-        host.submit_text(text).map_err(session_backend_error)?;
-    }
+    let (host, database) = connect_control(&shared, session)?;
+    let client =
+        super::session_control::SessionControlClient::ensure(&shared.workspace()?, &database)?;
+    client.call(super::session_control::SessionAction::Send {
+        id: host.session_name(),
+        text: &text,
+    })?;
     println!("{}", host.session_name());
     Ok(0)
 }
@@ -738,42 +733,12 @@ pub(super) fn wait(
     session: &str,
     format: EventEncoding,
 ) -> Result<u8, CliError> {
-    let (mut host, database) = connect_control(&shared, session)?;
-    if host.session_name().starts_with("job-") {
-        let shared = SharedArgs {
-            workspace: shared.workspace,
-            session_store: Some(database),
-        };
-        return super::jobs::run_job_attachment(shared, host.session_name(), format);
-    }
-    if std::env::var_os(super::job_client::LEASE_VARIABLE).is_some() {
-        return Err(usage_error("an agent cannot wait on an unrelated session"));
-    }
-    let received = Arc::new(AtomicUsize::new(0));
-    let _signal = CancellationSignal::register(
-        host.cancellation_flag(),
-        Arc::clone(&received),
-        Signals::InterruptAndTerminate,
-    )?;
-    let mut output = CliOutput::job(1, format);
-    let mut completion = TurnOutcome::Failed;
-    let mut rendering = Ok(());
-    let result = host.follow_latest(&mut |event| {
-        if let crate::interpreter::InterpreterEvent::TurnFinished { outcome, .. } = &event {
-            completion = *outcome;
-        }
-        if rendering.is_ok() {
-            rendering = output.render(&event);
-        }
-    });
-    output.finish_turn(completion)?;
-    output.finish()?;
-    rendering?;
-    result.map_err(session_backend_error)?;
-    if received.load(Ordering::SeqCst) != 0 {
-        return Ok(interruption_exit_code(&received));
-    }
-    Ok(exit_code(completion))
+    let (host, database) = connect_control(&shared, session)?;
+    let shared = SharedArgs {
+        workspace: shared.workspace,
+        session_store: Some(database),
+    };
+    super::delegation::run_session_attachment(shared, host.session_name(), format)
 }
 
 #[cfg(test)]

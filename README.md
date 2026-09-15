@@ -1,6 +1,6 @@
 # ansi
 
-**An agent is a job.**
+**An agent is a session.**
 
 ansi lets you work with an agent in your terminal, steer it turn by turn, and
 return to the same session later. Every turn, model call, and tool call is
@@ -162,10 +162,15 @@ ansi sessions show tests --last            # inspect the latest turn
 `send`, `wait`, and `cancel` accept session names, IDs, or unique prefixes.
 `wait` follows the latest turn submitted when it starts; it does not wait for
 future submissions. `send` prints the session ID after queuing the follow-up.
-Cancelling a session stops its active turns and descendants; a later `send` or
-`--resume` can continue the conversation. `spawn` uses the selected workspace.
+Cancelling a session stops its active turns; `--cascade` also stops descendants.
+A later `send` or `--resume` can continue the conversation. `spawn` uses the selected workspace.
 
-Model-delegated jobs retain their own Git worktrees and can be inspected with
+`ansi sessions` lists workspace sessions. Use `ansi sessions --children SESSION`
+to list direct children across workspaces. Delegation creates child sessions
+with `session-…` IDs; historical `job-…` IDs remain valid. Each request adds a
+turn to its session, and cancelling a turn leaves the session available.
+
+Delegated sessions retain their own Git worktrees and can be inspected with
 `ansi sessions show SESSION`. Child changes remain in those worktrees until
 explicitly applied. A successful exit means the turn completed, not that the
 requested outcome was independently verified.

@@ -38,10 +38,10 @@ use egress::{
 #[cfg(test)]
 use egress::{EgressRunner, EgressTarget};
 
-mod jobs;
-use jobs::{
-    append_job_fact, cancel_turn_tree, job_request, open_executor, record_job_results,
-    recover_interrupted_jobs,
+mod session_control;
+use session_control::{
+    append_job_fact, cancel_turn_tree, open_executor, record_job_results, recover_interrupted_jobs,
+    session_control,
 };
 
 const DUE_ADVANCE_LIMIT: usize = 128;
@@ -147,10 +147,10 @@ impl AgentEventSink {
             .map_err(|_error| RuntimeError::new("the runtime actor stopped"))?
     }
 
-    fn job_request(&self, params: Value) -> Result<Value, RuntimeError> {
+    fn session_control(&self, params: Value) -> Result<Value, RuntimeError> {
         let (reply, receiver) = mpsc::channel();
         self.sender
-            .send(RuntimeCommand::JobRequest {
+            .send(RuntimeCommand::SessionControl {
                 params: params.as_object().cloned().unwrap_or_default(),
                 reply,
             })
@@ -458,7 +458,7 @@ impl AgentExecutor {
                 base_directory.to_owned()
             }),
             runtime_controls: match &task.invocation {
-                InvocationContext::Shell { .. } | InvocationContext::Job { .. } => {
+                InvocationContext::Shell { .. } | InvocationContext::Delegated { .. } => {
                     ansi_agent::RuntimeControls::Disabled
                 }
                 InvocationContext::Standalone { .. } => ansi_agent::RuntimeControls::Enabled,
@@ -946,8 +946,11 @@ impl Runtime {
         self.request(|reply| RuntimeCommand::ServeProject { reply })
     }
 
-    pub(crate) fn job_request(&self, params: Map<String, Value>) -> Result<Value, RuntimeError> {
-        self.request(|reply| RuntimeCommand::JobRequest { params, reply })
+    pub(crate) fn session_control(
+        &self,
+        params: Map<String, Value>,
+    ) -> Result<Value, RuntimeError> {
+        self.request(|reply| RuntimeCommand::SessionControl { params, reply })
     }
 
     /// Returns durable queue and timer state.
@@ -1070,7 +1073,7 @@ enum RuntimeCommand {
         cwd: PathBuf,
         reply: mpsc::Sender<Result<ExecutorLease, RuntimeError>>,
     },
-    JobRequest {
+    SessionControl {
         params: Map<String, Value>,
         reply: mpsc::Sender<Result<Value, RuntimeError>>,
     },
@@ -1155,7 +1158,7 @@ struct ActorState {
 #[derive(Default)]
 struct JournalIndex {
     cursor: u64,
-    jobs: BTreeMap<String, super::runtime_services::JobContext>,
+    jobs: BTreeMap<String, super::runtime_services::Delegation>,
     results: BTreeMap<String, Value>,
     joined: BTreeSet<String>,
 }
@@ -1174,10 +1177,10 @@ impl JournalIndex {
             }
             match event.event_type.as_str() {
                 "session.message.requested" => {
-                    if let Some(job) = super::runtime_services::job_context_of(&event)
+                    if let Some(job) = super::runtime_services::delegation_of(&event)
                         .map_err(|error| RuntimeError::new(error.to_string()))?
                     {
-                        self.jobs.entry(job.id.clone()).or_insert(job);
+                        self.jobs.entry(job.session_id.clone()).or_insert(job);
                     }
                 }
                 "ansi.job.result" => {
@@ -1205,7 +1208,7 @@ impl ActorState {
     fn jobs(
         &self,
         dispatch: &Dispatch,
-    ) -> Result<Vec<super::runtime_services::JobContext>, RuntimeError> {
+    ) -> Result<Vec<super::runtime_services::Delegation>, RuntimeError> {
         let mut index = self.index.borrow_mut();
         index.refresh(dispatch)?;
         Ok(index.jobs.values().cloned().collect())
@@ -1329,8 +1332,8 @@ fn run_actor(
                 let result = open_executor(&dispatch, &mut state, session, run, cwd);
                 let _sent = reply.send(result);
             }
-            Received::Command(RuntimeCommand::JobRequest { params, reply }) => {
-                let result = job_request(&mut dispatch, &mut state, params);
+            Received::Command(RuntimeCommand::SessionControl { params, reply }) => {
+                let result = session_control(&mut dispatch, &mut state, params);
                 let _changed =
                     refresh_actor_state(&mut dispatch, &mut state, &sender, agent_runner.as_ref());
                 wake.signal();
@@ -2432,7 +2435,7 @@ impl ansi_agent::ModelGateway for RuntimeModelGateway {
                         return Err(ansi_agent::AgentError::model("the turn was cancelled"));
                     }
                     let ready = sink
-                        .job_request(serde_json::json!({"action": "_resume", "run": self.run}))
+                        .session_control(serde_json::json!({"action": "_resume", "run": self.run}))
                         .map_err(|error| ansi_agent::AgentError::model(error.to_string()))?;
                     if ready == Value::Bool(true) {
                         break;
@@ -2458,7 +2461,7 @@ impl Drop for ExecutorGrant {
         if let (Some(service), Some(token)) = (&self.plugins, &self.plugin_token) {
             service.release(token);
         }
-        let _closed = self.sink.job_request(
+        let _closed = self.sink.session_control(
             serde_json::json!({"action": "_executor_close", "lease": self.lease.token}),
         );
     }
@@ -2568,7 +2571,7 @@ fn run_job_shell(
         grant,
     };
     drop(terminal.slave);
-    process.grant.sink.job_request(serde_json::json!({"action": "_executor_started", "lease": process.grant.lease.token, "pid": process.child.id()}))
+    process.grant.sink.session_control(serde_json::json!({"action": "_executor_started", "lease": process.grant.lease.token, "pid": process.child.id()}))
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     started()?;
     std::fs::File::create(&ready)?;
@@ -2606,7 +2609,7 @@ fn run_job_shell(
         }
         thread::sleep(Duration::from_millis(10));
     };
-    let _finished = process.grant.sink.job_request(
+    let _finished = process.grant.sink.session_control(
         serde_json::json!({"action": "_source_done", "lease": process.grant.lease.token}),
     );
     let output = ansi_agent::CommandOutput {
@@ -2938,7 +2941,7 @@ mod tests {
                 .unwrap();
         runtime.mutate(|dispatch| append_job_fact(dispatch, "question", "session", "session",
             serde_json::json!({"question_id": "question", "run": "run", "text": "Proceed?", "answer": null, "owner": null}), None)).unwrap().unwrap();
-        let call = |params: Value| runtime.job_request(params.as_object().unwrap().clone());
+        let call = |params: Value| runtime.session_control(params.as_object().unwrap().clone());
         let claim = serde_json::json!({"action": "claim_input", "id": "session", "question_id": "question", "pid": std::process::id(), "owner": "first"});
         call(claim.clone()).unwrap();
         let mut other = claim;
@@ -2987,7 +2990,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .recv_timeout(Duration::from_secs(5));
-                sink.job_request(
+                sink.session_control(
                     serde_json::json!({"action": "_executor_close", "lease": lease.token}),
                 )
                 .unwrap();
@@ -3011,7 +3014,7 @@ mod tests {
             })
             .unwrap()
             .unwrap();
-        let error = runtime.job_request(serde_json::json!({"action": "admit", "lease": lease, "objective": "must not start", "key": "racing-child"}).as_object().unwrap().clone()).unwrap_err();
+        let error = runtime.session_control(serde_json::json!({"action": "admit", "lease": lease, "objective": "must not start", "key": "racing-child"}).as_object().unwrap().clone()).unwrap_err();
         release.send(()).unwrap();
         assert!(error.to_string().contains("durable cancellation request"));
         runtime.shutdown().unwrap();
@@ -3075,10 +3078,10 @@ mod tests {
     fn job_admission_is_idempotent_and_retains_isolated_inputs_before_queueing() {
         let (_temporary, runtime, request) = job_runtime();
         let first = runtime
-            .job_request(request.as_object().unwrap().clone())
+            .session_control(request.as_object().unwrap().clone())
             .expect("admit");
         let again = runtime
-            .job_request(request.as_object().unwrap().clone())
+            .session_control(request.as_object().unwrap().clone())
             .expect("retry");
         assert_eq!(first["id"], again["id"]);
         assert_eq!(first["parent_session"], "parent");
@@ -3098,9 +3101,12 @@ mod tests {
             .filter(|event| event.event_type == "session.message.requested")
             .collect();
         assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].payload["context"]["job"]["id"], first["id"]);
         assert_eq!(
-            messages[0].payload["context"]["job"]["workspace"]["input_snapshot"],
+            messages[0].payload["context"]["delegation"]["session_id"],
+            first["id"]
+        );
+        assert_eq!(
+            messages[0].payload["context"]["delegation"]["workspace"]["input_snapshot"],
             first["workspace"]["input_snapshot"]
         );
         let mut forged = request.as_object().unwrap().clone();
@@ -3108,7 +3114,7 @@ mod tests {
         forged.insert("lease".to_owned(), Value::String("forged".to_owned()));
         assert!(
             runtime
-                .job_request(forged)
+                .session_control(forged)
                 .unwrap_err()
                 .to_string()
                 .contains("lease")
@@ -3117,10 +3123,127 @@ mod tests {
     }
 
     #[test]
+    fn session_cancellation_preserves_children_and_accepts_followups_after_restart() {
+        let (temporary, runtime, request) = job_runtime();
+        let parent = runtime
+            .session_control(request.as_object().unwrap().clone())
+            .unwrap();
+        let id = parent["id"].as_str().unwrap().to_owned();
+        assert!(id.starts_with("session-"));
+        let binding = id.clone();
+        let cwd = PathBuf::from(parent["workspace"]["cwd"].as_str().unwrap());
+        runtime
+            .mutate(move |dispatch| {
+                dispatch.append_trusted_event(crate::host::shell_binding_event(&binding, &cwd, 2))
+            })
+            .unwrap()
+            .unwrap();
+        let mut child_request = request.clone();
+        child_request["parent"] = id.clone().into();
+        child_request["cwd"] = parent["workspace"]["cwd"].clone();
+        let child = runtime
+            .session_control(child_request.as_object().unwrap().clone())
+            .unwrap();
+        let cancelled = runtime
+            .session_control(
+                serde_json::json!({"action":"cancel", "id":id})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+        assert_eq!(cancelled["status"], "cancelled");
+        let shown = runtime
+            .session_control(
+                serde_json::json!({"action":"show", "id":child["id"]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+        assert_eq!(shown["status"], "queued");
+        let sent = runtime
+            .session_control(
+                serde_json::json!({"action":"send", "id":id, "text":"Try again"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+        assert_eq!(sent["id"], id);
+        assert_eq!(sent["status"], "queued");
+        runtime.shutdown().unwrap();
+        let mut dispatch = Dispatch::open(temporary.path().join("ansi.sqlite")).unwrap();
+        recover_interrupted_jobs(&mut dispatch).unwrap();
+        recover_interrupted_jobs(&mut dispatch).unwrap();
+        let turns = crate::host::Projection::new(&dispatch).turns(&id).unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].status(), ansi_dispatch::QueueItemStatus::Cancelled);
+        assert_ne!(turns[1].status(), ansi_dispatch::QueueItemStatus::Cancelled);
+        let child_turns = crate::host::Projection::new(&dispatch)
+            .turns(child["id"].as_str().unwrap())
+            .unwrap();
+        assert_ne!(
+            child_turns[0].status(),
+            ansi_dispatch::QueueItemStatus::Cancelled
+        );
+    }
+
+    #[test]
+    fn session_tree_cancellation_is_explicit_and_followups_remain_possible() {
+        let (_temporary, runtime, request) = job_runtime();
+        let parent = runtime
+            .session_control(request.as_object().unwrap().clone())
+            .unwrap();
+        let id = parent["id"].as_str().unwrap().to_owned();
+        let binding = id.clone();
+        let cwd = PathBuf::from(parent["workspace"]["cwd"].as_str().unwrap());
+        runtime
+            .mutate(move |dispatch| {
+                dispatch.append_trusted_event(crate::host::shell_binding_event(&binding, &cwd, 2))
+            })
+            .unwrap()
+            .unwrap();
+        let mut child_request = request.clone();
+        child_request["parent"] = id.clone().into();
+        child_request["cwd"] = parent["workspace"]["cwd"].clone();
+        let child = runtime
+            .session_control(child_request.as_object().unwrap().clone())
+            .unwrap();
+        runtime
+            .session_control(
+                serde_json::json!({"action":"cancel", "id":id, "cascade":true})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+        let shown = runtime
+            .session_control(
+                serde_json::json!({"action":"show", "id":child["id"]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+        assert_eq!(shown["status"], "cancelled");
+        let sent = runtime
+            .session_control(
+                serde_json::json!({"action":"send", "id":child["id"], "text":"Try again"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+        assert_eq!(sent["status"], "queued");
+        runtime.shutdown().unwrap();
+    }
+
+    #[test]
     fn public_job_selectors_prefer_exact_ids_and_include_incomplete_setups() {
         let (_temporary, runtime, request) = job_runtime();
         let job = runtime
-            .job_request(request.as_object().unwrap().clone())
+            .session_control(request.as_object().unwrap().clone())
             .unwrap();
         let id = job["id"].as_str().unwrap().to_owned();
         let setup = format!("{id}-unfinished");
@@ -3139,7 +3262,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let shown = runtime
-            .job_request(
+            .session_control(
                 serde_json::json!({"action": "show", "id": id})
                     .as_object()
                     .unwrap()
@@ -3149,7 +3272,7 @@ mod tests {
         assert_eq!(shown["id"], id);
         assert_eq!(shown["status"], "queued");
         let shown = runtime
-            .job_request(
+            .session_control(
                 serde_json::json!({"action": "show", "id": format!("{id}-un")})
                     .as_object()
                     .unwrap()
@@ -3165,11 +3288,11 @@ mod tests {
             .unwrap();
         for action in ["show", "send", "cancel", "answer"] {
             for (selector, diagnostic) in [
-                (&id[..id.len() - 1], "ambiguous job ID"),
-                ("missing-job", "unknown job ID"),
+                (&id[..id.len() - 1], "ambiguous session ID"),
+                ("missing-session", "unknown session ID"),
             ] {
                 let error = runtime
-                    .job_request(
+                    .session_control(
                         serde_json::json!({"action": action, "id": selector,
                             "text": "must not be submitted", "lease": "inactive-executor"})
                         .as_object()
@@ -3192,12 +3315,12 @@ mod tests {
     fn public_job_prefixes_persist_canonical_ids_and_leave_question_ids_exact() {
         let (_temporary, runtime, request) = job_runtime();
         let job = runtime
-            .job_request(request.as_object().unwrap().clone())
+            .session_control(request.as_object().unwrap().clone())
             .unwrap();
         let id = job["id"].as_str().unwrap().to_owned();
         let prefix = &id[..12];
         let shown = runtime
-            .job_request(
+            .session_control(
                 serde_json::json!({"action": "show", "id": prefix})
                     .as_object()
                     .unwrap()
@@ -3221,7 +3344,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let error = runtime
-            .job_request(
+            .session_control(
                 serde_json::json!({"action": "answer", "id": prefix,
                     "question_id": "question-", "text": "yes"})
                 .as_object()
@@ -3231,7 +3354,7 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("no matching pending question"));
         let answer = runtime
-            .job_request(
+            .session_control(
                 serde_json::json!({"action": "answer", "id": prefix,
                     "question_id": "question-full", "text": "yes"})
                 .as_object()
@@ -3242,7 +3365,7 @@ mod tests {
         assert_eq!(answer["text"], "yes");
         for action in ["send", "cancel"] {
             let result = runtime
-                .job_request(
+                .session_control(
                     serde_json::json!({"action": action, "id": prefix, "text": "follow up"})
                         .as_object()
                         .unwrap()
@@ -3267,11 +3390,11 @@ mod tests {
                 "session.message.requested" => {
                     messages += 1;
                     assert_eq!(event.session_id.as_deref(), Some(id.as_str()));
-                    assert_eq!(event.payload["context"]["job"]["id"], id);
+                    assert_eq!(event.payload["context"]["delegation"]["session_id"], id);
                 }
                 "ansi.job.cancelled" => {
                     cancellations += 1;
-                    assert_eq!(event.payload["job_id"], id);
+                    assert_eq!(event.payload["session_id"], id);
                 }
                 _event_type => {}
             }
@@ -3286,7 +3409,7 @@ mod tests {
     fn public_job_prefixes_preserve_direct_child_authorization() {
         let (temporary, runtime, request) = job_runtime();
         let job = runtime
-            .job_request(request.as_object().unwrap().clone())
+            .session_control(request.as_object().unwrap().clone())
             .unwrap();
         runtime.shutdown().unwrap();
         let id = job["id"].as_str().unwrap();
@@ -3341,9 +3464,9 @@ mod tests {
         for (action, diagnostic) in [
             ("send", "only to its direct children"),
             ("answer", "only its direct children's questions"),
-            ("cancel", "only itself or its children's subtrees"),
+            ("cancel", "only itself or its direct children"),
         ] {
-            let error = job_request(
+            let error = session_control(
                 &mut dispatch,
                 &mut state,
                 serde_json::json!({"action": action, "id": &id[..12],
@@ -3361,7 +3484,7 @@ mod tests {
         );
         state.executors.get_mut("executor").unwrap().session = "parent".to_owned();
         for action in ["send", "answer", "cancel"] {
-            job_request(
+            session_control(
                 &mut dispatch,
                 &mut state,
                 serde_json::json!({"action": action, "id": &id[..12],
@@ -3381,14 +3504,14 @@ mod tests {
             serde_json::json!({"limits": {"max_depth": 1, "max_outstanding": 1, "max_executing": 1}}),
             Some("job-limits:parent".to_owned()))).unwrap().unwrap();
         let first = runtime
-            .job_request(request.as_object().unwrap().clone())
+            .session_control(request.as_object().unwrap().clone())
             .unwrap();
         let id = first["id"].as_str().unwrap().to_owned();
         let mut next = request.clone();
         next["key"] = Value::String("second".to_owned());
         assert!(
             runtime
-                .job_request(next.as_object().unwrap().clone())
+                .session_control(next.as_object().unwrap().clone())
                 .unwrap_err()
                 .to_string()
                 .contains("outstanding job limit")
@@ -3408,20 +3531,20 @@ mod tests {
         next["parent"] = Value::String(id);
         assert!(
             runtime
-                .job_request(next.as_object().unwrap().clone())
+                .session_control(next.as_object().unwrap().clone())
                 .unwrap_err()
                 .to_string()
                 .contains("maximum depth")
         );
         let list = runtime
-            .job_request(
+            .session_control(
                 serde_json::json!({"action": "list"})
                     .as_object()
                     .unwrap()
                     .clone(),
             )
             .unwrap();
-        assert_eq!(list["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(list["sessions"].as_array().unwrap().len(), 1);
         assert!(list["setups"].as_array().unwrap().is_empty());
         runtime.shutdown().unwrap();
     }
@@ -3433,31 +3556,31 @@ mod tests {
         fs::write(&merge, "unfinished").unwrap();
         assert!(
             runtime
-                .job_request(request.as_object().unwrap().clone())
+                .session_control(request.as_object().unwrap().clone())
                 .is_err()
         );
         fs::remove_file(merge).unwrap();
         assert!(
             runtime
-                .job_request(request.as_object().unwrap().clone())
+                .session_control(request.as_object().unwrap().clone())
                 .unwrap_err()
                 .to_string()
                 .contains("did not finish")
         );
         let list = runtime
-            .job_request(
+            .session_control(
                 serde_json::json!({"action": "list"})
                     .as_object()
                     .unwrap()
                     .clone(),
             )
             .unwrap();
-        assert!(list["jobs"].as_array().unwrap().is_empty());
+        assert!(list["sessions"].as_array().unwrap().is_empty());
         assert_eq!(list["setups"].as_array().unwrap().len(), 1);
         let setup = &list["setups"][0];
         assert_eq!(setup["status"], "setup_failed");
         let shown = runtime
-            .job_request(
+            .session_control(
                 serde_json::json!({"action": "show", "id": setup["id"]})
                     .as_object()
                     .unwrap()
@@ -3472,7 +3595,7 @@ mod tests {
     fn recovery_finishes_a_durable_subtree_cancellation_without_cancelling_other_jobs() {
         let (temporary, runtime, request) = job_runtime();
         let first = runtime
-            .job_request(request.as_object().unwrap().clone())
+            .session_control(request.as_object().unwrap().clone())
             .unwrap();
         let id = first["id"].as_str().unwrap().to_owned();
         let binding_id = id.clone();
@@ -3491,12 +3614,12 @@ mod tests {
         child["parent"] = Value::String(id.clone());
         child["cwd"] = first["workspace"]["cwd"].clone();
         let child = runtime
-            .job_request(child.as_object().unwrap().clone())
+            .session_control(child.as_object().unwrap().clone())
             .unwrap();
         let mut other = request.clone();
         other["key"] = Value::String("independent".to_owned());
         let other = runtime
-            .job_request(other.as_object().unwrap().clone())
+            .session_control(other.as_object().unwrap().clone())
             .unwrap();
         runtime.shutdown().unwrap();
         let mut dispatch = Dispatch::open(temporary.path().join("ansi.sqlite")).unwrap();
@@ -3527,7 +3650,7 @@ mod tests {
     fn recovery_interrupts_claimed_jobs_and_cancels_their_orphaned_children() {
         let (temporary, runtime, request) = job_runtime();
         let first = runtime
-            .job_request(request.as_object().unwrap().clone())
+            .session_control(request.as_object().unwrap().clone())
             .unwrap();
         let id = first["id"].as_str().unwrap().to_owned();
         let binding_id = id.clone();
@@ -3546,12 +3669,12 @@ mod tests {
         child["parent"] = Value::String(id.clone());
         child["cwd"] = first["workspace"]["cwd"].clone();
         let child = runtime
-            .job_request(child.as_object().unwrap().clone())
+            .session_control(child.as_object().unwrap().clone())
             .unwrap();
         let mut other = request.clone();
         other["key"] = Value::String("independent".to_owned());
         let other = runtime
-            .job_request(other.as_object().unwrap().clone())
+            .session_control(other.as_object().unwrap().clone())
             .unwrap();
         runtime.shutdown().unwrap();
         let mut dispatch = Dispatch::open(temporary.path().join("ansi.sqlite")).unwrap();

@@ -83,12 +83,12 @@ impl<'a> Projection<'a> {
     ) -> Result<Vec<ShellCommandRecord>, DispatchError> {
         let mut records = BTreeMap::new();
         let mut sessions = std::collections::BTreeSet::from([session.to_owned()]);
-        let jobs = super::runtime_services::job_contexts(self.dispatch)?;
+        let jobs = super::runtime_services::delegations(self.dispatch)?;
         loop {
             let before = sessions.len();
             for job in &jobs {
                 if sessions.contains(&job.parent_session) {
-                    sessions.insert(job.id.clone());
+                    sessions.insert(job.session_id.clone());
                 }
             }
             if sessions.len() == before {

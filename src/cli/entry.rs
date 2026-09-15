@@ -8,8 +8,8 @@ use clap::{CommandFactory, FromArgMatches};
 use clap_complete::Shell;
 
 use super::args::{Cli, CliSessionArgs, Command, SharedArgs};
+use super::delegation::{delegates, run_cancel, run_delegation};
 use super::inspect::{run_agents, run_events, run_queue, run_sessions};
-use super::jobs::{delegates, run_cancel, run_delegation};
 use super::output::EventEncoding;
 use super::plugins::run_plugins;
 use super::serve::{run_restart, run_serve, run_status, run_stop};
@@ -206,9 +206,12 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
     reject_run_options(&session)?;
     match command {
         Command::History(args) => run_history(args, shared),
-        Command::Cancel(args) => {
-            run_cancel(shared, &args.id, OutputFormat::from_json_flag(args.json))
-        }
+        Command::Cancel(args) => run_cancel(
+            shared,
+            &args.id,
+            args.cascade,
+            OutputFormat::from_json_flag(args.json),
+        ),
         Command::Send(args) => super::session::send(shared, &args.session, args.text),
         Command::Wait(args) => {
             super::session::wait(shared, &args.id, EventEncoding::from_jsonl_flag(args.json))

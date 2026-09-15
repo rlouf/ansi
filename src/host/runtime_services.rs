@@ -1,8 +1,11 @@
 //! Reexports focused host services while preserving the existing public API.
 
-mod jobs;
-pub use jobs::{JobContext, JobLimits};
-pub(crate) use jobs::{job_context_of, job_contexts, job_questions, job_status};
+mod delegation;
+pub use delegation::{Delegation, JobLimits};
+pub(crate) use delegation::{
+    delegated_session_status, delegation_of, delegations, incomplete_delegations, job_questions,
+    session_status,
+};
 
 mod lifecycle;
 pub use lifecycle::{

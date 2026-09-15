@@ -69,8 +69,8 @@ pub(super) enum Command {
     Attach(AttachArgs),
     #[command(about = "Start a new background agent session and print its ID")]
     Spawn(SpawnArgs),
-    #[command(about = "Cancel a session’s active turns and descendants")]
-    Cancel(SessionControlArgs),
+    #[command(about = "Cancel active turns; use --cascade to include descendants")]
+    Cancel(CancelArgs),
     #[command(about = "Wait for the latest turn in a session and print its answer")]
     Wait(SessionControlArgs),
     #[command(about = "Queue a follow-up in an existing session")]
@@ -117,6 +117,16 @@ pub(super) enum Command {
 pub(super) struct SessionControlArgs {
     #[arg(value_name = "SESSION", help = "Session name, ID, or unique prefix")]
     pub(super) id: String,
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(super) struct CancelArgs {
+    #[arg(value_name = "SESSION", help = "Session name, ID, or unique prefix")]
+    pub(super) id: String,
+    #[arg(long, help = "Also cancel active turns in descendant sessions")]
+    pub(super) cascade: bool,
     #[arg(long)]
     pub(super) json: bool,
 }

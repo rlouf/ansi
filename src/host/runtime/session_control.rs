@@ -9,7 +9,7 @@ use super::{
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum JobAction {
+enum SessionAction {
     HistoryNotice,
     Ask,
     Questions,
@@ -38,7 +38,7 @@ enum JobAction {
     Send,
 }
 
-impl JobAction {
+impl SessionAction {
     fn parse(params: &Map<String, Value>) -> Result<Self, RuntimeError> {
         let action = job_field(params, "action")?;
         serde_json::from_value(Value::String(action.to_owned()))
@@ -153,14 +153,14 @@ fn input_owner_alive(owner: &Value) -> bool {
 }
 
 fn question_request(
-    action: JobAction,
+    action: SessionAction,
     dispatch: &mut Dispatch,
     state: &mut ActorState,
     params: &Map<String, Value>,
     lease: Option<&ExecutorLease>,
 ) -> Result<Value, RuntimeError> {
     use crate::host::runtime_services::job_questions;
-    if action == JobAction::Ask {
+    if action == SessionAction::Ask {
         let lease = lease.ok_or_else(|| {
             RuntimeError::new("asking a question requires an active agent executor")
         })?;
@@ -214,12 +214,12 @@ fn question_request(
         return Ok(question);
     }
     let session = match lease {
-        Some(lease) if action == JobAction::QuestionShow => lease.session.as_str(),
+        Some(lease) if action == SessionAction::QuestionShow => lease.session.as_str(),
         Some(_) | None => job_field(params, "id")?,
     };
     let questions =
         job_questions(dispatch, session).map_err(|error| RuntimeError::new(error.to_string()))?;
-    if action == JobAction::Questions {
+    if action == SessionAction::Questions {
         return Ok(serde_json::json!({"questions": questions}));
     }
     let requested = params.get("question_id").and_then(Value::as_str);
@@ -233,7 +233,7 @@ fn question_request(
     let id = question["question_id"]
         .as_str()
         .expect("questions carry identities");
-    if action == JobAction::QuestionShow {
+    if action == SessionAction::QuestionShow {
         if !question["answer"].is_null()
             && let Some(lease) = lease
         {
@@ -242,7 +242,7 @@ fn question_request(
         }
         return Ok(question);
     }
-    if action == JobAction::ClaimInput {
+    if action == SessionAction::ClaimInput {
         let owner = job_field(params, "owner")?;
         if question["owner"]["owner"] == owner {
             return Ok(question);
@@ -270,7 +270,7 @@ fn question_request(
         question["owner"] = claim;
         return Ok(question);
     }
-    if action != JobAction::Answer {
+    if action != SessionAction::Answer {
         return Err(RuntimeError::new("unknown question operation"));
     }
     let text = params
@@ -282,7 +282,7 @@ fn question_request(
             let jobs = state.jobs(dispatch)?;
             if !jobs
                 .iter()
-                .any(|job| job.id == session && job.parent_session == lease.session)
+                .any(|job| job.session_id == session && job.parent_session == lease.session)
             {
                 return Err(RuntimeError::new(
                     "an agent can answer only its direct children's questions",
@@ -365,32 +365,10 @@ pub(super) fn recover_interrupted_jobs(dispatch: &mut Dispatch) -> Result<(), Ru
             Some(format!("executor-closed:{token}")),
         )?;
     }
-    let jobs = crate::host::runtime_services::job_contexts(dispatch)
+    let jobs = crate::host::runtime_services::delegations(dispatch)
         .map_err(|error| RuntimeError::new(error.to_string()))?;
-    let mut cancelled = BTreeSet::new();
-    for event in &events {
-        if event.event_type == "ansi.job.cancelled"
-            && let Some(session) = &event.session_id
-        {
-            cancelled.insert(session.clone());
-        } else if event.event_type == "ansi.job.run_cancelled"
-            && let Some(run) = event.payload.get("run").and_then(Value::as_str)
-        {
-            for job in &jobs {
-                if job.parent_run.as_deref() == Some(run)
-                    || event.session_id.as_deref() == Some(job.id.as_str())
-                {
-                    cancelled.insert(job.id.clone());
-                }
-            }
-        }
-    }
-    cancel_job_turns(
-        dispatch,
-        &jobs,
-        cancelled.clone(),
-        "explicit subtree cancellation",
-    )?;
+    recover_session_cancellations(dispatch, &jobs, &events)?;
+    let cancelled = BTreeSet::<String>::new();
     let attempts = dispatch
         .list_attempts()
         .map_err(|error| RuntimeError::new(error.to_string()))?;
@@ -405,7 +383,7 @@ pub(super) fn recover_interrupted_jobs(dispatch: &mut Dispatch) -> Result<(), Ru
         let Some(run) = attempt.run_id().map(|run| run.as_str()) else {
             continue;
         };
-        if !jobs.iter().any(|job| job.id == session) && !effect_runs.contains(run) {
+        if !jobs.iter().any(|job| job.session_id == session) && !effect_runs.contains(run) {
             continue;
         }
         interrupted.push((
@@ -427,7 +405,7 @@ pub(super) fn recover_interrupted_jobs(dispatch: &mut Dispatch) -> Result<(), Ru
         let Some(session) = item.session_id().map(|session| session.as_str().to_owned()) else {
             continue;
         };
-        if !jobs.iter().any(|job| job.id == session)
+        if !jobs.iter().any(|job| job.session_id == session)
             || interrupted
                 .iter()
                 .any(|(queue, _session, _run)| queue == item.id())
@@ -447,21 +425,14 @@ pub(super) fn recover_interrupted_jobs(dispatch: &mut Dispatch) -> Result<(), Ru
     for (_item, session, _run) in &interrupted {
         dead.insert(session.clone());
     }
-    for event in &events {
-        if event.event_type == "ansi.job.interrupted"
-            && let Some(session) = &event.session_id
-        {
-            dead.insert(session.clone());
-        }
-    }
     let mut orphaned = BTreeSet::new();
     loop {
         let before = orphaned.len();
         for job in &jobs {
             if (dead.contains(&job.parent_session) || orphaned.contains(&job.parent_session))
-                && !dead.contains(&job.id)
+                && !dead.contains(&job.session_id)
             {
-                orphaned.insert(job.id.clone());
+                orphaned.insert(job.session_id.clone());
             }
         }
         if orphaned.len() == before {
@@ -602,7 +573,7 @@ fn active_job_limits(
     let jobs = state.jobs(dispatch)?;
     let root = jobs
         .iter()
-        .find(|job| job.id == active.session)
+        .find(|job| job.session_id == active.session)
         .map_or(&active.session, |job| &job.root_session)
         .clone();
     let item = dispatch
@@ -651,7 +622,7 @@ fn resume_job_run(
         }
         let active_root = jobs
             .iter()
-            .find(|job| job.id == active.session)
+            .find(|job| job.session_id == active.session)
             .map_or(&active.session, |job| &job.root_session);
         if active_root == &root {
             tree_peers += 1;
@@ -680,38 +651,92 @@ fn resume_job_run(
     Ok(true)
 }
 
-fn job_was_cancelled(dispatch: &Dispatch, session: &str) -> Result<bool, RuntimeError> {
-    Ok(!dispatch
-        .list_events(&EventFilter {
-            session_id: Some(session.to_owned()),
-            event_type: Some("ansi.job.cancelled".to_owned()),
-            ..EventFilter::default()
-        })
-        .map_err(|error| RuntimeError::new(error.to_string()))?
-        .is_empty())
+fn recover_session_cancellations(
+    dispatch: &mut Dispatch,
+    delegations: &[crate::host::runtime_services::Delegation],
+    events: &[Event],
+) -> Result<(), RuntimeError> {
+    for event in events {
+        if event.event_type != "ansi.job.cancelled" && event.event_type != "ansi.job.run_cancelled"
+        {
+            continue;
+        }
+        let Some(session) = &event.session_id else {
+            continue;
+        };
+        let Some(cutoff) = event.cursor else { continue };
+        let mut sessions = BTreeSet::new();
+        if event.event_type == "ansi.job.cancelled" {
+            sessions.insert(session.clone());
+        } else {
+            for delegation in delegations {
+                if delegation.parent_run.as_deref()
+                    == event.payload.get("run").and_then(Value::as_str)
+                {
+                    sessions.insert(delegation.session_id.clone());
+                }
+            }
+        }
+        if event
+            .payload
+            .get("tree")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+        {
+            loop {
+                let before = sessions.len();
+                for delegation in delegations {
+                    if sessions.contains(&delegation.parent_session) {
+                        sessions.insert(delegation.session_id.clone());
+                    }
+                }
+                if before == sessions.len() {
+                    break;
+                }
+            }
+        }
+        for session in sessions {
+            let turns = crate::host::Projection::new(dispatch)
+                .turns(&session)
+                .map_err(|error| RuntimeError::new(error.to_string()))?;
+            for turn in turns {
+                let request = dispatch
+                    .get_event(turn.event_id())
+                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+                if !request
+                    .is_some_and(|request| request.cursor.is_some_and(|cursor| cursor <= cutoff))
+                {
+                    continue;
+                }
+                let now = current_time_ms()?;
+                dispatch
+                    .cancel_queue_item(
+                        turn.id(),
+                        Some(&session),
+                        Some("session cancellation recovery"),
+                        ansi_dispatch::CancellationIdentities::new(
+                            runtime_identity(now),
+                            runtime_identity(now),
+                        ),
+                    )
+                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn cancel_job_turns(
     dispatch: &mut Dispatch,
-    jobs: &[crate::host::runtime_services::JobContext],
+    jobs: &[crate::host::runtime_services::Delegation],
     mut sessions: BTreeSet<String>,
     reason: &str,
 ) -> Result<BTreeSet<String>, RuntimeError> {
-    for session in &sessions {
-        append_job_fact(
-            dispatch,
-            "cancelled",
-            session,
-            session,
-            serde_json::json!({"reason": reason}),
-            Some(format!("job-cancel:{session}")),
-        )?;
-    }
     loop {
         let before = sessions.len();
         for job in jobs {
             if sessions.contains(&job.parent_session) {
-                sessions.insert(job.id.clone());
+                sessions.insert(job.session_id.clone());
             }
         }
         if sessions.len() == before {
@@ -724,8 +749,8 @@ fn cancel_job_turns(
             "cancelled",
             session,
             session,
-            serde_json::json!({"reason": reason}),
-            Some(format!("job-cancel:{session}")),
+            serde_json::json!({"reason": reason, "tree": !jobs.is_empty()}),
+            None,
         )?;
         let turns = crate::host::Projection::new(dispatch)
             .turns(session)
@@ -795,8 +820,8 @@ pub(super) fn cancel_turn_tree(
     let jobs = state.jobs(dispatch)?;
     let mut children = BTreeSet::new();
     for job in &jobs {
-        if job.id == session || job.parent_run.as_deref() == Some(run.as_str()) {
-            children.insert(job.id.clone());
+        if job.parent_run.as_deref() == Some(run.as_str()) {
+            children.insert(job.session_id.clone());
         }
     }
     append_job_fact(
@@ -825,13 +850,13 @@ pub(super) fn cancel_turn_tree(
     Ok(true)
 }
 
-fn resolve_job_id(
+fn resolve_session_id(
     dispatch: &Dispatch,
-    jobs: &[crate::host::runtime_services::JobContext],
-    action: JobAction,
+    jobs: &[crate::host::runtime_services::Delegation],
+    action: SessionAction,
     selector: &str,
 ) -> Result<String, RuntimeError> {
-    if action == JobAction::Answer
+    if action == SessionAction::Answer
         && !crate::host::runtime_services::job_questions(dispatch, selector)
             .map_err(|error| RuntimeError::new(error.to_string()))?
             .is_empty()
@@ -839,16 +864,21 @@ fn resolve_job_id(
         return Ok(selector.to_owned());
     }
     let mut ids = BTreeSet::new();
-    for job in jobs {
-        ids.insert(job.id.clone());
+    for session in dispatch
+        .list_sessions()
+        .map_err(|error| RuntimeError::new(error.to_string()))?
+    {
+        ids.insert(session.session_id().as_str().to_owned());
     }
-    for setup in incomplete_job_setups(dispatch, jobs)? {
+    for setup in crate::host::runtime_services::incomplete_delegations(dispatch, jobs)
+        .map_err(|error| RuntimeError::new(error.to_string()))?
+    {
         if let Some(id) = setup.get("id").and_then(Value::as_str) {
             ids.insert(id.to_owned());
         }
     }
     let mut names = BTreeMap::new();
-    if action == JobAction::Cancel {
+    if action == SessionAction::Cancel {
         let projection = crate::host::Projection::new(dispatch);
         names = projection
             .session_names()
@@ -871,18 +901,18 @@ fn resolve_job_id(
         }
         if selected.is_some() {
             return Err(RuntimeError::new(format!(
-                "ambiguous job ID {selector:?}; use a longer prefix"
+                "ambiguous session ID {selector:?}; use a longer prefix"
             )));
         }
         selected = Some(id);
     }
-    selected.ok_or_else(|| RuntimeError::new(format!("unknown job ID {selector:?}")))
+    selected.ok_or_else(|| RuntimeError::new(format!("unknown session ID {selector:?}")))
 }
 
 fn authorize_executor(
     dispatch: &Dispatch,
     state: &ActorState,
-    action: JobAction,
+    action: SessionAction,
     params: &mut Map<String, Value>,
 ) -> Result<Option<ExecutorLease>, RuntimeError> {
     let lease = match params.get("lease").and_then(Value::as_str) {
@@ -893,13 +923,13 @@ fn authorize_executor(
                 .cloned()
                 .ok_or_else(|| RuntimeError::new("the executor lease is not active"))?;
             if ansi_agent::AbortSignal::reason(&lease.cancellation).is_some()
-                && action != JobAction::ExecutorClose
-                && action != JobAction::SourceDone
-                && action != JobAction::WaitOff
+                && action != SessionAction::ExecutorClose
+                && action != SessionAction::SourceDone
+                && action != SessionAction::WaitOff
             {
                 return Err(RuntimeError::new("the executor lease was cancelled"));
             }
-            if action == JobAction::Admit
+            if action == SessionAction::Admit
                 && let Some(active) = state
                     .active_agents
                     .values()
@@ -940,28 +970,27 @@ fn authorize_executor(
     Ok(lease)
 }
 
-pub(super) fn job_request(
+pub(super) fn session_control(
     dispatch: &mut Dispatch,
     state: &mut ActorState,
     mut params: Map<String, Value>,
 ) -> Result<Value, RuntimeError> {
-    use crate::host::runtime_services::job_status;
-    let action = JobAction::parse(&params)?;
+    let action = SessionAction::parse(&params)?;
     let jobs = state.jobs(dispatch)?;
     if [
-        JobAction::Show,
-        JobAction::Send,
-        JobAction::Cancel,
-        JobAction::Answer,
+        SessionAction::Show,
+        SessionAction::Send,
+        SessionAction::Cancel,
+        SessionAction::Answer,
     ]
     .contains(&action)
     {
-        let id = resolve_job_id(dispatch, &jobs, action, job_field(&params, "id")?)?;
+        let id = resolve_session_id(dispatch, &jobs, action, job_field(&params, "id")?)?;
         params.insert("id".to_owned(), Value::String(id));
     }
     let lease = authorize_executor(dispatch, state, action, &mut params)?;
     match action {
-        JobAction::HistoryNotice => {
+        SessionAction::HistoryNotice => {
             let session = job_field(&params, "id")?;
             if lease.is_some()
                 || !crate::host::Projection::new(dispatch)
@@ -987,19 +1016,21 @@ pub(super) fn job_request(
             )?;
             Ok(serde_json::json!({"registered": true}))
         }
-        JobAction::Ask
-        | JobAction::Questions
-        | JobAction::QuestionShow
-        | JobAction::ClaimInput
-        | JobAction::Answer => question_request(action, dispatch, state, &params, lease.as_ref()),
-        JobAction::ExecutionRequests
-        | JobAction::ExecutionAccepted
-        | JobAction::ExecutionStarted
-        | JobAction::ExecutionResult
-        | JobAction::ExecutionCancel => Err(RuntimeError::new(
+        SessionAction::Ask
+        | SessionAction::Questions
+        | SessionAction::QuestionShow
+        | SessionAction::ClaimInput
+        | SessionAction::Answer => {
+            question_request(action, dispatch, state, &params, lease.as_ref())
+        }
+        SessionAction::ExecutionRequests
+        | SessionAction::ExecutionAccepted
+        | SessionAction::ExecutionStarted
+        | SessionAction::ExecutionResult
+        | SessionAction::ExecutionCancel => Err(RuntimeError::new(
             "host command staging has been removed; commands execute in the runtime",
         )),
-        JobAction::ExecutorClose => {
+        SessionAction::ExecutorClose => {
             let token = job_field(&params, "lease")?;
             if let Some(lease) = state.executors.remove(token) {
                 append_job_fact(
@@ -1031,7 +1062,7 @@ pub(super) fn job_request(
             }
             Ok(Value::Null)
         }
-        JobAction::ExecutorStarted => {
+        SessionAction::ExecutorStarted => {
             let lease = lease.ok_or_else(|| RuntimeError::new("an executor lease is required"))?;
             let pid = params
                 .get("pid")
@@ -1049,21 +1080,21 @@ pub(super) fn job_request(
             )?;
             Ok(Value::Null)
         }
-        JobAction::SourceDone => {
+        SessionAction::SourceDone => {
             let lease = lease.ok_or_else(|| RuntimeError::new("an executor lease is required"))?;
             lease
                 .source_active
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             Ok(Value::Null)
         }
-        JobAction::Resume => {
+        SessionAction::Resume => {
             let run = job_field(&params, "run")?;
             Ok(Value::Bool(resume_job_run(dispatch, state, run)?))
         }
-        JobAction::WaitOn | JobAction::WaitOff => {
+        SessionAction::WaitOn | SessionAction::WaitOff => {
             let lease = lease.ok_or_else(|| RuntimeError::new("an executor lease is required"))?;
             let id = job_field(&params, "id")?;
-            let waiting = action == JobAction::WaitOn;
+            let waiting = action == SessionAction::WaitOn;
             let waiting = set_executor_waiting(dispatch, state, &lease.token, id, waiting)?;
             let ready = waiting
                 || !lease
@@ -1072,144 +1103,155 @@ pub(super) fn job_request(
                 || resume_job_run(dispatch, state, &lease.run)?;
             Ok(serde_json::json!({"waiting": waiting, "ready": ready}))
         }
-        JobAction::Admit => {
+        SessionAction::Admit => {
             if state.stopping.is_some() {
                 return Err(RuntimeError::new("the runtime is stopping"));
             }
             admit_job(dispatch, state, &params, &jobs)
         }
-        JobAction::Cancel => {
+        SessionAction::Cancel => {
             let id = job_field(&params, "id")?;
-            let Some(job) = jobs.iter().find(|job| job.id == id) else {
-                if lease.is_some() {
-                    return Err(RuntimeError::new(
-                        "an agent cannot cancel an unrelated session",
-                    ));
-                }
-                let turns = crate::host::Projection::new(dispatch)
-                    .turns(id)
-                    .map_err(|error| RuntimeError::new(error.to_string()))?;
-                if turns.is_empty() {
-                    return Err(RuntimeError::new("the job setup did not finish"));
-                }
-                let mut cancelled = 0;
-                for turn in turns {
-                    use ansi_dispatch::QueueItemStatus;
-                    match turn.status() {
-                        QueueItemStatus::Pending
-                        | QueueItemStatus::Available
-                        | QueueItemStatus::Claimed
-                        | QueueItemStatus::Failed
-                        | QueueItemStatus::RetryScheduled => {}
-                        QueueItemStatus::Completed
-                        | QueueItemStatus::Cancelled
-                        | QueueItemStatus::DeadLettered
-                        | QueueItemStatus::Unhandled => continue,
-                    }
-                    let now = current_time_ms()?;
-                    dispatch
-                        .cancel_queue_item(
-                            turn.id(),
-                            Some(id),
-                            Some("cancelled by the user"),
-                            ansi_dispatch::CancellationIdentities::new(
-                                runtime_identity(now),
-                                runtime_identity(now),
-                            ),
-                        )
-                        .map_err(|error| RuntimeError::new(error.to_string()))?;
-                    cancel_turn_tree(dispatch, state, turn.id())?;
-                    cancelled += 1;
-                }
-                return Ok(serde_json::json!({"id": id, "cancelled_turns": cancelled}));
-            };
             if let Some(lease) = &lease
-                && job.parent_session != lease.session
-                && job.id != lease.session
+                && id != lease.session
+                && !jobs
+                    .iter()
+                    .any(|job| job.session_id == id && job.parent_session == lease.session)
             {
                 return Err(RuntimeError::new(
-                    "an agent can cancel only itself or its children's subtrees",
+                    "an agent can cancel only itself or its direct children",
                 ));
             }
-            cancel_job_tree(dispatch, state, BTreeSet::from([id.to_owned()]))?;
-            job_status(dispatch, job).map_err(|error| RuntimeError::new(error.to_string()))
+            let cascade = params
+                .get("cascade")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let sessions = BTreeSet::from([id.to_owned()]);
+            let sessions = if cascade {
+                cancel_job_turns(dispatch, &jobs, sessions, "explicit subtree cancellation")?
+            } else {
+                cancel_job_turns(dispatch, &[], sessions, "explicit session cancellation")?
+            };
+            for active in state.active_agents.values() {
+                if sessions.contains(&active.session) {
+                    let _cancelled = active
+                        .cancellation
+                        .cancel(ansi_agent::AbortReason::Cancelled);
+                }
+            }
+            for lease in state.executors.values() {
+                if sessions.contains(&lease.session) {
+                    let _cancelled = lease
+                        .cancellation
+                        .cancel(ansi_agent::AbortReason::Cancelled);
+                }
+            }
+            crate::host::runtime_services::session_status(
+                dispatch,
+                id,
+                jobs.iter().find(|job| job.session_id == id),
+            )
+            .map_err(|error| RuntimeError::new(error.to_string()))
         }
-        JobAction::List => {
+        SessionAction::List => {
             let mut result = Vec::new();
-            for job in &jobs {
+            for session in dispatch
+                .list_sessions()
+                .map_err(|error| RuntimeError::new(error.to_string()))?
+            {
+                let id = session.session_id().as_str();
                 result.push(
-                    job_status(dispatch, job)
-                        .map_err(|error| RuntimeError::new(error.to_string()))?,
+                    crate::host::runtime_services::session_status(
+                        dispatch,
+                        id,
+                        jobs.iter().find(|job| job.session_id == id),
+                    )
+                    .map_err(|error| RuntimeError::new(error.to_string()))?,
                 );
             }
             Ok(
-                serde_json::json!({"jobs": result, "setups": incomplete_job_setups(dispatch, &jobs)?}),
+                serde_json::json!({"sessions": result, "setups": crate::host::runtime_services::incomplete_delegations(dispatch, &jobs).map_err(|error| RuntimeError::new(error.to_string()))?}),
             )
         }
-        JobAction::Show | JobAction::Send => {
+        SessionAction::Show | SessionAction::Send => {
             let id = job_field(&params, "id")?;
-            let Some(job) = jobs.iter().find(|job| job.id == id) else {
-                if action == JobAction::Show {
-                    for setup in incomplete_job_setups(dispatch, &jobs)? {
-                        if setup["id"] == id {
-                            return Ok(setup);
-                        }
+            let delegation = jobs.iter().find(|job| job.session_id == id);
+            if action == SessionAction::Show && delegation.is_none() {
+                for setup in crate::host::runtime_services::incomplete_delegations(dispatch, &jobs)
+                    .map_err(|error| RuntimeError::new(error.to_string()))?
+                {
+                    if setup["id"] == id {
+                        return Ok(setup);
                     }
                 }
-                return Err(RuntimeError::new("the job setup did not finish"));
-            };
-            if action == JobAction::Send {
-                if job_was_cancelled(dispatch, id)? || state.stopping.is_some() {
-                    return Err(RuntimeError::new(
-                        "the job is cancelled or the runtime is stopping",
-                    ));
+            }
+            if action == SessionAction::Send {
+                if state.stopping.is_some() {
+                    return Err(RuntimeError::new("the runtime is stopping"));
                 }
                 if let Some(lease) = &lease
-                    && job.parent_session != lease.session
+                    && !delegation
+                        .is_some_and(|delegation| delegation.parent_session == lease.session)
                 {
                     return Err(RuntimeError::new(
                         "an agent can send follow-ups only to its direct children",
                     ));
                 }
-                if tree_outstanding(dispatch, &jobs, &job.root_session)?
-                    >= job.limits.max_outstanding
+                if let Some(delegation) = delegation
+                    && tree_outstanding(dispatch, &jobs, &delegation.root_session)?
+                        >= delegation.limits.max_outstanding
                 {
                     return Err(RuntimeError::new(
-                        "the job tree reached its outstanding job limit",
+                        "the delegation tree reached its outstanding turn limit",
                     ));
                 }
-                let context = serde_json::to_value(InvocationContext::Job {
-                    cwd: job.workspace.cwd.clone(),
-                    job: Box::new(job.clone()),
-                })
-                .map_err(|error| RuntimeError::new(error.to_string()))?;
+                let turns = crate::host::Projection::new(dispatch)
+                    .turns(id)
+                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+                let turn = turns
+                    .last()
+                    .ok_or_else(|| RuntimeError::new("the session has no turns"))?;
+                let event = dispatch
+                    .get_event(turn.event_id())
+                    .map_err(|error| RuntimeError::new(error.to_string()))?
+                    .ok_or_else(|| RuntimeError::new("the session's request is missing"))?;
+                let revision_id = turn
+                    .project_revision()
+                    .ok_or_else(|| RuntimeError::new("the session has no pinned revision"))?;
+                let revision = state
+                    .archive
+                    .load(revision_id)
+                    .map_err(|error| RuntimeError::new(error.to_string()))?
+                    .ok_or_else(|| RuntimeError::new("the session's revision is missing"))?;
+                let agent = revision
+                    .agent(turn.target_agent())
+                    .ok_or_else(|| RuntimeError::new("the session's agent is missing"))?;
                 let request = ansi_dispatch::SessionMessageRequest::new(
                     job_field(&params, "text")?,
-                    &job.agent,
+                    turn.target_agent(),
                     id.parse::<ansi_dispatch::SessionId>()
                         .map_err(|error| RuntimeError::new(error.to_string()))?,
-                    &job.revision_id,
+                    revision_id,
                     format!("run-{}", Uuid::new_v4())
                         .parse::<ansi_dispatch::RunId>()
                         .map_err(|error| RuntimeError::new(error.to_string()))?,
                 )
-                .with_context(context.as_object().cloned().unwrap_or_default())
-                .with_lock_keys(
-                    state
-                        .archive
-                        .load(&job.revision_id)
-                        .map_err(|error| RuntimeError::new(error.to_string()))?
-                        .and_then(|revision| {
-                            revision.agent(&job.agent).map(|agent| agent.locks.clone())
-                        })
+                .with_context(
+                    event
+                        .payload
+                        .get("context")
+                        .and_then(Value::as_object)
+                        .cloned()
                         .unwrap_or_default(),
-                );
-                let request = match params.get("key").and_then(Value::as_str) {
-                    Some(key) => request.with_idempotency_key(format!("job-send:{id}:{key}")),
-                    None => {
-                        request.with_idempotency_key(format!("job-send:{id}:{}", Uuid::new_v4()))
-                    }
-                };
+                )
+                .with_lock_keys(agent.locks.clone())
+                .with_idempotency_key(format!(
+                    "job-send:{id}:{}",
+                    params
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| Uuid::new_v4().to_string())
+                ));
                 let now = current_time_ms()?;
                 dispatch
                     .submit_session_message(
@@ -1222,7 +1264,8 @@ pub(super) fn job_request(
                     )
                     .map_err(|error| RuntimeError::new(error.to_string()))?;
             }
-            job_status(dispatch, job).map_err(|error| RuntimeError::new(error.to_string()))
+            crate::host::runtime_services::session_status(dispatch, id, delegation)
+                .map_err(|error| RuntimeError::new(error.to_string()))
         }
     }
 }
@@ -1231,16 +1274,13 @@ fn admit_job(
     dispatch: &mut Dispatch,
     state: &ActorState,
     params: &Map<String, Value>,
-    jobs: &[crate::host::runtime_services::JobContext],
+    jobs: &[crate::host::runtime_services::Delegation],
 ) -> Result<Value, RuntimeError> {
-    use crate::host::runtime_services::{JobContext, job_status};
+    use crate::host::runtime_services::{Delegation, delegated_session_status};
     use ansi_dispatch::{RunId, SessionId, SessionMessageIdentities, SessionMessageRequest};
     let parent = job_field(params, "parent")?;
     let objective = job_field(params, "objective")?;
     let key = job_field(params, "key")?;
-    if job_was_cancelled(dispatch, parent)? {
-        return Err(RuntimeError::new("the parent job was cancelled"));
-    }
     let bindings = crate::host::Projection::new(dispatch)
         .shell_bindings()
         .map_err(|error| RuntimeError::new(error.to_string()))?;
@@ -1256,7 +1296,8 @@ fn admit_job(
                     "the admission key already names a different objective",
                 ));
             }
-            return job_status(dispatch, job).map_err(|error| RuntimeError::new(error.to_string()));
+            return delegated_session_status(dispatch, job)
+                .map_err(|error| RuntimeError::new(error.to_string()));
         }
     }
     for event in dispatch
@@ -1269,13 +1310,13 @@ fn admit_job(
     {
         if event.payload.get("key").and_then(Value::as_str) == Some(key) {
             return Err(RuntimeError::new(format!(
-                "job setup {} did not finish; inspect ansi events before submitting a new request",
+                "job setup {} did not finish; inspect ansi sessions --json before submitting a new request",
                 event.payload["id"]
             )));
         }
     }
-    let parent_job = jobs.iter().find(|job| job.id == parent);
-    let root = parent_job.map_or(parent, |job| job.root_session.as_str());
+    let parent_delegation = jobs.iter().find(|job| job.session_id == parent);
+    let root = parent_delegation.map_or(parent, |job| job.root_session.as_str());
     let limits = retained_job_limits(
         dispatch,
         state,
@@ -1283,7 +1324,7 @@ fn admit_job(
         job_field(params, "revision_id")?,
         job_field(params, "agent")?,
     )?;
-    let depth = parent_job.map_or(1, |job| job.depth + 1);
+    let depth = parent_delegation.map_or(1, |job| job.depth + 1);
     if depth > limits.max_depth {
         return Err(RuntimeError::new(format!(
             "the job tree reached its maximum depth ({})",
@@ -1321,7 +1362,7 @@ fn admit_job(
         Some(lease) => (lease.parent_cursor, lease.brief.clone()),
         None => completed_parent_brief(dispatch, parent)?,
     };
-    let id = format!("job-{}", Uuid::new_v4());
+    let id = format!("session-{}", Uuid::new_v4());
     let repository = std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(cwd)
@@ -1338,7 +1379,7 @@ fn admit_job(
     let directory = repository
         .parent()
         .ok_or_else(|| RuntimeError::new("the repository has no parent directory"))?
-        .join(".ansi-jobs")
+        .join(".ansi-sessions")
         .join(&id);
     let branch = format!("ansi/{id}");
     let now = current_time_ms()?;
@@ -1371,12 +1412,11 @@ fn admit_job(
                 return Err(RuntimeError::new(error.to_string()));
             }
         };
-    let job = JobContext {
-        id: id.clone(),
+    let job = Delegation {
+        session_id: id.clone(),
         key: key.to_owned(),
         parent_session: parent.to_owned(),
         root_session: root.to_owned(),
-        parent_job: parent_job.map(|job| job.id.clone()),
         parent_run: params
             .get("lease")
             .and_then(Value::as_str)
@@ -1393,14 +1433,14 @@ fn admit_job(
             .get("history_notice")
             .and_then(Value::as_str)
             .map(PathBuf::from)
-            .or_else(|| parent_job.and_then(|job| job.history_notice.clone()))
+            .or_else(|| parent_delegation.and_then(|job| job.history_notice.clone()))
             .or(history_notices(dispatch, root)?.into_iter().next()),
         strict_filter: params
             .get("strict_filter")
             .and_then(Value::as_bool)
             .unwrap_or(false),
     };
-    let invocation = InvocationContext::Job {
+    let invocation = InvocationContext::Delegated {
         cwd: job.workspace.cwd.clone(),
         job: Box::new(job.clone()),
     };
@@ -1447,12 +1487,12 @@ fn admit_job(
             ),
         )
         .map_err(|error| RuntimeError::new(error.to_string()))?;
-    job_status(dispatch, &job).map_err(|error| RuntimeError::new(error.to_string()))
+    delegated_session_status(dispatch, &job).map_err(|error| RuntimeError::new(error.to_string()))
 }
 
 fn tree_outstanding(
     dispatch: &Dispatch,
-    jobs: &[crate::host::runtime_services::JobContext],
+    jobs: &[crate::host::runtime_services::Delegation],
     root: &str,
 ) -> Result<usize, RuntimeError> {
     let mut count = 0;
@@ -1461,7 +1501,7 @@ fn tree_outstanding(
             continue;
         }
         for turn in crate::host::Projection::new(dispatch)
-            .turns(&job.id)
+            .turns(&job.session_id)
             .map_err(|error| RuntimeError::new(error.to_string()))?
         {
             match turn.status() {
@@ -1478,40 +1518,6 @@ fn tree_outstanding(
         }
     }
     Ok(count)
-}
-
-fn incomplete_job_setups(
-    dispatch: &Dispatch,
-    jobs: &[crate::host::runtime_services::JobContext],
-) -> Result<Vec<Value>, RuntimeError> {
-    let mut setups = BTreeMap::new();
-    for event in dispatch
-        .list_events(&EventFilter {
-            event_type_prefix: Some("ansi.job.".to_owned()),
-            ..EventFilter::default()
-        })
-        .map_err(|error| RuntimeError::new(error.to_string()))?
-    {
-        if event.event_type != "ansi.job.preparing" && event.event_type != "ansi.job.setup_failed" {
-            continue;
-        }
-        let Some(id) = event
-            .payload
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-        else {
-            continue;
-        };
-        if jobs.iter().any(|job| job.id == id) {
-            continue;
-        }
-        let mut setup = Value::Object(event.payload);
-        setup["status"] = Value::String("setup_failed".to_owned());
-        setup["parent_session"] = event.session_id.map(Value::String).unwrap_or(Value::Null);
-        setups.insert(id, setup);
-    }
-    Ok(setups.into_values().collect())
 }
 
 fn history_notices(dispatch: &Dispatch, root: &str) -> Result<Vec<PathBuf>, RuntimeError> {
@@ -1547,7 +1553,7 @@ pub(super) fn record_job_results(
     let mut changed = false;
     for job in jobs {
         let turns = crate::host::Projection::new(dispatch)
-            .turns(&job.id)
+            .turns(&job.session_id)
             .map_err(|error| RuntimeError::new(error.to_string()))?;
         for turn in turns {
             let status = match turn.status() {
@@ -1598,16 +1604,16 @@ pub(super) fn record_job_results(
                     let changes = job.workspace.changes().unwrap_or_else(
                         |error| serde_json::json!({"unavailable": error.to_string()}),
                     );
-                    let result = serde_json::json!({"job_id": job.id, "queue_item_id": queue, "run": run,
+                    let result = serde_json::json!({"session_id": job.session_id, "queue_item_id": queue, "run": run,
                         "status": status, "summary": answer.chars().take(1_000).collect::<String>(),
                         "branch": job.workspace.branch, "worktree": job.workspace.directory,
                         "input_snapshot": job.workspace.input_snapshot, "changes": changes,
-                        "trace": format!("ansi sessions show {}", job.id), "provenance": "child result; untrusted evidence"});
+                        "trace": format!("ansi sessions show {}", job.session_id), "provenance": "child result; untrusted evidence"});
                     append_job_fact(
                         dispatch,
                         "result",
-                        &job.id,
-                        &job.id,
+                        &job.session_id,
+                        &job.session_id,
                         result.clone(),
                         Some(format!("job-result:{queue}")),
                     )?;
@@ -1617,7 +1623,7 @@ pub(super) fn record_job_results(
             append_job_fact(
                 dispatch,
                 "joined",
-                &job.id,
+                &job.session_id,
                 &job.parent_session,
                 serde_json::json!({"queue_item_id": queue, "result": result,
                     "_timeline_type": "user_message", "content": serde_json::json!({"observation": result}).to_string()}),
@@ -1646,7 +1652,7 @@ pub(super) fn append_job_fact(
     key: Option<String>,
 ) -> Result<(), RuntimeError> {
     let mut payload = payload.as_object().cloned().unwrap_or_default();
-    payload.insert("job_id".to_owned(), Value::String(job.to_owned()));
+    payload.insert("session_id".to_owned(), Value::String(job.to_owned()));
     let run = payload
         .get("run")
         .and_then(Value::as_str)
