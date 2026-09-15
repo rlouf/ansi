@@ -3,7 +3,7 @@
 On an Apple Silicon Mac or Linux host with KVM, run from any project directory:
 
 ```sh
-ansi --vm 'Read /help, then inspect this project'
+ansi 'Read /help, then inspect this project'
 ```
 
 No environment variables or workspace rearrangement are needed. ANSI installs
@@ -63,8 +63,7 @@ For advanced use, `ANSI_SHELL_CONTROLLER`, `MINIMAL_VM_EXECUTOR`, and
 `MINIMAL_VM_IMAGE` override discovery. `ANSI_SHELL_WORKSPACE_ROOT` restricts the
 shared host tree instead of using `/`. These variables also allow an explicitly
 configured `ansi serve` process to use the backend. Backend selection is
-host-wide and read at startup; external zsh execution keeps its human bridge.
-The zsh function forwards `--vm` directly to ANSI without staging host commands.
+host-wide and read at startup.
 
 ## Validation
 

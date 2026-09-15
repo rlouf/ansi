@@ -43,11 +43,8 @@ pub(super) fn run(args: AttachArgs, shared: SharedArgs) -> Result<u8, CliError> 
         return Err(io::Error::other("ansi attach --shell requires a terminal").into());
     }
     let database = super::session::attachment_database(shared.session_store, &args.session)?;
-    let runtime_socket = match args.attach {
-        Some(socket) => socket,
-        None => super::session::served_socket(&database)?
-            .ok_or_else(|| io::Error::other("no runtime serves this session"))?,
-    };
+    let runtime_socket = super::session::served_socket(&database)?
+        .ok_or_else(|| io::Error::other("no runtime serves this session"))?;
     let host = crate::host::InteractiveHost::connect_session(&runtime_socket, &args.session)
         .map_err(super::session_backend_error)?;
     let session = host.session_name().to_owned();

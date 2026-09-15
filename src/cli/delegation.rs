@@ -33,8 +33,7 @@ use crate::ui::terminal::{TerminalQuestion, background_process, runs_as_filter};
 /// foreground turn: the process is backgrounded, runs under an executor
 /// lease, or sits inside a session it did not bind itself.
 pub(super) fn delegates(args: &CliSessionArgs) -> bool {
-    !args.vm
-        && args.prompt.is_some()
+    args.prompt.is_some()
         && (background_process()
             || env::var_os(LEASE_VARIABLE).is_some()
             || (args.shell_session.is_none()
@@ -133,7 +132,6 @@ fn reject_delegation_options(args: &CliSessionArgs, delegator: Delegator) -> Res
         }
     }
     if args.persistence.ephemeral
-        || args.persistence.local
         || args.persistence.resume.is_some()
         || args.persistence.continue_session
         || args.persistence.name.is_some()

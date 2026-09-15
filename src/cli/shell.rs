@@ -142,9 +142,7 @@ fn rotate_session(arguments: &[&str]) -> Result<u8, CliError> {
             || cli.session.agent.is_some()
             || cli.session.model.is_some()
             || cli.session.instructions.is_some()
-            || cli.session.jsonl
-            || cli.session.persistence.local
-            || cli.session.persistence.attach.is_some())
+            || cli.session.jsonl)
     {
         return Err(usage_error("turn options with --new require a prompt"));
     }

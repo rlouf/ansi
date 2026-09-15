@@ -9,11 +9,7 @@ use std::process::Command;
 
 use super::CliError;
 
-pub(super) fn launch(
-    arguments: &[OsString],
-    _local: bool,
-    default_store: bool,
-) -> Result<u8, CliError> {
+pub(super) fn launch(arguments: &[OsString]) -> Result<u8, CliError> {
     if !cfg!(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(
@@ -21,9 +17,10 @@ pub(super) fn launch(
             any(target_arch = "x86_64", target_arch = "aarch64")
         )
     )) {
-        return Err(
-            io::Error::other("--vm requires Apple Silicon macOS or x86_64/aarch64 Linux").into(),
-        );
+        return Err(io::Error::other(
+            "VM execution requires Apple Silicon macOS or x86_64/aarch64 Linux",
+        )
+        .into());
     }
     let executable = std::env::current_exe()?;
     let directory = executable
@@ -83,46 +80,9 @@ pub(super) fn launch(
         .env("ANSI_SHELL_CONTROLLER", controller)
         .env("MINIMAL_VM_EXECUTOR", executor)
         .env("MINIMAL_VM_IMAGE", image);
-    if default_store {
-        command
-            .arg("--session-store")
-            .arg(home.join(".ansi/vm.sqlite"));
-    }
-    command.args(forwarded_arguments(arguments));
+    command.args(&arguments[1..]);
     fs2::FileExt::unlock(&lock)?;
     drop(lock);
     drop(output);
     Err(command.exec().into())
-}
-
-fn forwarded_arguments(arguments: &[OsString]) -> Vec<OsString> {
-    let mut forwarded = Vec::new();
-    let mut literal = false;
-    for argument in &arguments[1..] {
-        if argument == "--" {
-            literal = true;
-        }
-        if literal || argument != "--vm" {
-            forwarded.push(argument.clone());
-        }
-    }
-    forwarded
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn forwarding_preserves_literal_prompts_and_paths() {
-        let arguments = ["ansi", "--vm", "-C", "/tmp/My project", "--", "--vm"];
-        let mut input = Vec::new();
-        for argument in arguments {
-            input.push(OsString::from(argument));
-        }
-        assert_eq!(
-            forwarded_arguments(&input),
-            ["-C", "/tmp/My project", "--", "--vm"]
-        );
-    }
 }

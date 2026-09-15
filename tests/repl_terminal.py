@@ -72,7 +72,7 @@ def main():
             os.environ.pop("ANSI_SESSION", None)
             command = [binary, "--ephemeral"]
             if args.vm:
-                command = [binary, "--session-store", str(root / "vm.sqlite"), "--vm"]
+                command = [binary, "--session-store", str(root / "vm.sqlite")]
             os.execv(binary, command)
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
         transcript = bytearray()

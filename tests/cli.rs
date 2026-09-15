@@ -184,6 +184,46 @@ ansi() { command "$_ANSI_EXE" --shell-session "$_ANSI_SESSION" --shell-workspace
         }
     }
 
+    fn native_command(&self) -> Command {
+        if !self
+            .command()
+            .arg("status")
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            let mut runtime = self
+                .command()
+                .arg("__shell-host")
+                .arg(self.root.path())
+                .arg(self.home.path().join(".ansi/ansi.sqlite"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            for _attempt in 0..100 {
+                if self
+                    .command()
+                    .arg("status")
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+                {
+                    thread::spawn(move || runtime.wait().unwrap());
+                    return self.command();
+                }
+                assert!(runtime.try_wait().unwrap().is_none(), "test runtime exited");
+                thread::sleep(Duration::from_millis(50));
+            }
+            runtime.kill().unwrap();
+            runtime.wait().unwrap();
+            panic!("test runtime did not become ready");
+        }
+        self.command()
+    }
+
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ansi"));
         command
@@ -631,7 +671,6 @@ fn inherited_lineage_and_recursive_calls_fail_before_model_work() {
     for marker in ["ANSI_SESSION", "ANSI_AGENT_EXECUTION"] {
         let output = workspace
             .command()
-            .arg("--local")
             .env(marker, "1")
             .arg("perform a task")
             .output()
@@ -836,16 +875,14 @@ fn sessions_persist_in_home_and_continue_resumes_the_latest() {
     ]);
     let workspace = Workspace::new(&server);
     let first = workspace
-        .command()
-        .arg("--local")
+        .native_command()
         .arg("remember the word pelican")
         .output()
         .unwrap();
     assert!(first.status.success(), "stderr: {}", stderr_of(&first));
     assert!(workspace.home.path().join(".ansi/ansi.sqlite").exists());
     let second = workspace
-        .command()
-        .arg("--local")
+        .native_command()
         .args(["--continue", "what was the word?"])
         .output()
         .unwrap();
@@ -872,8 +909,7 @@ fn sessions_can_be_named_resumed_and_renamed_by_name() {
     ]);
     let workspace = Workspace::new(&server);
     let first = workspace
-        .command()
-        .arg("--local")
+        .native_command()
         .args(["--name", "auth fix", "remember the word pelican"])
         .output()
         .unwrap();
@@ -899,8 +935,7 @@ fn sessions_can_be_named_resumed_and_renamed_by_name() {
     );
 
     let second = workspace
-        .command()
-        .arg("--local")
+        .native_command()
         .args(["--resume", "auth fix", "what was the word?"])
         .output()
         .unwrap();
@@ -949,8 +984,7 @@ fn sessions_can_be_named_resumed_and_renamed_by_name() {
 fn continue_reports_when_the_workspace_has_no_sessions() {
     let workspace = Workspace::without_model();
     let output = workspace
-        .command()
-        .arg("--local")
+        .native_command()
         .args(["--continue", "hello"])
         .output()
         .unwrap();
@@ -967,8 +1001,7 @@ fn continue_reports_when_the_workspace_has_no_sessions() {
 fn resume_flag_rejects_an_unknown_session() {
     let workspace = Workspace::without_model();
     let output = workspace
-        .command()
-        .arg("--local")
+        .native_command()
         .args(["--resume", "session-missing", "hello"])
         .output()
         .unwrap();
@@ -1136,8 +1169,7 @@ fn sessions_agents_events_and_queue_read_the_shared_database() {
     )
     .unwrap();
     let run = workspace
-        .command()
-        .arg("--local")
+        .native_command()
         .arg("list the files")
         .output()
         .unwrap();
@@ -1355,19 +1387,6 @@ fn a_repl_beside_a_server_attaches_to_it() {
         }
         thread::sleep(Duration::from_millis(100));
     }
-
-    let local = workspace
-        .command()
-        .args(["--local", "hello"])
-        .output()
-        .unwrap();
-    assert_eq!(
-        local.status.code(),
-        Some(2),
-        "stderr: {}",
-        stderr_of(&local)
-    );
-    assert!(stderr_of(&local).contains("a runtime is serving"));
 
     let attached = workspace
         .command()
@@ -2467,7 +2486,6 @@ fn model_children_cannot_silently_override_their_pinned_agent() {
     ] {
         let output = workspace
             .command()
-            .arg("--local")
             .arg("child objective")
             .args(arguments)
             .env("ANSI_AGENT_EXECUTION", "1")
@@ -3165,14 +3183,14 @@ for line in sys.stdin:
     fs::write(&image, "fixture").unwrap();
     let output = workspace
         .command()
-        .env("ANSI_SESSION", "shell-existing-zsh-session")
+        .env_remove("ANSI_SESSION")
         .env("ANSI_SHELL_CONTROLLER", &controller)
         .env("MINIMAL_VM_EXECUTOR", &controller)
         .env("MINIMAL_VM_IMAGE", &image)
         .env_remove("ANSI_SHELL_WORKSPACE_ROOT")
         .arg("-C")
         .arg(&project)
-        .args(["--vm", "--ephemeral", "Run the two commands."])
+        .args(["--ephemeral", "Run the two commands."])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr_of(&output));
@@ -3258,60 +3276,20 @@ fn unknown_frontmatter_keys_are_rejected_when_the_workspace_loads() {
 }
 
 #[test]
-fn attach_names_the_server_socket_explicitly() {
-    let server_model = FakeServer::new(vec![
-        assistant_stream("Verified."),
-        assistant_stream("Attached by socket."),
-    ]);
-    let workspace = Workspace::new(&server_model);
-    let mut server = workspace
-        .command()
-        .arg("serve")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    for _attempt in 0..100 {
-        if workspace
-            .command()
-            .arg("status")
-            .output()
-            .unwrap()
-            .status
-            .success()
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
+fn removed_runtime_flags_are_rejected() {
+    let workspace = Workspace::without_model();
+    for flag in ["--vm", "--local", "--attach"] {
+        let output = workspace.command().args([flag, "hello"]).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{}", stderr_of(&output));
+        assert!(stderr_of(&output).contains("unexpected argument"));
     }
-    let status = workspace
+    let output = workspace
         .command()
-        .args(["status", "--json"])
+        .args(["attach", "session", "--attach", "/tmp/ansi.sock"])
         .output()
         .unwrap();
-    assert!(status.status.success(), "{}", stderr_of(&status));
-    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
-    let socket = status["socket"].as_str().unwrap().to_owned();
-
-    let attached = workspace
-        .command()
-        .args(["--attach", &socket, "hello over the named socket"])
-        .output()
-        .unwrap();
-    assert!(attached.status.success(), "{}", stderr_of(&attached));
-    assert_eq!(stdout_of(&attached), "Attached by socket.\n");
-
-    let missing = workspace
-        .command()
-        .args(["--attach", "/nonexistent/ansi.sock", "hello"])
-        .output()
-        .unwrap();
-    assert!(!missing.status.success(), "{}", stdout_of(&missing));
-
-    let stop = workspace.command().arg("stop").output().unwrap();
-    assert!(stop.status.success(), "stderr: {}", stderr_of(&stop));
-    assert!(server.wait().unwrap().success());
-    server_model.finish(2);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr_of(&output));
+    assert!(!workspace.home.path().join(".ansi/ansi.sqlite").exists());
 }
 
 #[test]
@@ -3567,11 +3545,7 @@ fn ordinary_sessions_accept_send_wait_and_default_listing() {
         shell_answer_stream("SECOND"),
     ]);
     let workspace = Workspace::new(&server);
-    let first = workspace
-        .command()
-        .args(["--local", "hello"])
-        .output()
-        .unwrap();
+    let first = workspace.native_command().arg("hello").output().unwrap();
     assert!(first.status.success(), "{}", stderr_of(&first));
     let listed = workspace
         .command()

@@ -145,13 +145,6 @@ pub(super) struct AttachArgs {
     pub(super) session: String,
     #[arg(long, help = "Attach to the session's VM shell")]
     pub(super) shell: bool,
-    #[arg(
-        long,
-        conflicts_with = "shell",
-        value_name = "SOCKET",
-        help = "Connect through this runtime socket"
-    )]
-    pub(super) attach: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -216,9 +209,6 @@ pub(super) struct CompletionArgs {
 /// Everything the root command accepts when it runs a session.
 #[derive(Debug, Args)]
 pub(super) struct CliSessionArgs {
-    #[arg(long, conflicts_with_all = ["attach", "shell_session", "new_session"], help_heading = "Runtime",
-        help = "Run Bash in a shared Linux VM (Apple Silicon macOS or Linux with KVM); prepare it automatically on first use")]
-    pub(super) vm: bool,
     #[arg(
         value_name = "PROMPT",
         help = "Prompt to run; omit for interactive mode",
@@ -310,18 +300,4 @@ pub(super) struct PersistenceArgs {
         help = "Keep this run's sessions in a temporary database that is discarded on exit"
     )]
     pub(super) ephemeral: bool,
-    #[arg(
-        long,
-        conflicts_with = "attach",
-        help_heading = "Runtime",
-        help = "Run a native development runtime in this process; no automatic VM setup"
-    )]
-    pub(super) local: bool,
-    #[arg(
-        long,
-        value_name = "SOCKET",
-        help_heading = "Runtime",
-        help = "Attach to the server listening on this socket instead of the default"
-    )]
-    pub(super) attach: Option<PathBuf>,
 }

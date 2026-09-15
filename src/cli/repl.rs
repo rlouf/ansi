@@ -103,18 +103,10 @@ pub(super) fn attach(
 ) -> Result<u8, CliError> {
     use super::session::{CancellationSignal, Signals};
     use std::sync::{Arc, atomic::AtomicUsize};
-    let socket = match args.attach {
-        Some(socket) => socket,
-        None => {
-            let database =
-                super::session::attachment_database(shared.session_store, &args.session)?;
-            super::session::served_socket(&database)?.ok_or_else(|| {
-                std::io::Error::other(
-                    "no runtime serves this session; start its runtime before attaching",
-                )
-            })?
-        }
-    };
+    let database = super::session::attachment_database(shared.session_store, &args.session)?;
+    let socket = super::session::served_socket(&database)?.ok_or_else(|| {
+        std::io::Error::other("no runtime serves this session; start its runtime before attaching")
+    })?;
     let mut host = crate::host::InteractiveHost::connect_session(&socket, &args.session)
         .map_err(super::session_backend_error)?;
     let received = Arc::new(AtomicUsize::new(0));

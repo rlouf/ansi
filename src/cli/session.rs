@@ -39,10 +39,10 @@ impl PersistenceArgs {
     }
 
     fn runtime(&self) -> RuntimeChoice {
-        match (self.local || self.ephemeral, &self.attach) {
-            (true, _attach) => RuntimeChoice::Local,
-            (false, Some(socket)) => RuntimeChoice::Attach(socket.clone()),
-            (false, None) => RuntimeChoice::Automatic,
+        if self.ephemeral {
+            RuntimeChoice::Ephemeral
+        } else {
+            RuntimeChoice::Automatic
         }
     }
 }
@@ -81,10 +81,8 @@ pub(super) enum Caller {
 pub(super) enum RuntimeChoice {
     /// Attach to a server when one serves the database, else run locally.
     Automatic,
-    /// Run locally; a served database is an error.
-    Local,
-    /// Attach to this socket.
-    Attach(PathBuf),
+    /// Run in this process with a temporary database.
+    Ephemeral,
 }
 
 pub(super) fn spawn(
@@ -206,7 +204,6 @@ pub(super) fn resolve_launch(
         ));
     }
     let CliSessionArgs {
-        vm,
         prompt,
         max_steps,
         agent,
@@ -224,16 +221,12 @@ pub(super) fn resolve_launch(
     if let Some(workspace) = &shared.workspace {
         require_workspace_directory(workspace)?;
     }
-    let invocation = if vm {
-        None
-    } else {
-        shell_invocation(
-            shell_session.as_deref(),
-            shell_workspace.as_deref(),
-            prompt.as_deref(),
-            &persistence,
-        )?
-    };
+    let invocation = shell_invocation(
+        shell_session.as_deref(),
+        shell_workspace.as_deref(),
+        prompt.as_deref(),
+        &persistence,
+    )?;
     let PromptInput {
         prompt,
         evidence: input,
@@ -428,8 +421,7 @@ pub(super) fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, TurnH
     Ok((host.keep(ephemeral), header))
 }
 
-/// The socket to attach to, if any: the named one, none for a local run,
-/// or whatever serves the database, started on demand for a shell turn.
+/// Finds or starts the runtime socket; ephemeral runs own their runtime.
 fn runtime_socket(
     runtime: RuntimeChoice,
     _invocation: Option<&InvocationContext>,
@@ -437,11 +429,7 @@ fn runtime_socket(
     database: &Path,
 ) -> Result<Option<PathBuf>, CliError> {
     match runtime {
-        RuntimeChoice::Attach(socket) => Ok(Some(socket)),
-        RuntimeChoice::Local => {
-            refuse_served_database(database)?;
-            Ok(None)
-        }
+        RuntimeChoice::Ephemeral => Ok(None),
         RuntimeChoice::Automatic => {
             if let Some(socket) = served_socket(database)? {
                 return Ok(Some(socket));
@@ -639,25 +627,6 @@ pub(super) fn require_workspace_directory(workspace: &std::path::Path) -> Result
         "--workspace {} {reason}",
         workspace.display()
     )))
-}
-
-/// Prevents a local runtime from competing with a server for the same queue.
-fn refuse_served_database(database: &std::path::Path) -> Result<(), CliError> {
-    let state_dir = database
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let paths = crate::host::runtime_services::RuntimePaths::new(state_dir);
-    if paths.dispatch() != database {
-        return Ok(());
-    }
-    let held = super::serve::lease_is_held(&paths).map_err(io_error)?;
-    if held {
-        return Err(usage_error(format!(
-            "a runtime is serving {}; drop --local to attach to it, stop it with `ansi stop`, or pass --session-store PATH to use another database",
-            database.display()
-        )));
-    }
-    Ok(())
 }
 
 /// Resolves an existing session without choosing or changing its environment.

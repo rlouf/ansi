@@ -118,9 +118,8 @@ through the Responses endpoint. Provider credentials stay in the broker.
 
 On first use, ANSI prepares the VM before reading stdin, so piped evidence
 survives setup. The bundled VM supports Apple Silicon macOS and Linux with KVM. Other
-platforms can use a remote runtime, or the explicit native development options
-`--local` and `--ephemeral`. Those options do not automatically prepare a VM.
-A configured VM backend is still used with either option.
+platforms can use `--ephemeral` for a temporary development run. This option
+does not automatically prepare a VM; a configured VM backend is still used.
 
 The installer configures PATH and Zsh completions using `ansi completions zsh`.
 Restart shells that loaded an older integration after upgrading.
@@ -362,9 +361,7 @@ workspace's schedules without interrupting existing session work.
 
 While a server is running, plain `ansi` attaches to it: turns are submitted to
 the server over its Unix socket and followed through its event notifications,
-while history and inspection read the shared database directly. `--local`
-insists on running the runtime in this process, which is refused
-while a server holds the database; `--attach SOCKET` names a server explicitly.
+while history and inspection read the shared database directly.
 
 ## How it works
 
@@ -373,9 +370,8 @@ attempts, and claims (`crates/dispatch`), a provider-neutral agent runner
 (`crates/agent`), agent manifests (`crates/manifest`), and an ipc-v0 transport
 (`crates/ipc`), all over content-addressed substrate identities
 (`crates/substrate`). ansi adds the interactive host, which talks to that runtime over its
-ipc-v0 socket whether the runtime is a detached server, a remote one reached
-through SSH, or one the client started inside its own process for a `--local`
-or `--ephemeral` run. Only the runtime process opens the store. The shell
+ipc-v0 socket whether the runtime is a detached server or one the client
+started inside its own process for an `--ephemeral` run. Only the runtime process opens the store. The shell
 boundary (`crates/executor`) is where the one action, a bash command, runs
 with bounded capture, so a sandbox is a wrapper command rather than a change
 to the agent.
@@ -416,8 +412,7 @@ one turn; plain `ansi` opens the REPL. Bash state lasts until the runtime exits.
 See [the backend notes](src/host/shell_backend/README.md) for scope and overrides.
 
 Persistent REPLs are clients of a background runtime. Closing a frontend leaves
-its session and VM Bash alive. Explicit `--local` and `--ephemeral` runs keep their
-process lifetime. Stop the VM runtime with:
+its session and VM Bash alive. `--ephemeral` runs last for the client process lifetime. Stop the VM runtime with:
 
 ```bash
 ansi stop
@@ -431,18 +426,9 @@ ansi attach --shell SESSION_ID
 ```
 
 An attached REPL reads nothing from disk: the session's turns, history, pinned
-project, and skills all arrive through the runtime's socket. `--attach SOCKET`
-names that socket directly, which is enough to drive a runtime on another
-machine through an SSH-forwarded Unix socket:
-
-```bash
-ssh -N -L /tmp/ansi.sock:/home/me/.ansi/runtime/ansi.sock build-box &
-ansi attach SESSION_ID --attach /tmp/ansi.sock
-```
-
-The remote socket path is the `Socket:` line of `ansi status` on that machine.
-Turns still run where the runtime runs. VM shell attachment currently requires
-access to the runtime host's local terminal socket.
+project, and skills all arrive through the runtime's socket, discovered from the
+session database. VM shell attachment requires access to the runtime host's
+local terminal socket.
 
 Both commands accept an unambiguous session ID prefix. They locate sessions in
 the default host and VM journals; use `--session-store PATH` before the command

@@ -120,7 +120,7 @@ with tempfile.TemporaryDirectory(prefix="ansi-shared-") as directory:
         clients.append(client)
         return client
     try:
-        owner = terminal("--vm")
+        owner = terminal()
         owner.send("first\r")
         owner.wait("DONE:first", 90)
         elsewhere = root / "elsewhere"

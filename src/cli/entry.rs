@@ -52,19 +52,6 @@ pub fn run_coding_cli() -> ExitCode {
     }
     let matches = Cli::command().get_matches_from(&arguments);
     let cli = Cli::from_arg_matches(&matches).expect("clap matches must decode into the CLI");
-    if cli.session.vm && cli.command.is_none() && env::var_os("ANSI_SHELL_CONTROLLER").is_none() {
-        if let Err(error) = protect_root_command_typos(&cli, literal_prompt) {
-            return report_result(Err(error));
-        }
-        if let Err(error) = cli.shared.workspace() {
-            return report_result(Err(error));
-        }
-        return report_result(super::vm::launch(
-            &arguments,
-            cli.session.persistence.local,
-            !cli.session.persistence.ephemeral && cli.shared.session_store.is_none(),
-        ));
-    }
     if let Err(error) = protect_root_command_typos(&cli, literal_prompt) {
         return report_result(Err(error));
     }
@@ -72,9 +59,8 @@ pub fn run_coding_cli() -> ExitCode {
         None => {
             cli.session.shell_session.is_none()
                 && !delegates(&cli.session)
-                && !cli.session.persistence.local
+                && env::var_os("ANSI_AGENT_EXECUTION").is_none()
                 && !cli.session.persistence.ephemeral
-                && cli.session.persistence.attach.is_none()
         }
         Some(Command::Spawn(_args)) => true,
         Some(
@@ -99,7 +85,7 @@ pub fn run_coding_cli() -> ExitCode {
         let setup = cli.shared.workspace().and_then(|_workspace| {
             let database = cli.shared.database()?;
             if super::session::served_socket(&database)?.is_none() {
-                super::vm::launch(&arguments, false, false)?;
+                super::vm::launch(&arguments)?;
             }
             Ok(())
         });
@@ -273,8 +259,7 @@ fn reject_shared_options(shared: &SharedArgs, command: &str) -> Result<(), CliEr
 
 pub(super) fn reject_run_options(args: &CliSessionArgs) -> Result<(), CliError> {
     let persistence = &args.persistence;
-    if args.vm
-        || args.prompt.is_some()
+    if args.prompt.is_some()
         || persistence.new_session
         || persistence.resume.is_some()
         || persistence.continue_session
