@@ -60,6 +60,24 @@ impl std::fmt::Display for OAuthError {
 
 impl std::error::Error for OAuthError {}
 
+/// Lets `?` carry a lower-level failure into [`OAuthError`] as its message.
+macro_rules! oautherror_from {
+    ($($error:ty),* $(,)?) => {$(
+        impl From<$error> for OAuthError {
+            fn from(error: $error) -> Self {
+                Self::new(error.to_string())
+            }
+        }
+    )*};
+}
+
+oautherror_from!(
+    rmcp::transport::auth::AuthError,
+    reqwest::Error,
+    std::io::Error,
+    tokio::task::JoinError
+);
+
 /// The OAuth client a provider knows ansi as.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Registration {
@@ -167,9 +185,7 @@ fn registration_path() -> Option<PathBuf> {
 /// Returns [`OAuthError`] when the server publishes none or it cannot be
 /// fetched.
 pub async fn discover(server_url: &str) -> Result<DiscoveryMetadata, OAuthError> {
-    let manager = AuthorizationManager::new(server_url)
-        .await
-        .map_err(|error| OAuthError::new(error.to_string()))?;
+    let manager = AuthorizationManager::new(server_url).await?;
     let (metadata, _manager) = resolve(manager).await?;
     Ok(metadata)
 }
@@ -244,9 +260,7 @@ pub async fn authorize_fixed(
             "this provider registers no clients dynamically; a registration is required",
         ));
     };
-    let mut manager = AuthorizationManager::new(server_url)
-        .await
-        .map_err(|error| OAuthError::new(error.to_string()))?;
+    let mut manager = AuthorizationManager::new(server_url).await?;
     manager.set_metadata(metadata);
     run_flow(
         manager,
@@ -273,9 +287,7 @@ pub async fn authorize_discovered(
     open_browser: &dyn Fn(&str) -> bool,
     prompt: &mut dyn Write,
 ) -> Result<Authorized, OAuthError> {
-    let manager = AuthorizationManager::new(server_url)
-        .await
-        .map_err(|error| OAuthError::new(error.to_string()))?;
+    let manager = AuthorizationManager::new(server_url).await?;
     let (metadata, manager) = resolve(manager).await?;
     run_flow(
         manager,
@@ -300,10 +312,7 @@ async fn run_flow(
 ) -> Result<Authorized, OAuthError> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|error| OAuthError::new(format!("cannot listen for the redirect: {error}")))?;
-    let port = listener
-        .local_addr()
-        .map_err(|error| OAuthError::new(error.to_string()))?
-        .port();
+    let port = listener.local_addr()?.port();
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
     let mut scope_refs = Vec::with_capacity(scopes.len());
     for scope in scopes {
@@ -320,9 +329,7 @@ async fn run_flow(
             if let Some(secret) = &registration.client_secret {
                 config = config.with_client_secret(secret);
             }
-            manager
-                .configure_client(config)
-                .map_err(|error| OAuthError::new(error.to_string()))?;
+            manager.configure_client(config)?;
             registration.clone()
         }
         None => {
@@ -342,10 +349,7 @@ async fn run_flow(
         }
     };
 
-    let mut url = manager
-        .get_authorization_url(&scope_refs)
-        .await
-        .map_err(|error| OAuthError::new(error.to_string()))?;
+    let mut url = manager.get_authorization_url(&scope_refs).await?;
     match offline {
         Offline::Requested => url.push_str("&access_type=offline&prompt=consent"),
         Offline::NotRequested => {}
@@ -360,9 +364,8 @@ async fn run_flow(
     }
     let _flushed = prompt.flush();
     let expected_state = state.clone();
-    let code = tokio::task::spawn_blocking(move || wait_for_code(&listener, &expected_state))
-        .await
-        .map_err(|error| OAuthError::new(error.to_string()))??;
+    let code =
+        tokio::task::spawn_blocking(move || wait_for_code(&listener, &expected_state)).await??;
     manager
         .exchange_code_for_token(&code, &state)
         .await
@@ -391,10 +394,7 @@ pub async fn google_identity(access_token: &str) -> Result<String, OAuthError> {
 ///
 /// Returns [`OAuthError`] when the call fails or the answer lacks the field.
 pub async fn identity_at(url: &str, field: &str, access_token: &str) -> Result<String, OAuthError> {
-    let client = reqwest::Client::builder()
-        .timeout(HTTP_TIMEOUT)
-        .build()
-        .map_err(|error| OAuthError::new(error.to_string()))?;
+    let client = reqwest::Client::builder().timeout(HTTP_TIMEOUT).build()?;
     let response = client
         .get(url)
         .bearer_auth(access_token)
@@ -403,10 +403,7 @@ pub async fn identity_at(url: &str, field: &str, access_token: &str) -> Result<S
         .await
         .map_err(|error| OAuthError::new(format!("the identity request failed: {error}")))?;
     let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|error| OAuthError::new(error.to_string()))?;
+    let text = response.text().await?;
     if !status.is_success() {
         return Err(OAuthError::new(format!(
             "the identity request returned {}: {}",
@@ -496,11 +493,7 @@ pub(crate) fn wait_for_code(listener: &TcpListener, state: &str) -> Result<Strin
 }
 
 fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>, OAuthError> {
-    let mut reader = BufReader::new(
-        stream
-            .try_clone()
-            .map_err(|error| OAuthError::new(error.to_string()))?,
-    );
+    let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     let _read = reader.read_line(&mut request_line);
     let mut parts = request_line.split_whitespace();

@@ -105,6 +105,19 @@ impl fmt::Display for ProjectError {
 
 impl std::error::Error for ProjectError {}
 
+/// Lets `?` carry a lower-level failure into [`ProjectError`] as its message.
+macro_rules! projecterror_from {
+    ($($error:ty),* $(,)?) => {$(
+        impl From<$error> for ProjectError {
+            fn from(error: $error) -> Self {
+                Self::new(error.to_string())
+            }
+        }
+    )*};
+}
+
+projecterror_from!(std::io::Error, std::path::StripPrefixError);
+
 /// Retains a delegated job's input baseline independently of the parent's index.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct JobWorkspace {
@@ -171,13 +184,12 @@ impl JobWorkspace {
     /// Returns [`ProjectError`] for non-repositories, unborn or unfinished Git
     /// operations, sparse checkouts, submodules, existing destinations, or Git failures.
     pub fn snapshot(cwd: &Path, directory: &Path, branch: &str) -> Result<Self, ProjectError> {
-        let cwd = fs::canonicalize(cwd).map_err(|error| ProjectError::new(error.to_string()))?;
+        let cwd = fs::canonicalize(cwd)?;
         let repository =
             snapshot_git(&cwd, &["rev-parse", "--show-toplevel"], None).map_err(|error| {
                 ProjectError::new(format!("delegation requires a Git repository: {error}"))
             })?;
-        let repository =
-            fs::canonicalize(repository).map_err(|error| ProjectError::new(error.to_string()))?;
+        let repository = fs::canonicalize(repository)?;
         let original_head = snapshot_git(&repository, &["rev-parse", "--verify", "HEAD"], None)?;
         for marker in [
             "MERGE_HEAD",
@@ -223,8 +235,7 @@ impl JobWorkspace {
             ));
         }
         snapshot_git(&repository, &["check-ref-format", "--branch", branch], None)?;
-        let temporary =
-            tempfile::tempdir().map_err(|error| ProjectError::new(error.to_string()))?;
+        let temporary = tempfile::tempdir()?;
         let index = temporary.path().join("index");
         snapshot_git(&repository, &["read-tree", "HEAD"], Some(&index))?;
         snapshot_git(&repository, &["add", "--all", "--", "."], Some(&index))?;
@@ -241,8 +252,7 @@ impl JobWorkspace {
             ],
             Some(&index),
         )?;
-        let directory =
-            std::path::absolute(directory).map_err(|error| ProjectError::new(error.to_string()))?;
+        let directory = std::path::absolute(directory)?;
         let destination = directory
             .to_str()
             .ok_or_else(|| ProjectError::new("the worktree path must be UTF-8"))?;
@@ -259,11 +269,9 @@ impl JobWorkspace {
             ],
             None,
         )?;
-        let relative = cwd
-            .strip_prefix(&repository)
-            .map_err(|error| ProjectError::new(error.to_string()))?;
+        let relative = cwd.strip_prefix(&repository)?;
         let cwd = directory.join(relative);
-        fs::create_dir_all(&cwd).map_err(|error| ProjectError::new(error.to_string()))?;
+        fs::create_dir_all(&cwd)?;
         Ok(Self {
             repository,
             original_head,
@@ -301,9 +309,7 @@ fn snapshot_git(
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
     }
-    let output = command
-        .output()
-        .map_err(|error| ProjectError::new(error.to_string()))?;
+    let output = command.output()?;
     if !output.status.success() {
         return Err(ProjectError::new(format!(
             "git {} failed: {}",

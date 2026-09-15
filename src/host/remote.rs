@@ -157,6 +157,19 @@ impl std::fmt::Display for RemoteError {
 
 impl std::error::Error for RemoteError {}
 
+/// Lets `?` carry a lower-level failure into [`RemoteError`] as its message.
+macro_rules! remoteerror_from {
+    ($($error:ty),* $(,)?) => {$(
+        impl From<$error> for RemoteError {
+            fn from(error: $error) -> Self {
+                Self::new(error.to_string())
+            }
+        }
+    )*};
+}
+
+remoteerror_from!(ansi_ipc::IpcError, std::io::Error, std::str::Utf8Error);
+
 struct Command {
     method: String,
     params: Map<String, Value>,
@@ -192,9 +205,7 @@ impl IpcClient {
         let stream = connect_stream(path, timeout).map_err(|error| {
             RemoteError::new(format!("cannot connect to '{}': {error}", path.display()))
         })?;
-        stream
-            .set_read_timeout(Some(READ_SLICE))
-            .map_err(|error| RemoteError::new(error.to_string()))?;
+        stream.set_read_timeout(Some(READ_SLICE))?;
         let parameters = InitializeParams {
             protocol_versions: vec![PROTOCOL_VERSION],
             peer: PeerIdentity::new("ansi", env!("CARGO_PKG_VERSION")),
@@ -205,16 +216,10 @@ impl IpcClient {
             max_in_flight: Some(8),
         };
         let mut session = Session::peer(parameters, ShutdownDirection::LocalSupervisesRemote);
-        let actions = session
-            .initialize(RequestId::from("initialize"))
-            .map_err(|error| RemoteError::new(error.to_string()))?;
+        let actions = session.initialize(RequestId::from("initialize"))?;
         let mut link = Link {
             session,
-            reader: BufReader::new(
-                stream
-                    .try_clone()
-                    .map_err(|error| RemoteError::new(error.to_string()))?,
-            ),
+            reader: BufReader::new(stream.try_clone()?),
             writer: stream,
             pushes: None,
             timeout,
@@ -233,8 +238,7 @@ impl IpcClient {
         link.pushes = Some(PushBuffers::new(event_sender, progress_sender));
         let thread = thread::Builder::new()
             .name("ansi-ipc-client".to_owned())
-            .spawn(move || link.run(command_receiver))
-            .map_err(|error| RemoteError::new(error.to_string()))?;
+            .spawn(move || link.run(command_receiver))?;
         Ok(Self {
             commands,
             events,
@@ -416,10 +420,7 @@ impl Link {
 
     fn exchange(&mut self, method: &str, params: Map<String, Value>) -> Result<Value, RemoteError> {
         let id = RequestId::from(uuid::Uuid::new_v4().to_string());
-        let actions = self
-            .session
-            .send_request(id, method, params)
-            .map_err(|error| RemoteError::new(error.to_string()))?;
+        let actions = self.session.send_request(id, method, params)?;
         self.resolve(actions)
     }
 
@@ -525,8 +526,7 @@ impl Link {
                 return Err(RemoteError::new("the server did not answer in time"));
             };
             self.writer
-                .set_write_timeout(Some(timeout.min(READ_SLICE)))
-                .map_err(|error| RemoteError::new(error.to_string()))?;
+                .set_write_timeout(Some(timeout.min(READ_SLICE)))?;
             match self.writer.write(remaining) {
                 Ok(0) => return Err(RemoteError::new("the server closed the connection")),
                 Ok(written) => remaining = &remaining[written..],
@@ -555,8 +555,7 @@ impl Link {
             };
             self.reader
                 .get_ref()
-                .set_read_timeout(Some(timeout.min(READ_SLICE)))
-                .map_err(|error| RemoteError::new(error.to_string()))?;
+                .set_read_timeout(Some(timeout.min(READ_SLICE)))?;
             let buffer = match self.reader.fill_buf() {
                 Ok(buffer) => buffer,
                 Err(error)
@@ -585,8 +584,7 @@ impl Link {
                 break;
             }
         }
-        let line =
-            std::str::from_utf8(&line).map_err(|error| RemoteError::new(error.to_string()))?;
+        let line = std::str::from_utf8(&line)?;
         Message::parse_str(line)
             .map(Some)
             .map_err(|error| RemoteError::new(error.to_string()))
