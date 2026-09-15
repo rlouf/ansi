@@ -155,9 +155,7 @@ pub(super) fn plan_pending_egress(
     let Some(services) = &state.egress else {
         return Ok(false);
     };
-    let events = dispatch
-        .list_events(&EventFilter::default())
-        .map_err(|error| RuntimeError::new(error.to_string()))?;
+    let events = dispatch.list_events(&EventFilter::default())?;
     let mut changed = false;
     for event in events {
         let Some(agent_slug) = event.source.strip_prefix("agent:") else {
@@ -169,15 +167,11 @@ pub(super) fn plan_pending_egress(
         let revision = if revision_id == state.revision.revision_id() {
             state.revision.clone()
         } else {
-            state
-                .archive
-                .load(&revision_id)
-                .map_err(|error| RuntimeError::new(error.to_string()))?
-                .ok_or_else(|| {
-                    RuntimeError::new(format!(
-                        "the egress project revision is unavailable: {revision_id}"
-                    ))
-                })?
+            state.archive.load(&revision_id)?.ok_or_else(|| {
+                RuntimeError::new(format!(
+                    "the egress project revision is unavailable: {revision_id}"
+                ))
+            })?
         };
         let Some(agent) = revision.agent(agent_slug) else {
             return Err(RuntimeError::new(format!(
@@ -195,8 +189,7 @@ pub(super) fn plan_pending_egress(
             continue;
         };
         let idempotency_key = match &binding.idempotency_key {
-            Some(template) => ansi_dispatch::render_event_template(template, &event)
-                .map_err(|error| RuntimeError::new(error.to_string()))?,
+            Some(template) => ansi_dispatch::render_event_template(template, &event)?,
             None => format!("{}:{}", connector.connector_id(), event.id),
         };
         let mut params = Map::new();
@@ -224,8 +217,7 @@ pub(super) fn plan_pending_egress(
             connector.connector_id(),
             connector.operation()
         );
-        let key = effect_key(&event.id, &operation, &params)
-            .map_err(|error| RuntimeError::new(error.to_string()))?;
+        let key = effect_key(&event.id, &operation, &params)?;
         let planned = planned_egress_effect(
             runtime_identity(current_time_ms()?),
             &event,
@@ -235,9 +227,7 @@ pub(super) fn plan_pending_egress(
             connector.semantics(),
             params,
         );
-        let outcome = dispatch
-            .append_trusted_event(planned)
-            .map_err(|error| RuntimeError::new(error.to_string()))?;
+        let outcome = dispatch.append_trusted_event(planned)?;
         changed |= outcome.inserted;
     }
     Ok(changed)
@@ -247,9 +237,7 @@ fn published_event_origin(
     dispatch: &Dispatch,
     event: &Event,
 ) -> Result<Option<(String, Option<String>)>, RuntimeError> {
-    let chain = dispatch
-        .causal_chain(&event.id)
-        .map_err(|error| RuntimeError::new(error.to_string()))?;
+    let chain = dispatch.causal_chain(&event.id)?;
     for ancestor in chain.into_iter().rev() {
         if ancestor.event_type != "runtime.attempt.completed" {
             continue;
@@ -339,9 +327,12 @@ pub(super) fn fill_egress_lane(
         let token = ClaimToken::new(next_event_id("egress_claim")).map_err(|error| {
             RuntimeError::new(format!("cannot create native egress claim: {error}"))
         })?;
-        let Some((claim, _effect)) = dispatch
-            .claim_next_egress_delivery(EGRESS_WORKER_NAME, token, EGRESS_LEASE_MS, now_ms)
-            .map_err(|error| RuntimeError::new(error.to_string()))?
+        let Some((claim, _effect)) = dispatch.claim_next_egress_delivery(
+            EGRESS_WORKER_NAME,
+            token,
+            EGRESS_LEASE_MS,
+            now_ms,
+        )?
         else {
             break;
         };
@@ -352,7 +343,7 @@ pub(super) fn fill_egress_lane(
             runtime_identity(now_ms),
         ) {
             Ok(effect) => effect,
-            Err(error) => return Err(RuntimeError::new(error.to_string())),
+            Err(error) => return Err(RuntimeError::from(error)),
         };
         let task = match build_egress_task(&effect, &state.revision, &state.archive) {
             Ok(task) => task,
@@ -445,14 +436,11 @@ fn build_egress_task(
     let revision = if project_revision_id == active_revision.revision_id() {
         active_revision.clone()
     } else {
-        archive
-            .load(&project_revision_id)
-            .map_err(|error| RuntimeError::new(error.to_string()))?
-            .ok_or_else(|| {
-                RuntimeError::new(format!(
-                    "the egress project revision is unavailable: {project_revision_id}"
-                ))
-            })?
+        archive.load(&project_revision_id)?.ok_or_else(|| {
+            RuntimeError::new(format!(
+                "the egress project revision is unavailable: {project_revision_id}"
+            ))
+        })?
     };
     Ok(EgressTask {
         effect_key: effect.key().to_owned(),
@@ -476,26 +464,25 @@ pub(super) fn commit_egress_execution(
 ) -> Result<bool, RuntimeError> {
     let now_ms = current_time_ms()?;
     match execution {
-        EgressExecution::Completed(result) => dispatch
-            .complete_claimed_egress_delivery(claim, now_ms, runtime_identity(now_ms), result)
-            .map_err(|error| RuntimeError::new(error.to_string()))?,
+        EgressExecution::Completed(result) => dispatch.complete_claimed_egress_delivery(
+            claim,
+            now_ms,
+            runtime_identity(now_ms),
+            result,
+        )?,
         EgressExecution::Failed(detail) => {
             let mut result = Map::new();
             result.insert("error".to_owned(), Value::String(detail));
             if effect.semantics() == EffectDeliverySemantics::UnsafeToRetry {
-                dispatch
-                    .mark_claimed_egress_delivery_ambiguous(
-                        claim,
-                        now_ms,
-                        runtime_identity(now_ms),
-                        result,
-                    )
-                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+                dispatch.mark_claimed_egress_delivery_ambiguous(
+                    claim,
+                    now_ms,
+                    runtime_identity(now_ms),
+                    result,
+                )?;
             } else {
                 let retry_at = if retry_policy.permits_retry_after(effect.delivery_attempts()) {
-                    let delay = retry_policy
-                        .delay_ms(effect.delivery_attempts())
-                        .map_err(|error| RuntimeError::new(error.to_string()))?;
+                    let delay = retry_policy.delay_ms(effect.delivery_attempts())?;
                     let delay = i64::try_from(delay)
                         .map_err(|_error| RuntimeError::new("egress retry delay is too large"))?;
                     Some(now_ms.checked_add(delay).ok_or_else(|| {
@@ -504,15 +491,13 @@ pub(super) fn commit_egress_execution(
                 } else {
                     None
                 };
-                dispatch
-                    .fail_claimed_egress_delivery(
-                        claim,
-                        now_ms,
-                        runtime_identity(now_ms),
-                        result,
-                        retry_at,
-                    )
-                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+                dispatch.fail_claimed_egress_delivery(
+                    claim,
+                    now_ms,
+                    runtime_identity(now_ms),
+                    result,
+                    retry_at,
+                )?;
             }
         }
     }
@@ -529,9 +514,8 @@ pub(super) fn renew_due_egress(
         if active.heartbeat_at_ms > now_ms {
             continue;
         }
-        let renewed = dispatch
-            .renew_egress_delivery_claim(&active.claim, EGRESS_LEASE_MS, now_ms)
-            .map_err(|error| RuntimeError::new(error.to_string()))?;
+        let renewed =
+            dispatch.renew_egress_delivery_claim(&active.claim, EGRESS_LEASE_MS, now_ms)?;
         if renewed {
             active.heartbeat_at_ms = now_ms.saturating_add(EGRESS_HEARTBEAT_MS);
             changed = true;

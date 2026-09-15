@@ -26,7 +26,7 @@ impl Default for JobLimits {
         Self {
             max_depth: 4,
             max_outstanding: 16,
-            max_executing: 2,
+            max_executing: 8,
         }
     }
 }

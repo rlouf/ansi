@@ -94,7 +94,7 @@ controller session identity. Confirmed close or abort retires that identity.
 Even a delayed request with a newer generation cannot address the replacement
 through the retired process identity.
 
-`Session::reconcile` is the single executor path for opening Bash in `/workspace`.
+`Session::reconcile` is the single executor path for opening Bash at `/`.
 `Session::lost` clears physical attachment and open state, retires the process
 identity, and records that the next result must report state loss. Frontend
 reconnection does not take this path when Bash is still alive. Neither path

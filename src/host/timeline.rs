@@ -36,8 +36,7 @@ pub(crate) fn session_timeline(
         .list_events(&EventFilter {
             session_id: Some(session_id.to_owned()),
             ..EventFilter::default()
-        })
-        .map_err(|error| RuntimeError::new(error.to_string()))?;
+        })?;
     let mut timeline = Vec::new();
     let mut joins = Vec::new();
     for event in events {

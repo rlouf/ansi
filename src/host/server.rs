@@ -112,9 +112,7 @@ impl ApplicationState {
     ) -> Result<Self, RuntimeError> {
         let workspace = std::fs::canonicalize(workspace)
             .map_err(|error| RuntimeError::new(format!("cannot resolve workspace: {error}")))?;
-        revision
-            .write(paths.active_project())
-            .map_err(|error| RuntimeError::new(error.to_string()))?;
+        revision.write(paths.active_project())?;
         let runtime = start(paths.dispatch(), revision.clone())?;
         let readers = JournalReaders::open(paths.dispatch(), READER_CONNECTIONS)?;
         Ok(Self {
@@ -820,18 +818,15 @@ async fn notify_committed_events(state: Arc<ApplicationState>, notifications: No
 /// agent when the workspace does not declare one of its own.
 fn served_revision(workspace: &Path) -> Result<ProjectRevision, RuntimeError> {
     let mut agents = if workspace.join("agents").exists() {
-        ProjectRevision::load_agents(workspace)
-            .map_err(|error| RuntimeError::new(error.to_string()))?
+        ProjectRevision::load_agents(workspace)?
     } else {
         Default::default()
     };
     if !agents.contains_key(INTERACTIVE_AGENT) {
-        let agent = built_in_agent(None, StepBudget::Unlimited)
-            .map_err(|error| RuntimeError::new(error.to_string()))?;
+        let agent = built_in_agent(None, StepBudget::Unlimited)?;
         agents.insert(agent.slug.clone(), agent);
     }
-    ProjectRevision::from_agents(workspace, agents)
-        .map_err(|error| RuntimeError::new(error.to_string()))
+    ProjectRevision::from_agents(workspace, agents).map_err(RuntimeError::from)
 }
 
 fn application_error(code: &str, detail: impl std::fmt::Display) -> ErrorObject {

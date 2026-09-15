@@ -257,8 +257,7 @@ pub(super) fn start(
     if attempt.target_agent() != TARGET || !attempt.event_id().starts_with("exec-") {
         return Ok(false);
     }
-    let retry =
-        RetryPolicy::new(1, 0.0, 1.0, 0.0).map_err(|error| RuntimeError::new(error.to_string()))?;
+    let retry = RetryPolicy::new(1, 0.0, 1.0, 0.0)?;
     let prepared = prepare(dispatch, attempt);
     let (command, cwd, input_address) = match prepared {
         Ok(prepared) => prepared,

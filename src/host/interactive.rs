@@ -470,46 +470,42 @@ impl InteractiveHost {
     /// the selector matches no session or several, or the session's pinned
     /// revision is no longer retained.
     pub fn connect_session(socket: &Path, selector: &str) -> Result<Self, InterpreterError> {
-        let backend = Backend::attach(socket).map_err(|error| session_error(error.to_string()))?;
+        let backend = Backend::attach(socket)?;
         let selector = selector.to_owned();
-        let (session, item, event) = backend
-            .query(move |dispatch| {
-                let projection = Projection::new(dispatch);
-                let sessions = projection.first_turns()?;
-                let names = projection.session_names()?;
-                let mut found = None;
-                for (id, item) in sessions {
-                    if id == selector {
-                        found = Some((id, item));
-                        break;
-                    }
-                    if id.starts_with(&selector) || names.get(&id) == Some(&selector) {
-                        if found.is_some() {
-                            return Err(DispatchError::InvalidCoordinationInput {
-                                field: "ambiguous session",
-                            });
-                        }
-                        found = Some((id, item));
-                    }
+        let (session, item, event) = backend.query(move |dispatch| {
+            let projection = Projection::new(dispatch);
+            let sessions = projection.first_turns()?;
+            let names = projection.session_names()?;
+            let mut found = None;
+            for (id, item) in sessions {
+                if id == selector {
+                    found = Some((id, item));
+                    break;
                 }
-                let (id, item) = found.ok_or(DispatchError::InvalidCoordinationInput {
-                    field: "session not found",
-                })?;
-                let event = dispatch.get_event(item.event_id())?.ok_or({
-                    DispatchError::InvalidCoordinationInput {
-                        field: "session input missing",
+                if id.starts_with(&selector) || names.get(&id) == Some(&selector) {
+                    if found.is_some() {
+                        return Err(DispatchError::InvalidCoordinationInput {
+                            field: "ambiguous session",
+                        });
                     }
-                })?;
-                Ok((id, item, event))
-            })
-            .map_err(|error| session_error(error.to_string()))?;
-        let (revision, skills, diagnostics) = backend
-            .fetch_revision(
-                item.project_revision()
-                    .ok_or_else(|| session_error("session revision missing"))?,
-                true,
-            )
-            .map_err(|error| session_error(error.to_string()))?;
+                    found = Some((id, item));
+                }
+            }
+            let (id, item) = found.ok_or(DispatchError::InvalidCoordinationInput {
+                field: "session not found",
+            })?;
+            let event = dispatch.get_event(item.event_id())?.ok_or({
+                DispatchError::InvalidCoordinationInput {
+                    field: "session input missing",
+                }
+            })?;
+            Ok((id, item, event))
+        })?;
+        let (revision, skills, diagnostics) = backend.fetch_revision(
+            item.project_revision()
+                .ok_or_else(|| session_error("session revision missing"))?,
+            true,
+        )?;
         let agent = revision
             .agent(item.target_agent())
             .cloned()
@@ -559,8 +555,7 @@ impl InteractiveHost {
     ///
     /// Returns [`InterpreterError`] when the server refuses the connection.
     pub fn observer_journal(&self) -> Result<Box<dyn JournalRead + Send>, InterpreterError> {
-        let client = super::remote::IpcClient::connect(&self.socket)
-            .map_err(|error| session_error(error.to_string()))?;
+        let client = super::remote::IpcClient::connect(&self.socket)?;
         Ok(Box::new(super::journal_read::JournalClient::new(client)))
     }
 
@@ -590,13 +585,11 @@ impl InteractiveHost {
                     let spec = agent_with_model(spec, model.as_ref())?;
                     let mut agents = BTreeMap::new();
                     agents.insert(spec.slug.clone(), spec.clone());
-                    let revision = ProjectRevision::from_agents(workspace, agents)
-                        .map_err(|error| session_error(error.to_string()))?;
+                    let revision = ProjectRevision::from_agents(workspace, agents)?;
                     Ok((revision, spec))
                 }
                 InteractiveAgent::Declared(slug) => {
-                    let mut agents = ProjectRevision::load_agents(workspace)
-                        .map_err(|error| session_error(error.to_string()))?;
+                    let mut agents = ProjectRevision::load_agents(workspace)?;
                     let Some(spec) = agents.remove(&slug) else {
                         return Err(SessionError::not_found(format!(
                             "agent {slug} is not declared in {}",
@@ -606,8 +599,7 @@ impl InteractiveHost {
                     };
                     let spec = agent_with_model(spec, model.as_ref())?;
                     agents.insert(slug, spec.clone());
-                    let revision = ProjectRevision::from_agents(workspace, agents)
-                        .map_err(|error| session_error(error.to_string()))?;
+                    let revision = ProjectRevision::from_agents(workspace, agents)?;
                     Ok((revision, spec))
                 }
             }
@@ -620,16 +612,13 @@ impl InteractiveHost {
         };
         let (backend, socket, local_server, compiled) = match attach_to {
             Some(socket) => {
-                let backend =
-                    Backend::attach(&socket).map_err(|error| session_error(error.to_string()))?;
+                let backend = Backend::attach(&socket)?;
                 (backend, socket, None, None)
             }
             None => {
                 let (revision, agent) = compile_once(&workspace)?;
-                let server = LocalServer::start(&workspace, &database, revision.clone())
-                    .map_err(|error| session_error(error.to_string()))?;
-                let mut backend = Backend::attach(server.socket())
-                    .map_err(|error| session_error(error.to_string()))?;
+                let server = LocalServer::start(&workspace, &database, revision.clone())?;
+                let mut backend = Backend::attach(server.socket())?;
                 backend.mark_local();
                 let socket = server.socket().to_path_buf();
                 (backend, socket, Some(server), Some((revision, agent)))
@@ -639,8 +628,7 @@ impl InteractiveHost {
             Some(id) => {
                 let id = id.to_owned();
                 backend
-                    .query(|journal| super::runtime_services::delegations(journal))
-                    .map_err(|error| session_error(error.to_string()))?
+                    .query(|journal| super::runtime_services::delegations(journal))?
                     .into_iter()
                     .find(|job| job.session_id == id)
             }
@@ -688,9 +676,7 @@ impl InteractiveHost {
                 Some(compiled) => compiled,
                 None => compile_once(&workspace)?,
             };
-            backend
-                .record_revision(&revision)
-                .map_err(|error| session_error(error.to_string()))?;
+            backend.record_revision(&revision)?;
             (revision, agent, skills)
         };
         let mut host = Self {
@@ -878,13 +864,9 @@ impl InteractiveHost {
     ///
     /// Returns [`InterpreterError`] when the actor did not stop cleanly.
     pub fn shutdown(self) -> Result<(), InterpreterError> {
-        self.backend
-            .shutdown()
-            .map_err(|error| session_error(error.to_string()))?;
+        self.backend.shutdown()?;
         if let Some(server) = self.local_server {
-            server
-                .shutdown()
-                .map_err(|error| session_error(error.to_string()))?;
+            server.shutdown()?;
         }
         Ok(())
     }
@@ -909,17 +891,14 @@ impl InteractiveHost {
         });
         self.cancellation.store(false, Ordering::SeqCst);
         let source = self.backend.progress();
-        let submitted = self
-            .backend
-            .submit_turn(
-                &text,
-                &self.agent,
-                &self.session,
-                self.revision.revision_id(),
-                &self.invocation,
-                &self.frontend,
-            )
-            .map_err(|error| session_error(error.to_string()))?;
+        let submitted = self.backend.submit_turn(
+            &text,
+            &self.agent,
+            &self.session,
+            self.revision.revision_id(),
+            &self.invocation,
+            &self.frontend,
+        )?;
         self.follow_submitted(submitted, source, turn, started, &mut || Ok(()), emit)
     }
 
@@ -930,17 +909,14 @@ impl InteractiveHost {
     ) -> Result<super::SubmittedTurn, InterpreterError> {
         let text = self.shell_prompt(text)?;
         self.cancellation.store(false, Ordering::SeqCst);
-        let submitted = self
-            .backend
-            .submit_turn(
-                &text,
-                &self.agent,
-                &self.session,
-                self.revision.revision_id(),
-                &self.invocation,
-                &self.frontend,
-            )
-            .map_err(|error| session_error(error.to_string()))?;
+        let submitted = self.backend.submit_turn(
+            &text,
+            &self.agent,
+            &self.session,
+            self.revision.revision_id(),
+            &self.invocation,
+            &self.frontend,
+        )?;
         if let Some(name) = self.pending_name.take() {
             self.rename(Some(&name))?;
         }
@@ -953,14 +929,9 @@ impl InteractiveHost {
         poll: &mut dyn FnMut() -> Result<(), InterpreterError>,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
-        self.backend
-            .subscribe(&self.session)
-            .map_err(|error| session_error(error.to_string()))?;
+        self.backend.subscribe(&self.session)?;
         let submitted = super::SubmittedTurn {
-            queue_item_id: job
-                .queue_item_id
-                .parse::<QueueItemId>()
-                .map_err(|error| session_error(error.to_string()))?,
+            queue_item_id: job.queue_item_id.parse::<QueueItemId>()?,
             run_id: job.run_id.clone(),
         };
         let turn = self.next_turn().saturating_sub(1).max(1);
@@ -1001,13 +972,9 @@ impl InteractiveHost {
         let mut subagents = if shell {
             None
         } else {
-            Some(
-                self.backend
-                    .query(|journal| {
-                        super::subagents::Subagents::new(journal, &self.session, &submitted)
-                    })
-                    .map_err(|error| session_error(error.to_string()))?,
-            )
+            Some(self.backend.query(|journal| {
+                super::subagents::Subagents::new(journal, &self.session, &submitted)
+            })?)
         };
         let mut subagent_counts = crate::interpreter::SubagentActivity::default();
         let mut subagent_refresh = Instant::now();
@@ -1019,10 +986,7 @@ impl InteractiveHost {
             poll()?;
             if subagent_refresh.elapsed() >= std::time::Duration::from_secs(1) {
                 if let Some(subagents) = &mut subagents {
-                    let counts = self
-                        .backend
-                        .query(|journal| subagents.read(journal))
-                        .map_err(|error| session_error(error.to_string()))?;
+                    let counts = self.backend.query(|journal| subagents.read(journal))?;
                     if counts != subagent_counts {
                         emit(InterpreterEvent::Subagents(counts));
                         subagent_counts = counts;
@@ -1035,9 +999,7 @@ impl InteractiveHost {
             }
             if self.cancellation.load(Ordering::SeqCst) && !cancel_requested {
                 cancel_requested = true;
-                self.backend
-                    .cancel_turn(&submitted, &self.session)
-                    .map_err(|error| session_error(error.to_string()))?;
+                self.backend.cancel_turn(&submitted, &self.session)?;
             }
             let progress = self.backend.poll_progress(&mut source, &submitted);
             let mut reported = false;
@@ -1087,8 +1049,7 @@ impl InteractiveHost {
                     TurnProgress::AttemptStarted { attempt } => {
                         if let Some(subagents) = &mut subagents {
                             self.backend
-                                .query(|journal| subagents.refresh_runs(journal, &queue_item_id))
-                                .map_err(|error| session_error(error.to_string()))?;
+                                .query(|journal| subagents.refresh_runs(journal, &queue_item_id))?;
                         }
                         activity.attempt_started(attempt, emit);
                     }
@@ -1212,29 +1173,23 @@ impl InteractiveHost {
         queue_item_id: &QueueItemId,
     ) -> Result<Option<Option<Attempt>>, InterpreterError> {
         let id = queue_item_id.clone();
-        let terminal = self
-            .backend
-            .query(move |dispatch| {
-                let items = dispatch.list_queue_items()?;
-                Ok(items.iter().any(|item| {
-                    item.id() == &id
-                        && matches!(
-                            item.status(),
-                            QueueItemStatus::Completed
-                                | QueueItemStatus::Cancelled
-                                | QueueItemStatus::DeadLettered
-                        )
-                }))
-            })
-            .map_err(|error| session_error(error.to_string()))?;
+        let terminal = self.backend.query(move |dispatch| {
+            let items = dispatch.list_queue_items()?;
+            Ok(items.iter().any(|item| {
+                item.id() == &id
+                    && matches!(
+                        item.status(),
+                        QueueItemStatus::Completed
+                            | QueueItemStatus::Cancelled
+                            | QueueItemStatus::DeadLettered
+                    )
+            }))
+        })?;
         if !terminal {
             return Ok(None);
         }
         let queue_item_id = queue_item_id.clone();
-        let attempts = self
-            .backend
-            .query(|dispatch| dispatch.list_attempts())
-            .map_err(|error| session_error(error.to_string()))?;
+        let attempts = self.backend.query(|dispatch| dispatch.list_attempts())?;
         let mut latest: Option<Attempt> = None;
         for attempt in attempts {
             if attempt.queue_item_id() != &queue_item_id {
@@ -1357,8 +1312,7 @@ impl InteractiveHost {
                 if record.actor != "human" || record.completed_ms.is_none() {
                     continue;
                 }
-                let value = serde_json::to_value(&record)
-                    .map_err(|error| session_error(error.to_string()))?;
+                let value = serde_json::to_value(&record)?;
                 let size = value.to_string().len();
                 if bytes + size > SHELL_OBSERVATION_LIMIT {
                     omitted += 1;
@@ -1374,21 +1328,13 @@ impl InteractiveHost {
             return Ok(instruction);
         }
         let mut message = String::from("{\"observations\":");
-        message.push_str(
-            &serde_json::to_string(&observations)
-                .map_err(|error| session_error(error.to_string()))?,
-        );
+        message.push_str(&serde_json::to_string(&observations)?);
         message.push_str(&format!(",\"observations_omitted\":{omitted}"));
         message.push_str(",\"stdin\":");
         let input = input.map(|content| json!({"source": "stdin", "content": content}));
-        message.push_str(
-            &serde_json::to_string(&input).map_err(|error| session_error(error.to_string()))?,
-        );
+        message.push_str(&serde_json::to_string(&input)?);
         message.push_str(",\"instruction\":");
-        message.push_str(
-            &serde_json::to_string(&instruction)
-                .map_err(|error| session_error(error.to_string()))?,
-        );
+        message.push_str(&serde_json::to_string(&instruction)?);
         message.push('}');
         Ok(message)
     }
@@ -1594,8 +1540,7 @@ impl InteractiveHost {
         let session = parse_id::<SessionId>(&self.session)?;
         let status = self
             .backend
-            .query(move |dispatch| Ok(dispatch.session_status(&session).ok()))
-            .map_err(|error| session_error(error.to_string()))?;
+            .query(move |dispatch| Ok(dispatch.session_status(&session).ok()))?;
         Ok(status.is_some_and(|session| session.active_run_id().is_some()))
     }
 }
@@ -2052,9 +1997,7 @@ fn fresh_session_id() -> String {
 }
 
 fn now_ms() -> Result<i64, InterpreterError> {
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| session_error(error.to_string()))?;
+    let duration = SystemTime::now().duration_since(UNIX_EPOCH)?;
     i64::try_from(duration.as_millis()).map_err(|error| session_error(error.to_string()))
 }
 
@@ -2068,6 +2011,27 @@ where
 fn session_error(message: impl Into<String>) -> InterpreterError {
     SessionError::io(message).into()
 }
+
+/// Lets `?` carry a host failure into the frontend as a session error.
+macro_rules! session_error_from {
+    ($($error:ty),* $(,)?) => {$(
+        impl From<$error> for InterpreterError {
+            fn from(error: $error) -> Self {
+                session_error(error.to_string())
+            }
+        }
+    )*};
+}
+
+session_error_from!(
+    ansi_dispatch::RuntimeIdParseError,
+    super::BackendError,
+    super::ProjectError,
+    super::RemoteError,
+    super::RuntimeError,
+    serde_json::Error,
+    std::time::SystemTimeError,
+);
 
 #[cfg(test)]
 mod tests {
