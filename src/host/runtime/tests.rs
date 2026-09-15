@@ -1692,3 +1692,62 @@ fn native_executor_completes_a_direct_model_agent() {
     assert_eq!(completion.metadata()["final_answer"], "Done.");
     server.join().expect("model server");
 }
+
+#[test]
+fn queued_mutations_share_one_refresh_and_one_wake() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let runtime = Arc::new(
+        Runtime::start_without_agents_for_test(
+            temporary.path().join("ansi.sqlite"),
+            project(temporary.path()),
+        )
+        .expect("runtime"),
+    );
+    let epochs = runtime.subscribe();
+    let gate = Arc::new(Barrier::new(2));
+    let blocker = {
+        let runtime = Arc::clone(&runtime);
+        let gate = Arc::clone(&gate);
+        thread::spawn(move || {
+            runtime
+                .query(move |_dispatch| {
+                    gate.wait();
+                })
+                .expect("the actor runs the blocking query");
+        })
+    };
+    thread::sleep(Duration::from_millis(50));
+    let before = *epochs.borrow();
+
+    let mutations = 40;
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let writers: Vec<_> = (0..mutations)
+        .map(|_| {
+            let runtime = Arc::clone(&runtime);
+            let sent = Arc::clone(&sent);
+            thread::spawn(move || {
+                sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                runtime.mutate(|_dispatch| ()).expect("the mutation runs");
+            })
+        })
+        .collect();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while sent.load(std::sync::atomic::Ordering::SeqCst) < mutations {
+        assert!(std::time::Instant::now() < deadline, "writers must start");
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_millis(50));
+    gate.wait();
+    for writer in writers {
+        writer.join().expect("every mutation completes");
+    }
+    blocker.join().expect("the blocking query completes");
+
+    let after = *epochs.borrow();
+    assert!(
+        after - before <= 2,
+        "{mutations} queued mutations woke the runtime {} times",
+        after - before
+    );
+    runtime.shutdown().expect("runtime shutdown");
+}

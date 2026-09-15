@@ -289,189 +289,25 @@ pub(super) fn run_actor(
         let _renewed = renew_due_agents(&mut dispatch, &mut state).and_then(|agents| {
             renew_due_egress(&mut dispatch, &mut state).map(|egress| agents || egress)
         });
+        let mut batch = Batch::default();
         match received {
-            #[cfg(test)]
-            Received::Command(RuntimeCommand::ExecutorOpen {
-                session,
-                run,
-                cwd,
-                reply,
-            }) => {
-                let result = open_executor(&dispatch, &mut state, session, run, cwd);
-                let _sent = reply.send(result);
-            }
-            Received::Command(RuntimeCommand::SessionControl { params, reply }) => {
-                let result = session_control(&mut dispatch, &mut state, params);
-                let _changed =
-                    refresh_actor_state(&mut dispatch, &mut state, &sender, agent_runner.as_ref());
-                wake.signal();
-                let _sent = reply.send(result);
-            }
-            Received::Command(RuntimeCommand::ServeProject { reply }) => {
-                let result = built_in_egress_services(&state.revision).and_then(|egress| {
-                    state.egress = Some(egress);
-                    state.lanes.background = AGENT_CAPACITY;
-                    refresh_actor_state(&mut dispatch, &mut state, &sender, agent_runner.as_ref())
-                        .map(|_changed| ())
-                });
-                wake.signal();
-                let _sent = reply.send(result);
-            }
-            Received::Command(RuntimeCommand::Ingest { draft, reply }) => {
-                let result = ingest_and_route(&mut dispatch, &state.routes, draft);
-                let changed = result.is_ok()
-                    && refresh_actor_state(
+            Received::Command(command) => {
+                let mut commands = vec![command];
+                while commands.len() < ACTOR_BATCH {
+                    let Ok(command) = receiver.try_recv() else {
+                        break;
+                    };
+                    commands.push(command);
+                }
+                for command in commands {
+                    handle_command(
+                        command,
                         &mut dispatch,
                         &mut state,
-                        &sender,
-                        agent_runner.as_ref(),
-                    )
-                    .unwrap_or(false);
-                if result.is_ok() || changed {
-                    wake.signal();
-                }
-                let _sent = reply.send(result);
-            }
-            Received::Command(RuntimeCommand::Reload { revision, reply }) => {
-                let result = reload_actor(&mut state, revision).and_then(|()| {
-                    refresh_actor_state(&mut dispatch, &mut state, &sender, agent_runner.as_ref())
-                        .map(|_changed| ())
-                });
-                if result.is_ok() {
-                    wake.signal();
-                }
-                let _sent = reply.send(result);
-            }
-            Received::Command(RuntimeCommand::Status { reply }) => {
-                let _sent = reply.send(status(&dispatch, &wake, &state));
-            }
-            Received::Command(RuntimeCommand::TickSchedules { now_ms, reply }) => {
-                let result = tick_schedules(&mut dispatch, &mut state, now_ms).and_then(|count| {
-                    refresh_actor_state(&mut dispatch, &mut state, &sender, agent_runner.as_ref())
-                        .map(|_changed| count)
-                });
-                if result.is_ok() {
-                    wake.signal();
-                }
-                let _sent = reply.send(result);
-            }
-            Received::Command(RuntimeCommand::Shutdown { reply }) => {
-                state.stopping = Some(reply);
-                for active in state.active_agents.values() {
-                    let _cancelled = active
-                        .cancellation
-                        .cancel(ansi_agent::AbortReason::Cancelled);
-                }
-                for active in state.active_egress.values() {
-                    let _cancelled = active
-                        .cancellation
-                        .cancel(ansi_agent::AbortReason::Cancelled);
-                }
-                for executor in state.executors.values() {
-                    let _cancelled = executor
-                        .cancellation
-                        .cancel(ansi_agent::AbortReason::Cancelled);
-                }
-            }
-            Received::Command(RuntimeCommand::RecordAgentDraft {
-                event_id,
-                draft,
-                reply,
-            }) => {
-                let result = record_agent_draft(&mut dispatch, &event_id, draft);
-                if result.is_ok() {
-                    wake.signal();
-                }
-                let _sent = reply.send(result);
-            }
-            Received::Command(RuntimeCommand::AgentProgress { progress: update }) => {
-                let _sent = progress.send(update);
-            }
-            Received::Command(RuntimeCommand::RecordAgentTrace { trace, reply }) => {
-                let result = record_agent_trace(&mut dispatch, &trace);
-                let _sent = reply.send(result);
-            }
-            Received::Command(RuntimeCommand::AgentFinished {
-                claim,
-                execution,
-                retry_policy,
-            }) => {
-                let key = claim.token().as_str().to_owned();
-                let Some(active) = state.active_agents.remove(&key) else {
-                    continue;
-                };
-                let _joined = active.thread.join();
-                let changed = commit_agent_execution(
-                    &mut dispatch,
-                    &state.routes,
-                    &claim,
-                    execution,
-                    retry_policy,
-                )
-                .or_else(|error| {
-                    fail_claimed_agent(&mut dispatch, &claim, retry_policy, error.to_string())
-                })
-                .and_then(|changed| {
-                    let refreshed = refresh_actor_state(
-                        &mut dispatch,
-                        &mut state,
-                        &sender,
-                        agent_runner.as_ref(),
-                    )?;
-                    Ok(changed || refreshed)
-                })
-                .unwrap_or(false);
-                if changed {
-                    wake.signal();
-                }
-            }
-            Received::Command(RuntimeCommand::Query { query }) => {
-                query(&mut dispatch);
-            }
-            Received::Command(RuntimeCommand::Mutate { mutation }) => {
-                mutation(&mut dispatch);
-                let _changed =
-                    refresh_actor_state(&mut dispatch, &mut state, &sender, agent_runner.as_ref());
-                wake.signal();
-            }
-            Received::Command(RuntimeCommand::CancelActiveRun {
-                queue_item_id,
-                reply,
-            }) => {
-                let cancelled =
-                    cancel_turn_tree(&mut dispatch, &mut state, &queue_item_id).unwrap_or(false);
-                let _sent = reply.send(cancelled);
-            }
-            Received::Command(RuntimeCommand::EgressFinished {
-                claim,
-                effect,
-                execution,
-                retry_policy,
-            }) => {
-                let key = claim.token().as_str().to_owned();
-                let Some(active) = state.active_egress.remove(&key) else {
-                    continue;
-                };
-                let _joined = active.thread.join();
-                let changed = commit_egress_execution(
-                    &mut dispatch,
-                    &claim,
-                    &effect,
-                    execution,
-                    retry_policy,
-                )
-                .and_then(|changed| {
-                    let refreshed = refresh_actor_state(
-                        &mut dispatch,
-                        &mut state,
-                        &sender,
-                        agent_runner.as_ref(),
-                    )?;
-                    Ok(changed || refreshed)
-                })
-                .unwrap_or(false);
-                if changed {
-                    wake.signal();
+                        &wake,
+                        &progress,
+                        &mut batch,
+                    );
                 }
             }
             Received::Deadline => {
@@ -482,26 +318,31 @@ pub(super) fn run_actor(
                     .transpose()
                     .map(|count| count.unwrap_or(0) > 0)
                     .unwrap_or(false);
-                let changed = renew_due_agents(&mut dispatch, &mut state)
+                let renewed = renew_due_agents(&mut dispatch, &mut state)
                     .and_then(|renewed_agents| {
                         let renewed_egress = renew_due_egress(&mut dispatch, &mut state)?;
                         Ok(renewed_agents || renewed_egress)
                     })
-                    .and_then(|renewed| {
-                        let refreshed = refresh_actor_state(
-                            &mut dispatch,
-                            &mut state,
-                            &sender,
-                            agent_runner.as_ref(),
-                        )?;
-                        Ok(scheduled || renewed || refreshed)
-                    })
                     .unwrap_or(false);
-                if changed {
-                    wake.signal();
-                }
+                batch.refresh = true;
+                batch.wake |= scheduled || renewed;
             }
             Received::Closed => return,
+        }
+        let refreshed = if batch.refresh {
+            refresh_actor_state(&mut dispatch, &mut state, &sender, agent_runner.as_ref())
+                .map_err(|error| error.to_string())
+        } else {
+            Ok(false)
+        };
+        if refreshed == Ok(true) {
+            batch.wake = true;
+        }
+        for deferred in batch.deferred {
+            deferred(&refreshed);
+        }
+        if batch.wake {
+            wake.signal();
         }
         if state.stopping.is_some()
             && state.active_agents.is_empty()
@@ -512,6 +353,207 @@ pub(super) fn run_actor(
                 let _sent = reply.send(Ok(()));
             }
             return;
+        }
+    }
+}
+
+/// How many queued commands one actor iteration handles before it refreshes.
+const ACTOR_BATCH: usize = 64;
+
+/// A reply held back until the batch's refresh has run, so a caller that
+/// changed durable state sees that change acted on when its reply arrives.
+type Deferred = Box<dyn FnOnce(&Result<bool, String>)>;
+
+/// What one drained mailbox asks of the actor once its commands are handled.
+///
+/// Sixteen children reporting at once used to cost sixteen refresh passes
+/// and sixteen wake signals; a batch costs one of each.
+#[derive(Default)]
+struct Batch {
+    refresh: bool,
+    wake: bool,
+    deferred: Vec<Deferred>,
+}
+
+fn refresh_failure(error: &str) -> RuntimeError {
+    RuntimeError::new(error.to_owned())
+}
+
+fn handle_command(
+    command: RuntimeCommand,
+    dispatch: &mut Dispatch,
+    state: &mut ActorState,
+    wake: &RuntimeWake,
+    progress: &broadcast::Sender<AgentProgress>,
+    batch: &mut Batch,
+) {
+    match command {
+        #[cfg(test)]
+        RuntimeCommand::ExecutorOpen {
+            session,
+            run,
+            cwd,
+            reply,
+        } => {
+            let result = open_executor(dispatch, state, session, run, cwd);
+            let _sent = reply.send(result);
+        }
+        RuntimeCommand::SessionControl { params, reply } => {
+            let result = session_control(dispatch, state, params);
+            batch.refresh = true;
+            batch.wake = true;
+            batch.deferred.push(Box::new(move |_refreshed| {
+                let _sent = reply.send(result);
+            }));
+        }
+        RuntimeCommand::ServeProject { reply } => {
+            let prepared = built_in_egress_services(&state.revision).map(|egress| {
+                state.egress = Some(egress);
+                state.lanes.background = AGENT_CAPACITY;
+            });
+            batch.refresh = true;
+            batch.wake = true;
+            batch.deferred.push(Box::new(move |refreshed| {
+                let result = prepared.and_then(|()| {
+                    refreshed
+                        .as_ref()
+                        .map(|_changed| ())
+                        .map_err(|error| refresh_failure(error))
+                });
+                let _sent = reply.send(result);
+            }));
+        }
+        RuntimeCommand::Ingest { draft, reply } => {
+            let result = ingest_and_route(dispatch, &state.routes, draft);
+            if result.is_ok() {
+                batch.refresh = true;
+                batch.wake = true;
+            }
+            batch.deferred.push(Box::new(move |_refreshed| {
+                let _sent = reply.send(result);
+            }));
+        }
+        RuntimeCommand::Reload { revision, reply } => {
+            let result = reload_actor(state, revision);
+            if result.is_ok() {
+                batch.refresh = true;
+                batch.wake = true;
+            }
+            batch.deferred.push(Box::new(move |refreshed| {
+                let result = result.and_then(|()| {
+                    refreshed
+                        .as_ref()
+                        .map(|_changed| ())
+                        .map_err(|error| refresh_failure(error))
+                });
+                let _sent = reply.send(result);
+            }));
+        }
+        RuntimeCommand::Status { reply } => {
+            let _sent = reply.send(status(dispatch, wake, state));
+        }
+        RuntimeCommand::TickSchedules { now_ms, reply } => {
+            let result = tick_schedules(dispatch, state, now_ms);
+            if result.is_ok() {
+                batch.refresh = true;
+                batch.wake = true;
+            }
+            batch.deferred.push(Box::new(move |refreshed| {
+                let result = result.and_then(|count| {
+                    refreshed
+                        .as_ref()
+                        .map(|_changed| count)
+                        .map_err(|error| refresh_failure(error))
+                });
+                let _sent = reply.send(result);
+            }));
+        }
+        RuntimeCommand::Shutdown { reply } => {
+            state.stopping = Some(reply);
+            for active in state.active_agents.values() {
+                let _cancelled = active
+                    .cancellation
+                    .cancel(ansi_agent::AbortReason::Cancelled);
+            }
+            for active in state.active_egress.values() {
+                let _cancelled = active
+                    .cancellation
+                    .cancel(ansi_agent::AbortReason::Cancelled);
+            }
+            for executor in state.executors.values() {
+                let _cancelled = executor
+                    .cancellation
+                    .cancel(ansi_agent::AbortReason::Cancelled);
+            }
+        }
+        RuntimeCommand::RecordAgentDraft {
+            event_id,
+            draft,
+            reply,
+        } => {
+            let result = record_agent_draft(dispatch, &event_id, draft);
+            if result.is_ok() {
+                batch.wake = true;
+            }
+            let _sent = reply.send(result);
+        }
+        RuntimeCommand::AgentProgress { progress: update } => {
+            let _sent = progress.send(update);
+        }
+        RuntimeCommand::RecordAgentTrace { trace, reply } => {
+            let result = record_agent_trace(dispatch, &trace);
+            let _sent = reply.send(result);
+        }
+        RuntimeCommand::AgentFinished {
+            claim,
+            execution,
+            retry_policy,
+        } => {
+            let key = claim.token().as_str().to_owned();
+            let Some(active) = state.active_agents.remove(&key) else {
+                return;
+            };
+            let _joined = active.thread.join();
+            let changed =
+                commit_agent_execution(dispatch, &state.routes, &claim, execution, retry_policy)
+                    .or_else(|error| {
+                        fail_claimed_agent(dispatch, &claim, retry_policy, error.to_string())
+                    })
+                    .unwrap_or(false);
+            batch.refresh = true;
+            batch.wake |= changed;
+        }
+        RuntimeCommand::Query { query } => {
+            query(dispatch);
+        }
+        RuntimeCommand::Mutate { mutation } => {
+            mutation(dispatch);
+            batch.refresh = true;
+            batch.wake = true;
+        }
+        RuntimeCommand::CancelActiveRun {
+            queue_item_id,
+            reply,
+        } => {
+            let cancelled = cancel_turn_tree(dispatch, state, &queue_item_id).unwrap_or(false);
+            let _sent = reply.send(cancelled);
+        }
+        RuntimeCommand::EgressFinished {
+            claim,
+            effect,
+            execution,
+            retry_policy,
+        } => {
+            let key = claim.token().as_str().to_owned();
+            let Some(active) = state.active_egress.remove(&key) else {
+                return;
+            };
+            let _joined = active.thread.join();
+            let changed =
+                commit_egress_execution(dispatch, &claim, &effect, execution, retry_policy)
+                    .unwrap_or(false);
+            batch.refresh = true;
+            batch.wake |= changed;
         }
     }
 }
