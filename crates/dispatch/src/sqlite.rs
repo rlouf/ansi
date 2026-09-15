@@ -299,11 +299,29 @@ impl Dispatch {
     /// # Ok::<(), ansi_dispatch::DispatchError>(())
     /// ```
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, DispatchError> {
+        Self::open_read_only_with_timeout(path, Duration::ZERO)
+    }
+
+    /// Opens an existing current-schema store read-only for a long-lived
+    /// reader that waits out the writer's checkpoints instead of failing on
+    /// contention, as a server's reader pool does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] for missing, locked, or incompatible stores.
+    pub fn open_read_only_waiting(path: impl AsRef<Path>) -> Result<Self, DispatchError> {
+        Self::open_read_only_with_timeout(path, BUSY_TIMEOUT)
+    }
+
+    fn open_read_only_with_timeout(
+        path: impl AsRef<Path>,
+        busy_timeout: Duration,
+    ) -> Result<Self, DispatchError> {
         let connection =
             Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(|error| database_error("open read-only", error))?;
         connection
-            .busy_timeout(Duration::ZERO)
+            .busy_timeout(busy_timeout)
             .map_err(|error| database_error("configure read-only timeout", error))?;
         let (base_epoch, projection_epoch) = connection
             .query_row(

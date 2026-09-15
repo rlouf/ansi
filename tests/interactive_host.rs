@@ -2110,3 +2110,53 @@ fn attached_journal_pages_large_histories_in_both_cursor_orders() {
             .is_empty()
     );
 }
+
+#[test]
+fn journal_reads_answer_while_the_actor_is_busy() {
+    use ansi::host::ApplicationState;
+    use ansi::host::runtime_services::RuntimePaths;
+    use ansi_ipc::{Request, RequestId};
+
+    let fixture = Fixture::new(Vec::new());
+    let state_dir = fixture.root.path().join("state");
+    fs::create_dir_all(&state_dir).expect("state directory");
+    let paths = RuntimePaths::new(&state_dir);
+    let state = std::sync::Arc::new(
+        ApplicationState::start(&fixture.workspace(), &paths).expect("the served state starts"),
+    );
+    let (started, running) = std::sync::mpsc::channel();
+    let blocker = {
+        let state = std::sync::Arc::clone(&state);
+        thread::spawn(move || {
+            state
+                .runtime()
+                .query(move |_dispatch| {
+                    started.send(()).expect("the test waits for the actor");
+                    thread::sleep(Duration::from_secs(3));
+                })
+                .expect("the actor runs the blocking query");
+        })
+    };
+    running
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the actor picked up the blocking query");
+
+    let clock = std::time::Instant::now();
+    let reply = state.handle(Request::new(
+        RequestId::from("read-1".to_owned()),
+        "ansi.journal.read",
+        json!({"read": "list_sessions", "params": {}})
+            .as_object()
+            .cloned()
+            .expect("object parameters"),
+    ));
+    let elapsed = clock.elapsed();
+    assert!(reply.is_ok(), "{reply:?}");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "a journal read waited {elapsed:?} behind the actor"
+    );
+
+    blocker.join().expect("the blocking query finishes");
+    state.shutdown().expect("the runtime stops");
+}

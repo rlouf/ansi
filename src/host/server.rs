@@ -5,6 +5,10 @@
 //! status, and the session methods a REPL attaches through. Every committed
 //! journal event is pushed to connected clients as an `event` notification,
 //! which is how an attached REPL follows a turn without polling the socket.
+//!
+//! Requests that only read the journal are answered by a pool of read-only
+//! connections rather than the actor, so a frontend's read completes while
+//! the actor is busy committing or refreshing work.
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -22,6 +26,7 @@ use ansi_journal::{DraftEvent, EventFilter};
 use serde_json::{Map, Value, json};
 
 use crate::host::interactive::{INTERACTIVE_AGENT, built_in_agent};
+use crate::host::journal_read::JournalReaders;
 use crate::host::runtime_services::RuntimePaths;
 use crate::host::{
     LocalSocketConfig, LocalSocketError, LocalSocketServer, NotificationHandle, ProjectRevision,
@@ -30,6 +35,8 @@ use crate::host::{
 use crate::interpreter::StepBudget;
 
 const NOTIFY_POLL: Duration = Duration::from_millis(50);
+/// Read-only connections answering journal reads beside the actor.
+const READER_CONNECTIONS: usize = 4;
 
 /// The runtime actor plus everything the application socket answers with.
 pub struct ApplicationState {
@@ -39,6 +46,7 @@ pub struct ApplicationState {
     revision: Mutex<ProjectRevision>,
     revisions: super::ProjectRevisionStore,
     runtime: Runtime,
+    readers: JournalReaders,
 }
 
 impl ApplicationState {
@@ -108,6 +116,7 @@ impl ApplicationState {
             .write(paths.active_project())
             .map_err(|error| RuntimeError::new(error.to_string()))?;
         let runtime = start(paths.dispatch(), revision.clone())?;
+        let readers = JournalReaders::open(paths.dispatch(), READER_CONNECTIONS)?;
         Ok(Self {
             database: paths.dispatch().to_path_buf(),
             workspace,
@@ -121,6 +130,7 @@ impl ApplicationState {
                     .join("revisions"),
             ),
             runtime,
+            readers,
         })
     }
 
@@ -355,8 +365,8 @@ impl ApplicationState {
             ..EventFilter::default()
         };
         let events = self
-            .runtime
-            .query(move |dispatch| dispatch.list_events(&filter))
+            .readers
+            .read(move |dispatch| dispatch.list_events(&filter))
             .map_err(|error| application_error("dispatch_unavailable", error))?
             .map_err(|error| application_error("events_unavailable", error))?;
         let next_cursor = events.last().and_then(|event| event.cursor);
@@ -381,8 +391,8 @@ impl ApplicationState {
             .cloned()
             .unwrap_or_default();
         let result = self
-            .runtime
-            .query(move |dispatch| {
+            .readers
+            .read(move |dispatch| {
                 super::journal_read::answer_journal_read(dispatch, &read, &arguments)
             })
             .map_err(|error| application_error("dispatch_unavailable", error))?
@@ -465,8 +475,8 @@ impl ApplicationState {
         let session = required_string(&params, "session_id")?;
         let lookup = session.clone();
         let items = self
-            .runtime
-            .query(move |dispatch| {
+            .readers
+            .read(move |dispatch| {
                 super::journal_read::JournalRead::session_queue_items(dispatch, &lookup)
             })
             .map_err(|error| application_error("dispatch_unavailable", error))?
@@ -582,8 +592,8 @@ impl ApplicationState {
         let session_id =
             SessionId::from_str(&session).map_err(|_error| invalid_parameter("session_id"))?;
         let status = self
-            .runtime
-            .query(move |dispatch| dispatch.session_status(&session_id))
+            .readers
+            .read(move |dispatch| dispatch.session_status(&session_id))
             .map_err(|error| application_error("dispatch_unavailable", error))?
             .map_err(|error| application_error("session_unknown", error))?;
         serde_json::to_value(status)
@@ -592,8 +602,8 @@ impl ApplicationState {
 
     fn session_list(&self) -> Result<Value, ErrorObject> {
         let sessions = self
-            .runtime
-            .query(|dispatch| dispatch.list_sessions())
+            .readers
+            .read(|dispatch| dispatch.list_sessions())
             .map_err(|error| application_error("dispatch_unavailable", error))?
             .map_err(|error| application_error("sessions_unavailable", error))?;
         Ok(json!({"sessions": sessions}))
@@ -766,8 +776,8 @@ async fn notify_progress(state: Arc<ApplicationState>, notifications: Notificati
 /// Pushes every event committed after startup to connected clients, in order.
 async fn notify_committed_events(state: Arc<ApplicationState>, notifications: NotificationHandle) {
     let mut cursor = state
-        .runtime
-        .query(|dispatch| {
+        .readers
+        .read(|dispatch| {
             dispatch.list_events(&EventFilter {
                 newest_first: true,
                 limit: Some(1),
@@ -781,8 +791,8 @@ async fn notify_committed_events(state: Arc<ApplicationState>, notifications: No
     loop {
         let after = cursor;
         let events = state
-            .runtime
-            .query(move |dispatch| {
+            .readers
+            .read(move |dispatch| {
                 dispatch.list_events(&EventFilter {
                     after_cursor: after,
                     ..EventFilter::default()

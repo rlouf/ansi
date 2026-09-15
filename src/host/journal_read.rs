@@ -3,9 +3,14 @@
 //! A frontend that owns its runtime reads the journal through the runtime's
 //! own dispatch connection. A frontend attached to a server never opens the
 //! store: every read becomes an `ansi.journal.read` request, so the same
-//! projections work over a forwarded socket on another machine.
+//! projections work over a forwarded socket on another machine. The server
+//! answers those requests from [`JournalReaders`], a pool of read-only
+//! connections that never waits behind the runtime actor's mailbox.
 
 use std::borrow::Borrow;
+use std::path::Path;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
 
 use ansi_dispatch::{Attempt, Dispatch, DispatchError, QueueItem, QueueItemId, Session, SessionId};
 use ansi_journal::{Event, EventFilter};
@@ -15,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::remote::IpcClient;
+use super::runtime::RuntimeError;
 
 /// The journal reads a frontend needs, independent of where the store lives.
 pub trait JournalRead {
@@ -82,6 +88,96 @@ impl JournalRead for Dispatch {
 
 /// The ipc method that answers journal reads for attached frontends.
 pub const JOURNAL_READ_METHOD: &str = "ansi.journal.read";
+
+/// A read waiting for a free connection.
+type ReadJob = Box<dyn FnOnce(&Dispatch) + Send>;
+
+/// Read-only journal connections that answer independently of the runtime actor.
+///
+/// The actor owns the writing connection and serializes every mutation and
+/// refresh behind one mailbox, so a read queued there waits for whatever
+/// work precedes it. Reads for attached frontends run here instead, each on
+/// its own read-only connection. The store's write-ahead log lets a read
+/// proceed while the actor commits, and every read observes each event that
+/// was committed before it began.
+pub struct JournalReaders {
+    jobs: mpsc::Sender<ReadJob>,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+impl JournalReaders {
+    /// Opens `workers` read-only connections to the store at `database`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the store cannot be opened read-only or
+    /// a reader thread cannot start.
+    pub fn open(database: &Path, workers: usize) -> Result<Self, RuntimeError> {
+        let (jobs, receiver) = mpsc::channel::<ReadJob>();
+        let receiver = Arc::new(Mutex::new(receiver));
+        let mut handles = Vec::new();
+        for index in 0..workers.max(1) {
+            let dispatch = Dispatch::open_read_only_waiting(database).map_err(|error| {
+                RuntimeError::new(format!("cannot open a journal reader: {error}"))
+            })?;
+            let receiver = Arc::clone(&receiver);
+            let handle = thread::Builder::new()
+                .name(format!("ansi-journal-reader-{index}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let Ok(receiver) = receiver.lock() else {
+                                return;
+                            };
+                            receiver.recv()
+                        };
+                        let Ok(job) = job else {
+                            return;
+                        };
+                        job(&dispatch);
+                    }
+                })
+                .map_err(|error| {
+                    RuntimeError::new(format!("cannot start a journal reader: {error}"))
+                })?;
+            handles.push(handle);
+        }
+        Ok(Self {
+            jobs,
+            workers: handles,
+        })
+    }
+
+    /// Runs `read` on the next free connection and returns its result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the readers have stopped.
+    pub fn read<T>(
+        &self,
+        read: impl FnOnce(&Dispatch) -> T + Send + 'static,
+    ) -> Result<T, RuntimeError>
+    where
+        T: Send + 'static,
+    {
+        let (reply, receiver) = mpsc::channel();
+        let job: ReadJob = Box::new(move |dispatch: &Dispatch| {
+            let _sent = reply.send(read(dispatch));
+        });
+        self.jobs
+            .send(job)
+            .map_err(|_error| RuntimeError::new("the journal readers have stopped"))?;
+        receiver
+            .recv()
+            .map_err(|_error| RuntimeError::new("a journal reader stopped during a read"))
+    }
+
+    /// Returns how many connections answer reads.
+    #[must_use]
+    pub fn connections(&self) -> usize {
+        self.workers.len()
+    }
+}
 
 /// Reads the journal by asking the runtime, through its `ansi.journal.read`
 /// method, whether that runtime lives in another process, on another
