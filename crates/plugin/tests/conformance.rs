@@ -1,6 +1,6 @@
 use ansi_plugin::{
-    Decision, ErrorCode, Grants, Permission, Source, ToolCatalogue, ToolSpec, decide,
-    parse_manifest,
+    decide, parse_manifest, Decision, ErrorCode, Grants, Permission, Source, ToolCatalogue,
+    ToolSpec,
 };
 use serde_json::json;
 
@@ -41,11 +41,9 @@ tools:
             input_schema: policy.input_schema.clone(),
         },
     );
-    assert!(
-        catalogue
-            .validate("search", &json!({"mode":"safe","limit":10}))
-            .is_ok()
-    );
+    assert!(catalogue
+        .validate("search", &json!({"mode":"safe","limit":10}))
+        .is_ok());
     for input in [
         json!({"mode":"unsafe"}),
         json!({"mode":"safe","limit":21}),

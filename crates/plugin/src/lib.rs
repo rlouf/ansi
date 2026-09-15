@@ -18,7 +18,7 @@ pub use command::{
 };
 pub use invocation::{ErrorCode, PluginError};
 pub use manifest::{
-    AuthKind, AuthSpec, IdentitySpec, MANIFEST_VERSION, ManifestError, OAuthProvider,
-    PluginManifest, PluginName, ServerSpec, Transport, kebab_case, parse_manifest,
+    kebab_case, parse_manifest, AuthKind, AuthSpec, IdentitySpec, ManifestError, OAuthProvider,
+    PluginManifest, PluginName, ServerSpec, Transport, MANIFEST_VERSION,
 };
-pub use permission::{Decision, Grants, Permission, Source, decide};
+pub use permission::{decide, Decision, Grants, Permission, Source};

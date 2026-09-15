@@ -31,8 +31,9 @@ mod host_model;
 pub mod interactive;
 pub mod journal_read;
 pub mod local_server;
-pub mod owned_runtime;
 pub mod mcp;
+pub(crate) mod observation;
+pub mod owned_runtime;
 pub mod plugins;
 pub mod project_revision;
 pub mod projection;
@@ -41,7 +42,6 @@ pub mod runtime;
 pub mod runtime_services;
 pub mod server;
 pub mod services;
-pub(crate) mod observation;
 mod shell_backend;
 pub(crate) mod terminal;
 mod timeline;
@@ -55,10 +55,10 @@ pub use interactive::{
     ShellCommandRecord, append_session_event, instructions_with_skills, session_name_event,
     shell_binding_event, shell_command_event, validate_session_name,
 };
-pub use journal_read::{JournalRead, JournalClient};
+pub use journal_read::{JournalClient, JournalRead};
 pub use local_server::LocalServer;
-pub use owned_runtime::{OwnedRuntime, OwnedRuntimeStart, OwnershipError};
 pub use mcp::{McpClient, McpError};
+pub use owned_runtime::{OwnedRuntime, OwnedRuntimeStart, OwnershipError};
 pub use project_revision::{
     ActiveAgent, ActiveProjectStatus, ExecutorProfile, ExecutorReuse, Project, ProjectError,
     ProjectRevision, ProjectRevisionStore,

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use ansi_substrate::{Hash, hash_bytes};
+use ansi_substrate::{hash_bytes, Hash};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
