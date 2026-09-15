@@ -24,15 +24,15 @@ use crate::interpreter::{
 };
 
 /// The agent runner's model-call event.
-pub(crate) const MODEL_CALL_EVENT: &str = "zeta.model_call.completed";
+pub(crate) const MODEL_CALL_EVENT: &str = "ansi.model_call.completed";
 /// The agent runner's accepted-tool-call event.
-pub(crate) const TOOL_STARTED_EVENT: &str = "zeta.tool_call.started";
+pub(crate) const TOOL_STARTED_EVENT: &str = "ansi.tool_call.started";
 /// The agent runner's successful tool-result event.
-pub(crate) const TOOL_COMPLETED_EVENT: &str = "zeta.tool_call.completed";
+pub(crate) const TOOL_COMPLETED_EVENT: &str = "ansi.tool_call.completed";
 /// The agent runner's failed tool-result event.
-pub(crate) const TOOL_FAILED_EVENT: &str = "zeta.tool_call.failed";
+pub(crate) const TOOL_FAILED_EVENT: &str = "ansi.tool_call.failed";
 /// The agent runner's aborted-turn event.
-pub(crate) const TURN_FAILED_EVENT: &str = "zeta.turn.failed";
+pub(crate) const TURN_FAILED_EVENT: &str = "ansi.turn.failed";
 
 /// Reads one dispatch database as transcripts.
 pub struct Projection<'a> {
@@ -620,12 +620,12 @@ fn tool_kind(capability_id: Option<&CapabilityId>) -> ToolKind {
         return ToolKind::Other;
     };
     match capability_id.as_str() {
-        "zeta.bash" => ToolKind::Shell,
-        "zeta.read" => ToolKind::Read,
-        "zeta.write" => ToolKind::Write,
-        "zeta.edit" | "zeta.patch" => ToolKind::Edit,
-        "zeta.ls" => ToolKind::List,
-        "zeta.grep" | "zeta.ast_grep" => ToolKind::Search,
+        "ansi.bash" => ToolKind::Shell,
+        "ansi.read" => ToolKind::Read,
+        "ansi.write" => ToolKind::Write,
+        "ansi.edit" | "ansi.patch" => ToolKind::Edit,
+        "ansi.ls" => ToolKind::List,
+        "ansi.grep" | "ansi.ast_grep" => ToolKind::Search,
         _other => ToolKind::Other,
     }
 }
@@ -900,7 +900,7 @@ mod tests {
                 (
                     1,
                     TOOL_STARTED_EVENT,
-                    json!({"name": "Bash", "capability_id": "zeta.bash", "input": {"command": "pwd"}}),
+                    json!({"name": "Bash", "capability_id": "ansi.bash", "input": {"command": "pwd"}}),
                 ),
                 (
                     2,
@@ -1002,7 +1002,7 @@ mod tests {
                          "stdout_truncated": false, "stderr_truncated": false},
         });
         let events = tool_finished(
-            Some(&id("zeta.bash")),
+            Some(&id("ansi.bash")),
             "exec_command",
             bash.as_object().unwrap(),
         );
@@ -1014,7 +1014,7 @@ mod tests {
         let edit = json!({"ok": true, "metadata": {"path": "src/lib.rs"}});
         assert_eq!(
             tool_finished(
-                Some(&id("zeta.patch")),
+                Some(&id("ansi.patch")),
                 "apply_patch",
                 edit.as_object().unwrap()
             ),
@@ -1022,7 +1022,7 @@ mod tests {
         );
         let failed = json!({"ok": false, "error": {"code": "missing", "message": "no file"}});
         assert_eq!(
-            tool_finished(Some(&id("zeta.read")), "read", failed.as_object().unwrap()),
+            tool_finished(Some(&id("ansi.read")), "read", failed.as_object().unwrap()),
             vec![InterpreterEvent::Error("read: no file".to_owned())]
         );
     }
@@ -1047,12 +1047,12 @@ mod tests {
     fn started_tools_render_as_shell_commands_or_actions() {
         let input = json!({"command": "ls -la"}).as_object().cloned().unwrap();
         assert_eq!(
-            tool_started(Some(&id("zeta.bash")), "exec_command", &input),
+            tool_started(Some(&id("ansi.bash")), "exec_command", &input),
             InterpreterEvent::ShellCommand("ls -la".to_owned())
         );
         let input = json!({"path": "README.md"}).as_object().cloned().unwrap();
         assert_eq!(
-            tool_started(Some(&id("zeta.read")), "read", &input),
+            tool_started(Some(&id("ansi.read")), "read", &input),
             InterpreterEvent::ActionStarted(ActionSummary::Read {
                 path: "README.md".to_owned()
             })

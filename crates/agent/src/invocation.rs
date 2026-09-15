@@ -19,7 +19,7 @@ fn default_tool_choice() -> Value {
 }
 
 fn default_event_source() -> String {
-    "zeta".to_owned()
+    "ansi".to_owned()
 }
 
 /// Carries environmental values that participate in prompt identity.
@@ -28,7 +28,7 @@ fn default_event_source() -> String {
 ///
 /// ```
 /// let environment = ansi_agent::PromptEnvironment {
-///     working_directory: "/workspace/zeta".to_owned(),
+///     working_directory: "/workspace/ansi".to_owned(),
 ///     calendar_date: "2026-08-12".to_owned(),
 /// };
 /// assert_eq!(environment.calendar_date, "2026-08-12");

@@ -3912,7 +3912,7 @@ mod tests {
                     .record(
                         "agent-model-1",
                         &DraftEvent {
-                            event_type: "zeta.model_call.completed".to_owned(),
+                            event_type: "ansi.model_call.completed".to_owned(),
                             source: format!("agent:{}", task.agent.slug),
                             payload: Map::new(),
                             idempotency_key: Some("model:1".to_owned()),
@@ -3967,7 +3967,7 @@ mod tests {
         let dispatch = Dispatch::open(&database).expect("read dispatch journal");
         let events = dispatch
             .list_events(&EventFilter {
-                event_type: Some("zeta.model_call.completed".to_owned()),
+                event_type: Some("ansi.model_call.completed".to_owned()),
                 ..EventFilter::default()
             })
             .expect("agent step events");

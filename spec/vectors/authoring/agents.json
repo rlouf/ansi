@@ -1,5 +1,5 @@
 {
-  "format": "zeta-authoring-v1",
+  "format": "ansi-authoring-v1",
   "description": "Portable authored declarations, validation, normalization, and language-neutral manifest identities. Filesystem discovery and executable process metadata are excluded.",
   "agents": {
     "valid": [
@@ -38,14 +38,14 @@
       {
         "name": "complete declaration",
         "path": "agents/slack-qa.md",
-        "source_utf8": "---\nname: Slack Q&A\ndescription: Answers workspace questions.\nenabled: true\nsession: shared\nmodel: qwen3.6\nexecutor:\n  provider: modal\n  config:\n    retries: 3\n    timeout: 1.5\n    enabled: true\n    regions: [eu-west, us-east]\n    fallback: null\naccepts:\n  - event: slack.message.received\n    filter:\n      channel_ids: [C123]\n    idempotency_key: \"slack:{team_id}:{message_ts}\"\npublishes:\n  - event: slack.message.post\n    with:\n      channel_ids: [C123]\n    idempotency_key: \"post:{message_id}\"\nreturns:\n  - support.completed\nskills:\n  - code-review\nschedules:\n  - cron: \"0 18 * * 0\"\n    timezone: Europe/Paris\n    catchup: latest\nretry:\n  max_attempts: 3\n  backoff_seconds: 1.5\nbase_dir: /srv/zeta\nwrites:\n  paths: [docs/**.md]\n---\nUser asked: {{ event.payload.text }}\n",
+        "source_utf8": "---\nname: Slack Q&A\ndescription: Answers workspace questions.\nenabled: true\nsession: shared\nmodel: qwen3.6\nexecutor:\n  provider: modal\n  config:\n    retries: 3\n    timeout: 1.5\n    enabled: true\n    regions: [eu-west, us-east]\n    fallback: null\naccepts:\n  - event: slack.message.received\n    filter:\n      channel_ids: [C123]\n    idempotency_key: \"slack:{team_id}:{message_ts}\"\npublishes:\n  - event: slack.message.post\n    with:\n      channel_ids: [C123]\n    idempotency_key: \"post:{message_id}\"\nreturns:\n  - support.completed\nskills:\n  - code-review\nschedules:\n  - cron: \"0 18 * * 0\"\n    timezone: Europe/Paris\n    catchup: latest\nretry:\n  max_attempts: 3\n  backoff_seconds: 1.5\nbase_dir: /srv/ansi\nwrites:\n  paths: [docs/**.md]\n---\nUser asked: {{ event.payload.text }}\n",
         "expected": {
           "accepts": [
             "slack.message.received",
             "agent.slack-qa.scheduled"
           ],
-          "base_dir": "/srv/zeta",
-          "content_address": "b3:b5b8f9630c96d13e0c8e1d1fb226f0fc5135718858cc358e61f467c03806b91f",
+          "base_dir": "/srv/ansi",
+          "content_address": "b3:5ae4ea5eb5478d2bad638ab763bcb3feadd22f1a7ca1a6a76c6889fc929294ec",
           "description": "Answers workspace questions.",
           "egress": [
             {
@@ -117,7 +117,7 @@
           ],
           "skills_inherit": false,
           "slug": "slack-qa",
-          "source": "---\nname: Slack Q&A\ndescription: Answers workspace questions.\nenabled: true\nsession: shared\nmodel: qwen3.6\nexecutor:\n  provider: modal\n  config:\n    retries: 3\n    timeout: 1.5\n    enabled: true\n    regions: [eu-west, us-east]\n    fallback: null\naccepts:\n  - event: slack.message.received\n    filter:\n      channel_ids: [C123]\n    idempotency_key: \"slack:{team_id}:{message_ts}\"\npublishes:\n  - event: slack.message.post\n    with:\n      channel_ids: [C123]\n    idempotency_key: \"post:{message_id}\"\nreturns:\n  - support.completed\nskills:\n  - code-review\nschedules:\n  - cron: \"0 18 * * 0\"\n    timezone: Europe/Paris\n    catchup: latest\nretry:\n  max_attempts: 3\n  backoff_seconds: 1.5\nbase_dir: /srv/zeta\nwrites:\n  paths: [docs/**.md]\n---\nUser asked: {{ event.payload.text }}\n"
+          "source": "---\nname: Slack Q&A\ndescription: Answers workspace questions.\nenabled: true\nsession: shared\nmodel: qwen3.6\nexecutor:\n  provider: modal\n  config:\n    retries: 3\n    timeout: 1.5\n    enabled: true\n    regions: [eu-west, us-east]\n    fallback: null\naccepts:\n  - event: slack.message.received\n    filter:\n      channel_ids: [C123]\n    idempotency_key: \"slack:{team_id}:{message_ts}\"\npublishes:\n  - event: slack.message.post\n    with:\n      channel_ids: [C123]\n    idempotency_key: \"post:{message_id}\"\nreturns:\n  - support.completed\nskills:\n  - code-review\nschedules:\n  - cron: \"0 18 * * 0\"\n    timezone: Europe/Paris\n    catchup: latest\nretry:\n  max_attempts: 3\n  backoff_seconds: 1.5\nbase_dir: /srv/ansi\nwrites:\n  paths: [docs/**.md]\n---\nUser asked: {{ event.payload.text }}\n"
         }
       },
       {
@@ -720,7 +720,7 @@
       {
         "name": "review",
         "body_utf8": "Review.\n",
-        "expected_object_id": "b3:643b381d7ea7b744b62191889dee1ed95a61208945298b581086b47f970ee8c0"
+        "expected_object_id": "b3:a5379e3150bf0a4c3959e87101b01715d543a1f1a6b0b2c6bf7a3a91511faf3f"
       }
     ],
     "skill_markdown": [
@@ -820,8 +820,8 @@
   "projects": {
     "language_neutral_contract": true,
     "fixture": "portable_project",
-    "expected_project_id": "project:b3:7b79f0a56d460558774915694dbdb64109da7750f160d0bc475dac18a8646f5f",
-    "expected_worker_execution_id": "execution_manifest:b3:6ba3f84b95bbc9f0a0e1cdb5986b3c5850a23c073e29786f89ea0c71339b6d77",
+    "expected_project_id": "project:b3:7a44c48660a9eb9adb50055838e35bf68feb11418d94d94a2a6f4c722e20b330",
+    "expected_worker_execution_id": "execution_manifest:b3:5fdf8b7f6aff8a7d3bf2803240a16a923567ae316272a7c0f90d65764e6a5cb2",
     "excluded_fields": [
       "command",
       "callable",

@@ -355,7 +355,7 @@ impl<'a> AgentRunner<'a> {
         let call_event_id = parsed.call_id.clone();
         let call_draft = tool_draft(
             invocation,
-            "zeta.tool_call.started",
+            "ansi.tool_call.started",
             call_payload.clone(),
             &call_event_id,
             assistant_event_id,
@@ -428,9 +428,9 @@ impl<'a> AgentRunner<'a> {
             .and_then(|value| value.get("ok"))
             == Some(&Value::Bool(false))
         {
-            "zeta.tool_call.failed"
+            "ansi.tool_call.failed"
         } else {
-            "zeta.tool_call.completed"
+            "ansi.tool_call.completed"
         };
         let result_object_id =
             record_tool_result_trace(&mut result.trace, &result_payload, &call_object_id)?;
@@ -776,7 +776,7 @@ impl<'a> AgentRunner<'a> {
         result.steps.push(StepName::AbortRun);
         let draft = draft_with_invocation_context(
             invocation,
-            "zeta.turn.failed".to_owned(),
+            "ansi.turn.failed".to_owned(),
             invocation.event_source.clone(),
             object(json!({
                 "_timeline_type": "turn_aborted",
@@ -787,7 +787,7 @@ impl<'a> AgentRunner<'a> {
             caused_by,
         );
         let event_id = format!(
-            "zeta.turn.failed:{}",
+            "ansi.turn.failed:{}",
             invocation.run_id.as_deref().unwrap_or("agent")
         );
         self.record_durable_draft(&mut result, &event_id, draft)?;
@@ -900,15 +900,15 @@ impl CapabilitySet {
                 )));
             };
             let kind = match declaration.id.as_str() {
-                "zeta.query_content"
-                | "zeta.transform_content"
-                | "zeta.finish"
-                | "zeta.query_log" => {
+                "ansi.query_content"
+                | "ansi.transform_content"
+                | "ansi.finish"
+                | "ansi.query_log" => {
                     return Err(AgentError::invocation(format!(
                         "unsupported capability grant: {id}"
                     )));
                 }
-                "zeta.query_context_budget" => RouteKind::QueryContextBudget,
+                "ansi.query_context_budget" => RouteKind::QueryContextBudget,
                 _ => RouteKind::External(Box::new((*declaration).clone())),
             };
             set.add_route(
@@ -927,7 +927,7 @@ impl CapabilitySet {
         if !invocation.publishable_events.is_empty() && invocation.source_queue_item_id.is_some() {
             set.add_internal(
                 "publish_event",
-                "zeta.publish_event",
+                "ansi.publish_event",
                 "Request an event when this agent attempt completes successfully.",
                 object(json!({
                     "type": "object",
@@ -945,7 +945,7 @@ impl CapabilitySet {
         if invocation.source_queue_item_id.is_some() {
             set.add_internal(
                 "wait_for",
-                "zeta.wait_for",
+                "ansi.wait_for",
                 "End this run and resume when a matching event arrives.",
                 object(json!({
                     "type": "object",
@@ -966,7 +966,7 @@ impl CapabilitySet {
         {
             set.add_internal(
                 "cancel",
-                "zeta.cancel",
+                "ansi.cancel",
                 "Cancel an active wait or pending deferred publication from this session.",
                 object(json!({
                     "type": "object",
@@ -1317,10 +1317,10 @@ fn model_draft(
 ) -> DraftEvent {
     draft_with_invocation_context(
         invocation,
-        "zeta.model_call.completed".to_owned(),
+        "ansi.model_call.completed".to_owned(),
         invocation.event_source.clone(),
         payload,
-        Some(format!("zeta.model_call.completed:{event_id}")),
+        Some(format!("ansi.model_call.completed:{event_id}")),
         caused_by,
     )
 }
@@ -1379,7 +1379,7 @@ fn record_model_trace(
     }
     let assistant_id = trace.insert_object(Object {
         kind: "assistant_message".to_owned(),
-        schema: "zeta.model_output.v1".to_owned(),
+        schema: "ansi.model_output.v1".to_owned(),
         data: object(json!({
             "message": message,
             "model_output": {"message": message},
@@ -1422,7 +1422,7 @@ fn record_tool_call_trace(
     }
     let call_object_id = trace.insert_object(Object {
         kind: "tool_call".to_owned(),
-        schema: "zeta.tool_call.v1".to_owned(),
+        schema: "ansi.tool_call.v1".to_owned(),
         data,
         links: vec![assistant_object_id.to_owned()],
     })?;
@@ -1451,7 +1451,7 @@ fn record_tool_result_trace(
     }
     let result_object_id = trace.insert_object(Object {
         kind: "tool_result".to_owned(),
-        schema: "zeta.tool_result.v1".to_owned(),
+        schema: "ansi.tool_result.v1".to_owned(),
         data,
         links: vec![call_object_id.to_owned()],
     })?;

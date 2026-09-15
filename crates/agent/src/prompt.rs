@@ -170,7 +170,7 @@ struct MessageEntry {
 ///     ..PromptInput::default()
 /// };
 /// let environment = PromptEnvironment {
-///     working_directory: "/workspace/zeta".to_owned(),
+///     working_directory: "/workspace/ansi".to_owned(),
 ///     calendar_date: "2026-08-12".to_owned(),
 /// };
 /// let prompt = build_prompt(&input, &environment).unwrap();
@@ -328,7 +328,7 @@ pub fn build_prompt(
         .map_err(|error| AgentError::trace(error.to_string()))?;
     let prompt_object_id = trace.insert_object(Object {
         kind: "prompt".to_owned(),
-        schema: "zeta.prompt.v2".to_owned(),
+        schema: "ansi.prompt.v2".to_owned(),
         data: object(json!({
             "payload_address": hash_bytes(&payload_bytes).to_string(),
         })),
@@ -377,7 +377,7 @@ fn insert_component(
     }
     trace.insert_object(Object {
         kind: component.kind.clone(),
-        schema: "zeta.prompt_component.v2".to_owned(),
+        schema: "ansi.prompt_component.v2".to_owned(),
         data,
         links: component.links.clone(),
     })

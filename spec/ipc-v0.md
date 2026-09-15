@@ -1,7 +1,7 @@
-# Zeta inter-process protocol, version 0 (`ipc-v0`)
+# ansi inter-process protocol, version 0 (`ipc-v0`)
 
 Status: normative.
-Audience: anyone implementing a Zeta peer or runtime in any language.
+Audience: anyone implementing an ansi peer or runtime in any language.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT, and MAY are to be
 interpreted as described in RFC 2119.
@@ -197,7 +197,7 @@ returns a server error with `data.code: "unsupported_version"` and
   "id":1,
   "result":{
     "protocol_version":0,
-    "runtime":{"name":"zeta","version":"0.1.0"},
+    "runtime":{"name":"ansi","version":"0.1.0"},
     "roles":["source","provider"],
     "config":{},
     "heartbeat_seconds":10,

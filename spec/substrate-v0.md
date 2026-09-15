@@ -1,9 +1,9 @@
-# Zeta substrate, version 0 (`substrate-v0`)
+# ansi substrate, version 0 (`substrate-v0`)
 
 Status: normative.
 
 This specification defines the identity model shared by the Python substrate
-and the Rust `zeta-substrate` package (`zeta_substrate` in Rust code). It
+and the Rust `ansi-substrate` package (`ansi_substrate` in Rust code). It
 defines immutable values, canonical JSON, BLAKE3 addresses, and mutable refs.
 It does not define a journal schema or a durable substrate-store format.
 
@@ -118,9 +118,9 @@ The active contexts are frozen verbatim:
 
 | identity | context |
 |---|---|
-| object | `zeta-os 2026-08 cas object` |
-| derivation | `zeta-os 2026-08 cas derivation` |
-| journal entry or deterministic chain link | `zeta-os 2026-08 cas chain` |
+| object | `ansi 2026-09 cas object` |
+| derivation | `ansi 2026-09 cas derivation` |
+| journal entry or deterministic chain link | `ansi 2026-09 cas chain` |
 
 Durable runtime ids such as `evt_`, `qi_`, `att_`, `run_`, `pub_`, and
 `wait_` are semantic identifiers, not content addresses.
@@ -162,15 +162,15 @@ The Python substrate stores Objects, Derivations, and Refs. It resolves only
 the address syntax in §3. Prefix resolution applies to the 64-character BLAKE3
 digest.
 
-The Rust `zeta-substrate` package contains the value types and a content
+The Rust `ansi-substrate` package contains the value types and a content
 `BlobStore`. The blob store uses the `Fanout2` layout under its configured
 root. The package does not yet persist Objects, Derivations, or Refs.
 Backend-neutral journal values, chaining, verification, and in-memory
-conformance live in the sibling `zeta-journal` package; neither package owns a
+conformance live in the sibling `ansi-journal` package; neither package owns a
 database or durable journal adapter.
 
-The `zeta-ipc` crate carries addresses as protocol data. It validates address
-syntax locally and does not depend on `zeta-substrate` or a hashing library.
+The `ansi-ipc` crate carries addresses as protocol data. It validates address
+syntax locally and does not depend on `ansi-substrate` or a hashing library.
 
 ## 6. Conformance vectors
 
@@ -190,8 +190,8 @@ and Rust MUST read the same files in their tests.
 
 ansi implements this specification in `crates/substrate` and mints every
 runtime identity through `derive` under one of the domains below. The
-`zeta-os` contexts above stay frozen; these contexts are ansi's and are
-listed here so no implementation reuses a context another already owns.
+substrate contexts above stay frozen; the runtime contexts are listed here
+so no implementation reuses a context another already owns.
 
 | Domain | Context | Identity bytes |
 |---|---|---|

@@ -1,7 +1,7 @@
 {
   "version": 2,
   "environment": {
-    "working_directory": "/workspace/zeta",
+    "working_directory": "/workspace/ansi",
     "calendar_date": "2026-08-12"
   },
   "cases": [
@@ -35,7 +35,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:836635ef9164484efd259330b8b1d9578b3894f506c80908aa29c46899f53971"
+            "object_id": "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e"
           },
           {
             "kind": "tool_descriptor_set",
@@ -47,7 +47,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:429b58b0f2ff2126537013e92f711c7a77b5eb6e25ccd2a6574c5a7b4da0fad3"
+            "object_id": "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd"
           },
           {
             "kind": "user_message",
@@ -57,17 +57,17 @@
               "context": "",
               "message": {
                 "role": "user",
-                "content": "Say hello.\n\ncwd:\n/workspace/zeta"
+                "content": "Say hello.\n\ncwd:\n/workspace/ansi"
               }
             },
             "message": {
               "role": "user",
-              "content": "Say hello.\n\ncwd:\n/workspace/zeta"
+              "content": "Say hello.\n\ncwd:\n/workspace/ansi"
             },
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:7d644e4546438a0c8d5a2626e10c37bbdf93d5e7707c1b25f85f2d39b673a3d6"
+            "object_id": "b3:34f3d07aabd26d19b57eaac4bd8920258ae76dcc983aed23f17c2673e0701616"
           }
         ],
         "model_input": {
@@ -78,7 +78,7 @@
             },
             {
               "role": "user",
-              "content": "Say hello.\n\ncwd:\n/workspace/zeta"
+              "content": "Say hello.\n\ncwd:\n/workspace/ansi"
             }
           ],
           "tools": [],
@@ -97,7 +97,7 @@
             },
             {
               "role": "user",
-              "content": "Say hello.\n\ncwd:\n/workspace/zeta"
+              "content": "Say hello.\n\ncwd:\n/workspace/ansi"
             }
           ],
           "temperature": 0.2,
@@ -106,57 +106,30 @@
             "include_usage": true
           }
         },
-        "prompt_object_id": "b3:2ae374b30ba1b18b040b9334fae1f2ec9f8dd2374ba671d162edc64cc21fa89f",
+        "prompt_object_id": "b3:17f0972008da1ecac375dd790c2dbd1a4188291ea133b82b55d3625fb81dd635",
         "component_object_ids": [
-          "b3:836635ef9164484efd259330b8b1d9578b3894f506c80908aa29c46899f53971",
-          "b3:429b58b0f2ff2126537013e92f711c7a77b5eb6e25ccd2a6574c5a7b4da0fad3",
-          "b3:7d644e4546438a0c8d5a2626e10c37bbdf93d5e7707c1b25f85f2d39b673a3d6"
+          "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
+          "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
+          "b3:34f3d07aabd26d19b57eaac4bd8920258ae76dcc983aed23f17c2673e0701616"
         ],
         "objects": [
           {
-            "id": "b3:2ae374b30ba1b18b040b9334fae1f2ec9f8dd2374ba671d162edc64cc21fa89f",
+            "id": "b3:17f0972008da1ecac375dd790c2dbd1a4188291ea133b82b55d3625fb81dd635",
             "kind": "prompt",
-            "schema": "zeta.prompt.v2",
+            "schema": "ansi.prompt.v2",
             "data": {
-              "payload_address": "b3:9184dd865e2a6813a1e88bf8ef462f52a1b78407259f05d4af2b47f22ef95440"
+              "payload_address": "b3:d046aa0ca78eabc9dfaf160d1f3a84dc9f713efd26781b4fd3bdd866cab9b58e"
             },
             "links": [
-              "b3:836635ef9164484efd259330b8b1d9578b3894f506c80908aa29c46899f53971",
-              "b3:429b58b0f2ff2126537013e92f711c7a77b5eb6e25ccd2a6574c5a7b4da0fad3",
-              "b3:7d644e4546438a0c8d5a2626e10c37bbdf93d5e7707c1b25f85f2d39b673a3d6"
+              "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
+              "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
+              "b3:34f3d07aabd26d19b57eaac4bd8920258ae76dcc983aed23f17c2673e0701616"
             ]
           },
           {
-            "id": "b3:429b58b0f2ff2126537013e92f711c7a77b5eb6e25ccd2a6574c5a7b4da0fad3",
-            "kind": "tool_descriptor_set",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "allowed_tools": [],
-              "tools": [],
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:7d644e4546438a0c8d5a2626e10c37bbdf93d5e7707c1b25f85f2d39b673a3d6",
-            "kind": "user_message",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "objective": "Say hello.",
-              "expanded_objective": "Say hello.",
-              "context": "",
-              "message": {
-                "role": "user",
-                "content": "Say hello.\n\ncwd:\n/workspace/zeta"
-              },
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:836635ef9164484efd259330b8b1d9578b3894f506c80908aa29c46899f53971",
+            "id": "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
             "kind": "system_prompt",
-            "schema": "zeta.prompt_component.v2",
+            "schema": "ansi.prompt_component.v2",
             "data": {
               "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
               "base_prompt": "Answer plainly.",
@@ -168,17 +141,44 @@
               "representation": "full"
             },
             "links": []
+          },
+          {
+            "id": "b3:34f3d07aabd26d19b57eaac4bd8920258ae76dcc983aed23f17c2673e0701616",
+            "kind": "user_message",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "objective": "Say hello.",
+              "expanded_objective": "Say hello.",
+              "context": "",
+              "message": {
+                "role": "user",
+                "content": "Say hello.\n\ncwd:\n/workspace/ansi"
+              },
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
+            "kind": "tool_descriptor_set",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "allowed_tools": [],
+              "tools": [],
+              "representation": "full"
+            },
+            "links": []
           }
         ],
         "derivations": [
           {
-            "id": "b3:4ea70c77ba74b3b523524a6c8263d3509b32faf77dac90c5a1c049ebd3a2395f",
+            "id": "b3:31f57aa59c2db1b6444f139c571fe5786a72d496ab00ebda22bbb5b0479ebc4f",
             "producer": "PromptBuilder",
-            "output_id": "b3:2ae374b30ba1b18b040b9334fae1f2ec9f8dd2374ba671d162edc64cc21fa89f",
+            "output_id": "b3:17f0972008da1ecac375dd790c2dbd1a4188291ea133b82b55d3625fb81dd635",
             "input_ids": [
-              "b3:836635ef9164484efd259330b8b1d9578b3894f506c80908aa29c46899f53971",
-              "b3:429b58b0f2ff2126537013e92f711c7a77b5eb6e25ccd2a6574c5a7b4da0fad3",
-              "b3:7d644e4546438a0c8d5a2626e10c37bbdf93d5e7707c1b25f85f2d39b673a3d6"
+              "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
+              "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
+              "b3:34f3d07aabd26d19b57eaac4bd8920258ae76dcc983aed23f17c2673e0701616"
             ],
             "params": {
               "max_tokens": 64,
@@ -226,7 +226,7 @@
         "allowed_capabilities": [
           "test.lookup"
         ],
-        "context": "Repository: zeta",
+        "context": "Repository: ansi",
         "tools": [
           {
             "type": "function",
@@ -271,7 +271,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:f510e823051f61578ace2a810de5166a1c4e82e767ae916953290db85071b013"
+            "object_id": "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996"
           },
           {
             "kind": "tool_descriptor_set",
@@ -305,19 +305,19 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:cc65231d53af0471c6bb054c9918429a1147dc7a42a6be04297808e6c4e16c91"
+            "object_id": "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7"
           },
           {
             "kind": "project_context",
             "data": {
-              "content_address": "b3:8b88f5be3aade737cdf2d5fb065b2228c763a67843f49048e1a60d72ddcd7dfb",
+              "content_address": "b3:3c3c7923252d7091065799a32530a72aef41b2fbc145c5d8e06ad4800f4f8b5b",
               "chars": 16
             },
             "message": null,
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:9f2bf93e73a7c393d781f504f9653716e016d1f82d4bdbc442b89f1d2e9ce330"
+            "object_id": "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8"
           },
           {
             "kind": "user_message",
@@ -339,7 +339,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:ef48a2bff30310d6719b6769a9decedf026ef41862c3972a65add2029a081f75"
+            "object_id": "b3:56e16e17f02456e66814a56d52d285feeba0ae103227d9cd5ff68e92cf3f4df7"
           },
           {
             "kind": "assistant_message",
@@ -391,7 +391,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:88b372ff4ac68c2165e6290afec56454e6fbfdd1eb58eb665cdcae36f011bba8"
+            "object_id": "b3:dee18d3e85c7fd726b443fd55e1dc11638d34cea768a999f1bf7a712a7ea4738"
           },
           {
             "kind": "tool_result",
@@ -421,27 +421,27 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:e256822c651044cfa324461017f7859bdeba950208cb5c1884e17b1a8ed1671c"
+            "object_id": "b3:490ab532f3743ca459067af4df03ed7d9ba87f6d0ca3aad89d37215c2da52808"
           },
           {
             "kind": "user_message",
             "data": {
               "objective": "Summarize the result.",
               "expanded_objective": "Summarize the result.",
-              "context": "Repository: zeta",
+              "context": "Repository: ansi",
               "message": {
                 "role": "user",
-                "content": "Summarize the result.\n\ncwd:\n/workspace/zeta\n\nRepository: zeta"
+                "content": "Summarize the result.\n\ncwd:\n/workspace/ansi\n\nRepository: ansi"
               }
             },
             "message": {
               "role": "user",
-              "content": "Summarize the result.\n\ncwd:\n/workspace/zeta\n\nRepository: zeta"
+              "content": "Summarize the result.\n\ncwd:\n/workspace/ansi\n\nRepository: ansi"
             },
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:b0464ba10f627252479b34e4e4bd813139e03cf0aaf9a6820c3a1d52350f44fb"
+            "object_id": "b3:d2897a203098fb15f16539aa2ad731740c0a6853a63734a05034bdc233ffa3a7"
           }
         ],
         "model_input": {
@@ -475,7 +475,7 @@
             },
             {
               "role": "user",
-              "content": "Summarize the result.\n\ncwd:\n/workspace/zeta\n\nRepository: zeta"
+              "content": "Summarize the result.\n\ncwd:\n/workspace/ansi\n\nRepository: ansi"
             }
           ],
           "tools": [
@@ -537,7 +537,7 @@
             },
             {
               "role": "user",
-              "content": "Summarize the result.\n\ncwd:\n/workspace/zeta\n\nRepository: zeta"
+              "content": "Summarize the result.\n\ncwd:\n/workspace/ansi\n\nRepository: ansi"
             }
           ],
           "temperature": 0.2,
@@ -569,38 +569,159 @@
           ],
           "tool_choice": "auto"
         },
-        "prompt_object_id": "b3:2b3755b5f6cc82ea48826da3685f8c4a28a1154b8d3630aa8d4e363af08ae31b",
+        "prompt_object_id": "b3:13b01cd54503f55ab0fd98e250a8849de4b66e1a23ed83d3eefd1d3c1de1ad71",
         "component_object_ids": [
-          "b3:f510e823051f61578ace2a810de5166a1c4e82e767ae916953290db85071b013",
-          "b3:cc65231d53af0471c6bb054c9918429a1147dc7a42a6be04297808e6c4e16c91",
-          "b3:9f2bf93e73a7c393d781f504f9653716e016d1f82d4bdbc442b89f1d2e9ce330",
-          "b3:ef48a2bff30310d6719b6769a9decedf026ef41862c3972a65add2029a081f75",
-          "b3:88b372ff4ac68c2165e6290afec56454e6fbfdd1eb58eb665cdcae36f011bba8",
-          "b3:e256822c651044cfa324461017f7859bdeba950208cb5c1884e17b1a8ed1671c",
-          "b3:b0464ba10f627252479b34e4e4bd813139e03cf0aaf9a6820c3a1d52350f44fb"
+          "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+          "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
+          "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
+          "b3:56e16e17f02456e66814a56d52d285feeba0ae103227d9cd5ff68e92cf3f4df7",
+          "b3:dee18d3e85c7fd726b443fd55e1dc11638d34cea768a999f1bf7a712a7ea4738",
+          "b3:490ab532f3743ca459067af4df03ed7d9ba87f6d0ca3aad89d37215c2da52808",
+          "b3:d2897a203098fb15f16539aa2ad731740c0a6853a63734a05034bdc233ffa3a7"
         ],
         "objects": [
           {
-            "id": "b3:2b3755b5f6cc82ea48826da3685f8c4a28a1154b8d3630aa8d4e363af08ae31b",
-            "kind": "prompt",
-            "schema": "zeta.prompt.v2",
+            "id": "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
+            "kind": "project_context",
+            "schema": "ansi.prompt_component.v2",
             "data": {
-              "payload_address": "b3:c54f5218390a0c9eb3a9e8f5445b79725b72663982761d282a617a77484a27a4"
+              "content_address": "b3:3c3c7923252d7091065799a32530a72aef41b2fbc145c5d8e06ad4800f4f8b5b",
+              "chars": 16,
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:13b01cd54503f55ab0fd98e250a8849de4b66e1a23ed83d3eefd1d3c1de1ad71",
+            "kind": "prompt",
+            "schema": "ansi.prompt.v2",
+            "data": {
+              "payload_address": "b3:7814b07d69934636252613cedce129708ae296ffb4b2ab01af81a4e458ed36f4"
             },
             "links": [
-              "b3:f510e823051f61578ace2a810de5166a1c4e82e767ae916953290db85071b013",
-              "b3:cc65231d53af0471c6bb054c9918429a1147dc7a42a6be04297808e6c4e16c91",
-              "b3:9f2bf93e73a7c393d781f504f9653716e016d1f82d4bdbc442b89f1d2e9ce330",
-              "b3:ef48a2bff30310d6719b6769a9decedf026ef41862c3972a65add2029a081f75",
-              "b3:88b372ff4ac68c2165e6290afec56454e6fbfdd1eb58eb665cdcae36f011bba8",
-              "b3:e256822c651044cfa324461017f7859bdeba950208cb5c1884e17b1a8ed1671c",
-              "b3:b0464ba10f627252479b34e4e4bd813139e03cf0aaf9a6820c3a1d52350f44fb"
+              "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+              "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
+              "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
+              "b3:56e16e17f02456e66814a56d52d285feeba0ae103227d9cd5ff68e92cf3f4df7",
+              "b3:dee18d3e85c7fd726b443fd55e1dc11638d34cea768a999f1bf7a712a7ea4738",
+              "b3:490ab532f3743ca459067af4df03ed7d9ba87f6d0ca3aad89d37215c2da52808",
+              "b3:d2897a203098fb15f16539aa2ad731740c0a6853a63734a05034bdc233ffa3a7"
             ]
           },
           {
-            "id": "b3:88b372ff4ac68c2165e6290afec56454e6fbfdd1eb58eb665cdcae36f011bba8",
+            "id": "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
+            "kind": "tool_descriptor_set",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "allowed_tools": [
+                "test.lookup"
+              ],
+              "tools": [
+                {
+                  "type": "function",
+                  "function": {
+                    "name": "lookup",
+                    "description": "Look up a value.",
+                    "parameters": {
+                      "type": "object",
+                      "properties": {
+                        "key": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "key"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                }
+              ],
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+            "kind": "system_prompt",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
+              "base_prompt": "Answer plainly.",
+              "allowed_tools": [
+                "test.lookup"
+              ],
+              "message": {
+                "role": "system",
+                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
+              },
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:490ab532f3743ca459067af4df03ed7d9ba87f6d0ca3aad89d37215c2da52808",
+            "kind": "tool_result",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "index": 2,
+              "event_index": 2,
+              "message": {
+                "role": "tool",
+                "tool_call_id": "call-lookup-1",
+                "content": "{\"ok\":true,\"value\":\"1.0\"}"
+              },
+              "source_event_type": "tool_result",
+              "source_event_role": "",
+              "historical": true,
+              "source_tool_name": "lookup",
+              "source_tool_call_id": "call-lookup-1",
+              "source_tool_result": {
+                "ok": true,
+                "value": "1.0"
+              },
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:56e16e17f02456e66814a56d52d285feeba0ae103227d9cd5ff68e92cf3f4df7",
+            "kind": "user_message",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "index": 0,
+              "event_index": 0,
+              "message": {
+                "role": "user",
+                "content": "Find the version."
+              },
+              "source_event_type": "user_message",
+              "source_event_role": "",
+              "historical": true,
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:d2897a203098fb15f16539aa2ad731740c0a6853a63734a05034bdc233ffa3a7",
+            "kind": "user_message",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "objective": "Summarize the result.",
+              "expanded_objective": "Summarize the result.",
+              "context": "Repository: ansi",
+              "message": {
+                "role": "user",
+                "content": "Summarize the result.\n\ncwd:\n/workspace/ansi\n\nRepository: ansi"
+              },
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:dee18d3e85c7fd726b443fd55e1dc11638d34cea768a999f1bf7a712a7ea4738",
             "kind": "assistant_message",
-            "schema": "zeta.prompt_component.v2",
+            "schema": "ansi.prompt_component.v2",
             "data": {
               "index": 1,
               "event_index": 1,
@@ -634,142 +755,21 @@
               "representation": "full"
             },
             "links": []
-          },
-          {
-            "id": "b3:9f2bf93e73a7c393d781f504f9653716e016d1f82d4bdbc442b89f1d2e9ce330",
-            "kind": "project_context",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "content_address": "b3:8b88f5be3aade737cdf2d5fb065b2228c763a67843f49048e1a60d72ddcd7dfb",
-              "chars": 16,
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:b0464ba10f627252479b34e4e4bd813139e03cf0aaf9a6820c3a1d52350f44fb",
-            "kind": "user_message",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "objective": "Summarize the result.",
-              "expanded_objective": "Summarize the result.",
-              "context": "Repository: zeta",
-              "message": {
-                "role": "user",
-                "content": "Summarize the result.\n\ncwd:\n/workspace/zeta\n\nRepository: zeta"
-              },
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:cc65231d53af0471c6bb054c9918429a1147dc7a42a6be04297808e6c4e16c91",
-            "kind": "tool_descriptor_set",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "allowed_tools": [
-                "test.lookup"
-              ],
-              "tools": [
-                {
-                  "type": "function",
-                  "function": {
-                    "name": "lookup",
-                    "description": "Look up a value.",
-                    "parameters": {
-                      "type": "object",
-                      "properties": {
-                        "key": {
-                          "type": "string"
-                        }
-                      },
-                      "required": [
-                        "key"
-                      ],
-                      "additionalProperties": false
-                    }
-                  }
-                }
-              ],
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:e256822c651044cfa324461017f7859bdeba950208cb5c1884e17b1a8ed1671c",
-            "kind": "tool_result",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "index": 2,
-              "event_index": 2,
-              "message": {
-                "role": "tool",
-                "tool_call_id": "call-lookup-1",
-                "content": "{\"ok\":true,\"value\":\"1.0\"}"
-              },
-              "source_event_type": "tool_result",
-              "source_event_role": "",
-              "historical": true,
-              "source_tool_name": "lookup",
-              "source_tool_call_id": "call-lookup-1",
-              "source_tool_result": {
-                "ok": true,
-                "value": "1.0"
-              },
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:ef48a2bff30310d6719b6769a9decedf026ef41862c3972a65add2029a081f75",
-            "kind": "user_message",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "index": 0,
-              "event_index": 0,
-              "message": {
-                "role": "user",
-                "content": "Find the version."
-              },
-              "source_event_type": "user_message",
-              "source_event_role": "",
-              "historical": true,
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:f510e823051f61578ace2a810de5166a1c4e82e767ae916953290db85071b013",
-            "kind": "system_prompt",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
-              "base_prompt": "Answer plainly.",
-              "allowed_tools": [
-                "test.lookup"
-              ],
-              "message": {
-                "role": "system",
-                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
-              },
-              "representation": "full"
-            },
-            "links": []
           }
         ],
         "derivations": [
           {
-            "id": "b3:78416e38eb66154f480d7a8a5abc76a6716edf81e1886fb3a486b1fd943e24ea",
+            "id": "b3:908276ed4bfaf61012bbafa76b5da6fbcd3f69d779cd6e6116061e28a6a6cc3e",
             "producer": "PromptBuilder",
-            "output_id": "b3:2b3755b5f6cc82ea48826da3685f8c4a28a1154b8d3630aa8d4e363af08ae31b",
+            "output_id": "b3:13b01cd54503f55ab0fd98e250a8849de4b66e1a23ed83d3eefd1d3c1de1ad71",
             "input_ids": [
-              "b3:f510e823051f61578ace2a810de5166a1c4e82e767ae916953290db85071b013",
-              "b3:cc65231d53af0471c6bb054c9918429a1147dc7a42a6be04297808e6c4e16c91",
-              "b3:9f2bf93e73a7c393d781f504f9653716e016d1f82d4bdbc442b89f1d2e9ce330",
-              "b3:ef48a2bff30310d6719b6769a9decedf026ef41862c3972a65add2029a081f75",
-              "b3:88b372ff4ac68c2165e6290afec56454e6fbfdd1eb58eb665cdcae36f011bba8",
-              "b3:e256822c651044cfa324461017f7859bdeba950208cb5c1884e17b1a8ed1671c",
-              "b3:b0464ba10f627252479b34e4e4bd813139e03cf0aaf9a6820c3a1d52350f44fb"
+              "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+              "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
+              "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
+              "b3:56e16e17f02456e66814a56d52d285feeba0ae103227d9cd5ff68e92cf3f4df7",
+              "b3:dee18d3e85c7fd726b443fd55e1dc11638d34cea768a999f1bf7a712a7ea4738",
+              "b3:490ab532f3743ca459067af4df03ed7d9ba87f6d0ca3aad89d37215c2da52808",
+              "b3:d2897a203098fb15f16539aa2ad731740c0a6853a63734a05034bdc233ffa3a7"
             ],
             "params": {
               "max_tokens": 64,
@@ -859,7 +859,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:f510e823051f61578ace2a810de5166a1c4e82e767ae916953290db85071b013"
+            "object_id": "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996"
           },
           {
             "kind": "tool_descriptor_set",
@@ -893,7 +893,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:cc65231d53af0471c6bb054c9918429a1147dc7a42a6be04297808e6c4e16c91"
+            "object_id": "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7"
           },
           {
             "kind": "assistant_message",
@@ -945,7 +945,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:9b093f85c59f8398dba7fc6712d930fee6846f2e56abb6cdb8b4222ef4384206"
+            "object_id": "b3:21d6b69a40cbeb1724b159894f464e06cc6d5b090aba676ac6d94ef85d699163"
           },
           {
             "kind": "tool_result",
@@ -977,7 +977,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:c2b2ae35dd990ab1eaa09299c931f0d1f69b7b0305c74946772fbefb74b68be9"
+            "object_id": "b3:15c475bde9a2c79520b2a2aec6eaee05fd1121f362bfef5403ff420dd947bbb2"
           },
           {
             "kind": "user_message",
@@ -987,17 +987,17 @@
               "context": "",
               "message": {
                 "role": "user",
-                "content": "Recover from the recorded tool call.\n\ncwd:\n/workspace/zeta"
+                "content": "Recover from the recorded tool call.\n\ncwd:\n/workspace/ansi"
               }
             },
             "message": {
               "role": "user",
-              "content": "Recover from the recorded tool call.\n\ncwd:\n/workspace/zeta"
+              "content": "Recover from the recorded tool call.\n\ncwd:\n/workspace/ansi"
             },
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:c864ad002773d04ad5a0ed3de41977e8a332e43cade217e4ae877fe03986b2a7"
+            "object_id": "b3:aeab814486de3a1175d707952f9b2dee144fb249f843cb05463f9e18a2d37e47"
           }
         ],
         "model_input": {
@@ -1027,7 +1027,7 @@
             },
             {
               "role": "user",
-              "content": "Recover from the recorded tool call.\n\ncwd:\n/workspace/zeta"
+              "content": "Recover from the recorded tool call.\n\ncwd:\n/workspace/ansi"
             }
           ],
           "tools": [
@@ -1085,7 +1085,7 @@
             },
             {
               "role": "user",
-              "content": "Recover from the recorded tool call.\n\ncwd:\n/workspace/zeta"
+              "content": "Recover from the recorded tool call.\n\ncwd:\n/workspace/ansi"
             }
           ],
           "temperature": 0.2,
@@ -1116,19 +1116,46 @@
           ],
           "tool_choice": "auto"
         },
-        "prompt_object_id": "b3:e5054d9735ecf57b31ae6f1749ce35dbddefed3bf677a7242b56dfff9194642c",
+        "prompt_object_id": "b3:d1b68763326957eae02e831ec76de79db8ca5bb3137a5441fbfcaa817b1220d1",
         "component_object_ids": [
-          "b3:f510e823051f61578ace2a810de5166a1c4e82e767ae916953290db85071b013",
-          "b3:cc65231d53af0471c6bb054c9918429a1147dc7a42a6be04297808e6c4e16c91",
-          "b3:9b093f85c59f8398dba7fc6712d930fee6846f2e56abb6cdb8b4222ef4384206",
-          "b3:c2b2ae35dd990ab1eaa09299c931f0d1f69b7b0305c74946772fbefb74b68be9",
-          "b3:c864ad002773d04ad5a0ed3de41977e8a332e43cade217e4ae877fe03986b2a7"
+          "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+          "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
+          "b3:21d6b69a40cbeb1724b159894f464e06cc6d5b090aba676ac6d94ef85d699163",
+          "b3:15c475bde9a2c79520b2a2aec6eaee05fd1121f362bfef5403ff420dd947bbb2",
+          "b3:aeab814486de3a1175d707952f9b2dee144fb249f843cb05463f9e18a2d37e47"
         ],
         "objects": [
           {
-            "id": "b3:9b093f85c59f8398dba7fc6712d930fee6846f2e56abb6cdb8b4222ef4384206",
+            "id": "b3:15c475bde9a2c79520b2a2aec6eaee05fd1121f362bfef5403ff420dd947bbb2",
+            "kind": "tool_result",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "index": 1,
+              "event_index": 1,
+              "message": {
+                "role": "tool",
+                "tool_call_id": "call-broken-1",
+                "content": "{\"ok\":false,\"error\":{\"code\":\"broken\"}}"
+              },
+              "source_event_type": "tool_result",
+              "source_event_role": "",
+              "historical": true,
+              "source_tool_name": "lookup",
+              "source_tool_call_id": "call-broken-1",
+              "source_tool_result": {
+                "ok": false,
+                "error": {
+                  "code": "broken"
+                }
+              },
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:21d6b69a40cbeb1724b159894f464e06cc6d5b090aba676ac6d94ef85d699163",
             "kind": "assistant_message",
-            "schema": "zeta.prompt_component.v2",
+            "schema": "ansi.prompt_component.v2",
             "data": {
               "index": 0,
               "event_index": 0,
@@ -1164,52 +1191,9 @@
             "links": []
           },
           {
-            "id": "b3:c2b2ae35dd990ab1eaa09299c931f0d1f69b7b0305c74946772fbefb74b68be9",
-            "kind": "tool_result",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "index": 1,
-              "event_index": 1,
-              "message": {
-                "role": "tool",
-                "tool_call_id": "call-broken-1",
-                "content": "{\"ok\":false,\"error\":{\"code\":\"broken\"}}"
-              },
-              "source_event_type": "tool_result",
-              "source_event_role": "",
-              "historical": true,
-              "source_tool_name": "lookup",
-              "source_tool_call_id": "call-broken-1",
-              "source_tool_result": {
-                "ok": false,
-                "error": {
-                  "code": "broken"
-                }
-              },
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:c864ad002773d04ad5a0ed3de41977e8a332e43cade217e4ae877fe03986b2a7",
-            "kind": "user_message",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "objective": "Recover from the recorded tool call.",
-              "expanded_objective": "Recover from the recorded tool call.",
-              "context": "",
-              "message": {
-                "role": "user",
-                "content": "Recover from the recorded tool call.\n\ncwd:\n/workspace/zeta"
-              },
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:cc65231d53af0471c6bb054c9918429a1147dc7a42a6be04297808e6c4e16c91",
+            "id": "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
             "kind": "tool_descriptor_set",
-            "schema": "zeta.prompt_component.v2",
+            "schema": "ansi.prompt_component.v2",
             "data": {
               "allowed_tools": [
                 "test.lookup"
@@ -1240,24 +1224,9 @@
             "links": []
           },
           {
-            "id": "b3:e5054d9735ecf57b31ae6f1749ce35dbddefed3bf677a7242b56dfff9194642c",
-            "kind": "prompt",
-            "schema": "zeta.prompt.v2",
-            "data": {
-              "payload_address": "b3:ad4aa64ab9892919aab2de8034f64012dd6a578cd6fab14d5695b69d234e530b"
-            },
-            "links": [
-              "b3:f510e823051f61578ace2a810de5166a1c4e82e767ae916953290db85071b013",
-              "b3:cc65231d53af0471c6bb054c9918429a1147dc7a42a6be04297808e6c4e16c91",
-              "b3:9b093f85c59f8398dba7fc6712d930fee6846f2e56abb6cdb8b4222ef4384206",
-              "b3:c2b2ae35dd990ab1eaa09299c931f0d1f69b7b0305c74946772fbefb74b68be9",
-              "b3:c864ad002773d04ad5a0ed3de41977e8a332e43cade217e4ae877fe03986b2a7"
-            ]
-          },
-          {
-            "id": "b3:f510e823051f61578ace2a810de5166a1c4e82e767ae916953290db85071b013",
+            "id": "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
             "kind": "system_prompt",
-            "schema": "zeta.prompt_component.v2",
+            "schema": "ansi.prompt_component.v2",
             "data": {
               "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
               "base_prompt": "Answer plainly.",
@@ -1271,19 +1240,50 @@
               "representation": "full"
             },
             "links": []
+          },
+          {
+            "id": "b3:aeab814486de3a1175d707952f9b2dee144fb249f843cb05463f9e18a2d37e47",
+            "kind": "user_message",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "objective": "Recover from the recorded tool call.",
+              "expanded_objective": "Recover from the recorded tool call.",
+              "context": "",
+              "message": {
+                "role": "user",
+                "content": "Recover from the recorded tool call.\n\ncwd:\n/workspace/ansi"
+              },
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:d1b68763326957eae02e831ec76de79db8ca5bb3137a5441fbfcaa817b1220d1",
+            "kind": "prompt",
+            "schema": "ansi.prompt.v2",
+            "data": {
+              "payload_address": "b3:c03b481d95fed9be760b1963c48002678021c4745d745ef5fa828fd6f956f706"
+            },
+            "links": [
+              "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+              "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
+              "b3:21d6b69a40cbeb1724b159894f464e06cc6d5b090aba676ac6d94ef85d699163",
+              "b3:15c475bde9a2c79520b2a2aec6eaee05fd1121f362bfef5403ff420dd947bbb2",
+              "b3:aeab814486de3a1175d707952f9b2dee144fb249f843cb05463f9e18a2d37e47"
+            ]
           }
         ],
         "derivations": [
           {
-            "id": "b3:89437f17a9f7dd126cfdc992d028dda04b7aabc147e0c3b1644a1546e2570a85",
+            "id": "b3:f94eaafb8f0f30f94d254a39fa72d49bcb9fd9be39b5dfb2d1e6aff640eeffbe",
             "producer": "PromptBuilder",
-            "output_id": "b3:e5054d9735ecf57b31ae6f1749ce35dbddefed3bf677a7242b56dfff9194642c",
+            "output_id": "b3:d1b68763326957eae02e831ec76de79db8ca5bb3137a5441fbfcaa817b1220d1",
             "input_ids": [
-              "b3:f510e823051f61578ace2a810de5166a1c4e82e767ae916953290db85071b013",
-              "b3:cc65231d53af0471c6bb054c9918429a1147dc7a42a6be04297808e6c4e16c91",
-              "b3:9b093f85c59f8398dba7fc6712d930fee6846f2e56abb6cdb8b4222ef4384206",
-              "b3:c2b2ae35dd990ab1eaa09299c931f0d1f69b7b0305c74946772fbefb74b68be9",
-              "b3:c864ad002773d04ad5a0ed3de41977e8a332e43cade217e4ae877fe03986b2a7"
+              "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+              "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
+              "b3:21d6b69a40cbeb1724b159894f464e06cc6d5b090aba676ac6d94ef85d699163",
+              "b3:15c475bde9a2c79520b2a2aec6eaee05fd1121f362bfef5403ff420dd947bbb2",
+              "b3:aeab814486de3a1175d707952f9b2dee144fb249f843cb05463f9e18a2d37e47"
             ],
             "params": {
               "max_tokens": 64,
@@ -1571,7 +1571,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:f510e823051f61578ace2a810de5166a1c4e82e767ae916953290db85071b013"
+            "object_id": "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996"
           },
           {
             "kind": "tool_descriptor_set",
@@ -1605,7 +1605,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:cc65231d53af0471c6bb054c9918429a1147dc7a42a6be04297808e6c4e16c91"
+            "object_id": "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7"
           },
           {
             "kind": "user_message",
@@ -1627,7 +1627,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:ec34345eb23b5208cbef1ce2176601d81485e0d8ab28f9d65c88e8ecd96bfabb"
+            "object_id": "b3:4378eb60b33ef03b1f15bdcbd74f08de621bcf9a4bc2387febda7a08876d8ea5"
           },
           {
             "kind": "user_message",
@@ -1637,17 +1637,17 @@
               "context": "",
               "message": {
                 "role": "user",
-                "content": "Use only retained history.\n\ncwd:\n/workspace/zeta"
+                "content": "Use only retained history.\n\ncwd:\n/workspace/ansi"
               }
             },
             "message": {
               "role": "user",
-              "content": "Use only retained history.\n\ncwd:\n/workspace/zeta"
+              "content": "Use only retained history.\n\ncwd:\n/workspace/ansi"
             },
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:d24c95f1935a7766bb9e7c1a6f18922543bcdc9df9cefe1be0f8871c7621471d"
+            "object_id": "b3:a4915a35ae17f7a4a6f8cc1ba16a8825859a006164e708d9e225dc18209857f3"
           }
         ],
         "model_input": {
@@ -1662,7 +1662,7 @@
             },
             {
               "role": "user",
-              "content": "Use only retained history.\n\ncwd:\n/workspace/zeta"
+              "content": "Use only retained history.\n\ncwd:\n/workspace/ansi"
             }
           ],
           "tools": [
@@ -1705,7 +1705,7 @@
             },
             {
               "role": "user",
-              "content": "Use only retained history.\n\ncwd:\n/workspace/zeta"
+              "content": "Use only retained history.\n\ncwd:\n/workspace/ansi"
             }
           ],
           "temperature": 0.2,
@@ -1736,32 +1736,18 @@
           ],
           "tool_choice": "auto"
         },
-        "prompt_object_id": "b3:612ef663a37f6442a925a719046650f6a4d3ef8fcccb213e83fcfea1616417a0",
+        "prompt_object_id": "b3:6f82898dbaaa8a4b2054c13d4ffc763249671111bee2aa1a8ecf80cbab5795a1",
         "component_object_ids": [
-          "b3:f510e823051f61578ace2a810de5166a1c4e82e767ae916953290db85071b013",
-          "b3:cc65231d53af0471c6bb054c9918429a1147dc7a42a6be04297808e6c4e16c91",
-          "b3:ec34345eb23b5208cbef1ce2176601d81485e0d8ab28f9d65c88e8ecd96bfabb",
-          "b3:d24c95f1935a7766bb9e7c1a6f18922543bcdc9df9cefe1be0f8871c7621471d"
+          "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+          "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
+          "b3:4378eb60b33ef03b1f15bdcbd74f08de621bcf9a4bc2387febda7a08876d8ea5",
+          "b3:a4915a35ae17f7a4a6f8cc1ba16a8825859a006164e708d9e225dc18209857f3"
         ],
         "objects": [
           {
-            "id": "b3:612ef663a37f6442a925a719046650f6a4d3ef8fcccb213e83fcfea1616417a0",
-            "kind": "prompt",
-            "schema": "zeta.prompt.v2",
-            "data": {
-              "payload_address": "b3:aec2a638061a7d7bc88bc28116dd0bf353eabbd0737df8f58020bd9777f88134"
-            },
-            "links": [
-              "b3:f510e823051f61578ace2a810de5166a1c4e82e767ae916953290db85071b013",
-              "b3:cc65231d53af0471c6bb054c9918429a1147dc7a42a6be04297808e6c4e16c91",
-              "b3:ec34345eb23b5208cbef1ce2176601d81485e0d8ab28f9d65c88e8ecd96bfabb",
-              "b3:d24c95f1935a7766bb9e7c1a6f18922543bcdc9df9cefe1be0f8871c7621471d"
-            ]
-          },
-          {
-            "id": "b3:cc65231d53af0471c6bb054c9918429a1147dc7a42a6be04297808e6c4e16c91",
+            "id": "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
             "kind": "tool_descriptor_set",
-            "schema": "zeta.prompt_component.v2",
+            "schema": "ansi.prompt_component.v2",
             "data": {
               "allowed_tools": [
                 "test.lookup"
@@ -1792,25 +1778,27 @@
             "links": []
           },
           {
-            "id": "b3:d24c95f1935a7766bb9e7c1a6f18922543bcdc9df9cefe1be0f8871c7621471d",
-            "kind": "user_message",
-            "schema": "zeta.prompt_component.v2",
+            "id": "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+            "kind": "system_prompt",
+            "schema": "ansi.prompt_component.v2",
             "data": {
-              "objective": "Use only retained history.",
-              "expanded_objective": "Use only retained history.",
-              "context": "",
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
+              "base_prompt": "Answer plainly.",
+              "allowed_tools": [
+                "test.lookup"
+              ],
               "message": {
-                "role": "user",
-                "content": "Use only retained history.\n\ncwd:\n/workspace/zeta"
+                "role": "system",
+                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
               },
               "representation": "full"
             },
             "links": []
           },
           {
-            "id": "b3:ec34345eb23b5208cbef1ce2176601d81485e0d8ab28f9d65c88e8ecd96bfabb",
+            "id": "b3:4378eb60b33ef03b1f15bdcbd74f08de621bcf9a4bc2387febda7a08876d8ea5",
             "kind": "user_message",
-            "schema": "zeta.prompt_component.v2",
+            "schema": "ansi.prompt_component.v2",
             "data": {
               "index": 0,
               "event_index": 48,
@@ -1826,18 +1814,30 @@
             "links": []
           },
           {
-            "id": "b3:f510e823051f61578ace2a810de5166a1c4e82e767ae916953290db85071b013",
-            "kind": "system_prompt",
-            "schema": "zeta.prompt_component.v2",
+            "id": "b3:6f82898dbaaa8a4b2054c13d4ffc763249671111bee2aa1a8ecf80cbab5795a1",
+            "kind": "prompt",
+            "schema": "ansi.prompt.v2",
             "data": {
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
-              "base_prompt": "Answer plainly.",
-              "allowed_tools": [
-                "test.lookup"
-              ],
+              "payload_address": "b3:6617a8935d538f7cae4d7c42824d0a41e837b9c1d37024733ae3714113898a4c"
+            },
+            "links": [
+              "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+              "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
+              "b3:4378eb60b33ef03b1f15bdcbd74f08de621bcf9a4bc2387febda7a08876d8ea5",
+              "b3:a4915a35ae17f7a4a6f8cc1ba16a8825859a006164e708d9e225dc18209857f3"
+            ]
+          },
+          {
+            "id": "b3:a4915a35ae17f7a4a6f8cc1ba16a8825859a006164e708d9e225dc18209857f3",
+            "kind": "user_message",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "objective": "Use only retained history.",
+              "expanded_objective": "Use only retained history.",
+              "context": "",
               "message": {
-                "role": "system",
-                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
+                "role": "user",
+                "content": "Use only retained history.\n\ncwd:\n/workspace/ansi"
               },
               "representation": "full"
             },
@@ -1846,14 +1846,14 @@
         ],
         "derivations": [
           {
-            "id": "b3:7658ab25cf7a6988f02199b090d406585b3f018cba1738aadc5fa8df5a885b66",
+            "id": "b3:bf5fa25b5f1913d176dcfe4622f1fd301e2bed2e29390ae0d09da96adee07bca",
             "producer": "PromptBuilder",
-            "output_id": "b3:612ef663a37f6442a925a719046650f6a4d3ef8fcccb213e83fcfea1616417a0",
+            "output_id": "b3:6f82898dbaaa8a4b2054c13d4ffc763249671111bee2aa1a8ecf80cbab5795a1",
             "input_ids": [
-              "b3:f510e823051f61578ace2a810de5166a1c4e82e767ae916953290db85071b013",
-              "b3:cc65231d53af0471c6bb054c9918429a1147dc7a42a6be04297808e6c4e16c91",
-              "b3:ec34345eb23b5208cbef1ce2176601d81485e0d8ab28f9d65c88e8ecd96bfabb",
-              "b3:d24c95f1935a7766bb9e7c1a6f18922543bcdc9df9cefe1be0f8871c7621471d"
+              "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+              "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
+              "b3:4378eb60b33ef03b1f15bdcbd74f08de621bcf9a4bc2387febda7a08876d8ea5",
+              "b3:a4915a35ae17f7a4a6f8cc1ba16a8825859a006164e708d9e225dc18209857f3"
             ],
             "params": {
               "max_tokens": 64,
@@ -1959,7 +1959,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:f510e823051f61578ace2a810de5166a1c4e82e767ae916953290db85071b013"
+            "object_id": "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996"
           },
           {
             "kind": "tool_descriptor_set",
@@ -1993,7 +1993,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:cc65231d53af0471c6bb054c9918429a1147dc7a42a6be04297808e6c4e16c91"
+            "object_id": "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7"
           },
           {
             "kind": "user_message",
@@ -2015,7 +2015,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:557070fa74569af692458d1e78c7c855a2b6a932fc598d6435f90158c6efafcf"
+            "object_id": "b3:2df2042a9349fb0bbc9c27aff7918f6047666d6ce19defb9ef79e99fbe378b13"
           },
           {
             "kind": "user_message",
@@ -2050,7 +2050,7 @@
               "b3:4444444444444444444444444444444444444444444444444444444444444444",
               "b3:3333333333333333333333333333333333333333333333333333333333333333"
             ],
-            "object_id": "b3:db0542f27408f144bf467eb7a1e79c84f3adff81a57b07d30bff03c1b758ea92"
+            "object_id": "b3:b78ee65a400db4514fb31310d3f990656d9ecdac131ed90d75ce3f15e3c6b3b4"
           },
           {
             "kind": "user_message",
@@ -2060,17 +2060,17 @@
               "context": "",
               "message": {
                 "role": "user",
-                "content": "Describe the retained evidence.\n\ncwd:\n/workspace/zeta"
+                "content": "Describe the retained evidence.\n\ncwd:\n/workspace/ansi"
               }
             },
             "message": {
               "role": "user",
-              "content": "Describe the retained evidence.\n\ncwd:\n/workspace/zeta"
+              "content": "Describe the retained evidence.\n\ncwd:\n/workspace/ansi"
             },
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:e60bf35f86bfa3d056a8f248a34496f63f4ea54a0f2fbb2ae58f316f9a5e476d"
+            "object_id": "b3:836d2c0759e9260b42afaa3e4d6d9f154a8753cc24e521fd79cc7fc7695638ec"
           }
         ],
         "model_input": {
@@ -2089,7 +2089,7 @@
             },
             {
               "role": "user",
-              "content": "Describe the retained evidence.\n\ncwd:\n/workspace/zeta"
+              "content": "Describe the retained evidence.\n\ncwd:\n/workspace/ansi"
             }
           ],
           "tools": [
@@ -2136,7 +2136,7 @@
             },
             {
               "role": "user",
-              "content": "Describe the retained evidence.\n\ncwd:\n/workspace/zeta"
+              "content": "Describe the retained evidence.\n\ncwd:\n/workspace/ansi"
             }
           ],
           "temperature": 0.2,
@@ -2167,52 +2167,19 @@
           ],
           "tool_choice": "auto"
         },
-        "prompt_object_id": "b3:abbafaebeaa207ecaece6e9eb06748544ab30dad75d2ab54af34cfd849074a7d",
+        "prompt_object_id": "b3:ce5e96047664595cfe17ce10829880a12b98f91c8d266261d5d9846b2de30be9",
         "component_object_ids": [
-          "b3:f510e823051f61578ace2a810de5166a1c4e82e767ae916953290db85071b013",
-          "b3:cc65231d53af0471c6bb054c9918429a1147dc7a42a6be04297808e6c4e16c91",
-          "b3:557070fa74569af692458d1e78c7c855a2b6a932fc598d6435f90158c6efafcf",
-          "b3:db0542f27408f144bf467eb7a1e79c84f3adff81a57b07d30bff03c1b758ea92",
-          "b3:e60bf35f86bfa3d056a8f248a34496f63f4ea54a0f2fbb2ae58f316f9a5e476d"
+          "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+          "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
+          "b3:2df2042a9349fb0bbc9c27aff7918f6047666d6ce19defb9ef79e99fbe378b13",
+          "b3:b78ee65a400db4514fb31310d3f990656d9ecdac131ed90d75ce3f15e3c6b3b4",
+          "b3:836d2c0759e9260b42afaa3e4d6d9f154a8753cc24e521fd79cc7fc7695638ec"
         ],
         "objects": [
           {
-            "id": "b3:557070fa74569af692458d1e78c7c855a2b6a932fc598d6435f90158c6efafcf",
-            "kind": "user_message",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "index": 0,
-              "event_index": 0,
-              "message": {
-                "role": "user",
-                "content": "Keep this message."
-              },
-              "source_event_type": "user_message",
-              "source_event_role": "",
-              "historical": true,
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:abbafaebeaa207ecaece6e9eb06748544ab30dad75d2ab54af34cfd849074a7d",
-            "kind": "prompt",
-            "schema": "zeta.prompt.v2",
-            "data": {
-              "payload_address": "b3:44a5ec95fe8691e34d8777182d200df49526bc1e1c567f03c4e1f02e4b8f9edd"
-            },
-            "links": [
-              "b3:f510e823051f61578ace2a810de5166a1c4e82e767ae916953290db85071b013",
-              "b3:cc65231d53af0471c6bb054c9918429a1147dc7a42a6be04297808e6c4e16c91",
-              "b3:557070fa74569af692458d1e78c7c855a2b6a932fc598d6435f90158c6efafcf",
-              "b3:db0542f27408f144bf467eb7a1e79c84f3adff81a57b07d30bff03c1b758ea92",
-              "b3:e60bf35f86bfa3d056a8f248a34496f63f4ea54a0f2fbb2ae58f316f9a5e476d"
-            ]
-          },
-          {
-            "id": "b3:cc65231d53af0471c6bb054c9918429a1147dc7a42a6be04297808e6c4e16c91",
+            "id": "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
             "kind": "tool_descriptor_set",
-            "schema": "zeta.prompt_component.v2",
+            "schema": "ansi.prompt_component.v2",
             "data": {
               "allowed_tools": [
                 "test.lookup"
@@ -2243,9 +2210,61 @@
             "links": []
           },
           {
-            "id": "b3:db0542f27408f144bf467eb7a1e79c84f3adff81a57b07d30bff03c1b758ea92",
+            "id": "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+            "kind": "system_prompt",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
+              "base_prompt": "Answer plainly.",
+              "allowed_tools": [
+                "test.lookup"
+              ],
+              "message": {
+                "role": "system",
+                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
+              },
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:2df2042a9349fb0bbc9c27aff7918f6047666d6ce19defb9ef79e99fbe378b13",
             "kind": "user_message",
-            "schema": "zeta.prompt_component.v2",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "index": 0,
+              "event_index": 0,
+              "message": {
+                "role": "user",
+                "content": "Keep this message."
+              },
+              "source_event_type": "user_message",
+              "source_event_role": "",
+              "historical": true,
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:836d2c0759e9260b42afaa3e4d6d9f154a8753cc24e521fd79cc7fc7695638ec",
+            "kind": "user_message",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "objective": "Describe the retained evidence.",
+              "expanded_objective": "Describe the retained evidence.",
+              "context": "",
+              "message": {
+                "role": "user",
+                "content": "Describe the retained evidence.\n\ncwd:\n/workspace/ansi"
+              },
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:b78ee65a400db4514fb31310d3f990656d9ecdac131ed90d75ce3f15e3c6b3b4",
+            "kind": "user_message",
+            "schema": "ansi.prompt_component.v2",
             "data": {
               "index": 1,
               "event_index": 2,
@@ -2274,51 +2293,32 @@
             ]
           },
           {
-            "id": "b3:e60bf35f86bfa3d056a8f248a34496f63f4ea54a0f2fbb2ae58f316f9a5e476d",
-            "kind": "user_message",
-            "schema": "zeta.prompt_component.v2",
+            "id": "b3:ce5e96047664595cfe17ce10829880a12b98f91c8d266261d5d9846b2de30be9",
+            "kind": "prompt",
+            "schema": "ansi.prompt.v2",
             "data": {
-              "objective": "Describe the retained evidence.",
-              "expanded_objective": "Describe the retained evidence.",
-              "context": "",
-              "message": {
-                "role": "user",
-                "content": "Describe the retained evidence.\n\ncwd:\n/workspace/zeta"
-              },
-              "representation": "full"
+              "payload_address": "b3:0e03e69c7e241ad0ba65cb9978616ad3b088d504232b4931dae6269fc5439f18"
             },
-            "links": []
-          },
-          {
-            "id": "b3:f510e823051f61578ace2a810de5166a1c4e82e767ae916953290db85071b013",
-            "kind": "system_prompt",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
-              "base_prompt": "Answer plainly.",
-              "allowed_tools": [
-                "test.lookup"
-              ],
-              "message": {
-                "role": "system",
-                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
-              },
-              "representation": "full"
-            },
-            "links": []
+            "links": [
+              "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+              "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
+              "b3:2df2042a9349fb0bbc9c27aff7918f6047666d6ce19defb9ef79e99fbe378b13",
+              "b3:b78ee65a400db4514fb31310d3f990656d9ecdac131ed90d75ce3f15e3c6b3b4",
+              "b3:836d2c0759e9260b42afaa3e4d6d9f154a8753cc24e521fd79cc7fc7695638ec"
+            ]
           }
         ],
         "derivations": [
           {
-            "id": "b3:ccfc52e67b6365f0a1eaa4158bec50dd104756580105fc57cee5b0e9850e48b3",
+            "id": "b3:750f85856f11a1e538335fe20b11f92ddc5b6261a0e66093b5c5eadf575fff1c",
             "producer": "PromptBuilder",
-            "output_id": "b3:abbafaebeaa207ecaece6e9eb06748544ab30dad75d2ab54af34cfd849074a7d",
+            "output_id": "b3:ce5e96047664595cfe17ce10829880a12b98f91c8d266261d5d9846b2de30be9",
             "input_ids": [
-              "b3:f510e823051f61578ace2a810de5166a1c4e82e767ae916953290db85071b013",
-              "b3:cc65231d53af0471c6bb054c9918429a1147dc7a42a6be04297808e6c4e16c91",
-              "b3:557070fa74569af692458d1e78c7c855a2b6a932fc598d6435f90158c6efafcf",
-              "b3:db0542f27408f144bf467eb7a1e79c84f3adff81a57b07d30bff03c1b758ea92",
-              "b3:e60bf35f86bfa3d056a8f248a34496f63f4ea54a0f2fbb2ae58f316f9a5e476d"
+              "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+              "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
+              "b3:2df2042a9349fb0bbc9c27aff7918f6047666d6ce19defb9ef79e99fbe378b13",
+              "b3:b78ee65a400db4514fb31310d3f990656d9ecdac131ed90d75ce3f15e3c6b3b4",
+              "b3:836d2c0759e9260b42afaa3e4d6d9f154a8753cc24e521fd79cc7fc7695638ec"
             ],
             "params": {
               "max_tokens": 64,
@@ -2341,7 +2341,7 @@
         ],
         "system": "Answer plainly.",
         "allowed_capabilities": [],
-        "context": "Repository: zeta",
+        "context": "Repository: ansi",
         "content_components": [
           {
             "kind": "content_manifest",
@@ -2437,7 +2437,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:836635ef9164484efd259330b8b1d9578b3894f506c80908aa29c46899f53971"
+            "object_id": "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e"
           },
           {
             "kind": "tool_descriptor_set",
@@ -2449,19 +2449,19 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:429b58b0f2ff2126537013e92f711c7a77b5eb6e25ccd2a6574c5a7b4da0fad3"
+            "object_id": "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd"
           },
           {
             "kind": "project_context",
             "data": {
-              "content_address": "b3:8b88f5be3aade737cdf2d5fb065b2228c763a67843f49048e1a60d72ddcd7dfb",
+              "content_address": "b3:3c3c7923252d7091065799a32530a72aef41b2fbc145c5d8e06ad4800f4f8b5b",
               "chars": 16
             },
             "message": null,
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:9f2bf93e73a7c393d781f504f9653716e016d1f82d4bdbc442b89f1d2e9ce330"
+            "object_id": "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8"
           },
           {
             "kind": "content_manifest",
@@ -2497,7 +2497,7 @@
             "links": [
               "b3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             ],
-            "object_id": "b3:2f18d9819bb0c0753e4683a46d7009e3590c8ccc0779a8fdf02cf84bee1e4df0"
+            "object_id": "b3:467e503187485a757eff9101dbe49a98461b913346b44a8e77dbbff0ff25419b"
           },
           {
             "kind": "content_instruction",
@@ -2516,7 +2516,7 @@
             "links": [
               "b3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
             ],
-            "object_id": "b3:23057264d6da2efb2c98ac9cc8b988fdb180f03b582c5189a98218ab65faf9e7"
+            "object_id": "b3:8032d3392ad5d4fe98f58d1764d11f3cc51b99c2ae6fb987f6ede496c28c5e35"
           },
           {
             "kind": "content_procedure",
@@ -2535,7 +2535,7 @@
             "links": [
               "b3:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
             ],
-            "object_id": "b3:c0fb49ec325b6fe5b158d66ca9fbc2da3cc393edb5486ce9ba20130848aa200b"
+            "object_id": "b3:cc92a246d1be3e4b1f09e2e1ded06186a891c30e1734b79652268d1f885f4ea6"
           },
           {
             "kind": "user_message",
@@ -2557,27 +2557,27 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:cd94325855506c70de58ed99550a6d8ae9c3388427b20ff5342449c5de96e9a1"
+            "object_id": "b3:8f7754a0b5be5320afe46341c5b90627491fa7fbe6691020c9338d8826fb809b"
           },
           {
             "kind": "user_message",
             "data": {
               "objective": "Prepare the release.",
               "expanded_objective": "Prepare the release.",
-              "context": "Repository: zeta",
+              "context": "Repository: ansi",
               "message": {
                 "role": "user",
-                "content": "Prepare the release.\n\ncwd:\n/workspace/zeta\n\nRepository: zeta"
+                "content": "Prepare the release.\n\ncwd:\n/workspace/ansi\n\nRepository: ansi"
               }
             },
             "message": {
               "role": "user",
-              "content": "Prepare the release.\n\ncwd:\n/workspace/zeta\n\nRepository: zeta"
+              "content": "Prepare the release.\n\ncwd:\n/workspace/ansi\n\nRepository: ansi"
             },
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:4b789fa84713c7bfff20b467a251f22dbce4a94bea1214bd1115642da23e8f04"
+            "object_id": "b3:aa197acc449edc089dd22a3d7e2470b5ad7ce9fe9db2fbbdca5f097c60b427c6"
           }
         ],
         "model_input": {
@@ -2604,7 +2604,7 @@
             },
             {
               "role": "user",
-              "content": "Prepare the release.\n\ncwd:\n/workspace/zeta\n\nRepository: zeta"
+              "content": "Prepare the release.\n\ncwd:\n/workspace/ansi\n\nRepository: ansi"
             }
           ],
           "tools": [],
@@ -2639,7 +2639,7 @@
             },
             {
               "role": "user",
-              "content": "Prepare the release.\n\ncwd:\n/workspace/zeta\n\nRepository: zeta"
+              "content": "Prepare the release.\n\ncwd:\n/workspace/ansi\n\nRepository: ansi"
             }
           ],
           "temperature": 0.2,
@@ -2648,60 +2648,49 @@
             "include_usage": true
           }
         },
-        "prompt_object_id": "b3:08babe3ed2a491cf17bbb2f9e974c5cfd71206704710d67d55a60304ef155f50",
+        "prompt_object_id": "b3:5c9c1efdb8c91813ef78585296ad7e80cde1b8789f72894b8a3957ecc9a1e8ca",
         "component_object_ids": [
-          "b3:836635ef9164484efd259330b8b1d9578b3894f506c80908aa29c46899f53971",
-          "b3:429b58b0f2ff2126537013e92f711c7a77b5eb6e25ccd2a6574c5a7b4da0fad3",
-          "b3:9f2bf93e73a7c393d781f504f9653716e016d1f82d4bdbc442b89f1d2e9ce330",
-          "b3:2f18d9819bb0c0753e4683a46d7009e3590c8ccc0779a8fdf02cf84bee1e4df0",
-          "b3:23057264d6da2efb2c98ac9cc8b988fdb180f03b582c5189a98218ab65faf9e7",
-          "b3:c0fb49ec325b6fe5b158d66ca9fbc2da3cc393edb5486ce9ba20130848aa200b",
-          "b3:cd94325855506c70de58ed99550a6d8ae9c3388427b20ff5342449c5de96e9a1",
-          "b3:4b789fa84713c7bfff20b467a251f22dbce4a94bea1214bd1115642da23e8f04"
+          "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
+          "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
+          "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
+          "b3:467e503187485a757eff9101dbe49a98461b913346b44a8e77dbbff0ff25419b",
+          "b3:8032d3392ad5d4fe98f58d1764d11f3cc51b99c2ae6fb987f6ede496c28c5e35",
+          "b3:cc92a246d1be3e4b1f09e2e1ded06186a891c30e1734b79652268d1f885f4ea6",
+          "b3:8f7754a0b5be5320afe46341c5b90627491fa7fbe6691020c9338d8826fb809b",
+          "b3:aa197acc449edc089dd22a3d7e2470b5ad7ce9fe9db2fbbdca5f097c60b427c6"
         ],
         "objects": [
           {
-            "id": "b3:08babe3ed2a491cf17bbb2f9e974c5cfd71206704710d67d55a60304ef155f50",
-            "kind": "prompt",
-            "schema": "zeta.prompt.v2",
+            "id": "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
+            "kind": "project_context",
+            "schema": "ansi.prompt_component.v2",
             "data": {
-              "payload_address": "b3:f581053579669d7f0beff2edf7afb89ff54686b677e40d52432283c16a8a8099"
+              "content_address": "b3:3c3c7923252d7091065799a32530a72aef41b2fbc145c5d8e06ad4800f4f8b5b",
+              "chars": 16,
+              "representation": "full"
             },
-            "links": [
-              "b3:836635ef9164484efd259330b8b1d9578b3894f506c80908aa29c46899f53971",
-              "b3:429b58b0f2ff2126537013e92f711c7a77b5eb6e25ccd2a6574c5a7b4da0fad3",
-              "b3:9f2bf93e73a7c393d781f504f9653716e016d1f82d4bdbc442b89f1d2e9ce330",
-              "b3:2f18d9819bb0c0753e4683a46d7009e3590c8ccc0779a8fdf02cf84bee1e4df0",
-              "b3:23057264d6da2efb2c98ac9cc8b988fdb180f03b582c5189a98218ab65faf9e7",
-              "b3:c0fb49ec325b6fe5b158d66ca9fbc2da3cc393edb5486ce9ba20130848aa200b",
-              "b3:cd94325855506c70de58ed99550a6d8ae9c3388427b20ff5342449c5de96e9a1",
-              "b3:4b789fa84713c7bfff20b467a251f22dbce4a94bea1214bd1115642da23e8f04"
-            ]
+            "links": []
           },
           {
-            "id": "b3:23057264d6da2efb2c98ac9cc8b988fdb180f03b582c5189a98218ab65faf9e7",
-            "kind": "content_instruction",
-            "schema": "zeta.prompt_component.v2",
+            "id": "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
+            "kind": "system_prompt",
+            "schema": "ansi.prompt_component.v2",
             "data": {
-              "key": "release/rules",
-              "kind": "instruction",
-              "title": "Release rules",
-              "source_scope": "agent",
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
+              "base_prompt": "Answer plainly.",
+              "allowed_tools": [],
               "message": {
                 "role": "system",
-                "content": "Release rules:\nAlways run the release checks."
+                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
               },
-              "representation": "full",
-              "source_object_id": "b3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+              "representation": "full"
             },
-            "links": [
-              "b3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-            ]
+            "links": []
           },
           {
-            "id": "b3:2f18d9819bb0c0753e4683a46d7009e3590c8ccc0779a8fdf02cf84bee1e4df0",
+            "id": "b3:467e503187485a757eff9101dbe49a98461b913346b44a8e77dbbff0ff25419b",
             "kind": "content_manifest",
-            "schema": "zeta.prompt_component.v2",
+            "schema": "ansi.prompt_component.v2",
             "data": {
               "head": "b3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
               "items": [
@@ -2736,9 +2725,47 @@
             ]
           },
           {
-            "id": "b3:429b58b0f2ff2126537013e92f711c7a77b5eb6e25ccd2a6574c5a7b4da0fad3",
+            "id": "b3:5c9c1efdb8c91813ef78585296ad7e80cde1b8789f72894b8a3957ecc9a1e8ca",
+            "kind": "prompt",
+            "schema": "ansi.prompt.v2",
+            "data": {
+              "payload_address": "b3:514b349dc4729726535060ed16f003144bb0c72c9404a142ea1f2010d70a5b31"
+            },
+            "links": [
+              "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
+              "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
+              "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
+              "b3:467e503187485a757eff9101dbe49a98461b913346b44a8e77dbbff0ff25419b",
+              "b3:8032d3392ad5d4fe98f58d1764d11f3cc51b99c2ae6fb987f6ede496c28c5e35",
+              "b3:cc92a246d1be3e4b1f09e2e1ded06186a891c30e1734b79652268d1f885f4ea6",
+              "b3:8f7754a0b5be5320afe46341c5b90627491fa7fbe6691020c9338d8826fb809b",
+              "b3:aa197acc449edc089dd22a3d7e2470b5ad7ce9fe9db2fbbdca5f097c60b427c6"
+            ]
+          },
+          {
+            "id": "b3:8032d3392ad5d4fe98f58d1764d11f3cc51b99c2ae6fb987f6ede496c28c5e35",
+            "kind": "content_instruction",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "key": "release/rules",
+              "kind": "instruction",
+              "title": "Release rules",
+              "source_scope": "agent",
+              "message": {
+                "role": "system",
+                "content": "Release rules:\nAlways run the release checks."
+              },
+              "representation": "full",
+              "source_object_id": "b3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            },
+            "links": [
+              "b3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            ]
+          },
+          {
+            "id": "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
             "kind": "tool_descriptor_set",
-            "schema": "zeta.prompt_component.v2",
+            "schema": "ansi.prompt_component.v2",
             "data": {
               "allowed_tools": [],
               "tools": [],
@@ -2747,52 +2774,43 @@
             "links": []
           },
           {
-            "id": "b3:4b789fa84713c7bfff20b467a251f22dbce4a94bea1214bd1115642da23e8f04",
+            "id": "b3:8f7754a0b5be5320afe46341c5b90627491fa7fbe6691020c9338d8826fb809b",
             "kind": "user_message",
-            "schema": "zeta.prompt_component.v2",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "index": 0,
+              "event_index": 0,
+              "message": {
+                "role": "user",
+                "content": "The release is tomorrow."
+              },
+              "source_event_type": "user_message",
+              "source_event_role": "",
+              "historical": true,
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:aa197acc449edc089dd22a3d7e2470b5ad7ce9fe9db2fbbdca5f097c60b427c6",
+            "kind": "user_message",
+            "schema": "ansi.prompt_component.v2",
             "data": {
               "objective": "Prepare the release.",
               "expanded_objective": "Prepare the release.",
-              "context": "Repository: zeta",
+              "context": "Repository: ansi",
               "message": {
                 "role": "user",
-                "content": "Prepare the release.\n\ncwd:\n/workspace/zeta\n\nRepository: zeta"
+                "content": "Prepare the release.\n\ncwd:\n/workspace/ansi\n\nRepository: ansi"
               },
               "representation": "full"
             },
             "links": []
           },
           {
-            "id": "b3:836635ef9164484efd259330b8b1d9578b3894f506c80908aa29c46899f53971",
-            "kind": "system_prompt",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
-              "base_prompt": "Answer plainly.",
-              "allowed_tools": [],
-              "message": {
-                "role": "system",
-                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
-              },
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:9f2bf93e73a7c393d781f504f9653716e016d1f82d4bdbc442b89f1d2e9ce330",
-            "kind": "project_context",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "content_address": "b3:8b88f5be3aade737cdf2d5fb065b2228c763a67843f49048e1a60d72ddcd7dfb",
-              "chars": 16,
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:c0fb49ec325b6fe5b158d66ca9fbc2da3cc393edb5486ce9ba20130848aa200b",
+            "id": "b3:cc92a246d1be3e4b1f09e2e1ded06186a891c30e1734b79652268d1f885f4ea6",
             "kind": "content_procedure",
-            "schema": "zeta.prompt_component.v2",
+            "schema": "ansi.prompt_component.v2",
             "data": {
               "key": "release/check",
               "kind": "procedure",
@@ -2808,40 +2826,22 @@
             "links": [
               "b3:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
             ]
-          },
-          {
-            "id": "b3:cd94325855506c70de58ed99550a6d8ae9c3388427b20ff5342449c5de96e9a1",
-            "kind": "user_message",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "index": 0,
-              "event_index": 0,
-              "message": {
-                "role": "user",
-                "content": "The release is tomorrow."
-              },
-              "source_event_type": "user_message",
-              "source_event_role": "",
-              "historical": true,
-              "representation": "full"
-            },
-            "links": []
           }
         ],
         "derivations": [
           {
-            "id": "b3:07b62756d41d541c12656dfaa5ab6906c60072c64ca66346e9f4bee933a75de3",
+            "id": "b3:bd571a3de47b638599017353dc7cf3281c5aef992556ac1f5e6011d6c482f570",
             "producer": "PromptBuilder",
-            "output_id": "b3:08babe3ed2a491cf17bbb2f9e974c5cfd71206704710d67d55a60304ef155f50",
+            "output_id": "b3:5c9c1efdb8c91813ef78585296ad7e80cde1b8789f72894b8a3957ecc9a1e8ca",
             "input_ids": [
-              "b3:836635ef9164484efd259330b8b1d9578b3894f506c80908aa29c46899f53971",
-              "b3:429b58b0f2ff2126537013e92f711c7a77b5eb6e25ccd2a6574c5a7b4da0fad3",
-              "b3:9f2bf93e73a7c393d781f504f9653716e016d1f82d4bdbc442b89f1d2e9ce330",
-              "b3:2f18d9819bb0c0753e4683a46d7009e3590c8ccc0779a8fdf02cf84bee1e4df0",
-              "b3:23057264d6da2efb2c98ac9cc8b988fdb180f03b582c5189a98218ab65faf9e7",
-              "b3:c0fb49ec325b6fe5b158d66ca9fbc2da3cc393edb5486ce9ba20130848aa200b",
-              "b3:cd94325855506c70de58ed99550a6d8ae9c3388427b20ff5342449c5de96e9a1",
-              "b3:4b789fa84713c7bfff20b467a251f22dbce4a94bea1214bd1115642da23e8f04"
+              "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
+              "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
+              "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
+              "b3:467e503187485a757eff9101dbe49a98461b913346b44a8e77dbbff0ff25419b",
+              "b3:8032d3392ad5d4fe98f58d1764d11f3cc51b99c2ae6fb987f6ede496c28c5e35",
+              "b3:cc92a246d1be3e4b1f09e2e1ded06186a891c30e1734b79652268d1f885f4ea6",
+              "b3:8f7754a0b5be5320afe46341c5b90627491fa7fbe6691020c9338d8826fb809b",
+              "b3:aa197acc449edc089dd22a3d7e2470b5ad7ce9fe9db2fbbdca5f097c60b427c6"
             ],
             "params": {
               "max_tokens": 64,
@@ -2971,7 +2971,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:efb2f467ce66c153c428c9e93e438ddb216953b62f036e2056554807eac8ef22"
+            "object_id": "b3:f54a5b08c75bda87f955d1ba591ffe4e1328f555c5bd6dce3a4e2e72d287bd01"
           },
           {
             "kind": "tool_descriptor_set",
@@ -3005,7 +3005,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:71f5bbfc5d1cf5ec023b2444127934f15df0435723045a16f0a2b77a0d2729f3"
+            "object_id": "b3:4843aba055f228fb69365f1518ec2a6c802ed013f0f112a95c19f4e093d3a0c1"
           },
           {
             "kind": "assistant_message",
@@ -3057,7 +3057,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:3257832959e149d55378bafabf9d84c5db2dda45a0c79c813fea0d84dac4324d"
+            "object_id": "b3:8be52b2dfb6606a9acb7038ea2c4b62a2a680814454abc55c8af627eac9d58d0"
           },
           {
             "kind": "tool_result",
@@ -3095,7 +3095,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:aec48db3325c5eb4a31d7360a726e13ac642a19671a25589c084ae55d4d55c7c"
+            "object_id": "b3:ad71221be4a014e57285c47bb4c916dfd030c8da2c757591f9c9d98353fd73df"
           },
           {
             "kind": "assistant_message",
@@ -3147,7 +3147,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:d0a5c182e23e82af701401ec808b997d9f352ba0c90316e501fb4c2d41fe3485"
+            "object_id": "b3:d0205e2ee3f55ce38c33e16d333e15ece761da226c911f7f9c474d50073f8bc6"
           },
           {
             "kind": "compacted_context",
@@ -3160,7 +3160,7 @@
                 "raw_content_address": "b3:4a68a5e3d0880e4cd8664381d46d18c6bf39ee4226203945c05786471fcb26ce",
                 "raw_content_chars": 101,
                 "raw_content_bytes": 101,
-                "source_object_id": "b3:07946f9d905cae5269bb9e2a7da4f1f23c1ebf24946b4b921a962bf9e1ba1222",
+                "source_object_id": "b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3",
                 "tool_call_id": "call-over-limit",
                 "tool_result": {
                   "ok": true,
@@ -3180,21 +3180,21 @@
               "message": {
                 "role": "tool",
                 "tool_call_id": "call-over-limit",
-                "content": "[elided tool_result 26~tok id=b3:07946f9d905cae5269bb9e2a7da4f1f23c1ebf24946b4b921a962bf9e1ba1222 — re-run the original tool call to recover this content]"
+                "content": "[elided tool_result 26~tok id=b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3 — re-run the original tool call to recover this content]"
               },
-              "source_object_id": "b3:07946f9d905cae5269bb9e2a7da4f1f23c1ebf24946b4b921a962bf9e1ba1222"
+              "source_object_id": "b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3"
             },
             "message": {
               "role": "tool",
               "tool_call_id": "call-over-limit",
-              "content": "[elided tool_result 26~tok id=b3:07946f9d905cae5269bb9e2a7da4f1f23c1ebf24946b4b921a962bf9e1ba1222 — re-run the original tool call to recover this content]"
+              "content": "[elided tool_result 26~tok id=b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3 — re-run the original tool call to recover this content]"
             },
             "representation": "stub",
-            "source_object_id": "b3:07946f9d905cae5269bb9e2a7da4f1f23c1ebf24946b4b921a962bf9e1ba1222",
+            "source_object_id": "b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3",
             "links": [
-              "b3:07946f9d905cae5269bb9e2a7da4f1f23c1ebf24946b4b921a962bf9e1ba1222"
+              "b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3"
             ],
-            "object_id": "b3:d5d0f094519b36f50db99a4d1245c38eabffcf3bc2762125d09cab0e3d81ab93"
+            "object_id": "b3:8d3f9e7a849d3d39eea5bb72710939248880d6546af37a629b480157bfc0d923"
           },
           {
             "kind": "user_message",
@@ -3204,17 +3204,17 @@
               "context": "",
               "message": {
                 "role": "user",
-                "content": "Use the compacted read results.\n\ncwd:\n/workspace/zeta"
+                "content": "Use the compacted read results.\n\ncwd:\n/workspace/ansi"
               }
             },
             "message": {
               "role": "user",
-              "content": "Use the compacted read results.\n\ncwd:\n/workspace/zeta"
+              "content": "Use the compacted read results.\n\ncwd:\n/workspace/ansi"
             },
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:bf6d5c0d44edd79dc23f9f6ba501082977de6d1a1831e39f51d0ce8b95d0fce3"
+            "object_id": "b3:81f64c7544148055cab23904bf6573016ece0c47387c029842f560c2667f680c"
           }
         ],
         "model_input": {
@@ -3259,11 +3259,11 @@
             {
               "role": "tool",
               "tool_call_id": "call-over-limit",
-              "content": "[elided tool_result 26~tok id=b3:07946f9d905cae5269bb9e2a7da4f1f23c1ebf24946b4b921a962bf9e1ba1222 — re-run the original tool call to recover this content]"
+              "content": "[elided tool_result 26~tok id=b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3 — re-run the original tool call to recover this content]"
             },
             {
               "role": "user",
-              "content": "Use the compacted read results.\n\ncwd:\n/workspace/zeta"
+              "content": "Use the compacted read results.\n\ncwd:\n/workspace/ansi"
             }
           ],
           "tools": [
@@ -3336,11 +3336,11 @@
             {
               "role": "tool",
               "tool_call_id": "call-over-limit",
-              "content": "[elided tool_result 26~tok id=b3:07946f9d905cae5269bb9e2a7da4f1f23c1ebf24946b4b921a962bf9e1ba1222 — re-run the original tool call to recover this content]"
+              "content": "[elided tool_result 26~tok id=b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3 — re-run the original tool call to recover this content]"
             },
             {
               "role": "user",
-              "content": "Use the compacted read results.\n\ncwd:\n/workspace/zeta"
+              "content": "Use the compacted read results.\n\ncwd:\n/workspace/ansi"
             }
           ],
           "temperature": 0.2,
@@ -3371,21 +3371,21 @@
           ],
           "tool_choice": "auto"
         },
-        "prompt_object_id": "b3:511905deccd52d1e917baa4af44c1d371fac6b3da653457805dee05759a8a0e1",
+        "prompt_object_id": "b3:df6915d9a360ce58608b5cab29d0d53790badbf5f06f4a3d7ca0e7ee8b647070",
         "component_object_ids": [
-          "b3:efb2f467ce66c153c428c9e93e438ddb216953b62f036e2056554807eac8ef22",
-          "b3:71f5bbfc5d1cf5ec023b2444127934f15df0435723045a16f0a2b77a0d2729f3",
-          "b3:3257832959e149d55378bafabf9d84c5db2dda45a0c79c813fea0d84dac4324d",
-          "b3:aec48db3325c5eb4a31d7360a726e13ac642a19671a25589c084ae55d4d55c7c",
-          "b3:d0a5c182e23e82af701401ec808b997d9f352ba0c90316e501fb4c2d41fe3485",
-          "b3:d5d0f094519b36f50db99a4d1245c38eabffcf3bc2762125d09cab0e3d81ab93",
-          "b3:bf6d5c0d44edd79dc23f9f6ba501082977de6d1a1831e39f51d0ce8b95d0fce3"
+          "b3:f54a5b08c75bda87f955d1ba591ffe4e1328f555c5bd6dce3a4e2e72d287bd01",
+          "b3:4843aba055f228fb69365f1518ec2a6c802ed013f0f112a95c19f4e093d3a0c1",
+          "b3:8be52b2dfb6606a9acb7038ea2c4b62a2a680814454abc55c8af627eac9d58d0",
+          "b3:ad71221be4a014e57285c47bb4c916dfd030c8da2c757591f9c9d98353fd73df",
+          "b3:d0205e2ee3f55ce38c33e16d333e15ece761da226c911f7f9c474d50073f8bc6",
+          "b3:8d3f9e7a849d3d39eea5bb72710939248880d6546af37a629b480157bfc0d923",
+          "b3:81f64c7544148055cab23904bf6573016ece0c47387c029842f560c2667f680c"
         ],
         "objects": [
           {
-            "id": "b3:07946f9d905cae5269bb9e2a7da4f1f23c1ebf24946b4b921a962bf9e1ba1222",
+            "id": "b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3",
             "kind": "tool_result",
-            "schema": "zeta.prompt_component.v2",
+            "schema": "ansi.prompt_component.v2",
             "data": {
               "index": 3,
               "event_index": 3,
@@ -3416,9 +3416,58 @@
             "links": []
           },
           {
-            "id": "b3:3257832959e149d55378bafabf9d84c5db2dda45a0c79c813fea0d84dac4324d",
+            "id": "b3:4843aba055f228fb69365f1518ec2a6c802ed013f0f112a95c19f4e093d3a0c1",
+            "kind": "tool_descriptor_set",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "allowed_tools": [
+                "native.read"
+              ],
+              "tools": [
+                {
+                  "type": "function",
+                  "function": {
+                    "name": "read",
+                    "description": "Read a file.",
+                    "parameters": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "path"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                }
+              ],
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:81f64c7544148055cab23904bf6573016ece0c47387c029842f560c2667f680c",
+            "kind": "user_message",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "objective": "Use the compacted read results.",
+              "expanded_objective": "Use the compacted read results.",
+              "context": "",
+              "message": {
+                "role": "user",
+                "content": "Use the compacted read results.\n\ncwd:\n/workspace/ansi"
+              },
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:8be52b2dfb6606a9acb7038ea2c4b62a2a680814454abc55c8af627eac9d58d0",
             "kind": "assistant_message",
-            "schema": "zeta.prompt_component.v2",
+            "schema": "ansi.prompt_component.v2",
             "data": {
               "index": 0,
               "event_index": 0,
@@ -3454,59 +3503,51 @@
             "links": []
           },
           {
-            "id": "b3:511905deccd52d1e917baa4af44c1d371fac6b3da653457805dee05759a8a0e1",
-            "kind": "prompt",
-            "schema": "zeta.prompt.v2",
+            "id": "b3:8d3f9e7a849d3d39eea5bb72710939248880d6546af37a629b480157bfc0d923",
+            "kind": "compacted_context",
+            "schema": "ansi.prompt_component.v2",
             "data": {
-              "payload_address": "b3:09b9ea9603fc5bfc8b912c6e96200c4d3f9b87b485c3fea5a6a69833c7181020"
+              "method": "structural_trim",
+              "source_kind": "tool_result",
+              "trim": {
+                "trimmed": true,
+                "trim_method": "structural",
+                "raw_content_address": "b3:4a68a5e3d0880e4cd8664381d46d18c6bf39ee4226203945c05786471fcb26ce",
+                "raw_content_chars": 101,
+                "raw_content_bytes": 101,
+                "source_object_id": "b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3",
+                "tool_call_id": "call-over-limit",
+                "tool_result": {
+                  "ok": true,
+                  "metadata": {
+                    "path": "big.txt"
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "text_address": "b3:85f902bf2da2e4edd015fb9c6a984872f291e2a1ed791b3002112396c485502d",
+                      "text_chars": 22,
+                      "text_lines": 1
+                    }
+                  ]
+                }
+              },
+              "message": {
+                "role": "tool",
+                "tool_call_id": "call-over-limit",
+                "content": "[elided tool_result 26~tok id=b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3 — re-run the original tool call to recover this content]"
+              },
+              "source_object_id": "b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3",
+              "representation": "stub"
             },
             "links": [
-              "b3:efb2f467ce66c153c428c9e93e438ddb216953b62f036e2056554807eac8ef22",
-              "b3:71f5bbfc5d1cf5ec023b2444127934f15df0435723045a16f0a2b77a0d2729f3",
-              "b3:3257832959e149d55378bafabf9d84c5db2dda45a0c79c813fea0d84dac4324d",
-              "b3:aec48db3325c5eb4a31d7360a726e13ac642a19671a25589c084ae55d4d55c7c",
-              "b3:d0a5c182e23e82af701401ec808b997d9f352ba0c90316e501fb4c2d41fe3485",
-              "b3:d5d0f094519b36f50db99a4d1245c38eabffcf3bc2762125d09cab0e3d81ab93",
-              "b3:bf6d5c0d44edd79dc23f9f6ba501082977de6d1a1831e39f51d0ce8b95d0fce3"
+              "b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3"
             ]
           },
           {
-            "id": "b3:71f5bbfc5d1cf5ec023b2444127934f15df0435723045a16f0a2b77a0d2729f3",
-            "kind": "tool_descriptor_set",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "allowed_tools": [
-                "native.read"
-              ],
-              "tools": [
-                {
-                  "type": "function",
-                  "function": {
-                    "name": "read",
-                    "description": "Read a file.",
-                    "parameters": {
-                      "type": "object",
-                      "properties": {
-                        "path": {
-                          "type": "string"
-                        }
-                      },
-                      "required": [
-                        "path"
-                      ],
-                      "additionalProperties": false
-                    }
-                  }
-                }
-              ],
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:aec48db3325c5eb4a31d7360a726e13ac642a19671a25589c084ae55d4d55c7c",
+            "id": "b3:ad71221be4a014e57285c47bb4c916dfd030c8da2c757591f9c9d98353fd73df",
             "kind": "tool_result",
-            "schema": "zeta.prompt_component.v2",
+            "schema": "ansi.prompt_component.v2",
             "data": {
               "index": 1,
               "event_index": 1,
@@ -3537,25 +3578,9 @@
             "links": []
           },
           {
-            "id": "b3:bf6d5c0d44edd79dc23f9f6ba501082977de6d1a1831e39f51d0ce8b95d0fce3",
-            "kind": "user_message",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "objective": "Use the compacted read results.",
-              "expanded_objective": "Use the compacted read results.",
-              "context": "",
-              "message": {
-                "role": "user",
-                "content": "Use the compacted read results.\n\ncwd:\n/workspace/zeta"
-              },
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:d0a5c182e23e82af701401ec808b997d9f352ba0c90316e501fb4c2d41fe3485",
+            "id": "b3:d0205e2ee3f55ce38c33e16d333e15ece761da226c911f7f9c474d50073f8bc6",
             "kind": "assistant_message",
-            "schema": "zeta.prompt_component.v2",
+            "schema": "ansi.prompt_component.v2",
             "data": {
               "index": 2,
               "event_index": 2,
@@ -3591,51 +3616,26 @@
             "links": []
           },
           {
-            "id": "b3:d5d0f094519b36f50db99a4d1245c38eabffcf3bc2762125d09cab0e3d81ab93",
-            "kind": "compacted_context",
-            "schema": "zeta.prompt_component.v2",
+            "id": "b3:df6915d9a360ce58608b5cab29d0d53790badbf5f06f4a3d7ca0e7ee8b647070",
+            "kind": "prompt",
+            "schema": "ansi.prompt.v2",
             "data": {
-              "method": "structural_trim",
-              "source_kind": "tool_result",
-              "trim": {
-                "trimmed": true,
-                "trim_method": "structural",
-                "raw_content_address": "b3:4a68a5e3d0880e4cd8664381d46d18c6bf39ee4226203945c05786471fcb26ce",
-                "raw_content_chars": 101,
-                "raw_content_bytes": 101,
-                "source_object_id": "b3:07946f9d905cae5269bb9e2a7da4f1f23c1ebf24946b4b921a962bf9e1ba1222",
-                "tool_call_id": "call-over-limit",
-                "tool_result": {
-                  "ok": true,
-                  "metadata": {
-                    "path": "big.txt"
-                  },
-                  "content": [
-                    {
-                      "type": "text",
-                      "text_address": "b3:85f902bf2da2e4edd015fb9c6a984872f291e2a1ed791b3002112396c485502d",
-                      "text_chars": 22,
-                      "text_lines": 1
-                    }
-                  ]
-                }
-              },
-              "message": {
-                "role": "tool",
-                "tool_call_id": "call-over-limit",
-                "content": "[elided tool_result 26~tok id=b3:07946f9d905cae5269bb9e2a7da4f1f23c1ebf24946b4b921a962bf9e1ba1222 — re-run the original tool call to recover this content]"
-              },
-              "source_object_id": "b3:07946f9d905cae5269bb9e2a7da4f1f23c1ebf24946b4b921a962bf9e1ba1222",
-              "representation": "stub"
+              "payload_address": "b3:40b5c15daa88d4b31ec651558dbb8f7de8dd08fae7db4fe672a45405be61457b"
             },
             "links": [
-              "b3:07946f9d905cae5269bb9e2a7da4f1f23c1ebf24946b4b921a962bf9e1ba1222"
+              "b3:f54a5b08c75bda87f955d1ba591ffe4e1328f555c5bd6dce3a4e2e72d287bd01",
+              "b3:4843aba055f228fb69365f1518ec2a6c802ed013f0f112a95c19f4e093d3a0c1",
+              "b3:8be52b2dfb6606a9acb7038ea2c4b62a2a680814454abc55c8af627eac9d58d0",
+              "b3:ad71221be4a014e57285c47bb4c916dfd030c8da2c757591f9c9d98353fd73df",
+              "b3:d0205e2ee3f55ce38c33e16d333e15ece761da226c911f7f9c474d50073f8bc6",
+              "b3:8d3f9e7a849d3d39eea5bb72710939248880d6546af37a629b480157bfc0d923",
+              "b3:81f64c7544148055cab23904bf6573016ece0c47387c029842f560c2667f680c"
             ]
           },
           {
-            "id": "b3:efb2f467ce66c153c428c9e93e438ddb216953b62f036e2056554807eac8ef22",
+            "id": "b3:f54a5b08c75bda87f955d1ba591ffe4e1328f555c5bd6dce3a4e2e72d287bd01",
             "kind": "system_prompt",
-            "schema": "zeta.prompt_component.v2",
+            "schema": "ansi.prompt_component.v2",
             "data": {
               "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- read(path): Read a file.",
               "base_prompt": "Answer plainly.",
@@ -3653,26 +3653,26 @@
         ],
         "derivations": [
           {
-            "id": "b3:0fef12b7bb6bd65ab41da330d3615e6aeb55a65d7e89d80b46108d51269b8194",
+            "id": "b3:4de31d54f405628e150ea89ac5ac7284bfad4da8508487b37246d01748f31cce",
             "producer": "PromptStructuralTrim:v1",
-            "output_id": "b3:d5d0f094519b36f50db99a4d1245c38eabffcf3bc2762125d09cab0e3d81ab93",
+            "output_id": "b3:8d3f9e7a849d3d39eea5bb72710939248880d6546af37a629b480157bfc0d923",
             "input_ids": [
-              "b3:07946f9d905cae5269bb9e2a7da4f1f23c1ebf24946b4b921a962bf9e1ba1222"
+              "b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3"
             ],
             "params": {}
           },
           {
-            "id": "b3:e004372623e967cdbcfd713292afd4c45adb2504300a35869ded3a402f2531f7",
+            "id": "b3:aff2e6ad3d40b06c419a486df0c5f558c39a384dee8a9c4de39281a0991ad5b3",
             "producer": "PromptBuilder",
-            "output_id": "b3:511905deccd52d1e917baa4af44c1d371fac6b3da653457805dee05759a8a0e1",
+            "output_id": "b3:df6915d9a360ce58608b5cab29d0d53790badbf5f06f4a3d7ca0e7ee8b647070",
             "input_ids": [
-              "b3:efb2f467ce66c153c428c9e93e438ddb216953b62f036e2056554807eac8ef22",
-              "b3:71f5bbfc5d1cf5ec023b2444127934f15df0435723045a16f0a2b77a0d2729f3",
-              "b3:3257832959e149d55378bafabf9d84c5db2dda45a0c79c813fea0d84dac4324d",
-              "b3:aec48db3325c5eb4a31d7360a726e13ac642a19671a25589c084ae55d4d55c7c",
-              "b3:d0a5c182e23e82af701401ec808b997d9f352ba0c90316e501fb4c2d41fe3485",
-              "b3:d5d0f094519b36f50db99a4d1245c38eabffcf3bc2762125d09cab0e3d81ab93",
-              "b3:bf6d5c0d44edd79dc23f9f6ba501082977de6d1a1831e39f51d0ce8b95d0fce3"
+              "b3:f54a5b08c75bda87f955d1ba591ffe4e1328f555c5bd6dce3a4e2e72d287bd01",
+              "b3:4843aba055f228fb69365f1518ec2a6c802ed013f0f112a95c19f4e093d3a0c1",
+              "b3:8be52b2dfb6606a9acb7038ea2c4b62a2a680814454abc55c8af627eac9d58d0",
+              "b3:ad71221be4a014e57285c47bb4c916dfd030c8da2c757591f9c9d98353fd73df",
+              "b3:d0205e2ee3f55ce38c33e16d333e15ece761da226c911f7f9c474d50073f8bc6",
+              "b3:8d3f9e7a849d3d39eea5bb72710939248880d6546af37a629b480157bfc0d923",
+              "b3:81f64c7544148055cab23904bf6573016ece0c47387c029842f560c2667f680c"
             ],
             "params": {
               "max_tokens": 64,
@@ -3730,7 +3730,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:836635ef9164484efd259330b8b1d9578b3894f506c80908aa29c46899f53971"
+            "object_id": "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e"
           },
           {
             "kind": "tool_descriptor_set",
@@ -3742,7 +3742,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:429b58b0f2ff2126537013e92f711c7a77b5eb6e25ccd2a6574c5a7b4da0fad3"
+            "object_id": "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd"
           },
           {
             "kind": "assistant_message",
@@ -3764,7 +3764,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:38261cf308a99074c221704024535b45396d23ae6d1e6fdb8d4793a6b8df8419"
+            "object_id": "b3:ba9bee27a0aee66a4482da6b8fc91d152a229ac344d00932209c169875d11955"
           },
           {
             "kind": "user_message",
@@ -3786,7 +3786,7 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:8bbc728f36ea16b0fe8e6e165f29833618d98841e7eed76fc5dabd538d398033"
+            "object_id": "b3:00d560e79ab9541f403613696734f4be157befdafc29087eef993cf04754b0cb"
           },
           {
             "kind": "user_message",
@@ -3796,17 +3796,17 @@
               "context": "",
               "message": {
                 "role": "user",
-                "content": "Continue with recent context.\n\ncwd:\n/workspace/zeta"
+                "content": "Continue with recent context.\n\ncwd:\n/workspace/ansi"
               }
             },
             "message": {
               "role": "user",
-              "content": "Continue with recent context.\n\ncwd:\n/workspace/zeta"
+              "content": "Continue with recent context.\n\ncwd:\n/workspace/ansi"
             },
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:81f07723f295826c6b38ddd07dea54f563f7937118e11f5836860fe6e5425962"
+            "object_id": "b3:dacf1c3a0efd9d587046b6bee68f6365be4b5d11f2373eb624eea6d533e36678"
           }
         ],
         "model_input": {
@@ -3825,7 +3825,7 @@
             },
             {
               "role": "user",
-              "content": "Continue with recent context.\n\ncwd:\n/workspace/zeta"
+              "content": "Continue with recent context.\n\ncwd:\n/workspace/ansi"
             }
           ],
           "tools": [],
@@ -3852,7 +3852,7 @@
             },
             {
               "role": "user",
-              "content": "Continue with recent context.\n\ncwd:\n/workspace/zeta"
+              "content": "Continue with recent context.\n\ncwd:\n/workspace/ansi"
             }
           ],
           "temperature": 0.2,
@@ -3861,98 +3861,19 @@
             "include_usage": true
           }
         },
-        "prompt_object_id": "b3:c124968047a2049574a287ce0408d1e25fcab156051cf243d83718e5d0b22e35",
+        "prompt_object_id": "b3:9a1aa66d597d73dac4754fa3afc7db739c5143faac432a3e1f18287df1ecf171",
         "component_object_ids": [
-          "b3:836635ef9164484efd259330b8b1d9578b3894f506c80908aa29c46899f53971",
-          "b3:429b58b0f2ff2126537013e92f711c7a77b5eb6e25ccd2a6574c5a7b4da0fad3",
-          "b3:38261cf308a99074c221704024535b45396d23ae6d1e6fdb8d4793a6b8df8419",
-          "b3:8bbc728f36ea16b0fe8e6e165f29833618d98841e7eed76fc5dabd538d398033",
-          "b3:81f07723f295826c6b38ddd07dea54f563f7937118e11f5836860fe6e5425962"
+          "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
+          "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
+          "b3:ba9bee27a0aee66a4482da6b8fc91d152a229ac344d00932209c169875d11955",
+          "b3:00d560e79ab9541f403613696734f4be157befdafc29087eef993cf04754b0cb",
+          "b3:dacf1c3a0efd9d587046b6bee68f6365be4b5d11f2373eb624eea6d533e36678"
         ],
         "objects": [
           {
-            "id": "b3:13b715c67618a67e9c7638f4d746a02d587fb41ee5c81064a224a85d0dc346d0",
+            "id": "b3:00d560e79ab9541f403613696734f4be157befdafc29087eef993cf04754b0cb",
             "kind": "user_message",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "index": 0,
-              "event_index": 0,
-              "message": {
-                "role": "user",
-                "content": "oldest aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-              },
-              "source_event_type": "user_message",
-              "source_event_role": "",
-              "historical": true,
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:38261cf308a99074c221704024535b45396d23ae6d1e6fdb8d4793a6b8df8419",
-            "kind": "assistant_message",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "index": 1,
-              "event_index": 1,
-              "message": {
-                "role": "assistant",
-                "content": "middle bbbbbbbbbbbbbbbb"
-              },
-              "source_event_type": "model",
-              "source_event_role": "",
-              "historical": true,
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:429b58b0f2ff2126537013e92f711c7a77b5eb6e25ccd2a6574c5a7b4da0fad3",
-            "kind": "tool_descriptor_set",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "allowed_tools": [],
-              "tools": [],
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:81f07723f295826c6b38ddd07dea54f563f7937118e11f5836860fe6e5425962",
-            "kind": "user_message",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "objective": "Continue with recent context.",
-              "expanded_objective": "Continue with recent context.",
-              "context": "",
-              "message": {
-                "role": "user",
-                "content": "Continue with recent context.\n\ncwd:\n/workspace/zeta"
-              },
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:836635ef9164484efd259330b8b1d9578b3894f506c80908aa29c46899f53971",
-            "kind": "system_prompt",
-            "schema": "zeta.prompt_component.v2",
-            "data": {
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
-              "base_prompt": "Answer plainly.",
-              "allowed_tools": [],
-              "message": {
-                "role": "system",
-                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
-              },
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:8bbc728f36ea16b0fe8e6e165f29833618d98841e7eed76fc5dabd538d398033",
-            "kind": "user_message",
-            "schema": "zeta.prompt_component.v2",
+            "schema": "ansi.prompt_component.v2",
             "data": {
               "index": 2,
               "event_index": 2,
@@ -3968,32 +3889,111 @@
             "links": []
           },
           {
-            "id": "b3:c124968047a2049574a287ce0408d1e25fcab156051cf243d83718e5d0b22e35",
-            "kind": "prompt",
-            "schema": "zeta.prompt.v2",
+            "id": "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
+            "kind": "system_prompt",
+            "schema": "ansi.prompt_component.v2",
             "data": {
-              "payload_address": "b3:17b840a0826f6a746bfdc5bf49a30192a26d7e62565726a85244d667f31d0a39"
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
+              "base_prompt": "Answer plainly.",
+              "allowed_tools": [],
+              "message": {
+                "role": "system",
+                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
+              },
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:36a5acc23babe81398c4a85d647d39f4365be92d01e2fb136ddaec771fdb48d3",
+            "kind": "user_message",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "index": 0,
+              "event_index": 0,
+              "message": {
+                "role": "user",
+                "content": "oldest aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              "source_event_type": "user_message",
+              "source_event_role": "",
+              "historical": true,
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
+            "kind": "tool_descriptor_set",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "allowed_tools": [],
+              "tools": [],
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:9a1aa66d597d73dac4754fa3afc7db739c5143faac432a3e1f18287df1ecf171",
+            "kind": "prompt",
+            "schema": "ansi.prompt.v2",
+            "data": {
+              "payload_address": "b3:99f3a166bcbf0a5945c71c9e4a248f1cc3f47b4af261641b0de4717dd98ec7ac"
             },
             "links": [
-              "b3:836635ef9164484efd259330b8b1d9578b3894f506c80908aa29c46899f53971",
-              "b3:429b58b0f2ff2126537013e92f711c7a77b5eb6e25ccd2a6574c5a7b4da0fad3",
-              "b3:38261cf308a99074c221704024535b45396d23ae6d1e6fdb8d4793a6b8df8419",
-              "b3:8bbc728f36ea16b0fe8e6e165f29833618d98841e7eed76fc5dabd538d398033",
-              "b3:81f07723f295826c6b38ddd07dea54f563f7937118e11f5836860fe6e5425962"
+              "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
+              "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
+              "b3:ba9bee27a0aee66a4482da6b8fc91d152a229ac344d00932209c169875d11955",
+              "b3:00d560e79ab9541f403613696734f4be157befdafc29087eef993cf04754b0cb",
+              "b3:dacf1c3a0efd9d587046b6bee68f6365be4b5d11f2373eb624eea6d533e36678"
             ]
+          },
+          {
+            "id": "b3:ba9bee27a0aee66a4482da6b8fc91d152a229ac344d00932209c169875d11955",
+            "kind": "assistant_message",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "index": 1,
+              "event_index": 1,
+              "message": {
+                "role": "assistant",
+                "content": "middle bbbbbbbbbbbbbbbb"
+              },
+              "source_event_type": "model",
+              "source_event_role": "",
+              "historical": true,
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:dacf1c3a0efd9d587046b6bee68f6365be4b5d11f2373eb624eea6d533e36678",
+            "kind": "user_message",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "objective": "Continue with recent context.",
+              "expanded_objective": "Continue with recent context.",
+              "context": "",
+              "message": {
+                "role": "user",
+                "content": "Continue with recent context.\n\ncwd:\n/workspace/ansi"
+              },
+              "representation": "full"
+            },
+            "links": []
           }
         ],
         "derivations": [
           {
-            "id": "b3:4de9cb910762166a3d9d7ae5aafc6a72438a17fdc43e22f73ad6809f9c749621",
+            "id": "b3:87d0a3415937cf6ad380903d7395c7f5b21980018ffd55174ddd290303f546e2",
             "producer": "PromptBuilder",
-            "output_id": "b3:c124968047a2049574a287ce0408d1e25fcab156051cf243d83718e5d0b22e35",
+            "output_id": "b3:9a1aa66d597d73dac4754fa3afc7db739c5143faac432a3e1f18287df1ecf171",
             "input_ids": [
-              "b3:836635ef9164484efd259330b8b1d9578b3894f506c80908aa29c46899f53971",
-              "b3:429b58b0f2ff2126537013e92f711c7a77b5eb6e25ccd2a6574c5a7b4da0fad3",
-              "b3:38261cf308a99074c221704024535b45396d23ae6d1e6fdb8d4793a6b8df8419",
-              "b3:8bbc728f36ea16b0fe8e6e165f29833618d98841e7eed76fc5dabd538d398033",
-              "b3:81f07723f295826c6b38ddd07dea54f563f7937118e11f5836860fe6e5425962"
+              "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
+              "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
+              "b3:ba9bee27a0aee66a4482da6b8fc91d152a229ac344d00932209c169875d11955",
+              "b3:00d560e79ab9541f403613696734f4be157befdafc29087eef993cf04754b0cb",
+              "b3:dacf1c3a0efd9d587046b6bee68f6365be4b5d11f2373eb624eea6d533e36678"
             ],
             "params": {
               "max_tokens": 64,

@@ -528,7 +528,7 @@ mod tests {
         let started = progress_from_event(
             &event(
                 TOOL_STARTED_EVENT,
-                json!({"name": "bash", "capability_id": "zeta.bash", "input": {"command": "ls"}}),
+                json!({"name": "bash", "capability_id": "ansi.bash", "input": {"command": "ls"}}),
             ),
             "q-1",
         );

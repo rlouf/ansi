@@ -350,7 +350,7 @@ fn direct_provider_params_support_read_only_scoped_calls() {
         "file.read",
         json!({
             "input": {"path": "notes.md"},
-            "base_dir": "/workspace/zeta",
+            "base_dir": "/workspace/ansi",
             "effect_key": null,
         })
         .as_object()

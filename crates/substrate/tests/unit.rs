@@ -53,12 +53,12 @@ fn hash_file_matches_hash_bytes_for_small_files() {
 
 #[test]
 fn active_domains_have_distinct_frozen_contexts() {
-    assert_eq!(Domain::Object.context(), "zeta-os 2026-08 cas object");
+    assert_eq!(Domain::Object.context(), "ansi 2026-09 cas object");
     assert_eq!(
         Domain::Derivation.context(),
-        "zeta-os 2026-08 cas derivation"
+        "ansi 2026-09 cas derivation"
     );
-    assert_eq!(Domain::Chain.context(), "zeta-os 2026-08 cas chain");
+    assert_eq!(Domain::Chain.context(), "ansi 2026-09 cas chain");
 
     let input = b"same identity";
     let domains = [Domain::Object, Domain::Derivation, Domain::Chain];
@@ -76,7 +76,7 @@ fn active_domains_have_distinct_frozen_contexts() {
 fn object_content_address_uses_canonical_fields_and_object_domain() {
     let object = Object {
         kind: "example.message".to_owned(),
-        schema: "zeta.example.v1".to_owned(),
+        schema: "ansi.example.v1".to_owned(),
         data: fields(json!({"z": 2, "a": "héllo"})),
         links: vec![ansi_substrate::hash_bytes(b"child").to_string()],
     };
@@ -84,7 +84,7 @@ fn object_content_address_uses_canonical_fields_and_object_domain() {
         "{\"data\":{\"a\":\"héllo\",\"z\":2},",
         "\"kind\":\"example.message\",",
         "\"links\":[\"b3:9e3f17c9899155024d1487a756b761dc424fa5e6a32bf164f289f4f00a442205\"],",
-        "\"schema\":\"zeta.example.v1\"}"
+        "\"schema\":\"ansi.example.v1\"}"
     );
     assert_eq!(object.canonical_bytes().unwrap(), canonical.as_bytes());
     assert_eq!(
@@ -140,7 +140,7 @@ fn object_content_address_rejects_float_outside_binary64() {
     let data = serde_json::from_str("{\"value\":1e400}").unwrap();
     let object = Object {
         kind: "example.number".to_owned(),
-        schema: "zeta.example.v1".to_owned(),
+        schema: "ansi.example.v1".to_owned(),
         data,
         links: Vec::new(),
     };

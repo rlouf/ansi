@@ -93,7 +93,7 @@ assert_eq!(ansi_manifest::render_prompt(&spec, &event).unwrap(), "<ready>");
 
 Flat project skills and `SKILL.md` declarations are distinct. The host supplies
 their exact bytes; this crate neither discovers search roots nor expands skill
-directives. A flat resource receives a `zeta.skill.v1` substrate identity,
+directives. A flat resource receives an `ansi.skill.v1` substrate identity,
 while `parse_skill` extracts portable metadata and preserves the body.
 
 Connector declarations follow the same boundary: `parse_connector` validates

@@ -304,7 +304,7 @@ fn planned_egress_effect(
     Event {
         id: identity.id().to_owned(),
         event_type: "runtime.effect.planned".to_owned(),
-        source: "zeta".to_owned(),
+        source: "ansi".to_owned(),
         payload,
         idempotency_key: Some(format!("runtime.effect.planned:{effect_key}")),
         caused_by: Some(source.id.clone()),

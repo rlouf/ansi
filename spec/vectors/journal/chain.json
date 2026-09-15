@@ -1,6 +1,6 @@
 {
-  "format": "zeta-journal-chain-v0",
-  "context": "zeta-os 2026-08 cas chain",
+  "format": "ansi-journal-chain-v0",
+  "context": "ansi 2026-09 cas chain",
   "chain_fields": [
     "chain_v",
     "id",
@@ -57,7 +57,7 @@
         null
       ],
       "canonical_utf8": "[0,\"evt_00000000000000000000000000000001\",\"file.created\",\"filesystem\",\"b3:e6f85c39881646c08db93ce004fc1b2bfdec5d320dbbfd0dd21ef1223c0b9f19\",null,null,null,null,null,1786422000000,null]",
-      "entry_address": "b3:f7d14f392258995096266df4d449c5836876578c06ca48e8a4fd4f6932b1c2f5"
+      "entry_address": "b3:c25aa718f3d09539337caec1ca868c22f5357a36e6ae05f683b4e9022d724de6"
     },
     {
       "name": "unicode-all-fields",
@@ -82,7 +82,7 @@
       },
       "payload_utf8": "{\"nested\":{\"a\":0.1,\"z\":-0.0},\"é\":\"café ✓\",\"😀\":\"astral\"}",
       "payload_address": "b3:4c2ac1d1631193d166947ad3dfaca23c7bc47ba6a63cb49f52e2a25fd8383255",
-      "previous_address": "b3:f7d14f392258995096266df4d449c5836876578c06ca48e8a4fd4f6932b1c2f5",
+      "previous_address": "b3:c25aa718f3d09539337caec1ca868c22f5357a36e6ae05f683b4e9022d724de6",
       "chain_input": [
         0,
         "evt_00000000000000000000000000000002",
@@ -95,10 +95,10 @@
         "run_β",
         "turn_中",
         1786422000001,
-        "b3:f7d14f392258995096266df4d449c5836876578c06ca48e8a4fd4f6932b1c2f5"
+        "b3:c25aa718f3d09539337caec1ca868c22f5357a36e6ae05f683b4e9022d724de6"
       ],
-      "canonical_utf8": "[0,\"evt_00000000000000000000000000000002\",\"message.écrit\",\"agent/日本\",\"b3:4c2ac1d1631193d166947ad3dfaca23c7bc47ba6a63cb49f52e2a25fd8383255\",\"clé:✓\",\"evt_00000000000000000000000000000001\",\"session/é\",\"run_β\",\"turn_中\",1786422000001,\"b3:f7d14f392258995096266df4d449c5836876578c06ca48e8a4fd4f6932b1c2f5\"]",
-      "entry_address": "b3:b7e7bf2b5d5f47a8d9a0432db78a5a813adfa9eb7573a0f583de787bcd03c656"
+      "canonical_utf8": "[0,\"evt_00000000000000000000000000000002\",\"message.écrit\",\"agent/日本\",\"b3:4c2ac1d1631193d166947ad3dfaca23c7bc47ba6a63cb49f52e2a25fd8383255\",\"clé:✓\",\"evt_00000000000000000000000000000001\",\"session/é\",\"run_β\",\"turn_中\",1786422000001,\"b3:c25aa718f3d09539337caec1ca868c22f5357a36e6ae05f683b4e9022d724de6\"]",
+      "entry_address": "b3:5087552ca8b876ac123e92bff1bb9effdc08a2d370cf805c5855b0a18f6328b8"
     },
     {
       "name": "numeric-edges",
@@ -121,7 +121,7 @@
       },
       "payload_utf8": "{\"i64_min\":-9223372036854775808,\"one\":1.0,\"positive_exponent\":1e+30,\"u64_max\":18446744073709551615}",
       "payload_address": "b3:8524eacd2ebb8ca3e48c87fecc82cc7cefd05168dd7ca7ea5905970873c699bd",
-      "previous_address": "b3:b7e7bf2b5d5f47a8d9a0432db78a5a813adfa9eb7573a0f583de787bcd03c656",
+      "previous_address": "b3:5087552ca8b876ac123e92bff1bb9effdc08a2d370cf805c5855b0a18f6328b8",
       "chain_input": [
         0,
         "evt_00000000000000000000000000000003",
@@ -134,10 +134,10 @@
         "run_β",
         null,
         1786422000002,
-        "b3:b7e7bf2b5d5f47a8d9a0432db78a5a813adfa9eb7573a0f583de787bcd03c656"
+        "b3:5087552ca8b876ac123e92bff1bb9effdc08a2d370cf805c5855b0a18f6328b8"
       ],
-      "canonical_utf8": "[0,\"evt_00000000000000000000000000000003\",\"numbers.recorded\",\"fixture\",\"b3:8524eacd2ebb8ca3e48c87fecc82cc7cefd05168dd7ca7ea5905970873c699bd\",null,\"evt_00000000000000000000000000000002\",null,\"run_β\",null,1786422000002,\"b3:b7e7bf2b5d5f47a8d9a0432db78a5a813adfa9eb7573a0f583de787bcd03c656\"]",
-      "entry_address": "b3:0fb4e5bb71242d6c9a8fb75dc0dd8b7f1d0d4fac0ccd828465f4d19f812b008c"
+      "canonical_utf8": "[0,\"evt_00000000000000000000000000000003\",\"numbers.recorded\",\"fixture\",\"b3:8524eacd2ebb8ca3e48c87fecc82cc7cefd05168dd7ca7ea5905970873c699bd\",null,\"evt_00000000000000000000000000000002\",null,\"run_β\",null,1786422000002,\"b3:5087552ca8b876ac123e92bff1bb9effdc08a2d370cf805c5855b0a18f6328b8\"]",
+      "entry_address": "b3:0e2f8f656ddf19617b866e17bce79c60868595198b1b2c9bb873b1e9aebb27d5"
     }
   ]
 }

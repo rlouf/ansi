@@ -1,4 +1,4 @@
-//! Compiles agent declarations into verified manifests for Zeta agent systems.
+//! Compiles agent declarations into verified manifests for ansi agent systems.
 //!
 //! Callers supply exact agent and skill bytes plus immutable connector,
 //! capability, executor-provider, model, and implementation declarations. The

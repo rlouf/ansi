@@ -1,4 +1,4 @@
-//! Implements the Zeta IPC protocol.
+//! Implements the ansi IPC protocol.
 //!
 //! The crate provides typed JSON-RPC 2.0 messages, bounded NDJSON framing,
 //! initialization roles, and one bidirectional [`Session`] state machine.

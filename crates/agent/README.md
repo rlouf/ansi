@@ -31,7 +31,7 @@ let input = PromptInput {
     ..PromptInput::default()
 };
 let environment = PromptEnvironment {
-    working_directory: "/workspace/zeta".to_owned(),
+    working_directory: "/workspace/ansi".to_owned(),
     calendar_date: "2026-08-12".to_owned(),
 };
 
@@ -46,13 +46,13 @@ invocation.
 
 ## Capabilities
 
-The model sees one tool. Its canonical id is `zeta.bash` and its model-facing
+The model sees one tool. Its canonical id is `ansi.bash` and its model-facing
 name is `bash`; a host grants it by listing the id in the invocation's
 `allowed_capabilities`:
 
 ```rust
 let bash = ansi_agent::bash_capability();
-assert_eq!(bash.id.as_str(), "zeta.bash");
+assert_eq!(bash.id.as_str(), "ansi.bash");
 assert_eq!(bash.id.model_name(), "bash");
 ```
 

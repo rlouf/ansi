@@ -47,7 +47,7 @@ schedules:
 retry:
   max_attempts: 3
   backoff_seconds: 1.5
-base_dir: /srv/zeta
+base_dir: /srv/ansi
 writes:
   paths: [docs/**.md]
 ---
@@ -150,7 +150,7 @@ fn complete_agent_matches_python_declaration_behavior() {
             backoff_seconds: Some(1.5),
         })
     );
-    assert_eq!(base_dir, Some(PathBuf::from("/srv/zeta")));
+    assert_eq!(base_dir, Some(PathBuf::from("/srv/ansi")));
     assert_eq!(
         ingress,
         vec![IngressBinding {
@@ -261,7 +261,7 @@ fn non_json_yaml_constructs_are_rejected() {
 #[test]
 fn shared_authoring_vectors_match_parser() {
     let vectors = authoring_vectors();
-    assert_eq!(vectors["format"], "zeta-authoring-v1");
+    assert_eq!(vectors["format"], "ansi-authoring-v1");
 
     for vector in vectors["agents"]["valid"].as_array().unwrap() {
         let name = vector["name"].as_str().unwrap();
@@ -1190,7 +1190,7 @@ fn compiler_input(agents: Vec<ansi_manifest::AgentSpec>) -> ansi_manifest::Agent
         capabilities: Vec::new(),
         executor_providers: vec![compiler_provider("local")],
         model: None,
-        runtime_fingerprint: compiler_fingerprint("zeta-runtime"),
+        runtime_fingerprint: compiler_fingerprint("ansi-runtime"),
     }
 }
 
@@ -1637,7 +1637,7 @@ fn flat_skill_resources_use_exact_bytes_and_the_skill_object_identity() {
     assert_eq!(skill.body, "Révise <ceci>.\r\n");
     assert_eq!(
         skill.object_id.to_string(),
-        "b3:c7a82e80c103adb406fa92c561ab8cccfea84c11d58a69b2c720ac661c31f7a9"
+        "b3:b81700b7ddd36cbf391e081b8fe46ca7ca99ea441d98fb7dc9eeaebedb1e23f2"
     );
 }
 

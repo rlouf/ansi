@@ -7,5 +7,5 @@ project revisions, the Codex login store, and the process executor for
 provider processes.
 
 The journal vocabulary the runtime appends is documented in the appendix of
-`spec/journal-v0.md`; the `zeta.*` event types and capability ids there are
+`spec/journal-v0.md`; the `ansi.*` event types and capability ids there are
 format identities and keep their names.

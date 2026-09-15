@@ -1,9 +1,8 @@
-//! Defines content-addressed values and blob storage shared with zeta.
+//! Defines content-addressed values and blob storage.
 //!
 //! This crate implements `spec/substrate-v0.md` verbatim, with the vectors in
-//! `spec/vectors/substrate`. The `zeta-os` domain contexts are frozen by that
-//! specification; ansi adds its own identity domains under the `ansi` prefix
-//! so the two runtimes can read each other's objects without ever colliding.
+//! `spec/vectors/substrate`. Every domain context is frozen by that
+//! specification, so no implementation mints an identity another already owns.
 //!
 //! Exact content bytes use plain BLAKE3. Structured object, derivation, and
 //! chain identities use BLAKE3 derive-key mode with one frozen context per

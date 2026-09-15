@@ -270,7 +270,7 @@ fn route_specific_work(
         .append_trusted_event(Event {
             id: format!("available-{}-{agent_id}", event.id),
             event_type: "runtime.queue_item.available".to_owned(),
-            source: "zeta".to_owned(),
+            source: "ansi".to_owned(),
             payload,
             idempotency_key: Some(format!("queue_item:{}:{agent_id}:available", event.id)),
             caused_by: Some(event.id),
@@ -327,7 +327,7 @@ fn running_completion_attempt(prefix: &str) -> (Dispatch, QueueClaim, QueueItemI
 #[test]
 fn runtime_identity_vectors_match() {
     let vectors = vectors();
-    assert_eq!(vectors.format, "zeta-dispatch-runtime-v0");
+    assert_eq!(vectors.format, "ansi-dispatch-runtime-v0");
 
     for case in vectors.identity_cases {
         let input = case.input;
@@ -843,7 +843,7 @@ fn older_projection_epochs_drop_scheduler_state_and_rebuild_scheduled_occurrence
             Some("schedule:digest:0 8 * * *:2026-08-13T08:00:00+02:00"),
         );
         event.event_type = "agent.digest.scheduled".to_owned();
-        event.source = "zeta:scheduler".to_owned();
+        event.source = "ansi:scheduler".to_owned();
         event.payload = serde_json::from_value(json!({
             "date": "2026-08-13",
             "timestamp": "2026-08-13T08:00:00+02:00",
@@ -854,7 +854,7 @@ fn older_projection_epochs_drop_scheduler_state_and_rebuild_scheduled_occurrence
             event,
             "digest",
             SessionRule::PerEvent,
-            vec!["repo:zeta".to_owned()],
+            vec!["repo:ansi".to_owned()],
         );
         let claim = dispatch
             .claim_next_queue_item(
@@ -1169,7 +1169,7 @@ fn direct_route_binds_the_pending_identity_durably() {
         "worker",
         vec![EventPattern::new("dispatch.*")],
         SessionRule::PerEvent,
-        vec!["repo:zeta".to_owned()],
+        vec!["repo:ansi".to_owned()],
         Some("revision-1".to_owned()),
     );
     let identity = RuntimeEventIdentity::new("route-direct", 200).unwrap();
@@ -1319,7 +1319,7 @@ fn invalid_projected_transition_rolls_back_its_journal_entry() {
     let completed = Event {
         id: "queue-completed-illegal".to_owned(),
         event_type: "runtime.queue_item.completed".to_owned(),
-        source: "zeta".to_owned(),
+        source: "ansi".to_owned(),
         payload: serde_json::from_value(json!({
             "queue_item_id": "qi_evt_transition",
             "event_id": "evt_transition",
@@ -1642,7 +1642,7 @@ fn claims_acquire_all_locks_and_respect_session_order() {
         first,
         "worker",
         SessionRule::Shared,
-        vec!["repo:zeta".to_owned(), "branch:main".to_owned()],
+        vec!["repo:ansi".to_owned(), "branch:main".to_owned()],
     );
     let mut same_session = journal_event("evt_lock_second", Some("ingress:lock-second"));
     same_session.event_type = "work.requested".to_owned();
@@ -1662,7 +1662,7 @@ fn claims_acquire_all_locks_and_respect_session_order() {
         conflicting,
         "other",
         SessionRule::PerEvent,
-        vec!["repo:zeta".to_owned()],
+        vec!["repo:ansi".to_owned()],
     );
 
     let first_claim = dispatch
@@ -1678,7 +1678,7 @@ fn claims_acquire_all_locks_and_respect_session_order() {
     let locks = dispatch.list_locks().unwrap();
     assert_eq!(locks.len(), 2);
     assert_eq!(locks[0].key(), "branch:main");
-    assert_eq!(locks[1].key(), "repo:zeta");
+    assert_eq!(locks[1].key(), "repo:ansi");
     assert!(dispatch
         .claim_next_queue_item(
             "worker-b",
@@ -1823,7 +1823,7 @@ fn renew_and_expiry_fence_claims_and_locks() {
         event,
         "worker",
         SessionRule::PerEvent,
-        vec!["repo:zeta".to_owned()],
+        vec!["repo:ansi".to_owned()],
     );
     let claim = dispatch
         .claim_next_queue_item(
@@ -1854,7 +1854,7 @@ fn fenced_attempt_start_commits_claimed_and_running_facts() {
         event,
         "worker",
         SessionRule::PerEvent,
-        vec!["repo:zeta".to_owned()],
+        vec!["repo:ansi".to_owned()],
     );
     let claim = dispatch
         .claim_next_queue_item(
@@ -1984,7 +1984,7 @@ fn failed_attempts_retry_then_dead_letter_from_vector() {
         .append_trusted_event(Event {
             id: "retry-route".to_owned(),
             event_type: "runtime.queue_item.available".to_owned(),
-            source: "zeta".to_owned(),
+            source: "ansi".to_owned(),
             payload: serde_json::from_value(json!({
                 "queue_item_id": queue["queue_item_id"],
                 "event_id": queue["event_id"],
@@ -2100,7 +2100,7 @@ fn permanent_attempt_failure_dead_letters_without_retry() {
         event,
         "worker",
         SessionRule::PerEvent,
-        vec!["repo:zeta".to_owned()],
+        vec!["repo:ansi".to_owned()],
     );
     let claim = dispatch
         .claim_next_queue_item(
@@ -2174,7 +2174,7 @@ fn queued_cancellation_commits_intent_and_terminal_fact_once() {
         .append_trusted_event(Event {
             id: "cancel-available".to_owned(),
             event_type: "runtime.queue_item.available".to_owned(),
-            source: "zeta".to_owned(),
+            source: "ansi".to_owned(),
             payload: serde_json::from_value(json!({
                 "queue_item_id": queue_item_id,
                 "event_id": message.id,
@@ -2329,7 +2329,7 @@ fn cancellation_wins_inside_a_fenced_failure_transaction() {
         event,
         "worker",
         SessionRule::PerEvent,
-        vec!["repo:zeta".to_owned()],
+        vec!["repo:ansi".to_owned()],
     );
     let claim = dispatch
         .claim_next_queue_item(
@@ -2429,7 +2429,7 @@ fn recovery_finalizes_requested_running_work_before_claiming() {
         event,
         "worker",
         SessionRule::PerEvent,
-        vec!["repo:zeta".to_owned()],
+        vec!["repo:ansi".to_owned()],
     );
     let claim = dispatch
         .claim_next_queue_item(
@@ -2801,7 +2801,7 @@ fn completion_cancels_owned_resources_in_control_order() {
         .append_trusted_event(Event {
             id: "wait-control-created".to_owned(),
             event_type: "runtime.wait.created".to_owned(),
-            source: "zeta".to_owned(),
+            source: "ansi".to_owned(),
             payload: serde_json::from_value(json!({
                 "handle": "wait_control",
                 "agent_id": "worker",
@@ -3451,7 +3451,7 @@ fn due_wait_timeout_resumes_session_once() {
         .append_trusted_event(Event {
             id: "wait-timeout-created".to_owned(),
             event_type: "runtime.wait.created".to_owned(),
-            source: "zeta".to_owned(),
+            source: "ansi".to_owned(),
             payload: serde_json::from_value(json!({
                 "handle": "wait_timeout",
                 "agent_id": "issue-agent",
@@ -3553,7 +3553,7 @@ fn resource_cancellation_is_authorized_atomic_and_idempotent() {
         .append_trusted_event(Event {
             id: "wait-cancel-created".to_owned(),
             event_type: "runtime.wait.created".to_owned(),
-            source: "zeta".to_owned(),
+            source: "ansi".to_owned(),
             payload: serde_json::from_value(json!({
                 "handle": "wait_cancel",
                 "agent_id": "issue-agent",
@@ -3634,7 +3634,7 @@ fn resource_cancellation_is_authorized_atomic_and_idempotent() {
         .append_trusted_event(Event {
             id: "deferred-cancel-created".to_owned(),
             event_type: "runtime.deferred_publication.created".to_owned(),
-            source: "zeta".to_owned(),
+            source: "ansi".to_owned(),
             payload: serde_json::from_value(json!({
                 "handle": "pub_cancel",
                 "event_type": "report.ready",
@@ -3714,7 +3714,7 @@ fn direct_session_message_cancels_wait_and_binds_queue_atomically() {
         .append_trusted_event(Event {
             id: "direct-wait-created".to_owned(),
             event_type: "runtime.wait.created".to_owned(),
-            source: "zeta".to_owned(),
+            source: "ansi".to_owned(),
             payload: serde_json::from_value(json!({
                 "handle": "wait_direct",
                 "agent_id": "worker",
@@ -3869,7 +3869,7 @@ fn direct_session_message_owner_conflict_writes_nothing() {
         .append_trusted_event(Event {
             id: "conflict-wait-created".to_owned(),
             event_type: "runtime.wait.created".to_owned(),
-            source: "zeta".to_owned(),
+            source: "ansi".to_owned(),
             payload: serde_json::from_value(json!({
                 "handle": "wait_conflict",
                 "agent_id": "owner",
@@ -3989,7 +3989,7 @@ fn next_deadline_and_advance_due_are_durable_timer_primitives() {
     let wait = Event {
         id: "deadline-wait".to_owned(),
         event_type: "runtime.wait.created".to_owned(),
-        source: "zeta".to_owned(),
+        source: "ansi".to_owned(),
         payload: json!({
             "handle": "wait_deadline",
             "agent_id": "worker",
@@ -4059,7 +4059,7 @@ fn next_deadline_includes_future_queue_availability() {
         .append_trusted_event(Event {
             id: "queue-deadline-available".to_owned(),
             event_type: "runtime.queue_item.available".to_owned(),
-            source: "zeta".to_owned(),
+            source: "ansi".to_owned(),
             payload: json!({
                 "queue_item_id": queue_item_id,
                 "event_id": input.id,
@@ -4091,7 +4091,7 @@ fn due_publication_and_matching_waits_commit_or_roll_back_together() {
         .append_trusted_event(Event {
             id: "publication-wait-created".to_owned(),
             event_type: "runtime.wait.created".to_owned(),
-            source: "zeta".to_owned(),
+            source: "ansi".to_owned(),
             payload: serde_json::from_value(json!({
                 "handle": "wait_publication",
                 "agent_id": "consumer",
@@ -4115,7 +4115,7 @@ fn due_publication_and_matching_waits_commit_or_roll_back_together() {
         .append_trusted_event(Event {
             id: "publication-created".to_owned(),
             event_type: "runtime.deferred_publication.created".to_owned(),
-            source: "zeta".to_owned(),
+            source: "ansi".to_owned(),
             payload: serde_json::from_value(json!({
                 "handle": "pub_atomic",
                 "event_type": "report.ready",
@@ -4137,7 +4137,7 @@ fn due_publication_and_matching_waits_commit_or_roll_back_together() {
         })
         .unwrap();
     let mut collision = journal_event("publication-terminal-collision", None);
-    collision.event_type = "zeta.test".to_owned();
+    collision.event_type = "ansi.test".to_owned();
     dispatch.append_trusted_event(collision).unwrap();
 
     let error = dispatch
@@ -4541,7 +4541,7 @@ fn plan_connector_egress(dispatch: &mut Dispatch, source: &str) -> String {
         .append_trusted_event(Event {
             id: format!("egress-planned-{source}"),
             event_type: "runtime.effect.planned".to_owned(),
-            source: "zeta".to_owned(),
+            source: "ansi".to_owned(),
             payload,
             idempotency_key: Some(format!("runtime.effect.planned:{key}")),
             caused_by: Some(source.to_owned()),
@@ -4967,7 +4967,7 @@ fn append_session_queue_for_agent(
             .append_trusted_event(Event {
                 id: format!("session-{event_id}-{suffix}-{position}"),
                 event_type: format!("runtime.queue_item.{suffix}"),
-                source: "zeta".to_owned(),
+                source: "ansi".to_owned(),
                 payload,
                 idempotency_key: Some(format!("session-queue:{event_id}:{suffix}:{position}")),
                 caused_by: Some(event_id.to_owned()),
@@ -5042,7 +5042,7 @@ fn append_session_cancellation_request(dispatch: &mut Dispatch) {
         .append_trusted_event(Event {
             id: "evt_cancel_request".to_owned(),
             event_type: "runtime.queue_item.cancel_requested".to_owned(),
-            source: "zeta".to_owned(),
+            source: "ansi".to_owned(),
             payload,
             idempotency_key: Some("session-cancel:qi_running".to_owned()),
             caused_by: Some("running".to_owned()),
@@ -5085,7 +5085,7 @@ fn append_session_running_attempt(dispatch: &mut Dispatch) {
         .append_trusted_event(Event {
             id: "session-attempt-running".to_owned(),
             event_type: "runtime.attempt.started".to_owned(),
-            source: "zeta".to_owned(),
+            source: "ansi".to_owned(),
             payload,
             idempotency_key: Some("attempt:qi_running:1:running".to_owned()),
             caused_by: Some("running".to_owned()),
@@ -5121,7 +5121,7 @@ fn append_session_wait(dispatch: &mut Dispatch) {
         .append_trusted_event(Event {
             id: "session-wait-active".to_owned(),
             event_type: "runtime.wait.created".to_owned(),
-            source: "zeta".to_owned(),
+            source: "ansi".to_owned(),
             payload,
             idempotency_key: Some("agent.wait:qi_waiting:0".to_owned()),
             caused_by: Some("session-attempt-completed".to_owned()),

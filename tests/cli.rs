@@ -1,7 +1,7 @@
 //! Drives the `ansi` binary end to end against a scripted model server.
 //!
 //! Every test gets its own HOME, so the runtime database lands in a temporary
-//! `.ansi` directory, and its own workspace with a `zeta.toml` that points the
+//! `.ansi` directory, and its own workspace with an `ansi.toml` that points the
 //! default model profile at the fixture server.
 
 use std::fs;
@@ -369,7 +369,7 @@ fn concurrent_shell_turns_start_one_detached_runtime() {
         .list_events(&ansi_journal::EventFilter::default())
         .unwrap()
     {
-        assert!(!event.event_type.starts_with("zeta.scheduler"), "{event:?}");
+        assert!(!event.event_type.starts_with("ansi.scheduler"), "{event:?}");
     }
     let requests = server.finish(2);
     for client in 0..2 {
@@ -1251,7 +1251,7 @@ fn sessions_agents_events_and_queue_read_the_shared_database() {
             "--session",
             &session,
             "--type",
-            "zeta.tool_call.started",
+            "ansi.tool_call.started",
         ])
         .output()
         .unwrap();
@@ -2455,7 +2455,7 @@ fn model_delegation_waits_for_a_child_and_returns_its_real_stdout() {
     let diagnostic: Vec<_> = facts
         .iter()
         .filter(|event| {
-            event.event_type.contains("failed") || event.event_type == "zeta.tool_call.completed"
+            event.event_type.contains("failed") || event.event_type == "ansi.tool_call.completed"
         })
         .collect();
     assert_eq!(

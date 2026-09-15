@@ -373,7 +373,7 @@ fn cancellation_requested_event(
     Event {
         id: identity.id().to_owned(),
         event_type: "runtime.queue_item.cancel_requested".to_owned(),
-        source: "zeta".to_owned(),
+        source: "ansi".to_owned(),
         payload,
         idempotency_key: Some(format!(
             "queue_item:{}:{}:cancel_requested",
@@ -406,7 +406,7 @@ fn cancellation_terminal_event(
     Event {
         id: identity.id().to_owned(),
         event_type: "runtime.queue_item.cancelled".to_owned(),
-        source: "zeta".to_owned(),
+        source: "ansi".to_owned(),
         payload,
         idempotency_key: Some(queue_item_idempotency_key(
             &queue_item.event_id,
@@ -445,7 +445,7 @@ pub(super) fn live_cancelled_events(
     let attempt_event = Event {
         id: identities[0].id().to_owned(),
         event_type: "runtime.attempt.cancelled".to_owned(),
-        source: "zeta".to_owned(),
+        source: "ansi".to_owned(),
         payload: terminal_attempt,
         idempotency_key: Some(crate::identity::attempt_idempotency_key(
             &attempt.queue_item_id,
@@ -464,7 +464,7 @@ pub(super) fn live_cancelled_events(
     let queue_event = Event {
         id: identities[1].id().to_owned(),
         event_type: "runtime.queue_item.cancelled".to_owned(),
-        source: "zeta".to_owned(),
+        source: "ansi".to_owned(),
         payload: terminal_queue,
         idempotency_key: Some(queue_item_idempotency_key(
             &queue_item.event_id,
@@ -507,7 +507,7 @@ fn recovered_attempt_cancelled_event(
     Event {
         id: identity.id().to_owned(),
         event_type: "runtime.attempt.cancelled".to_owned(),
-        source: "zeta".to_owned(),
+        source: "ansi".to_owned(),
         payload,
         idempotency_key: Some(crate::identity::attempt_idempotency_key(
             &attempt.queue_item_id,

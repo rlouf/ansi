@@ -316,7 +316,7 @@ fn invocation(capability_id: &str, base_directory: &Path) -> AgentInvocation {
 }
 
 fn resolved_native(capability_id: &str) -> Vec<ansi_agent::Capability> {
-    assert_eq!(capability_id, "zeta.bash", "bash is the only native tool");
+    assert_eq!(capability_id, "ansi.bash", "bash is the only native tool");
     vec![bash_capability()]
 }
 
@@ -360,8 +360,8 @@ async fn runner_streams_http_reads_native_file_and_finishes() {
         answer_stream(&["The file says ", "ready."]),
     ];
     let (url, server) = scripted_chat_server(responses).await;
-    let capabilities = resolved_native("zeta.bash");
-    let invocation = invocation("zeta.bash", temp.path());
+    let capabilities = resolved_native("ansi.bash");
+    let invocation = invocation("ansi.bash", temp.path());
     let mut gateway = model_gateway(url);
     let mut executor = ShellExecutor::default();
     let observations = Arc::new(Mutex::new(Vec::new()));
@@ -429,11 +429,11 @@ async fn runner_streams_http_reads_native_file_and_finishes() {
     assert_eq!(finished, "bash");
     assert_eq!(
         started_capability.as_ref().map(|id| id.as_str()),
-        Some("zeta.bash")
+        Some("ansi.bash")
     );
     assert_eq!(
         finished_capability.as_ref().map(|id| id.as_str()),
-        Some("zeta.bash")
+        Some("ansi.bash")
     );
     assert_eq!(status, "completed");
     assert!(input.contains_key("command"));
@@ -453,13 +453,13 @@ async fn runner_streams_http_reads_native_file_and_finishes() {
     assert_eq!(
         event_types(&result),
         [
-            "zeta.model_call.completed",
-            "zeta.tool_call.started",
+            "ansi.model_call.completed",
+            "ansi.tool_call.started",
             "runtime.effect.planned",
             "runtime.effect.started",
-            "zeta.tool_call.completed",
+            "ansi.tool_call.completed",
             "runtime.effect.completed",
-            "zeta.model_call.completed",
+            "ansi.model_call.completed",
         ],
     );
     assert_eq!(
@@ -485,8 +485,8 @@ async fn runner_records_effect_barriers_around_native_write() {
         answer_stream(&["Written."]),
     ];
     let (url, server) = scripted_chat_server(responses).await;
-    let capabilities = resolved_native("zeta.bash");
-    let mut invocation = invocation("zeta.bash", temp.path());
+    let capabilities = resolved_native("ansi.bash");
+    let mut invocation = invocation("ansi.bash", temp.path());
     invocation.effect_scope = Some("attempt-e2e".to_owned());
     let mut gateway = model_gateway(url);
     let mut executor = ShellExecutor::default();
@@ -530,13 +530,13 @@ async fn runner_records_effect_barriers_around_native_write() {
             .lock()
             .expect("the state lock must be available"),
         [
-            ("zeta.model_call.completed".to_owned(), false),
-            ("zeta.tool_call.started".to_owned(), false),
+            ("ansi.model_call.completed".to_owned(), false),
+            ("ansi.tool_call.started".to_owned(), false),
             ("runtime.effect.planned".to_owned(), false),
             ("runtime.effect.started".to_owned(), false),
-            ("zeta.tool_call.completed".to_owned(), true),
+            ("ansi.tool_call.completed".to_owned(), true),
             ("runtime.effect.completed".to_owned(), true),
-            ("zeta.model_call.completed".to_owned(), true),
+            ("ansi.model_call.completed".to_owned(), true),
         ],
     );
     let mut effect_key = None;
@@ -554,7 +554,7 @@ async fn runner_records_effect_barriers_around_native_write() {
             Some(expected) => assert_eq!(key, expected),
             None => effect_key = Some(key.to_owned()),
         }
-        assert_eq!(event.payload["operation"], "zeta.bash");
+        assert_eq!(event.payload["operation"], "ansi.bash");
         assert_eq!(event.payload["semantics"], "unsafe_to_retry");
         assert_eq!(event.payload["scope"], "attempt-e2e");
         assert_eq!(event.caused_by.as_deref(), Some("call-write"));
@@ -566,7 +566,7 @@ async fn runner_records_effect_barriers_around_native_write() {
 fn authored_project_routes_use_slug_order_and_exact_accepts() {
     let alpha = parse_agent(
         "alpha",
-        b"---\nname: Alpha\ndescription: Alpha agent.\naccepts: [work.requested]\nsession: shared\nlocks: [repo:zeta]\n---\n",
+        b"---\nname: Alpha\ndescription: Alpha agent.\naccepts: [work.requested]\nsession: shared\nlocks: [repo:ansi]\n---\n",
     )
     .unwrap();
     let wildcard = parse_agent(
@@ -623,7 +623,7 @@ fn authored_project_routes_use_slug_order_and_exact_accepts() {
     assert_eq!(decisions.len(), 1);
     assert_eq!(decisions[0].agent_id(), "alpha");
     assert_eq!(decisions[0].session_id().as_str(), "agent/alpha");
-    assert_eq!(decisions[0].lock_keys(), ["repo:zeta"]);
+    assert_eq!(decisions[0].lock_keys(), ["repo:ansi"]);
     let project_revision = manifest.id.to_string();
     assert_eq!(
         decisions[0].project_revision(),
@@ -714,7 +714,7 @@ fn authored_schedule_occurrence_uses_ordinary_idempotent_dispatch_ingress() {
     assert_eq!(
         dispatch
             .list_events(&EventFilter {
-                event_type_prefix: Some("zeta.scheduler.tick.".to_owned()),
+                event_type_prefix: Some("ansi.scheduler.tick.".to_owned()),
                 ..EventFilter::default()
             })
             .unwrap()

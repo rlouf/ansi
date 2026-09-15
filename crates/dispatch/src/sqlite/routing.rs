@@ -282,7 +282,7 @@ pub(super) fn queue_lifecycle_event(
     Event {
         id: identity.id().to_owned(),
         event_type: format!("runtime.queue_item.{status}"),
-        source: "zeta".to_owned(),
+        source: "ansi".to_owned(),
         payload,
         idempotency_key: Some(queue_item_idempotency_key(&input.id, target_agent, status)),
         caused_by: Some(input.id.clone()),

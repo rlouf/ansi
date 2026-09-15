@@ -24,12 +24,12 @@ pub use web::{WebSearchClient, WebSearchConfig};
 ///
 /// ```
 /// let bash = ansi_agent::bash_capability();
-/// assert_eq!(bash.id.as_str(), "zeta.bash");
+/// assert_eq!(bash.id.as_str(), "ansi.bash");
 /// assert_eq!(bash.id.model_name(), "bash");
 /// ```
 pub fn bash_capability() -> Capability {
     Capability {
-        id: "zeta.bash".parse().expect("the bash id is valid"),
+        id: "ansi.bash".parse().expect("the bash id is valid"),
         description: "Execute a shell command.".to_owned(),
         input_schema: object(json!({
             "type": "object",
@@ -105,7 +105,7 @@ where
         abort: &dyn AbortSignal,
     ) -> Result<Map<String, Value>, AgentError> {
         check_abort(abort)?;
-        if invocation.capability_id.as_str() != "zeta.bash" {
+        if invocation.capability_id.as_str() != "ansi.bash" {
             return Ok(error_result(
                 "unknown-native-tool",
                 format!("unknown native capability: {}", invocation.capability_id),

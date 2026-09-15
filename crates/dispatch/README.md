@@ -5,7 +5,7 @@ may suspend those locks while keeping its fenced invocation claim, then
 atomically reacquire all of them before continuing. Conflicting or stale claims
 cannot partially acquire locks or resume execution.
 
-`ansi-dispatch` owns the durable runtime boundary below authored Zeta agents.
+`ansi-dispatch` owns the durable runtime boundary below authored ansi agents.
 Its current surface provides:
 
 - deterministic queue-item, attempt, run, publication, and wait identities;
@@ -18,7 +18,7 @@ Its current surface provides:
 - atomic attempt completion, cancellation-aware retry decisions, durable
   waits, future event publication, and external-effect safety projections.
 
-The native `zeta` host converts verified authored manifests into these runtime
+The native `ansi` host converts verified authored manifests into these runtime
 routes. Dispatch remains independent of the complete authoring model.
 
 The SQLite connection stays private so journal appends and runtime projections

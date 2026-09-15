@@ -15,8 +15,8 @@ use croner::Cron;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-const SCHEDULER_SOURCE: &str = "zeta:scheduler";
-const SCHEDULER_TICK_PREFIX: &str = "zeta.scheduler.tick.";
+const SCHEDULER_SOURCE: &str = "ansi:scheduler";
+const SCHEDULER_TICK_PREFIX: &str = "ansi.scheduler.tick.";
 
 /// Classifies a native scheduler failure.
 ///
@@ -276,7 +276,7 @@ impl Scheduler {
     /// let scheduler = ansi::host::Scheduler::from_project(project)?;
     /// let inserted = scheduler.tick(dispatch, 1_786_615_633_000, ids)?;
     /// for event in inserted {
-    ///     assert_eq!(event.source, "zeta:scheduler");
+    ///     assert_eq!(event.source, "ansi:scheduler");
     /// }
     /// # Ok(())
     /// # }

@@ -446,7 +446,7 @@ fn effect_event(
     Event {
         id: identity.id().to_owned(),
         event_type: format!("runtime.effect.{}", effect_status_str(status)),
-        source: "zeta".to_owned(),
+        source: "ansi".to_owned(),
         payload,
         idempotency_key: Some(effect_idempotency_key(
             status,

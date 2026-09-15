@@ -154,7 +154,7 @@ pub fn codex_request_headers(
         "chatgpt-account-id".to_owned(),
         credentials.account_id.clone(),
     );
-    headers.insert("originator".to_owned(), "zeta".to_owned());
+    headers.insert("originator".to_owned(), "ansi".to_owned());
     headers.insert("session-id".to_owned(), session.to_owned());
     headers
 }

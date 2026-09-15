@@ -18,7 +18,7 @@ pub(crate) const FORK_EVENT: &str = "ansi.session.forked";
 pub(crate) const NAME_EVENT: &str = "ansi.session.named";
 pub(crate) const SHELL_BINDING_EVENT: &str = "ansi.shell.bound";
 pub(crate) const SHELL_COMMAND_EVENT: &str = "ansi.shell.command";
-const AGENT_EVENT_PREFIX: &str = "zeta.";
+const AGENT_EVENT_PREFIX: &str = "ansi.";
 const ANSI_EVENT_PREFIX: &str = "ansi.";
 const RUNTIME_EVENT_PREFIX: &str = "runtime.";
 
@@ -161,7 +161,7 @@ mod tests {
         );
         let model = event(
             "evt-2",
-            "zeta.model_call.completed",
+            "ansi.model_call.completed",
             json!({"content": "hi", "_timeline_type": "model", "prompt_object_id": "b3:1"}),
             2,
         );

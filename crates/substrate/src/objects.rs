@@ -65,7 +65,7 @@ impl std::error::Error for CanonicalJsonError {}
 ///
 /// let object = Object {
 ///     kind: "example.message".to_owned(),
-///     schema: "zeta.example.v1".to_owned(),
+///     schema: "ansi.example.v1".to_owned(),
 ///     data: serde_json::from_value(json!({"text": "hello"})).unwrap(),
 ///     links: Vec::new(),
 /// };

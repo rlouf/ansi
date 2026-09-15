@@ -177,7 +177,7 @@ fn take_positive_integer(
 /// Stores one flat authored skill with its content identity.
 ///
 /// The supplied bytes must be UTF-8 and are retained exactly as a string. The
-/// identity uses a `skill` substrate object with the `zeta.skill.v1` schema.
+/// identity uses a `skill` substrate object with the `ansi.skill.v1` schema.
 ///
 /// # Examples
 ///
@@ -197,7 +197,7 @@ pub struct SkillResource {
     pub name: String,
     /// Preserves the exact UTF-8 source text.
     pub body: String,
-    /// Identifies the `zeta.skill.v1` substrate object.
+    /// Identifies the `ansi.skill.v1` substrate object.
     pub object_id: Hash,
 }
 
@@ -230,7 +230,7 @@ impl SkillResource {
         data.insert("body".to_owned(), Value::String(body.to_owned()));
         let object = Object {
             kind: "skill".to_owned(),
-            schema: "zeta.skill.v1".to_owned(),
+            schema: "ansi.skill.v1".to_owned(),
             data,
             links: Vec::new(),
         };

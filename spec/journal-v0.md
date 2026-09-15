@@ -1,10 +1,10 @@
-# Zeta journal, version 0 (`journal-v0`)
+# ansi journal, version 0 (`journal-v0`)
 
 Status: normative.
 
 This specification defines the logical journal shared by Python and the Rust
-`zeta-journal` package (`zeta_journal` in Rust code). Its canonical JSON and
-BLAKE3 addressing come from the sibling `zeta-substrate` package as defined by
+`ansi-journal` package (`ansi_journal` in Rust code). Its canonical JSON and
+BLAKE3 addressing come from the sibling `ansi-substrate` package as defined by
 `spec/substrate-v0.md`. It does not define a database schema, file layout,
 payload placement policy, migration procedure, projection, or coordination
 state.
@@ -111,7 +111,7 @@ chain preview.
 
 ```text
 entry_address = derived_address(
-  "zeta-os 2026-08 cas chain",
+  "ansi 2026-09 cas chain",
   canonical_json(chain_value),
 )
 ```
@@ -249,7 +249,7 @@ that appends them.
 | any declared application type | connector or caller identity | the declared schema | `ingest_event`; routed by the manifest's `accepts` declarations |
 
 External ingress MUST NOT use the `runtime.*` namespace. Events under
-`runtime.*`, `zeta.*`, and `ansi.*` are facts, never queueable ingress: dispatch
+`runtime.*` and `ansi.*` are facts, never queueable ingress: dispatch
 indexes them but creates no work item for them.
 
 ### Session facts, owned by ansi
@@ -302,7 +302,7 @@ recovery fences abandoned ownership instead of treating those locks as durable.
 A plugin call is a command the shell ran through a plugin's shim. The
 source is the agent whose shell ran it (`agent:<slug>`) or `user` for a
 command the person ran with `!` or `!!`. `caused_by` names the
-`zeta.tool_call.started` event of the shell for an agent's call and is
+`ansi.tool_call.started` event of the shell for an agent's call and is
 absent for a person's. The started event's id is
 `ansi.plugin.call.started:<call_id>`, and the terminal fact is caused by it.
 Credentials never appear in any payload; rendered output stays in the
@@ -333,10 +333,10 @@ crash leaves an accepted call with no result and nothing else. `session_id`,
 
 | type | payload | caused_by | idempotency key |
 |---|---|---|---|
-| `zeta.model_call.completed` | `content`, `reasoning`, `tool_calls` (provider objects), `prompt_object_id` (address of the prompt object, see below), `_timeline_type: "model"` | the previous timeline event | `zeta.model_call.completed:<event id>` |
-| `zeta.tool_call.started` | `tool_call_id`, `name`, `input` (parsed arguments), `arguments` (raw string), `status: "pending"`, `capability_id` when the call validated, `_timeline_type: "tool_call"` | the model call that requested it | `zeta.tool_call.started:<call id>` |
-| `zeta.tool_call.completed` / `zeta.tool_call.failed` | `tool_call_id`, `name`, `status`, `result` (the tool's result object), `capability_id`, `model_telemetry`, `_timeline_type: "tool_result"` | the same model call | `<type>:<event id>` |
-| `zeta.turn.failed` | `reason`, `content`, `_timeline_type: "turn_aborted"` | the last timeline event | `zeta.turn.failed:<event id>` |
+| `ansi.model_call.completed` | `content`, `reasoning`, `tool_calls` (provider objects), `prompt_object_id` (address of the prompt object, see below), `_timeline_type: "model"` | the previous timeline event | `ansi.model_call.completed:<event id>` |
+| `ansi.tool_call.started` | `tool_call_id`, `name`, `input` (parsed arguments), `arguments` (raw string), `status: "pending"`, `capability_id` when the call validated, `_timeline_type: "tool_call"` | the model call that requested it | `ansi.tool_call.started:<call id>` |
+| `ansi.tool_call.completed` / `ansi.tool_call.failed` | `tool_call_id`, `name`, `status`, `result` (the tool's result object), `capability_id`, `model_telemetry`, `_timeline_type: "tool_result"` | the same model call | `<type>:<event id>` |
+| `ansi.turn.failed` | `reason`, `content`, `_timeline_type: "turn_aborted"` | the last timeline event | `ansi.turn.failed:<event id>` |
 | `runtime.effect.{planned,started,completed,failed,ambiguous}` | `effect_key`, `operation`, `semantics`, `scope`, `queue_item_id`, `params`, `status`, `result` | the tool call | `<type>:<effect key>` |
 
 Effect facts are appended only for tools whose capability declares delivery
@@ -349,7 +349,7 @@ sessions carry no retry policy and rely on the tool-call events alone.
 The runner also persists substrate objects and derivations through
 `persist_trace`: the exact prompt sent for each model call (kind `prompt`,
 linking its component objects) and the derivation from prompt to output. A
-`zeta.model_call.completed` event references its prompt by `prompt_object_id`.
+`ansi.model_call.completed` event references its prompt by `prompt_object_id`.
 Objects are stored once by content address; an event never repeats a stored
 object's content. The trace batch produced today also stores assistant
 messages, tool calls, and tool results as objects, which duplicates the
@@ -359,7 +359,7 @@ projection is built on these events.
 ### Transcript projection
 
 ansi's transcript for a session is a pure function of the events above: turns
-from queue items in cursor order, each turn's steps from the `zeta.*` events
+from queue items in cursor order, each turn's steps from the `ansi.*` events
 carrying its `run_id`, and the request shown by `/request` from the prompt
 object the model-call event names. The same projection serves interactive
 and background sessions.

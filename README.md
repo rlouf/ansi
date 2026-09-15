@@ -367,7 +367,7 @@ while history and inspection read the shared database directly.
 
 ## How it works
 
-The runtime is the one zeta built: a journal-v0 store in SQLite with queues,
+The runtime is a journal-v0 store in SQLite with queues,
 attempts, and claims (`crates/dispatch`), a provider-neutral agent runner
 (`crates/agent`), agent manifests (`crates/manifest`), and an ipc-v0 transport
 (`crates/ipc`), all over content-addressed substrate identities

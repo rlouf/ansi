@@ -55,7 +55,7 @@ impl TempWorkspace {
     fn new() -> Self {
         let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "zeta-agent-tool-vectors-{}-{id}",
+            "ansi-agent-tool-vectors-{}-{id}",
             std::process::id()
         ));
         fs::create_dir(&path).unwrap();
@@ -180,7 +180,7 @@ fn bash_vector_matches_python_ground_truth() {
 fn bash_runs_bash_not_sh() {
     let workspace = TempWorkspace::new();
     let result = execute_system(
-        "zeta.bash",
+        "ansi.bash",
         object(json!({"command": "[[ -n $BASH_VERSION ]] && echo \"${BASH_VERSION%%.*}\""})),
         &workspace.path,
     );
@@ -193,7 +193,7 @@ fn bash_runs_bash_not_sh() {
 fn a_missing_command_is_a_tool_error_not_a_crash() {
     let workspace = TempWorkspace::new();
     let result = execute_system(
-        "zeta.bash",
+        "ansi.bash",
         object(json!({"command": "  "})),
         &workspace.path,
     );
@@ -205,7 +205,7 @@ fn a_missing_command_is_a_tool_error_not_a_crash() {
 fn only_bash_is_executed() {
     let workspace = TempWorkspace::new();
     let result = execute_system(
-        "zeta.read",
+        "ansi.read",
         object(json!({"path": "input.txt"})),
         &workspace.path,
     );
@@ -218,7 +218,7 @@ fn bash_reports_nonzero_exit_and_bounds_both_output_streams() {
     let workspace = TempWorkspace::new();
     let command = "printf '%012010d' 0; printf '%012011d' 0 >&2; exit 7";
     let result = execute_system(
-        "zeta.bash",
+        "ansi.bash",
         object(json!({"command": command, "timeout": 5})),
         &workspace.path,
     );
@@ -239,7 +239,7 @@ fn bash_timeout_kills_the_descendant_process_group() {
     let workspace = TempWorkspace::new();
     let command = "(sleep 2; printf survived > descendant.txt) & wait";
     let result = execute_system(
-        "zeta.bash",
+        "ansi.bash",
         object(json!({"command": command, "timeout": 1})),
         &workspace.path,
     );
@@ -261,7 +261,7 @@ fn bash_cancellation_kills_the_descendant_process_group() {
     let workspace = TempWorkspace::new();
     let mut executor = ShellExecutor::default();
     let invocation = CapabilityInvocation {
-        capability_id: "zeta.bash".parse().unwrap(),
+        capability_id: "ansi.bash".parse().unwrap(),
         params: object(json!({
             "command": "(sleep 1; printf survived > descendant.txt) & wait",
             "timeout": 5,

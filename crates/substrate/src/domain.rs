@@ -1,8 +1,7 @@
 //! Derived-identifier domains and their frozen derive-key contexts.
 //!
-//! The `zeta-os` contexts are fixed by `spec/substrate-v0.md`. The `ansi`
-//! contexts are ansi's own identities, listed in the same specification so
-//! neither runtime can reuse a context the other already owns.
+//! Every context is fixed by `spec/substrate-v0.md`, which lists them all so
+//! no implementation reuses a context another already owns.
 //!
 //! Objects and derivations separate their structured identities. The chain
 //! domain identifies journal entries and deterministic runtime links. Content
@@ -62,13 +61,13 @@ impl Domain {
     /// ```
     /// use ansi_substrate::Domain;
     ///
-    /// assert_eq!(Domain::Object.context(), "zeta-os 2026-08 cas object");
+    /// assert_eq!(Domain::Object.context(), "ansi 2026-09 cas object");
     /// ```
     pub fn context(self) -> &'static str {
         match self {
-            Domain::Object => "zeta-os 2026-08 cas object",
-            Domain::Derivation => "zeta-os 2026-08 cas derivation",
-            Domain::Chain => "zeta-os 2026-08 cas chain",
+            Domain::Object => "ansi 2026-09 cas object",
+            Domain::Derivation => "ansi 2026-09 cas derivation",
+            Domain::Chain => "ansi 2026-09 cas chain",
             Domain::Effect => "ansi 2026-08 external effect",
             Domain::ModelAttempt => "ansi 2026-08 model attempt v2",
             Domain::ModelOutput => "ansi 2026-08 model output",

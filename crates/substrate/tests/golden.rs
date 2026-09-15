@@ -5,8 +5,8 @@
 
 use std::path::Path;
 
-const GOLDEN_BYTES: &[u8] = b"zeta-substrate golden pin: one hash universe\n";
-const GOLDEN_BYTES_HEX: &str = "1dfbf2dfcb5a4a03a6ef13a7aaf03cfc00eed50b03601acba5da7b7a4848fab6";
+const GOLDEN_BYTES: &[u8] = b"ansi-substrate golden pin: one hash universe\n";
+const GOLDEN_BYTES_HEX: &str = "fda9e11e08efd92b0bc9c2c49d41e007ff8fb67a79b96478c963be17a5102e47";
 const GOLDEN_FILE_HEX: &str = "49e23e8f078ffc54755d6b1136c4247a6cf2bbb2013af2cc099e1374da9543a4";
 
 #[test]

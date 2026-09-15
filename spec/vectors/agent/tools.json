@@ -12,7 +12,7 @@
     {
       "delivery_semantics": "unsafe_to_retry",
       "description": "Execute a shell command.",
-      "id": "zeta.bash",
+      "id": "ansi.bash",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -35,16 +35,16 @@
   ],
   "cases": [
     {
-      "capability": "zeta.bash",
+      "capability": "ansi.bash",
       "expected": {
         "content": [
           {
-            "text": "$ printf 'hello zeta\\n'\nexit 0\nstdout:\nhello zeta\n",
+            "text": "$ printf 'hello ansi\\n'\nexit 0\nstdout:\nhello ansi\n",
             "type": "text"
           }
         ],
         "metadata": {
-          "command": "printf 'hello zeta\\n'",
+          "command": "printf 'hello ansi\\n'",
           "duration_ms": "<duration-ms>",
           "status": 0,
           "stderr_truncated": false,
@@ -55,7 +55,7 @@
       },
       "fixture": {},
       "input": {
-        "command": "printf 'hello zeta\\n'",
+        "command": "printf 'hello ansi\\n'",
         "timeout": 5
       },
       "name": "bash_success"

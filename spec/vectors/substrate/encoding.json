@@ -1,5 +1,5 @@
 {
-  "format": "zeta-substrate-encoding-v0",
+  "format": "ansi-substrate-encoding-v0",
   "description": "Python 3.11 json.dumps ground truth: UTF-8 JSON, sorted keys, compact separators, literal non-ASCII, finite binary64 floats, integers in the i64/u64 union, and no trailing newline.",
   "vectors": [
     {

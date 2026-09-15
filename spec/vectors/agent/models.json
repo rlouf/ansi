@@ -254,7 +254,7 @@
         "Content-Type": "application/json",
         "OpenAI-Beta": "responses=experimental",
         "chatgpt-account-id": "<redacted-account-id>",
-        "originator": "zeta",
+        "originator": "ansi",
         "session-id": "session-vector"
       },
       "session": "session-vector"

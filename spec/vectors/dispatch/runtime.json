@@ -1,5 +1,5 @@
 {
-  "format": "zeta-dispatch-runtime-v0",
+  "format": "ansi-dispatch-runtime-v0",
   "identity_cases": [
     {
       "name": "derived_first_attempt",
@@ -20,8 +20,8 @@
         "attempt_id": "att_qi_evt_01J00000000000000000000000_triage_1",
         "derived_run_id": "run_att_qi_evt_01J00000000000000000000000_triage_1",
         "selected_run_id": "run_att_qi_evt_01J00000000000000000000000_triage_1",
-        "publish_event_handle": "pub_b3:afe9d7037e33e022ee177cfdf49a9895f4e80210bebd05cc1f1b9790627f9e02",
-        "wait_handle": "wait_b3:afe9d7037e33e022ee177cfdf49a9895f4e80210bebd05cc1f1b9790627f9e02",
+        "publish_event_handle": "pub_b3:8f3a70266dd16e9b30fe37397300ff80c491f337934cff25c1e0a0ec56520f34",
+        "wait_handle": "wait_b3:8f3a70266dd16e9b30fe37397300ff80c491f337934cff25c1e0a0ec56520f34",
         "queue_item_idempotency_key": "queue_item:evt_01J00000000000000000000000:triage:available",
         "queue_item_attempt_idempotency_key": "queue_item:evt_01J00000000000000000000000:triage:available:1",
         "unhandled_queue_item_idempotency_key": "queue_item:evt_01J00000000000000000000000:unhandled",
@@ -47,8 +47,8 @@
         "attempt_id": "att_qi_evt_webhook:42_release_bot_v2_7",
         "derived_run_id": "run_att_qi_evt_webhook:42_release_bot_v2_7",
         "selected_run_id": "run_client_01J00000000000000000000000",
-        "publish_event_handle": "pub_b3:cfea6aaf9ab1370dd563654995a8a2062b34939b7124c0e2df82ee71362d5dc4",
-        "wait_handle": "wait_b3:cfea6aaf9ab1370dd563654995a8a2062b34939b7124c0e2df82ee71362d5dc4",
+        "publish_event_handle": "pub_b3:993317870f3e966c1ef43dac944e48a15f48212a7849d9652e85335318e83077",
+        "wait_handle": "wait_b3:993317870f3e966c1ef43dac944e48a15f48212a7849d9652e85335318e83077",
         "queue_item_idempotency_key": "queue_item:evt_webhook:42:release.bot:v2:retry_scheduled",
         "queue_item_attempt_idempotency_key": "queue_item:evt_webhook:42:release.bot:v2:retry_scheduled:7",
         "unhandled_queue_item_idempotency_key": "queue_item:evt_webhook:42:unhandled",
@@ -74,8 +74,8 @@
         "attempt_id": "att_qi_evt_unicode_雪_ops_équipe_v1_2",
         "derived_run_id": "run_att_qi_evt_unicode_雪_ops_équipe_v1_2",
         "selected_run_id": "run_att_qi_evt_unicode_雪_ops_équipe_v1_2",
-        "publish_event_handle": "pub_b3:41dbe3e9ddde08f3ee789f6b056ec356120df080603faed15c62effd48cb667f",
-        "wait_handle": "wait_b3:41dbe3e9ddde08f3ee789f6b056ec356120df080603faed15c62effd48cb667f",
+        "publish_event_handle": "pub_b3:2642c588f76c9fb87aaced96b79eb47e214dfe6ad33d09fa1e9e5017203d6480",
+        "wait_handle": "wait_b3:2642c588f76c9fb87aaced96b79eb47e214dfe6ad33d09fa1e9e5017203d6480",
         "queue_item_idempotency_key": "queue_item:evt_unicode_雪:ops.équipe:v1:completed",
         "queue_item_attempt_idempotency_key": "queue_item:evt_unicode_雪:ops.équipe:v1:completed:2",
         "unhandled_queue_item_idempotency_key": "queue_item:evt_unicode_雪:unhandled",
@@ -315,7 +315,7 @@
         "type": "github.issue.opened",
         "source": "github",
         "payload": {
-          "repository": "dottxt-ai/zeta",
+          "repository": "dottxt-ai/ansi",
           "thread_id": "issue-7"
         },
         "idempotency_key": null,
@@ -1319,14 +1319,14 @@
         "created_event": {
           "id": "wait-created-1",
           "event_type": "runtime.wait.created",
-          "source": "zeta",
+          "source": "ansi",
           "payload": {
             "handle": "wait-1",
             "agent_id": "issue-agent",
             "session_id": "session-1",
             "event_type": "github.issue.updated",
             "fields": {
-              "repository": "zeta"
+              "repository": "ansi"
             },
             "deadline": null,
             "source_queue_item_id": "qi-source",
@@ -1343,7 +1343,7 @@
           "event_type": "github.issue.updated",
           "source": "github",
           "payload": {
-            "repository": "zeta",
+            "repository": "ansi",
             "issue": 5
           },
           "idempotency_key": "github-delivery-1"
@@ -1365,7 +1365,7 @@
                 "session_id": "session-1",
                 "event_type": "github.issue.updated",
                 "fields": {
-                  "repository": "zeta"
+                  "repository": "ansi"
                 },
                 "deadline": null,
                 "source_queue_item_id": "qi-source",
@@ -1378,7 +1378,7 @@
               "idempotency_key": "github-delivery-1",
               "caused_by": null,
               "payload": {
-                "repository": "zeta",
+                "repository": "ansi",
                 "issue": 5
               }
             },
@@ -1394,7 +1394,7 @@
                 "matched_event_id": "$matching_input",
                 "event_type": "github.issue.updated",
                 "payload": {
-                  "repository": "zeta",
+                  "repository": "ansi",
                   "issue": 5
                 },
                 "project_revision": "revision-1"
@@ -1431,7 +1431,7 @@
         "created_event": {
           "id": "deferred-created-1",
           "event_type": "runtime.deferred_publication.created",
-          "source": "zeta",
+          "source": "ansi",
           "payload": {
             "handle": "publication-1",
             "event_type": "report.ready",
@@ -1732,13 +1732,13 @@
         "lease_ms": 1000,
         "now_ms": 1000,
         "lock_keys": [
-          "repo:zeta"
+          "repo:ansi"
         ],
         "lifecycle_events": [
           {
             "id": "queue-claimed",
             "event_type": "runtime.queue_item.claimed",
-            "source": "zeta",
+            "source": "ansi",
             "payload": {
               "queue_item_id": "qi_evt_recover",
               "event_id": "evt_recover",
@@ -1756,7 +1756,7 @@
           {
             "id": "attempt-started",
             "event_type": "runtime.attempt.started",
-            "source": "zeta",
+            "source": "ansi",
             "payload": {
               "attempt_id": "att_qi_evt_recover_1",
               "queue_item_id": "qi_evt_recover",

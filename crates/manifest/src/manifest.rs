@@ -18,9 +18,9 @@ use crate::spec::{
 };
 
 /// Names the version 1 project-manifest schema.
-pub const PROJECT_MANIFEST_SCHEMA: &str = "zeta.project";
+pub const PROJECT_MANIFEST_SCHEMA: &str = "ansi.project";
 /// Names the version 1 execution-manifest schema.
-pub const EXECUTION_MANIFEST_SCHEMA: &str = "zeta.execution";
+pub const EXECUTION_MANIFEST_SCHEMA: &str = "ansi.execution";
 /// Selects the only supported project-manifest version.
 pub const PROJECT_MANIFEST_VERSION: u64 = 1;
 /// Selects the only supported execution-manifest version.

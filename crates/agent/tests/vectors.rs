@@ -415,7 +415,7 @@ fn invocation() -> AgentInvocation {
     AgentInvocation {
         objective: "Exercise the agent loop.".to_owned(),
         environment: PromptEnvironment {
-            working_directory: "/workspace/zeta".to_owned(),
+            working_directory: "/workspace/ansi".to_owned(),
             calendar_date: "2026-08-12".to_owned(),
         },
         ..AgentInvocation::default()
@@ -529,7 +529,7 @@ fn context_budget_uses_latest_provider_telemetry() {
     invocation.compaction_threshold_tokens = Some(15_000);
     invocation
         .allowed_capabilities
-        .push("zeta.query_context_budget".parse().unwrap());
+        .push("ansi.query_context_budget".parse().unwrap());
     let mut query_budget = capability(
         json!({
             "type": "object",
@@ -538,7 +538,7 @@ fn context_budget_uses_latest_provider_telemetry() {
         }),
         None,
     );
-    query_budget.id = "zeta.query_context_budget".parse().unwrap();
+    query_budget.id = "ansi.query_context_budget".parse().unwrap();
     let mut first = model_turn(json!({
         "tool_calls": [tool_call(
             "call-context-budget",
@@ -583,7 +583,7 @@ fn shared_invocation_vectors_match_python_ground_truth() {
         !case.capabilities.iter().any(|capability| {
             matches!(
                 capability.id.as_str(),
-                "zeta.query_content" | "zeta.transform_content" | "zeta.finish" | "zeta.query_log"
+                "ansi.query_content" | "ansi.transform_content" | "ansi.finish" | "ansi.query_log"
             )
         })
     }) {
@@ -1054,7 +1054,7 @@ fn invalid_tool_calls_become_stable_results_without_execution() {
     let mut error_codes = Vec::new();
     let mut statuses = Vec::new();
     for event in &result.events {
-        if event.event_type != "zeta.tool_call.failed" {
+        if event.event_type != "ansi.tool_call.failed" {
             continue;
         }
         let code = event
@@ -1256,13 +1256,13 @@ fn cancellation_during_an_unsafe_tool_records_ambiguity_before_aborting() {
             .map(|event| event.event_type.as_str())
             .collect::<Vec<_>>(),
         [
-            "zeta.model_call.completed",
-            "zeta.tool_call.started",
+            "ansi.model_call.completed",
+            "ansi.tool_call.started",
             "runtime.effect.planned",
             "runtime.effect.started",
-            "zeta.tool_call.failed",
+            "ansi.tool_call.failed",
             "runtime.effect.ambiguous",
-            "zeta.turn.failed",
+            "ansi.turn.failed",
         ]
     );
     assert_eq!(
@@ -1340,13 +1340,13 @@ fn deadline_during_a_retry_safe_tool_records_failure_before_aborting() {
             .map(|event| event.event_type.as_str())
             .collect::<Vec<_>>(),
         [
-            "zeta.model_call.completed",
-            "zeta.tool_call.started",
+            "ansi.model_call.completed",
+            "ansi.tool_call.started",
             "runtime.effect.planned",
             "runtime.effect.started",
-            "zeta.tool_call.failed",
+            "ansi.tool_call.failed",
             "runtime.effect.failed",
-            "zeta.turn.failed",
+            "ansi.turn.failed",
         ]
     );
 }
@@ -1441,7 +1441,7 @@ fn successful_model_response_survives_a_newly_crossed_deadline() {
             .iter()
             .map(|event| event.event_type.as_str())
             .collect::<Vec<_>>(),
-        ["zeta.model_call.completed"]
+        ["ansi.model_call.completed"]
     );
     assert_eq!(clock.calls.get(), 2);
 }

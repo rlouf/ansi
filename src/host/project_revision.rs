@@ -22,7 +22,7 @@ const EXECUTOR_PROFILES_VERSION: u64 = 1;
 
 static NEXT_TEMPORARY_ID: AtomicU64 = AtomicU64::new(0);
 
-/// Selects how Zeta reuses one executor environment.
+/// Selects how ansi reuses one executor environment.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutorReuse {

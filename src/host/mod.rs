@@ -1,4 +1,4 @@
-//! Composes operating-system services for the native Zeta application.
+//! Composes operating-system services for the native ansi application.
 
 use std::fmt;
 use std::fs;
@@ -199,7 +199,7 @@ impl std::error::Error for LocalSocketError {}
 
 /// Owns one project-local Unix socket for native client connections.
 ///
-/// The socket accepts the existing `zeta-ipc` client protocol while process
+/// The socket accepts the existing `ansi-ipc` client protocol while process
 /// ownership remains with the caller. Application endpoints keep `shutdown`
 /// disabled; control endpoints report accepted shutdown requests to the host.
 ///
@@ -207,7 +207,7 @@ impl std::error::Error for LocalSocketError {}
 ///
 /// ```no_run
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let path = std::env::temp_dir().join("zeta-example.sock");
+/// let path = std::env::temp_dir().join("ansi-example.sock");
 /// let server = ansi::host::LocalSocketServer::bind(
 ///     path,
 ///     ansi::host::LocalSocketConfig::application("instance-1"),
@@ -236,7 +236,7 @@ impl LocalSocketServer {
     ///
     /// ```no_run
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// let path = std::env::temp_dir().join("zeta-bind-example.sock");
+    /// let path = std::env::temp_dir().join("ansi-bind-example.sock");
     /// let server = ansi::host::LocalSocketServer::bind(
     ///     path,
     ///     ansi::host::LocalSocketConfig::application("instance-1"),
@@ -373,7 +373,7 @@ impl LocalSocketServer {
     /// # Errors
     ///
     /// Returns [`LocalSocketError`] when the event cannot be serialized as a
-    /// valid `zeta-ipc` event notification.
+    /// valid `ansi-ipc` event notification.
     /// Stops the listener and removes only the socket entry that it bound.
     ///
     /// # Examples

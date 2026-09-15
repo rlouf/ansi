@@ -183,7 +183,7 @@ impl RuntimePaths {
 /// # Examples
 ///
 /// ```
-/// let paths = ansi::host::runtime_services::RuntimePaths::new("/tmp/project/.zeta");
+/// let paths = ansi::host::runtime_services::RuntimePaths::new("/tmp/project/.ansi");
 /// let metadata = ansi::host::runtime_services::RuntimeMetadata::new(
 ///     "instance-1",
 ///     42,
@@ -199,7 +199,7 @@ impl RuntimePaths {
 pub struct RuntimeMetadata {
     /// Identifies the metadata document schema.
     pub schema_version: u64,
-    /// Identifies the native Zeta build.
+    /// Identifies the native ansi build.
     pub ansi_version: String,
     /// Distinguishes this ownership lifetime from every prior process.
     pub instance_id: String,

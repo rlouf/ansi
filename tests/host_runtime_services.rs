@@ -813,7 +813,7 @@ fn prepared_agent_preserves_the_verified_authored_projection() {
     assert_eq!(provider_implementation, &implementation(2));
     assert_eq!(config, &object(json!({"mode": "fixture"})));
 
-    let project_directory = PathBuf::from("/projects/zeta");
+    let project_directory = PathBuf::from("/projects/ansi");
     let invocation = prepared
         .invocation(invocation_inputs(project_directory.clone()))
         .expect("the invocation inputs must resolve");
@@ -862,7 +862,7 @@ fn prepared_agent_preserves_the_verified_authored_projection() {
     for id in &allowed_capabilities {
         allowed_ids.push(id.as_str());
     }
-    assert_eq!(allowed_ids, ["zeta.bash"]);
+    assert_eq!(allowed_ids, ["ansi.bash"]);
     assert_eq!(runtime_controls, ansi_agent::RuntimeControls::Enabled);
     assert_eq!(max_model_calls, 7);
     assert_eq!(model_name.as_deref(), Some("project-model"));
@@ -1041,13 +1041,13 @@ fn invocation_resolves_every_authored_directory_branch() {
             "base_dir: agents/worker\n",
             None,
             Some("/users/remi"),
-            PathBuf::from("/projects/zeta/agents/worker"),
+            PathBuf::from("/projects/ansi/agents/worker"),
         ),
         (
             "",
             None,
             Some("/users/remi"),
-            PathBuf::from("/projects/zeta"),
+            PathBuf::from("/projects/ansi"),
         ),
     ];
 
@@ -1056,7 +1056,7 @@ fn invocation_resolves_every_authored_directory_branch() {
             manifest_pair(declarations, EventRegistry::new(), Vec::new(), None);
         let prepared = prepare_agent(&project, &execution)
             .expect("the directory fixture must prepare successfully");
-        let mut inputs = invocation_inputs(PathBuf::from("/projects/zeta"));
+        let mut inputs = invocation_inputs(PathBuf::from("/projects/ansi"));
         inputs.base_directory_override = override_directory.map(PathBuf::from);
         inputs.home_directory = home_directory.map(PathBuf::from);
 
@@ -1086,7 +1086,7 @@ fn home_relative_directory_requires_an_explicit_home() {
         None,
     );
     let prepared = prepare_agent(&project, &execution).expect("the home path must prepare");
-    let mut inputs = invocation_inputs(PathBuf::from("/projects/zeta"));
+    let mut inputs = invocation_inputs(PathBuf::from("/projects/ansi"));
     inputs.home_directory = None;
 
     let error = match prepared.invocation(inputs) {
@@ -1108,7 +1108,7 @@ fn invocation_rejects_a_non_utf8_resolved_directory() {
 
     let (project, execution) = manifest_pair("", EventRegistry::new(), Vec::new(), None);
     let prepared = prepare_agent(&project, &execution).expect("the default path must prepare");
-    let mut inputs = invocation_inputs(PathBuf::from("/projects/zeta"));
+    let mut inputs = invocation_inputs(PathBuf::from("/projects/ansi"));
     inputs.base_directory_override = Some(PathBuf::from(OsString::from_vec(vec![b'/', 0xff])));
 
     let error = match prepared.invocation(inputs) {
@@ -1169,7 +1169,7 @@ fn scheduler_emits_the_current_utc_minute_and_exact_audit_fact() {
     let occurrence = &requested[0];
     assert_eq!(occurrence.id, "scheduled-current");
     assert_eq!(occurrence.event_type, "agent.worker.scheduled");
-    assert_eq!(occurrence.source, "zeta:scheduler");
+    assert_eq!(occurrence.source, "ansi:scheduler");
     assert_eq!(
         occurrence.payload,
         object(json!({
@@ -1190,8 +1190,8 @@ fn scheduler_emits_the_current_utc_minute_and_exact_audit_fact() {
     assert_eq!(events.len(), 2);
     let decision = &events[1];
     assert_eq!(decision.id, "decision-current");
-    assert_eq!(decision.event_type, "zeta.scheduler.tick.published");
-    assert_eq!(decision.source, "zeta:scheduler");
+    assert_eq!(decision.event_type, "ansi.scheduler.tick.published");
+    assert_eq!(decision.source, "ansi:scheduler");
     assert_eq!(decision.caused_by.as_deref(), Some("scheduled-current"));
     assert_eq!(
         decision.idempotency_key.as_deref(),
@@ -1246,9 +1246,9 @@ fn latest_schedule_activates_before_publishing() {
     assert_eq!(
         event_types,
         [
-            "zeta.scheduler.tick.activated",
+            "ansi.scheduler.tick.activated",
             "agent.worker.scheduled",
-            "zeta.scheduler.tick.published",
+            "ansi.scheduler.tick.published",
         ]
     );
     let activation = &events[0];
@@ -1304,7 +1304,7 @@ fn duplicate_scheduler_tick_records_one_skipped_decision() {
         .list_events(&EventFilter::default())
         .expect("the scheduler facts must be readable");
     assert_eq!(events.len(), 3);
-    assert_eq!(events[2].event_type, "zeta.scheduler.tick.skipped");
+    assert_eq!(events[2].event_type, "ansi.scheduler.tick.skipped");
     assert_eq!(events[2].caused_by.as_deref(), Some("scheduled-first"));
     assert_eq!(
         events[2].idempotency_key.as_deref(),
@@ -1359,11 +1359,11 @@ fn two_scheduler_handles_resolve_one_occurrence_key() {
         .collect();
     let published_decisions: Vec<_> = events
         .iter()
-        .filter(|event| event.event_type == "zeta.scheduler.tick.published")
+        .filter(|event| event.event_type == "ansi.scheduler.tick.published")
         .collect();
     let skipped_decisions: Vec<_> = events
         .iter()
-        .filter(|event| event.event_type == "zeta.scheduler.tick.skipped")
+        .filter(|event| event.event_type == "ansi.scheduler.tick.skipped")
         .collect();
     assert_eq!(occurrences.len(), 1);
     assert_eq!(published_decisions.len(), 1);
@@ -1387,8 +1387,8 @@ fn scheduler_reuses_a_retained_activation_after_interruption() {
     dispatch
         .append_trusted_event(Event {
             id: "activation-retained".to_owned(),
-            event_type: "zeta.scheduler.tick.activated".to_owned(),
-            source: "zeta:scheduler".to_owned(),
+            event_type: "ansi.scheduler.tick.activated".to_owned(),
+            source: "ansi:scheduler".to_owned(),
             payload: object(json!({
                 "agent": "worker",
                 "schedule_index": 0,
@@ -1438,7 +1438,7 @@ fn scheduler_repairs_an_occurrence_without_a_decision() {
         .ingest_event(Event {
             id: "scheduled-retained".to_owned(),
             event_type: "agent.worker.scheduled".to_owned(),
-            source: "zeta:scheduler".to_owned(),
+            source: "ansi:scheduler".to_owned(),
             payload: object(json!({
                 "date": "2026-08-13",
                 "timestamp": "2026-08-13T10:07:00+00:00",
@@ -1464,7 +1464,7 @@ fn scheduler_repairs_an_occurrence_without_a_decision() {
         .expect("the scheduler facts must be readable");
     assert_eq!(events.len(), 2);
     assert_eq!(events[1].id, "decision-repair");
-    assert_eq!(events[1].event_type, "zeta.scheduler.tick.published");
+    assert_eq!(events[1].event_type, "ansi.scheduler.tick.published");
     assert_eq!(events[1].caused_by.as_deref(), Some("scheduled-retained"));
     assert_eq!(
         events[1].payload["published_event_id"],
@@ -1522,7 +1522,7 @@ fn scheduler_runtime_vectors_match_the_python_ground_truth() {
     let document: Value =
         serde_json::from_str(include_str!("../spec/vectors/scheduling/runtime.json"))
             .expect("the scheduling runtime vector must be valid JSON");
-    assert_eq!(document["format"], "zeta-scheduling-runtime-v0");
+    assert_eq!(document["format"], "ansi-scheduling-runtime-v0");
     let cases = document["recurring_schedules"]
         .as_array()
         .expect("the scheduling runtime cases must be an array");
@@ -1692,7 +1692,7 @@ fn runtime_lease_creates_an_owner_only_socket_directory() {
 #[test]
 fn runtime_lease_creates_owner_only_state_and_holds_one_persistent_inode() {
     let directory = tempdir().expect("the runtime lease parent must exist");
-    let state_dir = directory.path().join(".zeta");
+    let state_dir = directory.path().join(".ansi");
     let paths = RuntimePaths::new(&state_dir);
     let lease = RuntimeLease::acquire(paths.clone()).expect("the first owner must acquire");
 
@@ -1721,7 +1721,7 @@ fn runtime_lease_creates_owner_only_state_and_holds_one_persistent_inode() {
 #[test]
 fn runtime_metadata_replaces_atomically_with_owner_only_permissions() {
     let directory = tempdir().expect("the runtime metadata directory must exist");
-    let state_dir = directory.path().join(".zeta");
+    let state_dir = directory.path().join(".ansi");
     let paths = RuntimePaths::new(&state_dir);
     let lease = RuntimeLease::acquire(paths.clone()).expect("the owner must acquire");
     let running = runtime_metadata(

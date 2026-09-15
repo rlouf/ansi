@@ -71,7 +71,7 @@ pub(super) fn index_event(connection: &Connection, event: &Event) -> Result<(), 
 }
 
 fn is_queueable_event(event: &Event) -> bool {
-    for prefix in ["runtime.", "zeta.", "ansi."] {
+    for prefix in ["runtime.", "ansi."] {
         if event.event_type.starts_with(prefix) {
             return false;
         }

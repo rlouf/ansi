@@ -514,7 +514,7 @@ fn claimed_queue_event(
     Event {
         id: identity.id().to_owned(),
         event_type: "runtime.queue_item.claimed".to_owned(),
-        source: "zeta".to_owned(),
+        source: "ansi".to_owned(),
         payload,
         idempotency_key: Some(queue_item_attempt_idempotency_key(
             &queue_item.event_id,
@@ -598,7 +598,7 @@ fn started_attempt_event(
     Event {
         id: identity.id().to_owned(),
         event_type: "runtime.attempt.started".to_owned(),
-        source: "zeta".to_owned(),
+        source: "ansi".to_owned(),
         payload,
         idempotency_key: Some(format!(
             "attempt:{}:{}:started",
@@ -867,7 +867,7 @@ fn completed_attempt_event(
     Event {
         id: identity.id().to_owned(),
         event_type: "runtime.attempt.completed".to_owned(),
-        source: "zeta".to_owned(),
+        source: "ansi".to_owned(),
         payload,
         idempotency_key: Some(crate::identity::attempt_idempotency_key(
             &attempt.queue_item_id,
@@ -949,7 +949,7 @@ fn completion_control_event(
             Ok(Event {
                 id: identity.id().to_owned(),
                 event_type: "runtime.deferred_publication.created".to_owned(),
-                source: "zeta".to_owned(),
+                source: "ansi".to_owned(),
                 payload: deferred,
                 idempotency_key: Some(format!("agent.defer:{}:{position}", queue_item.id)),
                 caused_by: Some(completed_attempt.id.clone()),
@@ -1001,7 +1001,7 @@ fn completion_control_event(
             Ok(Event {
                 id: identity.id().to_owned(),
                 event_type: "runtime.wait.created".to_owned(),
-                source: "zeta".to_owned(),
+                source: "ansi".to_owned(),
                 payload: wait,
                 idempotency_key: Some(format!("agent.wait:{}:{position}", queue_item.id)),
                 caused_by: Some(completed_attempt.id.clone()),
@@ -1028,7 +1028,7 @@ fn completed_queue_event(
     Event {
         id: identity.id().to_owned(),
         event_type: "runtime.queue_item.completed".to_owned(),
-        source: "zeta".to_owned(),
+        source: "ansi".to_owned(),
         payload,
         idempotency_key: Some(queue_item_idempotency_key(
             &queue_item.event_id,
@@ -1071,7 +1071,7 @@ fn failed_attempt_event(
     Event {
         id: identity.id().to_owned(),
         event_type: "runtime.attempt.failed".to_owned(),
-        source: "zeta".to_owned(),
+        source: "ansi".to_owned(),
         payload,
         idempotency_key: Some(crate::identity::attempt_idempotency_key(
             &attempt.queue_item_id,
@@ -1176,7 +1176,7 @@ fn failed_queue_disposition_event(
     Ok(Event {
         id: identity.id().to_owned(),
         event_type: event_type.to_owned(),
-        source: "zeta".to_owned(),
+        source: "ansi".to_owned(),
         payload,
         idempotency_key: Some(idempotency_key),
         caused_by: Some(input.id.clone()),
