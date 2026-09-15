@@ -717,7 +717,8 @@ pub(super) fn attachment_database(
         if !database.exists() {
             continue;
         }
-        let dispatch = ansi_dispatch::Dispatch::open(&database).map_err(session_backend_error)?;
+        let dispatch =
+            ansi_dispatch::Dispatch::open_read_only(&database).map_err(session_backend_error)?;
         let projection = crate::host::projection::Projection::new(&dispatch);
         let names = projection.session_names().map_err(session_backend_error)?;
         let sessions = projection.first_turns().map_err(session_backend_error)?;

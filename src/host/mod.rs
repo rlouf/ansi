@@ -55,7 +55,7 @@ pub use interactive::{
     ShellCommandRecord, append_session_event, instructions_with_skills, session_name_event,
     shell_binding_event, shell_command_event, validate_session_name,
 };
-pub use journal_read::{JournalRead, RemoteJournal};
+pub use journal_read::{JournalRead, JournalClient};
 pub use local_server::LocalServer;
 pub use owned_runtime::{OwnedRuntime, OwnedRuntimeStart, OwnershipError};
 pub use mcp::{McpClient, McpError};

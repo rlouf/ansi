@@ -167,7 +167,7 @@ fn require_registered_shell(shared: &SharedArgs, parent: &str) -> Result<(), Cli
             "inherited lineage does not name a registered shell session",
         ));
     }
-    let dispatch = Dispatch::open(&database).map_err(session_backend_error)?;
+    let dispatch = Dispatch::open_read_only(&database).map_err(session_backend_error)?;
     let bindings = Projection::new(&dispatch)
         .shell_bindings()
         .map_err(session_backend_error)?;

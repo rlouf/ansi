@@ -1943,7 +1943,7 @@ fn the_host_names_its_model_without_touching_the_provider() {
 
 #[test]
 fn an_attached_frontend_reads_the_session_through_the_socket_alone() {
-    use ansi::host::{IpcClient, JournalRead, RemoteJournal};
+    use ansi::host::{IpcClient, JournalClient, JournalRead};
     let fixture = Fixture::new(vec![
         answer_stream(&["Served."]),
         answer_stream(&["Rejoined."]),
@@ -1999,7 +1999,7 @@ fn an_attached_frontend_reads_the_session_through_the_socket_alone() {
 
     // The journal read method answers the projections' primitive reads.
     let client = IpcClient::connect(&server.socket).expect("a client connects");
-    let journal = RemoteJournal::new(&client);
+    let journal = JournalClient::new(&client);
     assert_eq!(
         journal
             .get_event("no-such-event")

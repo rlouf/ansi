@@ -555,7 +555,7 @@ impl InteractiveHost {
     pub fn observer_journal(&self) -> Result<Box<dyn JournalRead + Send>, InterpreterError> {
         let client = super::remote::IpcClient::connect(&self.socket)
             .map_err(|error| session_error(error.to_string()))?;
-        Ok(Box::new(super::journal_read::RemoteJournal::new(client)))
+        Ok(Box::new(super::journal_read::JournalClient::new(client)))
     }
 
     fn start(

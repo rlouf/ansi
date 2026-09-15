@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::str::FromStr;
 
-use super::journal_read::{JournalRead, RemoteJournal};
+use super::journal_read::{JournalClient, JournalRead};
 use super::projection::{
     MODEL_CALL_EVENT, TOOL_COMPLETED_EVENT, TOOL_FAILED_EVENT, TOOL_STARTED_EVENT,
     TURN_FAILED_EVENT,
@@ -195,7 +195,7 @@ impl Backend {
         &self,
         query: impl FnOnce(&dyn JournalRead) -> Result<T, DispatchError>,
     ) -> Result<T, BackendError> {
-        Ok(query(&RemoteJournal::new(&self.client))?)
+        Ok(query(&JournalClient::new(&self.client))?)
     }
 
     /// Loads a retained revision from the server, with the skills at its
@@ -274,7 +274,7 @@ impl Backend {
         };
         context.insert("frontend_id".into(), Value::String(frontend.into()));
         let started = {
-            let mut items = RemoteJournal::new(&self.client).list_queue_items()?;
+            let mut items = JournalClient::new(&self.client).list_queue_items()?;
             items.retain(|item| item.session_id().map(SessionId::as_str) == Some(session));
             !items.is_empty()
         };
@@ -380,7 +380,7 @@ impl Backend {
         source.runs.insert(turn.run_id.clone());
         let mut events = Vec::new();
         if let Some(after) = source.replay_after {
-            let journal = RemoteJournal::new(&self.client);
+            let journal = JournalClient::new(&self.client);
             if source.session.is_none() {
                 source.session = journal
                     .queue_item(&turn.queue_item_id)

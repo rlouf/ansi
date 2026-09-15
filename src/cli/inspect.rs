@@ -122,7 +122,7 @@ pub(super) struct EventsArgs {
 pub(super) fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8, CliError> {
     let database = shared.database()?;
     let workspace = shared.workspace()?;
-    let mut dispatch = open_dispatch(&database)?;
+    let dispatch = open_dispatch(&database)?;
     let revisions = revision_store(&database);
     match args.command {
         SessionsCommand::List(list) => {
@@ -135,7 +135,8 @@ pub(super) fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8,
         }
         SessionsCommand::Rename(rename) => {
             let sessions = workspace_sessions(&Projection::new(&dispatch), &revisions, &workspace)?;
-            rename_session(&mut dispatch, &sessions, &rename)
+            let mut writable = Dispatch::open(&database).map_err(session_backend_error)?;
+            rename_session(&mut writable, &sessions, &rename)
         }
         SessionsCommand::Show(show) => {
             let projection = Projection::new(&dispatch);
@@ -478,6 +479,8 @@ fn show_inspection(
     Ok(InterpreterInspection::Turn(Box::new(turn)))
 }
 
+/// Opens the store for inspection. Frontends only ever read it; the runtime
+/// process holds the writable handle.
 pub(super) fn open_dispatch(database: &Path) -> Result<Dispatch, CliError> {
     if !database.exists() {
         return Err(session_backend_error(format!(
@@ -485,7 +488,7 @@ pub(super) fn open_dispatch(database: &Path) -> Result<Dispatch, CliError> {
             database.display()
         )));
     }
-    Dispatch::open(database).map_err(session_backend_error)
+    Dispatch::open_read_only(database).map_err(session_backend_error)
 }
 
 /// The store of project revisions kept beside `database`.

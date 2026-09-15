@@ -72,15 +72,17 @@ impl JournalRead for Dispatch {
 /// The ipc method that answers journal reads for attached frontends.
 pub const JOURNAL_READ_METHOD: &str = "ansi.journal.read";
 
-/// Reads the journal through a server's `ansi.journal.read` method.
+/// Reads the journal by asking the runtime, through its `ansi.journal.read`
+/// method, whether that runtime lives in another process, on another
+/// machine, or inside this process behind a local server.
 ///
-/// The client may be borrowed, as the backend does while a turn runs, or
+/// The ipc client may be borrowed, as the backend does while a turn runs, or
 /// owned, as a background observer with its own connection does.
-pub struct RemoteJournal<C = IpcClient> {
+pub struct JournalClient<C = IpcClient> {
     client: C,
 }
 
-impl<C> RemoteJournal<C>
+impl<C> JournalClient<C>
 where
     C: Borrow<IpcClient>,
 {
@@ -114,7 +116,7 @@ fn transport(read: &str, error: impl std::fmt::Display) -> DispatchError {
     }
 }
 
-impl<C> JournalRead for RemoteJournal<C>
+impl<C> JournalRead for JournalClient<C>
 where
     C: Borrow<IpcClient>,
 {

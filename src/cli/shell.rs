@@ -218,7 +218,7 @@ fn bind_shell(database: &Path, workspace: &Path, selected: &str) -> Result<u8, C
     let session = if selected.is_empty() {
         format!("session-{}", uuid::Uuid::new_v4().simple())
     } else {
-        let dispatch = Dispatch::open(database).map_err(session_backend_error)?;
+        let dispatch = Dispatch::open_read_only(database).map_err(session_backend_error)?;
         let bindings = Projection::new(&dispatch)
             .shell_bindings()
             .map_err(session_backend_error)?;
@@ -426,7 +426,7 @@ pub(super) fn shell_turn_lock(
         return Ok(None);
     };
     let database = shared.database()?;
-    let dispatch = Dispatch::open(&database).map_err(session_backend_error)?;
+    let dispatch = Dispatch::open_read_only(&database).map_err(session_backend_error)?;
     if !Projection::new(&dispatch)
         .shell_bindings()
         .map_err(session_backend_error)?
