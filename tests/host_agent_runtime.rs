@@ -26,10 +26,12 @@ use ansi_manifest::{
 };
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{TcpListener, TcpStream, UnixStream};
-use tokio::task::JoinHandle;
+
+mod support;
+use support::{answer_stream, object, scripted_model, tool_call_stream};
 
 struct SocketClient {
     reader: BufReader<OwnedReadHalf>,
@@ -170,134 +172,6 @@ fn notification_event(cursor: u64) -> Event {
     }
 }
 
-async fn scripted_chat_server(responses: Vec<String>) -> (String, JoinHandle<Vec<Value>>) {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("the model fixture must bind");
-    let address = listener
-        .local_addr()
-        .expect("the model fixture must have an address");
-    let task = tokio::spawn(async move {
-        let mut requests = Vec::new();
-        for response in responses {
-            let accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept())
-                .await
-                .expect("the model fixture must receive a request")
-                .expect("the model fixture must accept a request");
-            let (mut socket, _peer) = accepted;
-            requests.push(read_request(&mut socket).await);
-            let headers = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                response.len(),
-            );
-            socket
-                .write_all(headers.as_bytes())
-                .await
-                .expect("the model fixture must write headers");
-            socket
-                .write_all(response.as_bytes())
-                .await
-                .expect("the model fixture must write its response");
-        }
-        requests
-    });
-    (format!("http://{address}/v1/chat/completions"), task)
-}
-
-async fn read_request(socket: &mut TcpStream) -> Value {
-    let mut request = Vec::new();
-    let mut buffer = [0_u8; 1024];
-    loop {
-        let count = socket
-            .read(&mut buffer)
-            .await
-            .expect("the model fixture must read a request");
-        assert!(count > 0, "the request ended before its body arrived");
-        request.extend_from_slice(&buffer[..count]);
-        let Some(headers_end) = find_bytes(&request, b"\r\n\r\n") else {
-            continue;
-        };
-        let headers = String::from_utf8_lossy(&request[..headers_end]);
-        let mut content_length = None;
-        for line in headers.lines() {
-            let line = line.to_ascii_lowercase();
-            let Some(value) = line.strip_prefix("content-length:") else {
-                continue;
-            };
-            content_length = Some(
-                value
-                    .trim()
-                    .parse::<usize>()
-                    .expect("content length must be numeric"),
-            );
-        }
-        let content_length = content_length.expect("the request must have a content length");
-        let body_start = headers_end + 4;
-        if request.len() < body_start + content_length {
-            continue;
-        }
-        return serde_json::from_slice(&request[body_start..body_start + content_length])
-            .expect("the model request body must be JSON");
-    }
-}
-
-fn find_bytes(bytes: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > bytes.len() {
-        return None;
-    }
-    bytes
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
-fn tool_call_stream(call_id: &str, name: &str, arguments: Value) -> String {
-    let arguments = serde_json::to_string(&arguments).expect("tool arguments must serialize");
-    let chunk = json!({
-        "id": "chat-tool",
-        "choices": [{
-            "index": 0,
-            "delta": {
-                "role": "assistant",
-                "tool_calls": [{
-                    "index": 0,
-                    "id": call_id,
-                    "type": "function",
-                    "function": {"name": name, "arguments": arguments},
-                }],
-            },
-            "finish_reason": "tool_calls",
-        }],
-    });
-    format!("data: {chunk}\n\ndata: [DONE]\n\n")
-}
-
-fn answer_stream(parts: &[&str]) -> String {
-    let mut stream = String::new();
-    for (index, part) in parts.iter().enumerate() {
-        let finish_reason = if index + 1 == parts.len() {
-            Value::String("stop".to_owned())
-        } else {
-            Value::Null
-        };
-        let role = if index == 0 {
-            Value::String("assistant".to_owned())
-        } else {
-            Value::Null
-        };
-        let chunk = json!({
-            "id": "chat-answer",
-            "choices": [{
-                "index": 0,
-                "delta": {"role": role, "content": part},
-                "finish_reason": finish_reason,
-            }],
-        });
-        stream.push_str(&format!("data: {chunk}\n\n"));
-    }
-    stream.push_str("data: [DONE]\n\n");
-    stream
-}
-
 fn model_gateway(url: String) -> HttpModelGateway {
     let timeouts = ModelTransportTimeouts::new(
         Duration::from_secs(2),
@@ -373,7 +247,7 @@ async fn runner_streams_http_reads_native_file_and_finishes() {
         tool_call_stream("call-read", "bash", json!({"command": "cat input.txt"})),
         answer_stream(&["The file says ", "ready."]),
     ];
-    let (url, server) = scripted_chat_server(responses).await;
+    let (url, server) = scripted_model(responses, Duration::ZERO);
     let capabilities = resolved_native("ansi.bash");
     let invocation = invocation("ansi.bash", temp.path());
     let mut gateway = model_gateway(url);
@@ -412,7 +286,7 @@ async fn runner_streams_http_reads_native_file_and_finishes() {
     .run(&invocation)
     .await
     .expect("the agent run must succeed");
-    let requests = server.await.expect("the model fixture must finish");
+    let requests = server.join().expect("the model fixture must finish");
 
     assert_eq!(result.final_answer, "The file says ready.");
     assert_eq!(result.stop_reason, Some(RunStopReason::Finished));
@@ -498,7 +372,7 @@ async fn runner_records_effect_barriers_around_native_write() {
         ),
         answer_stream(&["Written."]),
     ];
-    let (url, server) = scripted_chat_server(responses).await;
+    let (url, server) = scripted_model(responses, Duration::ZERO);
     let capabilities = resolved_native("ansi.bash");
     let mut invocation = invocation("ansi.bash", temp.path());
     invocation.effect_scope = Some("attempt-e2e".to_owned());
@@ -532,7 +406,7 @@ async fn runner_records_effect_barriers_around_native_write() {
     .run(&invocation)
     .await
     .expect("the agent run must succeed");
-    let requests = server.await.expect("the model fixture must finish");
+    let requests = server.join().expect("the model fixture must finish");
 
     assert_eq!(requests.len(), 2);
     assert_eq!(
@@ -1253,11 +1127,4 @@ async fn malformed_control_clients_cannot_stop_or_poison_the_control_socket() {
         .shutdown()
         .await
         .expect("the control socket must stop cleanly");
-}
-
-fn object(value: Value) -> Map<String, Value> {
-    let Value::Object(value) = value else {
-        panic!("the test value must be an object")
-    };
-    value
 }

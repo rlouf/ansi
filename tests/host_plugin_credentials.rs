@@ -3,12 +3,14 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use ansi::host::plugins::{CredentialStore, ProviderKey, Registration, StoredCredential};
 use ansi_plugin::{ErrorCode, OAuthProvider, PluginError, PluginManifest, parse_manifest};
 use rmcp::transport::auth::CredentialStore as RmcpStore;
 use serde_json::json;
+
+mod support;
+use support::now;
 
 const LINEAR: &str = r#"
 name: linear
@@ -157,13 +159,6 @@ fn bearer(store: &CredentialStore, manifest: &PluginManifest) -> Result<String, 
             .await
             .map_err(|error| PluginError::new(ErrorCode::AuthenticationRequired, error.to_string()))
     })
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
 }
 
 fn record(account: &str, server: &str, issuer: &str, received_at: u64) -> StoredCredential {

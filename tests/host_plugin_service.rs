@@ -6,7 +6,7 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use ansi::host::plugins::{
     CredentialStore, InvokeRequest, LazyPluginService, LeaseRequest, PluginJournal, PluginService,
@@ -16,6 +16,9 @@ use ansi_agent::{AbortReason, AbortSignal, CommandRunner, ShellContext, SystemCo
 use ansi_journal::DraftEvent;
 use ansi_plugin::{ErrorCode, Grants, OAuthProvider, Permission, Source};
 use serde_json::{Value, json};
+
+mod support;
+use support::now;
 
 struct Active;
 
@@ -200,13 +203,6 @@ commands:
     output: {{fields: [id]}}
 "#
     )
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
 }
 
 struct Fixture {

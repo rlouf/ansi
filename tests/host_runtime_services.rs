@@ -35,6 +35,9 @@ use ansi_manifest::{
 use serde_json::{Map, Value, json};
 use tempfile::tempdir;
 
+mod support;
+use support::object;
+
 #[test]
 fn job_snapshot_preserves_dirty_inputs_and_the_parent_index() {
     use ansi::host::project_revision::JobWorkspace;
@@ -169,13 +172,6 @@ fn draft() -> DraftEvent {
         run_id: Some("run-1".to_owned()),
         turn_id: Some("turn-1".to_owned()),
     }
-}
-
-fn object(value: Value) -> Map<String, Value> {
-    let Value::Object(value) = value else {
-        panic!("the test value must be an object")
-    };
-    value
 }
 
 fn implementation(byte: u8) -> ImplementationFingerprint {

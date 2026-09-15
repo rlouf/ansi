@@ -6,8 +6,7 @@
 //! tool calls render, and sessions can be listed, switched, and forked.
 
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::Write;
 use std::path::Path;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -23,101 +22,8 @@ use ansi::interpreter::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-/// Serves scripted SSE responses, each held back for `delay`, and returns
-/// every request body it saw.
-fn scripted_model(responses: Vec<String>, delay: Duration) -> (String, JoinHandle<Vec<Value>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("model listener");
-    let address = listener.local_addr().expect("model address");
-    let server = thread::spawn(move || {
-        let mut requests = Vec::new();
-        for response in responses {
-            let (mut socket, _peer) = listener.accept().expect("model connection");
-            requests.push(read_request(&mut socket));
-            thread::sleep(delay);
-            let headers = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                response.len()
-            );
-            socket.write_all(headers.as_bytes()).expect("headers");
-            socket.write_all(response.as_bytes()).expect("body");
-        }
-        requests
-    });
-    (format!("http://{address}/v1/chat/completions"), server)
-}
-
-fn read_request(socket: &mut TcpStream) -> Value {
-    let mut request = Vec::new();
-    let mut buffer = [0_u8; 4096];
-    loop {
-        let count = socket.read(&mut buffer).expect("request bytes");
-        assert!(count > 0, "the request ended early");
-        request.extend_from_slice(&buffer[..count]);
-        let Some(headers_end) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
-            continue;
-        };
-        let headers = String::from_utf8_lossy(&request[..headers_end]).to_ascii_lowercase();
-        let content_length = headers
-            .lines()
-            .find_map(|line| line.strip_prefix("content-length:"))
-            .map(|value| value.trim().parse::<usize>().expect("numeric length"))
-            .expect("content length");
-        let body_start = headers_end + 4;
-        if request.len() < body_start + content_length {
-            continue;
-        }
-        return serde_json::from_slice(&request[body_start..body_start + content_length])
-            .expect("JSON body");
-    }
-}
-
-fn answer_stream(parts: &[&str]) -> String {
-    let mut stream = String::new();
-    for (index, part) in parts.iter().enumerate() {
-        let finish_reason = if index + 1 == parts.len() {
-            json!("stop")
-        } else {
-            Value::Null
-        };
-        let role = if index == 0 {
-            json!("assistant")
-        } else {
-            Value::Null
-        };
-        let chunk = json!({
-            "id": "chat-answer",
-            "choices": [{
-                "index": 0,
-                "delta": {"role": role, "content": part},
-                "finish_reason": finish_reason,
-            }],
-        });
-        stream.push_str(&format!("data: {chunk}\n\n"));
-    }
-    stream.push_str("data: [DONE]\n\n");
-    stream
-}
-
-fn tool_call_stream(call_id: &str, name: &str, arguments: Value) -> String {
-    let arguments = serde_json::to_string(&arguments).expect("arguments");
-    let chunk = json!({
-        "id": "chat-tool",
-        "choices": [{
-            "index": 0,
-            "delta": {
-                "role": "assistant",
-                "tool_calls": [{
-                    "index": 0,
-                    "id": call_id,
-                    "type": "function",
-                    "function": {"name": name, "arguments": arguments},
-                }],
-            },
-            "finish_reason": "tool_calls",
-        }],
-    });
-    format!("data: {chunk}\n\ndata: [DONE]\n\n")
-}
+mod support;
+use support::{answer_stream, scripted_model, tool_call_stream};
 
 struct Fixture {
     root: TempDir,
