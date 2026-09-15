@@ -1,0 +1,476 @@
+use super::*;
+use std::{
+    ffi::OsStr,
+    fs,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+};
+
+struct TestDirectory {
+    root: PathBuf,
+    mount: PathBuf,
+}
+
+impl TestDirectory {
+    fn create() -> Self {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let process = std::process::id();
+        for suffix in 0..u16::MAX {
+            let root = parent.join(format!("ansi-shell-shell-test-{process}-{suffix}"));
+            match fs::create_dir(&root) {
+                Ok(()) => {
+                    let mount = root.join("mount");
+                    fs::create_dir(&mount).unwrap();
+                    return Self { root, mount };
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("could not create test directory: {error}"),
+            }
+        }
+        panic!("could not allocate a test directory");
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let Self { root, mount: _ } = self;
+        let _result = fs::remove_dir_all(root);
+    }
+}
+
+async fn persistent_shell(directory: &TestDirectory) -> PersistentShell {
+    let TestDirectory { root, mount } = directory;
+    let mut command = Command::new(BASH_EXECUTABLE);
+    command
+        .arg("--noprofile")
+        .arg("--norc")
+        .current_dir(mount)
+        .env("HISTFILE", "/dev/null")
+        .env("TMPDIR", root);
+    PersistentShell::spawn(command).await.unwrap()
+}
+
+#[test]
+fn bubblewrap_constructs_a_private_filesystem_view() {
+    let workspace = Path::new("/run/agent-workspaces/alpha");
+    let actor = Path::new("/run/agent-9p-mount/p-42");
+    let command = sandboxed_shell_command(workspace, actor).unwrap();
+    let command = command.as_std();
+    let mut arguments = Vec::new();
+    for argument in command.get_args() {
+        arguments.push(argument);
+    }
+
+    assert_eq!(command.get_program(), OsStr::new("/usr/bin/bwrap"));
+    assert_eq!(command.get_current_dir(), Some(Path::new("/")));
+    assert_eq!(
+        arguments,
+        [
+            "--unshare-user",
+            "--disable-userns",
+            "--assert-userns-disabled",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-net",
+            "--unshare-uts",
+            "--unshare-cgroup-try",
+            "--hostname",
+            "agent",
+            "--cap-drop",
+            "ALL",
+            "--die-with-parent",
+            "--ro-bind",
+            "/",
+            "/",
+            "--perms",
+            "0755",
+            "--size",
+            "16777216",
+            "--tmpfs",
+            "/run",
+            "--perms",
+            "1777",
+            "--size",
+            "268435456",
+            "--tmpfs",
+            "/tmp",
+            "--perms",
+            "0755",
+            "--size",
+            "67108864",
+            "--tmpfs",
+            "/home",
+            "--perms",
+            "0700",
+            "--dir",
+            "/home/agent",
+            "--bind",
+            "/run/agent-workspaces/alpha",
+            "/workspace",
+            "--bind",
+            "/run/agent-9p-mount/p-42",
+            "/agent",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--clearenv",
+            "--setenv",
+            "HOME",
+            "/home/agent",
+            "--setenv",
+            "HISTFILE",
+            "/dev/null",
+            "--setenv",
+            "PATH",
+            "/usr/local/bin:/usr/bin:/bin",
+            "--setenv",
+            "SHELL",
+            "/bin/bash",
+            "--setenv",
+            "TMPDIR",
+            "/tmp",
+            "--setenv",
+            "USER",
+            "agent",
+            "--setenv",
+            "LOGNAME",
+            "agent",
+            "--chdir",
+            "/",
+            "--",
+            "/bin/bash",
+            "--noprofile",
+            "--norc",
+        ]
+    );
+    for (_name, value) in command.get_envs() {
+        assert_eq!(value, None);
+    }
+    assert!(sandboxed_shell_command(Path::new("/tmp/alpha"), actor).is_err());
+    assert!(sandboxed_shell_command(workspace, Path::new("/tmp/p-42")).is_err());
+    assert!(
+        sandboxed_shell_command(workspace, Path::new("/run/agent-9p-mount/p-42/nested")).is_err()
+    );
+}
+
+#[test]
+fn bash_quoting_preserves_quotes_and_newlines() {
+    let quoted = quote_for_bash("printf '%s\\n' \"a'b\"\nprintf done").unwrap();
+
+    assert_eq!(quoted, "'printf '\\''%s\\n'\\'' \"a'\\''b\"\nprintf done'");
+    assert_eq!(
+        quote_for_bash("contains\0nul").unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn marker_parsing_handles_incomplete_and_complete_markers() {
+    let prefix = b"\x1etoken:7:";
+
+    assert_eq!(parse_marker(b"output\x1etoken:7:", prefix).unwrap(), None);
+    assert_eq!(
+        parse_marker(b"output\x1etoken:7:23\x1f\nnext", prefix).unwrap(),
+        Some((6, 19, 23))
+    );
+}
+
+#[tokio::test]
+async fn persistent_shell_preserves_directory_environment_and_combined_output() {
+    let directory = TestDirectory::create();
+    let TestDirectory { root, mount } = &directory;
+    let workspace = root.join("workspace-target");
+    fs::create_dir(&workspace).unwrap();
+    symlink(&workspace, mount.join("workspace")).unwrap();
+    let mut shell = persistent_shell(&directory).await;
+
+    let first = shell
+        .execute(
+            "cd workspace && export AGENT_VALUE=preserved",
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    let second = shell
+        .execute(
+            "printf 'out:%s\\n' \"$AGENT_VALUE\"; printf 'err\\n' >&2; pwd -P; false",
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    let ShellOutput {
+        exit_code: first_exit_code,
+        output: first_output,
+    } = first;
+    let ShellOutput { exit_code, output } = second;
+
+    assert_eq!(first_exit_code, 0);
+    assert!(first_output.is_empty());
+    assert_eq!(exit_code, 1);
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        format!("out:preserved\nerr\n{}\n", workspace.display())
+    );
+    shell.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn detach_does_not_feed_control_commands_to_a_program_reading_stdin() {
+    let directory = TestDirectory::create();
+    let mut shell = persistent_shell(&directory).await;
+    shell.terminal("attach", &[], 24, 80).await.unwrap();
+    shell
+        .terminal(
+            "poll",
+            b"read -r ANSWER; printf 'READ:%s\\n' \"$ANSWER\"\n",
+            24,
+            80,
+        )
+        .await
+        .unwrap();
+    for _attempt in 0..5 {
+        let result = shell.terminal("detach", &[], 24, 80).await.unwrap();
+        assert_eq!(result.exit_code, 75);
+    }
+    shell
+        .terminal("poll", b"human-answer\n", 24, 80)
+        .await
+        .unwrap();
+    for _attempt in 0..100 {
+        if shell
+            .terminal("detach", &[], 24, 80)
+            .await
+            .unwrap()
+            .exit_code
+            == 0
+        {
+            break;
+        }
+    }
+    let result = shell
+        .execute("printf '%s' \"$ANSWER\"", Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(result.output, b"human-answer");
+    shell.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn detach_waits_for_a_foreground_command_without_cancelling_it() {
+    let directory = TestDirectory::create();
+    let mut shell = persistent_shell(&directory).await;
+    shell.terminal("attach", &[], 24, 80).await.unwrap();
+    shell
+        .terminal("poll", b"sleep 0.4; printf FINISHED\n", 24, 80)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    loop {
+        let response = shell.terminal("detach", &[], 24, 80).await.unwrap();
+        if response.exit_code == 0 {
+            break;
+        }
+    }
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    let result = shell
+        .execute("printf preserved", Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(result.output, b"preserved");
+    shell.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn terminal_attachment_preserves_shell_state_and_returns_control() {
+    let directory = TestDirectory::create();
+    let mut shell = persistent_shell(&directory).await;
+    shell
+        .execute(
+            "LOCAL=before; hello() { printf function; }",
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    shell.terminal("attach", &[], 30, 100).await.unwrap();
+    let mut transcript = Vec::new();
+    let response = shell
+        .terminal(
+            "poll",
+            b"printf 'state:%s:' \"$LOCAL\"; hello; LOCAL=after; cd /tmp; printf '\\nREADY\\n'\n",
+            30,
+            100,
+        )
+        .await
+        .unwrap();
+    transcript.extend(serde_json::from_slice::<Vec<u8>>(&response.output).unwrap());
+    for _attempt in 0..100 {
+        let response = shell.terminal("poll", &[], 30, 100).await.unwrap();
+        transcript.extend(serde_json::from_slice::<Vec<u8>>(&response.output).unwrap());
+        if String::from_utf8_lossy(&transcript).contains("state:before:function") {
+            break;
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&transcript).contains("state:before:function"),
+        "{}",
+        String::from_utf8_lossy(&transcript)
+    );
+    for attempt in 0..100 {
+        if shell
+            .terminal("detach", &[], 30, 100)
+            .await
+            .unwrap()
+            .exit_code
+            == 0
+        {
+            break;
+        }
+        assert!(attempt < 99);
+    }
+    let result = shell
+        .execute("printf '%s:' \"$LOCAL\"; pwd", Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8(result.output).unwrap(), "after:/tmp\n");
+    shell.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn persistent_shell_timeout_terminates_the_session() {
+    let directory = TestDirectory::create();
+    let mut shell = persistent_shell(&directory).await;
+
+    let error = shell
+        .execute("cat", Duration::from_millis(50))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(shell.is_terminated());
+    shell.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn persistent_shell_output_limit_terminates_the_session() {
+    let directory = TestDirectory::create();
+    let mut shell = persistent_shell(&directory).await;
+
+    let error = shell
+        .execute_with_limit("printf 123456789", Duration::from_secs(1), 8)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+    assert!(shell.is_terminated());
+    shell.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn errexit_retains_the_diagnostic_and_completed_file_write() {
+    let directory = TestDirectory::create();
+    let mut shell = persistent_shell(&directory).await;
+    let error = shell.execute("set -e; printf saved > proof; printf 'saved before failure\\n'; ansi_missing_test_command", Duration::from_secs(2)).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    let message = error.to_string();
+    assert!(message.contains("saved before failure"), "{message}");
+    assert!(
+        message.contains("ansi_missing_test_command: command not found"),
+        "{message}"
+    );
+    assert_eq!(fs::read(directory.mount.join("proof")).unwrap(), b"saved");
+    assert!(shell.is_terminated());
+    shell.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn persistent_shell_reports_exit_as_terminal_failure() {
+    let directory = TestDirectory::create();
+    let mut shell = persistent_shell(&directory).await;
+
+    let error = shell
+        .execute("exit 7", Duration::from_secs(1))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert!(shell.is_terminated());
+    shell.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn persistent_shell_shutdown_kills_background_processes() {
+    let directory = TestDirectory::create();
+    let mut shell = persistent_shell(&directory).await;
+
+    let result = shell
+        .execute("sleep 30 & printf '%s' \"$!\"", Duration::from_secs(1))
+        .await
+        .unwrap();
+    let ShellOutput {
+        exit_code: _,
+        output,
+    } = result;
+    let process = String::from_utf8(output)
+        .unwrap()
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+
+    shell.shutdown().await.unwrap();
+    let status = std::process::Command::new("/bin/kill")
+        .arg("-0")
+        .arg(process.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success());
+}
+
+#[tokio::test]
+async fn persistent_shell_shutdown_finishes_a_cancelled_execution() {
+    let directory = TestDirectory::create();
+    let TestDirectory { root, mount: _ } = &directory;
+    let process_file = root.join("cancelled-process");
+    let mut shell = persistent_shell(&directory).await;
+    let command = format!(
+        "sleep 30 & printf '%s' \"$!\" > {}; wait",
+        process_file.display()
+    );
+
+    let process = {
+        let execution = shell.execute(&command, Duration::from_secs(30));
+        tokio::pin!(execution);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                tokio::select! {
+                    result = &mut execution => panic!("command ended early: {result:?}"),
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {
+                        match fs::read_to_string(&process_file) {
+                            Ok(process) => match process.parse::<u32>() {
+                                Ok(process) => break process,
+                                Err(_error) => {}
+                            },
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Err(error) => panic!("could not read background process: {error}"),
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("background process did not start")
+    };
+    shell.shutdown().await.unwrap();
+    let status = std::process::Command::new("/bin/kill")
+        .arg("-0")
+        .arg(process.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success());
+}
