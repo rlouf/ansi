@@ -414,6 +414,12 @@ fn load_entries_matching(
         values.push(Box::new(i64::try_from(after_cursor).unwrap_or(i64::MAX)));
         clauses.push(format!("cursor > ?{}", values.len()));
     }
+    if let Some(before_cursor) = filter.before_cursor {
+        if let Ok(cursor) = i64::try_from(before_cursor) {
+            values.push(Box::new(cursor));
+            clauses.push(format!("cursor < ?{}", values.len()));
+        }
+    }
     let selection = if clauses.is_empty() {
         String::new()
     } else {
@@ -480,6 +486,14 @@ fn event_matches(event: &Event, filter: &EventFilter) -> bool {
             return false;
         };
         if cursor <= after_cursor {
+            return false;
+        }
+    }
+    if let Some(before_cursor) = filter.before_cursor {
+        let Some(cursor) = event.cursor else {
+            return false;
+        };
+        if cursor >= before_cursor {
             return false;
         }
     }

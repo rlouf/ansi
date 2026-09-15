@@ -339,6 +339,7 @@ fn event_matches(event: &Event, filter: &EventFilter) -> bool {
         turn_id: expected_turn_id,
         caused_by: expected_caused_by,
         after_cursor,
+        before_cursor,
         limit: _limit,
         newest_first: _newest_first,
     } = filter;
@@ -381,6 +382,14 @@ fn event_matches(event: &Event, filter: &EventFilter) -> bool {
             return false;
         };
         if cursor <= after_cursor {
+            return false;
+        }
+    }
+    if let Some(before_cursor) = before_cursor {
+        let Some(cursor) = cursor else {
+            return false;
+        };
+        if cursor >= before_cursor {
             return false;
         }
     }

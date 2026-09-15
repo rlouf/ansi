@@ -212,6 +212,8 @@ pub struct EventFilter {
     pub caused_by: Option<String>,
     /// Keeps events whose cursor is strictly greater than this value.
     pub after_cursor: Option<u64>,
+    /// Keeps events whose cursor is strictly less than this value.
+    pub before_cursor: Option<u64>,
     /// Bounds the result after ordering.
     pub limit: Option<usize>,
     /// Reverses the default cursor-ascending order.

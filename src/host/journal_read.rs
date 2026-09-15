@@ -11,6 +11,7 @@ use ansi_dispatch::{Attempt, Dispatch, DispatchError, QueueItem, QueueItemId, Se
 use ansi_journal::{Event, EventFilter};
 use ansi_substrate::Object;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::remote::IpcClient;
@@ -121,9 +122,28 @@ where
     C: Borrow<IpcClient>,
 {
     fn list_events(&self, filter: &EventFilter) -> Result<Vec<Event>, DispatchError> {
-        let filter =
-            serde_json::to_value(filter).map_err(|error| transport("list_events", error))?;
-        self.read("list_events", object(json!({"filter": filter})))
+        let mut filter = filter.clone();
+        let limit = filter.limit.unwrap_or(usize::MAX);
+        let mut events = Vec::new();
+        while events.len() < limit {
+            filter.limit = Some((limit - events.len()).min(128));
+            let page: EventPage =
+                self.read("list_events_page", object(json!({"filter": filter})))?;
+            let Some(last) = page.events.last() else {
+                break;
+            };
+            let cursor = last
+                .cursor
+                .ok_or_else(|| transport("list_events", "an event has no cursor"))?;
+            if filter.newest_first {
+                filter.before_cursor = Some(cursor);
+            } else {
+                filter.after_cursor = Some(cursor);
+                filter.before_cursor = page.before_cursor;
+            }
+            events.extend(page.events);
+        }
+        Ok(events)
     }
 
     fn get_event(&self, event_id: &str) -> Result<Option<Event>, DispatchError> {
@@ -184,6 +204,12 @@ pub fn answer_journal_read(
             })
     }
     match read {
+        "list_events_page" => {
+            let filter: EventFilter =
+                serde_json::from_value(params.get("filter").cloned().unwrap_or(json!({})))
+                    .map_err(|error| transport(read, error))?;
+            encode(event_page(dispatch, filter)?)
+        }
         "list_events" => {
             let filter: EventFilter =
                 serde_json::from_value(params.get("filter").cloned().unwrap_or(json!({})))
@@ -225,4 +251,52 @@ fn object(value: Value) -> Map<String, Value> {
         Value::Object(map) => map,
         _ => Map::new(),
     }
+}
+
+#[derive(Deserialize, Serialize)]
+struct EventPage {
+    events: Vec<Event>,
+    before_cursor: Option<u64>,
+}
+
+fn event_page(dispatch: &Dispatch, mut filter: EventFilter) -> Result<EventPage, DispatchError> {
+    const PAGE_BYTES: usize = 7 * 1024 * 1024;
+    if filter.before_cursor.is_none() {
+        let latest = dispatch.list_events(&EventFilter {
+            limit: Some(1),
+            newest_first: true,
+            ..filter.clone()
+        })?;
+        let Some(event) = latest.first() else {
+            return Ok(EventPage {
+                events: Vec::new(),
+                before_cursor: None,
+            });
+        };
+        filter.before_cursor = event.cursor.and_then(|cursor| cursor.checked_add(1));
+    }
+    filter.limit = Some(filter.limit.unwrap_or(128).min(128));
+    let mut bytes = 0;
+    let mut events = Vec::new();
+    for event in dispatch.list_events(&filter)? {
+        let size = serde_json::to_vec(&event)
+            .map_err(|error| transport("list_events", error))?
+            .len()
+            + 1;
+        if bytes + size > PAGE_BYTES {
+            if events.is_empty() {
+                return Err(transport(
+                    "list_events",
+                    format!("event {} exceeds the journal response size limit", event.id),
+                ));
+            }
+            break;
+        }
+        bytes += size;
+        events.push(event);
+    }
+    Ok(EventPage {
+        events,
+        before_cursor: filter.before_cursor,
+    })
 }

@@ -379,14 +379,18 @@ impl Backend {
         }
         source.runs.insert(turn.run_id.clone());
         let mut events = Vec::new();
-        if let Some(after) = source.replay_after {
+        if let Some(mut after) = source.replay_after {
             let journal = JournalClient::new(&self.client);
             if source.session.is_none() {
-                source.session = journal
-                    .queue_item(&turn.queue_item_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|item| item.session_id().map(|id| id.as_str().to_owned()));
+                let Ok(Some(item)) = journal.queue_item(&turn.queue_item_id) else {
+                    return Vec::new();
+                };
+                let Some(session) = item.session_id() else {
+                    return Vec::new();
+                };
+                source.session = Some(session.as_str().to_owned());
+                after = after.max(item.input_cursor());
+                source.replay_after = Some(after);
             }
             match super::observation::read_events(&journal, source.session.as_deref(), after) {
                 Ok(batch) if !batch.events.is_empty() => {
@@ -479,7 +483,7 @@ impl ProgressSource {
     }
 
     /// Follows a turn that may already have progressed: replays its durable
-    /// events from the start of the journal, then continues live.
+    /// events from the turn’s input cursor, then continues live.
     #[must_use]
     pub fn replay() -> Self {
         Self {

@@ -2023,3 +2023,90 @@ fn an_attached_frontend_reads_the_session_through_the_socket_alone() {
     drop(server);
     fixture.requests();
 }
+
+#[test]
+fn attached_journal_pages_large_histories_in_both_cursor_orders() {
+    use ansi::host::{Backend, IpcClient, JournalClient, JournalRead};
+    use ansi_journal::{DraftEvent, Event, EventFilter};
+
+    let fixture = Fixture::new(Vec::new());
+    let server = ServedRuntime::start(&fixture.workspace(), &fixture.root.path().join("state"));
+    let backend = Backend::attach(&server.socket).unwrap();
+    for index in 0..180 {
+        let payload = if index < 180 {
+            json!({"text": "x".repeat(60 * 1024), "index": index})
+        } else {
+            json!({"text": "small"})
+        };
+        backend
+            .append(Event::from_draft(
+                &format!("large-history-{index}"),
+                index,
+                DraftEvent {
+                    event_type: "test.large-history".to_owned(),
+                    source: "test".to_owned(),
+                    payload: payload.as_object().unwrap().clone(),
+                    idempotency_key: None,
+                    caused_by: None,
+                    session_id: None,
+                    run_id: None,
+                    turn_id: None,
+                },
+            ))
+            .unwrap();
+    }
+    let client = IpcClient::connect(&server.socket).unwrap();
+    let journal = JournalClient::new(&client);
+    let filter = EventFilter {
+        event_type: Some("test.large-history".to_owned()),
+        ..EventFilter::default()
+    };
+    let events = journal.list_events(&filter).unwrap();
+    assert_eq!(events.len(), 180);
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event.payload["index"], index);
+    }
+    let mut reversed = events.clone();
+    reversed.reverse();
+    assert_eq!(
+        journal
+            .list_events(&EventFilter {
+                newest_first: true,
+                ..filter.clone()
+            })
+            .unwrap(),
+        reversed
+    );
+    assert_eq!(
+        journal
+            .list_events(&EventFilter {
+                after_cursor: events[4].cursor,
+                before_cursor: events[145].cursor,
+                limit: Some(132),
+                ..filter.clone()
+            })
+            .unwrap(),
+        events[5..137]
+    );
+    assert_eq!(
+        journal
+            .list_events(&EventFilter {
+                after_cursor: events[4].cursor,
+                before_cursor: events[145].cursor,
+                limit: Some(132),
+                newest_first: true,
+                ..filter.clone()
+            })
+            .unwrap(),
+        reversed[35..167]
+    );
+    assert!(
+        journal
+            .list_events(&EventFilter {
+                limit: Some(0),
+                ..filter
+            })
+            .unwrap()
+            .is_empty()
+    );
+}

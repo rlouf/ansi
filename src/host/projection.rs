@@ -95,17 +95,16 @@ impl<'a> Projection<'a> {
                 break;
             }
         }
-        for event in self.dispatch.list_events(&EventFilter::default())? {
-            if !event
-                .session_id
-                .as_ref()
-                .is_some_and(|id| sessions.contains(id))
-            {
-                continue;
-            }
-            if event.event_type != SHELL_COMMAND_EVENT {
-                continue;
-            }
+        let mut events = Vec::new();
+        for session in sessions {
+            events.extend(self.dispatch.list_events(&EventFilter {
+                session_id: Some(session),
+                event_type: Some(SHELL_COMMAND_EVENT.to_owned()),
+                after_cursor: Some(after),
+                ..EventFilter::default()
+            })?);
+        }
+        for event in events {
             let invalid = |field| DispatchError::CorruptJournal {
                 cursor: event.cursor,
                 field,
