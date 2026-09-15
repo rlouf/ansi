@@ -47,7 +47,8 @@ pub(super) enum JobCommand {
 /// foreground turn: the process is backgrounded, runs under an executor
 /// lease, or sits inside a session it did not bind itself.
 pub(super) fn delegates(args: &CliSessionArgs) -> bool {
-    args.prompt.is_some()
+    !args.vm
+        && args.prompt.is_some()
         && (background_process()
             || env::var_os(LEASE_VARIABLE).is_some()
             || (args.shell_session.is_none()

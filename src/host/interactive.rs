@@ -46,7 +46,10 @@ const PROGRESS_POLL: Duration = Duration::from_millis(50);
 const SHELL_OBSERVATION_LIMIT: usize = 32_768;
 static SESSION_NONCE: AtomicU64 = AtomicU64::new(0);
 
-/// Describes command execution provided by an external client.
+/// Retains external-execution metadata from older session records.
+///
+/// The runtime no longer delegates execution to the client. These fields remain
+/// readable so existing sessions can resume with the runtime's current backend.
 ///
 /// # Examples
 ///
@@ -60,7 +63,7 @@ static SESSION_NONCE: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalExecution {
-    /// Explains the client's execution environment to the model.
+    /// Stores the former client's execution instructions for historical inspection.
     pub instructions: String,
 }
 
@@ -133,6 +136,7 @@ impl InvocationContext {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn external_execution(&self) -> Option<&ExternalExecution> {
         match self {
             Self::Shell {

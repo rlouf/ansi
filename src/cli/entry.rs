@@ -52,7 +52,7 @@ pub fn run_coding_cli() -> ExitCode {
     }
     let matches = Cli::command().get_matches_from(&arguments);
     let cli = Cli::from_arg_matches(&matches).expect("clap matches must decode into the CLI");
-    if cli.session.vm && cli.command.is_none() {
+    if cli.session.vm && cli.command.is_none() && env::var_os("ANSI_SHELL_CONTROLLER").is_none() {
         if let Err(error) = protect_root_command_typos(&cli, literal_prompt) {
             return report_result(Err(error));
         }
@@ -65,7 +65,56 @@ pub fn run_coding_cli() -> ExitCode {
             !cli.session.persistence.ephemeral && cli.shared.session_store.is_none(),
         ));
     }
-    let result = protect_root_command_typos(&cli, literal_prompt).and_then(|()| execute(cli));
+    if let Err(error) = protect_root_command_typos(&cli, literal_prompt) {
+        return report_result(Err(error));
+    }
+    let automatic = match &cli.command {
+        None => {
+            cli.session.shell_session.is_none()
+                && !delegates(&cli.session)
+                && !cli.session.persistence.local
+                && !cli.session.persistence.ephemeral
+                && cli.session.persistence.attach.is_none()
+        }
+        Some(Command::Spawn(_args)) => true,
+        Some(
+            Command::Repl(_)
+            | Command::Shell(_)
+            | Command::Init(_)
+            | Command::History(_)
+            | Command::Jobs(_)
+            | Command::Attach(_)
+            | Command::Show(_)
+            | Command::Wait(_)
+            | Command::Cancel(_)
+            | Command::Send(_)
+            | Command::Ask(_)
+            | Command::Answer(_)
+            | Command::Completions(_)
+            | Command::Serve(_)
+            | Command::Status(_)
+            | Command::Stop
+            | Command::Restart
+            | Command::Sessions(_)
+            | Command::Agents(_)
+            | Command::Events(_)
+            | Command::Queue(_)
+            | Command::Plugins(_),
+        ) => false,
+    };
+    if automatic && env::var_os("ANSI_SHELL_CONTROLLER").is_none() {
+        let setup = cli.shared.workspace().and_then(|_workspace| {
+            let database = cli.shared.database()?;
+            if super::session::served_socket(&database)?.is_none() {
+                super::vm::launch(&arguments, false, false)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = setup {
+            return report_result(Err(error));
+        }
+    }
+    let result = execute(cli);
     report_result(result)
 }
 
@@ -255,11 +304,6 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
 
 /// Runs the root command: a prompt, delegated or in the foreground.
 fn run_root(session: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError> {
-    if session.persistence.new_session {
-        return Err(usage_error(
-            "--new requires the ansi function in an integrated interactive zsh",
-        ));
-    }
     if let Some(workspace) = &shared.workspace {
         super::session::require_workspace_directory(workspace)?;
     }

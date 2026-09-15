@@ -2,10 +2,9 @@
 
 use super::{
     ActorState, Arc, BTreeMap, BTreeSet, CancellationToken, Deserialize, Dispatch, DraftEvent,
-    Event, EventFilter, ExecutorLease, ExternalExecutionEvent, ExternalExecutionOutput,
-    ExternalExecutionPhase, InvocationContext, Map, Path, PathBuf, QueueItemId, QueueLane,
-    RuntimeError, Uuid, Value, current_time_ms, format_timestamp, next_event_id, runtime_identity,
-    terminate_shell_session,
+    Event, EventFilter, ExecutorLease, InvocationContext, Map, Path, PathBuf, QueueItemId,
+    QueueLane, RuntimeError, Uuid, Value, current_time_ms, format_timestamp, next_event_id,
+    runtime_identity, terminate_shell_session,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -978,104 +977,13 @@ pub(super) fn job_request(
         | JobAction::QuestionShow
         | JobAction::ClaimInput
         | JobAction::Answer => question_request(action, dispatch, state, &params, lease.as_ref()),
-        JobAction::ExecutionRequests => {
-            if lease.is_some() {
-                return Err(RuntimeError::new(
-                    "external execution requests belong to the client",
-                ));
-            }
-            let session = job_field(&params, "id")?;
-            let mut requests = Vec::new();
-            for (id, request) in &state.external_executions {
-                if request.session == session && request.phase == ExternalExecutionPhase::Pending {
-                    requests.push(serde_json::json!({
-                        "request_id": id,
-                        "record_id": request.record,
-                        "command": request.command,
-                        "cwd": request.cwd.to_string_lossy(),
-                    }));
-                }
-            }
-            Ok(serde_json::json!({"requests": requests}))
-        }
-        JobAction::ExecutionAccepted
+        JobAction::ExecutionRequests
+        | JobAction::ExecutionAccepted
         | JobAction::ExecutionStarted
         | JobAction::ExecutionResult
-        | JobAction::ExecutionCancel => {
-            if lease.is_some() {
-                return Err(RuntimeError::new(
-                    "external execution results belong to the client",
-                ));
-            }
-            let id = job_field(&params, "request")?;
-            let session = job_field(&params, "id")?;
-            let request = state
-                .external_executions
-                .get_mut(id)
-                .ok_or_else(|| RuntimeError::new("the execution request is no longer pending"))?;
-            if request.session != session {
-                return Err(RuntimeError::new(
-                    "the execution request belongs to another session",
-                ));
-            }
-            if action == JobAction::ExecutionCancel {
-                state.external_executions.remove(id);
-                return Ok(serde_json::json!({"ok": true}));
-            }
-            let event = if action == JobAction::ExecutionResult {
-                if let Some(error) = params.get("error").and_then(Value::as_str) {
-                    ExternalExecutionEvent::Failed(error.to_owned())
-                } else {
-                    if request.phase != ExternalExecutionPhase::Running {
-                        return Err(RuntimeError::new(
-                            "execution must start before it completes",
-                        ));
-                    }
-                    let output: ExternalExecutionOutput = serde_json::from_value(
-                        params.get("output").cloned().unwrap_or(Value::Null),
-                    )
-                    .map_err(|error| {
-                        RuntimeError::new(format!("invalid execution result: {error}"))
-                    })?;
-                    let ExternalExecutionOutput {
-                        status,
-                        stdout,
-                        stderr,
-                        timed_out,
-                        duration_ms,
-                    } = output;
-                    ExternalExecutionEvent::Completed(ansi_agent::CommandOutput {
-                        status,
-                        stdout,
-                        stderr,
-                        timed_out,
-                        duration_ms,
-                    })
-                }
-            } else if action == JobAction::ExecutionStarted {
-                if request.phase != ExternalExecutionPhase::Accepted {
-                    return Err(RuntimeError::new(
-                        "execution must be accepted before it starts",
-                    ));
-                }
-                request.phase = ExternalExecutionPhase::Running;
-                ExternalExecutionEvent::Started
-            } else {
-                if request.phase != ExternalExecutionPhase::Pending {
-                    return Err(RuntimeError::new("execution was already accepted"));
-                }
-                request.phase = ExternalExecutionPhase::Accepted;
-                ExternalExecutionEvent::Accepted
-            };
-            request
-                .events
-                .send(event)
-                .map_err(|_error| RuntimeError::new("the execution worker stopped"))?;
-            if action == JobAction::ExecutionResult {
-                state.external_executions.remove(id);
-            }
-            Ok(serde_json::json!({"ok": true}))
-        }
+        | JobAction::ExecutionCancel => Err(RuntimeError::new(
+            "host command staging has been removed; commands execute in the runtime",
+        )),
         JobAction::ExecutorClose => {
             let token = job_field(&params, "lease")?;
             if let Some(lease) = state.executors.remove(token) {

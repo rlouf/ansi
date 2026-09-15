@@ -98,10 +98,7 @@ pub(super) fn spawn(
     session.model = args.model;
     let cancelled = AtomicBool::new(false);
     let (mut launch, turn) = resolve_launch(session, shared, &cancelled)?;
-    launch.runtime = RuntimeChoice::Attach(super::serve::ensure_job_runtime(
-        &launch.workspace,
-        &launch.database,
-    )?);
+    launch.runtime = RuntimeChoice::Automatic;
     let (mut backend, _header) = open_host(launch)?;
     backend
         .submit_text(turn.prompt.ok_or_else(|| usage_error("provide a prompt"))?)
@@ -126,7 +123,7 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
     };
     let input_signal =
         CancellationSignal::register(Arc::clone(&cancelled), Arc::clone(&received), signals)?;
-    let (mut launch, turn) = match resolve_launch(args, shared, &cancelled) {
+    let (launch, turn) = match resolve_launch(args, shared, &cancelled) {
         Ok(launch) => launch,
         Err(_error) if cancelled.load(Ordering::SeqCst) => {
             return Ok(interruption_exit_code(&received));
@@ -148,15 +145,6 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
     let prompt = turn.prompt;
     let persistent = launch.ephemeral.is_none();
     let database = launch.database.clone();
-    if interactive
-        && persistent
-        && let RuntimeChoice::Automatic = launch.runtime
-    {
-        launch.runtime = RuntimeChoice::Attach(super::serve::ensure_job_runtime(
-            &launch.workspace,
-            &database,
-        )?);
-    }
     let (mut backend, header) = open_host(launch)?;
     if caller == Caller::IntegratedShell {
         attach_shell_services(&mut backend, &database, shell_history_notice.as_deref())?;
@@ -218,7 +206,7 @@ pub(super) fn resolve_launch(
         ));
     }
     let CliSessionArgs {
-        vm: _vm,
+        vm,
         prompt,
         max_steps,
         agent,
@@ -236,12 +224,16 @@ pub(super) fn resolve_launch(
     if let Some(workspace) = &shared.workspace {
         require_workspace_directory(workspace)?;
     }
-    let invocation = shell_invocation(
-        shell_session.as_deref(),
-        shell_workspace.as_deref(),
-        prompt.as_deref(),
-        &persistence,
-    )?;
+    let invocation = if vm {
+        None
+    } else {
+        shell_invocation(
+            shell_session.as_deref(),
+            shell_workspace.as_deref(),
+            prompt.as_deref(),
+            &persistence,
+        )?
+    };
     let PromptInput {
         prompt,
         evidence: input,
@@ -456,7 +448,7 @@ pub(super) fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, TurnH
 /// or whatever serves the database, started on demand for a shell turn.
 fn runtime_socket(
     runtime: RuntimeChoice,
-    invocation: Option<&InvocationContext>,
+    _invocation: Option<&InvocationContext>,
     workspace: &Path,
     database: &Path,
 ) -> Result<Option<PathBuf>, CliError> {
@@ -467,12 +459,10 @@ fn runtime_socket(
             Ok(None)
         }
         RuntimeChoice::Automatic => {
-            if invocation.is_some_and(InvocationContext::is_shell)
-                || env::var_os("ANSI_SHELL_CONTROLLER").is_some()
-            {
-                return Ok(Some(super::serve::ensure_job_runtime(workspace, database)?));
+            if let Some(socket) = served_socket(database)? {
+                return Ok(Some(socket));
             }
-            served_socket(database)
+            Ok(Some(super::serve::ensure_job_runtime(workspace, database)?))
         }
     }
 }
