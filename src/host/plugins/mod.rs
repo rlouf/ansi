@@ -20,6 +20,5 @@ pub use protocol::{InvokeReply, InvokeRequest, ReplyData, SOCKET_VARIABLE, TOKEN
 pub use service::{
     CALL_COMPLETED_EVENT, CALL_FAILED_EVENT, CALL_STARTED_EVENT, LazyPluginService, LeaseRequest,
     OwnedLease, PluginJournal, PluginService, ServiceConfig, ServiceError, ShellLease,
-    WEB_COMPLETED_EVENT, WEB_FAILED_EVENT, WEB_STARTED_EVENT,
 };
 pub use store::{InstalledPlugin, PluginStoreError, installed_plugins, plugins_dir, read_plugin};

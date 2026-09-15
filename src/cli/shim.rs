@@ -16,7 +16,7 @@ use crate::host::plugins::{
 /// How long a plugin command may run before the shim gives up on its reply.
 const BROKER_REPLY_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Runs the call helper, filesystem transport, or native web helper.
+/// Runs the call helper, filesystem transport, helper.
 ///
 /// Returns the helper's process exit status.
 pub fn run_shell_helper(program: &str, argv: Vec<String>) -> ExitCode {
@@ -53,7 +53,7 @@ pub fn run_shell_helper(program: &str, argv: Vec<String>) -> ExitCode {
                 }
             };
         }
-    } else if program != "web" {
+    } else {
         eprintln!("{program}: plugin commands were replaced by call /tools/{program}/TOOL JSON");
         return ExitCode::from(2);
     }

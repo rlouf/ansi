@@ -10,8 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ansi::host::plugins::{
     CredentialStore, InvokeRequest, LazyPluginService, LeaseRequest, PluginJournal, PluginService,
-    ProviderKey, Registration, ServiceConfig, StoredCredential, WEB_COMPLETED_EVENT,
-    WEB_STARTED_EVENT,
+    ProviderKey, Registration, ServiceConfig, StoredCredential,
 };
 use ansi_agent::{AbortReason, AbortSignal, CommandRunner, ShellContext, SystemCommandRunner};
 use ansi_journal::DraftEvent;
@@ -337,9 +336,6 @@ impl Fixture {
         (output.status, output.stdout, output.stderr)
     }
 
-    fn events(&self) -> Vec<(String, DraftEvent)> {
-        self.journal.events.lock().unwrap().clone()
-    }
 }
 
 fn read_only() -> Vec<Permission> {
@@ -476,215 +472,73 @@ fn web_server(status: &str, body: Value) -> (String, thread::JoinHandle<(String,
 }
 
 #[test]
-fn web_needs_enabled_search_and_a_live_shell_lease() {
+fn call_is_available_without_plugins_and_legacy_web_is_absent() {
     let fixture = Fixture::new();
     let service = fixture.service();
-    let lease = service.lease(fixture.request(Source::Model, &[])).unwrap();
-    let mut request = InvokeRequest {
-        token: lease.token.clone(),
-        plugin: "web".to_owned(),
-        argv: vec!["search".to_owned(), "test".to_owned()],
-        cwd: fixture.workspace.display().to_string(),
-    };
-    let reply = service.invoke(&request);
-    assert_ne!(reply.exit_code, 0);
-    assert!(reply.stdout.is_empty());
-    assert!(
-        reply.stderr.contains("web search is unavailable"),
-        "{}",
-        reply.stderr
+    let request = fixture.request(Source::Human, &[]);
+    let (code, output, error) = fixture.run_shell(
+        &service,
+        request,
+        "call --list; test ! -e \"$(dirname \"$(command -v call)\")/web\"",
     );
-    service.release(&lease.token);
-    let reply = service.invoke(&request);
-    assert_eq!(reply.exit_code, ErrorCode::PermissionDenied.exit_code());
-    request.token = "forged".to_owned();
-    let reply = service.invoke(&request);
-    assert_eq!(reply.exit_code, ErrorCode::PermissionDenied.exit_code());
+    assert_eq!(code, 0, "{error}");
+    assert!(output.is_empty());
 }
 
 #[test]
-fn web_search_open_and_find_reach_the_provider_with_credentials_kept_in_the_service() {
-    let cases = [
-        (
-            vec![
-                "search",
-                "a quoted query",
-                "--domain",
-                "example.test",
-                "--recency",
-                "2",
-                "--limit",
-                "1",
-            ],
-            json!({"search_query": [{"q": "a quoted query", "domains": ["example.test"], "recency": 2}]}),
-        ),
-        (
-            vec!["open", "https://example.test/path?q=a&b=c", "--line", "12"],
-            json!({"open": [{"ref_id": "https://example.test/path?q=a&b=c", "lineno": 12}]}),
-        ),
-        (
-            vec!["find", "https://example.test/path", "some text"],
-            json!({"find": [{"ref_id": "https://example.test/path", "pattern": "some text"}]}),
-        ),
-    ];
-    for (arguments, expected) in cases {
-        let mut fixture = Fixture::new();
-        let (endpoint, server) = web_server(
-            "200 OK",
-            json!({"output": "Useful result", "results": [{"url": "https://example.test"}]}),
-        );
-        let mut headers = BTreeMap::new();
-        headers.insert(
-            "authorization".to_owned(),
-            "Bearer provider-secret".to_owned(),
-        );
-        fixture.web_search = Some(web_config(&endpoint).with_headers(headers));
-        let service = fixture.service();
-        let lease = service.lease(fixture.request(Source::Model, &[])).unwrap();
-        let bin = shim_dir(&lease);
-        assert_eq!(
-            fs::read_link(bin.join("web")).unwrap(),
-            PathBuf::from(env!("CARGO_BIN_EXE_ansi"))
-        );
-        assert!(!bin.join("ansi").exists());
-        assert!(!bin.join("gmail").exists());
-        for value in lease.environment.values() {
-            assert!(!value.contains("provider-secret"));
-        }
-        service.release(&lease.token);
-        let mut argv = vec!["web"];
-        argv.extend(arguments);
-        let command = shell_words::join(argv);
-        let (status, stdout, stderr) =
-            fixture.run_shell(&service, fixture.request(Source::Model, &[]), &command);
-        assert_eq!(status, 0, "{command}: {stderr}");
-        assert!(stderr.is_empty(), "{stderr}");
-        let result: Value = serde_json::from_str(&stdout).unwrap();
-        assert_eq!(result["ok"], true);
-        assert_eq!(result["content"][0]["text"], "Useful result");
-        let (headers, request) = server.join().unwrap();
-        assert!(headers.starts_with("POST /alpha/search HTTP/1.1\r\n"));
-        assert!(
-            headers
-                .to_lowercase()
-                .contains("authorization: bearer provider-secret")
-        );
-        assert_eq!(request["commands"], expected);
-        assert_eq!(request["id"], "session-1");
-        let events = fixture.events();
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].1.event_type, WEB_STARTED_EVENT);
-        assert_eq!(events[0].1.caused_by.as_deref(), Some("tool_call:bash-1"));
-        assert_eq!(events[0].1.payload["capability"], "zeta.web_search");
-        assert_eq!(events[1].1.event_type, WEB_COMPLETED_EVENT);
-        assert_eq!(events[1].1.caused_by.as_deref(), Some(events[0].0.as_str()));
-        assert!(!format!("{events:?}").contains("provider-secret"));
-    }
-}
-
-#[test]
-fn web_help_and_argument_errors_do_not_call_the_provider() {
-    let mut fixture = Fixture::new();
-    fixture.web_search = Some(web_config("http://127.0.0.1:1/responses"));
-    let service = fixture.service();
-    let (status, stdout, stderr) =
-        fixture.run_shell(&service, fixture.request(Source::Model, &[]), "web --help");
-    assert_eq!(status, 0, "{stderr}");
-    assert!(stderr.is_empty());
-    assert!(stdout.contains("Usage: web"), "{stdout}");
-    for command in ["search", "open", "find"] {
-        assert!(stdout.contains(command), "{stdout}");
-    }
-    for command in [
-        "web search query --limit 0",
-        "web open",
-        "web find https://example.test",
-    ] {
-        let (status, stdout, stderr) =
-            fixture.run_shell(&service, fixture.request(Source::Model, &[]), command);
-        assert_eq!(status, 2, "{command}: {stderr}");
-        assert!(stdout.is_empty(), "{stdout}");
-        assert!(stderr.starts_with("error:"), "{stderr}");
-        assert!(stderr.contains("--help"), "{stderr}");
-    }
-    assert!(fixture.events().is_empty());
-}
-
-#[test]
-fn web_errors_do_not_enter_stdout() {
+fn web_search_through_call_is_shared_with_the_human_shell() {
     let mut fixture = Fixture::new();
     let (endpoint, server) = web_server(
-        "503 Unavailable",
-        json!({"error": {"message": "try later"}}),
+        "200 OK",
+        json!({"output":"Useful result","results":[{"url":"https://example.test"}]}),
     );
-    fixture.web_search = Some(web_config(&endpoint));
-    let service = fixture.service();
-    let command = shell_words::join(["web", "open", "https://example.test"]);
-    let (status, stdout, stderr) =
-        fixture.run_shell(&service, fixture.request(Source::Model, &[]), &command);
-    assert_ne!(status, 0);
-    assert!(stdout.is_empty(), "{stdout}");
-    assert!(stderr.contains("try later"), "{stderr}");
-    server.join().unwrap();
-}
-
-#[test]
-fn web_rejects_invalid_input_without_network_access() {
-    let mut fixture = Fixture::new();
-    fixture.web_search = Some(web_config("http://127.0.0.1:1/responses"));
-    let service = fixture.service();
-    let request = InvokeRequest {
-        token: service
-            .lease(fixture.request(Source::Model, &[]))
-            .unwrap()
-            .token,
-        plugin: "web".to_owned(),
-        argv: vec!["search".to_owned(), String::new()],
-        cwd: fixture.workspace.display().to_string(),
-    };
-    let reply = service.invoke(&request);
-    assert_ne!(reply.exit_code, 0);
-    assert!(reply.stdout.is_empty());
-    assert!(reply.stderr.contains("non-empty query"), "{}", reply.stderr);
-}
-
-#[test]
-fn web_cancels_an_in_flight_search_when_its_shell_lease_ends() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = format!("http://{}/responses", listener.local_addr().unwrap());
-    let (started, request_started) = std::sync::mpsc::channel();
-    let server = thread::spawn(move || {
-        let (mut stream, _address) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut bytes = [0; 1024];
-        assert!(stream.read(&mut bytes).unwrap() > 0);
-        started.send(()).unwrap();
-        thread::sleep(Duration::from_millis(500));
-    });
-    let mut fixture = Fixture::new();
-    fixture.web_search = Some(web_config(&endpoint));
+    let mut headers = BTreeMap::new();
+    headers.insert("authorization".into(), "Bearer provider-secret".into());
+    fixture.web_search = Some(web_config(&endpoint).with_headers(headers));
     let service = fixture.service();
     let lease = service.lease(fixture.request(Source::Model, &[])).unwrap();
-    let request = InvokeRequest {
-        token: lease.token.clone(),
-        plugin: "web".to_owned(),
-        argv: vec!["search".to_owned(), "pending request".to_owned()],
-        cwd: fixture.workspace.display().to_string(),
-    };
-    let (completed, reply) = std::sync::mpsc::channel();
-    let serving = Arc::clone(&service);
-    let caller = thread::spawn(move || completed.send(serving.invoke(&request)).unwrap());
-    request_started
-        .recv_timeout(Duration::from_secs(2))
-        .unwrap();
+    assert!(!shim_dir(&lease).join("web").exists());
+    for value in lease.environment.values() {
+        assert!(!value.contains("provider-secret"));
+    }
+    let mut request = fixture.request(Source::Human, &[]);
+    request.web_search = None;
+    let (code, stdout, stderr) = fixture.run_shell(
+        &service, request,
+        r#"call /tools/web/search '{"query":"a quoted query","domains":["example.test"],"recency":2,"limit":1}'"#,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let result: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["content"][0]["text"], "Useful result");
+    let (headers, request) = server.join().unwrap();
+    assert!(
+        headers
+            .to_lowercase()
+            .contains("authorization: bearer provider-secret")
+    );
+    assert_eq!(
+        request["commands"],
+        json!({"search_query":[{"q":"a quoted query","domains":["example.test"],"recency":2}]})
+    );
     service.release(&lease.token);
-    let reply = reply.recv_timeout(Duration::from_secs(2)).unwrap();
-    assert_ne!(reply.exit_code, 0);
-    assert!(reply.stdout.is_empty());
-    assert!(reply.stderr.contains("aborted"), "{}", reply.stderr);
-    caller.join().unwrap();
+}
+
+#[test]
+fn web_call_errors_leave_stdout_empty() {
+    let mut fixture = Fixture::new();
+    let (endpoint, server) =
+        web_server("500 Internal Server Error", json!({"error":"unavailable"}));
+    fixture.web_search = Some(web_config(&endpoint));
+    let service = fixture.service();
+    let (code, stdout, stderr) = fixture.run_shell(
+        &service,
+        fixture.request(Source::Model, &[]),
+        r#"call /tools/web/search '{"query":"hello"}'"#,
+    );
+    assert_ne!(code, 0);
+    assert!(stdout.is_empty());
+    assert!(!stderr.is_empty());
     server.join().unwrap();
 }
 

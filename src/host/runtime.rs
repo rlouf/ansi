@@ -441,7 +441,7 @@ impl AgentExecutor {
         }
         system_prompt.push_str("\n\nYour final answer is the text delivered to the user or downstream command. When asked to transform piped input, return only the requested artifact in that answer. Progress commentary may precede tool calls and is displayed separately.");
         if !vm_shell && web_search.is_some() {
-            system_prompt.push_str(" Web access is available through `web search 'query'`, `web open 'url'`, and `web find 'url' 'pattern'`; run these through Bash like any other command.");
+            system_prompt.push_str(" Web search is available through call /tools/web/search; inspect its JSON schema with call /tools/web/search --schema.");
         }
         let profile = super::runtime_services::InvocationProfile {
             agent_slug: task.agent.slug.clone(),
@@ -2762,10 +2762,8 @@ fn plugin_grants(
 ///
 /// The built-in interactive agent may use every installed plugin for
 /// reading and writing; a declared agent uses none until its manifest says
-/// otherwise. A run with nothing granted and no web access gets no lease,
-/// no variables in its shell, and no service started. A plugin store that
-/// cannot be read fails the run rather than quietly running it without
-/// the programs its agent was promised.
+/// otherwise. Hosted runs receive the call helper even with no granted tools.
+/// An unreadable plugin store fails the run.
 fn plugin_lease_request(
     task: &AgentTask,
     web_search: Option<ansi_agent::WebSearchConfig>,
@@ -2778,9 +2776,6 @@ fn plugin_lease_request(
         .installed()
         .map_err(|error| format!("the installed plugins cannot be read: {error}"))?;
     let grants = plugin_grants(&task.agent, &installed);
-    if grants.is_empty() && web_search.is_none() {
-        return Ok(None);
-    }
     let service = plugins
         .service()
         .map_err(|error| format!("the plugin service cannot start: {error}"))?;

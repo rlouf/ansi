@@ -112,6 +112,10 @@ YOLO flag, command injection, or agent history import into your login shell.
 Send local output as evidence explicitly through stdin. The runtime retains
 agent commands and results for inspection.
 
+Services are reached from the agent's shell with `call /tools/...`. Profiles
+using `api = "codex-responses"` expose `call /tools/web/search`; search runs
+through the Responses endpoint. Provider credentials stay in the broker.
+
 On first use, ANSI prepares the VM before reading stdin, so piped evidence
 survives setup. The bundled VM supports Apple Silicon macOS and Linux with KVM. Other
 platforms can use a remote runtime, or the explicit native development options

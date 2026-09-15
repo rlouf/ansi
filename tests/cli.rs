@@ -3494,3 +3494,16 @@ fn retired_commands_and_session_picker_are_absent_from_help() {
         );
     }
 }
+
+#[test]
+fn a_shell_without_plugins_still_receives_call() {
+    let server = FakeServer::new(vec![
+        tool_call_stream("call-helper", "bash", json!({"command": "command -v call && call --list"})),
+        assistant_stream("hello"),
+    ]);
+    let workspace = Workspace::new(&server);
+    let output = workspace.command().args(["--ephemeral", "Check the call helper"]).output().unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let requests = server.finish(2);
+    assert!(requests[1].to_string().contains("/call"), "{}", requests[1]);
+}

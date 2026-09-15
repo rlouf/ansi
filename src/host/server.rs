@@ -241,10 +241,10 @@ impl ApplicationState {
         Ok(project)
     }
 
-    /// Leases every installed plugin to a person's shell in another process.
+    /// Provides filesystem helpers to a person's shell in another process.
     ///
     /// The reply names the lease and the owner-only file holding its
-    /// secret; `lease_id` is null when nothing is installed.
+    /// secret, including when no plugins are installed.
     fn plugin_lease(&self, params: Map<String, Value>) -> Result<Value, ErrorObject> {
         let session = params
             .get("session")
@@ -261,9 +261,6 @@ impl ApplicationState {
         let installed = plugins
             .installed()
             .map_err(|error| application_error("plugins_unavailable", error))?;
-        if installed.is_empty() {
-            return Ok(serde_json::json!({"lease_id": null, "path": null}));
-        }
         let mut grants = std::collections::BTreeMap::new();
         for plugin in &installed {
             grants.insert(

@@ -15,15 +15,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use ansi_agent::{AbortReason, AbortSignal, WebSearchClient};
 use ansi_journal::DraftEvent;
 use ansi_plugin::{ErrorCode, Grants, PluginError, PluginManifest, Source};
-use clap::{Parser, Subcommand};
 use rmcp::transport::auth::AuthClient;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::credentials::{CredentialStore, ProviderKey};
@@ -40,16 +38,6 @@ pub const CALL_STARTED_EVENT: &str = "ansi.plugin.call.started";
 pub const CALL_COMPLETED_EVENT: &str = "ansi.plugin.call.completed";
 /// The journal fact recorded when a plugin call fails.
 pub const CALL_FAILED_EVENT: &str = "ansi.plugin.call.failed";
-/// The journal fact recorded when a web call begins.
-pub const WEB_STARTED_EVENT: &str = "ansi.web.call.started";
-/// The journal fact recorded when a web call returns a result.
-pub const WEB_COMPLETED_EVENT: &str = "ansi.web.call.completed";
-/// The journal fact recorded when a web call fails.
-pub const WEB_FAILED_EVENT: &str = "ansi.web.call.failed";
-/// The built-in program a shell with web access finds on its PATH.
-const WEB_PROGRAM: &str = "web";
-const WEB_CAPABILITY: &str = "zeta.web_search";
-
 /// Roots are named by process and ordinal, which keeps the socket path
 /// short enough for a Unix socket even under a long temporary directory.
 const ROOT_PREFIX: &str = "ansi-plugins-";
@@ -114,79 +102,12 @@ pub struct LeaseRequest {
     pub source_label: String,
     /// The permission classes granted per plugin name.
     pub grants: BTreeMap<String, Grants>,
-    /// Web access served as the `web` program, its credentials kept here
-    /// rather than in the shell.
+    /// Web search mounted at `/tools/web/search`, with credentials kept on the host.
     pub web_search: Option<ansi_agent::WebSearchConfig>,
     /// The journal event the shell runs under, if any.
     pub event_id: Option<String>,
     /// Where the shell's plugin facts are recorded.
     pub journal: Arc<dyn PluginJournal>,
-}
-
-#[derive(Debug, Parser)]
-#[command(
-    name = "web",
-    about = "Search and read the web through this shell's enabled capability"
-)]
-struct WebArgs {
-    #[command(subcommand)]
-    command: WebCommand,
-    #[arg(long, global = true, default_value_t = 10, value_parser = clap::value_parser!(u8).range(1..=20))]
-    limit: u8,
-}
-
-#[derive(Debug, Subcommand)]
-enum WebCommand {
-    #[command(about = "Search the web through this shell's enabled search capability")]
-    Search {
-        query: String,
-        #[arg(long = "domain")]
-        domains: Vec<String>,
-        #[arg(long)]
-        recency: Option<u64>,
-    },
-    #[command(about = "Read a web page")]
-    Open {
-        url: String,
-        #[arg(long)]
-        line: Option<u64>,
-    },
-    #[command(about = "Find text in a web page")]
-    Find { url: String, pattern: String },
-}
-
-impl WebArgs {
-    fn params(self) -> Map<String, Value> {
-        let Self { command, limit } = self;
-        let mut params = Map::new();
-        params.insert("limit".to_owned(), Value::from(limit));
-        match command {
-            WebCommand::Search {
-                query,
-                domains,
-                recency,
-            } => {
-                params.insert("query".to_owned(), Value::String(query));
-                if !domains.is_empty() {
-                    params.insert("domains".to_owned(), json!(domains));
-                }
-                if let Some(recency) = recency {
-                    params.insert("recency".to_owned(), Value::from(recency));
-                }
-            }
-            WebCommand::Open { url, line } => {
-                params.insert("url".to_owned(), Value::String(url));
-                if let Some(line) = line {
-                    params.insert("line".to_owned(), Value::from(line));
-                }
-            }
-            WebCommand::Find { url, pattern } => {
-                params.insert("url".to_owned(), Value::String(url));
-                params.insert("pattern".to_owned(), Value::String(pattern));
-            }
-        }
-        params
-    }
 }
 
 /// A lease held for another process: the runtime writes the secret to a
@@ -409,11 +330,6 @@ impl PluginService {
         request: LeaseRequest,
         owner: Option<Owner>,
     ) -> io::Result<(ShellLease, PathBuf)> {
-        if request.web_search.is_some() && request.grants.contains_key(WEB_PROGRAM) {
-            return Err(io::Error::other(
-                "plugin web conflicts with built-in web access",
-            ));
-        }
         let namespace =
             crate::host::services::namespace::Namespace::shared(&request.tool_context.database)?;
         self.inner
@@ -444,9 +360,7 @@ impl PluginService {
             }
         }
         self.inner.sweep_dead_owners();
-        let bin_dir = self
-            .inner
-            .shim_dir(&request.grants, request.web_search.is_some())?;
+        let bin_dir = self.inner.shim_dir()?;
         let token = Uuid::new_v4().simple().to_string();
         let mut leases = self
             .inner
@@ -713,11 +627,8 @@ impl Inner {
 
     /// Lays out, once per grant set, the directory of symlinks a shell with
     /// those grants sees on its PATH.
-    fn shim_dir(&self, _grants: &BTreeMap<String, Grants>, web: bool) -> io::Result<PathBuf> {
-        let mut names = vec!["call", "ansi-fs"];
-        if web {
-            names.push(WEB_PROGRAM);
-        }
+    fn shim_dir(&self) -> io::Result<PathBuf> {
+        let names = ["call", "ansi-fs"];
         let key = names.join(",");
         let mut dirs = self
             .shim_dirs
@@ -806,122 +717,10 @@ impl Inner {
                 },
             };
         }
-        if plugin == WEB_PROGRAM {
-            return self.invoke_web(request, &lease).await;
-        }
         failure(&PluginError::new(
             ErrorCode::InvalidArguments,
             "plugin commands were replaced by call /tools/SERVER/TOOL JSON",
         ))
-    }
-
-    async fn invoke_web(&self, request: &InvokeRequest, lease: &LeaseRequest) -> InvokeReply {
-        let Some(config) = &lease.web_search else {
-            return failure(&PluginError::new(
-                ErrorCode::PermissionDenied,
-                "web search is unavailable in this shell",
-            ));
-        };
-        let mut argv = vec![WEB_PROGRAM.to_owned()];
-        argv.extend(request.argv.iter().cloned());
-        let params = match WebArgs::try_parse_from(argv) {
-            Ok(args) => args.params(),
-            Err(error) => {
-                let exit_code = error.exit_code();
-                let (stdout, stderr) = if error.use_stderr() {
-                    (String::new(), error.to_string())
-                } else {
-                    (error.to_string(), String::new())
-                };
-                return InvokeReply {
-                    exit_code,
-                    stdout,
-                    stderr,
-                    data: None,
-                };
-            }
-        };
-        let call_id = format!("web_{}", Uuid::new_v4().simple());
-        let started_event_id = format!("{WEB_STARTED_EVENT}:{call_id}");
-        let mut payload = Map::new();
-        payload.insert("call_id".to_owned(), Value::String(call_id.clone()));
-        payload.insert(
-            "capability".to_owned(),
-            Value::String(WEB_CAPABILITY.to_owned()),
-        );
-        payload.insert("input".to_owned(), Value::Object(params.clone()));
-        if let Err(message) = self
-            .record(
-                lease,
-                &started_event_id,
-                WEB_STARTED_EVENT,
-                payload.clone(),
-                lease.event_id.clone(),
-            )
-            .await
-        {
-            return failure(&PluginError::new(ErrorCode::ConnectorUnavailable, message));
-        }
-        let started = Instant::now();
-        let abort = WebAbort {
-            inner: self,
-            token: &request.token,
-        };
-        let result = match WebSearchClient::new(config.clone()) {
-            Ok(client) => client
-                .execute(&params, &abort)
-                .await
-                .map_err(|error| error.to_string()),
-            Err(error) => Err(error.to_string()),
-        };
-        let result = match result {
-            Ok(result) => result,
-            Err(error) => {
-                let mut result = Map::new();
-                result.insert("ok".to_owned(), Value::Bool(false));
-                result.insert(
-                    "error".to_owned(),
-                    json!({"code": "web-search-failed", "message": error}),
-                );
-                result
-            }
-        };
-        let success = result.get("ok").and_then(Value::as_bool) == Some(true);
-        payload.insert("ok".to_owned(), Value::Bool(success));
-        payload.insert(
-            "duration_ms".to_owned(),
-            Value::from(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
-        );
-        let event_type = if success {
-            WEB_COMPLETED_EVENT
-        } else {
-            WEB_FAILED_EVENT
-        };
-        let _recorded = self
-            .record(
-                lease,
-                &format!("{event_type}:{call_id}"),
-                event_type,
-                payload,
-                Some(started_event_id),
-            )
-            .await;
-        let output = format!("{}\n", Value::Object(result));
-        if success {
-            InvokeReply {
-                exit_code: 0,
-                stdout: output,
-                stderr: String::new(),
-                data: None,
-            }
-        } else {
-            InvokeReply {
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: output,
-                data: None,
-            }
-        }
     }
 
     async fn connection(
@@ -973,54 +772,6 @@ impl Inner {
         }
         let mut connections = self.connections.lock().await;
         connections.remove(&connection_key(manifest, account));
-    }
-
-    async fn record(
-        &self,
-        lease: &LeaseRequest,
-        event_id: &str,
-        event_type: &str,
-        payload: Map<String, Value>,
-        caused_by: Option<String>,
-    ) -> Result<(), String> {
-        let draft = DraftEvent {
-            event_type: event_type.to_owned(),
-            source: lease.source_label.clone(),
-            payload,
-            idempotency_key: Some(event_id.to_owned()),
-            caused_by,
-            session_id: Some(lease.session_id.clone()),
-            run_id: None,
-            turn_id: None,
-        };
-        let journal = Arc::clone(&lease.journal);
-        let event_id = event_id.to_owned();
-        tokio::task::spawn_blocking(move || journal.record(&event_id, &draft))
-            .await
-            .map_err(|error| error.to_string())?
-    }
-}
-
-struct WebAbort<'a> {
-    inner: &'a Inner,
-    token: &'a str,
-}
-
-impl AbortSignal for WebAbort<'_> {
-    fn reason(&self) -> Option<AbortReason> {
-        if self.inner.stopping.load(Ordering::SeqCst) {
-            return Some(AbortReason::Cancelled);
-        }
-        let leases = self
-            .inner
-            .leases
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if leases.contains_key(self.token) {
-            None
-        } else {
-            Some(AbortReason::Cancelled)
-        }
     }
 }
 
