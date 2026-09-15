@@ -1686,6 +1686,36 @@ fn runtime_lease_creates_an_owner_only_socket_directory() {
 }
 
 #[test]
+fn runtime_lease_sweeps_shell_locks_nobody_holds() {
+    let directory = tempdir().expect("the runtime lease parent must exist");
+    let state_dir = directory.path().join(".ansi");
+    fs::create_dir_all(&state_dir).expect("the state directory must exist");
+    let stale = state_dir.join("shell-stale.lock");
+    let held = state_dir.join("shell-held.lock");
+    let other = state_dir.join("notes.lock");
+    fs::write(&stale, "").expect("the stale lock must exist");
+    fs::write(&other, "").expect("the unrelated file must exist");
+    let holder = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&held)
+        .expect("the held lock must open");
+    fs2::FileExt::try_lock_exclusive(&holder).expect("the test holds its shell lock");
+
+    let lease = RuntimeLease::acquire(RuntimePaths::new(&state_dir)).expect("the owner acquires");
+
+    assert!(!stale.exists(), "a lock nobody holds is removed");
+    assert!(held.exists(), "a lock a live shell holds is kept");
+    assert!(
+        other.exists(),
+        "files outside the shell lock pattern are untouched"
+    );
+    drop(lease);
+    drop(holder);
+}
+
+#[test]
 fn runtime_lease_creates_owner_only_state_and_holds_one_persistent_inode() {
     let directory = tempdir().expect("the runtime lease parent must exist");
     let state_dir = directory.path().join(".ansi");

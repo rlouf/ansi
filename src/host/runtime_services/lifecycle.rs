@@ -435,6 +435,7 @@ impl RuntimeLease {
     /// lease entry is unsafe, or another owner holds its advisory lock.
     pub fn acquire(paths: RuntimePaths) -> Result<Self, RuntimeLifecycleError> {
         prepare_runtime_state(paths.state_dir())?;
+        sweep_shell_locks(paths.state_dir());
         prepare_socket_dir(&paths)?;
         let flags = OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW;
         let mode = Mode::RUSR | Mode::WUSR;
@@ -617,6 +618,42 @@ fn prepare_runtime_state(state_dir: &Path) -> Result<(), RuntimeLifecycleError> 
                 )
             })
         }
+    }
+}
+
+/// Removes the per-shell turn locks whose owning shell is gone.
+///
+/// A bound shell holds an advisory lock on `shell-<key>.lock` while it runs
+/// a turn and leaves the file behind when it exits, so the state directory
+/// collects one file per shell that ever ran a turn. A lock nobody holds is
+/// taken and removed here; one still held is left alone. A shell opening
+/// the same path in that brief window has its turn refused once, exactly as
+/// it would while another turn runs.
+fn sweep_shell_locks(state_dir: &Path) {
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !(name.starts_with("shell-") && name.ends_with(".lock")) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let Ok(file) = fs::OpenOptions::new().write(true).open(entry.path()) else {
+            continue;
+        };
+        if flock(&file, FlockOperation::NonBlockingLockExclusive).is_err() {
+            continue;
+        }
+        let _removed = fs::remove_file(entry.path());
     }
 }
 
