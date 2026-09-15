@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use super::journal_read::JournalRead;
 use ansi_agent::CapabilityId;
-use ansi_dispatch::{DispatchError, QueueItem, SessionId};
+use ansi_dispatch::{DispatchError, QueueItem};
 use ansi_journal::{Event, EventFilter};
 use ansi_substrate::Object;
 use serde_json::{Map, Value};
@@ -148,10 +148,7 @@ impl<'a> Projection<'a> {
     ///
     /// Returns [`DispatchError`] when the queue cannot be read.
     pub fn turns(&self, session: &str) -> Result<Vec<QueueItem>, DispatchError> {
-        let mut items = self.dispatch.list_queue_items()?;
-        items.retain(|item| item.session_id().map(SessionId::as_str) == Some(session));
-        items.sort_by_key(QueueItem::input_cursor);
-        Ok(items)
+        self.dispatch.session_queue_items(session)
     }
 
     /// Returns the turn with one-based number `number`, when it exists.

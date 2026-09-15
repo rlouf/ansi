@@ -17,7 +17,7 @@ use super::projection::{
 };
 use crate::interpreter::SkillSummary;
 use ansi_agent::{CapabilityId, Observation};
-use ansi_dispatch::{DispatchError, QueueItemId, SessionId};
+use ansi_dispatch::{DispatchError, QueueItemId};
 use ansi_journal::Event;
 use serde_json::{Map, Value, json};
 
@@ -273,11 +273,9 @@ impl Backend {
             ));
         };
         context.insert("frontend_id".into(), Value::String(frontend.into()));
-        let started = {
-            let mut items = JournalClient::new(&self.client).list_queue_items()?;
-            items.retain(|item| item.session_id().map(SessionId::as_str) == Some(session));
-            !items.is_empty()
-        };
+        let started = !JournalClient::new(&self.client)
+            .session_queue_items(session)?
+            .is_empty();
         let mut params = Map::new();
         params.insert("message".to_owned(), Value::String(message.to_owned()));
         params.insert("context".to_owned(), Value::Object(context));

@@ -41,6 +41,19 @@ impl Dispatch {
         load_queue_items(&self.connection)
     }
 
+    /// Returns one session's queue items in input-cursor and identity order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when a projection row cannot be read or
+    /// rehydrated as the public typed model.
+    pub fn list_session_queue_items(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Vec<QueueItem>, DispatchError> {
+        load_session_queue_items(&self.connection, session_id.as_str())
+    }
+
     /// Resolves and persists one ingress event's route plan atomically.
     ///
     /// No match records the unbound item as unhandled. One match binds the
@@ -777,11 +790,34 @@ pub(super) fn load_queue_items(connection: &Connection) -> Result<Vec<QueueItem>
            ON claim.queue_item_id = queue.queue_item_id
          ORDER BY queue.input_cursor ASC, queue.queue_item_id ASC"
     );
+    read_queue_items(connection, &sql, [])
+}
+
+pub(super) fn load_session_queue_items(
+    connection: &Connection,
+    session_id: &str,
+) -> Result<Vec<QueueItem>, DispatchError> {
+    let sql = format!(
+        "SELECT {QUEUE_ITEM_COLUMNS}
+         FROM queue_items AS queue
+         LEFT JOIN queue_claims AS claim
+           ON claim.queue_item_id = queue.queue_item_id
+         WHERE queue.session_id = ?1
+         ORDER BY queue.input_cursor ASC, queue.queue_item_id ASC"
+    );
+    read_queue_items(connection, &sql, params![session_id])
+}
+
+fn read_queue_items(
+    connection: &Connection,
+    sql: &str,
+    parameters: impl rusqlite::Params,
+) -> Result<Vec<QueueItem>, DispatchError> {
     let mut statement = connection
-        .prepare(&sql)
+        .prepare(sql)
         .map_err(|error| database_error("prepare queue item read", error))?;
     let rows = statement
-        .query_map([], StoredQueueItem::from_row)
+        .query_map(parameters, StoredQueueItem::from_row)
         .map_err(|error| database_error("read queue items", error))?;
     let mut items = Vec::new();
     for row in rows {

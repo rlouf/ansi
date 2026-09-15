@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ansi_dispatch::{
-    CancellationIdentities, QueueItem, RunId, RuntimeEventIdentity, SessionId,
-    SessionMessageIdentities, SessionMessageRequest,
+    CancellationIdentities, RunId, RuntimeEventIdentity, SessionId, SessionMessageIdentities,
+    SessionMessageRequest,
 };
 use ansi_ipc::{
     ErrorObject, INVALID_PARAMS, METHOD_NOT_FOUND, Request, Retryability, SERVER_ERROR,
@@ -467,12 +467,7 @@ impl ApplicationState {
         let items = self
             .runtime
             .query(move |dispatch| {
-                let mut items = dispatch.list_queue_items()?;
-                items.retain(|item| {
-                    item.session_id().map(SessionId::as_str) == Some(lookup.as_str())
-                });
-                items.sort_by_key(QueueItem::input_cursor);
-                Ok::<_, ansi_dispatch::DispatchError>(items)
+                super::journal_read::JournalRead::session_queue_items(dispatch, &lookup)
             })
             .map_err(|error| application_error("dispatch_unavailable", error))?
             .map_err(|error| application_error("queue_unavailable", error))?;

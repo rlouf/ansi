@@ -1740,6 +1740,44 @@ fn direct_session_requests_retain_their_authored_locks() {
 }
 
 #[test]
+fn session_queue_items_keep_queue_order_within_one_session() {
+    let mut dispatch = Dispatch::open_in_memory().unwrap();
+    let first = route_specific_work(
+        &mut dispatch,
+        journal_event("evt-1", None),
+        "worker",
+        "session-a",
+        None,
+    );
+    let _other = route_specific_work(
+        &mut dispatch,
+        journal_event("evt-2", None),
+        "worker",
+        "session-b",
+        None,
+    );
+    let second = route_specific_work(
+        &mut dispatch,
+        journal_event("evt-3", None),
+        "worker",
+        "session-a",
+        None,
+    );
+
+    let session: SessionId = "session-a".parse().unwrap();
+    let items = dispatch.list_session_queue_items(&session).unwrap();
+    let ids: Vec<_> = items.iter().map(|item| item.id().as_str()).collect();
+    assert_eq!(ids, [first.as_str(), second.as_str()]);
+    assert!(items.iter().all(|item| item.session_id() == Some(&session)));
+    assert_eq!(dispatch.list_queue_items().unwrap().len(), 3);
+    let unknown: SessionId = "session-missing".parse().unwrap();
+    assert!(dispatch
+        .list_session_queue_items(&unknown)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
 fn waiting_claims_release_authored_locks_and_reacquire_them_without_losing_the_claim() {
     let mut dispatch = Dispatch::open_in_memory().unwrap();
     for (id, agent) in [("parent", "parent"), ("child", "child")] {

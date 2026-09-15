@@ -1550,11 +1550,24 @@ pub(super) fn record_job_results(
             index.joined.clone(),
         )
     };
+    // One queue scan serves every job; the items arrive in queue order, so
+    // each session's turns keep the order a projection would return.
+    let mut turns_by_session: BTreeMap<String, Vec<ansi_dispatch::QueueItem>> = BTreeMap::new();
+    for item in dispatch
+        .list_queue_items()
+        .map_err(|error| RuntimeError::new(error.to_string()))?
+    {
+        let Some(session) = item.session_id() else {
+            continue;
+        };
+        turns_by_session
+            .entry(session.as_str().to_owned())
+            .or_default()
+            .push(item);
+    }
     let mut changed = false;
     for job in jobs {
-        let turns = crate::host::Projection::new(dispatch)
-            .turns(&job.session_id)
-            .map_err(|error| RuntimeError::new(error.to_string()))?;
+        let turns = turns_by_session.remove(&job.session_id).unwrap_or_default();
         for turn in turns {
             let status = match turn.status() {
                 ansi_dispatch::QueueItemStatus::Completed => "completed",

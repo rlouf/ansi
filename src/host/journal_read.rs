@@ -24,6 +24,9 @@ pub trait JournalRead {
     fn get_event(&self, event_id: &str) -> Result<Option<Event>, DispatchError>;
     /// Lists every queue item.
     fn list_queue_items(&self) -> Result<Vec<QueueItem>, DispatchError>;
+    /// Lists one session's queue items in queue order; an unknown or
+    /// malformed session has none.
+    fn session_queue_items(&self, session: &str) -> Result<Vec<QueueItem>, DispatchError>;
     /// Returns one queue item by id.
     fn queue_item(&self, id: &QueueItemId) -> Result<Option<QueueItem>, DispatchError>;
     /// Lists every attempt.
@@ -47,6 +50,13 @@ impl JournalRead for Dispatch {
 
     fn list_queue_items(&self) -> Result<Vec<QueueItem>, DispatchError> {
         Dispatch::list_queue_items(self)
+    }
+
+    fn session_queue_items(&self, session: &str) -> Result<Vec<QueueItem>, DispatchError> {
+        let Ok(session) = session.parse::<SessionId>() else {
+            return Ok(Vec::new());
+        };
+        Dispatch::list_session_queue_items(self, &session)
     }
 
     fn queue_item(&self, id: &QueueItemId) -> Result<Option<QueueItem>, DispatchError> {
@@ -154,6 +164,13 @@ where
         self.read("list_queue_items", Map::new())
     }
 
+    fn session_queue_items(&self, session: &str) -> Result<Vec<QueueItem>, DispatchError> {
+        self.read(
+            "session_queue_items",
+            object(json!({"session_id": session})),
+        )
+    }
+
     fn queue_item(&self, id: &QueueItemId) -> Result<Option<QueueItem>, DispatchError> {
         self.read("queue_item", object(json!({"id": id.as_str()})))
     }
@@ -220,6 +237,10 @@ pub fn answer_journal_read(
         }
         "get_event" => encode(dispatch.get_event(string(params, "event_id")?)?),
         "list_queue_items" => encode(dispatch.list_queue_items()?),
+        "session_queue_items" => encode(JournalRead::session_queue_items(
+            dispatch,
+            string(params, "session_id")?,
+        )?),
         "queue_item" => {
             let id: QueueItemId =
                 string(params, "id")?
