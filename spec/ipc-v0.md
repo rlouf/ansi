@@ -529,7 +529,29 @@ reports as `{"jsonrpc":"2.0","method":"ansi.progress","params":{"progress":{...}
 `observation`, the runner's tagged observation value: streamed text and
 reasoning, tool call boundaries, and status lines. The notification is best
 effort, like `event`; a frontend following a turn it did not submit recovers
-from the journal instead.
+from the journal instead. It reaches only connections subscribed to the
+run's session, and a lost observation is announced as an `ansi.events.gap`.
+
+### `ansi.events.subscribe` and `ansi.events.gap`
+
+An ansi runtime delivers §6.3's `event` and `ansi.progress` per session
+rather than to every client. A connection receives neither until it calls
+`ansi.events.subscribe` with `{"session_id":"..."}`; the response repeats the
+session id. From then on the connection receives the events and observations
+whose `session_id` matches, and nothing from other sessions. Subscribing
+again replaces the followed session.
+
+Delivery stays best effort. When the runtime's outbound buffer overtakes a
+connection, or the client's own buffer is full, the events that did not fit
+are dropped and the client is told so instead of left to infer it: the
+runtime pushes `{"jsonrpc":"2.0","method":"ansi.events.gap","params":{"after_cursor":42,"dropped":3}}`,
+where `after_cursor` is the cursor of the last event delivered in order on
+that connection, or `null` when none was, and `dropped` counts the pushes
+lost. A client recovers by reading the journal after the last cursor it
+processed, through `events.list` or `ansi.journal.read`, and resumes with
+the pushes that follow, ignoring any whose cursor it already read. The same
+procedure gives a fresh subscription a consistent start: subscribe first,
+then read the journal after the last known cursor, then merge by cursor.
 
 ### `ansi.jobs`
 

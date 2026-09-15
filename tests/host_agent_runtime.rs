@@ -87,6 +87,20 @@ impl SocketClient {
         assert_eq!(result, json!({}));
     }
 
+    async fn subscribe(&mut self, session: &str) {
+        self.send_json(json!({
+            "jsonrpc": "2.0",
+            "id": format!("subscribe-{session}"),
+            "method": "ansi.events.subscribe",
+            "params": {"session_id": session}
+        }))
+        .await;
+        let Message::Success(SuccessResponse { id: _, result }) = self.receive().await else {
+            panic!("subscribing to a session must succeed")
+        };
+        assert_eq!(result, json!({"session_id": session}));
+    }
+
     async fn send_json(&mut self, value: Value) {
         self.send_line(value.to_string().as_bytes()).await;
     }
@@ -974,17 +988,25 @@ async fn local_socket_isolates_clients_and_fans_out_notifications() {
     first.initialize().await;
     second.initialize().await;
 
-    let event = notification_event(1);
+    // Nothing is pushed to a client that follows no session.
+    server
+        .notify_event(&notification_event(1))
+        .expect("a valid durable event must be accepted");
+    first.ping(1).await;
+    second.ping(1).await;
+
+    first.subscribe("session-1").await;
+    second.subscribe("session-2").await;
+    let event = notification_event(2);
     server
         .notify_event(&event)
         .expect("a valid durable event must be accepted");
-    for client in [&mut first, &mut second] {
-        let Message::Notification(Notification { method, params }) = client.receive().await else {
-            panic!("every initialized client must receive the event")
-        };
-        assert_eq!(method, "event");
-        assert_eq!(params["event"]["id"], "evt_1");
-    }
+    let Message::Notification(Notification { method, params }) = first.receive().await else {
+        panic!("the subscribed client must receive its session's event")
+    };
+    assert_eq!(method, "event");
+    assert_eq!(params["event"]["id"], "evt_2");
+    second.ping(2).await;
 
     first
         .send_json(json!({
@@ -1004,6 +1026,59 @@ async fn local_socket_isolates_clients_and_fans_out_notifications() {
     let mut third = SocketClient::connect(&path).await;
     third.initialize().await;
     third.ping(5).await;
+
+    server
+        .shutdown()
+        .await
+        .expect("the local socket must stop cleanly");
+}
+
+#[tokio::test]
+async fn local_socket_reports_a_gap_when_its_buffer_overtakes_a_client() {
+    let directory = TempDir::new().expect("the socket test directory must exist");
+    let path = directory.path().join("runtime.sock");
+    let server = LocalSocketServer::bind(
+        &path,
+        LocalSocketConfig::application("application-instance"),
+        socket_request,
+    )
+    .await
+    .expect("the local socket must bind");
+    let mut client = SocketClient::connect(&path).await;
+    client.initialize().await;
+    client.subscribe("session-1").await;
+
+    server
+        .notify_event(&notification_event(1))
+        .expect("a valid durable event must be accepted");
+    let Message::Notification(Notification { method, params }) = client.receive().await else {
+        panic!("the subscribed client must receive the first event")
+    };
+    assert_eq!(method, "event");
+    assert_eq!(params["event"]["cursor"], 1);
+
+    // The connection task cannot run until this test yields, so more pushes
+    // than the server buffers overtake it.
+    let pushed = 4_000_u64;
+    for cursor in 2..=pushed {
+        server
+            .notify_event(&notification_event(cursor))
+            .expect("a valid durable event must be accepted");
+    }
+    let Message::Notification(Notification { method, params }) = client.receive().await else {
+        panic!("the overtaken client must be told about the gap")
+    };
+    assert_eq!(method, "ansi.events.gap");
+    assert_eq!(params["after_cursor"], 1);
+    let dropped = params["dropped"]
+        .as_u64()
+        .expect("the gap counts dropped pushes");
+    assert!(dropped > 0 && dropped < pushed, "{dropped}");
+    let Message::Notification(Notification { method, params }) = client.receive().await else {
+        panic!("delivery resumes after the gap")
+    };
+    assert_eq!(method, "event");
+    assert_eq!(params["event"]["cursor"], dropped + 2);
 
     server
         .shutdown()

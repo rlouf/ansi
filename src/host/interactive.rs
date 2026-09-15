@@ -953,6 +953,9 @@ impl InteractiveHost {
         poll: &mut dyn FnMut() -> Result<(), InterpreterError>,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
+        self.backend
+            .subscribe(&self.session)
+            .map_err(|error| session_error(error.to_string()))?;
         let submitted = super::SubmittedTurn {
             queue_item_id: job
                 .queue_item_id

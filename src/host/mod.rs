@@ -65,7 +65,7 @@ pub use project_revision::{
     ProjectRevision, ProjectRevisionStore,
 };
 pub use projection::Projection;
-pub use remote::{IpcClient, RemoteError};
+pub use remote::{EventPush, IpcClient, ProgressPush, RemoteError};
 pub use runtime::AgentProgress;
 pub use runtime::{IngressResult, Runtime, RuntimeError, RuntimeStatus, RuntimeWake};
 pub use runtime_services::{
@@ -80,9 +80,93 @@ pub async fn check_project_models(revision: &ProjectRevision) -> Result<Vec<Stri
     host_model::check_project(revision).await
 }
 
-const LOCAL_NOTIFICATION_CAPACITY: usize = 64;
+const LOCAL_NOTIFICATION_CAPACITY: usize = 512;
+
+/// The request that makes a connection follow one session's notifications.
+pub const SUBSCRIBE_METHOD: &str = "ansi.events.subscribe";
+/// The notification that tells a subscribed client it missed pushes.
+pub const GAP_METHOD: &str = "ansi.events.gap";
 
 type LocalRequestHandler = dyn Fn(Request) -> Result<Value, ErrorObject> + Send + Sync + 'static;
+
+/// The session one application connection follows.
+///
+/// A connection receives no `event` or `ansi.progress` notification until it
+/// subscribes. Afterwards it receives the ones belonging to its session, and
+/// an [`GAP_METHOD`] notice whenever the server's buffer overtook the
+/// connection, naming the last event it did deliver so the client can
+/// recover the rest from the journal by cursor.
+#[derive(Default)]
+struct Subscription {
+    session: Option<String>,
+    delivered_cursor: Option<u64>,
+}
+
+impl Subscription {
+    /// Follows the session an [`SUBSCRIBE_METHOD`] request names.
+    fn subscribe(&mut self, params: &Map<String, Value>) -> Result<Value, ErrorObject> {
+        let session = params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|session| !session.is_empty());
+        let Some(session) = session else {
+            return Err(ErrorObject::protocol(
+                ansi_ipc::INVALID_PARAMS,
+                "invalid_parameter",
+                "session_id must be a non-empty string",
+            ));
+        };
+        if self.session.as_deref() != Some(session) {
+            self.session = Some(session.to_owned());
+            self.delivered_cursor = None;
+        }
+        Ok(serde_json::json!({"session_id": session}))
+    }
+
+    /// Whether a notification belongs to the followed session.
+    fn wants(&self, method: &str, params: &Map<String, Value>) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let owner = match method {
+            "event" => params
+                .get("event")
+                .and_then(|event| event.get("session_id")),
+            "ansi.progress" => params
+                .get("progress")
+                .and_then(|progress| progress.get("session_id")),
+            _other => return true,
+        };
+        owner.and_then(Value::as_str) == Some(session.as_str())
+    }
+
+    /// Remembers the cursor of a delivered event for a later gap notice.
+    fn delivered(&mut self, method: &str, params: &Map<String, Value>) {
+        if method != "event" {
+            return;
+        }
+        let cursor = params
+            .get("event")
+            .and_then(|event| event.get("cursor"))
+            .and_then(Value::as_u64);
+        if let Some(cursor) = cursor {
+            self.delivered_cursor = Some(cursor);
+        }
+    }
+
+    /// The notice that `dropped` notifications were lost after the last
+    /// delivered event; none when nothing is followed.
+    fn gap(&self, dropped: u64) -> Option<(String, Map<String, Value>)> {
+        self.session.as_ref()?;
+        let mut params = Map::new();
+        params.insert(
+            "after_cursor".to_owned(),
+            self.delivered_cursor.map_or(Value::Null, Value::from),
+        );
+        params.insert("dropped".to_owned(), Value::from(dropped));
+        Some((GAP_METHOD.to_owned(), params))
+    }
+}
 
 /// Selects the protocol surface and shutdown authority of a local socket.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -590,7 +674,8 @@ async fn serve_local_connection(
                     "ansi.plugin.release",
                     "ansi.journal.read",
                     "ansi.project.revision",
-                    "ansi.project.record"
+                    "ansi.project.record",
+                    "ansi.events.subscribe"
                 ]),
             );
             ShutdownDirection::Disabled
@@ -601,6 +686,7 @@ async fn serve_local_connection(
         }
     };
     let mut session = Session::runtime(config, shutdown_direction);
+    let mut subscription = Subscription::default();
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
@@ -630,6 +716,7 @@ async fn serve_local_connection(
                             &mut writer,
                             purpose,
                             &handler,
+                            &mut subscription,
                             actions,
                         )
                         .await?
@@ -671,29 +758,40 @@ async fn serve_local_connection(
                     LocalSocketPurpose::Application => {}
                     LocalSocketPurpose::Control => continue,
                 }
-                match notification {
+                if !session.is_initialized() {
+                    continue;
+                }
+                let (method, params) = match notification {
                     Ok((method, params)) => {
-                        if !session.is_initialized() {
+                        if !subscription.wants(&method, &params) {
                             continue;
                         }
-                        let actions = session.send_notification(&method, params);
-                        let Ok(actions) = actions else {
+                        subscription.delivered(&method, &params);
+                        (method, params)
+                    }
+                    Err(broadcast::error::RecvError::Lagged(dropped)) => {
+                        let Some(gap) = subscription.gap(dropped) else {
                             continue;
                         };
-                        if drive_local_actions(
-                            &mut session,
-                            &mut writer,
-                            purpose,
-                            &handler,
-                            actions,
-                        )
-                        .await?
-                        {
-                            return Ok(());
-                        }
+                        gap
                     }
-                    Err(broadcast::error::RecvError::Lagged(_count)) => continue,
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                };
+                let actions = session.send_notification(&method, params);
+                let Ok(actions) = actions else {
+                    continue;
+                };
+                if drive_local_actions(
+                    &mut session,
+                    &mut writer,
+                    purpose,
+                    &handler,
+                    &mut subscription,
+                    actions,
+                )
+                .await?
+                {
+                    return Ok(());
                 }
             }
         }
@@ -705,6 +803,7 @@ async fn drive_local_actions(
     writer: &mut OwnedWriteHalf,
     purpose: LocalSocketPurpose,
     handler: &Arc<LocalRequestHandler>,
+    subscription: &mut Subscription,
     actions: Vec<Action>,
 ) -> Result<bool, String> {
     let mut actions = std::collections::VecDeque::from(actions);
@@ -714,6 +813,12 @@ async fn drive_local_actions(
             Action::HandleRequest(request) => {
                 let request_id = request.id.clone();
                 let completed = match purpose {
+                    LocalSocketPurpose::Application if request.method == SUBSCRIBE_METHOD => {
+                        match subscription.subscribe(&request.params) {
+                            Ok(result) => session.complete_request(&request_id, result),
+                            Err(error) => session.fail_request(&request_id, error),
+                        }
+                    }
                     LocalSocketPurpose::Application => {
                         let handler = Arc::clone(handler);
                         let outcome = tokio::task::spawn_blocking(move || handler(request)).await;

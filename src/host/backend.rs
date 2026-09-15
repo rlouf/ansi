@@ -6,6 +6,7 @@
 //! becomes an `ansi.journal.read` request, so this process never opens the
 //! store.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::str::FromStr;
@@ -22,7 +23,7 @@ use ansi_journal::Event;
 use serde_json::{Map, Value, json};
 
 use crate::host::RuntimeError;
-use crate::host::remote::{IpcClient, RemoteError};
+use crate::host::remote::{EventPush, IpcClient, ProgressPush, RemoteError};
 
 /// What a running turn reports back while it runs, whether it was observed
 /// live or read back from the journal.
@@ -119,6 +120,7 @@ pub struct Backend {
     client: IpcClient,
     instance_id: String,
     local: bool,
+    subscribed: RefCell<Option<String>>,
 }
 
 /// Reports a backend failure.
@@ -177,7 +179,23 @@ impl Backend {
             client,
             instance_id,
             local: false,
+            subscribed: RefCell::new(None),
         }
+    }
+
+    /// Follows `session` on this connection, so its events and observations
+    /// are pushed here and nothing else is. Repeating the same session is free.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the server refuses the subscription.
+    pub fn subscribe(&self, session: &str) -> Result<(), BackendError> {
+        if self.subscribed.borrow().as_deref() == Some(session) {
+            return Ok(());
+        }
+        self.client.subscribe(session)?;
+        *self.subscribed.borrow_mut() = Some(session.to_owned());
+        Ok(())
     }
 
     /// Records that this process started the server it is attached to.
@@ -273,6 +291,7 @@ impl Backend {
             ));
         };
         context.insert("frontend_id".into(), Value::String(frontend.into()));
+        self.subscribe(session)?;
         let started = !JournalClient::new(&self.client)
             .session_queue_items(session)?
             .is_empty();
@@ -361,19 +380,38 @@ impl Backend {
     /// notifications, attributing events to the turn by run id, learning
     /// retried runs from the attempt events that name its queue item, and
     /// translating each event into the same progress a live run reports.
+    ///
+    /// Pushes are not guaranteed to arrive: when either stream reports a
+    /// gap, a live source becomes a replaying one from the last cursor it
+    /// saw, and a replaying source rereads from there, so nothing the turn
+    /// committed is missed. Progress shown just before the gap may repeat.
     pub fn poll_progress(
         &self,
         source: &mut ProgressSource,
         turn: &SubmittedTurn,
     ) -> Vec<TurnProgress> {
-        let observations = self.client.drain_progress();
+        let (observations, progress_gap) = contiguous_progress(self.client.drain_progress());
+        let (pushed, event_gap) = contiguous_events(self.client.drain_events());
+        let gap = progress_gap || event_gap;
         if source.live {
-            let _events = self.client.drain_events();
-            return observations
+            for event in &pushed {
+                if let Some(cursor) = event.cursor {
+                    source.seen_cursor = source.seen_cursor.max(cursor);
+                }
+            }
+            let progress = observations
                 .into_iter()
                 .filter(|update| update.queue_item_id == turn.queue_item_id.as_str())
                 .map(|update| TurnProgress::Observation(update.observation))
                 .collect();
+            if gap {
+                source.live = false;
+                source.replay_after = Some(source.seen_cursor);
+            }
+            return progress;
+        }
+        if gap && source.replay_after.is_none() {
+            source.replay_after = Some(source.seen_cursor);
         }
         source.runs.insert(turn.run_id.clone());
         let mut events = Vec::new();
@@ -399,7 +437,6 @@ impl Backend {
                 Err(_unavailable) => {}
             }
         }
-        let pushed = self.client.drain_events();
         if source.replay_after.is_none() {
             events.extend(pushed);
         }
@@ -490,6 +527,32 @@ impl ProgressSource {
             ..Self::live()
         }
     }
+}
+
+/// Splits drained observations at the first gap: what arrived in order, and
+/// whether anything after it was lost.
+fn contiguous_progress(pushes: Vec<ProgressPush>) -> (Vec<super::AgentProgress>, bool) {
+    let mut observations = Vec::new();
+    for push in pushes {
+        match push {
+            ProgressPush::Observation(update) => observations.push(update),
+            ProgressPush::Gap => return (observations, true),
+        }
+    }
+    (observations, false)
+}
+
+/// Splits drained events at the first gap: what arrived in order, and
+/// whether anything after it was lost.
+fn contiguous_events(pushes: Vec<EventPush>) -> (Vec<Event>, bool) {
+    let mut events = Vec::new();
+    for push in pushes {
+        match push {
+            EventPush::Event(event) => events.push(event),
+            EventPush::Gap { after_cursor: _ } => return (events, true),
+        }
+    }
+    (events, false)
 }
 
 fn parse_id<T: FromStr>(text: &str) -> Result<T, BackendError>
