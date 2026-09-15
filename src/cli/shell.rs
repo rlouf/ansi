@@ -78,16 +78,6 @@ pub(super) fn run_shell_control(command: &str, arguments: &[OsString]) -> Result
         ("__shell-host", [workspace, database]) => {
             super::serve::run_job_host(Path::new(workspace), Path::new(database))
         }
-        ("__shell-bridge", [database, workspace, session]) => {
-            super::bridge::run_shell_bridge(Path::new(database), Path::new(workspace), session)
-        }
-        ("__shell-kick", []) => kick_line_editor(b'\r'),
-        ("__shell-kick", [byte]) => {
-            let byte = byte
-                .parse::<u8>()
-                .map_err(|_error| usage_error("the key must be a byte value"))?;
-            kick_line_editor(byte)
-        }
         ("__shell-executor", [terminal, completion, source]) => {
             exec_job_command(terminal, completion, source)
         }
@@ -132,11 +122,6 @@ fn complete_jobs(database: &str) -> Result<u8, CliError> {
     if let Ok(Ok(candidates)) = receiver.recv_timeout(COMPLETION_TIMEOUT) {
         zsh::write_job_candidates(&mut io::stdout().lock(), &candidates)?;
     }
-    Ok(0)
-}
-
-fn kick_line_editor(byte: u8) -> Result<u8, CliError> {
-    crate::ui::terminal::kick_terminal(byte)?;
     Ok(0)
 }
 
@@ -520,8 +505,8 @@ fn append_shell_event_within(
         std::fs::create_dir_all(parent)?;
     }
     if let Some(socket) = served_socket(database)? {
-        let backend = Backend::attach_with_timeout(&socket, deadline)
-            .map_err(session_backend_error)?;
+        let backend =
+            Backend::attach_with_timeout(&socket, deadline).map_err(session_backend_error)?;
         backend.append(event).map_err(session_backend_error)?;
     } else {
         let mut dispatch = Dispatch::open(database).map_err(session_backend_error)?;

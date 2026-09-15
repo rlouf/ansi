@@ -8,7 +8,6 @@
 mod input;
 mod oneshot;
 mod picker;
-mod prompt_link;
 mod question;
 mod shell;
 pub(crate) mod zsh;
@@ -16,7 +15,6 @@ pub(crate) mod zsh;
 pub(crate) use input::{MAX_STDIN_BYTES, read_prompt_input};
 pub(crate) use oneshot::{TurnHeader, print_resume_guidance, print_turn_opening};
 pub(crate) use picker::{SessionChoice, SessionRow, prompt_for_session, session_line};
-pub(crate) use prompt_link::{ControlLine, PromptLink, control_lines, parse_control, parse_follow};
 pub(crate) use question::TerminalQuestion;
 pub(crate) use shell::{AnswerPlacement, JobOutput, PipeOutput, ShellOutput};
 
@@ -84,25 +82,6 @@ pub(crate) fn require_open_output(stream: &impl AsFd) -> io::Result<()> {
             "output stream closed",
         ));
     }
-    Ok(())
-}
-
-/// Types one byte into the controlling terminal's input queue so the line
-/// editor's key loop runs once the current widget returns: a carriage return
-/// accepts the buffer the widget filled, and a byte bound to a no-op widget
-/// makes the editor redraw through its hooks, so syntax highlighting sees a
-/// staged command before the person touches a key.
-///
-/// # Errors
-///
-/// Returns an error when there is no controlling terminal or the injection
-/// ioctl is refused.
-pub(crate) fn kick_terminal(byte: u8) -> io::Result<()> {
-    let terminal = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")?;
-    ansi_executor::inject_terminal_input(&terminal, byte)?;
     Ok(())
 }
 

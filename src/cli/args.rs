@@ -74,7 +74,9 @@ pub(super) enum Command {
     #[command(about = "List durable agent jobs across terminals")]
     Jobs(JsonArgs),
     #[command(about = "Follow a job and answer its pending questions")]
-    Attach(JobArgs),
+    Attach(AttachArgs),
+    #[command(about = "Start a new background agent session and print its name")]
+    Spawn(SpawnArgs),
     #[command(about = "Inspect a job's result, lineage, and worktree")]
     Show(JobArgs),
     #[command(about = "Wait for a durable job and return its answer and status")]
@@ -143,6 +145,26 @@ pub(super) struct JobArgs {
     pub(super) id: String,
     #[arg(long)]
     pub(super) json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(super) struct AttachArgs {
+    #[arg(value_name = "SESSION")]
+    pub(super) session: String,
+    #[arg(long, help = "Attach to the session's VM shell")]
+    pub(super) shell: bool,
+}
+
+#[derive(Debug, Args)]
+pub(super) struct SpawnArgs {
+    #[arg(value_name = "PROMPT")]
+    pub(super) prompt: String,
+    #[arg(long)]
+    pub(super) name: Option<String>,
+    #[arg(long)]
+    pub(super) agent: Option<String>,
+    #[arg(long)]
+    pub(super) model: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -261,14 +283,6 @@ pub(super) struct CliSessionArgs {
     pub(super) shell_workspace: Option<PathBuf>,
     #[arg(long, hide = true, requires = "shell_session")]
     pub(super) shell_history_notice: Option<PathBuf>,
-    #[arg(long, hide = true, value_name = "PATH", requires = "shell_session")]
-    pub(super) shell_stage: Option<PathBuf>,
-    #[arg(
-        long,
-        help_heading = "Agent behavior",
-        help = "Run each staged command as soon as it is typed at your prompt instead of waiting for Enter"
-    )]
-    pub(super) yolo: bool,
 }
 
 /// Which session the run opens.

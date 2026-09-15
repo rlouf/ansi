@@ -57,22 +57,6 @@ pub(super) enum JobAction<'a> {
     WaitOff { id: &'a str },
     /// Registers where a shell wants its history import notice written.
     HistoryNotice { id: &'a str, path: &'a Path },
-    /// Fetches the commands the runtime wants a shell to run.
-    ExecutionRequests { id: &'a str },
-    /// Reports that the shell staged a command.
-    ExecutionAccepted { id: &'a str, request: &'a str },
-    /// Reports that the person started the staged command.
-    ExecutionStarted { id: &'a str, request: &'a str },
-    /// Withdraws a staged command that will not run.
-    ExecutionCancel { id: &'a str, request: &'a str },
-    /// Returns a command's result.
-    ExecutionResult {
-        id: &'a str,
-        request: &'a str,
-        cwd: &'a str,
-        error: Option<&'a str>,
-        output: ExecutionOutput<'a>,
-    },
 }
 
 /// What a new job needs to start.
@@ -91,14 +75,6 @@ pub(super) struct Admission<'a> {
 pub(super) struct QuestionClaim<'a> {
     pub(super) question_id: &'a str,
     pub(super) owner: &'a str,
-}
-
-/// What a shell command left behind.
-pub(super) struct ExecutionOutput<'a> {
-    pub(super) status: i64,
-    pub(super) stdout: &'a str,
-    pub(super) stderr: &'a str,
-    pub(super) duration_ms: u64,
 }
 
 impl JobAction<'_> {
@@ -147,36 +123,6 @@ impl JobAction<'_> {
             Self::HistoryNotice { id, path } => {
                 json!({"action": "history_notice", "id": id, "path": path})
             }
-            Self::ExecutionRequests { id } => json!({"action": "execution_requests", "id": id}),
-            Self::ExecutionAccepted { id, request } => {
-                json!({"action": "execution_accepted", "id": id, "request": request})
-            }
-            Self::ExecutionStarted { id, request } => {
-                json!({"action": "execution_started", "id": id, "request": request})
-            }
-            Self::ExecutionCancel { id, request } => {
-                json!({"action": "execution_cancel", "id": id, "request": request})
-            }
-            Self::ExecutionResult {
-                id,
-                request,
-                cwd,
-                error,
-                output,
-            } => json!({
-                "action": "execution_result",
-                "id": id,
-                "request": request,
-                "cwd": cwd,
-                "error": error,
-                "output": {
-                    "status": output.status,
-                    "stdout": output.stdout,
-                    "stderr": output.stderr,
-                    "timed_out": false,
-                    "duration_ms": output.duration_ms,
-                },
-            }),
         };
         match value {
             Value::Object(map) => map,
@@ -204,12 +150,7 @@ impl JobAction<'_> {
             | Self::QuestionShow { .. }
             | Self::ClaimInput { .. }
             | Self::WaitOn { .. }
-            | Self::HistoryNotice { .. }
-            | Self::ExecutionRequests { .. }
-            | Self::ExecutionAccepted { .. }
-            | Self::ExecutionStarted { .. }
-            | Self::ExecutionCancel { .. }
-            | Self::ExecutionResult { .. } => false,
+            | Self::HistoryNotice { .. } => false,
         }
     }
 }

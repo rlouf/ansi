@@ -4,7 +4,6 @@
 //! the shared error type and the helpers every runner needs.
 
 mod args;
-mod bridge;
 mod entry;
 mod inspect;
 mod job_client;

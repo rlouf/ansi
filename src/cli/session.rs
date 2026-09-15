@@ -87,6 +87,29 @@ pub(super) enum RuntimeChoice {
     Attach(PathBuf),
 }
 
+pub(super) fn spawn(
+    args: super::args::SpawnArgs,
+    mut session: CliSessionArgs,
+    shared: SharedArgs,
+) -> Result<u8, CliError> {
+    session.prompt = Some(args.prompt);
+    session.persistence.name = args.name;
+    session.agent = args.agent;
+    session.model = args.model;
+    let cancelled = AtomicBool::new(false);
+    let (mut launch, turn) = resolve_launch(session, shared, &cancelled)?;
+    launch.runtime = RuntimeChoice::Attach(super::serve::ensure_job_runtime(
+        &launch.workspace,
+        &launch.database,
+    )?);
+    let (mut backend, _header) = open_host(launch)?;
+    backend
+        .submit_text(turn.prompt.ok_or_else(|| usage_error("provide a prompt"))?)
+        .map_err(session_backend_error)?;
+    println!("{}", backend.session_name());
+    Ok(0)
+}
+
 /// Runs one prompt in the foreground on the requested session.
 pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError> {
     let caller = if args.shell_session.is_some() {
@@ -95,7 +118,6 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
         Caller::Terminal
     };
     let shell_history_notice = args.shell_history_notice.clone();
-    let shell_stage = args.shell_stage.clone();
     let cancelled = Arc::new(AtomicBool::new(false));
     let received = Arc::new(AtomicUsize::new(0));
     let signals = match caller {
@@ -122,7 +144,7 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
             EventEncoding::Rendered => true,
             EventEncoding::JsonLines => false,
         }
-        && (turn.prompt.is_none() || env::var_os("ANSI_SHELL_CONTROLLER").is_some());
+        && turn.prompt.is_none();
     let prompt = turn.prompt;
     let persistent = launch.ephemeral.is_none();
     let database = launch.database.clone();
@@ -136,13 +158,6 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
         )?);
     }
     let (mut backend, header) = open_host(launch)?;
-    if let Some(stage) = shell_stage {
-        return stage_for_shell(
-            &mut backend,
-            &stage,
-            prompt.ok_or_else(|| usage_error("provide a prompt"))?,
-        );
-    }
     if caller == Caller::IntegratedShell {
         attach_shell_services(&mut backend, &database, shell_history_notice.as_deref())?;
     }
@@ -214,8 +229,6 @@ pub(super) fn resolve_launch(
         shell_session,
         shell_workspace,
         shell_history_notice: _shell_history_notice,
-        shell_stage,
-        yolo: _yolo,
     } = args;
     if persistence.ephemeral && shared.session_store.is_some() {
         return Err(usage_error("--ephemeral conflicts with --session-store"));
@@ -228,7 +241,6 @@ pub(super) fn resolve_launch(
         shell_workspace.as_deref(),
         prompt.as_deref(),
         &persistence,
-        shell_stage.is_some(),
     )?;
     let PromptInput {
         prompt,
@@ -286,7 +298,6 @@ fn shell_invocation(
     shell_workspace: Option<&Path>,
     prompt: Option<&str>,
     persistence: &PersistenceArgs,
-    staged: bool,
 ) -> Result<Option<InvocationContext>, CliError> {
     match (shell_session, shell_workspace) {
         (Some(session), Some(_workspace)) => {
@@ -306,15 +317,10 @@ fn shell_invocation(
                     "shell-bound prompts cannot select another session",
                 ));
             }
-            let external_execution = if staged {
-                Some(super::bridge::execution_policy())
-            } else {
-                None
-            };
             Ok(Some(InvocationContext::Shell {
                 cwd: env::current_dir()?,
                 strict_filter: runs_as_filter(),
-                external_execution,
+                external_execution: None,
             }))
         }
         (None, None) => {
@@ -372,25 +378,6 @@ fn read_instructions(path: &Path) -> Result<String, CliError> {
             path.display()
         ))
     })
-}
-
-/// Submits the prompt and leaves the queue item and run for the shell to
-/// follow through its bridge, instead of running the turn here.
-fn stage_for_shell(
-    backend: &mut InteractiveHost,
-    stage: &Path,
-    prompt: String,
-) -> Result<u8, CliError> {
-    let submitted = backend.submit_text(prompt).map_err(session_backend_error)?;
-    std::fs::write(
-        stage,
-        format!(
-            "{} {}\n",
-            submitted.queue_item_id.as_str(),
-            submitted.run_id
-        ),
-    )?;
-    Ok(0)
 }
 
 /// Lets a served runtime ask the person questions and tells it where the

@@ -182,7 +182,26 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
             JobCommand::Cancel { id: args.id },
             OutputFormat::from_json_flag(args.json),
         ),
-        Command::Attach(args) | Command::Wait(args) => {
+        Command::Spawn(args) => super::session::spawn(args, session, shared),
+        Command::Attach(args) => {
+            if args.shell {
+                super::terminal::run(
+                    super::args::TerminalArgs {
+                        session: args.session,
+                    },
+                    shared,
+                )
+            } else {
+                super::repl::attach(
+                    super::args::ReplArgs {
+                        session: args.session,
+                        attach: None,
+                    },
+                    shared,
+                )
+            }
+        }
+        Command::Wait(args) => {
             run_job_attachment(shared, &args.id, EventEncoding::from_jsonl_flag(args.json))
         }
         Command::Send(args) => run_job_admin(
