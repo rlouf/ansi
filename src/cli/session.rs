@@ -667,7 +667,7 @@ impl Drop for CancellationSignal {
     }
 }
 
-fn require_workspace_directory(workspace: &std::path::Path) -> Result<(), CliError> {
+pub(super) fn require_workspace_directory(workspace: &std::path::Path) -> Result<(), CliError> {
     if workspace.is_dir() {
         return Ok(());
     }

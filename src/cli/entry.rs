@@ -241,6 +241,9 @@ fn run_root(session: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError>
             "--new requires the ansi function in an integrated interactive zsh",
         ));
     }
+    if let Some(workspace) = &shared.workspace {
+        super::session::require_workspace_directory(workspace)?;
+    }
     if delegates(&session) {
         return run_delegation(session, shared);
     }

@@ -1023,16 +1023,23 @@ fn zsh_job_tab_completion_preserves_widgets_and_handles_initialization_order() {
 
 #[test]
 fn missing_workspace_is_reported_before_the_session_starts() {
-    let output = command()
-        .args(["--workspace", "/nope", "--ephemeral", "hello"])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    assert_eq!(
-        stderr_of(&output),
-        "error: --workspace /nope does not exist\n"
-    );
+    for session in [None, Some("session-validation-probe")] {
+        let mut command = command();
+        command.env_remove("ANSI_SESSION");
+        if let Some(session) = session {
+            command.env("ANSI_SESSION", session);
+        }
+        let output = command
+            .args(["--workspace", "/nope", "--ephemeral", "hello"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(
+            stderr_of(&output),
+            "error: --workspace /nope does not exist\n"
+        );
+    }
 }
 
 #[test]
@@ -4769,6 +4776,14 @@ impl InteractiveZsh {
             .env("ZDOTDIR", workspace.home.path())
             .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
             .env("TERM", "xterm")
+            .env(
+                "LC_ALL",
+                if cfg!(target_os = "macos") {
+                    "en_US.UTF-8"
+                } else {
+                    "C.UTF-8"
+                },
+            )
             .env("PAGER", "cat")
             .env("GIT_PAGER", "cat")
             .env_remove("ANSI_SESSION")
@@ -4922,7 +4937,7 @@ fn shell_activity_is_dimmed_at_the_empty_prompt_without_becoming_a_suggestion() 
     let mut shell = InteractiveZsh::spawn(&workspace);
     shell.type_line("TERM=xterm-256color; PS1='READY> '; source <(\"$ANSI_TEST_BINARY\" init zsh); print \"bound=$ANSI_SESSION\"");
     shell.wait_for("bound=session-", Duration::from_secs(10));
-    shell.type_line("_status_probe() { _ansi_bridge_handle \"$@\"; zle -F $1; print -r -- \"$BUFFER:$POSTDISPLAY:$CURSOR\" > status-state; }; zle -N _status_probe; exec {probe_fd}< <(sleep 0.2; print 'status thinking · 2s'); zle -F -w $probe_fd _status_probe");
+    shell.type_line("_status_probe() { _ANSI_TURN_ACTIVE=1; _ansi_bridge_handle \"$@\"; zle -F $1; print -r -- \"$BUFFER:$POSTDISPLAY:$CURSOR\" > status-state; }; zle -N _status_probe; exec {probe_fd}< <(sleep 0.2; print 'status thinking · 2s'); zle -F -w $probe_fd _status_probe");
     shell.wait_for("\x1b[90m", Duration::from_secs(10));
     thread::sleep(Duration::from_millis(100));
     let mut screen = vt100::Parser::new(60, 80, 0);
@@ -4939,7 +4954,7 @@ fn shell_activity_is_dimmed_at_the_empty_prompt_without_becoming_a_suggestion() 
     );
     assert_eq!(
         fs::read_to_string(workspace.path().join("status-state")).unwrap(),
-        "::0\n"
+        ":ansi · thinking · 2s:0\n"
     );
 
     shell.type_line("print -r -- TYPING_OK");
