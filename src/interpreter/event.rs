@@ -159,7 +159,7 @@ pub enum TurnOutcome {
     Cancelled,
 }
 
-/// Counts direct subagents admitted by the current turn.
+/// Counts subagents throughout the current turn’s descendant tree.
 ///
 /// # Examples
 ///
@@ -173,15 +173,15 @@ pub enum TurnOutcome {
 /// ```
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SubagentActivity {
-    /// Counts children with a claimed turn.
+    /// Counts descendants with a claimed turn.
     pub running: usize,
-    /// Counts children awaiting execution or retry.
+    /// Counts descendants awaiting execution or retry.
     pub queued: usize,
-    /// Counts successfully completed children.
+    /// Counts successfully completed descendants.
     pub completed: usize,
-    /// Counts children whose turn failed.
+    /// Counts descendants whose turn failed.
     pub failed: usize,
-    /// Counts cancelled children.
+    /// Counts cancelled descendants.
     pub cancelled: usize,
 }
 

@@ -1,4 +1,4 @@
-//! Projects direct child turns into live subagent counts.
+//! Projects descendant turns into live subagent counts.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,7 +13,7 @@ pub(super) struct Subagents {
     parent: String,
     runs: BTreeSet<String>,
     cursor: Option<u64>,
-    children: BTreeMap<String, (String, QueueItemId)>,
+    children: BTreeMap<String, BTreeMap<String, (String, QueueItemId)>>,
 }
 
 impl Subagents {
@@ -66,27 +66,38 @@ impl Subagents {
                 self.cursor = event.cursor;
                 continue;
             };
-            if child.parent_session == self.parent
-                && let Some(run) = child.parent_run
-            {
+            if let Some(run) = child.parent_run {
                 self.children
+                    .entry(child.parent_session)
+                    .or_default()
                     .entry(child.session_id)
                     .or_insert_with(|| (run, queue_item_id(&event.id, &child.agent)));
             }
             self.cursor = event.cursor;
         }
         let mut counts = SubagentActivity::default();
-        for (run, id) in self.children.values() {
-            if !self.runs.contains(run) {
+        let mut pending = vec![self.parent.as_str()];
+        let mut visited = BTreeSet::from([self.parent.as_str()]);
+        while let Some(parent) = pending.pop() {
+            let Some(children) = self.children.get(parent) else {
                 continue;
-            }
-            let Some(item) = journal.queue_item(id)? else {
-                return Err(DispatchError::CorruptJournal {
-                    cursor: None,
-                    field: "subagent.queue_item",
-                });
             };
-            count_status(&mut counts, item.status());
+            for (session, (run, id)) in children {
+                if parent == self.parent && !self.runs.contains(run) {
+                    continue;
+                }
+                if !visited.insert(session.as_str()) {
+                    continue;
+                }
+                let Some(item) = journal.queue_item(id)? else {
+                    return Err(DispatchError::CorruptJournal {
+                        cursor: None,
+                        field: "subagent.queue_item",
+                    });
+                };
+                count_status(&mut counts, item.status());
+                pending.push(session.as_str());
+            }
         }
         Ok(counts)
     }
@@ -156,7 +167,7 @@ mod tests {
     }
 
     #[test]
-    fn tracks_current_direct_children_incrementally_without_double_counting() {
+    fn tracks_current_lineage_incrementally_without_double_counting() {
         let mut journal = Dispatch::open_in_memory().unwrap();
         submit(
             &mut journal,
@@ -185,8 +196,20 @@ mod tests {
             "other",
             Some(("child", "run-child")),
         );
+        submit(
+            &mut journal,
+            "unrelated-grandchild",
+            "other",
+            Some(("unrelated", "run-unrelated")),
+        );
+        submit(
+            &mut journal,
+            "old-grandchild",
+            "other",
+            Some(("old-child", "run-old-child")),
+        );
         let expected = SubagentActivity {
-            queued: 1,
+            queued: 2,
             ..SubagentActivity::default()
         };
         assert_eq!(tracker.read(&journal).unwrap(), expected);
@@ -209,8 +232,15 @@ mod tests {
             tracker.read(&journal).unwrap(),
             SubagentActivity {
                 running: 1,
+                queued: 1,
                 ..SubagentActivity::default()
             }
+        );
+        submit(
+            &mut journal,
+            "great-grandchild",
+            "other",
+            Some(("grandchild", "run-grandchild")),
         );
         submit(
             &mut journal,
@@ -222,7 +252,7 @@ mod tests {
             tracker.read(&journal).unwrap(),
             SubagentActivity {
                 running: 1,
-                queued: 1,
+                queued: 3,
                 ..SubagentActivity::default()
             }
         );
@@ -232,9 +262,9 @@ mod tests {
             "worker",
             Some(("parent", "retry-run")),
         );
-        assert_eq!(tracker.read(&journal).unwrap().queued, 1);
+        assert_eq!(tracker.read(&journal).unwrap().queued, 3);
         tracker.runs.insert("retry-run".to_owned());
-        assert_eq!(tracker.read(&journal).unwrap().queued, 2);
+        assert_eq!(tracker.read(&journal).unwrap().queued, 4);
     }
 
     #[test]
