@@ -11,8 +11,12 @@ use std::path::Path;
 use std::str::FromStr;
 
 use super::journal_read::{JournalRead, RemoteJournal};
+use super::projection::{
+    MODEL_CALL_EVENT, TOOL_COMPLETED_EVENT, TOOL_FAILED_EVENT, TOOL_STARTED_EVENT,
+    TURN_FAILED_EVENT,
+};
 use crate::interpreter::SkillSummary;
-use ansi_agent::Observation;
+use ansi_agent::{CapabilityId, Observation};
 use ansi_dispatch::{DispatchError, QueueItemId, SessionId};
 use ansi_journal::Event;
 use serde_json::{Map, Value, json};
@@ -20,12 +24,86 @@ use serde_json::{Map, Value, json};
 use crate::host::RuntimeError;
 use crate::host::remote::{IpcClient, RemoteError};
 
-/// What a running turn reports back while it runs.
+/// What a running turn reports back while it runs, whether it was observed
+/// live or read back from the journal.
 pub enum TurnProgress {
-    /// A live observation the runner reported and the server pushed.
+    /// A runner observation: streamed text, a tool call starting or finishing.
     Observation(Observation),
-    /// A journal event the server committed and pushed.
-    Event(Event),
+    /// A complete assistant message the journal recorded.
+    Message(String),
+    /// A new attempt at the turn began.
+    AttemptStarted {
+        /// The attempt's ordinal, starting at one.
+        attempt: usize,
+    },
+    /// The turn was aborted.
+    Failed(String),
+}
+
+/// The runtime's attempt-started event, which names the queue item it serves.
+const ATTEMPT_STARTED_EVENT: &str = "runtime.attempt.started";
+
+/// Reads the progress a committed event carries for the turn with
+/// `queue_item_id`, in the same vocabulary the runner reports live.
+fn progress_from_event(event: &Event, queue_item_id: &str) -> Vec<TurnProgress> {
+    let payload = &event.payload;
+    let string = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or_default();
+    let object = |key: &str| {
+        payload
+            .get(key)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let capability_id = payload
+        .get("capability_id")
+        .and_then(Value::as_str)
+        .and_then(|id| id.parse::<CapabilityId>().ok());
+    let name = || {
+        let name = string("name");
+        if name.is_empty() { "tool" } else { name }.to_owned()
+    };
+    match event.event_type.as_str() {
+        MODEL_CALL_EVENT => {
+            let content = string("content");
+            if content.is_empty() {
+                Vec::new()
+            } else {
+                vec![TurnProgress::Message(content.to_owned())]
+            }
+        }
+        TOOL_STARTED_EVENT => vec![TurnProgress::Observation(Observation::ToolCallStarted {
+            name: name(),
+            capability_id,
+            input: object("input"),
+        })],
+        TOOL_COMPLETED_EVENT | TOOL_FAILED_EVENT => {
+            vec![TurnProgress::Observation(Observation::ToolCallFinished {
+                name: name(),
+                capability_id,
+                status: if event.event_type == TOOL_COMPLETED_EVENT {
+                    "completed".to_owned()
+                } else {
+                    "failed".to_owned()
+                },
+                result: object("result"),
+            })]
+        }
+        TURN_FAILED_EVENT => {
+            let reason = string("reason");
+            let reason = if reason.is_empty() { "aborted" } else { reason };
+            vec![TurnProgress::Failed(format!("turn aborted: {reason}"))]
+        }
+        ATTEMPT_STARTED_EVENT if string("queue_item_id") == queue_item_id => {
+            let attempt = payload
+                .get("attempt_number")
+                .and_then(Value::as_u64)
+                .and_then(|number| usize::try_from(number).ok())
+                .unwrap_or(1);
+            vec![TurnProgress::AttemptStarted { attempt }]
+        }
+        _other => Vec::new(),
+    }
 }
 
 /// One submitted turn, as the backend identifies it.
@@ -282,8 +360,9 @@ impl Backend {
     /// A live source follows the run's observations as the server pushes
     /// them. A replaying source first reads the durable events the turn
     /// already committed, then continues from the server's event
-    /// notifications, attributing events to the turn by run id and learning
-    /// retried runs from the attempt events that name its queue item.
+    /// notifications, attributing events to the turn by run id, learning
+    /// retried runs from the attempt events that name its queue item, and
+    /// translating each event into the same progress a live run reports.
     pub fn poll_progress(
         &self,
         source: &mut ProgressSource,
@@ -336,12 +415,19 @@ impl Backend {
             {
                 source.runs.insert(run.clone());
             }
+            if source
+                .session
+                .as_deref()
+                .is_some_and(|session| event.session_id.as_deref() != Some(session))
+            {
+                continue;
+            }
             if event
                 .run_id
                 .as_ref()
                 .is_some_and(|run| source.runs.contains(run))
             {
-                progress.push(TurnProgress::Event(event));
+                progress.extend(progress_from_event(&event, turn.queue_item_id.as_str()));
             }
         }
         progress
@@ -409,4 +495,91 @@ where
     T::Err: std::fmt::Display,
 {
     T::from_str(text).map_err(|error| BackendError(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn event(event_type: &str, payload: Value) -> Event {
+        Event::from_draft(
+            "evt-1",
+            0,
+            ansi_journal::DraftEvent {
+                event_type: event_type.to_owned(),
+                source: "test".to_owned(),
+                payload: payload.as_object().cloned().unwrap_or_default(),
+                idempotency_key: None,
+                caused_by: None,
+                session_id: None,
+                run_id: None,
+                turn_id: None,
+            },
+        )
+    }
+
+    #[test]
+    fn journal_events_replay_as_the_progress_a_live_run_reports() {
+        let started = progress_from_event(
+            &event(
+                TOOL_STARTED_EVENT,
+                json!({"name": "bash", "capability_id": "zeta.bash", "input": {"command": "ls"}}),
+            ),
+            "q-1",
+        );
+        assert!(matches!(
+            started.as_slice(),
+            [TurnProgress::Observation(Observation::ToolCallStarted { name, input, .. })]
+                if name == "bash" && input["command"] == "ls"
+        ));
+        let finished = progress_from_event(
+            &event(
+                TOOL_FAILED_EVENT,
+                json!({"name": "bash", "result": {"ok": false}}),
+            ),
+            "q-1",
+        );
+        assert!(matches!(
+            finished.as_slice(),
+            [TurnProgress::Observation(Observation::ToolCallFinished { status, .. })]
+                if status == "failed"
+        ));
+        let message =
+            progress_from_event(&event(MODEL_CALL_EVENT, json!({"content": "Done."})), "q-1");
+        assert!(matches!(message.as_slice(), [TurnProgress::Message(text)] if text == "Done."));
+        assert!(
+            progress_from_event(&event(MODEL_CALL_EVENT, json!({"content": ""})), "q-1").is_empty()
+        );
+        let failed = progress_from_event(
+            &event(TURN_FAILED_EVENT, json!({"reason": "budget"})),
+            "q-1",
+        );
+        assert!(
+            matches!(failed.as_slice(), [TurnProgress::Failed(text)] if text == "turn aborted: budget")
+        );
+    }
+
+    #[test]
+    fn attempt_starts_count_only_for_the_followed_queue_item() {
+        let mine = progress_from_event(
+            &event(
+                ATTEMPT_STARTED_EVENT,
+                json!({"queue_item_id": "q-1", "attempt_number": 2}),
+            ),
+            "q-1",
+        );
+        assert!(matches!(
+            mine.as_slice(),
+            [TurnProgress::AttemptStarted { attempt: 2 }]
+        ));
+        let other = progress_from_event(
+            &event(
+                ATTEMPT_STARTED_EVENT,
+                json!({"queue_item_id": "q-2", "attempt_number": 2}),
+            ),
+            "q-1",
+        );
+        assert!(other.is_empty());
+    }
 }

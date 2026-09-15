@@ -28,11 +28,10 @@ use uuid::Uuid;
 use crate::host::backend::{Backend, TurnProgress};
 use crate::host::projection::{
     MODEL_CALL_EVENT, Projection, TOOL_COMPLETED_EVENT, TOOL_FAILED_EVENT, TOOL_STARTED_EVENT,
-    recorded_output, tool_finished, tool_started,
+    tool_finished, tool_started,
 };
 use crate::host::timeline::{self, FORK_EVENT, NAME_EVENT};
 use crate::host::{JournalRead, LocalServer, ProjectRevision, host_model};
-use crate::interpreter::RecordedOutput;
 use crate::interpreter::{
     ActivityKind, InterpreterActivity, InterpreterCommand, InterpreterError, InterpreterEvent,
     InterpreterInspection, InterpreterOutcome, InterpreterRequest, InterpreterSessionSummary,
@@ -44,7 +43,6 @@ use crate::transcript::SessionError;
 pub const INTERACTIVE_AGENT: &str = "interactive";
 const DEFAULT_INSTRUCTIONS: &str = "You are an expert coding assistant working inside ansi, an interactive session in the user's workspace. Use the tools to read, search, edit, and run things rather than guessing. Read a file before editing it. Keep working until the task is complete, then finish with a concise summary and the checks you ran.";
 const PROGRESS_POLL: Duration = Duration::from_millis(50);
-const ATTEMPT_STARTED_EVENT: &str = "runtime.attempt.started";
 const SHELL_OBSERVATION_LIMIT: usize = 32_768;
 static SESSION_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -1037,29 +1035,26 @@ impl InteractiveHost {
                             activity.tool_finished(emit);
                         }
                     }
-                    TurnProgress::Event(event) => {
-                        if event.session_id.as_deref() != Some(self.session.as_str()) {
-                            continue;
-                        }
-                        let completed_tool = event.event_type == TOOL_COMPLETED_EVENT
-                            || event.event_type == TOOL_FAILED_EVENT;
-                        if !completed_tool {
-                            activity.observe_event(&event, &queue_item_id, emit);
-                        }
-                        for output in recorded_output(&event) {
-                            if let RecordedOutput::AssistantText(_text) = &output {
-                                streamed = true;
-                            }
-                            emit_shell_progress(
-                                InterpreterEvent::from(output),
-                                shell,
-                                &mut pending_text,
-                                emit,
-                            );
-                        }
-                        if completed_tool {
-                            activity.observe_event(&event, &queue_item_id, emit);
-                        }
+                    TurnProgress::Message(text) => {
+                        streamed = true;
+                        activity.finish(emit);
+                        emit_shell_progress(
+                            InterpreterEvent::AssistantText(text),
+                            shell,
+                            &mut pending_text,
+                            emit,
+                        );
+                    }
+                    TurnProgress::AttemptStarted { attempt } => {
+                        activity.attempt_started(attempt, emit);
+                    }
+                    TurnProgress::Failed(reason) => {
+                        emit_shell_progress(
+                            InterpreterEvent::Error(reason),
+                            shell,
+                            &mut pending_text,
+                            emit,
+                        );
                     }
                 }
             }
@@ -1926,41 +1921,11 @@ impl ActivityTracker {
         }
     }
 
-    fn observe_event(
-        &mut self,
-        event: &Event,
-        queue_item_id: &QueueItemId,
-        emit: &mut dyn FnMut(InterpreterEvent),
-    ) {
-        match event.event_type.as_str() {
-            TOOL_STARTED_EVENT => self.tool_started(emit),
-            TOOL_COMPLETED_EVENT | TOOL_FAILED_EVENT => self.tool_finished(emit),
-            MODEL_CALL_EVENT => {
-                let content = event
-                    .payload
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if !content.is_empty() {
-                    self.finish(emit);
-                }
-            }
-            ATTEMPT_STARTED_EVENT => {
-                let same_item = event.payload.get("queue_item_id").and_then(Value::as_str)
-                    == Some(queue_item_id.as_str());
-                let attempt = event
-                    .payload
-                    .get("attempt_number")
-                    .and_then(Value::as_u64)
-                    .and_then(|number| usize::try_from(number).ok())
-                    .unwrap_or(1);
-                if same_item && attempt > self.attempt {
-                    self.attempt = attempt;
-                    self.running_tools = 0;
-                    self.start(ActivityKind::Thinking { attempt }, emit);
-                }
-            }
-            _other => {}
+    fn attempt_started(&mut self, attempt: usize, emit: &mut dyn FnMut(InterpreterEvent)) {
+        if attempt > self.attempt {
+            self.attempt = attempt;
+            self.running_tools = 0;
+            self.start(ActivityKind::Thinking { attempt }, emit);
         }
     }
 

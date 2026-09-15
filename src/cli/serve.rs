@@ -9,8 +9,7 @@
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use clap::Args;
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
@@ -18,12 +17,11 @@ use serde::Serialize;
 use serde_json::Map;
 
 use crate::host::runtime_services::{
-    RuntimeLease, RuntimeLifecycleErrorKind, RuntimeMetadata, RuntimeOwnerMode, RuntimePaths,
-    RuntimePhase,
+    RuntimeLease, RuntimeMetadata, RuntimeOwnerMode, RuntimePaths, RuntimePhase,
 };
 use crate::host::{
-    ActiveProjectStatus, ApplicationState, ControlClient, RemoteError, RuntimeStatus, Server,
-    check_project_models,
+    ActiveProjectStatus, ApplicationState, ControlClient, OwnedRuntime, OwnedRuntimeStart,
+    OwnershipError, RemoteError, RuntimeStatus, Server, check_project_models,
 };
 
 use super::args::SharedArgs;
@@ -327,59 +325,29 @@ async fn serve(
     paths: RuntimePaths,
     mode: RuntimeOwnerMode,
 ) -> Result<u8, CliError> {
-    fs::create_dir_all(paths.state_dir())?;
-    let lease = match RuntimeLease::acquire(paths.clone()) {
-        Ok(lease) => lease,
-        Err(error) if error.kind() == RuntimeLifecycleErrorKind::LeaseHeld => {
-            return join_running_runtime(&paths, mode).await;
-        }
+    let start = match mode {
+        RuntimeOwnerMode::Foreground => OwnedRuntimeStart::Foreground,
+        RuntimeOwnerMode::Detached => OwnedRuntimeStart::Detached,
+    };
+    let instance_id = uuid::Uuid::new_v4().to_string();
+    let owned = match OwnedRuntime::bind(&workspace, paths.clone(), start, &instance_id).await {
+        Ok(owned) => owned,
+        Err(OwnershipError::LeaseHeld) => return join_running_runtime(&paths, mode).await,
         Err(error) => return Err(session_backend_error(error)),
     };
-    lease
-        .reconcile_stale_sockets()
-        .map_err(session_backend_error)?;
-    let state = match mode {
-        RuntimeOwnerMode::Foreground => ApplicationState::start(&workspace, &paths),
-        RuntimeOwnerMode::Detached => ApplicationState::start_sessions(&workspace, &paths),
-    };
-    let state = Arc::new(state.map_err(session_backend_error)?);
     if mode == RuntimeOwnerMode::Foreground {
-        warn_about_models(&state).await?;
+        warn_about_models(owned.state()).await?;
     }
-    let instance_id = uuid::Uuid::new_v4().to_string();
-    let server = Server::bind(Arc::clone(&state), &paths, &instance_id)
-        .await
-        .map_err(session_backend_error)?;
-    let mut metadata = RuntimeMetadata::new(
-        &instance_id,
-        std::process::id(),
-        mode,
-        RuntimePhase::Running,
-        &workspace,
-        &paths,
-        now_ms()?,
-    );
-    lease
-        .write_metadata(&metadata)
-        .map_err(session_backend_error)?;
     println!(
         "Runtime is running.\nPID: {}\nPress Ctrl-C to stop.",
-        metadata.pid
+        std::process::id()
     );
     io::stdout().flush()?;
-    let mut host_shutdown = server.host_shutdown();
-    let wait = wait_for_shutdown(&server, &mut host_shutdown).await;
-    metadata.phase = RuntimePhase::Stopping;
-    let metadata_result = lease.write_metadata(&metadata);
-    let sockets_result = server.shutdown().await;
-    let runtime_result = state.shutdown();
-    let remove_result = lease.remove_metadata(&instance_id);
-    drop(lease);
+    let mut host_shutdown = owned.server().host_shutdown();
+    let wait = wait_for_shutdown(owned.server(), &mut host_shutdown).await;
+    let stopped = owned.stop().await;
     wait.map_err(session_backend_error)?;
-    metadata_result.map_err(session_backend_error)?;
-    sockets_result.map_err(session_backend_error)?;
-    runtime_result.map_err(session_backend_error)?;
-    remove_result.map_err(session_backend_error)?;
+    stopped.map_err(session_backend_error)?;
     println!("Runtime stopped.");
     Ok(0)
 }
@@ -649,11 +617,4 @@ async fn control_health(path: &Path, instance_id: &str) -> Result<(), RemoteErro
     let mut client = ControlClient::connect(path).await?;
     client.verify_instance(instance_id)?;
     client.ping().await
-}
-
-fn now_ms() -> Result<i64, CliError> {
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io_error)?;
-    i64::try_from(duration.as_millis()).map_err(io_error)
 }

@@ -31,6 +31,7 @@ mod host_model;
 pub mod interactive;
 pub mod journal_read;
 pub mod local_server;
+pub mod owned_runtime;
 pub mod mcp;
 pub mod plugins;
 pub mod project_revision;
@@ -56,6 +57,7 @@ pub use interactive::{
 };
 pub use journal_read::{JournalRead, RemoteJournal};
 pub use local_server::LocalServer;
+pub use owned_runtime::{OwnedRuntime, OwnedRuntimeStart, OwnershipError};
 pub use mcp::{McpClient, McpError};
 pub use project_revision::{
     ActiveAgent, ActiveProjectStatus, ExecutorProfile, ExecutorReuse, Project, ProjectError,
