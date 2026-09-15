@@ -1,8 +1,9 @@
 //! Attaches a human terminal to the live VM shell without starting a model turn.
 use super::{
     CliError,
-    args::{SharedArgs, TerminalArgs},
+    args::{AttachArgs, SharedArgs},
 };
+use crate::interpreter::SessionHost as _;
 use nix::sys::termios::{self, SetArg, Termios};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
@@ -37,16 +38,25 @@ fn exchange(connection: &mut BufReader<UnixStream>, request: Value) -> io::Resul
     }
     Ok(response)
 }
-pub(super) fn run(args: TerminalArgs, shared: SharedArgs) -> Result<u8, CliError> {
+pub(super) fn run(args: AttachArgs, shared: SharedArgs) -> Result<u8, CliError> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(io::Error::other("ansi shell requires a terminal").into());
+        return Err(io::Error::other("ansi attach --shell requires a terminal").into());
     }
     let database = super::session::attachment_database(shared.session_store, &args.session)?;
+    let runtime_socket = match args.attach {
+        Some(socket) => socket,
+        None => super::session::served_socket(&database)?
+            .ok_or_else(|| io::Error::other("no runtime serves this session"))?,
+    };
+    let host = crate::host::InteractiveHost::connect_session(&runtime_socket, &args.session)
+        .map_err(super::session_backend_error)?;
+    let session = host.session_name().to_owned();
+    drop(host);
     let socket = crate::host::terminal::socket_path(&database)?;
     let stream = UnixStream::connect(socket).map_err(|error| {
         io::Error::new(
             error.kind(),
-            format!("this session has no reachable VM terminal; host shells retain their existing shell integration ({error})"),
+            format!("this session has no reachable VM terminal ({error})"),
         )
     })?;
     stream.set_read_timeout(Some(Duration::from_secs(910)))?;
@@ -56,7 +66,7 @@ pub(super) fn run(args: TerminalArgs, shared: SharedArgs) -> Result<u8, CliError
     let (rows, columns) = size();
     let attached = exchange(
         &mut connection,
-        json!({"action":"attach","session":args.session,"rows":rows,"columns":columns}),
+        json!({"action":"attach","session":session,"rows":rows,"columns":columns}),
     )?;
     let generation = attached["generation"]
         .as_u64()

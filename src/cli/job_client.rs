@@ -24,13 +24,11 @@ const WAIT_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 pub(super) enum JobAction<'a> {
     /// Queues a new job.
     Admit(Admission<'a>),
-    /// Lists every job and every failed setup.
-    List,
     /// Shows one job by id or unique prefix.
     Show { id: &'a str },
     /// Cancels a job and its descendants.
     Cancel { id: &'a str },
-    /// Queues a follow-up in a job's worktree.
+    /// Queues a follow-up in a delegated job.
     Send { id: &'a str, text: &'a str },
     /// Answers a job's pending question; a terminal answer names the claim
     /// it fulfils, an administrative one does not.
@@ -39,12 +37,8 @@ pub(super) enum JobAction<'a> {
         text: &'a str,
         claim: Option<QuestionClaim<'a>>,
     },
-    /// Asks the supervising human or agent a question.
-    Ask { text: &'a str },
     /// Lists a job's questions.
     Questions { id: &'a str },
-    /// Shows one question and its answer once ready.
-    QuestionShow { question_id: &'a str },
     /// Claims a question for this process's terminal.
     ClaimInput {
         id: &'a str,
@@ -92,10 +86,9 @@ impl JobAction<'_> {
                 "history_notice": admission.history_notice,
                 "strict_filter": admission.strict_filter,
             }),
-            Self::List => json!({"action": "list"}),
             Self::Show { id } => json!({"action": "show", "id": id}),
-            Self::Cancel { id } => json!({"action": "cancel", "id": id}),
             Self::Send { id, text } => json!({"action": "send", "id": id, "text": text}),
+            Self::Cancel { id } => json!({"action": "cancel", "id": id}),
             Self::Answer { id, text, claim } => match claim {
                 Some(claim) => json!({
                     "action": "answer",
@@ -106,11 +99,7 @@ impl JobAction<'_> {
                 }),
                 None => json!({"action": "answer", "id": id, "text": text}),
             },
-            Self::Ask { text } => json!({"action": "ask", "text": text}),
             Self::Questions { id } => json!({"action": "questions", "id": id}),
-            Self::QuestionShow { question_id } => {
-                json!({"action": "question_show", "question_id": question_id})
-            }
             Self::ClaimInput { id, claim, pid } => json!({
                 "action": "claim_input",
                 "id": id,
@@ -140,14 +129,11 @@ impl JobAction<'_> {
         match self {
             Self::WaitOff { id: _id } => true,
             Self::Admit(_)
-            | Self::List
             | Self::Show { .. }
-            | Self::Cancel { .. }
             | Self::Send { .. }
+            | Self::Cancel { .. }
             | Self::Answer { .. }
-            | Self::Ask { .. }
             | Self::Questions { .. }
-            | Self::QuestionShow { .. }
             | Self::ClaimInput { .. }
             | Self::WaitOn { .. }
             | Self::HistoryNotice { .. } => false,
@@ -283,16 +269,6 @@ impl JobReply {
             },
         })
     }
-}
-
-/// The stable id of a job in a listing.
-pub(super) fn job_id(job: &Value) -> Option<&str> {
-    job["id"].as_str()
-}
-
-/// The worktree of a job in a listing.
-pub(super) fn job_workspace(job: &Value) -> Option<&Path> {
-    job["workspace"]["directory"].as_str().map(Path::new)
 }
 
 /// The first question of `questions` still waiting for an answer.

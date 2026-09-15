@@ -98,7 +98,7 @@ fn terminal_input_error(error: impl std::fmt::Display) -> CliError {
 }
 
 pub(super) fn attach(
-    args: super::args::ReplArgs,
+    args: super::args::AttachArgs,
     shared: super::args::SharedArgs,
 ) -> Result<u8, CliError> {
     use super::session::{CancellationSignal, Signals};

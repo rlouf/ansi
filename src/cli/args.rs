@@ -63,32 +63,18 @@ impl SharedArgs {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum Command {
-    #[command(about = "Attach the conversational frontend to an existing session")]
-    Repl(ReplArgs),
-    #[command(about = "Attach your terminal to an existing VM Bash session")]
-    Shell(TerminalArgs),
-    #[command(about = "Emit integration for the current interactive zsh")]
-    Init(InitArgs),
     #[command(about = "Inspect recorded human and agent commands without running a turn")]
     History(HistoryArgs),
-    #[command(about = "List durable agent jobs across terminals")]
-    Jobs(JsonArgs),
-    #[command(about = "Follow a job and answer its pending questions")]
+    #[command(about = "Attach to a session’s conversation, or its VM shell with --shell")]
     Attach(AttachArgs),
-    #[command(about = "Start a new background agent session and print its name")]
+    #[command(about = "Start a new background agent session and print its ID")]
     Spawn(SpawnArgs),
-    #[command(about = "Inspect a job's result, lineage, and worktree")]
-    Show(JobArgs),
-    #[command(about = "Wait for a durable job and return its answer and status")]
-    Wait(JobArgs),
-    #[command(about = "Cancel a job and all its descendants")]
-    Cancel(JobArgs),
-    #[command(about = "Queue a follow-up in a job's existing worktree")]
-    Send(JobMessageArgs),
-    #[command(about = "Ask the supervising human or agent a durable question")]
-    Ask(AskArgs),
-    #[command(about = "Answer a job's pending question")]
-    Answer(JobMessageArgs),
+    #[command(about = "Cancel a session’s active turns and descendants")]
+    Cancel(SessionControlArgs),
+    #[command(about = "Wait for the latest turn in a session and print its answer")]
+    Wait(SessionControlArgs),
+    #[command(about = "Queue a follow-up in an existing session")]
+    Send(SessionMessageArgs),
     #[command(
         about = "Generate a shell completion script",
         long_about = "Generate ansi command and option completions for a supported shell.",
@@ -128,23 +114,19 @@ pub(super) enum Command {
 }
 
 #[derive(Debug, Args)]
-pub(super) struct InitArgs {
-    #[arg(value_name = "SHELL", value_parser = ["zsh"])]
-    pub(super) shell: String,
-    #[arg(
-        long,
-        value_name = "SESSION",
-        help = "Explicitly bind this shell to an existing session"
-    )]
-    pub(super) session: Option<String>,
-}
-
-#[derive(Debug, Args)]
-pub(super) struct JobArgs {
-    #[arg(id = "job_id", value_name = "JOB", help = "Job ID or unique prefix")]
+pub(super) struct SessionControlArgs {
+    #[arg(value_name = "SESSION", help = "Session name, ID, or unique prefix")]
     pub(super) id: String,
     #[arg(long)]
     pub(super) json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(super) struct SessionMessageArgs {
+    #[arg(value_name = "SESSION")]
+    pub(super) session: String,
+    #[arg(value_name = "TEXT")]
+    pub(super) text: String,
 }
 
 #[derive(Debug, Args)]
@@ -153,6 +135,13 @@ pub(super) struct AttachArgs {
     pub(super) session: String,
     #[arg(long, help = "Attach to the session's VM shell")]
     pub(super) shell: bool,
+    #[arg(
+        long,
+        conflicts_with = "shell",
+        value_name = "SOCKET",
+        help = "Connect through this runtime socket"
+    )]
+    pub(super) attach: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -165,20 +154,6 @@ pub(super) struct SpawnArgs {
     pub(super) agent: Option<String>,
     #[arg(long)]
     pub(super) model: Option<String>,
-}
-
-#[derive(Debug, Args)]
-pub(super) struct JobMessageArgs {
-    #[arg(id = "job_id", value_name = "JOB", help = "Job ID or unique prefix")]
-    pub(super) id: String,
-    #[arg(value_name = "TEXT")]
-    pub(super) text: String,
-}
-
-#[derive(Debug, Args)]
-pub(super) struct AskArgs {
-    #[arg(value_name = "QUESTION")]
-    pub(super) question: String,
 }
 
 #[derive(Debug, Args)]
@@ -290,9 +265,9 @@ pub(super) struct CliSessionArgs {
 pub(super) struct PersistenceArgs {
     #[arg(
         long = "new",
-        conflicts_with_all = ["resume", "continue_session", "choose", "ephemeral", "name"],
+        conflicts_with_all = ["resume", "continue_session", "ephemeral", "name"],
         help_heading = "Sessions",
-        help = "Start a fresh conversation in the integrated zsh; optionally provide a prompt"
+        help = "Start a fresh conversation; optionally provide a prompt"
     )]
     pub(super) new_session: bool,
     #[arg(
@@ -312,13 +287,6 @@ pub(super) struct PersistenceArgs {
     pub(super) continue_session: bool,
     #[arg(
         long,
-        conflicts_with_all = ["ephemeral", "resume", "continue_session", "name", "jsonl"],
-        help_heading = "Sessions",
-        help = "Pick a session from a numbered list before starting"
-    )]
-    pub(super) choose: bool,
-    #[arg(
-        long,
         value_name = "NAME",
         conflicts_with_all = ["ephemeral", "resume", "continue_session"],
         help_heading = "Sessions",
@@ -327,7 +295,7 @@ pub(super) struct PersistenceArgs {
     pub(super) name: Option<String>,
     #[arg(
         long,
-        conflicts_with_all = ["session_store", "resume", "continue_session", "name", "choose"],
+        conflicts_with_all = ["session_store", "resume", "continue_session", "name"],
         help_heading = "Sessions",
         help = "Keep this run's sessions in a temporary database that is discarded on exit"
     )]
@@ -336,7 +304,7 @@ pub(super) struct PersistenceArgs {
         long,
         conflicts_with = "attach",
         help_heading = "Runtime",
-        help = "Run the runtime in this process even if a server is serving the database"
+        help = "Run a native development runtime in this process; no automatic VM setup"
     )]
     pub(super) local: bool,
     #[arg(
@@ -344,25 +312,6 @@ pub(super) struct PersistenceArgs {
         value_name = "SOCKET",
         help_heading = "Runtime",
         help = "Attach to the server listening on this socket instead of the default"
-    )]
-    pub(super) attach: Option<PathBuf>,
-}
-
-#[derive(Debug, clap::Args)]
-pub(super) struct TerminalArgs {
-    #[arg(long, help = "Running agent session ID or unambiguous prefix")]
-    pub(super) session: String,
-}
-
-/// `ansi repl` selects a served session and, optionally, the socket that serves it.
-#[derive(Debug, clap::Args)]
-pub(super) struct ReplArgs {
-    #[arg(long, help = "Running agent session ID or unambiguous prefix")]
-    pub(super) session: String,
-    #[arg(
-        long,
-        value_name = "SOCKET",
-        help = "Attach through this runtime socket instead of the local store's; the REPL then reads nothing from disk, so an ssh-forwarded socket suffices"
     )]
     pub(super) attach: Option<PathBuf>,
 }

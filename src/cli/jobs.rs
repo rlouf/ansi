@@ -6,15 +6,13 @@ use std::env;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
 
 use ansi_dispatch::Dispatch;
 use serde_json::Value;
 
 use super::args::{CliSessionArgs, SharedArgs};
 use super::job_client::{
-    Admission, JobAction, JobClient, JobReply, LEASE_VARIABLE, QuestionClaim, job_id,
-    job_workspace, open_question,
+    Admission, JobAction, JobClient, JobReply, LEASE_VARIABLE, QuestionClaim, open_question,
 };
 use super::output::{CliOutput, EventEncoding};
 use super::session::{
@@ -28,20 +26,6 @@ use crate::host::{
 use crate::interpreter::{InterpreterError, SessionHost, StepBudget, TurnOutcome};
 use crate::transcript::SessionError;
 use crate::ui::terminal::{TerminalQuestion, background_process, runs_as_filter};
-
-/// How often `ansi ask` checks for its answer.
-const ANSWER_POLL_INTERVAL: Duration = Duration::from_millis(25);
-
-/// The administrative job commands, as `ansi jobs`, `ansi show`, and their
-/// siblings invoke them.
-pub(super) enum JobCommand {
-    List,
-    Show { id: String },
-    Cancel { id: String },
-    Send { id: String, text: String },
-    Answer { id: String, text: String },
-    Ask { text: String },
-}
 
 /// Reports whether a prompt should run as a durable job rather than a
 /// foreground turn: the process is backgrounded, runs under an executor
@@ -150,7 +134,6 @@ fn reject_delegation_options(args: &CliSessionArgs, delegator: Delegator) -> Res
         || args.persistence.local
         || args.persistence.resume.is_some()
         || args.persistence.continue_session
-        || args.persistence.choose
         || args.persistence.name.is_some()
     {
         return Err(usage_error(
@@ -224,7 +207,7 @@ impl QuestionClient {
         let text = question["text"].as_str().unwrap_or_default().to_owned();
         if self.client.delegated() {
             return Err(poll_error(format!(
-                "job-needs-input: {session}: {text}. Use ansi answer {session} 'answer', then ansi wait {session}; escalate with ansi ask if needed."
+                "job-needs-input: {session}: {text}. Attach to the session to respond."
             )));
         }
         let claim = self.client.call(JobAction::ClaimInput {
@@ -294,87 +277,23 @@ pub(super) fn configure_questions(
     Ok(())
 }
 
-fn run_ask(client: &JobClient, text: &str) -> Result<u8, CliError> {
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let received = Arc::new(AtomicUsize::new(0));
-    let _signal = CancellationSignal::register(
-        Arc::clone(&cancelled),
-        Arc::clone(&received),
-        Signals::InterruptAndTerminate,
-    )?;
-    let asked = client.call(JobAction::Ask { text })?;
-    let question_id = asked["question_id"].as_str().unwrap_or_default();
-    loop {
-        if cancelled.load(Ordering::SeqCst) {
-            return Ok(interruption_exit_code(&received));
-        }
-        let question = client.call(JobAction::QuestionShow { question_id })?;
-        if let Some(answer) = question["answer"]["text"].as_str()
-            && question["ready"] != false
-        {
-            println!("{answer}");
-            return Ok(0);
-        }
-        std::thread::sleep(ANSWER_POLL_INTERVAL);
-    }
-}
-
-pub(super) fn run_job_admin(
+pub(super) fn run_cancel(
     shared: SharedArgs,
-    command: JobCommand,
+    id: &str,
     format: OutputFormat,
 ) -> Result<u8, CliError> {
-    let database = shared.database()?;
+    let database = super::session::attachment_database(shared.session_store.clone(), id)?;
     let workspace = shared.workspace()?;
     let client = JobClient::ensure(&workspace, &database)?;
-    let value = match &command {
-        JobCommand::List => client.call(JobAction::List)?,
-        JobCommand::Show { id } => client.call(JobAction::Show { id })?,
-        JobCommand::Cancel { id } => client.call(JobAction::Cancel { id })?,
-        JobCommand::Send { id, text } => client.call(JobAction::Send { id, text })?,
-        JobCommand::Answer { id, text } => client.call(JobAction::Answer {
-            id,
-            text,
-            claim: None,
-        })?,
-        JobCommand::Ask { text } => return run_ask(&client, text),
-    };
-    let listing = match command {
-        JobCommand::List => true,
-        JobCommand::Show { .. }
-        | JobCommand::Cancel { .. }
-        | JobCommand::Send { .. }
-        | JobCommand::Answer { .. }
-        | JobCommand::Ask { .. } => false,
-    };
-    if listing && format == OutputFormat::Text {
-        print_job_listing(&value);
-        return Ok(0);
+    let value = client.call(JobAction::Cancel { id })?;
+    match format {
+        OutputFormat::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(session_backend_error)?
+        ),
+        OutputFormat::Text => println!("Cancelled {}", value["id"].as_str().unwrap_or(id)),
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&value).map_err(session_backend_error)?
-    );
     Ok(0)
-}
-
-fn print_job_listing(value: &Value) {
-    for job in value["jobs"].as_array().into_iter().flatten() {
-        println!(
-            "{}  {}  {}  {}",
-            job_id(job).unwrap_or_default(),
-            job["status"].as_str().unwrap_or_default(),
-            job["objective"].as_str().unwrap_or_default(),
-            job_workspace(job).unwrap_or(Path::new("")).display()
-        );
-    }
-    for setup in value["setups"].as_array().into_iter().flatten() {
-        println!(
-            "{}  setup_failed  {}",
-            setup["id"].as_str().unwrap_or_default(),
-            setup["directory"].as_str().unwrap_or_default()
-        );
-    }
 }
 
 pub(super) fn run_job_attachment(

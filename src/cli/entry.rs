@@ -9,12 +9,12 @@ use clap_complete::Shell;
 
 use super::args::{Cli, CliSessionArgs, Command, SharedArgs};
 use super::inspect::{run_agents, run_events, run_queue, run_sessions};
-use super::jobs::{JobCommand, delegates, run_delegation, run_job_admin, run_job_attachment};
+use super::jobs::{delegates, run_cancel, run_delegation};
 use super::output::EventEncoding;
 use super::plugins::run_plugins;
 use super::serve::{run_restart, run_serve, run_status, run_stop};
 use super::session::run_session;
-use super::shell::{run_history, run_init, run_shell_control, shell_turn_lock};
+use super::shell::{run_history, run_shell_control, shell_turn_lock};
 use super::shim::run_shell_helper;
 use super::{CliError, OutputFormat, io_error, usage_error};
 use crate::ui::terminal::{stderr_is_terminal, zsh};
@@ -78,18 +78,11 @@ pub fn run_coding_cli() -> ExitCode {
         }
         Some(Command::Spawn(_args)) => true,
         Some(
-            Command::Repl(_)
-            | Command::Shell(_)
-            | Command::Init(_)
-            | Command::History(_)
-            | Command::Jobs(_)
+            Command::History(_)
             | Command::Attach(_)
-            | Command::Show(_)
-            | Command::Wait(_)
             | Command::Cancel(_)
             | Command::Send(_)
-            | Command::Ask(_)
-            | Command::Answer(_)
+            | Command::Wait(_)
             | Command::Completions(_)
             | Command::Serve(_)
             | Command::Status(_)
@@ -212,70 +205,22 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
     };
     reject_run_options(&session)?;
     match command {
-        Command::Repl(args) => super::repl::attach(args, shared),
-        Command::Shell(args) => super::terminal::run(args, shared),
-        Command::Init(args) => run_init(args, shared),
         Command::History(args) => run_history(args, shared),
-        Command::Jobs(args) => run_job_admin(
-            shared,
-            JobCommand::List,
-            OutputFormat::from_json_flag(args.json),
-        ),
-        Command::Show(args) => run_job_admin(
-            shared,
-            JobCommand::Show { id: args.id },
-            OutputFormat::from_json_flag(args.json),
-        ),
-        Command::Cancel(args) => run_job_admin(
-            shared,
-            JobCommand::Cancel { id: args.id },
-            OutputFormat::from_json_flag(args.json),
-        ),
+        Command::Cancel(args) => {
+            run_cancel(shared, &args.id, OutputFormat::from_json_flag(args.json))
+        }
+        Command::Send(args) => super::session::send(shared, &args.session, args.text),
+        Command::Wait(args) => {
+            super::session::wait(shared, &args.id, EventEncoding::from_jsonl_flag(args.json))
+        }
         Command::Spawn(args) => super::session::spawn(args, session, shared),
         Command::Attach(args) => {
             if args.shell {
-                super::terminal::run(
-                    super::args::TerminalArgs {
-                        session: args.session,
-                    },
-                    shared,
-                )
+                super::terminal::run(args, shared)
             } else {
-                super::repl::attach(
-                    super::args::ReplArgs {
-                        session: args.session,
-                        attach: None,
-                    },
-                    shared,
-                )
+                super::repl::attach(args, shared)
             }
         }
-        Command::Wait(args) => {
-            run_job_attachment(shared, &args.id, EventEncoding::from_jsonl_flag(args.json))
-        }
-        Command::Send(args) => run_job_admin(
-            shared,
-            JobCommand::Send {
-                id: args.id,
-                text: args.text,
-            },
-            OutputFormat::Text,
-        ),
-        Command::Answer(args) => run_job_admin(
-            shared,
-            JobCommand::Answer {
-                id: args.id,
-                text: args.text,
-            },
-            OutputFormat::Text,
-        ),
-        Command::Ask(args) => run_job_admin(
-            shared,
-            JobCommand::Ask {
-                text: args.question,
-            },
-            OutputFormat::Text,
-        ),
         Command::Completions(args) => {
             reject_shared_options(&shared, "completions")?;
             let completion = completion_script(args.shell);
@@ -352,8 +297,7 @@ pub(super) fn completion_script(shell: Shell) -> Vec<u8> {
         return completion;
     }
     let completion = String::from_utf8(completion).expect("clap emits UTF-8 completion scripts");
-    let executable = env::current_exe().expect("the CLI executable was resolved at startup");
-    zsh::completion_script(&completion, &executable).into_bytes()
+    zsh::completion_script(&completion).into_bytes()
 }
 
 fn render_completion_guidance(shell: Shell) {

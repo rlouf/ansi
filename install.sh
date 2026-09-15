@@ -150,10 +150,10 @@ else
     [ -f "$candidate_binary" ] && [ ! -L "$candidate_binary" ] || fail 'Release does not contain a regular ansi binary.'
     chmod +x "$candidate_binary"
 fi
-"$candidate_binary" init zsh > "$temporary_directory/init.zsh" ||
-    fail 'The installed binary could not initialize zsh; startup configuration was not changed.'
-[ -s "$temporary_directory/init.zsh" ] || fail 'The installed binary returned an empty zsh initializer.'
-"$target_shell" -f -n "$temporary_directory/init.zsh" || fail 'The installed zsh initializer has invalid syntax.'
+"$candidate_binary" completions zsh > "$temporary_directory/completions.zsh" ||
+    fail 'The installed binary could not generate zsh completions; startup configuration was not changed.'
+[ -s "$temporary_directory/completions.zsh" ] || fail 'The installed binary returned an empty zsh completion script.'
+"$target_shell" -f -n "$temporary_directory/completions.zsh" || fail 'The installed zsh completion script has invalid syntax.'
 
 if [ "$mode" = release ]; then
     mkdir -p "$install_root/bin" || fail 'Cannot create the installation directory.'
@@ -186,7 +186,7 @@ printf '%s\n' \
     "  *:${quoted_bin}:*) ;;" \
     "  *) export PATH=${quoted_bin}:\"\$PATH\" ;;" \
     'esac' \
-    "source <(command ${quoted_binary} init zsh)" \
+    "source <(command ${quoted_binary} completions zsh)" \
     "$block_end" > "$temporary_directory/block.zsh"
 
 startup_temporary=$(mktemp "$startup_parent/.ansi-zshrc.XXXXXX") || fail 'Cannot prepare the zsh startup update.'

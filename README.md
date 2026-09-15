@@ -10,14 +10,12 @@ watching.
 
 ## See it work
 
-![The ansi REPL answering a request and staging commands](demo/repl-demo.gif)
-
 ```console
 $ cd my-project
 $ cargo test 2>&1 | ansi 'Fix the failing parser tests'
 Fixed escaped delimiters and added a regression test.
 
-$ ansi 'Does the fix preserve escaped delimiters?'
+$ ansi --continue 'Does the fix preserve escaped delimiters?'
 Yes. The added regression test exercises them.
 
 $ ansi history
@@ -26,12 +24,25 @@ $ ansi history
 $ git diff
 ```
 
-The next human prompt stays in zsh, and executed agent commands are available
-through the same native history as your commands.
+`ansi '<prompt>'` runs in the session's VM shell and blocks until the turn
+finishes. Progress is displayed below your command; redirected stdout contains
+the final answer and progress goes to stderr. Your workspace is mounted at
+`/workspace`, so edits are visible both locally and inside the VM.
+
+To leave an agent working while you use your terminal:
+
+```sh
+session=$(ansi spawn 'Fix the failing parser tests')
+ansi attach "$session"          # conversation and progress
+ansi attach --shell "$session"  # interactive access to its VM shell
+```
+
+`spawn` starts a new session, returns immediately, and prints only its session
+ID. `--name NAME` gives it an additional name for later attachment or resumption.
+Both modes use the same durable runtime. Detaching leaves the agent running.
 
 `ansi --continue` resumes the most recently active session in the current
-workspace; `ansi --resume SESSION` picks one by name or id, and `ansi --choose`
-offers a numbered list. `ansi --name NAME` names a new session and `ansi
+workspace; `ansi --resume SESSION` picks one by name or id. `ansi --name NAME` names a new session and `ansi
 sessions rename SESSION NAME` names any session. `ansi sessions show SESSION
 --turn N` replays a turn from the journal, and `--request` on it shows the exact
 request that turn sent.
@@ -78,171 +89,42 @@ verification, or initializer checks leave startup configuration unchanged.
 An existing runtime is restarted with the new executable, preserving its
 workspace and database. A stopped runtime stays stopped.
 
-Open a new zsh after installation. To opt in from the current interactive zsh
-when the binary is already on PATH:
+### Use the CLI
 
-```zsh
-source <(ansi init zsh)
+No shell integration is required. These commands work from any supported shell:
+
+```sh
 ansi 'Explain this repository'
 git diff | ansi 'Review this change' > review.md
-ansi 'Fix the issue you found'
-ansi history
+ansi --continue 'Fix the issue you found'
+ansi spawn --name tests 'Fix the failing tests'
+ansi attach tests
+ansi attach --shell tests
 ```
 
-The shell stays in the same window. Each call continues its bound conversation;
-there is no second prompt. The current directory is sent on every
-request while the project root stays fixed. Thinking, tool activity, and status
-go to stderr; intermediate model messages are omitted from both streams.
-When both streams are terminals, the final
-answer is displayed on stderr with the same indentation as tool results.
-Otherwise stdout contains only the exact final answer or artifact. Execution
-is YOLO. Ctrl-C cancels input collection or the active turn and returns to zsh.
+A prompt runs one turn and returns its exit status. Plain `ansi` opens the REPL.
+Use `--continue` or `--resume SESSION` for a follow-up; ordinary invocations
+start a fresh conversation. `spawn` always starts a new background session in
+the selected workspace, without creating a separate Git worktree.
 
-Each turn records its own execution directory. Conversation history stays
-shared; execution and replay use each turn's context.
+Agent commands execute automatically in the VM. There is no host command staging,
+YOLO flag, command injection, or agent history import into your login shell.
+Send local output as evidence explicitly through stdin. The runtime retains
+agent commands and results for inspection.
 
-The session remembers the conversation; each request is a distinct foreground
-job, represented by the runtime's existing turn and run IDs. Finishing a job
-leaves the session available for the next request.
+On first use, ANSI prepares the VM before reading stdin, so piped evidence
+survives setup. The bundled VM supports Apple Silicon macOS and Linux with KVM. Other
+platforms can use a remote runtime, or the explicit native development options
+`--local` and `--ephemeral`. Those options do not automatically prepare a VM.
+A configured VM backend is still used with either option.
 
-New interactive shells bind fresh, even with an inherited `ANSI_SESSION`.
-Re-sourcing is idempotent. To select an existing conversation explicitly, use
-its full session ID:
+The installer configures PATH and Zsh completions using `ansi completions zsh`.
+Restart shells that loaded an older integration after upgrading.
+For other shells, use `ansi completions SHELL`.
 
-```zsh
-source <(ansi init zsh --session session-ID)
-```
-
-Use `ansi --new` to start a fresh conversation in the current directory without
-calling the model, or `ansi --new 'prompt'` to start it with a request. Run this
-in the owning shell, outside a pipeline or subshell. Earlier sessions and native
-shell history remain available. `clear` and Ctrl-L keep their normal behavior
-and do not change the conversation.
-
-The shell function supplies explicit continuation metadata. Ordinary binary
-invocations inherit lineage through `ANSI_SESSION` and create child jobs.
-`env -u ANSI_SESSION ansi 'A separate request'` removes that parent and starts
-an independent one-shot request. Only one foreground client may submit to a
-bound session at once. Background children have independent sessions.
-
-The integration keeps human command text, cwd, and start time in memory during
-execution, then records them with the end time and submitted-line status in one
-capture call when the shell returns to its prompt.
-
-The integration does **not** capture terminal output. Shell hooks see the
-command line and its exit status; the bytes a command prints go directly to the
-terminal, and only the terminal emulator or a PTY placed in front of the shell
-can read them. ANSI does not put itself in that path. Pipe or redirect evidence
-into the next request explicitly:
-
-```zsh
-cargo test 2>&1 | ansi 'Why do these tests fail?'
-```
-
-Human observations precede the instruction as tagged user data. Agent command
-outputs stay attached to their actual Bash calls.
-Commands actually executed by the agent, including failed commands and
-multiline scripts and descendant jobs, are inserted into native zsh history at
-the next free prompt after an ANSI turn or child completion. Ordinary commands
-and inspection calls do not poll agent history; output pipelines and unsuccessful
-turns still trigger import. A completion sets a notice checked by the existing
-prompt hook; it does not interrupt an editor or launch a process on idle prompts.
-Up-arrow and Ctrl-R recall them; the journal retains attribution and cwd:
-
-```zsh
-ansi history --json
-ansi history --after 120
-ansi history --object b3:... # use an object_id or output_object_id from history
-ansi sessions show "$ANSI_SESSION" --last --output
-ansi events --session "$ANSI_SESSION"
-ansi events --type runtime.attempt.completed --session "$ANSI_SESSION"
-```
-
-Human and agent commands become immutable CAS records as they are captured,
-before a subsequent prompt selects them as context. Human commands have one
-completed record containing both timestamps; agent start and completion have
-separate records linked by execution ID. Repeated identical commands remain
-distinct executions. Journal events reference those records, and `ansi history --json`
-includes their `object_id` values. `ansi history --object ADDRESS` returns the
-original record as JSON without running a model or requiring a current session.
-Agent records also reference captured output, bounded to 12,000 characters per
-stream with explicit truncation flags. Human terminal output is still supplied
-through explicit input.
-
-This development storage format does not migrate earlier inline command
-records. Start a new interactive shell after upgrading from an earlier build;
-its fresh binding uses the new format.
-
-Native history persistence and pruning remain controlled by zsh settings. ANSI
-leaves widgets and keybindings untouched and adds its capture hooks alongside
-existing hooks. ANSI does not
-replay execution hooks or write to Atuin's database. Other history products
-retain their own policies.
-
-Shell-bound model turns have one action tool: Bash. File operations are real
-commands, and installed services are reached with `call /tools/...`. When the selected
-model profile uses `api = "codex-responses"`, the agent's shell also has `web
-search 'query'`, `web open URL`, and `web find URL PATTERN`; search runs
-through the Responses endpoint, so chat-completions profiles have no `web`
-program. Like plugin commands, `web` is an executable shim that forwards
-arguments through the shell's lease; provider credentials stay in the broker.
-When `ansi 'prompt'` runs at an interactive prompt, the turn's commands are
-staged in that same zsh: each one is typed into your line editor and waits
-there. Enter on the unchanged command runs it and continues the turn. You can
-edit or clear the line freely, including with Ctrl-C; Up recalls the original
-staged command from history. A dim `ansi · waiting` appears when the line is
-empty and a command is pending. Ordinary commands run locally while the agent
-waits. Submitting a different command with an output redirection to `~result`
-or `tee ~result` interrupts the turn and runs it as a human command. Its output
-is not returned as the model's tool result. The next prompt briefly shows
-`ansi · interrupted` before returning to its current status. `ansi cancel` explicitly stops the
-turn. Because the command runs as your own line, `cd`, exports, functions,
-and history behave as if you had typed it.
-The model reads only what a command writes to `~result`, a fresh file per
-command, plus the exit status and cwd: `cargo test |& tee ~result` says the
-model will read both streams while you watch them, `git log > ~result` reads
-quiet stdout alone, and a bare command hands back only its exit status. The
-model is told never to send stderr into the file silently, so errors always
-reach your terminal. Nothing is copied off it. `ansi --yolo 'prompt'` runs each staged command as soon as it
-appears, and `ANSI_YOLO=1` makes that the default for a shell. The prompt comes
-back at once; the answer prints when the model finishes, and `ansi cancel`
-stops the turn. A small bridge process per shell relays commands and results.
-Completed intermediate responses print above the prompt with a muted `ansi`
-label before the next action. Final answers render as Markdown through `glow`
-when it is installed, with no pager; otherwise they print as plain text.
-When stdout is not a terminal, such as `git diff | ansi 'Review' > review.md`,
-the turn blocks instead and each command runs in a fresh Bash with null stdin and
-its own private controlling terminal, where exports, aliases, and cwd changes do
-not persist between calls or change the human shell. Native jobs belong to their
-launching Bash; delegated agent jobs also have durable IDs for use across calls.
-Existing plugin capability grants still apply. Inside Bash,
-`ansi` resolves to the running binary and `ANSI_SESSION_STORE` selects the
-current journal for inspection; an explicit `--session-store` takes precedence.
-
-Input and the buffered final artifact each have a 1 MiB limit; exceeding a
-limit is an error. Recent human observations have a 32 KiB context limit, with
-omissions reported and older records retained for inspection. Bash retains up
-to 12,000 characters per output stream. Human capture has no retry buffer: a
-failed write warns and drops that record. A shell that exits before returning
-to its prompt does not persist its last command. Commands inside one submitted
-compound line are not captured individually before an ANSI call in that line.
-Capture IPC operations have a 250 ms deadline so a stalled served runtime
-cannot indefinitely hold up an ordinary shell command.
-
-The final model response is the answer or artifact, with no required JSON
-wrapper. Redirected stdout preserves its exact text, including JSON, whitespace,
-and an intentionally empty answer. Intermediate model messages never enter the
-artifact. Runtime records retain the final answer and execution state for
-inspection and replay.
-
-Shell turns use a compact activity display, with completed commands
-stacked above the current thinking or running line. Tools and activity stay on
-stderr, leaving redirected stdout for the final answer.
-In terminals, failures stay in that stack as `✗ failed · $ command`.
-When the turn ends, its visible completed rows and collapsed-history count stay
-above the final answer; the active thinking or running row disappears. Attached
-jobs use the same presentation. The stack remains bounded to five rows while
-working, and detailed turn inspection retains the full captured output.
+Foreground progress uses the same renderer as the REPL. Commands and tool
+results appear as activity rows; the final answer appears when the turn ends.
+Quiet pipelines keep progress on stderr and the final answer on stdout.
 
 A nonempty `NO_COLOR` disables colors while keeping compact redraw and text
 attributes. `TERM=dumb` uses plain output and simple line input in the REPL.
@@ -262,117 +144,28 @@ Client usage errors return 2, missing input in a strict filter returns 3,
 handled TERM returns 143, and a broken output pipe returns 141. Runtime and
 stream failures remain nonzero even if the model produced an answer.
 
-### Agent jobs
-
-The integrated foreground client and background jobs automatically start or
-attach to a detached host. You do not need to run `ansi serve` first. Automatic
-hosting processes explicit sessions only; `ansi serve` enables scheduled agents.
-
-```zsh
-ansi 'Fix the failing parser tests' &
-jobs
-fg %1                       # attach the native job, including a pending question
-ansi jobs                   # durable jobs across terminals
-ansi show job-ID            # status, question, branch, changes, and trace reference
-ansi attach job-ID          # replay and follow the existing turn
-ansi wait job-ID > answer   # wait for the latest submitted turn's exact artifact
-ansi send job-ID 'Also add a regression test'
-ansi cancel job-ID          # cancel this job and its descendants
-```
-
-Job commands accept the full `job-…` ID printed by `ansi jobs` or a unique prefix.
-Ambiguous prefixes require more characters. Zsh Tab completion shows each job's
-status and objective and inserts its full ID. The installed shell integration
-registers completion with your existing `compinit` setup, in either startup
-order. Completion reads the selected local store without starting a host or
-submitting work; unavailable or locked stores produce no candidates. An explicit
-`--session-store` takes precedence over the shell's bound store.
-
-`%1`, `jobs`, `fg`, `bg`, and
-`wait` belong to the shell and keep their ordinary meanings. Without a
-controlling tty, ANSI cannot detect a human script's `&`; an invocation with
-inherited lineage still delegates. New interactive zsh shells bind fresh, while
-ordinary ANSI invocations inherit their parent from the environment.
-
-All delegated jobs, including synchronous model children, run in their own Git
-branch and worktree under the repository's sibling `.ansi-jobs` directory. The
-input snapshot includes dirty tracked and non-ignored untracked files, preserves
-the parent's index and HEAD, and maps a subdirectory invocation into the child.
-Ignored files are not copied. Unborn repositories, unfinished Git operations,
-sparse checkouts, and submodules are rejected. Outside Git, foreground human
-requests work but delegation is rejected. Worktrees isolate ordinary edits;
-they are not a filesystem sandbox or an enforced read-only grant.
-
-`ansi show` reports changes relative to the input snapshot. Attaching never
-relocates or merges the job. Completed and failed worktrees remain available;
-inspect and apply their changes explicitly. Partial setup failures remain in
-`ansi jobs` with their destination, and the same admission key cannot replay
-setup. Untracked output paths are reported separately from tracked diff stats.
-
-A child receives the objective, explicit stdin, a bounded brief from completed
-parent turns and recent human command observations, plus references to older
-history. It does not inherit in-flight fragments or subsequent parent messages.
-Each finished child turn returns one compact result to the parent's next prompt;
-its full transcript stays in the child. `ansi sessions show job-ID --json` and
-`ansi history --session job-ID --json` work from another worktree.
-
-The model uses the same commands through its sole Bash action tool:
+### Background sessions
 
 ```sh
-git diff | ansi 'Review this diff' > review.md
-ansi 'Check the tests' > tests.txt &
-ansi 'Check the docs' > docs.txt &
-wait
+session=$(ansi spawn --name tests 'Fix the failing tests')
+ansi wait "$session"                      # wait for the latest turn
+ansi send tests 'Also add a regression test' # queue a follow-up and return
+ansi attach tests                         # conversation and progress
+ansi cancel tests                         # stop active work
+ansi sessions show tests --last            # inspect the latest turn
 ```
 
-A synchronous child returns its final answer and runtime status. Native `wait`
-works within the Bash call that launched those processes; later calls use
-`ansi jobs` and `ansi wait job-ID`. Bare sentences are not recognized. Children
-inherit their parent's pinned agent, instructions, and step budget; model
-invocations cannot override these with CLI options. For asynchronous output,
-use explicit files or inspect the durable child result; the original Bash
-capture ends when its source completes.
+`send`, `wait`, and `cancel` accept session names, IDs, or unique prefixes.
+`wait` follows the latest turn submitted when it starts; it does not wait for
+future submissions. `send` prints the session ID after queuing the follow-up.
+Cancelling a session stops its active turns and descendants; a later `send` or
+`--resume` can continue the conversation. `spawn` uses the selected workspace.
 
-YOLO skips command approval, but a missing decision can still block work. The
-model runs `ansi ask 'Which target should I use?'`; the client reads `/dev/tty`
-without consuming piped evidence. A background read really stops on SIGTTIN;
-`fg` resumes the same question. Only one live client owns its input. A model
-supervisor receives a needs-input result and can run `ansi answer job-ID '…'`
-followed by `ansi wait job-ID`, or ask its own question. Ordinary `read -p`
-does not route to the human. Piped/file stdin combined with redirected stdout
-is a strict filter: needing a decision ends that turn with status 3 and no artifact.
+Model-delegated jobs retain their own Git worktrees and can be inspected with
+`ansi sessions show SESSION`. Child changes remain in those worktrees until
+explicitly applied. A successful exit means the turn completed, not that the
+requested outcome was independently verified.
 
-Ctrl-Z, terminal loss, SIGKILL, and unexpected disconnect detach the client;
-daemon work continues. `ansi attach` replays recorded progress from another
-terminal. Ctrl-C, SIGTERM, and explicit cancellation cancel the addressed run's
-descendants. Waiting on input or children suspends the ordinary tool timeout
-and yields both execution capacity and authored locks; resumption reacquires
-them. An explicit Bash timeout still expires: it stops the waiting shell and
-detaches admitted jobs, which remain inspectable and explicitly cancellable.
-
-After daemon loss, ANSI interrupts every job the lost runtime had claimed rather
-than replaying commands whose effects are unknown, and cancels the queued
-children of an interrupted or cancelled parent, since nothing will join them.
-Inspect before sending an explicit follow-up. Other queued jobs can start after
-recovery; recorded subtree cancellation is completed first.
-Stopping the runtime drains active work, but does not discard unrelated queued
-requests. No disconnect implicitly merges or deletes a worktree.
-
-The default tree limits are depth 4, 16 outstanding turns, and 2 executing
-workers. An authored root agent can set `jobs` in its frontmatter:
-
-```yaml
-jobs:
-  max_depth: 4
-  max_outstanding: 16
-  max_executing: 2
-```
-
-The first use pins these positive limits for the root session; descendants
-share them. There is no shared token budget. Spawn-environment controls,
-redaction before persistence, forgetting, and persistent executor shells are
-not implemented. Approval applies to staged commands at an interactive prompt;
-turns whose stdout is not a terminal still run their commands without asking.
 
 ### Connect a model
 
@@ -601,16 +394,16 @@ Apache-2.0
 
 ```sh
 cd /path/to/project
-ansi --vm 'Read /help, then inspect this project'
+ansi 'Read /help, then inspect this project'
 ```
 
 ANSI prepares and caches the VM on first use; subsequent runs reuse the image.
 Homebrew is required for vfkit. Source builds also prepare the Linux executor
 automatically. One VM serves all agent sessions within the runtime, with the
 selected project at `/workspace` and ANSI's 9P environment at `/help`, `/self`,
-`/skills`, and `/tools`. VM conversations use `~/.ansi/vm.sqlite`; add
-`--continue` to resume a previous conversation. On a terminal, the REPL stays
-open for follow-ups; Ctrl-D or `/quit` exits. Bash state lasts until the runtime exits.
+`/skills`, and `/tools`. New sessions use `~/.ansi/ansi.sqlite`; add
+`--continue` to resume a previous conversation. A supplied prompt returns after
+one turn; plain `ansi` opens the REPL. Bash state lasts until the runtime exits.
 See [the backend notes](src/host/shell_backend/README.md) for scope and overrides.
 
 Persistent REPLs are clients of a background runtime. Closing a frontend leaves
@@ -618,14 +411,14 @@ its session and VM Bash alive. Explicit `--local` and `--ephemeral` runs keep th
 process lifetime. Stop the VM runtime with:
 
 ```bash
-ansi --session-store ~/.ansi/vm.sqlite stop
+ansi stop
 ```
 
 Attach another conversational frontend or take control of an existing VM Bash:
 
 ```bash
-ansi repl --session SESSION_ID
-ansi shell --session SESSION_ID
+ansi attach SESSION_ID
+ansi attach --shell SESSION_ID
 ```
 
 An attached REPL reads nothing from disk: the session's turns, history, pinned
@@ -635,12 +428,12 @@ machine through an SSH-forwarded Unix socket:
 
 ```bash
 ssh -N -L /tmp/ansi.sock:/home/me/.ansi/runtime/ansi.sock build-box &
-ansi repl --session SESSION_ID --attach /tmp/ansi.sock
+ansi attach SESSION_ID --attach /tmp/ansi.sock
 ```
 
 The remote socket path is the `Socket:` line of `ansi status` on that machine.
-Turns still run where the runtime runs; `ansi shell` and the staged zsh
-integration remain local to the runtime's host.
+Turns still run where the runtime runs. VM shell attachment currently requires
+access to the runtime host's local terminal socket.
 
 Both commands accept an unambiguous session ID prefix. They locate sessions in
 the default host and VM journals; use `--session-store PATH` before the command
@@ -657,12 +450,11 @@ commands wait while you control the shell; other sessions can continue.
 **Ctrl-]** explicitly returns execution to the agent at the next command boundary.
 It does not interrupt a running command. **Ctrl-C** is the separate interruption
 action. A lost terminal connection leaves execution unowned: reconnect with
-`ansi shell --session SESSION_ID`, inspect the shell, then use Ctrl-] to return
+`ansi attach --shell SESSION_ID`, inspect the shell, then use Ctrl-] to return
 control. Lease generations reject stale input and queued execution after handoff.
 Typing `exit` ends Bash and loses its process state.
 
-Terminal attachment is separate from staged mode. Existing host zsh proposals,
-edits, and `> ~result` rules remain unchanged; VM staged integration is a separate
-increment. Raw human terminal input is not inserted into the model conversation.
+Raw human terminal input is not inserted into the model conversation.
+Agent execution waits while a person controls that session's shell.
 
 See [the frontend and ownership design](src/host/shell_backend/FRONTENDS.md).

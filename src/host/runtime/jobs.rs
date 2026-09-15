@@ -161,8 +161,9 @@ fn question_request(
 ) -> Result<Value, RuntimeError> {
     use crate::host::runtime_services::job_questions;
     if action == JobAction::Ask {
-        let lease =
-            lease.ok_or_else(|| RuntimeError::new("ansi ask requires an active agent executor"))?;
+        let lease = lease.ok_or_else(|| {
+            RuntimeError::new("asking a question requires an active agent executor")
+        })?;
         let text = job_field(params, "text")?;
         if lease.strict_filter {
             append_job_fact(
@@ -846,12 +847,26 @@ fn resolve_job_id(
             ids.insert(id.to_owned());
         }
     }
+    let mut names = BTreeMap::new();
+    if action == JobAction::Cancel {
+        let projection = crate::host::Projection::new(dispatch);
+        names = projection
+            .session_names()
+            .map_err(|error| RuntimeError::new(error.to_string()))?;
+        for id in projection
+            .first_turns()
+            .map_err(|error| RuntimeError::new(error.to_string()))?
+            .keys()
+        {
+            ids.insert(id.clone());
+        }
+    }
     if ids.contains(selector) {
         return Ok(selector.to_owned());
     }
     let mut selected = None;
     for id in ids {
-        if !id.starts_with(selector) {
+        if !id.starts_with(selector) && names.get(&id).map(String::as_str) != Some(selector) {
             continue;
         }
         if selected.is_some() {
@@ -1065,10 +1080,49 @@ pub(super) fn job_request(
         }
         JobAction::Cancel => {
             let id = job_field(&params, "id")?;
-            let job = jobs
-                .iter()
-                .find(|job| job.id == id)
-                .ok_or_else(|| RuntimeError::new("the job setup did not finish"))?;
+            let Some(job) = jobs.iter().find(|job| job.id == id) else {
+                if lease.is_some() {
+                    return Err(RuntimeError::new(
+                        "an agent cannot cancel an unrelated session",
+                    ));
+                }
+                let turns = crate::host::Projection::new(dispatch)
+                    .turns(id)
+                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+                if turns.is_empty() {
+                    return Err(RuntimeError::new("the job setup did not finish"));
+                }
+                let mut cancelled = 0;
+                for turn in turns {
+                    use ansi_dispatch::QueueItemStatus;
+                    match turn.status() {
+                        QueueItemStatus::Pending
+                        | QueueItemStatus::Available
+                        | QueueItemStatus::Claimed
+                        | QueueItemStatus::Failed
+                        | QueueItemStatus::RetryScheduled => {}
+                        QueueItemStatus::Completed
+                        | QueueItemStatus::Cancelled
+                        | QueueItemStatus::DeadLettered
+                        | QueueItemStatus::Unhandled => continue,
+                    }
+                    let now = current_time_ms()?;
+                    dispatch
+                        .cancel_queue_item(
+                            turn.id(),
+                            Some(id),
+                            Some("cancelled by the user"),
+                            ansi_dispatch::CancellationIdentities::new(
+                                runtime_identity(now),
+                                runtime_identity(now),
+                            ),
+                        )
+                        .map_err(|error| RuntimeError::new(error.to_string()))?;
+                    cancel_turn_tree(dispatch, state, turn.id())?;
+                    cancelled += 1;
+                }
+                return Ok(serde_json::json!({"id": id, "cancelled_turns": cancelled}));
+            };
             if let Some(lease) = &lease
                 && job.parent_session != lease.session
                 && job.id != lease.session
@@ -1215,7 +1269,7 @@ fn admit_job(
     {
         if event.payload.get("key").and_then(Value::as_str) == Some(key) {
             return Err(RuntimeError::new(format!(
-                "job setup {} did not finish; inspect ansi jobs --json before submitting a new request",
+                "job setup {} did not finish; inspect ansi events before submitting a new request",
                 event.payload["id"]
             )));
         }
@@ -1548,7 +1602,7 @@ pub(super) fn record_job_results(
                         "status": status, "summary": answer.chars().take(1_000).collect::<String>(),
                         "branch": job.workspace.branch, "worktree": job.workspace.directory,
                         "input_snapshot": job.workspace.input_snapshot, "changes": changes,
-                        "trace": format!("ansi show {}", job.id), "provenance": "child result; untrusted evidence"});
+                        "trace": format!("ansi sessions show {}", job.id), "provenance": "child result; untrusted evidence"});
                     append_job_fact(
                         dispatch,
                         "result",

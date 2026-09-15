@@ -18,15 +18,10 @@ use crate::host::{
 };
 use crate::interpreter::InterpreterInspection;
 use crate::ui::render_inspection;
-use crate::ui::terminal::{SessionChoice, SessionRow, prompt_for_session, session_line};
+use crate::ui::terminal::{SessionRow, session_line};
 
 use super::args::SharedArgs;
 use super::{CliError, OutputFormat, io_error, session_backend_error, usage_error};
-
-/// How many jobs tab completion offers.
-const MAX_JOB_CANDIDATES: usize = 512;
-/// How much of a job's objective the completion description shows.
-const OBJECTIVE_PREVIEW_CHARS: usize = 160;
 
 /// `ansi sessions`: list the workspace's sessions or replay one.
 #[derive(Debug, Args)]
@@ -326,55 +321,6 @@ fn queue_item_value(item: &QueueItem, projection: &Projection<'_>) -> Result<Val
     }))
 }
 
-/// Lists the workspace's sessions, most recent first, for `--choose`.
-///
-/// # Errors
-///
-/// Returns [`CliError`] when the database cannot be read.
-pub(super) fn recent_sessions(
-    database: &Path,
-    workspace: &Path,
-) -> Result<Vec<SessionRow>, CliError> {
-    if !database.exists() {
-        return Ok(Vec::new());
-    }
-    let dispatch = open_dispatch(database)?;
-    let projection = Projection::new(&dispatch);
-    let revisions = revision_store(database);
-    let mut sessions = workspace_sessions(&projection, &revisions, workspace)?;
-    sessions.sort_by_key(|row| std::cmp::Reverse(row.latest_cursor));
-    Ok(sessions)
-}
-
-/// Asks the person to pick one of the sessions by number or by any selector
-/// `--resume` accepts, and returns that session's id.
-///
-/// # Errors
-///
-/// Returns [`CliError`] when there is nothing to choose from, the input
-/// cannot be read, or the answer names no session.
-pub(super) fn choose_session(
-    sessions: &[SessionRow],
-    input: &mut dyn io::BufRead,
-    output: &mut dyn io::Write,
-) -> Result<String, CliError> {
-    if sessions.is_empty() {
-        return Err(usage_error(
-            "no sessions exist in this workspace yet; run ansi without --choose to start one",
-        ));
-    }
-    match prompt_for_session(sessions, input, output)? {
-        SessionChoice::Default => Ok(sessions[0].id.clone()),
-        SessionChoice::Number(number) => {
-            match number.checked_sub(1).and_then(|index| sessions.get(index)) {
-                Some(session) => Ok(session.id.clone()),
-                None => Err(usage_error(format!("invalid session selection {number}"))),
-            }
-        }
-        SessionChoice::Selector(selector) => resolve_session(sessions, &selector),
-    }
-}
-
 fn workspace_sessions(
     projection: &Projection<'_>,
     revisions: &ProjectRevisionStore,
@@ -524,77 +470,4 @@ pub(super) fn canonical_workspace(path: Option<&Path>) -> Result<PathBuf, CliErr
             path.display()
         ))
     })
-}
-
-pub(super) fn job_candidates(
-    database: &Path,
-) -> Result<Vec<(String, String)>, ansi_dispatch::DispatchError> {
-    let dispatch = Dispatch::open_read_only(database)?;
-    let mut candidates = Vec::new();
-    for job in crate::host::runtime_services::job_contexts(&dispatch)? {
-        let status = crate::host::runtime_services::job_status(&dispatch, &job)?;
-        let status = status["status"].as_str().unwrap_or("unknown");
-        let mut description = format!("{status} — ");
-        for character in job.objective.chars().take(OBJECTIVE_PREVIEW_CHARS) {
-            description.push(if character.is_control() {
-                ' '
-            } else {
-                character
-            });
-        }
-        candidates.push((job.id, description));
-        if candidates.len() == MAX_JOB_CANDIDATES {
-            break;
-        }
-    }
-    Ok(candidates)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn row(id: &str, name: Option<&str>) -> SessionRow {
-        SessionRow {
-            id: id.to_owned(),
-            name: name.map(str::to_owned),
-            agent: "interactive".to_owned(),
-            turns: 1,
-            preview: "hello".to_owned(),
-            latest_cursor: 0,
-        }
-    }
-
-    fn choose(sessions: &[SessionRow], answer: &str) -> Result<String, String> {
-        let mut input = io::Cursor::new(answer.as_bytes().to_vec());
-        let mut output = Vec::new();
-        choose_session(sessions, &mut input, &mut output).map_err(|error| error.to_string())
-    }
-
-    #[test]
-    fn choosing_accepts_a_number_a_name_a_prefix_or_the_default() {
-        let sessions = [
-            row("session-aaaa", Some("auth fix")),
-            row("session-bbbb", None),
-        ];
-        assert_eq!(choose(&sessions, "\n").unwrap(), "session-aaaa");
-        assert_eq!(choose(&sessions, "2\n").unwrap(), "session-bbbb");
-        assert_eq!(choose(&sessions, "auth fix\n").unwrap(), "session-aaaa");
-        assert_eq!(choose(&sessions, "session-b\n").unwrap(), "session-bbbb");
-        assert!(
-            choose(&sessions, "3\n")
-                .unwrap_err()
-                .contains("invalid session selection 3")
-        );
-        assert!(
-            choose(&sessions, "nope\n")
-                .unwrap_err()
-                .contains("does not exist")
-        );
-        assert!(
-            choose(&[], "1\n")
-                .unwrap_err()
-                .contains("no sessions exist")
-        );
-    }
 }

@@ -5,7 +5,7 @@ environment determines the workspace, mounted services, and execution backend.
 A shell owns process state: variables, functions, options, and working directory.
 A frontend owns only presentation, input, and its observation cursor.
 
-`ansi repl --session ID` connects to the runtime already serving that session.
+`ansi attach ID` connects to the runtime already serving that session.
 It loads the retained project, agent, and invocation context. It neither creates
 a replacement session nor chooses a new execution environment. A frontend UUID
 is retained in each submitted message's context. Other frontends replay journal
@@ -14,7 +14,7 @@ Observation failure disconnects the frontend; cancellation is a separate request
 Persistent REPL launches use the existing detached runtime service. Explicit local
 and ephemeral launches retain their prior lifetime.
 
-`ansi shell --session ID` is a terminal connection to the session's existing VM
+`ansi attach --shell ID` is a terminal connection to the session's existing VM
 Bash. It requests a shell lease before waiting for the current executor command,
 so later commands cannot overtake the handoff. An executor command checks its
 generation after acquiring the shell's execution lock. The guest checks the

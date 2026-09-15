@@ -921,15 +921,15 @@ impl InteractiveHost {
         self.follow_submitted(submitted, source, turn, started, &mut || Ok(()), emit)
     }
 
-    /// Submits one turn without following it. The integrated shell's bridge
-    /// follows it instead, so the person's prompt comes back at once.
+    /// Submits a background turn and persists its requested session name.
     pub(crate) fn submit_text(
         &mut self,
         text: String,
     ) -> Result<super::SubmittedTurn, InterpreterError> {
         let text = self.shell_prompt(text)?;
         self.cancellation.store(false, Ordering::SeqCst);
-        self.backend
+        let submitted = self
+            .backend
             .submit_turn(
                 &text,
                 &self.agent,
@@ -938,7 +938,45 @@ impl InteractiveHost {
                 &self.invocation,
                 &self.frontend,
             )
-            .map_err(|error| session_error(error.to_string()))
+            .map_err(|error| session_error(error.to_string()))?;
+        if let Some(name) = self.pending_name.take() {
+            self.rename(Some(&name))?;
+        }
+        Ok(submitted)
+    }
+
+    pub(crate) fn follow_latest(
+        &mut self,
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<InterpreterOutcome, InterpreterError> {
+        let session = self.session.clone();
+        let (item, input, run, number) = self.project(move |projection| {
+            let mut turns = projection.turns(&session)?;
+            let number = turns.len();
+            let item = turns
+                .pop()
+                .ok_or_else(|| ansi_dispatch::DispatchError::Transport {
+                    detail: "the session has no turns".to_owned(),
+                })?;
+            let input = projection.turn_input(&item)?;
+            let run = projection.turn_run(&item)?.unwrap_or_default();
+            Ok((item, input, run, number))
+        })?;
+        emit(InterpreterEvent::TurnStarted {
+            turn: number as u64,
+            input,
+        });
+        self.follow_submitted(
+            super::SubmittedTurn {
+                queue_item_id: item.id().clone(),
+                run_id: run,
+            },
+            super::backend::ProgressSource::replay(),
+            number as u64,
+            Instant::now(),
+            &mut || Ok(()),
+            emit,
+        )
     }
 
     pub(crate) fn follow_job(

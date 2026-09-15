@@ -243,9 +243,6 @@ pub(super) fn resolve_launch(
     let (database, ephemeral) = session_database(&persistence, &shared)?;
     let session = match shell_session {
         Some(session) => SessionRequest::Resume(session),
-        None if persistence.choose => {
-            SessionRequest::Resume(choose_session_from_menu(&database, &shared)?)
-        }
         None => persistence.request(),
     };
     let instructions = match instructions {
@@ -303,7 +300,6 @@ fn shell_invocation(
                 || persistence.continue_session
                 || persistence.resume.is_some()
                 || persistence.name.is_some()
-                || persistence.choose
             {
                 return Err(usage_error(
                     "shell-bound prompts cannot select another session",
@@ -349,18 +345,6 @@ fn session_database(
         ))
     })?;
     Ok((directory.path().join("ansi.sqlite"), Some(directory)))
-}
-
-/// Shows the numbered session menu on the terminal and returns the pick.
-fn choose_session_from_menu(database: &Path, shared: &SharedArgs) -> Result<String, CliError> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(usage_error(
-            "--choose requires a terminal; pass --resume SESSION instead",
-        ));
-    }
-    let workspace = shared.workspace()?;
-    let sessions = super::inspect::recent_sessions(database, &workspace)?;
-    super::inspect::choose_session(&sessions, &mut io::stdin().lock(), &mut io::stdout().lock())
 }
 
 fn read_instructions(path: &Path) -> Result<String, CliError> {
@@ -718,6 +702,78 @@ pub(super) fn attachment_database(
             "session not found; use its session ID and --session-store PATH for a custom journal",
         )
     })
+}
+
+fn connect_control(
+    shared: &SharedArgs,
+    session: &str,
+) -> Result<(InteractiveHost, PathBuf), CliError> {
+    let database = attachment_database(shared.session_store.clone(), session)?;
+    let client = super::job_client::JobClient::ensure(&shared.workspace()?, &database)?;
+    let host = InteractiveHost::connect_session(client.socket(), session)
+        .map_err(session_backend_error)?;
+    Ok((host, database))
+}
+
+pub(super) fn send(shared: SharedArgs, session: &str, text: String) -> Result<u8, CliError> {
+    let (mut host, database) = connect_control(&shared, session)?;
+    if host.session_name().starts_with("job-") {
+        let client = super::job_client::JobClient::ensure(&shared.workspace()?, &database)?;
+        client.call(super::job_client::JobAction::Send {
+            id: host.session_name(),
+            text: &text,
+        })?;
+    } else {
+        if std::env::var_os(super::job_client::LEASE_VARIABLE).is_some() {
+            return Err(usage_error("an agent cannot send to an unrelated session"));
+        }
+        host.submit_text(text).map_err(session_backend_error)?;
+    }
+    println!("{}", host.session_name());
+    Ok(0)
+}
+
+pub(super) fn wait(
+    shared: SharedArgs,
+    session: &str,
+    format: EventEncoding,
+) -> Result<u8, CliError> {
+    let (mut host, database) = connect_control(&shared, session)?;
+    if host.session_name().starts_with("job-") {
+        let shared = SharedArgs {
+            workspace: shared.workspace,
+            session_store: Some(database),
+        };
+        return super::jobs::run_job_attachment(shared, host.session_name(), format);
+    }
+    if std::env::var_os(super::job_client::LEASE_VARIABLE).is_some() {
+        return Err(usage_error("an agent cannot wait on an unrelated session"));
+    }
+    let received = Arc::new(AtomicUsize::new(0));
+    let _signal = CancellationSignal::register(
+        host.cancellation_flag(),
+        Arc::clone(&received),
+        Signals::InterruptAndTerminate,
+    )?;
+    let mut output = CliOutput::job(1, format);
+    let mut completion = TurnOutcome::Failed;
+    let mut rendering = Ok(());
+    let result = host.follow_latest(&mut |event| {
+        if let crate::interpreter::InterpreterEvent::TurnFinished { outcome, .. } = &event {
+            completion = *outcome;
+        }
+        if rendering.is_ok() {
+            rendering = output.render(&event);
+        }
+    });
+    output.finish_turn(completion)?;
+    output.finish()?;
+    rendering?;
+    result.map_err(session_backend_error)?;
+    if received.load(Ordering::SeqCst) != 0 {
+        return Ok(interruption_exit_code(&received));
+    }
+    Ok(exit_code(completion))
 }
 
 #[cfg(test)]

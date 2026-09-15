@@ -72,7 +72,7 @@ def main():
             os.environ.pop("ANSI_SESSION", None)
             command = [binary, "--ephemeral"]
             if args.vm:
-                command = [binary, "--session-store", str(root / "vm.sqlite"), "--vm", "first"]
+                command = [binary, "--session-store", str(root / "vm.sqlite"), "--vm"]
             os.execv(binary, command)
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
         transcript = bytearray()
@@ -96,11 +96,10 @@ def main():
                 pump()
 
         try:
-            if not args.vm:
-                until = time.monotonic() + 1
-                while time.monotonic() < until:
-                    pump()
-                os.write(fd, b"first\r")
+            until = time.monotonic() + 1
+            while time.monotonic() < until:
+                pump()
+            os.write(fd, b"first\r")
             wait("FIRST_DONE", 90)
             if args.vm:
                 assert b"\x1b[96m1 " in transcript or b"\x1b[38;5;14m1 " in transcript, "initial numbered prompt is not cyan"
@@ -108,7 +107,7 @@ def main():
                 attach_pid, attach_fd = pty.fork()
                 if attach_pid == 0:
                     os.chdir(root)
-                    os.execv(binary, [binary, "--session-store", str(root / "vm.sqlite"), "shell", "--session", "session-"])
+                    os.execv(binary, [binary, "--session-store", str(root / "vm.sqlite"), "attach", "--shell", "session-"])
                 attached = bytearray()
                 def attach_wait(expected):
                     deadline = time.monotonic() + 15

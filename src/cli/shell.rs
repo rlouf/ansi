@@ -14,10 +14,9 @@ use std::time::Duration;
 
 use ansi_dispatch::Dispatch;
 use clap::{CommandFactory, FromArgMatches};
-use clap_complete::Shell;
 
-use super::args::{Cli, CliSessionArgs, HistoryArgs, InitArgs, SharedArgs};
-use super::entry::{completion_script, protect_root_command_typos, reject_run_options};
+use super::args::{Cli, CliSessionArgs, HistoryArgs, SharedArgs};
+use super::entry::{protect_root_command_typos, reject_run_options};
 use super::inspect::open_dispatch;
 use super::session::served_socket;
 use super::{CliError, session_backend_error, usage_error};
@@ -28,8 +27,6 @@ use crate::ui::terminal::{MAX_STDIN_BYTES, zsh};
 
 const JOB_EXECUTOR_SCRIPT: &str = include_str!("shell/executor.bash");
 
-/// How long tab completion waits for job candidates before giving up.
-const COMPLETION_TIMEOUT: Duration = Duration::from_millis(150);
 /// How long a shell waits for a busy runtime to record its binding at the prompt.
 const BINDING_TIMEOUT: Duration = Duration::from_millis(250);
 /// How long the detached retry keeps trying to land a binding.
@@ -40,23 +37,6 @@ const BINDING_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
 const BINDING_RETRY_PAUSE: Duration = Duration::from_secs(2);
 /// The exit code that tells the shell no runtime is serving, so plugins stay unleased.
 const NO_RUNTIME_SERVING: u8 = 3;
-
-pub(super) fn run_init(args: InitArgs, shared: SharedArgs) -> Result<u8, CliError> {
-    let executable = env::current_exe()?;
-    let workspace = shared.workspace()?;
-    let database = std::path::absolute(shared.database()?)?;
-    let selected = args.session.unwrap_or_default();
-    let script = zsh::integration_script(&executable, &database, &workspace, &selected);
-    let result = io::stdout()
-        .write_all(script.as_bytes())
-        .and_then(|()| io::stdout().write_all(&completion_script(Shell::Zsh)));
-    if let Err(error) = result
-        && error.kind() != io::ErrorKind::BrokenPipe
-    {
-        return Err(error.into());
-    }
-    Ok(0)
-}
 
 /// Runs one `__shell-*` operation the integrated zsh invoked.
 ///
@@ -74,7 +54,6 @@ pub(super) fn run_shell_control(command: &str, arguments: &[OsString]) -> Result
         );
     }
     match (command, values.as_slice()) {
-        ("__shell-complete-jobs", [database]) => complete_jobs(database),
         ("__shell-host", [workspace, database]) => {
             super::serve::run_job_host(Path::new(workspace), Path::new(database))
         }
@@ -104,25 +83,6 @@ pub(super) fn run_shell_control(command: &str, arguments: &[OsString]) -> Result
         }
         (_command, _arguments) => Err(usage_error("invalid internal shell operation")),
     }
-}
-
-fn complete_jobs(database: &str) -> Result<u8, CliError> {
-    let database = if database.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(database))
-    };
-    let Ok(database) = super::inspect::database_path(database) else {
-        return Ok(0);
-    };
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _sent = sender.send(super::inspect::job_candidates(&database));
-    });
-    if let Ok(Ok(candidates)) = receiver.recv_timeout(COMPLETION_TIMEOUT) {
-        zsh::write_job_candidates(&mut io::stdout().lock(), &candidates)?;
-    }
-    Ok(0)
 }
 
 /// Replaces this process with a bash that runs `source` as the job's shell
@@ -467,7 +427,7 @@ pub(super) fn run_history(args: HistoryArgs, shared: SharedArgs) -> Result<u8, C
         .session
         .or_else(|| env::var("ANSI_SESSION").ok())
         .filter(|session| !session.is_empty())
-        .ok_or_else(|| usage_error("pass --session or initialize this shell with ansi init zsh"))?;
+        .ok_or_else(|| usage_error("pass --session SESSION"))?;
     let records = shell_records(&database, &session, args.after)?;
     let mut output = io::stdout().lock();
     if args.json {
