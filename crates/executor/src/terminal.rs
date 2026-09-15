@@ -6,8 +6,8 @@ use std::os::fd::AsRawFd;
 /// Queues one byte in the input of the terminal `terminal` refers to, as if
 /// it had been typed.
 ///
-/// The caller must be in the terminal's session; a background process group
-/// should call [`ignore_terminal_stop_signals`] first or the kernel stops it.
+/// The caller must be in the terminal's session. Background callers must
+/// account for terminal job-control signals.
 ///
 /// # Errors
 ///

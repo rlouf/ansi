@@ -28,6 +28,7 @@ use crate::host::{
 };
 use crate::host::{InvocationContext, timeline};
 
+pub(crate) mod exec;
 mod egress;
 use egress::{
     ActiveEgress, EGRESS_CAPACITY, EgressExecution, EgressServices, built_in_egress_services,
@@ -1847,6 +1848,17 @@ fn fill_agent_lane(
                 return Err(RuntimeError::new(error.to_string()));
             }
         };
+        if exec::start(
+            dispatch,
+            state,
+            sender,
+            &claim,
+            started.attempt(),
+            lane,
+            now_ms,
+        )? {
+            continue;
+        }
         let mut task = match build_agent_task(dispatch, state, &claim, started.attempt()) {
             Ok(task) => task,
             Err(error) => {
