@@ -7,9 +7,11 @@ license = "Apache-2.0"
 
 [workspace]
 members = ["crates/*"]
+exclude = ["vendor/rs9p"]
 resolver = "2"
 
 [workspace.dependencies]
+rs9p = { path = "vendor/rs9p" }
 blake3 = { version = "1.8.6", features = ["mmap"] }
 jsonschema = { version = "0.33", default-features = false }
 minijinja = { version = "2", default-features = false, features = ["builtins", "macros", "serde"] }
@@ -66,7 +68,7 @@ uuid = { version = "1", features = ["v4"] }
 yaml_serde.workspace = true
 
 [dev-dependencies]
-rs9p = { git = "ssh://git@github.com/dottxt-ai/rs9p.git", rev = "41798ff37df637f42fbf429677c0a9cc526df584" }
+rs9p.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 vt100 = "0.16.2"
 

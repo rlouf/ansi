@@ -2381,7 +2381,6 @@ dependencies = [
 [[package]]
 name = "rs9p"
 version = "0.13.0"
-source = "git+ssh://git@github.com/dottxt-ai/rs9p.git?rev=41798ff37df637f42fbf429677c0a9cc526df584#41798ff37df637f42fbf429677c0a9cc526df584"
 dependencies = [
  "async-trait",
  "bitflags",
