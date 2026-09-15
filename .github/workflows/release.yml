@@ -55,6 +55,13 @@ jobs:
           cargo +stable zigbuild --release --locked -p ansi-shell --target aarch64-unknown-linux-musl
           cp target/aarch64-unknown-linux-musl/release/ansi-shell target/aarch64-apple-darwin/release/ansi-shell-guest
           codesign --sign - --force target/aarch64-apple-darwin/release/ansi-shell
+      - name: Build Linux VM companions
+        if: runner.os == 'Linux'
+        run: |
+          cargo +stable build --release --locked -p ansi-shell --target ${{ matrix.target }}
+          rustup +stable target add x86_64-unknown-linux-musl
+          cargo +stable rustc --release --locked -p ansi-shell --target x86_64-unknown-linux-musl -- -C linker=rust-lld
+          cp target/x86_64-unknown-linux-musl/release/ansi-shell target/${{ matrix.target }}/release/ansi-shell-guest
       - name: Sign ad hoc
         if: runner.os == 'macOS'
         run: codesign --sign - --force target/${{ matrix.target }}/release/ansi
@@ -66,7 +73,7 @@ jobs:
           name="ansi-${version}-${{ matrix.target }}"
           mkdir -p dist
           files=(ansi)
-          if [[ '${{ matrix.target }}' == aarch64-apple-darwin ]]; then
+          if [[ '${{ matrix.target }}' == aarch64-apple-darwin || '${{ runner.os }}' == Linux ]]; then
             files+=(ansi-shell ansi-shell-guest)
           fi
           tar -C "target/${{ matrix.target }}/release" -czf "dist/${name}.tar.gz" "${files[@]}"

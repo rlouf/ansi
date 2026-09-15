@@ -1,6 +1,6 @@
 # Shared shell backend
 
-On an Apple Silicon Mac, run from any project directory:
+On an Apple Silicon Mac or Linux host with KVM, run from any project directory:
 
 ```sh
 ansi --vm 'Read /help, then inspect this project'
@@ -13,6 +13,10 @@ installed. Source builds also automatically build the controller and Linux
 executor, installing Zig and cargo-zigbuild if needed. Release archives include
 both companions beside ANSI. Setup prints progress and retries safely after a
 failure; concurrent launches serialize image preparation through a file lock.
+
+Linux uses QEMU/KVM and requires QEMU and `cloud-localds` to be installed first.
+Its image cache lives under `${XDG_CACHE_HOME:-$HOME/.cache}/ansi/vm-v1/linux-ARCH`.
+See [Linux launcher setup](../../../crates/shell/LINUX.md) for prerequisites.
 
 The runtime runs in the foreground. VM sessions use `~/.ansi/vm.sqlite` by
 default so an existing native runtime cannot capture the invocation. Use
@@ -30,7 +34,7 @@ images are upgraded once into `debian-13.tools-v1.raw`, leaving the previous
 image intact. Explicit `MINIMAL_VM_IMAGE` overrides remain caller-managed.
 Restart the VM runtime after upgrading to use the new image.
 
-The model stays on macOS. Its Bash calls run in a persistent guest session,
+The model stays on the host. Its Bash calls run in a persistent guest session,
 initially in `/workspace`. `/help`, `/self`, `/skills`, and `/tools` are provided
 by ANSI over 9P. The host mounts authorized tools, currently web search for Codex Responses
 models. Host CLI commands, plugin shims, and direct network access are not
@@ -41,7 +45,8 @@ Different sessions can execute concurrently, while each has its own Bash state
 and selected workspace. VM startup is lazy, on the first Bash call. The current
 runner accepts at most 16 sessions and requires distinct active workspaces.
 
-The trusted guest broker receives the host root through VirtioFS so it can
+The trusted guest broker receives the host root through VirtioFS on macOS or
+9P over virtio on Linux so it can
 select arbitrary canonical project paths without restarting the VM. Each Bash
 sandbox sees only its selected project at `/workspace`; the broker's host tree
 is hidden. The guest runs as the invoking host user's UID. Relative selectors

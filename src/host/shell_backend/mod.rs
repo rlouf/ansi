@@ -91,9 +91,9 @@ impl ShellBackend {
         let Some(executable) = std::env::var_os("ANSI_SHELL_CONTROLLER") else {
             return Ok(None);
         };
-        if !cfg!(target_os = "macos") {
+        if !cfg!(any(target_os = "macos", target_os = "linux")) {
             return Err(io::Error::other(
-                "the shell VM backend currently requires macOS",
+                "the shell VM backend requires macOS or Linux",
             ));
         }
         let executable = PathBuf::from(executable).canonicalize()?;

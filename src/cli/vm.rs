@@ -14,8 +14,16 @@ pub(super) fn launch(
     _local: bool,
     default_store: bool,
 ) -> Result<u8, CliError> {
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        return Err(io::Error::other("--vm currently requires an Apple Silicon Mac").into());
+    if !cfg!(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )) {
+        return Err(
+            io::Error::other("--vm requires Apple Silicon macOS or x86_64/aarch64 Linux").into(),
+        );
     }
     let executable = std::env::current_exe()?;
     let directory = executable
@@ -23,7 +31,14 @@ pub(super) fn launch(
         .ok_or_else(|| io::Error::other("missing binary directory"))?;
     let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))?;
     let home = PathBuf::from(home);
-    let cache = home.join("Library/Caches/ansi/vm-v1");
+    let cache = if cfg!(target_os = "linux") {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".cache"))
+            .join(format!("ansi/vm-v1/linux-{}", std::env::consts::ARCH))
+    } else {
+        home.join("Library/Caches/ansi/vm-v1")
+    };
     fs::create_dir_all(&cache)?;
     let lock = OpenOptions::new()
         .create(true)

@@ -170,7 +170,7 @@ fn combine<T>(primary: io::Result<T>, cleanup: io::Result<()>) -> io::Result<T> 
 fn unexpected_exit(status: ExitStatus) -> io::Error {
     io::Error::new(
         io::ErrorKind::BrokenPipe,
-        format!("vfkit exited before the session ended: {status}"),
+        format!("VM process exited before the session ended: {status}"),
     )
 }
 
@@ -360,6 +360,7 @@ async fn drive_vm(
 
 async fn run_session(inputs: &VmInputs, session: &SessionPaths) -> io::Result<()> {
     vm::clone_disk(inputs, session).await?;
+    let mut command = vm::launch_command(inputs, session).await?;
     let listener = match UnixListener::bind(&session.socket) {
         Ok(listener) => listener,
         Err(error) => return Err(error),
@@ -369,7 +370,7 @@ async fn run_session(inputs: &VmInputs, session: &SessionPaths) -> io::Result<()
         Err(error) => return Err(error),
     };
     let nine_p_bridge = tokio::spawn(relay_nine_p(nine_p_listener, inputs.nine_p_socket.clone()));
-    let mut child = match vm::vfkit_command(inputs, session).spawn() {
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             drop(listener);
@@ -414,7 +415,7 @@ async fn run_preparation(
     preparation: &PreparationPaths,
 ) -> io::Result<()> {
     vm::clone_preparation_disk(inputs, preparation).await?;
-    let mut child = vm::preparation_vfkit_command(preparation).spawn()?;
+    let mut child = vm::preparation_launch_command(preparation).await?.spawn()?;
     let operation = wait_for_preparation(&mut child).await;
     let stop = stop_vm(&mut child).await;
     combine(operation, stop)?;
@@ -655,7 +656,7 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
-        assert!(error.to_string().contains("vfkit exited"));
+        assert!(error.to_string().contains("VM process exited"));
         drop(service_listener);
     }
 

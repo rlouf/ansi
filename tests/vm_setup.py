@@ -2,6 +2,7 @@
 import hashlib
 import io
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tarfile
@@ -12,6 +13,10 @@ SCRIPT = Path(__file__).resolve().parents[1] / "src/cli/vm_setup.sh"
 
 
 class SetupTests(unittest.TestCase):
+    platform = "Darwin"
+    machine = "arm64"
+    prepared = "debian-13.tools-v1.raw"
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -20,6 +25,14 @@ class SetupTests(unittest.TestCase):
         self.cache.mkdir()
         self.bin = self.root / "bin"
         self.bin.mkdir()
+        uname = self.bin / "uname"
+        uname.write_text(f"#!/bin/sh\ncase \"$1\" in -s) echo {self.platform} ;; -m) echo {self.machine} ;; esac\n")
+        uname.chmod(0o700)
+        checksum = self.bin / "sha512sum"
+        checker = shutil.which("sha512sum")
+        command = f'exec "{checker}" "$@"' if checker else 'exec /usr/bin/shasum -a 512 "$@"'
+        checksum.write_text(f"#!/bin/sh\n{command}\n")
+        checksum.chmod(0o700)
         self.archive = self.root / "fixture.tar.xz"
         with tarfile.open(self.archive, "w:xz") as archive:
             entry = tarfile.TarInfo("disk.raw")
@@ -43,12 +56,12 @@ printf 'download\n' >> "$FIXTURE_LOG"
 for arg do
     case "$arg" in
         https://*/SHA512SUMS) sums=1 ;;
-        https://*/debian-13-generic-arm64.tar.xz) sums=0 ;;
+        https://*/debian-13-generic-*.tar.xz) sums=0 ;;
     esac
     output=$arg
 done
 if [ "$sums" = 1 ]; then
-    printf '%s  debian-13-generic-arm64.tar.xz\n' "$FIXTURE_CHECKSUM" > "$output"
+    printf '%s  debian-13-generic-arm64.tar.xz\n%s  debian-13-generic-amd64.tar.xz\n' "$FIXTURE_CHECKSUM" "$FIXTURE_CHECKSUM" > "$output"
 else
     cp "$FIXTURE_ARCHIVE" "$output"
 fi
@@ -71,7 +84,7 @@ fi
     def test_prepares_once_and_reuses_cache(self):
         first = self.run_setup()
         self.assertEqual(first.returncode, 0, first.stderr)
-        self.assertEqual((self.cache / "debian-13.tools-v1.raw").read_text(), "prepared")
+        self.assertEqual((self.cache / self.prepared).read_text(), "prepared")
         self.assertEqual((self.root / "log").read_text(), "download\ndownload\nprepare\n")
         second = self.run_setup()
         self.assertEqual(second.returncode, 0, second.stderr)
@@ -79,26 +92,26 @@ fi
         self.assertEqual(len((self.root / "config").read_text().splitlines()), 3)
         self.assertEqual(list(self.cache.glob("setup.*")), [])
 
-    def test_upgrades_existing_image_without_downloading(self):
+    def test_legacy_image_reuse_is_platform_specific(self):
         original = self.cache / "debian-13.prepared.raw"
         original.write_text("disk")
         result = self.run_setup()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.root / "log").read_text(), "prepare\n")
+        self.assertEqual((self.root / "log").read_text(), "prepare\n" if self.platform == "Darwin" else "download\ndownload\nprepare\n")
         self.assertEqual(original.read_text(), "disk")
-        self.assertEqual((self.cache / "debian-13.tools-v1.raw").read_text(), "prepared")
+        self.assertEqual((self.cache / self.prepared).read_text(), "prepared")
 
     def test_bad_checksum_never_prepares(self):
         result = self.run_setup(FIXTURE_CHECKSUM="0" * 128)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("prepare", (self.root / "log").read_text())
-        self.assertFalse((self.cache / "debian-13.tools-v1.raw").exists())
+        self.assertFalse((self.cache / self.prepared).exists())
         self.assertEqual(list(self.cache.glob("setup.*")), [])
 
     def test_failed_preparation_can_be_retried(self):
         first = self.run_setup(FAIL_PREPARE="1")
         self.assertNotEqual(first.returncode, 0)
-        self.assertFalse((self.cache / "debian-13.tools-v1.raw").exists())
+        self.assertFalse((self.cache / self.prepared).exists())
         second = self.run_setup()
         self.assertEqual(second.returncode, 0, second.stderr)
 
@@ -106,6 +119,16 @@ fi
         result = self.run_setup(MINIMAL_VM_IMAGE=str(self.root / "missing.raw"))
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / "log").exists())
+
+
+class LinuxSetupTests(SetupTests):
+    platform = "Linux"
+    machine = "x86_64"
+    prepared = "debian-13.qemu-tools-v1.raw"
+
+
+class LinuxArmSetupTests(LinuxSetupTests):
+    machine = "aarch64"
 
 
 if __name__ == "__main__":

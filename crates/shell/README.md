@@ -1,8 +1,11 @@
 # ANSI shell execution backend
 
 This experiment runs several isolated, persistent Bash sessions inside one
-small Linux VM on Apple Silicon. The brain stays on macOS and exchanges
+small Linux VM on Apple Silicon macOS or Linux with KVM. The brain stays on the host and exchanges
 newline-delimited JSON with the guest over stdin and stdout.
+
+See [Linux setup](LINUX.md) for QEMU/KVM installation and launch instructions.
+The standalone walkthrough below describes the macOS vfkit backend.
 
 ```text
 brain stdin/stdout
@@ -39,7 +42,8 @@ uncommitted working-tree changes, on 2026-09-13. Source HEAD was
 alongside this README. The original checkout is unchanged.
 
 The Cargo package and its executable are both `ansi-shell`. The same binary
-is the macOS controller and, built for Linux, the guest executor.
+is the host controller on macOS and Linux, and the Linux guest executor when
+invoked with a guest-mode argument.
 From the ANSI repository root:
 
 ```sh

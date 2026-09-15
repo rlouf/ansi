@@ -1,12 +1,14 @@
-#[cfg(target_os = "macos")]
-mod macos;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod controller;
 #[cfg(any(test, target_os = "linux"))]
 mod protocol;
 #[cfg(any(test, target_os = "linux"))]
 mod pty;
 #[cfg(any(test, target_os = "linux"))]
+mod qemu;
+#[cfg(any(test, target_os = "linux"))]
 mod shell;
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 mod vm;
 
 use std::error::Error;
@@ -33,7 +35,7 @@ where
 #[cfg(target_os = "macos")]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    macos::run().await
+    controller::run().await
 }
 
 #[cfg(target_os = "linux")]
@@ -46,14 +48,32 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let mut arguments = std::env::args_os();
     let program = arguments.next();
-    let Some(mode) = arguments.next() else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the Linux binary must be started with --guest",
-        )
-        .into());
-    };
+    let mode = arguments.next();
     drop(program);
+    let Some(mode) = mode else {
+        return controller::run().await;
+    };
+    if mode == OsStr::new("prepare-image") {
+        return controller::run().await;
+    }
+    if mode == OsStr::new("--guest-stdio") {
+        if arguments.next().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--guest-stdio does not accept arguments",
+            )
+            .into());
+        }
+        protocol::run(
+            tokio::io::stdin(),
+            tokio::io::stdout(),
+            PathBuf::from(GUEST_WORKSPACE_ROOT),
+            PathBuf::from(GUEST_ACTOR_ROOT),
+            shell::sandboxed_shell_command,
+        )
+        .await?;
+        return Ok(());
+    }
 
     if mode == OsStr::new("--guest") {
         if arguments.next().is_some() {
@@ -108,7 +128,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
-        "the Linux binary accepts --guest or --guest-9p-adapter PATH",
+        "usage: ansi-shell [prepare-image SOURCE.raw DESTINATION.raw | --guest | --guest-stdio | --guest-9p-adapter PATH]",
     )
     .into())
 }
@@ -117,7 +137,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 fn main() -> Result<(), Box<dyn Error>> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "the VM controller supports macOS and the guest executor supports Linux",
+        "the VM controller supports macOS and Linux",
     )
     .into())
 }

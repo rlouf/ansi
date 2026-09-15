@@ -1,4 +1,6 @@
-use crate::{EXECUTOR_PORT, GUEST_ACTOR_ROOT, GUEST_WORKSPACE_ROOT, NINE_P_PORT};
+#[cfg(any(test, target_os = "macos"))]
+use crate::{EXECUTOR_PORT, NINE_P_PORT};
+use crate::{GUEST_ACTOR_ROOT, GUEST_WORKSPACE_ROOT};
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -13,6 +15,7 @@ use std::{
 };
 use tokio::process::Command;
 
+#[cfg(target_os = "macos")]
 const VFKIT_EXECUTABLE: &str = "/opt/homebrew/bin/vfkit";
 const COPY_EXECUTABLE: &str = "/bin/cp";
 const WORKSPACE_MOUNT_TAG: &str = "workspace";
@@ -23,8 +26,8 @@ const GUEST_EXECUTOR: &str = "/run/agent-runtime/executor";
 const GUEST_NINE_P_DIRECTORY: &str = "/run/agent-9p";
 const GUEST_NINE_P_SOCKET: &str = "/run/agent-9p/9p.sock";
 const GUEST_PREPARATION_MOUNT: &str = "/run/image-preparation";
-const VM_CPUS: &str = "1";
-const VM_MEMORY_MIB: &str = "1024";
+pub(crate) const VM_CPUS: &str = "1";
+pub(crate) const VM_MEMORY_MIB: &str = "1024";
 const PREPARATION_MARKER: &[u8] = b"prepared\n";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,7 +63,7 @@ impl VmInputs {
                 "MINIMAL_VM_IMAGE must be a raw disk image",
             ));
         }
-        validate_vfkit_path(&image)?;
+        validate_device_path(&image)?;
 
         let executor = canonical_executable(&executor, "MINIMAL_VM_EXECUTOR")?;
 
@@ -71,7 +74,7 @@ impl VmInputs {
                 "workspace must be a directory",
             ));
         }
-        validate_vfkit_path(&workspace)?;
+        validate_device_path(&workspace)?;
         let agent_uid = AgentUid(nix::unistd::geteuid().as_raw());
         if agent_uid == AgentUid(0) {
             return Err(io::Error::new(
@@ -101,7 +104,7 @@ impl PreparationInputs {
     pub(crate) fn new(source: PathBuf, destination: PathBuf) -> io::Result<Self> {
         let source = canonical_regular_file(&source, "official VM image")?;
         require_raw_extension(&source, "official VM image")?;
-        validate_vfkit_path(&source)?;
+        validate_device_path(&source)?;
 
         require_raw_extension(&destination, "prepared VM image")?;
         let Some(file_name) = destination.file_name() else {
@@ -124,7 +127,7 @@ impl PreparationInputs {
             ));
         }
         let destination = parent.join(file_name);
-        validate_vfkit_path(&destination)?;
+        validate_device_path(&destination)?;
         if source == destination {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -156,6 +159,7 @@ impl PreparationInputs {
 pub(crate) struct SessionPaths {
     pub(crate) root: PathBuf,
     pub(crate) disk: PathBuf,
+    #[cfg(any(test, target_os = "macos"))]
     pub(crate) efi: PathBuf,
     pub(crate) socket: PathBuf,
     pub(crate) nine_p_socket: PathBuf,
@@ -182,6 +186,7 @@ impl SessionPaths {
         let runtime = root.join("runtime");
         Self {
             disk: root.join("root.raw"),
+            #[cfg(any(test, target_os = "macos"))]
             efi: root.join("efi-variable-store"),
             socket: root.join("executor.sock"),
             nine_p_socket: root.join("9p.sock"),
@@ -219,6 +224,7 @@ impl SessionPaths {
 pub(crate) struct PreparationPaths {
     pub(crate) root: PathBuf,
     pub(crate) disk: PathBuf,
+    #[cfg(any(test, target_os = "macos"))]
     pub(crate) efi: PathBuf,
     pub(crate) completion: PathBuf,
     pub(crate) marker: PathBuf,
@@ -247,6 +253,7 @@ impl PreparationPaths {
         let completion = root.join("completion");
         Self {
             disk: root.join("root.raw"),
+            #[cfg(any(test, target_os = "macos"))]
             efi: root.join("efi-variable-store"),
             marker: completion.join("complete"),
             user_data: root.join("user-data"),
@@ -336,12 +343,12 @@ fn copy_private_executable(source: &Path, destination: &Path) -> io::Result<()> 
     fs::set_permissions(destination, permissions)
 }
 
-fn validate_vfkit_path(path: &Path) -> io::Result<()> {
+fn validate_device_path(path: &Path) -> io::Result<()> {
     let bytes = path.as_os_str().as_bytes();
     if bytes.contains(&b',') || bytes.contains(&0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("vfkit cannot encode path {}", path.display()),
+            format!("VM device options cannot encode path {}", path.display()),
         ));
     }
     Ok(())
@@ -380,8 +387,58 @@ fn create_private_child(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
     ))
 }
 
+#[derive(Clone, Copy)]
+enum Backend {
+    Vfkit,
+    Qemu,
+}
+
+fn backend() -> Backend {
+    if cfg!(target_os = "linux") {
+        Backend::Qemu
+    } else {
+        Backend::Vfkit
+    }
+}
+
+fn mount_command(backend: Backend, tag: &str, destination: &str, read_only: bool) -> String {
+    match backend {
+        Backend::Vfkit => format!(
+            "mount -t virtiofs {}{tag} {destination}",
+            if read_only { "-o ro " } else { "" }
+        ),
+        Backend::Qemu => format!(
+            "mount -t 9p -o trans=virtio,version=9p2000.L,cache=none,{} {tag} {destination}",
+            if read_only { "ro" } else { "rw" }
+        ),
+    }
+}
+
 fn cloud_init_user_data(uid: AgentUid) -> String {
+    cloud_init_for(uid, backend())
+}
+
+fn cloud_init_for(uid: AgentUid, backend: Backend) -> String {
     let AgentUid(uid) = uid;
+    let workspace_mount = mount_command(backend, WORKSPACE_MOUNT_TAG, GUEST_WORKSPACE_ROOT, false);
+    let runtime_mount = mount_command(backend, RUNTIME_MOUNT_TAG, "/run/agent-runtime", true);
+    let (devices, adapter, executor) = match backend {
+        Backend::Vfkit => (
+            String::new(),
+            format!("{GUEST_EXECUTOR} --guest-9p-adapter {GUEST_NINE_P_SOCKET}"),
+            format!("{GUEST_EXECUTOR} --guest"),
+        ),
+        Backend::Qemu => (
+            "chown agent:agent /dev/virtio-ports/ansi-executor /dev/virtio-ports/ansi-9p"
+                .to_owned(),
+            format!(
+                "/usr/bin/socat UNIX-LISTEN:{GUEST_NINE_P_SOCKET} FILE:/dev/virtio-ports/ansi-9p"
+            ),
+            format!(
+                "{GUEST_EXECUTOR} --guest-stdio < /dev/virtio-ports/ansi-executor > /dev/virtio-ports/ansi-executor"
+            ),
+        ),
+    };
     format!(
         r#"#cloud-config
 users:
@@ -400,10 +457,11 @@ runcmd:
       ln -s /agent/self /self
       ln -s /agent/skills /skills
       ln -s /agent/tools /tools
-      mount -t virtiofs {WORKSPACE_MOUNT_TAG} {GUEST_WORKSPACE_ROOT}
-      mount -t virtiofs -o ro {RUNTIME_MOUNT_TAG} /run/agent-runtime
+      {workspace_mount}
+      {runtime_mount}
+      {devices}
       install -m 0755 /run/agent-runtime/call /usr/local/bin/call
-      setpriv --reuid=agent --regid=agent --init-groups --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all env -i PATH=/usr/local/bin:/usr/bin:/bin {GUEST_EXECUTOR} --guest-9p-adapter {GUEST_NINE_P_SOCKET} &
+      setpriv --reuid=agent --regid=agent --init-groups --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all env -i PATH=/usr/local/bin:/usr/bin:/bin {adapter} &
       adapter_pid=$!
       trap 'kill "$adapter_pid" 2>/dev/null || true' EXIT
       attempts=0
@@ -418,12 +476,33 @@ runcmd:
       mount -t 9p -o version=9p2000.L,trans=unix,rw,cache=none,nodev,nosuid,noexec {GUEST_NINE_P_SOCKET} {GUEST_ACTOR_ROOT}
       trap - EXIT
       cd /
-      exec setpriv --reuid=agent --regid=agent --init-groups --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all env -i HOME=/home/agent HISTFILE=/dev/null PATH=/usr/local/bin:/usr/bin:/bin SHELL=/bin/bash TMPDIR=/tmp {GUEST_EXECUTOR} --guest
+      exec setpriv --reuid=agent --regid=agent --init-groups --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all env -i HOME=/home/agent HISTFILE=/dev/null PATH=/usr/local/bin:/usr/bin:/bin SHELL=/bin/bash TMPDIR=/tmp {executor}
 "#
     )
 }
 
 fn preparation_user_data() -> String {
+    preparation_user_data_for(backend(), std::env::consts::ARCH)
+}
+
+fn preparation_user_data_for(backend: Backend, architecture: &str) -> String {
+    let mount = mount_command(
+        backend,
+        PREPARATION_MOUNT_TAG,
+        GUEST_PREPARATION_MOUNT,
+        false,
+    );
+    let (architecture, checksum) = if architecture == "x86_64" {
+        (
+            "x86_64",
+            "f8ac830881339d1edee6b2652f54798c0f4da5a827f2db38a08ee31117783ce8",
+        )
+    } else {
+        (
+            "aarch64",
+            "b39cfbc58da4b869a88b8a4bc57bd5deb0d24541e704cf7c257da7b53ec81c8f",
+        )
+    };
     format!(
         r#"#cloud-config
 runcmd:
@@ -432,11 +511,11 @@ runcmd:
       systemctl mask systemd-networkd-wait-online.service
       export DEBIAN_FRONTEND=noninteractive
       apt-get update
-      apt-get install --yes --no-install-recommends bubblewrap jq ripgrep fd-find curl ca-certificates unzip
+      apt-get install --yes --no-install-recommends bubblewrap jq ripgrep fd-find curl ca-certificates unzip socat
       install -d /usr/local/bin
       ln -sf /usr/bin/fdfind /usr/local/bin/fd
-      curl --fail --location --retry 3 https://github.com/ast-grep/ast-grep/releases/download/0.45.3/app-aarch64-unknown-linux-gnu.zip -o /tmp/ast-grep.zip
-      printf '%s  %s\n' b39cfbc58da4b869a88b8a4bc57bd5deb0d24541e704cf7c257da7b53ec81c8f /tmp/ast-grep.zip | sha256sum -c -
+      curl --fail --location --retry 3 https://github.com/ast-grep/ast-grep/releases/download/0.45.3/app-{architecture}-unknown-linux-gnu.zip -o /tmp/ast-grep.zip
+      printf '%s  %s\n' {checksum} /tmp/ast-grep.zip | sha256sum -c -
       unzip -p /tmp/ast-grep.zip ast-grep > /usr/local/bin/ast-grep
       chmod 0755 /usr/local/bin/ast-grep
       ln -sf /usr/local/bin/ast-grep /usr/local/bin/sg
@@ -449,7 +528,7 @@ runcmd:
       apt-get clean
       find /var/lib/apt/lists -mindepth 1 -delete
       mkdir -p {GUEST_PREPARATION_MOUNT}
-      mount -t virtiofs {PREPARATION_MOUNT_TAG} {GUEST_PREPARATION_MOUNT}
+      {mount}
       printf 'prepared\n' > {GUEST_PREPARATION_MOUNT}/complete
       sync
       systemctl poweroff
@@ -457,6 +536,7 @@ runcmd:
     )
 }
 
+#[cfg(any(test, target_os = "macos"))]
 fn prefixed_path(prefix: &str, path: &Path, suffix: &str) -> OsString {
     let mut value = OsString::from(prefix);
     value.push(path);
@@ -467,7 +547,11 @@ fn prefixed_path(prefix: &str, path: &Path, suffix: &str) -> OsString {
 pub(crate) fn clone_command(inputs: &VmInputs, session: &SessionPaths) -> Command {
     let mut command = Command::new(COPY_EXECUTABLE);
     command
-        .arg("-c")
+        .args(if cfg!(target_os = "linux") {
+            vec!["--reflink=auto", "--sparse=always"]
+        } else {
+            vec!["-c"]
+        })
         .arg(&inputs.image)
         .arg(&session.disk)
         .stdin(Stdio::null())
@@ -479,7 +563,7 @@ pub(crate) async fn clone_disk(inputs: &VmInputs, session: &SessionPaths) -> io:
     let status = clone_command(inputs, session).status().await?;
     if !status.success() {
         return Err(io::Error::other(format!(
-            "APFS disk clone failed with {status}"
+            "VM disk clone failed with {status}"
         )));
     }
     let mut permissions = fs::metadata(&session.disk)?.permissions();
@@ -493,7 +577,11 @@ pub(crate) async fn clone_preparation_disk(
 ) -> io::Result<()> {
     let mut command = Command::new(COPY_EXECUTABLE);
     let status = command
-        .arg("-c")
+        .args(if cfg!(target_os = "linux") {
+            vec!["--reflink=auto", "--sparse=always"]
+        } else {
+            vec!["-c"]
+        })
         .arg(&inputs.source)
         .arg(&preparation.disk)
         .stdin(Stdio::null())
@@ -502,7 +590,7 @@ pub(crate) async fn clone_preparation_disk(
         .await?;
     if !status.success() {
         return Err(io::Error::other(format!(
-            "APFS preparation clone failed with {status}"
+            "VM preparation clone failed with {status}"
         )));
     }
     let mut permissions = fs::metadata(&preparation.disk)?.permissions();
@@ -527,6 +615,7 @@ pub(crate) fn publish_prepared_image(
     fs::hard_link(&preparation.disk, &inputs.destination)
 }
 
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn vfkit_arguments(inputs: &VmInputs, session: &SessionPaths) -> Vec<OsString> {
     vec![
         "--cpus".into(),
@@ -574,6 +663,7 @@ pub(crate) fn vfkit_arguments(inputs: &VmInputs, session: &SessionPaths) -> Vec<
     ]
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn vfkit_command(inputs: &VmInputs, session: &SessionPaths) -> Command {
     let mut command = Command::new(VFKIT_EXECUTABLE);
     command
@@ -585,6 +675,7 @@ pub(crate) fn vfkit_command(inputs: &VmInputs, session: &SessionPaths) -> Comman
     command
 }
 
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn preparation_vfkit_arguments(preparation: &PreparationPaths) -> Vec<OsString> {
     vec![
         "--cpus".into(),
@@ -616,6 +707,7 @@ pub(crate) fn preparation_vfkit_arguments(preparation: &PreparationPaths) -> Vec
     ]
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn preparation_vfkit_command(preparation: &PreparationPaths) -> Command {
     let mut command = Command::new(VFKIT_EXECUTABLE);
     command
@@ -625,6 +717,31 @@ pub(crate) fn preparation_vfkit_command(preparation: &PreparationPaths) -> Comma
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     command
+}
+
+pub(crate) async fn launch_command(
+    inputs: &VmInputs,
+    session: &SessionPaths,
+) -> io::Result<Command> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::qemu::session_command(inputs, session).await
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(vfkit_command(inputs, session))
+    }
+}
+
+pub(crate) async fn preparation_launch_command(paths: &PreparationPaths) -> io::Result<Command> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::qemu::preparation_command(paths).await
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(preparation_vfkit_command(paths))
+    }
 }
 
 #[cfg(test)]
@@ -793,7 +910,7 @@ mod tests {
 
     #[test]
     fn cloud_init_runs_the_guest_as_an_unprivileged_user_from_root() {
-        let data = cloud_init_user_data(AgentUid(501));
+        let data = cloud_init_for(AgentUid(501), Backend::Vfkit);
 
         assert!(data.contains("name: agent"));
         assert!(data.contains("uid: 501"));
@@ -830,6 +947,34 @@ mod tests {
         assert!(!data.contains("bwrap --version"));
         assert!(data.contains("ssh_pwauth: false"));
         assert!(!data.contains("sudo"));
+    }
+
+    #[test]
+    fn qemu_guest_uses_serial_channels_and_preserves_mount_boundaries() {
+        let data = cloud_init_for(AgentUid(1000), Backend::Qemu);
+        assert!(data.contains("uid: 1000"));
+        assert!(
+            data.contains("trans=virtio,version=9p2000.L,cache=none,ro runtime /run/agent-runtime")
+        );
+        assert!(data.contains(
+            "trans=virtio,version=9p2000.L,cache=none,rw workspace /run/agent-workspaces"
+        ));
+        assert!(
+            data.contains("socat UNIX-LISTEN:/run/agent-9p/9p.sock FILE:/dev/virtio-ports/ansi-9p")
+        );
+        assert!(data.contains(
+            "--guest-stdio < /dev/virtio-ports/ansi-executor > /dev/virtio-ports/ansi-executor"
+        ));
+        assert!(!data.contains("virtiofs"));
+        assert!(data.contains("--no-new-privs --bounding-set=-all"));
+        let preparation = preparation_user_data_for(Backend::Qemu, "x86_64");
+        assert!(preparation.contains("app-x86_64-unknown-linux-gnu.zip"));
+        assert!(
+            preparation
+                .contains("f8ac830881339d1edee6b2652f54798c0f4da5a827f2db38a08ee31117783ce8")
+        );
+        assert!(preparation.contains("unzip socat"));
+        assert!(preparation.contains("rw preparation /run/image-preparation"));
     }
 
     #[test]
@@ -909,7 +1054,7 @@ mod tests {
         let inputs = valid_preparation_inputs(root.path());
         let preparation = PreparationPaths::create(&inputs).unwrap();
         let arguments = preparation_vfkit_arguments(&preparation);
-        let data = fs::read_to_string(&preparation.user_data).unwrap();
+        let data = preparation_user_data_for(Backend::Vfkit, "aarch64");
 
         assert!(data.contains("systemctl mask systemd-networkd-wait-online.service"));
         assert!(data.contains("apt-get update"));
