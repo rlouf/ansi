@@ -201,9 +201,6 @@ pub struct RuntimeMetadata {
     pub schema_version: u64,
     /// Identifies the native ansi build.
     pub ansi_version: String,
-    /// Confirms that agent commands execute exclusively in the VM.
-    #[serde(default)]
-    pub vm_execution: bool,
     /// Distinguishes this ownership lifetime from every prior process.
     pub instance_id: String,
     /// Records the owner process for inspection only.
@@ -238,7 +235,6 @@ impl RuntimeMetadata {
         Self {
             schema_version: RUNTIME_METADATA_SCHEMA_VERSION,
             ansi_version: env!("CARGO_PKG_VERSION").to_owned(),
-            vm_execution: true,
             instance_id: instance_id.into(),
             pid,
             mode,

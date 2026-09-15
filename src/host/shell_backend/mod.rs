@@ -63,12 +63,14 @@ impl Session {
     fn reconcile(
         &mut self,
         controller: &Controller,
-        _generation: ownership::Generation,
+        generation: ownership::Generation,
     ) -> io::Result<()> {
         if self.opened {
             return Ok(());
         }
         expect(controller.request(json!({"type":"open","session":self.incarnation,"actor":self.actor,"workspace":self.workspace}))?.wait(Duration::from_secs(15))?, "opened")?;
+        let response = controller.request(json!({"type":"exec","session":self.incarnation,"command":"cd /workspace","generation":generation.wire(),"timeout_ms":5000}))?.wait(Duration::from_secs(10))?;
+        expect(response, "result")?;
         self.opened = true;
         Ok(())
     }
@@ -244,7 +246,7 @@ impl ShellBackend {
         if interrupted {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
-                "shell session aborted; persistent Bash state was lost; next call starts at /",
+                "shell session aborted; persistent Bash state was lost; next call starts in /workspace",
             ));
         }
         if response.get("terminal").and_then(Value::as_bool) == Some(true) {
@@ -260,7 +262,9 @@ impl ShellBackend {
             return Ok(CommandOutput {
                 status: -1,
                 stdout: String::new(),
-                stderr: format!("{error}; persistent Bash state was lost; next call starts at /"),
+                stderr: format!(
+                    "{error}; persistent Bash state was lost; next call starts in /workspace"
+                ),
                 timed_out: error.contains("timed out"),
                 duration_ms: begin.elapsed().as_millis() as u64,
             });
@@ -282,7 +286,7 @@ impl ShellBackend {
             .unwrap_or("")
             .to_owned();
         let stderr = if session.reset {
-            "A fresh Bash session was opened at /; prior variables and working-directory state were lost.\n".to_owned()
+            "A fresh Bash session was opened in /workspace; prior variables and working-directory state were lost.\n".to_owned()
         } else {
             String::new()
         };

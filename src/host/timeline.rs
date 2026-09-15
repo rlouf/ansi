@@ -32,11 +32,10 @@ pub(crate) fn session_timeline(
     session_id: &str,
     before: Option<u64>,
 ) -> Result<Vec<Map<String, Value>>, RuntimeError> {
-    let events = dispatch
-        .list_events(&EventFilter {
-            session_id: Some(session_id.to_owned()),
-            ..EventFilter::default()
-        })?;
+    let events = dispatch.list_events(&EventFilter {
+        session_id: Some(session_id.to_owned()),
+        ..EventFilter::default()
+    })?;
     let mut timeline = Vec::new();
     let mut joins = Vec::new();
     for event in events {

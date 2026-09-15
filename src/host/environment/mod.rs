@@ -15,29 +15,16 @@ pub(crate) struct Environment {
     namespace: Arc<Namespace>,
 }
 impl Environment {
-    pub(crate) fn from_environment(database: &Path) -> io::Result<Arc<Self>> {
+    pub(crate) fn from_environment(database: &Path) -> io::Result<Option<Arc<Self>>> {
         if std::env::var_os("ANSI_SHELL_CONTROLLER").is_none() {
-            return Err(io::Error::other(
-                "VM execution is required; start ANSI through the CLI to prepare the VM",
-            ));
+            return Ok(None);
         }
         let namespace = Namespace::shared(database)?;
         let Some(shell) = ShellBackend::from_environment(namespace.server.socket().to_owned())?
         else {
-            return Err(io::Error::other(
-                "VM execution is required; start ANSI through the CLI to prepare the VM",
-            ));
+            return Ok(None);
         };
-        Ok(Arc::new(Self { shell, namespace }))
-    }
-    #[cfg(test)]
-    pub(crate) fn for_test(database: &Path) -> Arc<Self> {
-        let namespace = Namespace::shared(database).unwrap();
-        let shell = Arc::new(ShellBackend::for_test(
-            "/nonexistent-ansi-test-controller".into(),
-            namespace.server.socket().to_owned(),
-        ));
-        Arc::new(Self { shell, namespace })
+        Ok(Some(Arc::new(Self { shell, namespace })))
     }
     pub(super) fn terminal_binding(&self, id: &str) -> io::Result<(Arc<ShellBackend>, String)> {
         Ok((Arc::clone(&self.shell), self.namespace.resolve(id)?))
