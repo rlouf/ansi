@@ -30,6 +30,7 @@ pub mod filesystem;
 mod host_model;
 pub mod interactive;
 pub mod journal_read;
+pub mod local_server;
 pub mod mcp;
 pub mod plugins;
 pub mod project_revision;
@@ -48,12 +49,13 @@ pub use backend::{Backend, BackendError, ProgressSource, SubmittedTurn, TurnProg
 pub use codex_auth::{CodexAuthError, CredentialStore, codex_credentials};
 pub(crate) use control::ControlClient;
 pub(crate) use interactive::JobRef;
-pub use journal_read::{JournalRead, RemoteJournal};
 pub use interactive::{
     INTERACTIVE_AGENT, InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext,
     ShellCommandRecord, append_session_event, instructions_with_skills, session_name_event,
     shell_binding_event, shell_command_event, validate_session_name,
 };
+pub use journal_read::{JournalRead, RemoteJournal};
+pub use local_server::LocalServer;
 pub use mcp::{McpClient, McpError};
 pub use project_revision::{
     ActiveAgent, ActiveProjectStatus, ExecutorProfile, ExecutorReuse, Project, ProjectError,
@@ -216,7 +218,7 @@ impl std::error::Error for LocalSocketError {}
 /// ```
 pub struct LocalSocketServer {
     path: PathBuf,
-    notifications: broadcast::Sender<Map<String, Value>>,
+    notifications: broadcast::Sender<(String, Map<String, Value>)>,
     host_shutdown: watch::Sender<bool>,
     shutdown: watch::Sender<bool>,
     task: Option<JoinHandle<Result<(), LocalSocketError>>>,
@@ -425,7 +427,7 @@ impl LocalSocketServer {
 #[derive(Clone)]
 pub struct NotificationHandle {
     path: PathBuf,
-    notifications: broadcast::Sender<Map<String, Value>>,
+    notifications: broadcast::Sender<(String, Map<String, Value>)>,
 }
 
 impl NotificationHandle {
@@ -447,7 +449,20 @@ impl NotificationHandle {
         };
         let mut params = Map::new();
         params.insert("event".to_owned(), event);
-        let message = Message::Notification(Notification::new("event", params.clone()));
+        self.notify("event", params)
+    }
+
+    /// Sends one notification with `method` and `params` to every client.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalSocketError`] when the notification is not valid ipc-v0.
+    pub fn notify(
+        &self,
+        method: &str,
+        params: Map<String, Value>,
+    ) -> Result<usize, LocalSocketError> {
+        let message = Message::Notification(Notification::new(method, params.clone()));
         let validation = validate_message(&message);
         let Ok(()) = validation else {
             let error = validation.expect_err("the let-else observed an invalid notification");
@@ -457,7 +472,7 @@ impl NotificationHandle {
                 error.to_string(),
             ));
         };
-        match self.notifications.send(params) {
+        match self.notifications.send((method.to_owned(), params)) {
             Ok(receivers) => Ok(receivers),
             Err(_error) => Ok(0),
         }
@@ -484,7 +499,7 @@ async fn run_local_listener(
     path: &Path,
     config: LocalSocketConfig,
     handler: Arc<LocalRequestHandler>,
-    notifications: broadcast::Sender<Map<String, Value>>,
+    notifications: broadcast::Sender<(String, Map<String, Value>)>,
     host_shutdown: watch::Sender<bool>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), LocalSocketError> {
@@ -545,7 +560,7 @@ async fn serve_local_connection(
     stream: UnixStream,
     socket_config: LocalSocketConfig,
     handler: Arc<LocalRequestHandler>,
-    mut notifications: broadcast::Receiver<Map<String, Value>>,
+    mut notifications: broadcast::Receiver<(String, Map<String, Value>)>,
     host_shutdown: watch::Sender<bool>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
@@ -654,11 +669,11 @@ async fn serve_local_connection(
                     LocalSocketPurpose::Control => continue,
                 }
                 match notification {
-                    Ok(params) => {
+                    Ok((method, params)) => {
                         if !session.is_initialized() {
                             continue;
                         }
-                        let actions = session.send_notification("event", params);
+                        let actions = session.send_notification(&method, params);
                         let Ok(actions) = actions else {
                             continue;
                         };

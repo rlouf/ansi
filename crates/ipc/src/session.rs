@@ -282,13 +282,16 @@ impl Session {
             ));
         }
         let method = method.into();
-        if self.side != Side::Runtime || method != "event" || !self.has_peer_role(Role::Client) {
+        let available = method == "event" || is_application_notification(&method);
+        if self.side != Side::Runtime || !available || !self.has_peer_role(Role::Client) {
             return Err(IpcError::new(
                 METHOD_NOT_FOUND,
                 format!("notification method {method:?} is not available"),
             ));
         }
-        validate_event_notification(&params)?;
+        if method == "event" {
+            validate_event_notification(&params)?;
+        }
         Ok(vec![Action::Send(Message::Notification(
             Notification::new(method, params),
         ))])
@@ -556,6 +559,12 @@ impl Session {
                 Ok(()) => vec![Action::HandleNotification(notification)],
                 Err(error) => vec![Action::Violation(error)],
             };
+        }
+        if self.side == Side::Peer
+            && self.has_peer_role(Role::Client)
+            && is_application_notification(&notification.method)
+        {
+            return vec![Action::HandleNotification(notification)];
         }
         if self.side == Side::Runtime
             && self.has_peer_role(Role::Provider)
@@ -916,4 +925,13 @@ fn with_close(mut actions: Vec<Action>, reason: &str) -> Vec<Action> {
         reason: Some(reason.to_string()),
     });
     actions
+}
+
+/// Reports whether a notification method belongs to the application
+/// extension namespace, which the runtime may push to client peers alongside
+/// `event`; the frozen sections define no other notification.
+fn is_application_notification(method: &str) -> bool {
+    method
+        .strip_prefix("ansi.")
+        .is_some_and(|rest| !rest.is_empty())
 }

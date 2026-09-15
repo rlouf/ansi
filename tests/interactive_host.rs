@@ -1986,7 +1986,7 @@ fn an_attached_frontend_reads_the_session_through_the_socket_alone() {
 
     // Its background observer opens a second connection rather than the store.
     let observer = rejoined
-        .observer_journal(None)
+        .observer_journal()
         .expect("an observer journal over the socket");
     let sessions = observer.list_sessions().expect("sessions over the socket");
     assert!(

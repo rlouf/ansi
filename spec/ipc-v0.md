@@ -450,7 +450,10 @@ The executable transcript is `spec/vectors/ipc/sessions/source-provider.jsonl`.
 
 ## Appendix: ansi extensions
 
-This appendix is owned by ansi; §§1–12 are frozen. `session.start` accepts two
+This appendix is owned by ansi; §§1–12 are frozen. Beyond §6.3's `event`, the
+runtime may push notifications whose method starts with `ansi.` to client
+peers; their parameters are defined here, not by the frozen sections, and a
+client ignores methods it does not know. `session.start` accepts two
 optional members beyond §7, each a non-empty string or `null`:
 
 - `agent`: the slug of the agent the new session runs as. Absent, the runtime
@@ -508,14 +511,25 @@ read's arguments: `filter` (an event filter object), `event_id`, `id`,
 JSON the runtime's own projections use. An unknown read or a malformed
 parameter is an application error, never a transport violation.
 
-`ansi.project.revision` takes `revision_id` and returns `revision`, the
-retained project revision, with `skills` and `diagnostics` discovered at that
-revision's project root on the host. The active revision and every archived
+`ansi.project.revision` takes `revision_id` and an optional boolean `skills`,
+defaulting to true, and returns `revision`, the retained project revision,
+with `skills` and `diagnostics` discovered at that revision's project root on
+the host, or empty lists when `skills` is false. The active revision and every archived
 revision are available; an unknown id is rejected.
 
 `ansi.project.record` takes `revision`, a complete project revision, retains
 it in the host's archive, and returns its `revision_id`, so a frontend that
 compiled a revision elsewhere can pin turns to it.
+
+### `ansi.progress` notification
+
+While a run is active the host pushes each transient observation the runner
+reports as `{"jsonrpc":"2.0","method":"ansi.progress","params":{"progress":{...}}}`.
+`progress` carries `queue_item_id`, `agent_slug`, `session_id`, `run_id`, and
+`observation`, the runner's tagged observation value: streamed text and
+reasoning, tool call boundaries, and status lines. The notification is best
+effort, like `event`; a frontend following a turn it did not submit recovers
+from the journal instead.
 
 ### `ansi.jobs`
 

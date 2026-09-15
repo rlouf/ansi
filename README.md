@@ -570,10 +570,13 @@ The runtime is the one zeta built: a journal-v0 store in SQLite with queues,
 attempts, and claims (`crates/dispatch`), a provider-neutral agent runner
 (`crates/agent`), agent manifests (`crates/manifest`), and an ipc-v0 transport
 (`crates/ipc`), all over content-addressed substrate identities
-(`crates/substrate`). ansi adds the interactive host that runs a session on
-that runtime in the same process, and the shell boundary (`crates/executor`)
-where the one action, a bash command, runs with bounded capture, so a sandbox
-is a wrapper command rather than a change to the agent.
+(`crates/substrate`). ansi adds the interactive host, which talks to that runtime over its
+ipc-v0 socket whether the runtime is a detached server, a remote one reached
+through SSH, or one the client started inside its own process for a `--local`
+or `--ephemeral` run. Only the runtime process opens the store. The shell
+boundary (`crates/executor`) is where the one action, a bash command, runs
+with bounded capture, so a sandbox is a wrapper command rather than a change
+to the agent.
 
 The specifications and their conformance vectors are under `spec/`.
 

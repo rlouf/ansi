@@ -31,7 +31,7 @@ use crate::host::projection::{
     recorded_output, tool_finished, tool_started,
 };
 use crate::host::timeline::{self, FORK_EVENT, NAME_EVENT};
-use crate::host::{JournalRead, ProjectRevision, ProjectRevisionStore, Runtime, host_model};
+use crate::host::{JournalRead, LocalServer, ProjectRevision, host_model};
 use crate::interpreter::RecordedOutput;
 use crate::interpreter::{
     ActivityKind, InterpreterActivity, InterpreterCommand, InterpreterError, InterpreterEvent,
@@ -411,10 +411,10 @@ pub struct InteractiveHost {
     backend: Backend,
     frontend: String,
     revision: ProjectRevision,
-    /// The socket an attached frontend reads through; `None` with a local runtime.
-    attached_socket: Option<PathBuf>,
-    /// The revision archive beside a local runtime's store; `None` when attached.
-    archive: Option<ProjectRevisionStore>,
+    /// The socket this host reads and writes through.
+    socket: PathBuf,
+    /// The server this process started for a local or ephemeral run.
+    local_server: Option<LocalServer>,
     workspace: PathBuf,
     agent: AgentSpec,
     session: String,
@@ -503,6 +503,7 @@ impl InteractiveHost {
             .fetch_revision(
                 item.project_revision()
                     .ok_or_else(|| session_error("session revision missing"))?,
+                true,
             )
             .map_err(|error| session_error(error.to_string()))?;
         let agent = revision
@@ -519,8 +520,8 @@ impl InteractiveHost {
             backend,
             frontend: format!("frontend-{}", Uuid::new_v4()),
             revision,
-            attached_socket: Some(socket.to_path_buf()),
-            archive: None,
+            socket: socket.to_path_buf(),
+            local_server: None,
             skills: SkillCatalog {
                 skills,
                 diagnostics,
@@ -546,36 +547,17 @@ impl InteractiveHost {
         &self.frontend
     }
 
-    /// Opens an independent journal reader for a background observer.
-    ///
-    /// A local runtime reads its own store at `database`; an attached host
-    /// opens a second connection to its server and reads nothing from disk.
+    /// Opens an independent journal reader for a background observer: a
+    /// second connection to the same server, so the observer reads nothing
+    /// from disk either.
     ///
     /// # Errors
     ///
-    /// Returns [`InterpreterError`] when the store or the server is unavailable,
-    /// or when a local runtime is given no database path.
-    pub fn observer_journal(
-        &self,
-        database: Option<&Path>,
-    ) -> Result<Box<dyn JournalRead + Send>, InterpreterError> {
-        match (&self.backend, &self.attached_socket) {
-            (Backend::Remote { .. }, Some(socket)) => {
-                let client = super::remote::IpcClient::connect(socket)
-                    .map_err(|error| session_error(error.to_string()))?;
-                Ok(Box::new(super::journal_read::RemoteJournal::new(client)))
-            }
-            (Backend::Remote { .. }, None) => Err(session_error(
-                "an attached host has no socket to observe through",
-            )),
-            (Backend::Local(_runtime), _socket) => {
-                let database = database
-                    .ok_or_else(|| session_error("a local runtime observes its own store"))?;
-                Ok(Box::new(
-                    Dispatch::open(database).map_err(|error| session_error(error.to_string()))?,
-                ))
-            }
-        }
+    /// Returns [`InterpreterError`] when the server refuses the connection.
+    pub fn observer_journal(&self) -> Result<Box<dyn JournalRead + Send>, InterpreterError> {
+        let client = super::remote::IpcClient::connect(&self.socket)
+            .map_err(|error| session_error(error.to_string()))?;
+        Ok(Box::new(super::journal_read::RemoteJournal::new(client)))
     }
 
     fn start(
@@ -591,66 +573,25 @@ impl InteractiveHost {
             name,
             step_budget,
         } = config;
-        let retained_job = match session.as_deref() {
-            Some(id) if id.starts_with("job-") => {
-                let dispatch = ansi_dispatch::Dispatch::open(&database)
-                    .map_err(|error| session_error(error.to_string()))?;
-                super::runtime_services::job_contexts(&dispatch)
-                    .map_err(|error| session_error(error.to_string()))?
-                    .into_iter()
-                    .find(|job| job.id == id)
-            }
-            Some(_session) => None,
-            None => None,
-        };
-        let workspace = retained_job
-            .as_ref()
-            .map_or(workspace, |job| job.workspace.directory.clone());
-        let pending_name = match name {
-            Some(name) => Some(validate_session_name(&name)?),
-            None => None,
-        };
         let workspace = fs::canonicalize(&workspace).map_err(|error| {
             session_error(format!(
                 "cannot resolve workspace {}: {error}",
                 workspace.display()
             ))
         })?;
-        let skills = discover_skills(&workspace);
-        if retained_job.is_some() && model.is_some() {
-            return Err(session_error(
-                "cannot override a retained job's pinned model",
-            ));
-        }
-        let (revision, agent) = if let Some(job) = &retained_job {
-            let revisions = ProjectRevisionStore::new(
-                database
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("revisions"),
-            );
-            let revision = revisions
-                .load(&job.revision_id)
-                .map_err(|error| session_error(error.to_string()))?
-                .ok_or_else(|| session_error("the job's pinned revision is unavailable"))?;
-            let agent = revision
-                .agent(&job.agent)
-                .cloned()
-                .ok_or_else(|| session_error("the job's agent is absent"))?;
-            (revision, agent)
-        } else {
+        let compile = |workspace: &Path| -> Result<(ProjectRevision, AgentSpec), InterpreterError> {
             match agent {
                 InteractiveAgent::BuiltIn { instructions } => {
                     let spec = built_in_agent(instructions.as_deref(), step_budget)?;
                     let spec = agent_with_model(spec, model.as_ref())?;
                     let mut agents = BTreeMap::new();
                     agents.insert(spec.slug.clone(), spec.clone());
-                    let revision = ProjectRevision::from_agents(&workspace, agents)
+                    let revision = ProjectRevision::from_agents(workspace, agents)
                         .map_err(|error| session_error(error.to_string()))?;
-                    (revision, spec)
+                    Ok((revision, spec))
                 }
                 InteractiveAgent::Declared(slug) => {
-                    let mut agents = ProjectRevision::load_agents(&workspace)
+                    let mut agents = ProjectRevision::load_agents(workspace)
                         .map_err(|error| session_error(error.to_string()))?;
                     let Some(spec) = agents.remove(&slug) else {
                         return Err(SessionError::not_found(format!(
@@ -661,36 +602,92 @@ impl InteractiveHost {
                     };
                     let spec = agent_with_model(spec, model.as_ref())?;
                     agents.insert(slug, spec.clone());
-                    let revision = ProjectRevision::from_agents(&workspace, agents)
+                    let revision = ProjectRevision::from_agents(workspace, agents)
                         .map_err(|error| session_error(error.to_string()))?;
-                    (revision, spec)
+                    Ok((revision, spec))
                 }
             }
         };
-        let parent = database.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|error| {
-            session_error(format!(
-                "cannot create runtime directory {}: {error}",
-                parent.display()
-            ))
-        })?;
-        let revisions = ProjectRevisionStore::new(parent.join("revisions"));
-        revisions
-            .record(&revision)
-            .map_err(|error| session_error(error.to_string()))?;
-        let backend = match &attach_to {
+        let mut compile = Some(compile);
+        let mut compile_once = |workspace: &Path| {
+            compile
+                .take()
+                .expect("the revision is compiled at most once")(workspace)
+        };
+        let (backend, socket, local_server, compiled) = match attach_to {
             Some(socket) => {
                 let backend =
-                    Backend::attach(socket).map_err(|error| session_error(error.to_string()))?;
-                backend
-                    .record_revision(&revision)
-                    .map_err(|error| session_error(error.to_string()))?;
-                backend
+                    Backend::attach(&socket).map_err(|error| session_error(error.to_string()))?;
+                (backend, socket, None, None)
             }
-            None => Backend::Local(
-                Runtime::start_interactive(&database, revision.clone())
-                    .map_err(|error| session_error(error.to_string()))?,
-            ),
+            None => {
+                let (revision, agent) = compile_once(&workspace)?;
+                let server = LocalServer::start(&workspace, &database, revision.clone())
+                    .map_err(|error| session_error(error.to_string()))?;
+                let mut backend = Backend::attach(server.socket())
+                    .map_err(|error| session_error(error.to_string()))?;
+                backend.mark_local();
+                let socket = server.socket().to_path_buf();
+                (backend, socket, Some(server), Some((revision, agent)))
+            }
+        };
+        let retained_job = match session.as_deref() {
+            Some(id) if id.starts_with("job-") => {
+                let id = id.to_owned();
+                backend
+                    .query(|journal| super::runtime_services::job_contexts(journal))
+                    .map_err(|error| session_error(error.to_string()))?
+                    .into_iter()
+                    .find(|job| job.id == id)
+            }
+            _ => None,
+        };
+        let workspace = match &retained_job {
+            Some(job) => fs::canonicalize(&job.workspace.directory).map_err(|error| {
+                session_error(format!(
+                    "cannot resolve workspace {}: {error}",
+                    job.workspace.directory.display()
+                ))
+            })?,
+            None => workspace,
+        };
+        let pending_name = match name {
+            Some(name) => Some(validate_session_name(&name)?),
+            None => None,
+        };
+        if retained_job.is_some() && model.is_some() {
+            return Err(session_error(
+                "cannot override a retained job's pinned model",
+            ));
+        }
+        let (revision, agent, skills) = if let Some(job) = &retained_job {
+            let (revision, skills, diagnostics) = backend
+                .fetch_revision(&job.revision_id, true)
+                .map_err(|error| {
+                    session_error(format!("the job's pinned revision is unavailable: {error}"))
+                })?;
+            let agent = revision
+                .agent(&job.agent)
+                .cloned()
+                .ok_or_else(|| session_error("the job's agent is absent"))?;
+            (
+                revision,
+                agent,
+                SkillCatalog {
+                    skills,
+                    diagnostics,
+                },
+            )
+        } else {
+            let skills = discover_skills(&workspace);
+            let (revision, agent) = match compiled {
+                Some(compiled) => compiled,
+                None => compile_once(&workspace)?,
+            };
+            backend
+                .record_revision(&revision)
+                .map_err(|error| session_error(error.to_string()))?;
+            (revision, agent, skills)
         };
         let mut host = Self {
             invocation: match retained_job {
@@ -705,8 +702,8 @@ impl InteractiveHost {
             backend,
             frontend: format!("frontend-{}", Uuid::new_v4()),
             revision,
-            attached_socket: attach_to,
-            archive: Some(revisions),
+            socket,
+            local_server,
             workspace,
             agent,
             session: String::new(),
@@ -879,7 +876,13 @@ impl InteractiveHost {
     pub fn shutdown(self) -> Result<(), InterpreterError> {
         self.backend
             .shutdown()
-            .map_err(|error| session_error(error.to_string()))
+            .map_err(|error| session_error(error.to_string()))?;
+        if let Some(server) = self.local_server {
+            server
+                .shutdown()
+                .map_err(|error| session_error(error.to_string()))?;
+        }
+        Ok(())
     }
 
     /// Describes where turns run, for the prompt header.
@@ -956,7 +959,7 @@ impl InteractiveHost {
         });
         self.follow_submitted(
             submitted,
-            super::backend::ProgressSource::Remote { after: 0 },
+            super::backend::ProgressSource::replay(),
             turn,
             Instant::now(),
             poll,
@@ -999,7 +1002,7 @@ impl InteractiveHost {
                     .cancel_turn(&submitted, &self.session)
                     .map_err(|error| session_error(error.to_string()))?;
             }
-            let progress = self.backend.poll_progress(&mut source, &queue_item_id);
+            let progress = self.backend.poll_progress(&mut source, &submitted);
             let mut reported = false;
             for update in progress {
                 reported = true;
@@ -1358,16 +1361,11 @@ impl InteractiveHost {
         if revision_id == self.revision.revision_id() {
             return Ok(true);
         }
-        let revision = match &self.archive {
-            Some(archive) => archive
-                .load(revision_id)
-                .map_err(|error| session_error(error.to_string()))?,
-            None => self
-                .backend
-                .fetch_revision(revision_id)
-                .ok()
-                .map(|(revision, _skills, _diagnostics)| revision),
-        };
+        let revision = self
+            .backend
+            .fetch_revision(revision_id, false)
+            .ok()
+            .map(|(revision, _skills, _diagnostics)| revision);
         Ok(revision.is_some_and(|revision| revision.project_root() == self.workspace))
     }
 
@@ -1986,6 +1984,26 @@ impl ActivityTracker {
     }
 }
 
+/// Turns a live observation into the events the REPL renders.
+fn progress_events(observation: Observation) -> Vec<InterpreterEvent> {
+    match observation {
+        Observation::TextDelta { text } => vec![InterpreterEvent::AssistantDelta(text)],
+        Observation::ReasoningDelta { text: _ } => Vec::new(),
+        Observation::Status { status: _, text } => vec![InterpreterEvent::Status(text)],
+        Observation::ToolCallStarted {
+            name,
+            capability_id,
+            input,
+        } => vec![tool_started(capability_id.as_ref(), &name, &input)],
+        Observation::ToolCallFinished {
+            name,
+            capability_id,
+            status: _,
+            result,
+        } => tool_finished(capability_id.as_ref(), &name, &result),
+    }
+}
+
 fn elapsed_millis(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -2010,26 +2028,6 @@ fn emit_shell_progress(
             emit(event);
         }
         event => emit(event),
-    }
-}
-
-/// Turns a live observation into the events the REPL renders.
-fn progress_events(observation: Observation) -> Vec<InterpreterEvent> {
-    match observation {
-        Observation::TextDelta { text } => vec![InterpreterEvent::AssistantDelta(text)],
-        Observation::ReasoningDelta { text: _ } => Vec::new(),
-        Observation::Status { status: _, text } => vec![InterpreterEvent::Status(text)],
-        Observation::ToolCallStarted {
-            name,
-            capability_id,
-            input,
-        } => vec![tool_started(capability_id.as_ref(), &name, &input)],
-        Observation::ToolCallFinished {
-            name,
-            capability_id,
-            status: _,
-            result,
-        } => tool_finished(capability_id.as_ref(), &name, &result),
     }
 }
 

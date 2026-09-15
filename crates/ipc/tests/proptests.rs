@@ -877,3 +877,49 @@ fn durable_event(cursor: u64) -> Value {
         "cursor": cursor
     })
 }
+
+#[test]
+fn application_notifications_reach_clients_and_other_names_are_refused() {
+    let params = InitializeParams {
+        protocol_versions: vec![ansi_ipc::PROTOCOL_VERSION],
+        peer: PeerIdentity::new("client", "0"),
+        roles: vec![Role::Client],
+        event_types: None,
+        methods: None,
+        heartbeat_seconds: None,
+        max_in_flight: None,
+    };
+    let mut peer = Session::peer(params, ShutdownDirection::LocalSupervisesRemote);
+    let mut runtime = Session::runtime(
+        RuntimeConfig::new(PeerIdentity::new("runtime", "0")),
+        ShutdownDirection::RemoteSupervisesLocal,
+    );
+    establish(&mut peer, &mut runtime);
+
+    let progress = json!({"progress": {"queue_item_id": "q-1", "observation": {"kind": "text_delta", "text": "Hi"}}})
+        .as_object()
+        .unwrap()
+        .clone();
+    let Action::Send(notification) = only_action(
+        runtime
+            .send_notification("ansi.progress", progress.clone())
+            .unwrap(),
+    ) else {
+        panic!("an application notification is sent");
+    };
+    let Action::HandleNotification(Notification { method, params }) =
+        only_action(peer.receive(notification))
+    else {
+        panic!("the client must receive the application notification");
+    };
+    assert_eq!(method, "ansi.progress");
+    assert_eq!(params, progress);
+
+    assert!(runtime.send_notification("progress", Map::new()).is_err());
+    assert!(runtime.send_notification("ansi.", Map::new()).is_err());
+    let foreign = Message::Notification(Notification::new("custom.thing", Map::new()));
+    assert!(matches!(
+        only_action(peer.receive(foreign)),
+        Action::Violation(_)
+    ));
+}

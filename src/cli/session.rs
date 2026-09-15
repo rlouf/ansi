@@ -169,9 +169,7 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
     }
     if interactive {
         let frontend = backend.frontend_id().to_owned();
-        let journal = backend
-            .observer_journal(Some(&database))
-            .map_err(session_backend_error)?;
+        let journal = backend.observer_journal().map_err(session_backend_error)?;
         super::repl::run_interactive(
             &mut backend,
             header.to_string(),

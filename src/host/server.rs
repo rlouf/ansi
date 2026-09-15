@@ -69,6 +69,22 @@ impl ApplicationState {
         })
     }
 
+    /// Hosts explicit session work for a revision the client already
+    /// compiled, as a local or ephemeral run does inside its own process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the runtime cannot be opened.
+    pub fn start_sessions_for(
+        workspace: &Path,
+        paths: &RuntimePaths,
+        revision: ProjectRevision,
+    ) -> Result<Self, RuntimeError> {
+        Self::start_with_revision(workspace, paths, revision, |database, revision| {
+            Runtime::start_interactive(database, revision)
+        })
+    }
+
     fn start_with_runtime(
         workspace: &Path,
         paths: &RuntimePaths,
@@ -77,6 +93,17 @@ impl ApplicationState {
         let workspace = std::fs::canonicalize(workspace)
             .map_err(|error| RuntimeError::new(format!("cannot resolve workspace: {error}")))?;
         let revision = served_revision(&workspace)?;
+        Self::start_with_revision(&workspace, paths, revision, start)
+    }
+
+    fn start_with_revision(
+        workspace: &Path,
+        paths: &RuntimePaths,
+        revision: ProjectRevision,
+        start: fn(&Path, ProjectRevision) -> Result<Runtime, RuntimeError>,
+    ) -> Result<Self, RuntimeError> {
+        let workspace = std::fs::canonicalize(workspace)
+            .map_err(|error| RuntimeError::new(format!("cannot resolve workspace: {error}")))?;
         revision
             .write(paths.active_project())
             .map_err(|error| RuntimeError::new(error.to_string()))?;
@@ -382,7 +409,15 @@ impl ApplicationState {
                 .map_err(|error| application_error("revision_unavailable", error))?
                 .ok_or_else(|| application_error("revision_unknown", &revision_id))?
         };
-        let skills = super::interactive::discover_skills(revision.project_root());
+        let with_skills = params
+            .get("skills")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let skills = if with_skills {
+            super::interactive::discover_skills(revision.project_root())
+        } else {
+            super::interactive::SkillCatalog::default()
+        };
         Ok(json!({
             "revision": revision,
             "skills": skills.skills,
@@ -611,6 +646,7 @@ pub struct Server {
     application: LocalSocketServer,
     control: LocalSocketServer,
     notifier: tokio::task::JoinHandle<()>,
+    progress_notifier: tokio::task::JoinHandle<()>,
     instance_id: String,
     socket_dir: PathBuf,
 }
@@ -659,11 +695,16 @@ impl Server {
             Arc::clone(&state),
             application.notifications_handle(),
         ));
+        let progress_notifier = tokio::spawn(notify_progress(
+            Arc::clone(&state),
+            application.notifications_handle(),
+        ));
         Ok(Self {
             state,
             application,
             control,
             notifier,
+            progress_notifier,
             instance_id: instance_id.to_owned(),
             socket_dir: paths.socket_dir().to_path_buf(),
         })
@@ -701,10 +742,32 @@ impl Server {
     /// Returns [`LocalSocketError`] when a socket did not close cleanly.
     pub async fn shutdown(self) -> Result<(), LocalSocketError> {
         self.notifier.abort();
+        self.progress_notifier.abort();
         let control = self.control.shutdown().await;
         let application = self.application.shutdown().await;
         let _removed = std::fs::remove_dir(&self.socket_dir);
         control.and(application)
+    }
+}
+
+/// Pushes every transient observation from an active run to connected
+/// clients as an `ansi.progress` notification, so a frontend following its
+/// own turn streams text and tool activity without waiting for the journal.
+async fn notify_progress(state: Arc<ApplicationState>, notifications: NotificationHandle) {
+    let mut progress = state.runtime.subscribe_progress();
+    loop {
+        match progress.recv().await {
+            Ok(update) => {
+                let Ok(update) = serde_json::to_value(&update) else {
+                    continue;
+                };
+                let mut params = Map::new();
+                params.insert("progress".to_owned(), update);
+                let _receivers = notifications.notify("ansi.progress", params);
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_skipped)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+        }
     }
 }
 

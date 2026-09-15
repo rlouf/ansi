@@ -13,9 +13,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryR
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::host::AgentProgress;
 use ansi_ipc::{
-    Action, InitializeParams, MAX_FRAME_BYTES, Message, PROTOCOL_VERSION, PeerIdentity, RequestId,
-    Role, Session, ShutdownDirection,
+    Action, InitializeParams, MAX_FRAME_BYTES, Message, Notification, PROTOCOL_VERSION,
+    PeerIdentity, RequestId, Role, Session, ShutdownDirection,
 };
 use ansi_journal::Event;
 use nix::errno::Errno;
@@ -63,6 +64,7 @@ struct Command {
 pub struct IpcClient {
     commands: Sender<Command>,
     events: Receiver<Event>,
+    progress: Receiver<AgentProgress>,
     instance_id: Option<String>,
     thread: Option<JoinHandle<()>>,
     timeout: Duration,
@@ -112,6 +114,7 @@ impl IpcClient {
             ),
             writer: stream,
             events: None,
+            progress: None,
             timeout,
         };
         link.resolve(actions)?;
@@ -125,6 +128,8 @@ impl IpcClient {
         let (commands, command_receiver) = mpsc::channel::<Command>();
         let (event_sender, events) = mpsc::sync_channel(256);
         link.events = Some(event_sender);
+        let (progress_sender, progress) = mpsc::sync_channel(1024);
+        link.progress = Some(progress_sender);
         let thread = thread::Builder::new()
             .name("ansi-ipc-client".to_owned())
             .spawn(move || link.run(command_receiver))
@@ -132,6 +137,7 @@ impl IpcClient {
         Ok(Self {
             commands,
             events,
+            progress,
             instance_id,
             thread: Some(thread),
             timeout,
@@ -166,6 +172,17 @@ impl IpcClient {
             ))),
             Err(RecvTimeoutError::Disconnected) => {
                 Err(RemoteError::new("the server connection is closed"))
+            }
+        }
+    }
+
+    /// Returns the run observations the server pushed since the last drain.
+    pub fn drain_progress(&self) -> Vec<AgentProgress> {
+        let mut progress = Vec::new();
+        loop {
+            match self.progress.try_recv() {
+                Ok(update) => progress.push(update),
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return progress,
             }
         }
     }
@@ -250,6 +267,7 @@ struct Link {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
     events: Option<SyncSender<Event>>,
+    progress: Option<SyncSender<AgentProgress>>,
     timeout: Duration,
 }
 
@@ -316,7 +334,7 @@ impl Link {
                         )));
                     }
                     Action::HandleNotification(notification) => {
-                        self.forward_notification(notification.params);
+                        self.forward_notification(notification);
                     }
                 }
             }
@@ -341,7 +359,7 @@ impl Link {
                     self.write_message(&message, std::time::Instant::now() + self.timeout)?;
                 }
                 Action::HandleNotification(notification) => {
-                    self.forward_notification(notification.params);
+                    self.forward_notification(notification);
                 }
                 Action::RequestResolved(_resolved) => {}
                 Action::Violation(error) => return Err(RemoteError::new(error.to_string())),
@@ -354,15 +372,31 @@ impl Link {
         Ok(())
     }
 
-    fn forward_notification(&self, params: Map<String, Value>) {
-        let Some(events) = &self.events else {
-            return;
-        };
-        let Some(event) = params.get("event") else {
-            return;
-        };
-        if let Ok(event) = serde_json::from_value::<Event>(event.clone()) {
-            let _sent = events.try_send(event);
+    fn forward_notification(&self, notification: Notification) {
+        match notification.method.as_str() {
+            "event" => {
+                let Some(events) = &self.events else {
+                    return;
+                };
+                let Some(event) = notification.params.get("event") else {
+                    return;
+                };
+                if let Ok(event) = serde_json::from_value::<Event>(event.clone()) {
+                    let _sent = events.try_send(event);
+                }
+            }
+            "ansi.progress" => {
+                let Some(progress) = &self.progress else {
+                    return;
+                };
+                let Some(update) = notification.params.get("progress") else {
+                    return;
+                };
+                if let Ok(update) = serde_json::from_value::<AgentProgress>(update.clone()) {
+                    let _sent = progress.try_send(update);
+                }
+            }
+            _other => {}
         }
     }
 

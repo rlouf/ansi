@@ -133,7 +133,7 @@ pub(super) fn attach(
     let header = format!("{} · {}", host.workspace().display(), host.session_name());
     let frontend = host.frontend_id().to_owned();
     let journal = host
-        .observer_journal(None)
+        .observer_journal()
         .map_err(super::session_backend_error)?;
     run_interactive(
         &mut host,
