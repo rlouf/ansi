@@ -995,12 +995,38 @@ impl InteractiveHost {
         let mut pending_text = String::new();
         let mut cancel_requested = false;
         let mut activity = ActivityTracker::new();
+        let mut subagents = if shell {
+            None
+        } else {
+            Some(
+                self.backend
+                    .query(|journal| {
+                        super::subagents::Subagents::new(journal, &self.session, &submitted)
+                    })
+                    .map_err(|error| session_error(error.to_string()))?,
+            )
+        };
+        let mut subagent_counts = crate::interpreter::SubagentActivity::default();
+        let mut subagent_refresh = Instant::now();
         activity.start(ActivityKind::Thinking { attempt: 1 }, emit);
         let attempt = loop {
             if self.disconnected.load(Ordering::SeqCst) {
                 return Ok(InterpreterOutcome::Continue);
             }
             poll()?;
+            if subagent_refresh.elapsed() >= std::time::Duration::from_secs(1) {
+                if let Some(subagents) = &mut subagents {
+                    let counts = self
+                        .backend
+                        .query(|journal| subagents.read(journal))
+                        .map_err(|error| session_error(error.to_string()))?;
+                    if counts != subagent_counts {
+                        emit(InterpreterEvent::Subagents(counts));
+                        subagent_counts = counts;
+                    }
+                }
+                subagent_refresh = Instant::now();
+            }
             if let Some(poll) = &mut self.question_poll {
                 poll(&self.session)?;
             }
@@ -1056,6 +1082,11 @@ impl InteractiveHost {
                         );
                     }
                     TurnProgress::AttemptStarted { attempt } => {
+                        if let Some(subagents) = &mut subagents {
+                            self.backend
+                                .query(|journal| subagents.refresh_runs(journal, &queue_item_id))
+                                .map_err(|error| session_error(error.to_string()))?;
+                        }
                         activity.attempt_started(attempt, emit);
                     }
                     TurnProgress::Failed(reason) => {

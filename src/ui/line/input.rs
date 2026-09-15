@@ -71,7 +71,7 @@ pub fn parse_input(input: &str) -> Result<Option<ReplInput>, ParseReplInputError
     let action = if text == "/quit" {
         LineAction::Quit
     } else if text == "/help" {
-        LineAction::ShowHelp("/skills lists skills · /fork TURN forks the conversation · /quit exits\nCtrl-C cancels active output or clears the draft · Ctrl-D exits · Tab completes commands".into())
+        LineAction::ShowHelp("/skills lists skills · /fork TURN forks the conversation · /quit exits\nCtrl-C cancels active output or clears the draft · Ctrl-D exits · Tab completes input, or reveals the full running command".into())
     } else if text == "/skills" {
         LineAction::Submit(InterpreterRequest::Command(InterpreterCommand::Skills))
     } else if text == "/fork" || text.starts_with("/fork ") {

@@ -231,6 +231,7 @@ impl<W: Write> ReplRenderer<W> {
                 elapsed_millis: _,
             } => return Ok(()),
             InterpreterEvent::Activity(activity) => return self.render_activity(*activity),
+            InterpreterEvent::Subagents(_activity) => return Ok(()),
             InterpreterEvent::ActivityFinished(activity) => return self.finish_activity(*activity),
             InterpreterEvent::AssistantDelta(text) => DurableOutput::Delta(text),
             InterpreterEvent::AssistantText(text) => {
@@ -294,6 +295,26 @@ impl<W: Write> ReplRenderer<W> {
 
     pub(super) fn render_transient_stack(&mut self, lines: &[String]) -> io::Result<()> {
         self.render_transient_stack_with_kind(lines, ActivityKind::Running)
+    }
+
+    /// Prints every command line without the activity preview's truncation.
+    pub(super) fn render_expanded_command(&mut self, command: &str) -> io::Result<()> {
+        self.clear_activity()?;
+        self.finish_stream()?;
+        let mut text = String::from("$ ");
+        for character in command.chars() {
+            if character == '\n' {
+                text.push('\n');
+            } else if character == '\t' {
+                text.push_str("    ");
+            } else if character.is_control() {
+                text.extend(character.escape_default());
+            } else {
+                text.push(character);
+            }
+        }
+        self.render_block(&text, LineKind::Tool)?;
+        self.writer.flush()
     }
 
     pub(super) fn retain_activity_stack(&mut self, lines: &[String]) -> io::Result<()> {

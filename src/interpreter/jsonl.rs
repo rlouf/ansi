@@ -43,6 +43,7 @@ pub(crate) fn runtime_event_value(event: &InterpreterEvent) -> Value {
             "excerpt": result.excerpt,
         }),
         InterpreterEvent::Activity(activity) => activity_value("activity", activity),
+        InterpreterEvent::Subagents(activity) => json!({"kind": "subagents", "counts": activity}),
         InterpreterEvent::ActivityFinished(activity) => {
             activity_value("activity_finished", activity)
         }

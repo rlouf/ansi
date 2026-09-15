@@ -18,7 +18,7 @@ pub use error::InterpreterError;
 pub use event::{
     ActivityKind, CommandOutputInspection, ContextPreview, InterpreterActivity, InterpreterEvent,
     InterpreterInspection, InterpreterSessionSummary, RequestInspection, SkillInspection,
-    SkillSummary, TurnInspection, TurnOutcome, TurnSummary,
+    SkillSummary, SubagentActivity, TurnInspection, TurnOutcome, TurnSummary,
 };
 pub(crate) use jsonl::{RUNTIME_EVENT_SCHEMA, runtime_event_value};
 pub use request::{InterpreterCommand, InterpreterOutcome, InterpreterRequest};

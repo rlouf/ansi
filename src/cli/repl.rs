@@ -64,13 +64,17 @@ pub(super) fn run_interactive(
                         request
                     }
                 };
-                let action = submit_interpreter_request(
-                    backend,
-                    request,
-                    turn,
-                    session.next_turn(),
-                    output,
-                )?;
+                let action = {
+                    let mut input = terminal.execution_input()?;
+                    submit_interpreter_request(
+                        backend,
+                        request,
+                        turn,
+                        session.next_turn(),
+                        output,
+                        Some(&mut input),
+                    )?
+                };
                 session.set_next_turn(backend.next_turn());
                 if let Ok(InterpreterOutcome::SessionChanged(_name)) = &action.action {
                     session.set_context(backend.session_display_name());

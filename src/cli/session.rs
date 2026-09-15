@@ -490,6 +490,7 @@ fn run_one_shot(
         Some(turn),
         turn,
         output,
+        None,
     )?;
     let exit_code = if caller == Caller::IntegratedShell && action.action.is_err() {
         1

@@ -43,6 +43,7 @@ pub mod runtime_services;
 pub mod server;
 pub mod services;
 mod shell_backend;
+mod subagents;
 pub(crate) mod terminal;
 mod timeline;
 

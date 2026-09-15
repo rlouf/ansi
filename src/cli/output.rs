@@ -186,6 +186,7 @@ pub(super) fn submit_interpreter_request(
     turn: Option<u64>,
     fallback_turn: u64,
     output: &mut CliOutput,
+    mut input: Option<&mut crate::ui::line::ExecutionInput<'_>>,
 ) -> Result<SubmissionOutcome, CliError> {
     let mode = presentation_mode(&request);
     output.begin_submission(turn.unwrap_or(fallback_turn), mode)?;
@@ -195,6 +196,19 @@ pub(super) fn submit_interpreter_request(
     let mut emit = |event| {
         if render_error.is_some() {
             return;
+        }
+        if let Some(input) = input.as_mut() {
+            let result = input.poll().and_then(|expand| {
+                if expand && let CliOutput::Human(presenter) = output {
+                    presenter.expand_command()?;
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                disconnected.store(true, Ordering::SeqCst);
+                render_error = Some(error);
+                return;
+            }
         }
         if let InterpreterEvent::TurnFinished {
             turn: _turn,
@@ -313,6 +327,7 @@ mod tests {
                 Some(1),
                 1,
                 &mut output,
+                None,
             )
             .unwrap();
             assert!(result.action.is_ok());

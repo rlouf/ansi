@@ -105,6 +105,10 @@ ansi attach --shell tests
 A prompt runs one turn and returns its exit status. Plain `ansi` in a terminal
 starts a new session and attaches to it in the REPL, waiting for input before
 starting a model turn.
+While a command runs, press Tab to reveal its full text. At the prompt, Tab
+completes input.
+When the current turn spawns subagents, the live display shows their count and
+how many are running, queued, completed, failed, or cancelled.
 Use `--continue` or `--resume SESSION` for a follow-up; ordinary invocations
 start a fresh conversation. `spawn` always starts a new background session in
 the selected workspace, without creating a separate Git worktree.

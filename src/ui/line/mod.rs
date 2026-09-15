@@ -11,8 +11,8 @@ pub use super::{OutputStyle, PresentationMode};
 pub use input::{
     LineAction, ParseReplInputError, ReplInput, magic_command_completions, parse_input,
 };
-pub(crate) use terminal::BackgroundObserver;
 pub use terminal::TerminalRepl;
+pub(crate) use terminal::{BackgroundObserver, ExecutionInput};
 
 /// Holds the host-controlled header, context branch, and next turn number.
 #[derive(Clone, Debug, Eq, PartialEq)]

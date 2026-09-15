@@ -18,6 +18,60 @@ use super::{
     magic_command_completions, parse_event,
 };
 
+/// Reads execution shortcuts and preserves edits for the next prompt.
+pub(crate) struct ExecutionInput<'a> {
+    editor: &'a mut Option<Reedline>,
+    settings: Option<rustix::termios::Termios>,
+}
+
+impl ExecutionInput<'_> {
+    /// Collects pending input and reports a request to reveal the command.
+    pub(crate) fn poll(&mut self) -> io::Result<bool> {
+        use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+        use reedline::{EditCommand, EditMode, Emacs, ReedlineEvent, ReedlineRawEvent};
+
+        let Some(editor) = self.editor.as_mut() else {
+            return Ok(false);
+        };
+        let mut expand = false;
+        while event::poll(std::time::Duration::ZERO)? {
+            let event = event::read()?;
+            if let Event::Key(key) = &event {
+                if key.kind == KeyEventKind::Release {
+                    continue;
+                }
+                if key.code == KeyCode::Tab {
+                    expand = true;
+                    continue;
+                }
+                if key.code == KeyCode::Enter {
+                    editor.run_edit_commands(&[EditCommand::InsertNewline]);
+                    continue;
+                }
+            }
+            let Ok(event) = ReedlineRawEvent::try_from(event) else {
+                continue;
+            };
+            if let ReedlineEvent::Edit(commands) = Emacs::default().parse_event(event) {
+                editor.run_edit_commands(&commands);
+            }
+        }
+        Ok(expand)
+    }
+}
+
+impl Drop for ExecutionInput<'_> {
+    fn drop(&mut self) {
+        if let Some(settings) = &self.settings {
+            let _result = rustix::termios::tcsetattr(
+                io::stdin(),
+                rustix::termios::OptionalActions::Now,
+                settings,
+            );
+        }
+    }
+}
+
 /// Reads edited terminal input without owning any runtime behavior.
 pub struct TerminalRepl {
     editor: Option<Reedline>,
@@ -50,6 +104,31 @@ fn publish_observation(
 }
 
 impl TerminalRepl {
+    /// Reads individual keys during execution while retaining terminal signals.
+    pub(crate) fn execution_input(&mut self) -> io::Result<ExecutionInput<'_>> {
+        use rustix::termios::{
+            LocalModes, OptionalActions, SpecialCodeIndex, tcgetattr, tcsetattr,
+        };
+
+        let settings = if self.editor.is_some() {
+            let settings = tcgetattr(io::stdin())?;
+            let mut input = settings.clone();
+            input
+                .local_modes
+                .remove(LocalModes::ICANON | LocalModes::ECHO);
+            input.special_codes[SpecialCodeIndex::VMIN] = 1;
+            input.special_codes[SpecialCodeIndex::VTIME] = 0;
+            tcsetattr(io::stdin(), OptionalActions::Now, &input)?;
+            Some(settings)
+        } else {
+            None
+        };
+        Ok(ExecutionInput {
+            editor: &mut self.editor,
+            settings,
+        })
+    }
+
     /// Creates a reedline editor with persistent history and bracketed paste.
     ///
     /// ANSI prompt styling is automatically disabled when standard output is

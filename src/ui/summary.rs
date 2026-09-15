@@ -81,6 +81,7 @@ pub struct HumanTurnPresenter<W> {
     hint: DetailHint,
     durable_plain_activity: bool,
     plain_activity: Option<ActivityKind>,
+    command_expanded: bool,
 }
 
 impl<W: Write> HumanTurnPresenter<W> {
@@ -94,6 +95,7 @@ impl<W: Write> HumanTurnPresenter<W> {
             hint: DetailHint::ReplShow,
             durable_plain_activity: false,
             plain_activity: None,
+            command_expanded: false,
         }
     }
 
@@ -170,6 +172,7 @@ impl<W: Write> HumanTurnPresenter<W> {
         self.renderer.set_turn(turn)?;
         self.mode = mode;
         self.plain_activity = None;
+        self.command_expanded = false;
         self.digest = match mode {
             PresentationMode::CompactAgentTurn => Some(TurnDigest::new(turn)),
             PresentationMode::Detailed => None,
@@ -187,6 +190,26 @@ impl<W: Write> HumanTurnPresenter<W> {
             PresentationMode::Detailed => self.renderer.render(output),
             PresentationMode::CompactAgentTurn => self.render_compact(output),
         }
+    }
+
+    /// Reveals the full active shell command once in the transcript.
+    pub(crate) fn expand_command(&mut self) -> io::Result<()> {
+        if self.command_expanded {
+            return Ok(());
+        }
+        let Some(digest) = &self.digest else {
+            return Ok(());
+        };
+        let Some(ActiveActivity::Command {
+            command,
+            elapsed_millis: _elapsed_millis,
+        }) = &digest.activities.active
+        else {
+            return Ok(());
+        };
+        self.renderer.render_expanded_command(command)?;
+        self.command_expanded = true;
+        Ok(())
     }
 
     /// Closes the submission, printing the compact summary when one was collected.
@@ -262,6 +285,7 @@ impl<W: Write> HumanTurnPresenter<W> {
                 self.renderer.render(output)
             }
             InterpreterEvent::ShellCommand(command) => {
+                self.command_expanded = false;
                 digest.activities.start_command(command.clone());
                 if durable_plain_activity {
                     self.renderer.render(output)?;
@@ -320,6 +344,11 @@ impl<W: Write> HumanTurnPresenter<W> {
                     self.renderer.render(&InterpreterEvent::Status(status))?;
                     self.plain_activity = Some(activity.kind);
                 }
+                let lines = digest.activities.rendered();
+                self.renderer.render_transient_stack(&lines)
+            }
+            InterpreterEvent::Subagents(activity) => {
+                digest.activities.subagents = subagent_line(*activity);
                 let lines = digest.activities.rendered();
                 self.renderer.render_transient_stack(&lines)
             }
@@ -449,6 +478,7 @@ struct ActivityStack {
     completed: VecDeque<CompletedActivity>,
     hidden: usize,
     active: Option<ActiveActivity>,
+    subagents: Option<String>,
 }
 
 impl ActivityStack {
@@ -457,6 +487,7 @@ impl ActivityStack {
             completed: VecDeque::new(),
             hidden: 0,
             active: None,
+            subagents: None,
         }
     }
 
@@ -645,7 +676,8 @@ impl ActivityStack {
     }
 
     fn rendered(&self) -> Vec<String> {
-        let active_rows = usize::from(self.active.is_some());
+        let active_rows =
+            usize::from(self.active.is_some()) + usize::from(self.subagents.is_some());
         let visible_completed = if self.hidden == 0
             && self.completed.len().saturating_add(active_rows) <= MAX_TRANSIENT_ACTIVITY_ROWS
         {
@@ -670,6 +702,9 @@ impl ActivityStack {
             }
             lines.push(activity.rendered());
         }
+        if let Some(subagents) = &self.subagents {
+            lines.push(subagents.clone());
+        }
         if let Some(active) = &self.active {
             lines.push(active.rendered());
         }
@@ -686,6 +721,33 @@ impl ActivityStack {
         self.clear();
         lines
     }
+}
+
+fn subagent_line(activity: crate::interpreter::SubagentActivity) -> Option<String> {
+    let crate::interpreter::SubagentActivity {
+        running,
+        queued,
+        completed,
+        failed,
+        cancelled,
+    } = activity;
+    let total = running + queued + completed + failed + cancelled;
+    if total == 0 {
+        return None;
+    }
+    let mut line = format!("◌ {}", counted(total, "subagent", "subagents"));
+    for (count, label) in [
+        (running, "running"),
+        (queued, "queued"),
+        (completed, "completed"),
+        (failed, "failed"),
+        (cancelled, "cancelled"),
+    ] {
+        if count != 0 {
+            line.push_str(&format!(" · {count} {label}"));
+        }
+    }
+    Some(line)
 }
 
 struct CompletedActivity {
@@ -773,6 +835,92 @@ fn counted(count: usize, singular: &str, plural: &str) -> String {
 mod tests {
     use super::*;
     use crate::ui::{CommandResult, InterpreterEvent};
+
+    #[test]
+    fn subagent_counts_share_the_activity_stack_with_the_running_command() {
+        use crate::interpreter::SubagentActivity;
+        let counts = SubagentActivity {
+            running: 2,
+            completed: 1,
+            ..SubagentActivity::default()
+        };
+        assert_eq!(
+            subagent_line(counts).as_deref(),
+            Some("◌ 3 subagents · 2 running · 1 completed")
+        );
+        assert_eq!(subagent_line(SubagentActivity::default()), None);
+        let mut stack = ActivityStack::new();
+        stack.start_command("ansi wait child".to_owned());
+        stack.subagents = subagent_line(counts);
+        let lines = stack.rendered();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "◌ 3 subagents · 2 running · 1 completed");
+        assert!(lines[1].contains("ansi wait child"));
+        stack.observe(InterpreterActivity {
+            kind: ActivityKind::Running,
+            elapsed_millis: 1000,
+        });
+        assert_eq!(stack.rendered()[0], lines[0]);
+        let mut presenter = HumanTurnPresenter::new(Vec::new(), 1, OutputStyle::Ansi);
+        presenter
+            .begin_submission(1, PresentationMode::CompactAgentTurn)
+            .unwrap();
+        presenter
+            .render(&InterpreterEvent::ShellCommand("ansi wait child".into()))
+            .unwrap();
+        presenter
+            .render(&InterpreterEvent::Subagents(counts))
+            .unwrap();
+        presenter
+            .render(&InterpreterEvent::Activity(InterpreterActivity {
+                kind: ActivityKind::Running,
+                elapsed_millis: 1000,
+            }))
+            .unwrap();
+        let output = String::from_utf8(presenter.into_inner().unwrap()).unwrap();
+        assert!(output.contains("◌ 3 subagents · 2 running · 1 completed"));
+        assert!(output.contains("running · $ ansi wait child"));
+        assert_eq!(
+            subagent_line(SubagentActivity {
+                queued: 1,
+                failed: 1,
+                cancelled: 1,
+                ..SubagentActivity::default()
+            })
+            .as_deref(),
+            Some("◌ 3 subagents · 1 queued · 1 failed · 1 cancelled")
+        );
+    }
+
+    #[test]
+    fn expansion_reveals_each_active_command_once_without_truncation() {
+        let mut presenter = HumanTurnPresenter::new(Vec::new(), 1, OutputStyle::Plain);
+        presenter
+            .begin_submission(1, PresentationMode::CompactAgentTurn)
+            .unwrap();
+        presenter.expand_command().unwrap();
+        let command = format!("printf '{}'\nprintf second", "x".repeat(200));
+        presenter
+            .render(&InterpreterEvent::ShellCommand(command.clone()))
+            .unwrap();
+        presenter.expand_command().unwrap();
+        presenter.expand_command().unwrap();
+        presenter
+            .render(&InterpreterEvent::CommandResult(command_result(
+                CommandOutcome::Succeeded,
+            )))
+            .unwrap();
+        presenter.expand_command().unwrap();
+        presenter
+            .render(&InterpreterEvent::ShellCommand("printf third".into()))
+            .unwrap();
+        presenter.expand_command().unwrap();
+        presenter.finish_turn(TurnOutcome::Succeeded).unwrap();
+        let output = String::from_utf8(presenter.into_inner().unwrap()).unwrap();
+        assert!(output.contains(&format!("$ printf '{}'", "x".repeat(200))));
+        assert_eq!(output.matches("printf second").count(), 1);
+        assert_eq!(output.matches("printf third").count(), 1);
+    }
 
     fn command_result(outcome: CommandOutcome) -> CommandResult {
         CommandResult {

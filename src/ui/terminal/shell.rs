@@ -245,6 +245,7 @@ fn route(event: &InterpreterEvent) -> Route<'_> {
         }
         | InterpreterEvent::CommandResult(_)
         | InterpreterEvent::Activity(_)
+        | InterpreterEvent::Subagents(_)
         | InterpreterEvent::ActivityFinished(_)
         | InterpreterEvent::Notice(_)
         | InterpreterEvent::Error(_) => Route::Narrate,

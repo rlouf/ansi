@@ -159,6 +159,32 @@ pub enum TurnOutcome {
     Cancelled,
 }
 
+/// Counts direct subagents admitted by the current turn.
+///
+/// # Examples
+///
+/// ```
+/// let activity = ansi::interpreter::SubagentActivity {
+///     running: 2,
+///     completed: 1,
+///     ..Default::default()
+/// };
+/// assert_eq!(activity.running + activity.completed, 3);
+/// ```
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SubagentActivity {
+    /// Counts children with a claimed turn.
+    pub running: usize,
+    /// Counts children awaiting execution or retry.
+    pub queued: usize,
+    /// Counts successfully completed children.
+    pub completed: usize,
+    /// Counts children whose turn failed.
+    pub failed: usize,
+    /// Counts cancelled children.
+    pub cancelled: usize,
+}
+
 /// Represents structured output emitted by the interpreter.
 ///
 /// Durable variants mirror [`RecordedOutput`] and enter the transcript. The
@@ -190,6 +216,8 @@ pub enum InterpreterEvent {
     CommandResult(CommandResult),
     /// Updates transient model or action activity without entering history.
     Activity(InterpreterActivity),
+    /// Updates the current turn's direct subagent counts.
+    Subagents(SubagentActivity),
     /// Clears one transient activity and exposes its final timing to monitors.
     ActivityFinished(InterpreterActivity),
     /// Closes one numbered submission with its outcome and cost.
