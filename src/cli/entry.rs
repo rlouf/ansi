@@ -75,6 +75,13 @@ pub fn run_coding_cli() -> ExitCode {
         ) => false,
     };
     if automatic && env::var_os("ANSI_SHELL_CONTROLLER").is_none() {
+        // A missing --workspace is a usage error whether or not the VM is
+        // prepared; check it before setup resolves the path.
+        if let Some(workspace) = &cli.shared.workspace
+            && let Err(error) = super::session::require_workspace_directory(workspace)
+        {
+            return report_result(Err(error));
+        }
         let setup = cli.shared.workspace().and_then(|_workspace| {
             super::vm::launch(&arguments)?;
             Ok(())
