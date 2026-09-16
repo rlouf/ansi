@@ -81,9 +81,6 @@ impl Client {
             }
             names.push(name);
         }
-        if names.first() != Some(&"tools") {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
         let fid = self.next;
         self.next += 1;
         self.walk(1, fid, &names)?;
@@ -158,6 +155,43 @@ impl Client {
     pub fn write(&mut self, path: &str, bytes: &[u8]) -> io::Result<()> {
         let fid = self.open(path, 1)?;
         self.write_fid(fid, bytes)
+    }
+    /// Writes one complete line to a control file and returns its reply.
+    ///
+    /// # Errors
+    /// Returns path, transport, or control errors.
+    pub fn call(&mut self, path: &str, line: &[u8]) -> io::Result<Vec<u8>> {
+        let fid = self.open(path, 2)?;
+        self.write_fid(fid, line)?;
+        self.read_fid(fid)
+    }
+    /// Lists a directory's entry names in listing order.
+    ///
+    /// # Errors
+    /// Returns path or transport errors.
+    pub fn list(&mut self, path: &str) -> io::Result<Vec<String>> {
+        let fid = self.open(path, 0o200000)?;
+        let mut names = Vec::new();
+        let mut offset = 0;
+        loop {
+            let reply = self.exchange(FCall::TReadDir {
+                fid,
+                offset,
+                count: 60000,
+            })?;
+            let FCall::RReadDir { data } = reply else {
+                return Err(io::Error::other("expected 9P readdir reply"));
+            };
+            if data.data().is_empty() {
+                return Ok(names);
+            }
+            for entry in data.data() {
+                offset = entry.offset;
+                if entry.name != "." && entry.name != ".." {
+                    names.push(entry.name.clone());
+                }
+            }
+        }
     }
     /// Submits a complete request frame and returns its invocation receipt.
     ///

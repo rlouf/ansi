@@ -12,7 +12,7 @@ pub use client::Client;
 mod filesystem;
 mod server;
 mod service;
-pub use service::{Invocation, Service};
+pub use service::{Control, Entry, Invocation, Listing, Service, View};
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -136,6 +136,20 @@ impl Server {
             .lock()
             .map_err(|error| io::Error::other(error.to_string()))?
             .add_service(actor, server, tool, service)
+    }
+
+    /// Mounts a dynamic entry at `/ACTOR/NAME`: a directory whose children the
+    /// host names on demand, a view computed on open, or a control file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid names, missing actors, or a name already
+    /// taken in the actor's root.
+    pub fn mount(&self, actor: &str, name: &str, entry: Entry) -> io::Result<()> {
+        self.tree
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .mount(actor, name, entry)
     }
 
     /// Returns the provider's Unix socket path.

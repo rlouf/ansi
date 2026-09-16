@@ -26,6 +26,60 @@ pub trait Service: Send + Sync {
     fn call(&self, key: &str, input: Value) -> io::Result<Arc<Invocation>>;
 }
 
+/// A directory whose children the host names on demand, so a subtree can
+/// follow host state that changes after the mount: sessions that appear,
+/// finish, or disappear.
+///
+/// Children are materialized as they are walked or listed, and a child's
+/// entry is refreshed on every walk, so a view always reads the present.
+pub trait Listing: Send + Sync {
+    /// Every child by name, in listing order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the host cannot enumerate the directory.
+    fn entries(&self) -> io::Result<Vec<(String, Entry)>>;
+    /// One child by name, or none when there is no such child now.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the host cannot resolve the name.
+    fn lookup(&self, name: &str) -> io::Result<Option<Entry>>;
+}
+
+/// A read-only file whose bytes are computed when it is opened.
+pub trait View: Send + Sync {
+    /// The bytes one open of the file reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the host cannot produce the document.
+    fn read(&self) -> io::Result<Vec<u8>>;
+}
+
+/// A file that acts on each complete line written to it and answers the
+/// reads that follow the write with the reply the line produced.
+pub trait Control: Send + Sync {
+    /// Acts on one complete line and returns the reply readable afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the line is malformed or the action is refused;
+    /// the write fails and the client reads nothing.
+    fn write(&self, line: &[u8]) -> io::Result<Vec<u8>>;
+}
+
+/// One entry a [`Listing`] may name.
+#[derive(Clone)]
+pub enum Entry {
+    /// A directory whose children are named on demand.
+    Directory(Arc<dyn Listing>),
+    /// A read-only file computed on open.
+    View(Arc<dyn View>),
+    /// A file that acts on complete written lines.
+    Control(Arc<dyn Control>),
+}
+
 /// Holds a host-owned invocation's observable state without scheduling execution.
 pub struct Invocation {
     id: String,

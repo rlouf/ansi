@@ -621,10 +621,15 @@ impl Decodable for DirEntry {
 
 impl Decodable for DirEntryData {
     fn decode<R: ReadBytesExt>(r: &mut R) -> Result<Self> {
-        let count: u32 = Decodable::decode(r)?;
-        let mut data: Vec<DirEntry> = Vec::with_capacity(count as usize);
-        for _ in 0..count {
-            data.push(Decodable::decode(r)?);
+        // The prefix is the byte length of the entries that follow, as the
+        // encoder writes it, not a count of entries.
+        let length: u32 = Decodable::decode(r)?;
+        let mut bytes = vec![0_u8; length as usize];
+        r.read_exact(&mut bytes)?;
+        let mut cursor = std::io::Cursor::new(bytes);
+        let mut data: Vec<DirEntry> = Vec::new();
+        while (cursor.position() as usize) < cursor.get_ref().len() {
+            data.push(Decodable::decode(&mut cursor)?);
         }
         Ok(DirEntryData::with(data))
     }

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::{Invocation, Service};
+use crate::{Control, Entry, Invocation, Listing, Service, View};
 use rs9p::{Data, DirEntry, DirEntryData, Error, FCall, GetAttrMask, QId, QIdType, Stat, Time};
 use serde::Deserialize;
 use serde_json::Value;
@@ -44,6 +44,23 @@ enum Content {
     Status(Arc<Invocation>),
     Result(Arc<Invocation>),
     Control(Arc<Invocation>),
+    Listing {
+        listing: Arc<dyn Listing>,
+        children: BTreeMap<String, usize>,
+    },
+    View(Arc<dyn View>),
+    Writable(Arc<dyn Control>),
+}
+
+fn content_of(entry: Entry) -> Content {
+    match entry {
+        Entry::Directory(listing) => Content::Listing {
+            listing,
+            children: BTreeMap::new(),
+        },
+        Entry::View(view) => Content::View(view),
+        Entry::Control(control) => Content::Writable(control),
+    }
 }
 
 struct Node {
@@ -181,6 +198,29 @@ impl Tree {
         Ok(())
     }
 
+    pub(crate) fn mount(&mut self, actor: &str, name: &str, entry: Entry) -> io::Result<()> {
+        if name.is_empty()
+            || name.len() > 128
+            || name == "."
+            || name == ".."
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid mount name",
+            ));
+        }
+        let actor = self
+            .walk(0, actor)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        if self.walk(actor, name).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        self.insert(actor, name, content_of(entry));
+        Ok(())
+    }
     fn insert(&mut self, parent: usize, name: &str, content: Content) -> usize {
         let id = self.0.len();
         self.0.push(Node {
@@ -188,11 +228,85 @@ impl Tree {
             actor: self.0[parent].actor,
             content,
         });
-        let Content::Directory(children) = &mut self.0[parent].content else {
-            unreachable!()
-        };
-        children.insert(name.to_owned(), id);
+        match &mut self.0[parent].content {
+            Content::Directory(children) | Content::Listing { children, .. } => {
+                children.insert(name.to_owned(), id);
+            }
+            _not_a_directory => unreachable!(),
+        }
         id
+    }
+    /// Walks one name, materializing a listing's child on the way.
+    fn walk_mut(&mut self, node: usize, name: &str) -> rs9p::Result<usize> {
+        if name == "." || name == ".." {
+            return self.walk(node, name);
+        }
+        let Content::Listing { listing, children } = &self.0[node].content else {
+            return self.walk(node, name);
+        };
+        let listing = Arc::clone(listing);
+        let known = children.get(name).copied();
+        let entry = listing
+            .lookup(name)
+            .map_err(|_error| Error::No(rs9p::errno::EIO))?;
+        match (entry, known) {
+            (Some(entry), Some(child)) => {
+                self.refresh(child, content_of(entry));
+                Ok(child)
+            }
+            (Some(entry), None) => Ok(self.insert(node, name, content_of(entry))),
+            (None, Some(child)) => {
+                if let Content::Listing { children, .. } = &mut self.0[node].content {
+                    children.remove(name);
+                }
+                let _stale = child;
+                Err(Error::No(rs9p::errno::ENOENT))
+            }
+            (None, None) => Err(Error::No(rs9p::errno::ENOENT)),
+        }
+    }
+    /// Replaces a materialized child's content with what the listing names
+    /// now, keeping the node and its identity, and a listing's known children.
+    fn refresh(&mut self, node: usize, content: Content) {
+        let content = match (content, &self.0[node].content) {
+            (
+                Content::Listing { listing, .. },
+                Content::Listing {
+                    children: known, ..
+                },
+            ) => Content::Listing {
+                listing,
+                children: known.clone(),
+            },
+            (content, _previous) => content,
+        };
+        self.0[node].content = content;
+    }
+    /// Every child of a listing, materialized, in listing order.
+    fn list(&mut self, node: usize) -> rs9p::Result<Vec<(String, usize)>> {
+        let Content::Listing { listing, .. } = &self.0[node].content else {
+            return Err(Error::No(rs9p::errno::ENOTDIR));
+        };
+        let listing = Arc::clone(listing);
+        let entries = listing
+            .entries()
+            .map_err(|_error| Error::No(rs9p::errno::EIO))?;
+        let mut result = Vec::new();
+        for (name, entry) in entries {
+            let known = match &self.0[node].content {
+                Content::Listing { children, .. } => children.get(&name).copied(),
+                _not_a_listing => None,
+            };
+            let child = match known {
+                Some(child) => {
+                    self.refresh(child, content_of(entry));
+                    child
+                }
+                None => self.insert(node, &name, content_of(entry)),
+            };
+            result.push((name, child));
+        }
+        Ok(result)
     }
 
     fn walk(&self, node: usize, name: &str) -> rs9p::Result<usize> {
@@ -201,8 +315,9 @@ impl Tree {
             actor,
             content,
         } = &self.0[node];
-        let Content::Directory(children) = content else {
-            return Err(Error::No(rs9p::errno::ENOTDIR));
+        let children = match content {
+            Content::Directory(children) | Content::Listing { children, .. } => children,
+            _not_a_directory => return Err(Error::No(rs9p::errno::ENOTDIR)),
         };
         if name == "." {
             return Ok(node);
@@ -218,7 +333,7 @@ impl Tree {
 
     fn qid(&self, id: usize) -> QId {
         let typ = match &self.0[id].content {
-            Content::Directory(_) => QIdType::DIR,
+            Content::Directory(_) | Content::Listing { .. } => QIdType::DIR,
             Content::File(_)
             | Content::Help(_)
             | Content::Schema(_)
@@ -226,7 +341,9 @@ impl Tree {
             | Content::Input(_)
             | Content::Status(_)
             | Content::Result(_)
-            | Content::Control(_) => QIdType::FILE,
+            | Content::Control(_)
+            | Content::View(_)
+            | Content::Writable(_) => QIdType::FILE,
         };
         QId {
             typ,
@@ -237,13 +354,15 @@ impl Tree {
 
     fn stat(&self, id: usize) -> Stat {
         let (mode, nlink, size) = match &self.0[id].content {
-            Content::Directory(_) => (0o040555, 2, 0),
+            Content::Directory(_) | Content::Listing { .. } => (0o040555, 2, 0),
             Content::File(bytes) => (0o100444, 1, bytes.len() as u64),
-            Content::Call { .. } | Content::Control(_) => (0o100666, 1, 0),
+            Content::Call { .. } | Content::Control(_) | Content::Writable(_) => (0o100666, 1, 0),
             Content::Input(call) => (0o100444, 1, call.input().len() as u64),
-            Content::Help(_) | Content::Schema(_) | Content::Status(_) | Content::Result(_) => {
-                (0o100444, 1, 0)
-            }
+            Content::Help(_)
+            | Content::Schema(_)
+            | Content::Status(_)
+            | Content::Result(_)
+            | Content::View(_) => (0o100444, 1, 0),
         };
         let epoch = Time { sec: 0, nsec: 0 };
         Stat {
@@ -313,11 +432,11 @@ impl ActorFilesystem {
         newfid: &Handle,
         names: &[String],
     ) -> rs9p::Result<FCall> {
-        let tree = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut tree = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let mut node = fid.node();
         let mut wqids = Vec::new();
         for name in names {
-            match tree.walk(node, name) {
+            match tree.walk_mut(node, name) {
                 Ok(next) => {
                     node = next;
                     wqids.push(tree.qid(node));
@@ -335,14 +454,16 @@ impl ActorFilesystem {
             .content
             .clone();
         let writable = match content {
-            Content::Call { .. } | Content::Control(_) => true,
+            Content::Call { .. } | Content::Control(_) | Content::Writable(_) => true,
             Content::Directory(_)
+            | Content::Listing { .. }
             | Content::File(_)
             | Content::Help(_)
             | Content::Schema(_)
             | Content::Input(_)
             | Content::Status(_)
-            | Content::Result(_) => false,
+            | Content::Result(_)
+            | Content::View(_) => false,
         };
         if flags & 3 == 3 || flags & 0o2000 != 0 {
             return Err(Error::No(rs9p::errno::EINVAL));
@@ -385,8 +506,25 @@ impl ActorFilesystem {
             return Err(Error::No(rs9p::errno::EBADF));
         }
         let bytes = match content {
-            Content::Directory(_) => return Err(Error::No(rs9p::errno::EISDIR)),
+            Content::Directory(_) | Content::Listing { .. } => {
+                return Err(Error::No(rs9p::errno::EISDIR));
+            }
             Content::File(bytes) => Arc::new(bytes),
+            Content::View(view) => match snapshot {
+                Some(bytes) => bytes,
+                None => Arc::new(view.read().map_err(|_error| Error::No(rs9p::errno::EIO))?),
+            },
+            Content::Writable(_) => {
+                let state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(reply) = &state.reply else {
+                    return Ok(FCall::RRead {
+                        data: Data(Vec::new()),
+                    });
+                };
+                return Ok(FCall::RRead {
+                    data: slice(reply, offset, count),
+                });
+            }
             Content::Help(service) => {
                 snapshot.unwrap_or_else(|| Arc::new(service.help().into_bytes()))
             }
@@ -446,14 +584,18 @@ impl ActorFilesystem {
         }
         let tree = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match &tree.0[fid.node()].content {
-            Content::Call { .. } | Content::Control(_) => Ok(FCall::RSetAttr),
+            Content::Call { .. } | Content::Control(_) | Content::Writable(_) => {
+                Ok(FCall::RSetAttr)
+            }
             Content::Directory(_)
+            | Content::Listing { .. }
             | Content::File(_)
             | Content::Help(_)
             | Content::Schema(_)
             | Content::Input(_)
             | Content::Status(_)
-            | Content::Result(_) => Err(Error::No(rs9p::errno::EROFS)),
+            | Content::Result(_)
+            | Content::View(_) => Err(Error::No(rs9p::errno::EROFS)),
         }
     }
 
@@ -533,13 +675,20 @@ impl ActorFilesystem {
                 invocation.cancel();
                 state.reply = Some(Vec::new());
             }
+            Content::Writable(control) => {
+                let line = std::mem::take(&mut state.input);
+                let reply = control.write(&line).map_err(service_error)?;
+                state.reply = Some(reply);
+            }
             Content::Directory(_)
+            | Content::Listing { .. }
             | Content::File(_)
             | Content::Help(_)
             | Content::Schema(_)
             | Content::Input(_)
             | Content::Status(_)
-            | Content::Result(_) => return Err(Error::No(rs9p::errno::EROFS)),
+            | Content::Result(_)
+            | Content::View(_) => return Err(Error::No(rs9p::errno::EROFS)),
         }
         Ok(FCall::RWrite {
             count: data.0.len() as u32,
@@ -566,15 +715,21 @@ impl ActorFilesystem {
         offset: u64,
         count: u32,
     ) -> rs9p::Result<FCall> {
-        let tree = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut tree = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let node = fid.node();
-        let Content::Directory(children) = &tree.0[node].content else {
-            return Err(Error::No(rs9p::errno::ENOTDIR));
+        let listed: Vec<(String, usize)> = match &tree.0[node].content {
+            Content::Directory(children) => children
+                .iter()
+                .map(|(name, child)| (name.clone(), *child))
+                .collect(),
+            Content::Listing { .. } => tree.list(node)?,
+            _not_a_directory => return Err(Error::No(rs9p::errno::ENOTDIR)),
         };
-        let mut entries = vec![(".", node), ("..", tree.0[node].parent)];
-        for (name, child) in children {
-            entries.push((name.as_str(), *child));
-        }
+        let mut entries = vec![
+            (".".to_owned(), node),
+            ("..".to_owned(), tree.0[node].parent),
+        ];
+        entries.extend(listed);
         let mut data = DirEntryData::new();
         for (position, (name, child)) in entries.into_iter().enumerate() {
             let cursor = position as u64 + 1;
@@ -582,7 +737,7 @@ impl ActorFilesystem {
                 continue;
             }
             let typ = match &tree.0[child].content {
-                Content::Directory(_) => 4,
+                Content::Directory(_) | Content::Listing { .. } => 4,
                 Content::File(_)
                 | Content::Help(_)
                 | Content::Schema(_)
@@ -590,13 +745,15 @@ impl ActorFilesystem {
                 | Content::Input(_)
                 | Content::Status(_)
                 | Content::Result(_)
-                | Content::Control(_) => 8,
+                | Content::Control(_)
+                | Content::View(_)
+                | Content::Writable(_) => 8,
             };
             let entry = DirEntry {
                 qid: tree.qid(child),
                 offset: cursor,
                 typ,
-                name: name.to_owned(),
+                name,
             };
             if data.size() + entry.size() > count {
                 break;
