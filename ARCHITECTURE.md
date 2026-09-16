@@ -147,10 +147,12 @@ next `ansi '…'` continues the same session.
 
 The model reaches the journal through files; the frontend reaches it
 through ipc. Same journal, two doors. The second door is now the one to
-close: `attach` should mount the session's own view, the one the model
-already sees, and ipc should shrink to the transport that carries those
-frames. That is the open half of the last item in PLAN.md, and it earns
-its own paragraph here when it lands.
+close: `attach` should read `/agents/self`, the session's own view in the
+shape a child already has, as a 9P client over the socket it already
+opens, and ipc should shrink to the transport that carries those frames.
+No mount is involved, so no kernel client is needed. That is the open half
+of the last item in PLAN.md, and it earns its own paragraph here when it
+lands.
 
 ## What the story requires of the code
 

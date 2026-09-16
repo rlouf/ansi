@@ -12,7 +12,7 @@ doing changed about the plan.
 | 2. Five plots in one chapter | `runtime/session_control/{admit,cancel,executors,questions,recover,results}.rs` | none |
 | 3. Actor-held state | the actor publishes an executor view after each batch; list, show, questions answer from the reader pool | no durable lease rows: the live handles die with the runtime and the journal already records executor open and close |
 | 4. Two streams | one ordered client stream of events, observations, and gaps | wire method names unchanged; the merge is in the client and the spec text |
-| 5. Two front doors | `/agents` over 9P: list, `new`, `status`, `messages`, `pending`, `config.json`, `ctl` | the frontend still speaks ipc; mounting the filesystem for it is the remaining half |
+| 5. Two front doors | `/agents` over 9P: list, `new`, `status`, `messages`, `pending`, `config.json`, `ctl` | the frontend still speaks ipc; reading `/agents/self` as a 9P client is the remaining half |
 
 ## 1. One word per thing, one layer down
 
@@ -102,10 +102,10 @@ subscribe, two ways to fall behind.
 
 **Steps.** Build `/agents` as designed in observations.md: create, steer,
 and observe sessions through files, backed by the same session-control
-actions and the reader pool. Then serve the session's own view to the
-frontend through the same filesystem, so `attach` mounts what the model
-sees rather than speaking a second protocol. ipc shrinks to the transport
-that carries 9P frames and nothing more.
+actions and the reader pool. Then serve the session's own view through
+the same filesystem, so a frontend reads what the model reads rather than
+speaking a second protocol. ipc shrinks to the transport that carries 9P
+frames and nothing more.
 
 **Done when** the frontend's progress view is a file it reads, the model
 delegates by writing `/agents/new`, and the `client_methods` list in the
@@ -118,8 +118,61 @@ single door possible.
 (`Listing`, `View`, `Control` in `crates/ninep`) and a fix to the vendored
 rs9p readdir decoder. Creation and steering carry a namespace origin the
 runtime trusts as the session acting for itself and the socket refuses.
-**Open:** the frontend's half, where `attach` mounts the session's view
-instead of speaking ipc, and the `client_methods` list shrinks to nothing.
+**Open:** the frontend's half. Not a mount: macOS has no kernel 9P client,
+and none is needed. The frontend opens the socket it already opens and
+speaks 9P through the userspace client in `crates/ninep`, walking paths
+and reading files the way a program reads descriptors. The shape it reads
+is the shape a child already has, one level up:
+
+```
+agents/
+  help
+  new                write a JSON line to admit a child
+  self/              the session that is looking
+    config.json      agent, cwd, revision, limits
+    status           idle | running turn 3 | waiting on question
+    ctl              {"op":"send","text"} | {"op":"cancel"} | {"op":"answer","id","text"}
+    pending          questions asked and not yet answered, one per line
+    messages         turn, input, answer per line
+    events           the journal, one event per line, read offset = cursor
+    turns/<n>/       input, answer, status, events, progress
+    agents/          the children, this same listing one level down
+  <child>/           a child's self, the same files
+```
+
+The tree is rooted at whoever is looking: the model sees itself at
+`/agents/self`, and a frontend attaching to a session gets the namespace
+rooted there, so `attach` and the model use the same paths and no session
+id appears in one. Below the root `self` is not repeated; `/agents/reviewer`
+already is the reviewer's self, and its `agents/` lists the grandchildren.
+
+Two files carry what ipc carries today. `events` makes the 9P read offset
+the journal cursor: a reader that last saw cursor 41 reads at offset 41,
+and because the journal is append-only that read returns the same bytes
+forever, which is the consistent boundary the reader pool exists for. A
+read past the end parks until the next event commits; the parked request is
+the subscription and `Tflush` is how a reader leaves. `progress` takes the
+same cursor numbering but keeps only a ring of recent lines; a read at an
+offset the ring no longer holds returns one `{"gap":true,"after":n}` line
+and continues. One numbering, one file retained, one not: item 4's stream
+as two files.
+
+Then each command is a file operation. `ansi 'prompt'` writes `ctl`, takes
+the turn id from the reply, and reads `turns/<n>/events` from offset 0
+until the completed event. `attach` opens `status`, `events` at the last
+cursor it saw, and `progress`. `sessions show --turn 3` reads
+`turns/3/messages`. Answering a question is a line in `ctl`, as steering a
+child already is.
+
+What `crates/ninep` lacks: `View::read` returns the whole content and
+ignores the offset. It needs a third entry beside `View` and `Control`, a
+`Stream` with `read_from(cursor, wait)` and a flush hook, so a growing file
+is served by offset and a read at the end can park. rs9p already routes
+reads per fid, so parking is holding a reply, not a new protocol. The
+`Agent` listing in `host/agents.rs` becomes the session view, served as
+`self` for the session and as `<name>` under its parent, and
+`ansi.journal.read`, `ansi.sessions`, `session.send`, and
+`ansi.events.subscribe` each have a file they turn into.
 
 ## Order and shape
 
