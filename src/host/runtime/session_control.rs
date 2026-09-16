@@ -1,11 +1,14 @@
 //! Handles job lifecycle operations within the runtime actor.
 
 use super::{
-    ActorState, Arc, BTreeMap, BTreeSet, CancellationToken, Deserialize, Dispatch, DraftEvent,
-    Event, EventFilter, ExecutorLease, InvocationContext, Map, Path, PathBuf, QueueItemId,
-    QueueLane, RuntimeError, Uuid, Value, current_time_ms, format_timestamp, next_event_id,
-    runtime_identity, terminate_shell_session,
+    ActorState, BTreeMap, BTreeSet, Deserialize, Dispatch, DraftEvent, Event, EventFilter,
+    ExecutorLease, InvocationContext, Map, Path, PathBuf, QueueItemId, QueueLane, RuntimeError,
+    Uuid, Value, current_time_ms, format_timestamp, next_event_id, runtime_identity,
+    terminate_shell_session,
 };
+
+#[cfg(test)]
+use super::{Arc, CancellationToken};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -46,6 +49,7 @@ impl SessionAction {
     }
 }
 
+#[cfg(test)]
 pub(super) fn open_executor(
     dispatch: &Dispatch,
     state: &mut ActorState,
@@ -579,6 +583,7 @@ fn resume_job_run(
     let lane = active.lane;
     let capacity = match lane {
         QueueLane::Interactive => state.lanes.interactive,
+        QueueLane::Delegated => state.lanes.delegated,
         QueueLane::Background => state.lanes.background,
         QueueLane::Any => state.lanes.capacity(),
     };
@@ -595,7 +600,7 @@ fn resume_job_run(
             .iter()
             .find(|job| job.session_id == active.session)
             .map_or(&active.session, |job| &job.root_session);
-        if active_root == &root {
+        if active_root == &root && active.lane == QueueLane::Delegated {
             tree_peers += 1;
         }
     }
@@ -604,7 +609,9 @@ fn resume_job_run(
         .values_mut()
         .find(|active| active.run == run)
         .expect("the run was validated");
-    if lane_peers >= capacity || tree_peers >= limits.max_executing {
+    if lane_peers >= capacity
+        || (lane == QueueLane::Delegated && tree_peers >= limits.max_executing)
+    {
         dispatch.suspend_claim_locks(&active.claim, current_time_ms()?)?;
         active.paused = true;
         return Ok(false);

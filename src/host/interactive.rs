@@ -160,6 +160,7 @@ impl InvocationContext {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn strict_filter(&self) -> bool {
         match self {
             Self::Shell { strict_filter, .. } => *strict_filter,

@@ -641,6 +641,51 @@ fn piped_stdin_is_one_prompt_and_only_the_answer_reaches_stdout() {
 }
 
 #[test]
+fn terminal_one_shot_prints_the_answer_without_repl_framing() {
+    let server = FakeServer::new(vec![assistant_stream("Direct answer.")]);
+    let workspace = Workspace::new(&server);
+    let nix::pty::OpenptyResult { master, slave } = nix::pty::openpty(None, None).unwrap();
+    let slave = fs::File::from(slave);
+    let mut child = workspace
+        .command()
+        .args(["--ephemeral", "direct prompt"])
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(slave);
+    let terminal_output = thread::spawn(move || {
+        let mut master = fs::File::from(master);
+        let mut stdout = Vec::new();
+        if let Err(error) = master.read_to_end(&mut stdout) {
+            assert_eq!(error.raw_os_error(), Some(nix::libc::EIO));
+        }
+        stdout
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("one-shot invocation must exit without terminal input");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let stdout = terminal_output.join().unwrap();
+    assert_eq!(stdout, b"Direct answer.\r\n");
+    let stderr = stderr_of(&output);
+    assert!(!stderr.contains("1 step"), "{stderr}");
+    assert!(!stderr.contains("Resume it"), "{stderr}");
+    server.finish(1);
+}
+
+#[test]
 fn positional_prompt_inherits_stdin_as_separate_evidence() {
     let server = FakeServer::new(vec![assistant_stream("Summary.")]);
     let workspace = Workspace::new(&server);
@@ -3196,6 +3241,7 @@ for line in sys.stdin:
     assert!(output.status.success(), "{}", stderr_of(&output));
     let requests = server.finish(3);
     assert!(requests[0].to_string().contains("/workspace"));
+    assert!(requests[0].to_string().contains("The shell starts at /"));
     assert!(
         !requests[0]
             .to_string()
@@ -3229,7 +3275,7 @@ for line in sys.stdin:
         }
     }
     assert_eq!(opened, 1);
-    assert_eq!(executed, ["cd /workspace", "printf host-would-run", "true"]);
+    assert_eq!(executed, ["printf host-would-run", "true"]);
     assert!(shutdown);
 }
 
@@ -3362,6 +3408,7 @@ fn configured_vm_prompt_blocks_until_the_answer_is_ready() {
     assert_eq!(stdout_of(&output), "Completed in the VM session.\n");
     let requests = server.finish(1);
     assert!(requests[0].to_string().contains("/workspace"));
+    assert!(requests[0].to_string().contains("The shell starts at /"));
     assert!(!requests[0].to_string().contains("~result"));
 }
 

@@ -201,6 +201,20 @@ impl<T: Write, W: Write> ShellOutput<T, W> {
         self.trace.blank_line()
     }
 
+    /// Prints a plain one-shot answer while retaining tool activity without a turn summary.
+    pub(crate) fn finish_one_shot(&mut self, completion: TurnOutcome) -> io::Result<()> {
+        self.trace.retain_completed_activity()?;
+        self.trace.flush()?;
+        if completion == TurnOutcome::Succeeded {
+            self.writer.write_all(self.assistant.as_bytes())?;
+            if !self.assistant.is_empty() && !self.assistant.ends_with('\n') {
+                self.writer.write_all(b"\n")?;
+            }
+        }
+        self.assistant.clear();
+        self.writer.flush()
+    }
+
     /// Flushes both streams.
     pub(crate) fn flush(&mut self) -> io::Result<()> {
         self.trace.flush()?;
@@ -318,6 +332,53 @@ impl PipeOutput {
 mod tests {
     use super::{AnswerPlacement, MAX_ASSISTANT_BYTES, ShellOutput, TurnOutcome};
     use crate::interpreter::InterpreterEvent;
+
+    #[test]
+    fn one_shot_keeps_tool_rows_and_prints_a_plain_answer_without_a_summary() {
+        let mut output = ShellOutput::new(
+            Vec::new(),
+            Vec::new(),
+            1,
+            crate::ui::OutputStyle::Ansi,
+            AnswerPlacement::Stream,
+        );
+        output.begin_submission(1).unwrap();
+        for event in completed_command("cargo test", crate::ui::CommandOutcome::Succeeded) {
+            output.render(&event).unwrap();
+        }
+        output
+            .render(&InterpreterEvent::AssistantText("All tests pass.".into()))
+            .unwrap();
+        output.finish_one_shot(TurnOutcome::Succeeded).unwrap();
+        let (trace, answer) = output.into_inner().unwrap();
+        assert_eq!(answer, b"All tests pass.\n");
+        let trace = screen(&trace);
+        assert!(trace.contains("✓ ran · $ cargo test"), "{trace}");
+        assert!(!trace.contains("command passed"), "{trace}");
+        assert!(!trace.contains("for details"), "{trace}");
+    }
+
+    #[test]
+    fn one_shot_discards_an_unfinished_answer_on_failure() {
+        let mut output = ShellOutput::new(
+            Vec::new(),
+            Vec::new(),
+            1,
+            crate::ui::OutputStyle::Plain,
+            AnswerPlacement::Stream,
+        );
+        output.begin_submission(1).unwrap();
+        output
+            .render(&InterpreterEvent::AssistantDelta("unfinished".into()))
+            .unwrap();
+        output
+            .render(&InterpreterEvent::Error("model failed".into()))
+            .unwrap();
+        output.finish_one_shot(TurnOutcome::Failed).unwrap();
+        let (trace, answer) = output.into_inner().unwrap();
+        assert!(answer.is_empty());
+        assert!(String::from_utf8(trace).unwrap().contains("model failed"));
+    }
 
     fn screen(bytes: &[u8]) -> String {
         let mut terminal = vt100::Parser::new(80, 120, 0);

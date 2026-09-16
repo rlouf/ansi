@@ -35,7 +35,7 @@ image intact. Explicit `MINIMAL_VM_IMAGE` overrides remain caller-managed.
 Restart the VM runtime after upgrading to use the new image.
 
 The model stays on the host. Its Bash calls run in a persistent guest session,
-initially in `/workspace`. `/help`, `/self`, `/skills`, and `/tools` are provided
+initially at `/`. `/help`, `/self`, `/skills`, and `/tools` are provided
 by ANSI over 9P. The host mounts authorized tools, currently web search for Codex Responses
 models. Host CLI commands, plugin shims, and direct network access are not
 available in the guest.

@@ -1,10 +1,8 @@
-//! The text around a one-shot turn on a human terminal: the header above it
-//! and the resume hint below it.
+//! Formats the workspace and model header for interactive sessions.
 
 use std::fmt;
-use std::io::{self, Write as _};
 
-/// The line above a one-shot turn: the workspace, then the model, agent,
+/// The interactive session header: the workspace, then the model, agent,
 /// and backend when they differ from the defaults.
 pub(crate) struct TurnHeader {
     pub(crate) workspace: String,
@@ -24,23 +22,6 @@ impl fmt::Display for TurnHeader {
         }
         Ok(())
     }
-}
-
-/// Prints the header and the numbered prompt line that open a turn.
-///
-/// # Errors
-///
-/// Returns the stdout write error.
-pub(crate) fn print_turn_opening(header: &TurnHeader, turn: u64, prompt: &str) -> io::Result<()> {
-    let mut stdout = io::stdout().lock();
-    writeln!(stdout, "{header}\n")?;
-    writeln!(stdout, "{turn} │ {prompt}")?;
-    stdout.flush()
-}
-
-/// Prints how to pick the session up again.
-pub(crate) fn print_resume_guidance(session: &str) {
-    println!("\nSession {session}.\nResume it with: ansi --resume {session}");
 }
 
 #[cfg(test)]

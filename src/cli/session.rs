@@ -16,10 +16,7 @@ use super::{CliError, io_error, session_backend_error, usage_error};
 use crate::host::{InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext};
 use crate::interpreter::{InterpreterRequest, SessionHost, StepBudget, TurnOutcome};
 use crate::ui::DetailHint;
-use crate::ui::terminal::{
-    TurnHeader, background_process, print_resume_guidance, print_turn_opening, read_prompt_input,
-    runs_as_filter,
-};
+use crate::ui::terminal::{TurnHeader, background_process, read_prompt_input, runs_as_filter};
 
 pub(super) enum SessionRequest {
     Fresh,
@@ -163,7 +160,13 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
     let next_turn = backend.next_turn();
     let mut output = match caller {
         Caller::IntegratedShell => CliOutput::shell(next_turn, format),
-        Caller::Terminal => CliOutput::new(next_turn, format, hint),
+        Caller::Terminal => {
+            if interactive {
+                CliOutput::new(next_turn, format, hint)
+            } else {
+                CliOutput::one_shot(next_turn, format)
+            }
+        }
     };
     if let Some(notice) = shell_history_notice {
         std::fs::File::create(notice)?;
@@ -184,7 +187,7 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
     }
     let prompt =
         prompt.ok_or_else(|| usage_error("provide a quoted prompt or run ansi in a terminal"))?;
-    let exit_code = run_one_shot(&mut backend, &header, &mut output, prompt, caller)?;
+    let exit_code = run_one_shot(&mut backend, &mut output, prompt, caller)?;
     output.finish()?;
     if received.load(Ordering::SeqCst) != 0 {
         return Ok(interruption_exit_code(&received));
@@ -468,6 +471,14 @@ pub(super) fn served_socket(database: &std::path::Path) -> Result<Option<PathBuf
     }
     let metadata =
         crate::host::runtime_services::RuntimeMetadata::read(&paths).map_err(io_error)?;
+    if metadata
+        .as_ref()
+        .is_some_and(|metadata| !metadata.vm_execution)
+    {
+        return Err(session_backend_error(
+            "the running runtime predates VM-only execution; run ansi restart",
+        ));
+    }
     Ok(metadata
         .map(|metadata| metadata.socket)
         .filter(|socket| socket.exists()))
@@ -475,15 +486,11 @@ pub(super) fn served_socket(database: &std::path::Path) -> Result<Option<PathBuf
 
 fn run_one_shot(
     backend: &mut dyn SessionHost,
-    header: &TurnHeader,
     output: &mut CliOutput,
     prompt: String,
     caller: Caller,
 ) -> Result<u8, CliError> {
     let turn = backend.next_turn();
-    if output.is_human() {
-        print_turn_opening(header, turn, &prompt)?;
-    }
     let action = submit_interpreter_request(
         backend,
         InterpreterRequest::Text(prompt),
@@ -497,10 +504,6 @@ fn run_one_shot(
     } else {
         exit_code(action.completion)
     };
-    output.finish()?;
-    if output.is_human() {
-        print_resume_guidance(backend.session_display_name());
-    }
     Ok(exit_code)
 }
 

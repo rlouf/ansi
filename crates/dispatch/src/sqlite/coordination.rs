@@ -327,6 +327,8 @@ pub enum QueueLane {
     Any,
     /// Items bound by a direct user message.
     Interactive,
+    /// Items submitted as delegated jobs.
+    Delegated,
     /// Items bound by a schedule firing or a declared event.
     Background,
 }
@@ -343,6 +345,15 @@ fn claim_candidates(
                  SELECT 1 FROM journal_entries AS input
                  WHERE input.event_id = queue.event_id
                    AND input.event_type = 'session.message.requested'
+                   AND COALESCE(json_extract(CAST(input.payload_bytes AS TEXT), '$.context.mode'), '') NOT IN ('job', 'delegated')
+               )"
+        }
+        QueueLane::Delegated => {
+            "AND EXISTS (
+                 SELECT 1 FROM journal_entries AS input
+                 WHERE input.event_id = queue.event_id
+                   AND input.event_type = 'session.message.requested'
+                   AND json_extract(CAST(input.payload_bytes AS TEXT), '$.context.mode') IN ('job', 'delegated')
                )"
         }
         QueueLane::Background => {

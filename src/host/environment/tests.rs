@@ -146,7 +146,7 @@ fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
         .status,
         0
     );
-    assert!(first.stdout.starts_with("/workspace\n"));
+    assert!(first.stdout.starts_with("/\n"));
     assert!(first.stdout.contains("ANSI environment"));
     assert_eq!(std::fs::read_to_string(a.join("proof")).unwrap(), "alpha");
     drop(ansi_dispatch::Dispatch::open(&database).unwrap());
@@ -343,7 +343,7 @@ cat "$invocation/status""#;
         &b,
         "printf '%s:' \"${TOKEN-unset}\"; pwd; cat /self",
     );
-    assert!(peer.stdout.starts_with("unset:/workspace\n"));
+    assert!(peer.stdout.starts_with("unset:/\n"));
     assert_eq!(run("second", &b, "true").stdout, "");
     assert_ne!(run("second", &b, "printf bad > /help").status, 0);
     let submit = r#"exec 3<> /tools/web/search/call
@@ -598,7 +598,7 @@ test "$code" = 4 && test ! -s /tmp/helper-out && grep -q 'slow-helper' /tmp/help
     assert_eq!(aborted.kind(), io::ErrorKind::Interrupted);
     assert!(!a.join("should-not-exist").exists());
     let reopened = run("first", &a, "printf '%s:' \"${TOKEN-unset}\"; pwd");
-    assert_eq!(reopened.stdout, "unset:/workspace\n");
+    assert_eq!(reopened.stdout, "unset:/\n");
     assert!(reopened.stderr.contains("state were lost"));
     retired();
     assert_eq!(

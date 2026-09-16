@@ -13,7 +13,7 @@ mod shell;
 pub(crate) mod zsh;
 
 pub(crate) use input::{MAX_STDIN_BYTES, read_prompt_input};
-pub(crate) use oneshot::{TurnHeader, print_resume_guidance, print_turn_opening};
+pub(crate) use oneshot::TurnHeader;
 pub(crate) use picker::{SessionRow, session_line};
 pub(crate) use question::TerminalQuestion;
 pub(crate) use shell::{AnswerPlacement, JobOutput, PipeOutput, ShellOutput};

@@ -172,6 +172,11 @@ pub(super) fn ensure_job_runtime(workspace: &Path, database: &Path) -> Result<Pa
             )
             && client.instance_id() == Some(metadata.instance_id.as_str())
         {
+            if !metadata.vm_execution {
+                return Err(session_backend_error(
+                    "the running runtime predates VM-only execution; run ansi restart",
+                ));
+            }
             return Ok(metadata.socket);
         }
         if let Some(child) = &mut child

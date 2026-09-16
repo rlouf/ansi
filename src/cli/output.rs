@@ -43,6 +43,7 @@ impl EventEncoding {
 
 pub(super) enum CliOutput {
     Human(HumanTurnPresenter<io::Stdout>),
+    OneShot(ShellOutput<io::Stderr, io::Stdout>),
     Shell(ShellOutput<io::Stderr, io::Stdout>),
     Job(ShellOutput<JobOutput<io::Stderr>, JobOutput<io::Stdout>>),
     Pipe(PipeOutput),
@@ -104,20 +105,30 @@ impl CliOutput {
         )
     }
 
-    pub(super) fn is_human(&self) -> bool {
-        match self {
-            Self::Human(_renderer) => true,
-            Self::Shell(_output) => false,
-            Self::Job(_output) => false,
-            Self::Pipe(_output) => false,
-            Self::Json => false,
+    pub(super) fn one_shot(turn: u64, format: EventEncoding) -> Self {
+        match format {
+            EventEncoding::JsonLines => return Self::Json,
+            EventEncoding::Rendered => {}
         }
+        if !io::stdout().is_terminal() {
+            return Self::Pipe(PipeOutput::new(turn, OutputStyle::Plain));
+        }
+        Self::OneShot(
+            ShellOutput::new(
+                io::stderr(),
+                io::stdout(),
+                turn,
+                OutputStyle::detect(&io::stderr()),
+                AnswerPlacement::Stream,
+            )
+            .with_terminal(&io::stderr(), Arc::default()),
+        )
     }
 
     pub(super) fn begin_submission(&mut self, turn: u64, mode: PresentationMode) -> io::Result<()> {
         match self {
             Self::Human(presenter) => presenter.begin_submission(turn, mode),
-            Self::Shell(output) => output.begin_submission(turn),
+            Self::Shell(output) | Self::OneShot(output) => output.begin_submission(turn),
             Self::Job(output) => output.begin_submission(turn),
             Self::Pipe(output) => output.set_turn(turn),
             Self::Json => Ok(()),
@@ -127,7 +138,7 @@ impl CliOutput {
     pub(super) fn render(&mut self, output: &InterpreterEvent) -> io::Result<()> {
         match self {
             Self::Human(presenter) => presenter.render(output),
-            Self::Shell(presenter) => {
+            Self::Shell(presenter) | Self::OneShot(presenter) => {
                 require_open_output(&io::stdout())?;
                 require_open_output(&io::stderr())?;
                 presenter.render(output)
@@ -150,7 +161,7 @@ impl CliOutput {
     pub(super) fn finish(&mut self) -> io::Result<()> {
         match self {
             Self::Human(presenter) => presenter.flush(),
-            Self::Shell(output) => output.flush(),
+            Self::Shell(output) | Self::OneShot(output) => output.flush(),
             Self::Job(output) => output.flush(),
             Self::Pipe(output) => output.finish(),
             Self::Json => io::stdout().flush(),
@@ -161,6 +172,7 @@ impl CliOutput {
         match self {
             Self::Human(presenter) => presenter.finish_turn(completion),
             Self::Shell(output) => output.finish_turn(completion),
+            Self::OneShot(output) => output.finish_one_shot(completion),
             Self::Job(output) => output.finish_turn(completion),
             Self::Pipe(output) => output.finish_turn(),
             Self::Json => io::stdout().flush(),

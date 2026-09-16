@@ -32,10 +32,6 @@ use crate::ui::terminal::{stderr_is_terminal, zsh};
 /// ```
 #[must_use]
 pub fn run_coding_cli() -> ExitCode {
-    match env::current_exe() {
-        Ok(executable) => crate::host::runtime::configure_job_executable(executable),
-        Err(error) => return report_result(Err(error.into())),
-    }
     let arguments = env::args_os().collect::<Vec<_>>();
     if let Some(program) = helper_program(&arguments) {
         let mut argv = Vec::with_capacity(arguments.len().saturating_sub(1));
@@ -60,9 +56,8 @@ pub fn run_coding_cli() -> ExitCode {
             cli.session.shell_session.is_none()
                 && !delegates(&cli.session)
                 && env::var_os("ANSI_AGENT_EXECUTION").is_none()
-                && !cli.session.persistence.ephemeral
         }
-        Some(Command::Spawn(_args)) => true,
+        Some(Command::Spawn(_) | Command::Serve(_) | Command::Restart) => true,
         Some(
             Command::History(_)
             | Command::Attach(_)
@@ -70,10 +65,8 @@ pub fn run_coding_cli() -> ExitCode {
             | Command::Send(_)
             | Command::Wait(_)
             | Command::Completions(_)
-            | Command::Serve(_)
             | Command::Status(_)
             | Command::Stop
-            | Command::Restart
             | Command::Sessions(_)
             | Command::Agents(_)
             | Command::Events(_)
@@ -83,10 +76,7 @@ pub fn run_coding_cli() -> ExitCode {
     };
     if automatic && env::var_os("ANSI_SHELL_CONTROLLER").is_none() {
         let setup = cli.shared.workspace().and_then(|_workspace| {
-            let database = cli.shared.database()?;
-            if super::session::served_socket(&database)?.is_none() {
-                super::vm::launch(&arguments)?;
-            }
+            super::vm::launch(&arguments)?;
             Ok(())
         });
         if let Err(error) = setup {

@@ -131,8 +131,9 @@ The installer configures PATH and Zsh completions using `ansi completions zsh`.
 Restart shells that loaded an older integration after upgrading.
 For other shells, use `ansi completions SHELL`.
 
-Foreground progress uses the same renderer as the REPL. Commands and tool
-results appear as activity rows; the final answer appears when the turn ends.
+One-shot invocations print the final answer without a numbered prompt or turn
+summary. Commands and tool results keep the REPL's compact activity display;
+the final answer appears when the turn ends.
 Quiet pipelines keep progress on stderr and the final answer on stdout.
 
 A nonempty `NO_COLOR` disables colors while keeping compact redraw and text
@@ -459,3 +460,34 @@ Raw human terminal input is not inserted into the model conversation.
 Agent execution waits while a person controls that session's shell.
 
 See [the frontend and ownership design](src/host/shell_backend/FRONTENDS.md).
+
+### Execution slots
+
+Human prompts have two reserved execution slots. Delegated agents share eight
+separate slots; waiting parents release their slots while their children run.
+Scheduled and event-triggered agents retain four background slots.
+
+Set `ANSI_INTERACTIVE_SLOTS` and `ANSI_SUBAGENT_SLOTS` to positive integers before
+starting the runtime to override these defaults. Restart an existing runtime to
+apply changes, for example:
+
+```sh
+ANSI_INTERACTIVE_SLOTS=2 ANSI_SUBAGENT_SLOTS=8 ansi restart
+```
+
+Delegation trees also default to `jobs.max_executing: 8`, configurable in an
+agent's manifest. Limits recorded in already-admitted jobs remain unchanged.
+There are no per-provider concurrency limits.
+
+### VM execution
+
+Agent Bash commands always execute in the Linux VM, including one-shot,
+interactive, and ephemeral sessions. New shells start at `/`, where `/help`,
+`/self`, `/skills`, and `/tools` describe the environment. The invoking workspace
+is mounted read/write at `/workspace`; edits there change the host project.
+Shell variables and directory changes persist within a session. After shell
+state is lost, the replacement shell starts at `/` again.
+
+VM setup failure stops execution; ANSI has no host-shell fallback. Use
+`cargo run -- restart` after upgrading an older runtime to activate VM-only
+execution.

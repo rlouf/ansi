@@ -5173,6 +5173,68 @@ fn append_session_wait(dispatch: &mut Dispatch) {
 }
 
 #[test]
+fn delegated_requests_use_their_own_lane_including_legacy_jobs() {
+    let mut dispatch = Dispatch::open_in_memory().unwrap();
+    for mode in ["job", "delegated"] {
+        let request = SessionMessageRequest::new(
+            "research",
+            "worker",
+            format!("session-{mode}").parse().unwrap(),
+            "revision-1",
+            format!("run-{mode}").parse().unwrap(),
+        )
+        .with_context(json!({"mode": mode}).as_object().unwrap().clone());
+        dispatch
+            .submit_session_message(
+                &request,
+                SessionMessageIdentities::new(
+                    RuntimeEventIdentity::new(format!("{mode}-cancelled"), 100).unwrap(),
+                    RuntimeEventIdentity::new(format!("{mode}-requested"), 101).unwrap(),
+                    RuntimeEventIdentity::new(format!("{mode}-available"), 102).unwrap(),
+                ),
+            )
+            .unwrap();
+    }
+    for lane in [
+        ansi_dispatch::QueueLane::Interactive,
+        ansi_dispatch::QueueLane::Background,
+    ] {
+        assert!(dispatch
+            .claim_next_queue_item_in_lane(
+                "worker",
+                ClaimToken::new(format!("empty-{lane:?}")).unwrap(),
+                1000,
+                200,
+                lane,
+            )
+            .unwrap()
+            .is_none());
+    }
+    for mode in ["job", "delegated"] {
+        let claim = dispatch
+            .claim_next_queue_item_in_lane(
+                "worker",
+                ClaimToken::new(format!("claim-{mode}")).unwrap(),
+                1000,
+                200,
+                ansi_dispatch::QueueLane::Delegated,
+            )
+            .unwrap()
+            .expect("delegated work has its own lane");
+        assert_eq!(
+            dispatch
+                .queue_item(claim.queue_item_id())
+                .unwrap()
+                .unwrap()
+                .session_id()
+                .unwrap()
+                .as_str(),
+            format!("session-{mode}")
+        );
+    }
+}
+
+#[test]
 fn lanes_separate_direct_user_turns_from_routed_work() {
     let mut dispatch = Dispatch::open_in_memory().unwrap();
     let session_id = SessionId::from_str("session-lanes").unwrap();
