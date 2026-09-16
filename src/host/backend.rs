@@ -23,7 +23,7 @@ use ansi_journal::Event;
 use serde_json::{Map, Value, json};
 
 use crate::host::RuntimeError;
-use crate::host::remote::{EventPush, IpcClient, ProgressPush, RemoteError};
+use crate::host::remote::{IpcClient, Push, RemoteError};
 
 /// What a running turn reports back while it runs, whether it was observed
 /// live or read back from the journal.
@@ -381,18 +381,17 @@ impl Backend {
     /// retried runs from the attempt events that name its queue item, and
     /// translating each event into the same progress a live run reports.
     ///
-    /// Pushes are not guaranteed to arrive: when either stream reports a
-    /// gap, a live source becomes a replaying one from the last cursor it
-    /// saw, and a replaying source rereads from there, so nothing the turn
-    /// committed is missed. Progress shown just before the gap may repeat.
+    /// Pushes are not guaranteed to arrive: events and observations share
+    /// one ordered stream, and when it reports a gap a live source becomes a
+    /// replaying one from the last cursor it saw, while a replaying source
+    /// rereads from there, so nothing the turn committed is missed.
+    /// Progress shown just before the gap may repeat.
     pub fn poll_progress(
         &self,
         source: &mut ProgressSource,
         turn: &SubmittedTurn,
     ) -> Vec<TurnProgress> {
-        let (observations, progress_gap) = contiguous_progress(self.client.drain_progress());
-        let (pushed, event_gap) = contiguous_events(self.client.drain_events());
-        let gap = progress_gap || event_gap;
+        let (pushed, observations, gap) = contiguous(self.client.drain());
         if source.live {
             for event in &pushed {
                 if let Some(cursor) = event.cursor {
@@ -529,30 +528,19 @@ impl ProgressSource {
     }
 }
 
-/// Splits drained observations at the first gap: what arrived in order, and
-/// whether anything after it was lost.
-fn contiguous_progress(pushes: Vec<ProgressPush>) -> (Vec<super::AgentProgress>, bool) {
+/// Splits one drained stream at its first gap: the events and observations
+/// that arrived in order, and whether anything after them was lost.
+fn contiguous(pushes: Vec<Push>) -> (Vec<Event>, Vec<super::AgentProgress>, bool) {
+    let mut events = Vec::new();
     let mut observations = Vec::new();
     for push in pushes {
         match push {
-            ProgressPush::Observation(update) => observations.push(update),
-            ProgressPush::Gap => return (observations, true),
+            Push::Event(event) => events.push(event),
+            Push::Observation(update) => observations.push(update),
+            Push::Gap { after_cursor: _ } => return (events, observations, true),
         }
     }
-    (observations, false)
-}
-
-/// Splits drained events at the first gap: what arrived in order, and
-/// whether anything after it was lost.
-fn contiguous_events(pushes: Vec<EventPush>) -> (Vec<Event>, bool) {
-    let mut events = Vec::new();
-    for push in pushes {
-        match push {
-            EventPush::Event(event) => events.push(event),
-            EventPush::Gap { after_cursor: _ } => return (events, true),
-        }
-    }
-    (events, false)
+    (events, observations, false)
 }
 
 fn parse_id<T: FromStr>(text: &str) -> Result<T, BackendError>

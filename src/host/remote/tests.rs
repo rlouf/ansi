@@ -221,60 +221,59 @@ fn pushed_event(cursor: u64) -> Event {
     }
 }
 
-fn push_cursors(pushes: &[EventPush]) -> Vec<Option<u64>> {
+fn observation() -> AgentProgress {
+    AgentProgress {
+        queue_item_id: "qi-1".to_owned(),
+        agent_slug: "interactive".to_owned(),
+        session_id: "session-1".to_owned(),
+        run_id: "run-1".to_owned(),
+        observation: ansi_agent::Observation::TextDelta {
+            text: "hi".to_owned(),
+        },
+    }
+}
+
+fn shape(pushes: &[Push]) -> Vec<String> {
     pushes
         .iter()
         .map(|push| match push {
-            EventPush::Event(event) => event.cursor,
-            EventPush::Gap { after_cursor } => *after_cursor,
+            Push::Event(event) => format!("event {}", event.cursor.unwrap_or(0)),
+            Push::Observation(_) => "observation".to_owned(),
+            Push::Gap { after_cursor } => format!("gap {after_cursor:?}"),
         })
         .collect()
 }
 
 #[test]
-fn a_full_event_buffer_yields_a_gap_naming_the_last_delivered_cursor() {
-    let (events, drained) = mpsc::sync_channel(2);
-    let (progress, _progress) = mpsc::sync_channel(1);
-    let mut pushes = PushBuffers::new(events, progress);
-    for cursor in 1..=4 {
-        pushes.push_event(pushed_event(cursor));
-    }
+fn a_full_buffer_yields_one_gap_naming_the_last_delivered_event() {
+    let (pushes, drained) = mpsc::sync_channel(3);
+    let mut buffer = PushBuffer::new(pushes);
+    buffer.push(Push::Event(pushed_event(1)));
+    buffer.push(Push::Observation(observation()));
+    buffer.push(Push::Event(pushed_event(2)));
+    buffer.push(Push::Observation(observation()));
+    buffer.push(Push::Event(pushed_event(3)));
 
-    let first: Vec<EventPush> = drained.try_iter().collect();
-    assert!(matches!(
-        first[..],
-        [EventPush::Event(_), EventPush::Event(_)]
-    ));
-    assert_eq!(push_cursors(&first), [Some(1), Some(2)]);
+    let first: Vec<Push> = drained.try_iter().collect();
+    assert_eq!(shape(&first), ["event 1", "observation", "event 2"]);
 
-    pushes.push_event(pushed_event(5));
-    let second: Vec<EventPush> = drained.try_iter().collect();
-    assert!(matches!(
-        second[..],
-        [EventPush::Gap { .. }, EventPush::Event(_)]
-    ));
-    assert_eq!(push_cursors(&second), [Some(2), Some(5)]);
+    buffer.push(Push::Event(pushed_event(4)));
+    let second: Vec<Push> = drained.try_iter().collect();
+    assert_eq!(shape(&second), ["gap Some(2)", "event 4"]);
 }
 
 #[test]
-fn a_server_gap_reaches_both_streams_before_later_pushes() {
-    let (events, drained_events) = mpsc::sync_channel(4);
-    let (progress, drained_progress) = mpsc::sync_channel(4);
-    let mut pushes = PushBuffers::new(events, progress);
-    pushes.push_event(pushed_event(7));
-    pushes.server_gap();
-    pushes.push_event(pushed_event(9));
+fn a_server_gap_lands_in_order_before_later_pushes() {
+    let (pushes, drained) = mpsc::sync_channel(8);
+    let mut buffer = PushBuffer::new(pushes);
+    buffer.push(Push::Event(pushed_event(7)));
+    buffer.server_gap();
+    buffer.push(Push::Observation(observation()));
+    buffer.push(Push::Event(pushed_event(9)));
 
-    let events: Vec<EventPush> = drained_events.try_iter().collect();
-    assert!(matches!(
-        events[..],
-        [
-            EventPush::Event(_),
-            EventPush::Gap { .. },
-            EventPush::Event(_)
-        ]
-    ));
-    assert_eq!(push_cursors(&events), [Some(7), Some(7), Some(9)]);
-    let progress: Vec<ProgressPush> = drained_progress.try_iter().collect();
-    assert!(matches!(progress[..], [ProgressPush::Gap]));
+    let all: Vec<Push> = drained.try_iter().collect();
+    assert_eq!(
+        shape(&all),
+        ["event 7", "gap Some(7)", "observation", "event 9"]
+    );
 }

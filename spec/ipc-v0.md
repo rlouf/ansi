@@ -527,10 +527,13 @@ While a run is active the host pushes each transient observation the runner
 reports as `{"jsonrpc":"2.0","method":"ansi.progress","params":{"progress":{...}}}`.
 `progress` carries `queue_item_id`, `agent_slug`, `session_id`, `run_id`, and
 `observation`, the runner's tagged observation value: streamed text and
-reasoning, tool call boundaries, and status lines. The notification is best
-effort, like `event`; a frontend following a turn it did not submit recovers
-from the journal instead. It reaches only connections subscribed to the
-run's session, and a lost observation is announced as an `ansi.events.gap`.
+reasoning, tool call boundaries, and status lines. It reaches only
+connections subscribed to the run's session, and it travels on the same
+ordered stream as that session's `event` notifications: a client keeps one
+buffer for both, an observation never arrives before the event that started
+its run, and one `ansi.events.gap` covers both kinds. Observations lost in a
+gap are gone, which is what transient means; the events are recovered from
+the journal as described below.
 
 ### `ansi.events.subscribe` and `ansi.events.gap`
 
@@ -542,8 +545,9 @@ whose `session_id` matches, and nothing from other sessions. Subscribing
 again replaces the followed session.
 
 Delivery stays best effort. When the runtime's outbound buffer overtakes a
-connection, or the client's own buffer is full, the events that did not fit
-are dropped and the client is told so instead of left to infer it: the
+connection, or the client's own buffer is full, the pushes that did not fit,
+events and observations alike, are dropped and the client is told so
+instead of left to infer it: the
 runtime pushes `{"jsonrpc":"2.0","method":"ansi.events.gap","params":{"after_cursor":42,"dropped":3}}`,
 where `after_cursor` is the cursor of the last event delivered in order on
 that connection, or `null` when none was, and `dropped` counts the pushes

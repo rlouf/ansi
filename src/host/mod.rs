@@ -54,7 +54,7 @@ pub use project_revision::{
     ProjectRevision, ProjectRevisionStore,
 };
 pub use projection::Projection;
-pub use remote::{EventPush, IpcClient, ProgressPush, RemoteError};
+pub use remote::{IpcClient, Push, RemoteError};
 pub use runtime::AgentProgress;
 pub use runtime::{IngressResult, Runtime, RuntimeError, RuntimeStatus, RuntimeWake};
 pub use runtime_services::{

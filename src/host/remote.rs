@@ -29,104 +29,84 @@ use serde_json::{Map, Value};
 
 const READ_SLICE: Duration = Duration::from_millis(50);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-/// Pushed events waiting for the frontend to drain them.
-const EVENT_BUFFER: usize = 256;
-/// Pushed observations waiting for the frontend to drain them.
-const PROGRESS_BUFFER: usize = 1024;
+/// Pushes waiting for the frontend to drain them: events, observations,
+/// and gap notices, in arrival order.
+const PUSH_BUFFER: usize = 1024;
 
-/// One pushed journal event, or notice that events were lost before it.
+/// One item of the stream a subscribed connection receives: a committed
+/// event, a transient observation, or notice that pushes were lost.
 ///
-/// A gap names the cursor of the last event that did reach the frontend, so
-/// the frontend recovers what followed from the journal instead of guessing.
+/// Events and observations share one ordered stream, so an observation is
+/// never seen before the event that started its run, and one gap covers
+/// both. A gap names the cursor of the last event that did reach the
+/// frontend, so the frontend recovers what followed from the journal
+/// instead of guessing; observations lost in a gap are gone, which is what
+/// transient means.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
-pub enum EventPush {
+pub enum Push {
     /// A committed event of the subscribed session.
     Event(Event),
-    /// Events after `after_cursor` were dropped by the server or this client.
+    /// A transient observation of a run in the subscribed session.
+    Observation(AgentProgress),
+    /// Pushes after `after_cursor` were dropped by the server or this client.
     Gap {
-        /// The last cursor delivered in order; none when nothing was yet.
+        /// The last event cursor delivered in order; none when nothing was yet.
         after_cursor: Option<u64>,
     },
 }
 
-/// One pushed observation, or notice that observations were lost before it.
-#[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug)]
-pub enum ProgressPush {
-    /// A transient observation of a run in the subscribed session.
-    Observation(AgentProgress),
-    /// Observations were dropped by the server or this client.
-    Gap,
-}
-
-/// Where pushed notifications wait for the frontend, and what was lost.
+/// Where pushes wait for the frontend, and what was lost.
 ///
 /// A full buffer never drops silently: the loss is remembered and delivered
 /// as a gap ahead of the next push that fits, and a gap the server reports
 /// is forwarded the same way.
-struct PushBuffers {
-    events: SyncSender<EventPush>,
-    progress: SyncSender<ProgressPush>,
+struct PushBuffer {
+    pushes: SyncSender<Push>,
     delivered_cursor: Option<u64>,
-    event_gap: bool,
-    progress_gap: bool,
+    gap: bool,
 }
 
-impl PushBuffers {
-    fn new(events: SyncSender<EventPush>, progress: SyncSender<ProgressPush>) -> Self {
+impl PushBuffer {
+    fn new(pushes: SyncSender<Push>) -> Self {
         Self {
-            events,
-            progress,
+            pushes,
             delivered_cursor: None,
-            event_gap: false,
-            progress_gap: false,
+            gap: false,
         }
     }
 
-    /// Records that the server dropped pushes, so both streams carry a gap.
+    /// Records that the server dropped pushes.
     fn server_gap(&mut self) {
-        self.event_gap = true;
-        self.progress_gap = true;
-        self.flush_gaps();
+        self.gap = true;
+        self.flush_gap();
     }
 
-    fn flush_gaps(&mut self) {
-        if self.event_gap {
-            let gap = EventPush::Gap {
-                after_cursor: self.delivered_cursor,
-            };
-            if self.events.try_send(gap).is_ok() {
-                self.event_gap = false;
-            }
-        }
-        if self.progress_gap && self.progress.try_send(ProgressPush::Gap).is_ok() {
-            self.progress_gap = false;
-        }
-    }
-
-    fn push_event(&mut self, event: Event) {
-        self.flush_gaps();
-        if self.event_gap {
+    fn flush_gap(&mut self) {
+        if !self.gap {
             return;
         }
-        let cursor = event.cursor;
-        match self.events.try_send(EventPush::Event(event)) {
+        let gap = Push::Gap {
+            after_cursor: self.delivered_cursor,
+        };
+        if self.pushes.try_send(gap).is_ok() {
+            self.gap = false;
+        }
+    }
+
+    fn push(&mut self, push: Push) {
+        self.flush_gap();
+        if self.gap {
+            return;
+        }
+        let cursor = match &push {
+            Push::Event(event) => event.cursor,
+            Push::Observation(_) | Push::Gap { .. } => None,
+        };
+        match self.pushes.try_send(push) {
             Ok(()) => self.delivered_cursor = cursor.or(self.delivered_cursor),
-            Err(TrySendError::Full(_event)) => self.event_gap = true,
-            Err(TrySendError::Disconnected(_event)) => {}
-        }
-    }
-
-    fn push_progress(&mut self, update: AgentProgress) {
-        self.flush_gaps();
-        if self.progress_gap {
-            return;
-        }
-        match self.progress.try_send(ProgressPush::Observation(update)) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_update)) => self.progress_gap = true,
-            Err(TrySendError::Disconnected(_update)) => {}
+            Err(TrySendError::Full(_push)) => self.gap = true,
+            Err(TrySendError::Disconnected(_push)) => {}
         }
     }
 }
@@ -179,8 +159,7 @@ struct Command {
 /// Talks ipc-v0 to a server's application socket.
 pub struct IpcClient {
     commands: Sender<Command>,
-    events: Receiver<EventPush>,
-    progress: Receiver<ProgressPush>,
+    pushes: Receiver<Push>,
     instance_id: Option<String>,
     thread: Option<JoinHandle<()>>,
     timeout: Duration,
@@ -233,16 +212,14 @@ impl IpcClient {
                 .map(str::to_owned)
         });
         let (commands, command_receiver) = mpsc::channel::<Command>();
-        let (event_sender, events) = mpsc::sync_channel(EVENT_BUFFER);
-        let (progress_sender, progress) = mpsc::sync_channel(PROGRESS_BUFFER);
-        link.pushes = Some(PushBuffers::new(event_sender, progress_sender));
+        let (push_sender, pushes) = mpsc::sync_channel(PUSH_BUFFER);
+        link.pushes = Some(PushBuffer::new(push_sender));
         let thread = thread::Builder::new()
             .name("ansi-ipc-client".to_owned())
             .spawn(move || link.run(command_receiver))?;
         Ok(Self {
             commands,
-            events,
-            progress,
+            pushes,
             instance_id,
             thread: Some(thread),
             timeout,
@@ -294,26 +271,14 @@ impl IpcClient {
         Ok(())
     }
 
-    /// Returns the run observations the server pushed since the last drain,
-    /// with a gap wherever some were lost.
-    pub fn drain_progress(&self) -> Vec<ProgressPush> {
-        let mut progress = Vec::new();
+    /// Returns everything the server pushed since the last drain, in order,
+    /// with a gap wherever some of it was lost.
+    pub fn drain(&self) -> Vec<Push> {
+        let mut pushes = Vec::new();
         loop {
-            match self.progress.try_recv() {
-                Ok(update) => progress.push(update),
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return progress,
-            }
-        }
-    }
-
-    /// Returns the events the server pushed since the last drain, with a gap
-    /// wherever some were lost.
-    pub fn drain_events(&self) -> Vec<EventPush> {
-        let mut events = Vec::new();
-        loop {
-            match self.events.try_recv() {
-                Ok(event) => events.push(event),
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return events,
+            match self.pushes.try_recv() {
+                Ok(push) => pushes.push(push),
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return pushes,
             }
         }
     }
@@ -386,7 +351,7 @@ struct Link {
     session: Session,
     reader: BufReader<UnixStream>,
     writer: UnixStream,
-    pushes: Option<PushBuffers>,
+    pushes: Option<PushBuffer>,
     timeout: Duration,
 }
 
@@ -498,7 +463,7 @@ impl Link {
                     return;
                 };
                 if let Ok(event) = serde_json::from_value::<Event>(event.clone()) {
-                    pushes.push_event(event);
+                    pushes.push(Push::Event(event));
                 }
             }
             "ansi.progress" => {
@@ -506,7 +471,7 @@ impl Link {
                     return;
                 };
                 if let Ok(update) = serde_json::from_value::<AgentProgress>(update.clone()) {
-                    pushes.push_progress(update);
+                    pushes.push(Push::Observation(update));
                 }
             }
             method if method == crate::host::GAP_METHOD => pushes.server_gap(),
