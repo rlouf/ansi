@@ -16,7 +16,7 @@ pub(crate) struct Environment {
 }
 impl Environment {
     pub(crate) fn from_environment(database: &Path) -> io::Result<Arc<Self>> {
-        if std::env::var_os("ANSI_SHELL_CONTROLLER").is_none() {
+        if super::shell_backend::controller_executable().is_none() {
             return Err(io::Error::other(
                 "VM execution is required; start ANSI through the CLI to prepare the VM",
             ));

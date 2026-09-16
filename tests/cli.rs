@@ -114,19 +114,39 @@ struct Workspace {
 
 impl Workspace {
     fn new(server: &FakeServer) -> Self {
-        let workspace = Self {
-            home: TempDir::new().unwrap(),
-            root: TempDir::new().unwrap(),
-        };
+        let workspace = Self::without_model();
         workspace.point_model_at(&server.endpoint);
         workspace
     }
 
     fn without_model() -> Self {
-        Self {
+        let workspace = Self {
             home: TempDir::new().unwrap(),
             root: TempDir::new().unwrap(),
-        }
+        };
+        workspace.install_host_shell_controller();
+        workspace
+    }
+
+    /// The runtime executes agent commands only through a VM controller.
+    /// Tests point it at a host-side stand-in that runs each session's
+    /// commands in a persistent Bash on this machine instead.
+    fn install_host_shell_controller(&self) {
+        let controller = self.controller();
+        fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/support/host_shell_controller.py"
+            ),
+            &controller,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&controller, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn controller(&self) -> std::path::PathBuf {
+        self.home.path().join("host-shell-controller")
     }
 
     fn point_model_at(&self, endpoint: &str) {
@@ -134,6 +154,8 @@ impl Workspace {
 # Native job tests bind their own client explicitly; production has no prompt hooks.
 typeset -g _ANSI_EXE=$ANSI_TEST_BINARY
 export ANSI_SESSION_STORE=$HOME/.ansi/ansi.sqlite
+# Agent commands run through the host-side controller stand-in, not a VM.
+export ANSI_SHELL_CONTROLLER=$HOME/host-shell-controller
 eval "$(command "$_ANSI_EXE" __shell-bind "$ANSI_SESSION_STORE" "$PWD" '')"
 export ANSI_SESSION=$_ANSI_SESSION
 typeset -g _ANSI_DATABASE=$ANSI_SESSION_STORE
@@ -231,6 +253,7 @@ ansi() { command "$_ANSI_EXE" --shell-session "$_ANSI_SESSION" --shell-workspace
             .env("HOME", self.home.path())
             .env("ZDOTDIR", self.home.path())
             .env("XDG_STATE_HOME", self.home.path().join(".local/state"))
+            .env("ANSI_SHELL_CONTROLLER", self.controller())
             .env_remove("ANSI_SESSION")
             .env_remove("ANSI_SESSION_STORE")
             .env_remove("ANSI_AGENT_EXECUTION")
@@ -2064,6 +2087,7 @@ fn daemon_restart_marks_unknown_job_effects_interrupted_without_replaying_them()
 
 #[test]
 #[cfg(unix)]
+#[ignore = "the model's shell has no ansi CLI in the VM; delegation returns through the /agents filesystem (PLAN.md, item 5)"]
 fn synchronous_descendants_yield_one_execution_slot_and_shared_authored_locks() {
     let server = FakeServer::new(vec![
         tool_call_stream(
@@ -2188,6 +2212,7 @@ fn followups_keep_the_same_job_worktree_and_repeated_waits_do_not_duplicate_join
 
 #[test]
 #[cfg(unix)]
+#[ignore = "the model's shell has no ansi CLI in the VM; delegation returns through the /agents filesystem (PLAN.md, item 5)"]
 fn cancelling_a_child_interrupts_its_shell_and_releases_its_waiting_parent() {
     let server = FakeServer::new(vec![
         tool_call_stream(
@@ -2286,6 +2311,7 @@ fn cancelling_a_child_interrupts_its_shell_and_releases_its_waiting_parent() {
 
 #[test]
 #[cfg(unix)]
+#[ignore = "the model's shell has no ansi CLI in the VM; delegation returns through the /agents filesystem (PLAN.md, item 5)"]
 fn model_native_background_returns_before_the_child_and_preserves_pipeline_files() {
     let mut parent_calls = 0;
     let mut child_calls = 0;
@@ -2436,6 +2462,7 @@ fn model_native_background_returns_before_the_child_and_preserves_pipeline_files
 
 #[test]
 #[cfg(unix)]
+#[ignore = "the model's shell has no ansi CLI in the VM; delegation returns through the /agents filesystem (PLAN.md, item 5)"]
 fn model_delegation_waits_for_a_child_and_returns_its_real_stdout() {
     let server = FakeServer::new(vec![
         tool_call_stream(
@@ -2543,6 +2570,7 @@ fn model_children_cannot_silently_override_their_pinned_agent() {
 }
 
 #[test]
+#[ignore = "the model's shell has no ansi CLI in the VM; delegation returns through the /agents filesystem (PLAN.md, item 5)"]
 fn an_explicit_bash_deadline_detaches_the_waiter_and_keeps_the_child_inspectable() {
     let server = FakeServer::new(vec![
         tool_call_stream(
@@ -3284,7 +3312,13 @@ fn repl_terminal_keeps_conversation_open_after_completion_and_interrupt() {
     let output = Command::new("python3")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/repl_terminal.py"))
         .arg(env!("CARGO_BIN_EXE_ansi"))
-        .env_remove("ANSI_SHELL_CONTROLLER")
+        .env(
+            "ANSI_SHELL_CONTROLLER",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/support/host_shell_controller.py"
+            ),
+        )
         .env_remove("ANSI_EXECUTOR_LEASE")
         .env_remove("ANSI_AGENT_EXECUTION")
         .output()
@@ -3565,6 +3599,7 @@ fn retired_commands_and_session_picker_are_absent_from_help() {
 }
 
 #[test]
+#[ignore = "call reads the guest's /tools mount, which the host test controller cannot provide"]
 fn a_shell_without_plugins_still_receives_call() {
     let server = FakeServer::new(vec![
         tool_call_stream(

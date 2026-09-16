@@ -63,6 +63,7 @@ pub use runtime_services::{
     Scheduler, SchedulerError, SchedulerErrorKind, SystemClock, UuidIdSource, prepare_agent,
 };
 pub use server::{ApplicationState, Server};
+pub use shell_backend::configure_shell_controller;
 
 /// Checks model profiles and verifies their endpoints before runtime startup.
 pub async fn check_project_models(revision: &ProjectRevision) -> Result<Vec<String>, String> {

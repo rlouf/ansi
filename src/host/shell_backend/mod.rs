@@ -15,6 +15,29 @@ use serde_json::{Value, json};
 
 use controller::Controller;
 
+/// The controller executable this process was told to use, ahead of the
+/// environment.
+static CONTROLLER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Names the VM shell controller for every runtime this process starts.
+///
+/// The CLI resolves the controller once, at the process boundary, from
+/// `ANSI_SHELL_CONTROLLER`; a test that starts a runtime in its own process
+/// names one here instead of editing the environment. The first caller
+/// wins; later calls change nothing.
+pub fn configure_shell_controller(executable: impl Into<PathBuf>) {
+    let _configured = CONTROLLER.set(executable.into());
+}
+
+/// The controller executable to use: the configured one, else the
+/// environment's.
+pub(crate) fn controller_executable() -> Option<PathBuf> {
+    CONTROLLER
+        .get()
+        .cloned()
+        .or_else(|| std::env::var_os("ANSI_SHELL_CONTROLLER").map(PathBuf::from))
+}
+
 pub(crate) struct ShellBackend {
     executable: PathBuf,
     root: PathBuf,
@@ -86,7 +109,7 @@ impl ShellBackend {
     }
 
     pub(crate) fn from_environment(socket: PathBuf) -> io::Result<Option<Arc<Self>>> {
-        let Some(executable) = std::env::var_os("ANSI_SHELL_CONTROLLER") else {
+        let Some(executable) = controller_executable() else {
             return Ok(None);
         };
         if !cfg!(any(target_os = "macos", target_os = "linux")) {
@@ -94,7 +117,7 @@ impl ShellBackend {
                 "the shell VM backend requires macOS or Linux",
             ));
         }
-        let executable = PathBuf::from(executable).canonicalize()?;
+        let executable = executable.canonicalize()?;
         let root = std::env::var_os("ANSI_SHELL_WORKSPACE_ROOT").unwrap_or_else(|| "/".into());
         let root = PathBuf::from(root).canonicalize()?;
         if !root.is_dir() {
