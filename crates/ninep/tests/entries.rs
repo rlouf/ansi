@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use ansi_ninep::{Client, Control, Entry, Listing, Server, View};
+use ansi_ninep::{Client, Control, Entry, Listing, Reader, Server, Stream, View, Wake};
 use tempfile::TempDir;
 
 type Pages = Arc<Mutex<BTreeMap<String, String>>>;
@@ -127,4 +127,91 @@ fn static_directories_list_through_the_client() {
     server.add_actor("p-2", "help\n").expect("actor");
     let mut client = Client::connect(server.socket(), "p-2").expect("client");
     assert_eq!(client.list("tools").expect("list"), ["help"]);
+}
+
+/// An append-only log: bytes at an offset never change, and a reader at
+/// the end waits for the next append.
+struct Log {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    closed: Arc<Mutex<bool>>,
+    wake: Wake,
+}
+
+struct LogReader {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    closed: Arc<Mutex<bool>>,
+    wake: Wake,
+}
+
+impl Stream for Log {
+    fn open(&self) -> io::Result<Box<dyn Reader>> {
+        Ok(Box::new(LogReader {
+            bytes: Arc::clone(&self.bytes),
+            closed: Arc::clone(&self.closed),
+            wake: self.wake.clone(),
+        }))
+    }
+}
+
+impl Reader for LogReader {
+    fn read(&mut self, offset: u64, count: u32) -> io::Result<Option<Vec<u8>>> {
+        let bytes = self.bytes.lock().expect("log");
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        if start < bytes.len() {
+            let end = start.saturating_add(count as usize).min(bytes.len());
+            return Ok(Some(bytes[start..end].to_vec()));
+        }
+        Ok((*self.closed.lock().expect("closed")).then(Vec::new))
+    }
+    fn wake(&self) -> Wake {
+        self.wake.clone()
+    }
+}
+
+#[test]
+fn streams_serve_what_exists_and_park_at_the_end_until_woken() {
+    let directory = TempDir::new().expect("socket directory");
+    let server = Server::bind(directory.path().join("view.sock")).expect("server binds");
+    server.add_actor("p-3", "help\n").expect("actor");
+    let bytes: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(b"one\n".to_vec()));
+    let closed = Arc::new(Mutex::new(false));
+    let wake = Wake::new();
+    server
+        .mount(
+            "p-3",
+            "log",
+            Entry::Stream(Arc::new(Log {
+                bytes: Arc::clone(&bytes),
+                closed: Arc::clone(&closed),
+                wake: wake.clone(),
+            })),
+        )
+        .expect("mount");
+
+    let mut client = Client::connect(server.socket(), "p-3").expect("client");
+    assert_eq!(client.read_at("log", 0).expect("existing bytes"), b"one\n");
+    assert_eq!(
+        client.read_at("log", 2).expect("an offset into them"),
+        b"e\n"
+    );
+
+    let socket = server.socket().to_path_buf();
+    let parked = std::thread::spawn(move || {
+        let mut client = Client::connect(&socket, "p-3").expect("client");
+        client
+            .read_at("log", 4)
+            .expect("the read completes once woken")
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!parked.is_finished(), "a read at the end waits");
+    bytes.lock().expect("log").extend_from_slice(b"two\n");
+    wake.wake();
+    assert_eq!(parked.join().expect("reader thread"), b"two\n");
+
+    *closed.lock().expect("closed") = true;
+    wake.wake();
+    assert!(
+        client.read_at("log", 8).expect("end of file").is_empty(),
+        "a closed log ends instead of waiting"
+    );
 }

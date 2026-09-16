@@ -437,3 +437,74 @@ fn service_discovery_refreshes_on_reopen_and_accepts_dotted_tool_names() {
     );
     assert_eq!(read(&mut stream, 3, 0), b"false\n");
 }
+
+/// A stream that never has anything: every read parks.
+struct Silent(ansi_ninep::Wake);
+struct SilentReader(ansi_ninep::Wake);
+impl ansi_ninep::Stream for Silent {
+    fn open(&self) -> std::io::Result<Box<dyn ansi_ninep::Reader>> {
+        Ok(Box::new(SilentReader(self.0.clone())))
+    }
+}
+impl ansi_ninep::Reader for SilentReader {
+    fn read(&mut self, _offset: u64, _count: u32) -> std::io::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    fn wake(&self) -> ansi_ninep::Wake {
+        self.0.clone()
+    }
+}
+
+#[test]
+fn a_flush_cancels_a_parked_stream_read_and_the_fid_stays_usable() {
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let path = directory.path().join("view.sock");
+    let server = ansi_ninep::Server::bind(&path).unwrap();
+    server.add_actor("p-7", "hello\n").unwrap();
+    server
+        .mount(
+            "p-7",
+            "quiet",
+            ansi_ninep::Entry::Stream(Arc::new(Silent(ansi_ninep::Wake::new()))),
+        )
+        .unwrap();
+    let mut client = connect(&path);
+    let FCall::RWalk { .. } = exchange(
+        &mut client,
+        FCall::TWalk {
+            fid: 0,
+            newfid: 1,
+            wnames: vec!["p-7".into(), "quiet".into()],
+        },
+    ) else {
+        panic!("walk");
+    };
+    let FCall::RlOpen { .. } = exchange(&mut client, FCall::TlOpen { fid: 1, flags: 0 }) else {
+        panic!("open");
+    };
+    send(
+        &mut client,
+        5,
+        FCall::TRead {
+            fid: 1,
+            offset: 0,
+            count: 100,
+        },
+    );
+    send(&mut client, 6, FCall::TFlush { oldtag: 5 });
+    let reply = receive(&mut client);
+    assert_eq!(
+        reply.tag, 6,
+        "the flush is answered, the parked read never is"
+    );
+    assert!(matches!(reply.body, FCall::RFlush));
+    let FCall::RGetAttr { .. } = exchange(
+        &mut client,
+        FCall::TGetAttr {
+            fid: 1,
+            req_mask: rs9p::GetAttrMask::BASIC,
+        },
+    ) else {
+        panic!("the fid survives the flush");
+    };
+}

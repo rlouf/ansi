@@ -12,7 +12,7 @@ pub use client::Client;
 mod filesystem;
 mod server;
 mod service;
-pub use service::{Control, Entry, Invocation, Listing, Service, View};
+pub use service::{Control, Entry, Invocation, Listing, Reader, Service, Stream, View, Wake};
 
 use std::io;
 use std::path::{Path, PathBuf};

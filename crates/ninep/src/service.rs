@@ -57,6 +57,61 @@ pub trait View: Send + Sync {
     fn read(&self) -> io::Result<Vec<u8>>;
 }
 
+/// A file that grows while it is open: a log whose bytes at an offset never
+/// change once written, and whose end a reader may wait at until more
+/// arrives. An append-only journal served this way needs no subscription:
+/// the read offset is the position, and a read past the end parks.
+pub trait Stream: Send + Sync {
+    /// Starts one reader for one open of the file; what it remembers
+    /// between reads is its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the host cannot open the stream now.
+    fn open(&self) -> io::Result<Box<dyn Reader>>;
+}
+
+/// One open of a [`Stream`].
+pub trait Reader: Send {
+    /// The bytes a read at `offset` yields now, at most `count` of them.
+    /// `Some` of an empty vector is the end of the file; `None` means
+    /// nothing is there yet and the read should wait for [`Reader::wake`]
+    /// before asking again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the host cannot read the position.
+    fn read(&mut self, offset: u64, count: u32) -> io::Result<Option<Vec<u8>>>;
+    /// The signal that fires when a waiting read should try again.
+    fn wake(&self) -> Wake;
+}
+
+/// Wakes every read parked at the end of a stream.
+///
+/// # Examples
+///
+/// ```
+/// let wake = ansi_ninep::Wake::new();
+/// wake.wake();
+/// ```
+#[derive(Clone, Default)]
+pub struct Wake(Arc<tokio::sync::Notify>);
+
+impl Wake {
+    /// A signal nobody waits on yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Lets every parked read try again.
+    pub fn wake(&self) {
+        self.0.notify_waiters();
+    }
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.0.notified()
+    }
+}
+
 /// A file that acts on each complete line written to it and answers the
 /// reads that follow the write with the reply the line produced.
 pub trait Control: Send + Sync {
@@ -76,6 +131,8 @@ pub enum Entry {
     Directory(Arc<dyn Listing>),
     /// A read-only file computed on open.
     View(Arc<dyn View>),
+    /// A growing file whose reads may wait at its end.
+    Stream(Arc<dyn Stream>),
     /// A file that acts on complete written lines.
     Control(Arc<dyn Control>),
 }

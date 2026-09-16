@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::{Control, Entry, Invocation, Listing, Service, View};
+use crate::{Control, Entry, Invocation, Listing, Reader, Service, Stream, View};
 use rs9p::{Data, DirEntry, DirEntryData, Error, FCall, GetAttrMask, QId, QIdType, Stat, Time};
 use serde::Deserialize;
 use serde_json::Value;
@@ -21,6 +21,7 @@ struct HandleState {
     reply: Option<Vec<u8>>,
     read_base: Option<u64>,
     snapshot: Option<Arc<Vec<u8>>>,
+    reader: Option<Arc<Mutex<Box<dyn Reader>>>>,
 }
 
 #[derive(Clone)]
@@ -49,6 +50,7 @@ enum Content {
         children: BTreeMap<String, usize>,
     },
     View(Arc<dyn View>),
+    Stream(Arc<dyn Stream>),
     Writable(Arc<dyn Control>),
 }
 
@@ -59,6 +61,7 @@ fn content_of(entry: Entry) -> Content {
             children: BTreeMap::new(),
         },
         Entry::View(view) => Content::View(view),
+        Entry::Stream(stream) => Content::Stream(stream),
         Entry::Control(control) => Content::Writable(control),
     }
 }
@@ -343,6 +346,7 @@ impl Tree {
             | Content::Result(_)
             | Content::Control(_)
             | Content::View(_)
+            | Content::Stream(_)
             | Content::Writable(_) => QIdType::FILE,
         };
         QId {
@@ -362,7 +366,8 @@ impl Tree {
             | Content::Schema(_)
             | Content::Status(_)
             | Content::Result(_)
-            | Content::View(_) => (0o100444, 1, 0),
+            | Content::View(_)
+            | Content::Stream(_) => (0o100444, 1, 0),
         };
         let epoch = Time { sec: 0, nsec: 0 };
         Stat {
@@ -463,7 +468,8 @@ impl ActorFilesystem {
             | Content::Input(_)
             | Content::Status(_)
             | Content::Result(_)
-            | Content::View(_) => false,
+            | Content::View(_)
+            | Content::Stream(_) => false,
         };
         if flags & 3 == 3 || flags & 0o2000 != 0 {
             return Err(Error::No(rs9p::errno::EINVAL));
@@ -474,6 +480,10 @@ impl ActorFilesystem {
         let mut state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.opened.is_some() {
             return Err(Error::No(rs9p::errno::EBADF));
+        }
+        if let Content::Stream(stream) = &content {
+            let reader = stream.open().map_err(service_error)?;
+            state.reader = Some(Arc::new(Mutex::new(reader)));
         }
         state.opened = Some(flags & 3);
         drop(state);
@@ -514,6 +524,16 @@ impl ActorFilesystem {
                 Some(bytes) => bytes,
                 None => Arc::new(view.read().map_err(|_error| Error::No(rs9p::errno::EIO))?),
             },
+            Content::Stream(_) => {
+                let reader = fid
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .reader
+                    .clone()
+                    .ok_or(Error::No(rs9p::errno::EBADF))?;
+                return follow(&reader, offset, count).await;
+            }
             Content::Writable(_) => {
                 let state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
                 let Some(reply) = &state.reply else {
@@ -595,7 +615,8 @@ impl ActorFilesystem {
             | Content::Input(_)
             | Content::Status(_)
             | Content::Result(_)
-            | Content::View(_) => Err(Error::No(rs9p::errno::EROFS)),
+            | Content::View(_)
+            | Content::Stream(_) => Err(Error::No(rs9p::errno::EROFS)),
         }
     }
 
@@ -688,7 +709,8 @@ impl ActorFilesystem {
             | Content::Input(_)
             | Content::Status(_)
             | Content::Result(_)
-            | Content::View(_) => return Err(Error::No(rs9p::errno::EROFS)),
+            | Content::View(_)
+            | Content::Stream(_) => return Err(Error::No(rs9p::errno::EROFS)),
         }
         Ok(FCall::RWrite {
             count: data.0.len() as u32,
@@ -747,6 +769,7 @@ impl ActorFilesystem {
                 | Content::Result(_)
                 | Content::Control(_)
                 | Content::View(_)
+                | Content::Stream(_)
                 | Content::Writable(_) => 8,
             };
             let entry = DirEntry {
@@ -798,6 +821,28 @@ mod tests {
 struct CallRequest {
     id: String,
     input: Value,
+}
+
+/// Reads a stream at `offset`, parking until its reader has something
+/// there. The wake is armed before each attempt, so a byte appended between
+/// the attempt and the wait is not missed; a flushed request drops the
+/// future and the reader stays open for the next read on the same fid.
+async fn follow(reader: &Mutex<Box<dyn Reader>>, offset: u64, count: u32) -> rs9p::Result<FCall> {
+    loop {
+        let wake = reader.lock().unwrap_or_else(PoisonError::into_inner).wake();
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let bytes = reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .read(offset, count)
+            .map_err(service_error)?;
+        if let Some(bytes) = bytes {
+            return Ok(FCall::RRead { data: Data(bytes) });
+        }
+        notified.await;
+    }
 }
 
 fn slice(bytes: &[u8], offset: u64, count: u32) -> Data {
