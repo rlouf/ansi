@@ -1,13 +1,15 @@
 //! Sessions as files: `/agents` in every session's namespace.
 //!
 //! Whoever is attached to a session's namespace, the model in its shell or a
-//! client on the host, lists the session's children under `/agents`,
-//! creates one by writing a record to `/agents/new`, steers one through
-//! `/agents/NAME/ctl`, and reads `status`, `messages`, `pending`, and
-//! `config.json`, each computed from the journal when it is opened. Writes go
-//! to the runtime actor through the same session-control actions the CLI
-//! uses, so admission limits, lineage, and cancellation apply unchanged;
-//! reads use a read-only connection and never wait on the actor.
+//! frontend on the host, finds the session itself at `/agents/self` and its
+//! children beside it, one directory each, all of one shape: `status`,
+//! `messages`, `pending`, and `config.json` computed from the journal when
+//! opened, and `ctl` to steer. A child is created by writing a record to
+//! `/agents/new`. The tree is rooted at whoever is looking, so a frontend
+//! and the model use the same paths and no session id appears in one.
+//! Writes go to the runtime actor through the same session-control actions
+//! the CLI uses, so admission limits, lineage, and cancellation apply
+//! unchanged; reads use a read-only connection and never wait on the actor.
 
 use std::io;
 use std::path::PathBuf;
@@ -28,13 +30,14 @@ pub(crate) type SessionControl =
 /// Appends one trusted event through the runtime actor.
 pub(crate) type AppendEvent = Arc<dyn Fn(Event) -> Result<(), RuntimeError> + Send + Sync>;
 
-const HELP: &str = "/agents lists this session's children, one directory per child, named by \
-the child's name or session id.\n\n\
+const HELP: &str = "/agents holds this session at self and its children beside it, one \
+directory per child, named by the child's name or session id.\n\n\
 Create a child by writing one JSON line to /agents/new: {\"objective\":\"...\"} with an \
 optional \"name\" and \"key\"; the reply is the child's path. The child starts on its \
 objective at once and inherits this session's agent, revision, and workspace.\n\n\
-Each child offers status (its current state), config.json (how it was admitted), \
-messages (its turns as JSON lines), pending (queued turns not yet running), and ctl. \
+Each directory, self included, offers status (its current state), config.json (how it \
+was admitted), messages (its turns as JSON lines), pending (queued turns not yet \
+running), and ctl. \
 Write {\"op\":\"send\",\"text\":\"...\"} to ctl to queue a follow-up, or {\"op\":\"cancel\"} \
 to cancel its active turns; the reply is the child's status.\n";
 
@@ -105,6 +108,22 @@ impl Agents {
         })
     }
 
+    /// This session's own directory: how it was admitted, when it is itself
+    /// a child, and otherwise only what the journal says of it.
+    fn own(self: &Arc<Self>) -> io::Result<Entry> {
+        let admitted = self.read(|dispatch| {
+            Ok(delegations(dispatch)
+                .map_err(io::Error::other)?
+                .into_iter()
+                .find(|child| child.session_id == self.session))
+        })?;
+        Ok(Entry::Directory(Arc::new(Agent {
+            agents: Arc::clone(self),
+            session: self.session.clone(),
+            child: admitted,
+        })))
+    }
+
     /// Sends a request the runtime treats as the session acting for itself:
     /// the namespace is the session's own, so its origin is trusted the way a
     /// registered shell is, and the socket never accepts that origin.
@@ -116,7 +135,8 @@ impl Agents {
     fn directory(self: &Arc<Self>, child: Delegation) -> Entry {
         Entry::Directory(Arc::new(Agent {
             agents: Arc::clone(self),
-            child,
+            session: child.session_id.clone(),
+            child: Some(child),
         }))
     }
 }
@@ -134,6 +154,7 @@ impl Listing for AgentsListing {
                 "new".to_owned(),
                 Entry::Control(Arc::new(New(Arc::clone(agents)))),
             ),
+            ("self".to_owned(), agents.own()?),
         ];
         for (name, child) in agents.read(|dispatch| agents.children(dispatch))? {
             entries.push((name, agents.directory(child)));
@@ -146,6 +167,7 @@ impl Listing for AgentsListing {
         match name {
             "help" => Ok(Some(Entry::View(Arc::new(Help)))),
             "new" => Ok(Some(Entry::Control(Arc::new(New(Arc::clone(agents)))))),
+            "self" => Ok(Some(agents.own()?)),
             other => Ok(agents.child(other)?.map(|child| agents.directory(child))),
         }
     }
@@ -242,10 +264,12 @@ fn parent_context(dispatch: &Dispatch, session: &str) -> io::Result<(String, Str
     Ok((revision, agent, cwd))
 }
 
-/// One child's directory.
+/// One session's directory: the session itself at `self`, or a child.
 struct Agent {
     agents: Arc<Agents>,
-    child: Delegation,
+    session: String,
+    /// How the session was admitted, when it is a child.
+    child: Option<Delegation>,
 }
 
 impl Listing for Agent {
@@ -263,8 +287,9 @@ impl Listing for Agent {
 
     fn lookup(&self, name: &str) -> io::Result<Option<Entry>> {
         let file = |kind: Kind| {
-            Entry::View(Arc::new(ChildFile {
+            Entry::View(Arc::new(SessionFile {
                 agents: Arc::clone(&self.agents),
+                session: self.session.clone(),
                 child: self.child.clone(),
                 kind,
             }))
@@ -276,7 +301,7 @@ impl Listing for Agent {
             "pending" => Some(file(Kind::Pending)),
             "ctl" => Some(Entry::Control(Arc::new(Ctl {
                 agents: Arc::clone(&self.agents),
-                child: self.child.clone(),
+                session: self.session.clone(),
             }))),
             _unknown => None,
         })
@@ -291,27 +316,32 @@ enum Kind {
     Pending,
 }
 
-struct ChildFile {
+struct SessionFile {
     agents: Arc<Agents>,
-    child: Delegation,
+    session: String,
+    child: Option<Delegation>,
     kind: Kind,
 }
 
-impl View for ChildFile {
+impl View for SessionFile {
     fn read(&self) -> io::Result<Vec<u8>> {
-        let child = &self.child;
+        let session = &self.session;
+        let child = self.child.as_ref();
         self.agents.read(|dispatch| match self.kind {
             Kind::Config => {
-                let document = json!({
-                    "session_id": child.session_id,
-                    "parent_session": child.parent_session,
-                    "root_session": child.root_session,
-                    "agent": child.agent,
-                    "revision_id": child.revision_id,
-                    "objective": child.objective,
-                    "depth": child.depth,
-                    "limits": child.limits,
-                });
+                let document = match child {
+                    Some(child) => json!({
+                        "session_id": child.session_id,
+                        "parent_session": child.parent_session,
+                        "root_session": child.root_session,
+                        "agent": child.agent,
+                        "revision_id": child.revision_id,
+                        "objective": child.objective,
+                        "depth": child.depth,
+                        "limits": child.limits,
+                    }),
+                    None => json!({ "session_id": session }),
+                };
                 Ok(format!(
                     "{}\n",
                     serde_json::to_string_pretty(&document).map_err(io::Error::other)?
@@ -319,8 +349,7 @@ impl View for ChildFile {
                 .into_bytes())
             }
             Kind::Status => {
-                let status = session_status(dispatch, &child.session_id, Some(child))
-                    .map_err(io::Error::other)?;
+                let status = session_status(dispatch, session, child).map_err(io::Error::other)?;
                 Ok(format!(
                     "{}\n",
                     serde_json::to_string_pretty(&status).map_err(io::Error::other)?
@@ -331,7 +360,7 @@ impl View for ChildFile {
                 let projection = Projection::new(dispatch);
                 let mut lines = Vec::new();
                 for (index, turn) in projection
-                    .turns(&child.session_id)
+                    .turns(session)
                     .map_err(io::Error::other)?
                     .iter()
                     .enumerate()
@@ -379,7 +408,7 @@ impl View for ChildFile {
 /// `/agents/NAME/ctl`: queues a follow-up or cancels the child's active turns.
 struct Ctl {
     agents: Arc<Agents>,
-    child: Delegation,
+    session: String,
 }
 
 impl Control for Ctl {
@@ -387,7 +416,7 @@ impl Control for Ctl {
         let record: Value = serde_json::from_slice(line)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let mut params = Map::new();
-        params.insert("id".to_owned(), json!(self.child.session_id));
+        params.insert("id".to_owned(), json!(self.session));
         match record.get("op").and_then(Value::as_str) {
             Some("send") => {
                 let text = record

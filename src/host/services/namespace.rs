@@ -82,6 +82,37 @@ impl Namespace {
         Ok(namespace)
     }
 
+    /// Serves this namespace on a second socket where a client attaches by
+    /// session id and lands in that session's actor, created on the way if
+    /// the session has none yet: a frontend's first turn names a session
+    /// that does not exist until the turn is queued.
+    pub(in crate::host) fn serve(
+        self: &Arc<Self>,
+        path: &Path,
+    ) -> io::Result<ansi_ninep::Listener> {
+        let namespace = Arc::downgrade(self);
+        self.server.serve_named(
+            path,
+            Arc::new(move |session: &str| {
+                if session.is_empty()
+                    || session.len() > 128
+                    || !session
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "a session id names an actor",
+                    ));
+                }
+                namespace
+                    .upgrade()
+                    .ok_or_else(|| io::Error::other("the namespace is gone"))?
+                    .binding(session)
+            }),
+        )
+    }
+
     /// Gives every actor, present and future, the entries `mounts` names.
     pub(in crate::host) fn set_mounts(&self, mounts: MountFactory) -> io::Result<()> {
         let actors = self.actors.lock().map_err(poison)?;

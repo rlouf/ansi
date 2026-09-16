@@ -664,6 +664,7 @@ pub struct Server {
     control: LocalSocketServer,
     notifier: tokio::task::JoinHandle<()>,
     progress_notifier: tokio::task::JoinHandle<()>,
+    namespace: ansi_ninep::Listener,
     instance_id: String,
     socket_dir: PathBuf,
 }
@@ -708,6 +709,21 @@ impl Server {
                 return Err(error);
             }
         };
+        let namespace = match crate::host::environment::serve_namespace(
+            paths.dispatch(),
+            paths.namespace_socket(),
+        ) {
+            Ok(namespace) => namespace,
+            Err(error) => {
+                let _cleanup = control.shutdown().await;
+                let _cleanup = application.shutdown().await;
+                return Err(LocalSocketError::new(
+                    "bind",
+                    paths.namespace_socket(),
+                    error.to_string(),
+                ));
+            }
+        };
         let notifier = tokio::spawn(notify_committed_events(
             Arc::clone(&state),
             application.notifications_handle(),
@@ -722,6 +738,7 @@ impl Server {
             control,
             notifier,
             progress_notifier,
+            namespace,
             instance_id: instance_id.to_owned(),
             socket_dir: paths.socket_dir().to_path_buf(),
         })
@@ -760,6 +777,7 @@ impl Server {
     pub async fn shutdown(self) -> Result<(), LocalSocketError> {
         self.notifier.abort();
         self.progress_notifier.abort();
+        drop(self.namespace);
         let control = self.control.shutdown().await;
         let application = self.application.shutdown().await;
         let _removed = std::fs::remove_dir(&self.socket_dir);

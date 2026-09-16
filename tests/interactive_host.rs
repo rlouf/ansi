@@ -2159,7 +2159,10 @@ fn a_session_creates_and_steers_children_through_agents_files() {
 
         let help = String::from_utf8(client.read("agents/help").expect("help")).expect("utf-8");
         assert!(help.contains("/agents/new"), "{help}");
-        assert_eq!(client.list("agents").expect("list"), ["help", "new"]);
+        assert_eq!(
+            client.list("agents").expect("list"),
+            ["help", "new", "self"]
+        );
 
         let receipt = client
             .call(
@@ -2170,7 +2173,7 @@ fn a_session_creates_and_steers_children_through_agents_files() {
         assert_eq!(receipt, b"/agents/reviewer\n");
         assert_eq!(
             client.list("agents").expect("list"),
-            ["help", "new", "reviewer"]
+            ["help", "new", "self", "reviewer"]
         );
         assert_eq!(
             client.list("agents/reviewer").expect("child listing"),
@@ -2226,4 +2229,57 @@ fn a_session_creates_and_steers_children_through_agents_files() {
     files.join().expect("the files thread finishes");
     host.shutdown().expect("clean shutdown");
     fixture.requests();
+}
+
+#[test]
+fn a_frontend_attaches_by_session_id_and_finds_the_session_at_agents_self() {
+    use ansi::host::runtime_services::RuntimePaths;
+    use ansi_ninep::Client;
+
+    let fixture = Fixture::new(vec![shell_answer("Hello back.")]);
+    let mut host = fixture.open(None);
+    let session = host.session_name().to_owned();
+    let socket = RuntimePaths::for_database(fixture.database())
+        .expect("runtime paths")
+        .namespace_socket()
+        .to_path_buf();
+
+    // Before any turn the session exists nowhere but in the frontend's
+    // intent; attaching still lands in a directory of the right shape.
+    let mut client = Client::attach(&socket, &session).expect("a frontend attaches by session id");
+    assert_eq!(
+        client.list("agents").expect("list"),
+        ["help", "new", "self"]
+    );
+    assert_eq!(
+        client
+            .list("agents/self")
+            .expect("the session's own directory"),
+        ["config.json", "status", "ctl", "messages", "pending"]
+    );
+    let config =
+        String::from_utf8(client.read("agents/self/config.json").expect("config")).expect("utf-8");
+    assert!(config.contains(&session), "{config}");
+    assert_eq!(
+        client.read("agents/self/messages").expect("no turns yet"),
+        b"",
+        "an unstarted session has no messages"
+    );
+
+    let events = text(&mut host, "Hello");
+    assert_eq!(assistant_text(&events), "Hello back.");
+    let messages =
+        String::from_utf8(client.read("agents/self/messages").expect("messages")).expect("utf-8");
+    assert!(messages.contains("\"input\":\"Hello\""), "{messages}");
+    assert!(
+        messages.contains("\"answer\":\"Hello back.\""),
+        "{messages}"
+    );
+    let status =
+        String::from_utf8(client.read("agents/self/status").expect("status")).expect("utf-8");
+    assert!(status.contains("\"completed\""), "{status}");
+    assert!(
+        Client::attach(&socket, "not a session id").is_err(),
+        "an attach name that cannot be a session id is refused"
+    );
 }

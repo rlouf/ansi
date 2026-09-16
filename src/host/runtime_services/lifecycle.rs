@@ -16,6 +16,7 @@ const RUNTIME_METADATA_NAME: &str = "runtime.json";
 const RUNTIME_METADATA_TEMP_NAME: &str = "runtime.json.tmp";
 const RUNTIME_SOCKET_NAME: &str = "runtime.sock";
 const RUNTIME_CONTROL_SOCKET_NAME: &str = "runtime-control.sock";
+const RUNTIME_NAMESPACE_SOCKET_NAME: &str = "namespace.sock";
 const RUNTIME_LOG_NAME: &str = "runtime.log";
 const ACTIVE_PROJECT_NAME: &str = "active-project.json";
 const DISPATCH_DATABASE_NAME: &str = "ansi.sqlite";
@@ -79,6 +80,7 @@ pub struct RuntimePaths {
     socket_dir: PathBuf,
     socket: PathBuf,
     control_socket: PathBuf,
+    namespace_socket: PathBuf,
     log: PathBuf,
     active_project: PathBuf,
     dispatch: PathBuf,
@@ -124,6 +126,7 @@ impl RuntimePaths {
             metadata: state_dir.join(RUNTIME_METADATA_NAME),
             socket: socket_dir.join(RUNTIME_SOCKET_NAME),
             control_socket: socket_dir.join(RUNTIME_CONTROL_SOCKET_NAME),
+            namespace_socket: socket_dir.join(RUNTIME_NAMESPACE_SOCKET_NAME),
             log: state_dir.join(RUNTIME_LOG_NAME),
             active_project: state_dir.join(ACTIVE_PROJECT_NAME),
             dispatch: state_dir.join(DISPATCH_DATABASE_NAME),
@@ -160,6 +163,13 @@ impl RuntimePaths {
     /// Returns the owner-authorized control socket path.
     pub fn control_socket(&self) -> &Path {
         &self.control_socket
+    }
+
+    /// Returns the 9P socket a frontend attaches to by session id, where it
+    /// reads and steers a session through the same files the session's
+    /// own shell sees.
+    pub fn namespace_socket(&self) -> &Path {
+        &self.namespace_socket
     }
 
     /// Returns the detached-runtime diagnostics path.

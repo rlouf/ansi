@@ -96,6 +96,16 @@ pub fn namespace_socket(database: &Path) -> io::Result<std::path::PathBuf> {
     Ok(Namespace::shared(database)?.server.socket().to_path_buf())
 }
 
+/// Serves this database's namespace at `path` for clients that attach by
+/// session id; the socket lives as long as the returned listener.
+///
+/// # Errors
+///
+/// Returns an error when the namespace cannot be opened or the socket bound.
+pub fn serve_namespace(database: &Path, path: &Path) -> io::Result<ansi_ninep::Listener> {
+    Namespace::shared(database)?.serve(path)
+}
+
 /// The actor name a session attaches as in this database's 9P namespace.
 ///
 /// # Errors
