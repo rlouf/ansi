@@ -155,7 +155,11 @@ the subscription and `Tflush` is how a reader leaves. `progress` takes the
 same cursor numbering but keeps only a ring of recent lines; a read at an
 offset the ring no longer holds returns one `{"gap":true,"after":n}` line
 and continues. One numbering, one file retained, one not: item 4's stream
-as two files.
+as two files. `events` is the source; `status`, `pending`, and `messages`
+are projections computed from it when opened and store nothing it does
+not. Whether `messages` should exist at all, or whether `turns/<n>/answer`
+already says everything a parent needs, is an open question to settle when
+this lands rather than now.
 
 Then each command is a file operation. `ansi 'prompt'` writes `ctl`, takes
 the turn id from the reply, and reads `turns/<n>/events` from offset 0
