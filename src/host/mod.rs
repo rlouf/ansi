@@ -6,6 +6,7 @@ use ansi_agent::{AgentProposal, AgentRunResult, RunStopReason};
 use ansi_dispatch::{AttemptCompletion, AttemptCompletionDisposition, AttemptControl};
 use serde_json::{Map, Value};
 
+mod agents;
 pub mod backend;
 mod codex_auth;
 mod control;
@@ -35,6 +36,7 @@ mod timeline;
 pub use backend::{Backend, BackendError, ProgressSource, SubmittedTurn, TurnProgress};
 pub use codex_auth::{CodexAuthError, CredentialStore, codex_credentials};
 pub(crate) use control::ControlClient;
+pub use environment::{namespace_actor, namespace_socket};
 pub(crate) use interactive::FollowedTurn;
 pub use interactive::{
     INTERACTIVE_AGENT, InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext,

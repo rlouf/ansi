@@ -32,16 +32,16 @@ struct Fixture {
 
 impl Fixture {
     fn new(responses: Vec<String>) -> Self {
+        Self::with_delay(responses, Duration::ZERO)
+    }
+
+    fn with_delay(responses: Vec<String>, delay: Duration) -> Self {
         // Runtimes started in this process execute agent commands only
         // through a VM controller; name the host-side stand-in for them.
         ansi::host::configure_shell_controller(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/support/host_shell_controller.py"
         ));
-        Self::with_delay(responses, Duration::ZERO)
-    }
-
-    fn with_delay(responses: Vec<String>, delay: Duration) -> Self {
         let root = TempDir::new().expect("temporary root");
         let workspace = root.path().join("workspace");
         fs::create_dir_all(&workspace).expect("workspace");
@@ -2092,4 +2092,138 @@ fn journal_reads_answer_while_the_actor_is_busy() {
 
     blocker.join().expect("the blocking query finishes");
     state.shutdown().expect("the runtime stops");
+}
+
+#[test]
+fn a_session_creates_and_steers_children_through_agents_files() {
+    use ansi_ninep::Client;
+
+    // Every scripted reply is held back, so the parent's turn stays open
+    // while a client works the files. The parent's and the child's answers
+    // are the same text because the two model calls race for the script.
+    let fixture = Fixture::with_delay(
+        vec![
+            tool_call_stream("shell-1", "bash", json!({"command": "true"})),
+            answer_stream(&["Done."]),
+            answer_stream(&["Done."]),
+        ],
+        Duration::from_millis(1_500),
+    );
+    // A child snapshots its parent's workspace, which must be a repository.
+    for arguments in [
+        vec!["init", "--quiet"],
+        vec!["add", "."],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(fixture.workspace())
+                .status()
+                .expect("git runs")
+                .success()
+        );
+    }
+    let mut host = fixture.open(None);
+    let session = host.session_name().to_owned();
+    let database = fixture.database();
+    let socket = ansi::host::namespace_socket(&database).expect("the namespace serves 9P");
+
+    let files = thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let actor = loop {
+            if let Ok(actor) = ansi::host::namespace_actor(&database, &session) {
+                break actor;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the session never ran a command"
+            );
+            thread::sleep(Duration::from_millis(50));
+        };
+        // The parent has run its command and is asking the model again.
+        thread::sleep(Duration::from_millis(300));
+        let mut client = Client::connect(&socket, &actor).expect("a 9P client attaches");
+
+        let help = String::from_utf8(client.read("agents/help").expect("help")).expect("utf-8");
+        assert!(help.contains("/agents/new"), "{help}");
+        assert_eq!(client.list("agents").expect("list"), ["help", "new"]);
+
+        let receipt = client
+            .call(
+                "agents/new",
+                b"{\"name\":\"reviewer\",\"objective\":\"Review the code.\"}\n",
+            )
+            .expect("a child is created");
+        assert_eq!(receipt, b"/agents/reviewer\n");
+        assert_eq!(
+            client.list("agents").expect("list"),
+            ["help", "new", "reviewer"]
+        );
+        assert_eq!(
+            client.list("agents/reviewer").expect("child listing"),
+            ["config.json", "status", "ctl", "messages", "pending"]
+        );
+        let config = String::from_utf8(client.read("agents/reviewer/config.json").expect("config"))
+            .expect("utf-8");
+        assert!(
+            config.contains("\"objective\": \"Review the code.\""),
+            "{config}"
+        );
+
+        let status = loop {
+            let status = String::from_utf8(client.read("agents/reviewer/status").expect("status"))
+                .expect("utf-8");
+            if status.contains("\"completed\"") {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never completed: {status}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        };
+        assert!(status.contains("\"id\""), "{status}");
+        let messages =
+            String::from_utf8(client.read("agents/reviewer/messages").expect("messages"))
+                .expect("utf-8");
+        assert!(messages.contains("Review the code."), "{messages}");
+        assert!(messages.contains("\"answer\":\"Done.\""), "{messages}");
+        assert_eq!(
+            client.read("agents/reviewer/pending").expect("pending"),
+            b""
+        );
+
+        let reply = String::from_utf8(
+            client
+                .call("agents/reviewer/ctl", b"{\"op\":\"cancel\"}\n")
+                .expect("cancel answers"),
+        )
+        .expect("utf-8");
+        assert!(reply.contains("\"status\""), "{reply}");
+        assert!(
+            client
+                .call("agents/reviewer/ctl", b"{\"op\":\"dance\"}\n")
+                .is_err(),
+            "an unknown op is refused"
+        );
+    });
+
+    let events = text(&mut host, "warm the shell");
+    assert_eq!(assistant_text(&events), "Done.");
+    files.join().expect("the files thread finishes");
+    host.shutdown().expect("clean shutdown");
+    fixture.requests();
 }

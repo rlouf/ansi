@@ -77,8 +77,11 @@ pub(super) fn admit_child(
     let parent = child_field(params, "parent")?;
     let objective = child_field(params, "objective")?;
     let key = child_field(params, "key")?;
+    // A request from the session's own namespace, written to /agents/new, is
+    // the session acting for itself; the socket never accepts that origin.
+    let from_namespace = params.get("origin").and_then(Value::as_str) == Some("namespace");
     let bindings = crate::host::Projection::new(dispatch).shell_bindings()?;
-    if !params.contains_key("lease") && !bindings.contains_key(parent) {
+    if !params.contains_key("lease") && !from_namespace && !bindings.contains_key(parent) {
         return Err(RuntimeError::new(
             "human delegation requires a registered parent shell binding",
         ));

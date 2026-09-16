@@ -177,6 +177,12 @@ impl ApplicationState {
                         "this operation belongs to the runtime executor",
                     ));
                 }
+                if request.params.contains_key("origin") {
+                    return Err(application_error(
+                        "session_control_rejected",
+                        "the request origin is set by the runtime, not by clients",
+                    ));
+                }
                 if crate::host::runtime::session_read_action(&request.params) {
                     let executors = self.runtime.executor_views();
                     let params = request.params;

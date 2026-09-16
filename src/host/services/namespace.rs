@@ -6,13 +6,19 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-pub(in crate::host) const HELP: &str = "ANSI environment\n\n/workspace is your project in the VM and /tmp is private scratch space. Read /tools/help and tool help/schema files. Use call SERVICE JSON for tools. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
+pub(in crate::host) const HELP: &str = "ANSI environment\n\n/workspace is your project in the VM and /tmp is private scratch space. Read /tools/help and tool help/schema files. Use call SERVICE JSON for tools. Read /agents/help to create and steer child sessions through files. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
 
 pub(in crate::host) struct Namespace {
     pub(in crate::host) server: ansi_ninep::Server,
     _directory: tempfile::TempDir,
     pub(in crate::host) actors: Mutex<BTreeMap<String, Actor>>,
+    mounts: Mutex<Option<MountFactory>>,
 }
+
+/// Names the entries every session's actor gets beside its help and tools,
+/// given the session id.
+pub(in crate::host) type MountFactory =
+    Arc<dyn Fn(&str) -> Vec<(String, ansi_ninep::Entry)> + Send + Sync>;
 pub(in crate::host) struct Actor {
     pub(in crate::host) binding: String,
     pub(in crate::host) services: BTreeMap<(String, String), Arc<JournaledService>>,
@@ -70,9 +76,22 @@ impl Namespace {
             server: ansi_ninep::Server::bind(directory.path().join("view.sock"))?,
             _directory: directory,
             actors: Mutex::default(),
+            mounts: Mutex::new(None),
         });
         namespaces.insert(database, Arc::downgrade(&namespace));
         Ok(namespace)
+    }
+
+    /// Gives every actor, present and future, the entries `mounts` names.
+    pub(in crate::host) fn set_mounts(&self, mounts: MountFactory) -> io::Result<()> {
+        let actors = self.actors.lock().map_err(poison)?;
+        for (id, actor) in actors.iter() {
+            for (name, entry) in mounts(id) {
+                self.server.mount(&actor.binding, &name, entry)?;
+            }
+        }
+        *self.mounts.lock().map_err(poison)? = Some(mounts);
+        Ok(())
     }
 
     pub(in crate::host) fn binding(&self, id: &str) -> io::Result<String> {
@@ -103,6 +122,12 @@ impl Namespace {
         if !actors.contains_key(id) {
             let binding = format!("p-{}", uuid::Uuid::new_v4());
             self.server.add_actor(&binding, HELP)?;
+            let mounts = self.mounts.lock().map_err(poison)?.clone();
+            if let Some(mounts) = mounts {
+                for (name, entry) in mounts(id) {
+                    self.server.mount(&binding, &name, entry)?;
+                }
+            }
             actors.insert(
                 id.to_owned(),
                 Actor {

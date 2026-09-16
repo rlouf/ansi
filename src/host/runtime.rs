@@ -228,15 +228,17 @@ impl Runtime {
         database_path: impl AsRef<Path>,
         revision: ProjectRevision,
     ) -> Result<Self, RuntimeError> {
-        let agent_runner = built_in_agent_runner(database_path.as_ref())?;
+        let (agent_runner, environment) = built_in_agent_runner(database_path.as_ref())?;
         let egress = built_in_egress_services(&revision)?;
-        Self::start_inner(
+        let runtime = Self::start_inner(
             database_path.as_ref(),
             revision,
             Some(agent_runner),
             Some(egress),
             Lanes::server(),
-        )
+        )?;
+        runtime.mount_agents(&environment, database_path.as_ref())?;
+        Ok(runtime)
     }
 
     /// Opens an actor for human turns and delegated children.
@@ -250,14 +252,68 @@ impl Runtime {
         database_path: impl AsRef<Path>,
         revision: ProjectRevision,
     ) -> Result<Self, RuntimeError> {
-        let agent_runner = built_in_agent_runner(database_path.as_ref())?;
-        Self::start_inner(
+        let (agent_runner, environment) = built_in_agent_runner(database_path.as_ref())?;
+        let runtime = Self::start_inner(
             database_path.as_ref(),
             revision,
             Some(agent_runner),
             None,
             Lanes::interactive_only(),
-        )
+        )?;
+        runtime.mount_agents(&environment, database_path.as_ref())?;
+        Ok(runtime)
+    }
+
+    /// Gives every session's namespace an `/agents` directory backed by this
+    /// runtime: creation and steering go through the actor, reads through a
+    /// read-only connection.
+    fn mount_agents(
+        &self,
+        environment: &crate::host::environment::Environment,
+        database: &Path,
+    ) -> Result<(), RuntimeError> {
+        let database = database.to_path_buf();
+        let control_sender = self.sender.clone();
+        let control: crate::host::agents::SessionControl = Arc::new(move |params| {
+            let (reply, receiver) = mpsc::channel();
+            control_sender
+                .send(RuntimeCommand::SessionControl { params, reply })
+                .map_err(|_error| RuntimeError::new("the runtime actor is not running"))?;
+            receiver
+                .recv()
+                .map_err(|_error| RuntimeError::new("the runtime actor stopped during a request"))?
+        });
+        let append_sender = self.sender.clone();
+        let append: crate::host::agents::AppendEvent = Arc::new(move |event: Event| {
+            let (reply, receiver) = mpsc::channel();
+            let mutation = Box::new(move |dispatch: &mut Dispatch| {
+                let _sent = reply.send(
+                    dispatch
+                        .append_trusted_event(event)
+                        .map(|_appended| ())
+                        .map_err(RuntimeError::from),
+                );
+            });
+            append_sender
+                .send(RuntimeCommand::Mutate { mutation })
+                .map_err(|_error| RuntimeError::new("the runtime actor is not running"))?;
+            receiver
+                .recv()
+                .map_err(|_error| RuntimeError::new("the runtime actor stopped during a request"))?
+        });
+        environment
+            .mount_for_sessions(Arc::new(move |session: &str| {
+                vec![(
+                    "agents".to_owned(),
+                    crate::host::agents::mount(
+                        session,
+                        database.clone(),
+                        Arc::clone(&control),
+                        Arc::clone(&append),
+                    ),
+                )]
+            }))
+            .map_err(|error| RuntimeError::new(format!("cannot mount /agents: {error}")))
     }
 
     fn start_inner(

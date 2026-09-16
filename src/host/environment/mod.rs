@@ -39,6 +39,13 @@ impl Environment {
         ));
         Arc::new(Self { shell, namespace })
     }
+    /// Gives every session's actor the entries `mounts` names, such as `/agents`.
+    pub(crate) fn mount_for_sessions(
+        &self,
+        mounts: super::services::namespace::MountFactory,
+    ) -> io::Result<()> {
+        self.namespace.set_mounts(mounts)
+    }
     pub(super) fn terminal_binding(&self, id: &str) -> io::Result<(Arc<ShellBackend>, String)> {
         Ok((Arc::clone(&self.shell), self.namespace.resolve(id)?))
     }
@@ -77,4 +84,23 @@ impl Environment {
             started,
         )
     }
+}
+
+/// The Unix socket serving this database's 9P namespace, for a client in
+/// this process that wants the same view a session's shell has.
+///
+/// # Errors
+///
+/// Returns an error when the namespace cannot be opened.
+pub fn namespace_socket(database: &Path) -> io::Result<std::path::PathBuf> {
+    Ok(Namespace::shared(database)?.server.socket().to_path_buf())
+}
+
+/// The actor name a session attaches as in this database's 9P namespace.
+///
+/// # Errors
+///
+/// Returns an error when the session has no shell in this runtime.
+pub fn namespace_actor(database: &Path, session: &str) -> io::Result<String> {
+    Namespace::shared(database)?.resolve(session)
 }

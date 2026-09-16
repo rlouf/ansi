@@ -548,7 +548,9 @@ pub(in crate::host) fn agent_base_directory(agent: &AgentSpec, project_root: &Pa
     }
 }
 
-pub(super) fn built_in_agent_runner(database: &Path) -> Result<Arc<AgentRunner>, RuntimeError> {
+pub(super) fn built_in_agent_runner(
+    database: &Path,
+) -> Result<(Arc<AgentRunner>, Arc<crate::host::environment::Environment>), RuntimeError> {
     let database = std::path::absolute(database).map_err(|error| {
         RuntimeError::new(format!("cannot resolve the runtime database: {error}"))
     })?;
@@ -558,14 +560,16 @@ pub(super) fn built_in_agent_runner(database: &Path) -> Result<Arc<AgentRunner>,
         Arc::downgrade(&environment),
         &database,
     )?);
+    let mounted = Arc::clone(&environment);
     let executor = AgentExecutor {
         _terminal: Some(terminal),
         database,
         environment,
     };
-    Ok(Arc::new(move |task, cancellation| {
-        executor.execute(task, cancellation)
-    }))
+    Ok((
+        Arc::new(move |task, cancellation| executor.execute(task, cancellation)),
+        mounted,
+    ))
 }
 
 pub(super) struct VmShellRunner {
