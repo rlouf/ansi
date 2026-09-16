@@ -2,9 +2,9 @@
 
 use super::{
     ActorState, BTreeMap, BTreeSet, Deserialize, Dispatch, DraftEvent, Event, EventFilter,
-    ExecutorLease, InvocationContext, Map, Path, PathBuf, QueueItemId, QueueLane, RuntimeError,
-    Uuid, Value, current_time_ms, format_timestamp, next_event_id, runtime_identity,
-    terminate_shell_session,
+    ExecutorLease, ExecutorView, InvocationContext, Map, Path, PathBuf, QueueItemId, QueueLane,
+    RuntimeError, Uuid, Value, current_time_ms, executor_views, format_timestamp, next_event_id,
+    runtime_identity, terminate_shell_session,
 };
 
 #[cfg(test)]
@@ -121,6 +121,88 @@ fn resolve_session_id(
     selected.ok_or_else(|| RuntimeError::new(format!("unknown session ID {selector:?}")))
 }
 
+/// Whether a request only reads: listing or showing sessions, listing a
+/// session's questions, or showing a question without a lease that would
+/// make the show a wait-releasing write.
+pub(super) fn is_read_action(params: &Map<String, Value>) -> bool {
+    match SessionAction::parse(params) {
+        Ok(SessionAction::List | SessionAction::Show | SessionAction::Questions) => true,
+        Ok(SessionAction::QuestionShow) => params.get("lease").is_none(),
+        Ok(_) | Err(_) => false,
+    }
+}
+
+/// Answers a read-only request from the journal and the executor view.
+///
+/// The actor and the server's reader pool both call this, so a read sees
+/// the same thing whichever path it took.
+pub(super) fn session_read(
+    dispatch: &Dispatch,
+    children: &[crate::host::runtime_services::Delegation],
+    executors: &BTreeMap<String, ExecutorView>,
+    params: Map<String, Value>,
+) -> Result<Value, RuntimeError> {
+    let action = SessionAction::parse(&params)?;
+    // The selector is judged before the lease, as the actor judges it, so an
+    // ambiguous or unknown id is what a caller with a stale lease hears.
+    let shown = match action {
+        SessionAction::Show => Some(resolve_session_id(
+            dispatch,
+            children,
+            action,
+            child_field(&params, "id")?,
+        )?),
+        _other => None,
+    };
+    if let Some(token) = params.get("lease").and_then(Value::as_str) {
+        let lease = executors
+            .get(token)
+            .ok_or_else(|| RuntimeError::new("the executor lease is not active"))?;
+        if lease.cancelled {
+            return Err(RuntimeError::new("the executor lease was cancelled"));
+        }
+    }
+    match action {
+        SessionAction::List => {
+            let mut result = Vec::new();
+            for session in dispatch.list_sessions()? {
+                let id = session.session_id().as_str();
+                result.push(crate::host::runtime_services::session_status(
+                    dispatch,
+                    id,
+                    children.iter().find(|child| child.session_id == id),
+                )?);
+            }
+            Ok(serde_json::json!({
+                "sessions": result,
+                "setups": crate::host::runtime_services::incomplete_delegations(dispatch, children)?,
+            }))
+        }
+        SessionAction::Show => {
+            let id = shown.expect("a show resolved its selector above");
+            let delegation = children.iter().find(|child| child.session_id == id);
+            if delegation.is_none() {
+                for setup in
+                    crate::host::runtime_services::incomplete_delegations(dispatch, children)?
+                {
+                    if setup["id"] == id {
+                        return Ok(setup);
+                    }
+                }
+            }
+            crate::host::runtime_services::session_status(dispatch, &id, delegation)
+                .map_err(RuntimeError::from)
+        }
+        SessionAction::Questions | SessionAction::QuestionShow => question_view(
+            dispatch,
+            child_field(&params, "id")?,
+            action,
+            params.get("question_id").and_then(Value::as_str),
+        ),
+        _write => Err(RuntimeError::new("this session action changes state")),
+    }
+}
+
 pub(super) fn session_control(
     dispatch: &mut Dispatch,
     state: &mut ActorState,
@@ -128,6 +210,9 @@ pub(super) fn session_control(
 ) -> Result<Value, RuntimeError> {
     let action = SessionAction::parse(&params)?;
     let children = state.children(dispatch)?;
+    if is_read_action(&params) {
+        return session_read(dispatch, &children, &executor_views(state), params);
+    }
     if [
         SessionAction::Show,
         SessionAction::Send,
@@ -167,7 +252,6 @@ pub(super) fn session_control(
             Ok(serde_json::json!({"registered": true}))
         }
         SessionAction::Ask
-        | SessionAction::Questions
         | SessionAction::QuestionShow
         | SessionAction::ClaimInput
         | SessionAction::Answer => {
@@ -306,33 +390,13 @@ pub(super) fn session_control(
             )
             .map_err(RuntimeError::from)
         }
-        SessionAction::List => {
-            let mut result = Vec::new();
-            for session in dispatch.list_sessions()? {
-                let id = session.session_id().as_str();
-                result.push(crate::host::runtime_services::session_status(
-                    dispatch,
-                    id,
-                    children.iter().find(|child| child.session_id == id),
-                )?);
-            }
-            Ok(
-                serde_json::json!({"sessions": result, "setups": crate::host::runtime_services::incomplete_delegations(dispatch, &children)?}),
-            )
+        SessionAction::Show | SessionAction::List | SessionAction::Questions => {
+            session_read(dispatch, &children, &executor_views(state), params)
         }
-        SessionAction::Show | SessionAction::Send => {
+        SessionAction::Send => {
             let id = child_field(&params, "id")?;
             let delegation = children.iter().find(|child| child.session_id == id);
-            if action == SessionAction::Show && delegation.is_none() {
-                for setup in
-                    crate::host::runtime_services::incomplete_delegations(dispatch, &children)?
-                {
-                    if setup["id"] == id {
-                        return Ok(setup);
-                    }
-                }
-            }
-            if action == SessionAction::Send {
+            {
                 if state.stopping.is_some() {
                     return Err(RuntimeError::new("the runtime is stopping"));
                 }

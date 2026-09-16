@@ -177,6 +177,17 @@ impl ApplicationState {
                         "this operation belongs to the runtime executor",
                     ));
                 }
+                if crate::host::runtime::session_read_action(&request.params) {
+                    let executors = self.runtime.executor_views();
+                    let params = request.params;
+                    return self
+                        .readers
+                        .read(move |dispatch| {
+                            crate::host::runtime::answer_session_read(dispatch, &executors, params)
+                        })
+                        .map_err(|error| application_error("dispatch_unavailable", error))?
+                        .map_err(|error| application_error("session_control_rejected", error));
+                }
                 self.runtime
                     .session_control(request.params)
                     .map_err(|error| application_error("session_control_rejected", error))

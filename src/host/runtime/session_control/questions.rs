@@ -1,6 +1,7 @@
 //! Questions a child asks its parent, the answers, and who holds the live
 //! input for them.
 use super::*;
+use crate::host::runtime_services::child_questions;
 
 pub(super) fn question_request(
     action: SessionAction,
@@ -9,7 +10,6 @@ pub(super) fn question_request(
     params: &Map<String, Value>,
     lease: Option<&ExecutorLease>,
 ) -> Result<Value, RuntimeError> {
-    use crate::host::runtime_services::child_questions;
     if action == SessionAction::Ask {
         let lease = lease.ok_or_else(|| {
             RuntimeError::new("asking a question requires an active agent executor")
@@ -65,18 +65,12 @@ pub(super) fn question_request(
         Some(lease) if action == SessionAction::QuestionShow => lease.session.as_str(),
         Some(_) | None => child_field(params, "id")?,
     };
-    let questions = child_questions(dispatch, session)?;
-    if action == SessionAction::Questions {
-        return Ok(serde_json::json!({"questions": questions}));
-    }
     let requested = params.get("question_id").and_then(Value::as_str);
-    let mut question = questions
-        .into_iter()
-        .find(|question| match requested {
-            Some(id) => question["question_id"] == id,
-            None => question["answer"].is_null() && question["closed"] != true,
-        })
-        .ok_or_else(|| RuntimeError::new("there is no matching pending question"))?;
+    let view = question_view(dispatch, session, action, requested)?;
+    if action == SessionAction::Questions {
+        return Ok(view);
+    }
+    let mut question = view;
     let id = question["question_id"]
         .as_str()
         .expect("questions carry identities");
@@ -162,4 +156,25 @@ pub(super) fn question_request(
         Some(format!("answer:{id}")),
     )?;
     Ok(answer)
+}
+
+/// A session's questions, or the one question `requested` names, else the
+/// oldest still pending.
+pub(super) fn question_view(
+    dispatch: &Dispatch,
+    session: &str,
+    action: SessionAction,
+    requested: Option<&str>,
+) -> Result<Value, RuntimeError> {
+    let questions = child_questions(dispatch, session)?;
+    if action == SessionAction::Questions {
+        return Ok(serde_json::json!({"questions": questions}));
+    }
+    questions
+        .into_iter()
+        .find(|question| match requested {
+            Some(id) => question["question_id"] == id,
+            None => question["answer"].is_null() && question["closed"] != true,
+        })
+        .ok_or_else(|| RuntimeError::new("there is no matching pending question"))
 }

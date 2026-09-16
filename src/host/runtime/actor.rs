@@ -169,6 +169,50 @@ pub(super) struct ExecutorLease {
     pub(super) strict_filter: bool,
 }
 
+/// What a reader may know about an executor lease without asking the actor:
+/// who holds it and whether it was cancelled. The live handles stay with
+/// the actor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecutorView {
+    /// The lease token an executor-attached client presents.
+    pub token: String,
+    /// The session whose turn the executor serves.
+    pub session: String,
+    /// The run the executor belongs to.
+    pub run: String,
+    /// Whether the lease has been cancelled.
+    pub cancelled: bool,
+}
+
+/// The actor's executor leases as readers see them, published after every
+/// batch so a read never enters the mailbox to learn them.
+pub type ExecutorViews = Arc<BTreeMap<String, ExecutorView>>;
+
+pub(super) fn executor_views(state: &ActorState) -> BTreeMap<String, ExecutorView> {
+    state
+        .executors
+        .values()
+        .map(|lease| {
+            (
+                lease.token.clone(),
+                ExecutorView {
+                    token: lease.token.clone(),
+                    session: lease.session.clone(),
+                    run: lease.run.clone(),
+                    cancelled: ansi_agent::AbortSignal::reason(&lease.cancellation).is_some(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn publish_executor_views(state: &ActorState, views: &watch::Sender<ExecutorViews>) {
+    let current = executor_views(state);
+    if *views.borrow().as_ref() != current {
+        views.send_replace(Arc::new(current));
+    }
+}
+
 /// How many agents may run at once in each lane.
 ///
 /// Interactive turns have their own capacity and are claimed first, so a
@@ -253,6 +297,7 @@ pub(super) fn run_actor(
     sender: mpsc::Sender<RuntimeCommand>,
     wake: RuntimeWake,
     progress: broadcast::Sender<AgentProgress>,
+    views: watch::Sender<ExecutorViews>,
     agent_runner: Option<Arc<AgentRunner>>,
     egress: Option<EgressServices>,
     lanes: Lanes,
@@ -279,6 +324,7 @@ pub(super) fn run_actor(
     {
         wake.signal();
     }
+    publish_executor_views(&state, &views);
     loop {
         let deadline = next_actor_deadline(&dispatch, &state).ok().flatten();
         let received = match deadline {
@@ -346,6 +392,7 @@ pub(super) fn run_actor(
         if batch.wake {
             wake.signal();
         }
+        publish_executor_views(&state, &views);
         if state.stopping.is_some()
             && state.active_agents.is_empty()
             && state.active_egress.is_empty()

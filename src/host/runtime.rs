@@ -39,8 +39,8 @@ use egress::{
 use egress::{EgressRunner, EgressTarget};
 
 mod actor;
-pub use actor::Lanes;
 use actor::*;
+pub use actor::{ExecutorView, ExecutorViews, Lanes};
 mod agent_execution;
 pub use agent_execution::AgentProgress;
 use agent_execution::*;
@@ -51,8 +51,8 @@ mod tests;
 #[cfg(test)]
 use session_control::open_executor;
 use session_control::{
-    append_child_fact, cancel_turn_tree, record_child_results, recover_interrupted_children,
-    session_control,
+    append_child_fact, cancel_turn_tree, is_read_action, record_child_results,
+    recover_interrupted_children, session_control, session_read,
 };
 
 const DUE_ADVANCE_LIMIT: usize = 128;
@@ -63,6 +63,29 @@ const AGENT_LEASE_MS: u64 = 60_000;
 const AGENT_HEARTBEAT_MS: i64 = 15_000;
 const AGENT_WORKER_NAME: &str = "native-agent";
 const SCHEDULE_TICK_INTERVAL_MS: i64 = 30_000;
+
+/// Whether a session-control request only reads, so a server may answer it
+/// from a journal reader and the published executor view instead of the
+/// actor's mailbox.
+#[must_use]
+pub fn session_read_action(params: &Map<String, Value>) -> bool {
+    is_read_action(params)
+}
+
+/// Answers a read-only session-control request against a journal reader.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError`] when the request is malformed, names an unknown
+/// session, or presents a lease the actor does not hold.
+pub fn answer_session_read(
+    dispatch: &Dispatch,
+    executors: &ExecutorViews,
+    params: Map<String, Value>,
+) -> Result<Value, RuntimeError> {
+    let children = crate::host::runtime_services::delegations(dispatch)?;
+    session_read(dispatch, &children, executors, params)
+}
 
 /// Reports a native runtime failure.
 #[derive(Debug)]
@@ -181,6 +204,7 @@ pub struct Runtime {
     sender: mpsc::Sender<RuntimeCommand>,
     wake: RuntimeWake,
     progress: broadcast::Sender<AgentProgress>,
+    executors: watch::Receiver<ExecutorViews>,
     thread: Mutex<Option<thread::JoinHandle<()>>>,
     plugins: Arc<LazyPluginService>,
 }
@@ -260,6 +284,7 @@ impl Runtime {
         let (sender, receiver) = mpsc::channel();
         let (wake, _initial_receiver) = RuntimeWake::new();
         let (progress, _initial_progress_receiver) = broadcast::channel(256);
+        let (views, executors) = watch::channel(ExecutorViews::default());
         let actor_wake = wake.clone();
         let actor_sender = sender.clone();
         let actor_progress = progress.clone();
@@ -277,6 +302,7 @@ impl Runtime {
                     actor_sender,
                     actor_wake,
                     actor_progress,
+                    views,
                     agent_runner,
                     egress,
                     lanes,
@@ -288,6 +314,7 @@ impl Runtime {
             sender,
             wake,
             progress,
+            executors,
             thread: Mutex::new(Some(thread)),
             plugins,
         })
@@ -386,6 +413,13 @@ impl Runtime {
         params: Map<String, Value>,
     ) -> Result<Value, RuntimeError> {
         self.request(|reply| RuntimeCommand::SessionControl { params, reply })
+    }
+
+    /// The actor's executor leases as last published, for reads that must
+    /// not wait on the actor.
+    #[must_use]
+    pub fn executor_views(&self) -> ExecutorViews {
+        self.executors.borrow().clone()
     }
 
     /// Returns durable queue and timer state.

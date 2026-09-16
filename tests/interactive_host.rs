@@ -2074,6 +2074,21 @@ fn journal_reads_answer_while_the_actor_is_busy() {
         elapsed < Duration::from_secs(1),
         "a journal read waited {elapsed:?} behind the actor"
     );
+    let clock = std::time::Instant::now();
+    let listed = state.handle(Request::new(
+        RequestId::from("list-1".to_owned()),
+        "ansi.sessions",
+        json!({"action": "list"})
+            .as_object()
+            .cloned()
+            .expect("object parameters"),
+    ));
+    let elapsed = clock.elapsed();
+    assert!(listed.is_ok(), "{listed:?}");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "a session listing waited {elapsed:?} behind the actor"
+    );
 
     blocker.join().expect("the blocking query finishes");
     state.shutdown().expect("the runtime stops");
