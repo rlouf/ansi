@@ -13,6 +13,7 @@ doing changed about the plan.
 | 3. Actor-held state | the actor publishes an executor view after each batch; list, show, questions answer from the reader pool | no durable lease rows: the live handles die with the runtime and the journal already records executor open and close |
 | 4. Two streams | one ordered client stream of events, observations, and gaps | wire method names unchanged; the merge is in the client and the spec text |
 | 5. Two front doors | `/agents` over 9P: list, `new`, `status`, `messages`, `pending`, `config.json`, `ctl` | the frontend still speaks ipc; reading `/agents/self` as a 9P client is the remaining half |
+| 6. One protocol | not started | follows 5; plugins serve 9P over stdio, then `crates/ipc` is deleted |
 
 ## 1. One word per thing, one layer down
 
@@ -178,13 +179,60 @@ reads per fid, so parking is holding a reply, not a new protocol. The
 `ansi.journal.read`, `ansi.sessions`, `session.send`, and
 `ansi.events.subscribe` each have a file they turn into.
 
+## 6. One protocol
+
+**What stops the story.** Item 5 empties ipc's client role, but ipc-v0 has
+two audiences. The other is the launched peer: a plugin the runtime starts,
+which speaks JSON-RPC on its stdin and stdout, publishes events with
+`events.publish`, and answers the provider methods the runtime calls on it.
+The control socket `ansi serve` uses, with `ansi.runtime.serve`,
+`ansi.plugin.lease`, `ansi.plugin.release`, `ansi.project.record`, and
+`ansi.project.revision`, belongs to that side too. As long as it exists,
+the tree carries two protocols, two specs, and two framings for the same
+idea: a process exposing things to read and things to write.
+
+**Steps.** In order, each a landing on its own.
+
+1. Item 5 lands: the frontend reads `/agents/self` and the `client_methods`
+   list in the handshake is empty.
+2. Plugins serve 9P over their stdio. A plugin exports a small tree the
+   host mounts under `/tools/<plugin>`, which is already how MCP servers
+   appear to the model except that the host stops translating. A provider
+   call is a write to the plugin's `call` file; an event the plugin
+   publishes is a line it writes into `events` on the host's side of the
+   same connection; the `--describe` manifest becomes
+   `/tools/<plugin>/manifest`, read once at mount. The control socket
+   becomes the tree the frontend attaches to, with a `ctl` at the root for
+   `serve` and `shutdown`. `initialize` is `Tversion` and `Tattach`; `ping`
+   is a stat of the root.
+3. Delete rather than shrink: `crates/ipc` (2,421 lines), `spec/ipc-v0.md`,
+   `host/remote.rs`, `host/local_socket.rs`, and `host/control.rs`.
+
+**Done when** `crates/ninep` is the only protocol in the tree, and what
+remains is one dialect, one socket path, and one launcher.
+
+**Check before step 2.** That rs9p's server accepts an arbitrary async
+read and write pair rather than only a socket, so a plugin's pipes can
+carry it. If it does not, a socketpair handed to the child at launch does
+the same job.
+
+**Also worth doing, for clients in other languages.** The guest mounts
+9P2000.L, the Linux dialect, and rs9p as vendored answers only that. Most
+third-party clients speak plain 9P2000. Accepting both is a fallback in the
+`Tversion` handshake plus the plain dialect's open and stat messages, not a
+second server, and it is what makes "a frontend in any language" true
+rather than mostly true.
+
+**Depends on** item 5.
+
 ## Order and shape
 
-1, 2, 3, 4, 5. The first two are renames and splits, safe to land any day
-with the suite green. The third changes what the actor is for and should
-land alone. The fourth changes the wire and the spec together. The fifth
-is the product's own direction and earns its own chapter in
-ARCHITECTURE.md when it lands.
+1, 2, 3, 4, 5, 6. The first two are renames and splits, safe to land any
+day with the suite green. The third changes what the actor is for and
+should land alone. The fourth changes the wire and the spec together. The
+fifth is the product's own direction and earns its own chapter in
+ARCHITECTURE.md when it lands. The sixth removes the second protocol and
+is the point at which the story no longer has a door to explain.
 
 Every step: its own worktree and branch, lint clean, full suite green,
 one logical change per commit, and a sentence in ARCHITECTURE.md updated
