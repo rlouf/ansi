@@ -26,6 +26,15 @@ pub(crate) async fn serve(filesystem: ActorFilesystem, path: &Path) -> io::Resul
         }
     }
     let _socket = Socket(path);
+    serve_listener(filesystem, listener).await
+}
+
+/// Serves every connection `listener` accepts with its own copy of the
+/// filesystem, so a named listener's resolver applies only to its clients.
+pub(crate) async fn serve_listener(
+    filesystem: ActorFilesystem,
+    listener: UnixListener,
+) -> io::Result<()> {
     loop {
         let (stream, _address) = listener.accept().await?;
         let filesystem = filesystem.clone();

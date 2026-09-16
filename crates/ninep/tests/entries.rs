@@ -215,3 +215,45 @@ fn streams_serve_what_exists_and_park_at_the_end_until_woken() {
         "a closed log ends instead of waiting"
     );
 }
+
+#[test]
+fn named_sockets_attach_at_the_actor_a_name_resolves_to() {
+    let directory = TempDir::new().expect("socket directory");
+    let server = Server::bind(directory.path().join("view.sock")).expect("server binds");
+    server.add_actor("p-9", "the ninth\n").expect("actor");
+    let named = directory.path().join("named.sock");
+    let listener = server
+        .serve_named(
+            &named,
+            Arc::new(|name: &str| {
+                (name == "alpha")
+                    .then(|| "p-9".to_owned())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such session"))
+            }),
+        )
+        .expect("named socket");
+    assert_eq!(listener.path(), named);
+
+    let mut client = Client::attach(&named, "alpha").expect("attaches by name");
+    assert_eq!(
+        client.read("help").expect("the actor's help"),
+        b"the ninth\n"
+    );
+    assert_eq!(
+        client.list("tools").expect("the actor's tools"),
+        ["help"],
+        "the attach lands inside the actor"
+    );
+    assert!(
+        Client::attach(&named, "beta").is_err(),
+        "a name the host does not resolve is refused"
+    );
+    assert!(
+        Client::attach(server.socket(), "alpha").is_err(),
+        "the private socket takes no attach name"
+    );
+
+    drop(listener);
+    assert!(!named.exists(), "dropping the listener unbinds the socket");
+    assert!(Client::connect(server.socket(), "p-9").is_ok());
+}

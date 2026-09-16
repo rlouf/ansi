@@ -4,6 +4,12 @@
 //! authenticate actors from pathnames or own runtime state. The host provides
 //! service execution and persistence. A trusted broker must expose only the
 //! appropriate actor subtree; the shared attachment is not an authentication boundary.
+//!
+//! Two kinds of socket serve one tree. The private socket attaches at the
+//! root, and a client walks to an actor whose unguessable name it was given:
+//! that is the guest's door, and the name is its credential. A named socket
+//! attaches straight at an actor by a name the host resolves, a session id
+//! for instance: that is the door for clients the host already trusts.
 
 #![warn(missing_docs)]
 
@@ -20,6 +26,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+/// Maps the name a client attaches with on a named socket to an actor.
+pub type Resolver = Arc<dyn Fn(&str) -> io::Result<String> + Send + Sync>;
+
 /// Owns a filesystem provider and its serving thread.
 ///
 /// # Examples
@@ -31,9 +40,32 @@ use std::time::Duration;
 /// ```
 pub struct Server {
     tree: Arc<Mutex<filesystem::Tree>>,
+    filesystem: filesystem::ActorFilesystem,
+    handle: tokio::runtime::Handle,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
     path: PathBuf,
+}
+
+/// A named socket, unbound and removed when dropped.
+pub struct Listener {
+    path: PathBuf,
+    task: tokio::task::AbortHandle,
+}
+
+impl Listener {
+    /// Returns the socket's path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _removed = std::fs::remove_file(&self.path);
+    }
 }
 
 impl Server {
@@ -57,20 +89,22 @@ impl Server {
             Err(error) => return Err(error),
         }
         let tree = Arc::new(Mutex::new(filesystem::Tree::new()));
-        let filesystem = filesystem::ActorFilesystem(
-            Arc::clone(&tree),
-            Arc::new(tokio::sync::Semaphore::new(32)),
-        );
+        let filesystem = filesystem::ActorFilesystem {
+            tree: Arc::clone(&tree),
+            admissions: Arc::new(tokio::sync::Semaphore::new(32)),
+            resolver: None,
+        };
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let (ready, readiness) = mpsc::sync_channel(1);
         let socket = path.clone();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let handle = runtime.handle().clone();
+        let served = filesystem.clone();
         let thread = std::thread::Builder::new().name("ansi-ninep".into()).spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(runtime) => runtime,
-                Err(error) => { let _sent = ready.send(Err(error)); return; }
-            };
             runtime.block_on(async move {
-                let serving = server::serve(filesystem, &socket);
+                let serving = server::serve(served, &socket);
                 tokio::pin!(serving);
                 let startup = async {
                     for _attempt in 0..200 {
@@ -94,10 +128,36 @@ impl Server {
         }
         Ok(Self {
             tree,
+            filesystem,
+            handle,
             stop: Some(stop),
             thread: Some(thread),
             path,
         })
+    }
+
+    /// Binds a second socket on which a client attaches straight at an actor
+    /// by a name `resolver` maps to one, creating it on the way if the host
+    /// so decides. The socket lives as long as the returned [`Listener`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the socket cannot be bound.
+    pub fn serve_named(&self, path: impl AsRef<Path>, resolver: Resolver) -> io::Result<Listener> {
+        let path = path.as_ref().to_path_buf();
+        let listener = std::os::unix::net::UnixListener::bind(&path)?;
+        listener.set_nonblocking(true)?;
+        let _context = self.handle.enter();
+        let listener = tokio::net::UnixListener::from_std(listener)?;
+        let filesystem = filesystem::ActorFilesystem {
+            resolver: Some(resolver),
+            ..self.filesystem.clone()
+        };
+        let task = self
+            .handle
+            .spawn(server::serve_listener(filesystem, listener))
+            .abort_handle();
+        Ok(Listener { path, task })
     }
 
     /// Adds an actor's immutable help, identity, and empty discovery indexes.

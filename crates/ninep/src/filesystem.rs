@@ -25,10 +25,12 @@ struct HandleState {
 }
 
 #[derive(Clone)]
-pub(crate) struct ActorFilesystem(
-    pub(crate) Arc<Mutex<Tree>>,
-    pub(crate) Arc<tokio::sync::Semaphore>,
-);
+pub(crate) struct ActorFilesystem {
+    pub(crate) tree: Arc<Mutex<Tree>>,
+    pub(crate) admissions: Arc<tokio::sync::Semaphore>,
+    /// Set on a named socket's connections: what an attach name means.
+    pub(crate) resolver: Option<crate::Resolver>,
+}
 
 #[derive(Clone)]
 enum Content {
@@ -422,12 +424,27 @@ impl ActorFilesystem {
         aname: &str,
         _n_uname: u32,
     ) -> rs9p::Result<FCall> {
-        if !aname.is_empty() {
-            return Err(Error::No(rs9p::errno::EACCES));
+        if aname.is_empty() {
+            fid.set(0);
+            return Ok(FCall::RAttach {
+                qid: self
+                    .tree
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .qid(0),
+            });
         }
-        fid.set(0);
+        let Some(resolver) = &self.resolver else {
+            return Err(Error::No(rs9p::errno::EACCES));
+        };
+        // The resolver may add the actor, which takes the tree lock, so it
+        // runs before the lock is held here.
+        let actor = resolver(aname).map_err(service_error)?;
+        let tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
+        let node = tree.walk(0, &actor)?;
+        fid.set(node);
         Ok(FCall::RAttach {
-            qid: self.0.lock().unwrap_or_else(PoisonError::into_inner).qid(0),
+            qid: tree.qid(node),
         })
     }
 
@@ -437,7 +454,7 @@ impl ActorFilesystem {
         newfid: &Handle,
         names: &[String],
     ) -> rs9p::Result<FCall> {
-        let mut tree = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
         let mut node = fid.node();
         let mut wqids = Vec::new();
         for name in names {
@@ -455,7 +472,7 @@ impl ActorFilesystem {
     }
 
     pub(crate) async fn rlopen(&self, fid: &Handle, flags: u32) -> rs9p::Result<FCall> {
-        let content = self.0.lock().unwrap_or_else(PoisonError::into_inner).0[fid.node()]
+        let content = self.tree.lock().unwrap_or_else(PoisonError::into_inner).0[fid.node()]
             .content
             .clone();
         let writable = match content {
@@ -487,7 +504,7 @@ impl ActorFilesystem {
         }
         state.opened = Some(flags & 3);
         drop(state);
-        let tree = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
         let node = fid.node();
         if flags & 0o200000 != 0 && tree.qid(node).typ != QIdType::DIR {
             return Err(Error::No(rs9p::errno::ENOTDIR));
@@ -505,7 +522,7 @@ impl ActorFilesystem {
             });
         }
         let _operation = fid.operation.lock().await;
-        let content = self.0.lock().unwrap_or_else(PoisonError::into_inner).0[fid.node()]
+        let content = self.tree.lock().unwrap_or_else(PoisonError::into_inner).0[fid.node()]
             .content
             .clone();
         let (opened, snapshot) = {
@@ -602,7 +619,7 @@ impl ActorFilesystem {
         {
             return Err(Error::No(rs9p::errno::EROFS));
         }
-        let tree = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
         match &tree.0[fid.node()].content {
             Content::Call { .. } | Content::Control(_) | Content::Writable(_) => {
                 Ok(FCall::RSetAttr)
@@ -622,7 +639,7 @@ impl ActorFilesystem {
 
     pub(crate) async fn rwrite(&self, fid: Arc<Handle>, data: Data) -> rs9p::Result<FCall> {
         let operation = Arc::clone(&fid.operation).lock_owned().await;
-        let permit = Arc::clone(&self.1)
+        let permit = Arc::clone(&self.admissions)
             .acquire_owned()
             .await
             .map_err(|_error| Error::No(rs9p::errno::EIO))?;
@@ -637,7 +654,7 @@ impl ActorFilesystem {
     }
 
     fn write(&self, fid: &Handle, data: &Data) -> rs9p::Result<FCall> {
-        let content = self.0.lock().unwrap_or_else(PoisonError::into_inner).0[fid.node()]
+        let content = self.tree.lock().unwrap_or_else(PoisonError::into_inner).0[fid.node()]
             .content
             .clone();
         let mut state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -682,7 +699,7 @@ impl ActorFilesystem {
                     .call(&request.id, request.input)
                     .map_err(service_error)?;
                 let reply = format!("{path}/{}\n", invocation.id());
-                self.0
+                self.tree
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .add_invocation(parent, invocation)?;
@@ -722,7 +739,7 @@ impl ActorFilesystem {
         fid: &Handle,
         requested: GetAttrMask,
     ) -> rs9p::Result<FCall> {
-        let tree = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
         let node = fid.node();
         Ok(FCall::RGetAttr {
             valid: requested & GetAttrMask::BASIC,
@@ -737,7 +754,7 @@ impl ActorFilesystem {
         offset: u64,
         count: u32,
     ) -> rs9p::Result<FCall> {
-        let mut tree = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
         let node = fid.node();
         let listed: Vec<(String, usize)> = match &tree.0[node].content {
             Content::Directory(children) => children

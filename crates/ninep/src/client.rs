@@ -16,6 +16,26 @@ impl Client {
     /// # Errors
     /// Returns socket or protocol errors.
     pub fn connect(socket: &Path, actor: &str) -> io::Result<Self> {
+        let mut client = Self::version(socket)?;
+        client.attach_as("")?;
+        client.walk(0, 1, &[actor])?;
+        client.next = 2;
+        Ok(client)
+    }
+    /// Connects to a named socket and attaches at the actor `name` resolves
+    /// to on the server.
+    ///
+    /// # Errors
+    /// Returns socket or protocol errors, and the server's refusal when the
+    /// name resolves to nothing.
+    pub fn attach(socket: &Path, name: &str) -> io::Result<Self> {
+        let mut client = Self::version(socket)?;
+        client.attach_as(name)?;
+        client.walk(0, 1, &[])?;
+        client.next = 2;
+        Ok(client)
+    }
+    fn version(socket: &Path) -> io::Result<Self> {
         let mut client = Self {
             stream: UnixStream::connect(socket)?,
             next: 1,
@@ -24,16 +44,17 @@ impl Client {
             msize: 65536,
             version: "9P2000.L".into(),
         })?;
-        client.exchange(FCall::TAttach {
+        Ok(client)
+    }
+    fn attach_as(&mut self, aname: &str) -> io::Result<()> {
+        self.exchange(FCall::TAttach {
             fid: 0,
             afid: u32::MAX,
             uname: "host".into(),
-            aname: "".into(),
+            aname: aname.into(),
             n_uname: 0,
         })?;
-        client.walk(0, 1, &[actor])?;
-        client.next = 2;
-        Ok(client)
+        Ok(())
     }
     fn exchange(&mut self, body: FCall) -> io::Result<FCall> {
         let mut bytes = Vec::new();
