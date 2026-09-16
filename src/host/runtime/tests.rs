@@ -1639,10 +1639,10 @@ fn check_native_model_tools(event_type: &str, expected_tools: &[&'static str]) {
             let header = String::from_utf8_lossy(&request[..header_end]);
             let mut length = None;
             for line in header.lines() {
-                if let Some((name, value)) = line.split_once(':') {
-                    if name.eq_ignore_ascii_case("content-length") {
-                        length = Some(value.trim().parse::<usize>().unwrap());
-                    }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = Some(value.trim().parse::<usize>().unwrap());
                 }
             }
             let length = length.expect("content length");
