@@ -15,19 +15,19 @@ use super::background_process;
 
 const MAX_ASSISTANT_BYTES: usize = 1024 * 1024;
 
-/// A job's stream as the runtime captures it.
+/// A child's stream as the runtime captures it.
 ///
-/// While the job runs in the background, writes that would land on the
+/// While the child runs in the background, writes that would land on the
 /// terminal are dropped and the terminal is marked invalidated, and writes
 /// that would only duplicate the runtime's own capture file are dropped
 /// silently. Everything else reaches the stream unchanged.
-pub(crate) struct JobOutput<W> {
+pub(crate) struct ChildOutput<W> {
     stream: W,
     capture_variable: &'static str,
     invalidated: Arc<AtomicBool>,
 }
 
-impl<W> JobOutput<W> {
+impl<W> ChildOutput<W> {
     /// Wraps `stream`; `capture_variable` names the environment variable the
     /// runtime sets to the path of its capture file for this stream.
     pub(crate) fn new(
@@ -43,7 +43,7 @@ impl<W> JobOutput<W> {
     }
 }
 
-impl<W: Write + IsTerminal + AsFd> Write for JobOutput<W> {
+impl<W: Write + IsTerminal + AsFd> Write for ChildOutput<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if background_process() {
             if self.stream.is_terminal() {
@@ -531,7 +531,7 @@ mod tests {
     }
 
     #[test]
-    fn job_turn_started_selects_the_same_compact_shell_presentation() {
+    fn child_turn_started_selects_the_same_compact_shell_presentation() {
         use crate::interpreter::CommandOutcome;
         let mut output = ShellOutput::new(
             Vec::new(),

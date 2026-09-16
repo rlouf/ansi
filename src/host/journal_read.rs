@@ -90,7 +90,7 @@ impl JournalRead for Dispatch {
 pub const JOURNAL_READ_METHOD: &str = "ansi.journal.read";
 
 /// A read waiting for a free connection.
-type ReadJob = Box<dyn FnOnce(&Dispatch) + Send>;
+type ReadTask = Box<dyn FnOnce(&Dispatch) + Send>;
 
 /// Read-only journal connections that answer independently of the runtime actor.
 ///
@@ -101,7 +101,7 @@ type ReadJob = Box<dyn FnOnce(&Dispatch) + Send>;
 /// proceed while the actor commits, and every read observes each event that
 /// was committed before it began.
 pub struct JournalReaders {
-    jobs: mpsc::Sender<ReadJob>,
+    children: mpsc::Sender<ReadTask>,
     workers: Vec<thread::JoinHandle<()>>,
 }
 
@@ -113,7 +113,7 @@ impl JournalReaders {
     /// Returns [`RuntimeError`] when the store cannot be opened read-only or
     /// a reader thread cannot start.
     pub fn open(database: &Path, workers: usize) -> Result<Self, RuntimeError> {
-        let (jobs, receiver) = mpsc::channel::<ReadJob>();
+        let (children, receiver) = mpsc::channel::<ReadTask>();
         let receiver = Arc::new(Mutex::new(receiver));
         let mut handles = Vec::new();
         for index in 0..workers.max(1) {
@@ -125,16 +125,16 @@ impl JournalReaders {
                 .name(format!("ansi-journal-reader-{index}"))
                 .spawn(move || {
                     loop {
-                        let job = {
+                        let child = {
                             let Ok(receiver) = receiver.lock() else {
                                 return;
                             };
                             receiver.recv()
                         };
-                        let Ok(job) = job else {
+                        let Ok(child) = child else {
                             return;
                         };
-                        job(&dispatch);
+                        child(&dispatch);
                     }
                 })
                 .map_err(|error| {
@@ -143,7 +143,7 @@ impl JournalReaders {
             handles.push(handle);
         }
         Ok(Self {
-            jobs,
+            children,
             workers: handles,
         })
     }
@@ -161,11 +161,11 @@ impl JournalReaders {
         T: Send + 'static,
     {
         let (reply, receiver) = mpsc::channel();
-        let job: ReadJob = Box::new(move |dispatch: &Dispatch| {
+        let child: ReadTask = Box::new(move |dispatch: &Dispatch| {
             let _sent = reply.send(read(dispatch));
         });
-        self.jobs
-            .send(job)
+        self.children
+            .send(child)
             .map_err(|_error| RuntimeError::new("the journal readers have stopped"))?;
         receiver
             .recv()

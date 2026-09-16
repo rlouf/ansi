@@ -138,9 +138,14 @@ next `ansi '…'` continues the same session.
   is for and what would go wrong without it. Comments that restate the
   next line are deleted.
 - **One word per thing.** A session is a conversation; a turn is one
-  execution within it; a child is a session another session created; a
-  run is one attempt at a turn. When the code and the journal disagree
-  on a word, the journal's name is kept and the code takes the doc's.
+  execution within it; a child is a session another session created, and
+  the limits on how many children a tree may hold are its tree limits; a
+  run is the host's identity for one try at a turn, and an attempt is
+  dispatch's numbered record of that same try, which is why a run id is
+  derived from an attempt id and the word attempt does not leave dispatch
+  except as that count. Journal event names, idempotency keys, and wire
+  fields keep their historical spelling, `ansi.job.*` among them; the code
+  around them uses the words above.
 - **Chapters stay short.** No source file over about 800 lines; unit tests
   beside the source in `<module>/tests.rs`, never inline past a screenful;
   shared fixtures in `tests/support`.

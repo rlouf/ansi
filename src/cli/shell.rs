@@ -1,7 +1,7 @@
 //! The operations the integrated zsh calls back into `ansi` for: binding a
 //! shell to a session, recording what the person ran, exporting the agent's
 //! commands into shell history, leasing plugin programs, and launching the
-//! bridge and the job executor.
+//! bridge and the child executor.
 //!
 //! The shell reaches them as hidden `__shell-*` commands so that its
 //! integration script never depends on the public command line.
@@ -55,10 +55,10 @@ pub(super) fn run_shell_control(command: &str, arguments: &[OsString]) -> Result
     }
     match (command, values.as_slice()) {
         ("__shell-host", [workspace, database]) => {
-            super::serve::run_job_host(Path::new(workspace), Path::new(database))
+            super::serve::run_child_host(Path::new(workspace), Path::new(database))
         }
         ("__shell-executor", [terminal, completion, source]) => {
-            exec_job_command(terminal, completion, source)
+            exec_child_command(terminal, completion, source)
         }
         ("__shell-new", arguments) => rotate_session(arguments),
         ("__shell-bind", [database, workspace, selected]) => {
@@ -85,9 +85,9 @@ pub(super) fn run_shell_control(command: &str, arguments: &[OsString]) -> Result
     }
 }
 
-/// Replaces this process with a bash that runs `source` as the job's shell
+/// Replaces this process with a bash that runs `source` as the child's shell
 /// command on `terminal`, writing the exit status to `completion`.
-fn exec_job_command(terminal: &str, completion: &str, source: &str) -> Result<u8, CliError> {
+fn exec_child_command(terminal: &str, completion: &str, source: &str) -> Result<u8, CliError> {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::process::CommandExt as _;
 

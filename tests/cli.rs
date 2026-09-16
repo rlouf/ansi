@@ -1931,7 +1931,7 @@ fn child_sessions(value: Value) -> Value {
 
 #[test]
 #[cfg(unix)]
-fn stopped_or_lost_clients_leave_jobs_running_and_another_client_can_attach() {
+fn stopped_or_lost_clients_leave_children_running_and_another_client_can_attach() {
     use nix::sys::signal::{Signal, killpg};
     use nix::unistd::Pid;
     use std::os::unix::process::CommandExt as _;
@@ -1975,10 +1975,10 @@ fn stopped_or_lost_clients_leave_jobs_running_and_another_client_can_attach() {
             .recv_timeout(Duration::from_secs(10))
             .unwrap();
         killpg(Pid::from_raw(client.id() as i32), signal).unwrap();
-        let output = job_request(&workspace, json!({"action": "list"}));
-        let jobs: Value = serde_json::from_slice(&output.stdout).unwrap();
-        let jobs = child_sessions(jobs);
-        let id = jobs[0]["id"].as_str().unwrap();
+        let output = child_request(&workspace, json!({"action": "list"}));
+        let children: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let children = child_sessions(children);
+        let id = children[0]["id"].as_str().unwrap();
         let output = workspace.command().args(["wait", id]).output().unwrap();
         assert!(
             output.status.success(),
@@ -2034,7 +2034,7 @@ fn model_requests_do_not_reserve_a_tree_token_budget() {
 
 #[test]
 #[cfg(unix)]
-fn daemon_restart_marks_unknown_job_effects_interrupted_without_replaying_them() {
+fn daemon_restart_marks_unknown_child_effects_interrupted_without_replaying_them() {
     let server = FakeServer::new(vec![tool_call_stream(
         "orphan-command",
         "bash",
@@ -2049,11 +2049,11 @@ fn daemon_restart_marks_unknown_job_effects_interrupted_without_replaying_them()
         .requests
         .recv_timeout(Duration::from_secs(10))
         .unwrap();
-    let output = job_request(&workspace, json!({"action": "list"}));
+    let output = child_request(&workspace, json!({"action": "list"}));
     let before: Value = serde_json::from_slice(&output.stdout).unwrap();
     let before = child_sessions(before);
-    let job = &before[0];
-    let directory = Path::new(job["workspace"]["directory"].as_str().unwrap());
+    let child = &before[0];
+    let directory = Path::new(child["workspace"]["directory"].as_str().unwrap());
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !directory.join("started").exists() {
         assert!(std::time::Instant::now() < deadline);
@@ -2072,11 +2072,12 @@ fn daemon_restart_marks_unknown_job_effects_interrupted_without_replaying_them()
     );
     let output = workspace
         .command()
-        .args(["wait", job["id"].as_str().unwrap()])
+        .args(["wait", child["id"].as_str().unwrap()])
         .output()
         .unwrap();
     let after: Value =
-        serde_json::from_slice(&job_request(&workspace, json!({"action": "list"})).stdout).unwrap();
+        serde_json::from_slice(&child_request(&workspace, json!({"action": "list"})).stdout)
+            .unwrap();
     let after = child_sessions(after);
     assert_eq!(after[0]["status"], "interrupted");
     assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
@@ -2124,22 +2125,23 @@ fn synchronous_descendants_yield_one_execution_slot_and_shared_authored_locks() 
         .unwrap();
     assert!(output.status.success(), "{}", stderr_of(&output));
     assert_eq!(stdout_of(&output), "ROOT");
-    let output = job_request(&workspace, json!({"action": "list"}));
-    let jobs: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let jobs = child_sessions(jobs);
-    assert_eq!(jobs.as_array().unwrap().len(), 2);
+    let output = child_request(&workspace, json!({"action": "list"}));
+    let children: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let children = child_sessions(children);
+    assert_eq!(children.as_array().unwrap().len(), 2);
     assert!(
-        jobs.as_array()
+        children
+            .as_array()
             .unwrap()
             .iter()
-            .all(|job| job["limits"]["max_executing"] == 1)
+            .all(|child| child["limits"]["max_executing"] == 1)
     );
     server.finish(5);
 }
 
 #[test]
 #[cfg(unix)]
-fn followups_keep_the_same_job_worktree_and_repeated_waits_do_not_duplicate_joins() {
+fn followups_keep_the_same_child_worktree_and_repeated_waits_do_not_duplicate_joins() {
     let server = FakeServer::new(vec![assistant_stream("FIRST"), assistant_stream("SECOND")]);
     let workspace = Workspace::new(&server);
     workspace.init_git();
@@ -2158,7 +2160,7 @@ fn followups_keep_the_same_job_worktree_and_repeated_waits_do_not_duplicate_join
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr_of(&output));
-    let output = job_request(&workspace, json!({"action": "list"}));
+    let output = child_request(&workspace, json!({"action": "list"}));
     let first: Value = serde_json::from_slice(&output.stdout).unwrap();
     let first = child_sessions(first);
     let id = first[0]["id"].as_str().unwrap();
@@ -2185,7 +2187,7 @@ fn followups_keep_the_same_job_worktree_and_repeated_waits_do_not_duplicate_join
         assert!(output.status.success(), "{}", stderr_of(&output));
         assert_eq!(stdout_of(&output), "SECOND");
     }
-    let output = job_request(&workspace, json!({"action": "show", "id": id}));
+    let output = child_request(&workspace, json!({"action": "show", "id": id}));
     let second: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(first[0]["workspace"], second["workspace"]);
     let output = workspace
@@ -2258,18 +2260,18 @@ fn cancelling_a_child_interrupts_its_shell_and_releases_its_waiting_parent() {
         .requests
         .recv_timeout(Duration::from_secs(10))
         .unwrap();
-    let output = job_request(&workspace, json!({"action": "list"}));
-    let jobs: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let jobs = child_sessions(jobs);
+    let output = child_request(&workspace, json!({"action": "list"}));
+    let children: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let children = child_sessions(children);
     server
         .requests
         .recv_timeout(Duration::from_secs(10))
         .unwrap();
-    let id = jobs
+    let id = children
         .as_array()
         .unwrap()
         .iter()
-        .find(|job| job["depth"] == 1)
+        .find(|child| child["depth"] == 1)
         .unwrap()["id"]
         .as_str()
         .unwrap();
@@ -2293,19 +2295,20 @@ fn cancelling_a_child_interrupts_its_shell_and_releases_its_waiting_parent() {
     let output = parent.wait_with_output().unwrap();
     assert!(output.status.success(), "{}", stderr_of(&output));
     assert_eq!(stdout_of(&output).trim_end(), "CANCELLATION_HANDLED");
-    let directory = Path::new(jobs[0]["workspace"]["directory"].as_str().unwrap());
+    let directory = Path::new(children[0]["workspace"]["directory"].as_str().unwrap());
     assert!(!directory.join("should-not-exist").exists());
     let requests = server.finish(1);
     assert!(requests[0].to_string().contains("cancel"));
-    let output = job_request(&workspace, json!({"action": "list"}));
-    let jobs: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let jobs = child_sessions(jobs);
-    assert_eq!(jobs.as_array().unwrap().len(), 2);
+    let output = child_request(&workspace, json!({"action": "list"}));
+    let children: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let children = child_sessions(children);
+    assert_eq!(children.as_array().unwrap().len(), 2);
     assert!(
-        jobs.as_array()
+        children
+            .as_array()
             .unwrap()
             .iter()
-            .all(|job| job["status"] == "cancelled")
+            .all(|child| child["status"] == "cancelled")
     );
 }
 
@@ -2408,7 +2411,7 @@ fn model_native_background_returns_before_the_child_and_preserves_pipeline_files
             std::time::Instant::now() < deadline,
             "background artifact was lost: {:?}; jobs: {}",
             fs::read_to_string(workspace.path().join("artifact")),
-            stdout_of(&job_request(&workspace, json!({"action": "list"})))
+            stdout_of(&child_request(&workspace, json!({"action": "list"})))
         );
         thread::sleep(Duration::from_millis(25));
     }
@@ -2604,7 +2607,7 @@ fn an_explicit_bash_deadline_detaches_the_waiter_and_keeps_the_child_inspectable
         .unwrap();
     assert!(output.status.success(), "{}", stderr_of(&output));
     assert_eq!(stdout_of(&output), "DEADLINE_HANDLED");
-    let list = job_request(&workspace, json!({"action": "list"}));
+    let list = child_request(&workspace, json!({"action": "list"}));
     let list: Value = serde_json::from_slice(&list.stdout).unwrap();
     let list = child_sessions(list);
     let child = &list[0];
@@ -2621,7 +2624,7 @@ fn an_explicit_bash_deadline_detaches_the_waiter_and_keeps_the_child_inspectable
 
 #[test]
 #[cfg(unix)]
-fn native_jobs_stop_for_tty_input_resume_and_preserve_real_exit_status() {
+fn native_children_stop_for_tty_input_resume_and_preserve_real_exit_status() {
     use terminal_fixture::ScriptTerminal;
 
     for shell in ["bash", "zsh"] {
@@ -2804,7 +2807,7 @@ fn resized_shell_activity_preserves_prior_output_with_stdout_redirected() {
 
 #[test]
 #[cfg(unix)]
-fn foregrounded_job_redraw_preserves_human_output_after_suspension() {
+fn foregrounded_child_redraw_preserves_human_output_after_suspension() {
     use terminal_fixture::ScriptTerminal;
 
     let release = tempfile::tempdir().unwrap();
@@ -3510,7 +3513,7 @@ fn a_spawned_session_can_be_cancelled_by_name_and_resumed() {
 }
 
 #[track_caller]
-fn job_request(workspace: &Workspace, params: Value) -> std::process::Output {
+fn child_request(workspace: &Workspace, params: Value) -> std::process::Output {
     use std::os::unix::process::ExitStatusExt;
     let paths = ansi::host::runtime_services::RuntimePaths::for_database(
         workspace.home.path().join(".ansi/ansi.sqlite"),

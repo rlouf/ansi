@@ -20,25 +20,25 @@ pub(super) const LEASE_VARIABLE: &str = "ANSI_EXECUTOR_LEASE";
 /// How often a parent retries releasing its wait until the child is ready.
 const WAIT_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 
-/// One request to the runtime's job service.
+/// One request to the runtime's child service.
 pub(super) enum SessionAction<'a> {
-    /// Queues a new job.
+    /// Queues a new child.
     Admit(Admission<'a>),
-    /// Lists every job and every failed setup.
-    /// Shows one job by id or unique prefix.
+    /// Lists every child and every failed setup.
+    /// Shows one child by id or unique prefix.
     Show { id: &'a str },
-    /// Cancels a job and its descendants.
+    /// Cancels a child and its descendants.
     Cancel { id: &'a str, cascade: bool },
-    /// Queues a follow-up in a job's worktree.
+    /// Queues a follow-up in a child's worktree.
     Send { id: &'a str, text: &'a str },
-    /// Answers a job's pending question; a terminal answer names the claim
+    /// Answers a child's pending question; a terminal answer names the claim
     /// it fulfils, an administrative one does not.
     Answer {
         id: &'a str,
         text: &'a str,
         claim: Option<QuestionClaim<'a>>,
     },
-    /// Lists a job's questions.
+    /// Lists a child's questions.
     Questions { id: &'a str },
     /// Claims a question for this process's terminal.
     ClaimInput {
@@ -46,15 +46,15 @@ pub(super) enum SessionAction<'a> {
         claim: QuestionClaim<'a>,
         pid: u32,
     },
-    /// Marks the parent as waiting on a child job.
+    /// Marks the parent as waiting on a child child.
     WaitOn { id: &'a str },
-    /// Releases the parent's wait on a child job.
+    /// Releases the parent's wait on a child child.
     WaitOff { id: &'a str },
     /// Registers where a shell wants its history import notice written.
     HistoryNotice { id: &'a str, path: &'a Path },
 }
 
-/// What a new job needs to start.
+/// What a new child needs to start.
 pub(super) struct Admission<'a> {
     pub(super) parent: &'a str,
     pub(super) objective: &'a str,
@@ -144,7 +144,7 @@ impl SessionAction<'_> {
     }
 }
 
-/// A connection to the job service of the runtime serving one database.
+/// A connection to the child service of the runtime serving one database.
 pub(super) struct SessionControlClient {
     client: IpcClient,
     socket: PathBuf,
@@ -159,7 +159,7 @@ impl SessionControlClient {
     ///
     /// Returns [`CliError`] when the runtime cannot be started or reached.
     pub(super) fn ensure(workspace: &Path, database: &Path) -> Result<Self, CliError> {
-        let socket = super::serve::ensure_job_runtime(workspace, database)?;
+        let socket = super::serve::ensure_runtime(workspace, database)?;
         Self::connect(&socket)
     }
 
@@ -242,7 +242,7 @@ impl SessionControlClient {
     }
 }
 
-/// What the runtime says about one job, as far as following it needs.
+/// What the runtime says about one child, as far as following it needs.
 pub(super) struct SessionReply {
     pub(super) id: String,
     pub(super) workspace: PathBuf,
@@ -254,7 +254,7 @@ impl SessionReply {
     ///
     /// # Errors
     ///
-    /// Returns [`CliError`] when the reply lacks the job's id, workspace,
+    /// Returns [`CliError`] when the reply lacks the child's id, workspace,
     /// queue item, or run.
     pub(super) fn parse(reply: &Value) -> Result<Self, CliError> {
         let field = |name: &str, value: &Value| {

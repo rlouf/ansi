@@ -12,16 +12,16 @@ use serde_json::Value;
 /// Bounds delegation depth and concurrency for the root agent and its descendants.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct JobLimits {
+pub struct TreeLimits {
     /// Prevents recursively delegated objectives from growing an unbounded tree.
     pub max_depth: usize,
-    /// Bounds queued and waiting jobs as well as executing jobs.
+    /// Bounds queued and waiting children as well as executing children.
     pub max_outstanding: usize,
     /// Reserves independent capacity for unrelated conversations.
     pub max_executing: usize,
 }
 
-impl Default for JobLimits {
+impl Default for TreeLimits {
     fn default() -> Self {
         Self {
             max_depth: 4,
@@ -31,7 +31,7 @@ impl Default for JobLimits {
     }
 }
 
-impl JobLimits {
+impl TreeLimits {
     pub(crate) fn from_agent(agent: &AgentSpec) -> Result<Self, String> {
         let defaults = Self::default();
         let Some(jobs) = agent.jobs else {
@@ -69,22 +69,22 @@ pub struct Delegation {
     /// Bounds recursive delegation before work becomes eligible.
     pub depth: usize,
     /// Records the root allowance before this child can execute.
-    pub limits: JobLimits,
-    /// Records the requested objective without relying on a shell's job label.
+    pub limits: TreeLimits,
+    /// Records the requested objective without relying on a shell's child label.
     pub objective: String,
     /// Pins code and instructions independently of later project reloads.
     pub revision_id: String,
     /// Retains the selected agent for attachment and follow-up.
     pub agent: String,
     /// Preserves the exact execution baseline and its isolated destination.
-    pub workspace: crate::host::project_revision::JobWorkspace,
+    pub workspace: crate::host::project_revision::ChildWorkspace,
     /// Wakes the originating shell's conditional history import.
     pub history_notice: Option<PathBuf>,
     /// Prevents a pipeline filter from silently switching to interactive input.
     pub strict_filter: bool,
 }
 
-pub(crate) fn job_questions(
+pub(crate) fn child_questions(
     dispatch: &Dispatch,
     session: &str,
 ) -> Result<Vec<Value>, DispatchError> {
@@ -118,20 +118,20 @@ pub(crate) fn job_questions(
 pub(crate) fn delegations(
     dispatch: &dyn crate::host::JournalRead,
 ) -> Result<Vec<Delegation>, DispatchError> {
-    let mut jobs = BTreeMap::new();
+    let mut children = BTreeMap::new();
     for event in dispatch.list_events(&EventFilter {
         event_type: Some("session.message.requested".to_owned()),
         ..EventFilter::default()
     })? {
-        let Some(job) = delegation_of(&event)? else {
+        let Some(child) = delegation_of(&event)? else {
             continue;
         };
-        jobs.entry(job.session_id.clone()).or_insert(job);
+        children.entry(child.session_id.clone()).or_insert(child);
     }
-    Ok(jobs.into_values().collect())
+    Ok(children.into_values().collect())
 }
 
-/// Reads the job a session request admitted, when the request was a job's.
+/// Reads the child a session request admitted, when the request was a child's.
 pub(crate) fn delegation_of(
     event: &ansi_journal::Event,
 ) -> Result<Option<Delegation>, DispatchError> {
@@ -144,7 +144,7 @@ pub(crate) fn delegation_of(
     if ![Some("job"), Some("delegated")].contains(&context.get("mode").and_then(Value::as_str)) {
         return Ok(None);
     }
-    let mut job: Delegation = serde_json::from_value(
+    let mut child: Delegation = serde_json::from_value(
         context
             .get("delegation")
             .or_else(|| context.get("job"))
@@ -155,21 +155,21 @@ pub(crate) fn delegation_of(
         cursor: event.cursor,
         field: "job.context",
     })?;
-    job.session_id = event
+    child.session_id = event
         .session_id
         .clone()
         .ok_or(DispatchError::CorruptJournal {
             cursor: event.cursor,
             field: "delegation.session_id",
         })?;
-    Ok(Some(job))
+    Ok(Some(child))
 }
 
 pub(crate) fn delegated_session_status(
     dispatch: &Dispatch,
-    job: &Delegation,
+    child: &Delegation,
 ) -> Result<Value, DispatchError> {
-    session_status(dispatch, &job.session_id, Some(job))
+    session_status(dispatch, &child.session_id, Some(child))
 }
 
 pub(crate) fn session_status(
@@ -229,7 +229,7 @@ pub(crate) fn session_status(
     result["queue_item_id"] = Value::String(turn.id().as_str().to_owned());
     result["run_id"] = run.clone().map(Value::String).unwrap_or(Value::Null);
     result["answer"] = Value::Null;
-    result["questions"] = Value::Array(job_questions(dispatch, session)?);
+    result["questions"] = Value::Array(child_questions(dispatch, session)?);
     if let Some(run) = run {
         let events = projection.run_events(&run)?;
         if events
@@ -269,7 +269,7 @@ pub(crate) fn session_status(
 
 pub(crate) fn incomplete_delegations(
     dispatch: &dyn crate::host::JournalRead,
-    jobs: &[crate::host::runtime_services::Delegation],
+    children: &[crate::host::runtime_services::Delegation],
 ) -> Result<Vec<Value>, DispatchError> {
     let mut setups = BTreeMap::new();
     for event in dispatch.list_events(&EventFilter {
@@ -287,7 +287,7 @@ pub(crate) fn incomplete_delegations(
         else {
             continue;
         };
-        if jobs.iter().any(|job| job.session_id == id) {
+        if children.iter().any(|child| child.session_id == id) {
             continue;
         }
         let mut setup = Value::Object(event.payload);

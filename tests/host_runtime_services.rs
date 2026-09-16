@@ -39,8 +39,8 @@ mod support;
 use support::object;
 
 #[test]
-fn job_snapshot_preserves_dirty_inputs_and_the_parent_index() {
-    use ansi::host::project_revision::JobWorkspace;
+fn child_snapshot_preserves_dirty_inputs_and_the_parent_index() {
+    use ansi::host::project_revision::ChildWorkspace;
     use std::process::Command;
 
     let directory = tempdir().unwrap();
@@ -78,7 +78,7 @@ fn job_snapshot_preserves_dirty_inputs_and_the_parent_index() {
     fs::write(repository.join("ignored"), "excluded\n").unwrap();
     let index = fs::read(repository.join(".git/index")).unwrap();
     let status = git(&["status", "--porcelain=v1"]);
-    let workspace = JobWorkspace::snapshot(
+    let workspace = ChildWorkspace::snapshot(
         &repository.join("nested"),
         &directory.path().join("child"),
         "ansi/job-fixture",
@@ -115,15 +115,15 @@ fn job_snapshot_preserves_dirty_inputs_and_the_parent_index() {
 }
 
 #[test]
-fn job_snapshot_refuses_non_repositories_and_unborn_or_merging_trees() {
-    use ansi::host::project_revision::JobWorkspace;
+fn child_snapshot_refuses_non_repositories_and_unborn_or_merging_trees() {
+    use ansi::host::project_revision::ChildWorkspace;
     use std::process::Command;
 
     let directory = tempdir().unwrap();
     let repository = directory.path().join("repository");
     fs::create_dir(&repository).unwrap();
     let destination = directory.path().join("child");
-    assert!(JobWorkspace::snapshot(&repository, &destination, "ansi/job-fixture").is_err());
+    assert!(ChildWorkspace::snapshot(&repository, &destination, "ansi/job-fixture").is_err());
     assert!(!destination.exists());
     assert!(
         Command::new("git")
@@ -133,7 +133,7 @@ fn job_snapshot_refuses_non_repositories_and_unborn_or_merging_trees() {
             .unwrap()
             .success()
     );
-    assert!(JobWorkspace::snapshot(&repository, &destination, "ansi/job-fixture").is_err());
+    assert!(ChildWorkspace::snapshot(&repository, &destination, "ansi/job-fixture").is_err());
     assert!(!destination.exists());
     assert!(
         Command::new("git")
@@ -156,7 +156,8 @@ fn job_snapshot_refuses_non_repositories_and_unborn_or_merging_trees() {
             .success()
     );
     fs::write(repository.join(".git/MERGE_HEAD"), "unresolved\n").unwrap();
-    let error = JobWorkspace::snapshot(&repository, &destination, "ansi/job-fixture").unwrap_err();
+    let error =
+        ChildWorkspace::snapshot(&repository, &destination, "ansi/job-fixture").unwrap_err();
     assert!(error.to_string().contains("MERGE_HEAD"), "{error}");
     assert!(!destination.exists());
 }

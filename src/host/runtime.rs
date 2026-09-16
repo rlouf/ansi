@@ -51,7 +51,7 @@ mod tests;
 #[cfg(test)]
 use session_control::open_executor;
 use session_control::{
-    append_job_fact, cancel_turn_tree, record_job_results, recover_interrupted_jobs,
+    append_child_fact, cancel_turn_tree, record_child_results, recover_interrupted_children,
     session_control,
 };
 
@@ -215,7 +215,7 @@ impl Runtime {
         )
     }
 
-    /// Opens an actor for human turns and delegated jobs.
+    /// Opens an actor for human turns and delegated children.
     ///
     /// Scheduled and event-triggered work remains reserved for the server.
     ///
@@ -253,7 +253,7 @@ impl Runtime {
         archive.record(&revision)?;
         let mut dispatch = Dispatch::open(database_path)
             .map_err(|error| RuntimeError::new(format!("cannot open native dispatch: {error}")))?;
-        recover_interrupted_jobs(&mut dispatch)?;
+        recover_interrupted_children(&mut dispatch)?;
         let plugins = ServiceConfig::for_this_process()
             .map_err(|error| RuntimeError::new(format!("plugin service: {error}")))?;
         let plugins = Arc::new(LazyPluginService::new(plugins));

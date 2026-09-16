@@ -129,14 +129,14 @@ pub(super) fn run_serve(_args: ServeArgs, shared: SharedArgs) -> Result<u8, CliE
     block_on(serve(workspace, paths, RuntimeOwnerMode::Foreground))
 }
 
-pub(super) fn run_job_host(workspace: &Path, database: &Path) -> Result<u8, CliError> {
+pub(super) fn run_child_host(workspace: &Path, database: &Path) -> Result<u8, CliError> {
     nix::unistd::setsid().map_err(io::Error::from)?;
     let workspace = fs::canonicalize(workspace)?;
     let paths = RuntimePaths::for_database(database)?;
     block_on(serve(workspace, paths, RuntimeOwnerMode::Detached))
 }
 
-pub(super) fn ensure_job_runtime(workspace: &Path, database: &Path) -> Result<PathBuf, CliError> {
+pub(super) fn ensure_runtime(workspace: &Path, database: &Path) -> Result<PathBuf, CliError> {
     let paths = RuntimePaths::for_database(database)?;
     fs::create_dir_all(paths.state_dir())?;
     let mut child = None;
@@ -275,7 +275,7 @@ pub(super) fn run_restart(shared: SharedArgs) -> Result<u8, CliError> {
         .project_root
         .ok_or_else(|| session_backend_error("runtime metadata has no workspace".to_owned()))?;
     block_on(stop(&paths))?;
-    ensure_job_runtime(&workspace, paths.dispatch())?;
+    ensure_runtime(&workspace, paths.dispatch())?;
     println!(
         "Runtime restarted with {}.",
         std::env::current_exe()?.display()

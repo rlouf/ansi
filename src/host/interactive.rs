@@ -111,7 +111,7 @@ pub enum InvocationContext {
         cwd: PathBuf,
         /// Makes admission facts atomic with the executable session message.
         #[serde(rename = "delegation", alias = "job")]
-        job: Box<super::runtime_services::Delegation>,
+        child: Box<super::runtime_services::Delegation>,
     },
 }
 
@@ -164,7 +164,7 @@ impl InvocationContext {
     pub(crate) fn strict_filter(&self) -> bool {
         match self {
             Self::Shell { strict_filter, .. } => *strict_filter,
-            Self::Delegated { job, .. } => job.strict_filter,
+            Self::Delegated { child, .. } => child.strict_filter,
             Self::Standalone { .. } => false,
         }
     }
@@ -216,7 +216,7 @@ pub struct InteractiveConfig {
     pub step_budget: StepBudget,
 }
 
-/// A job to follow: its queue item and run, and the objective shown as the
+/// A child to follow: its queue item and run, and the objective shown as the
 /// turn's input.
 #[derive(Clone, Debug)]
 pub(crate) struct FollowedTurn {
@@ -439,21 +439,21 @@ impl InteractiveHost {
                 (backend, socket, Some(server), Some((revision, agent)))
             }
         };
-        let retained_job = match session.as_deref() {
+        let retained_child = match session.as_deref() {
             Some(id) => {
                 let id = id.to_owned();
                 backend
                     .query(|journal| super::runtime_services::delegations(journal))?
                     .into_iter()
-                    .find(|job| job.session_id == id)
+                    .find(|child| child.session_id == id)
             }
             None => None,
         };
-        let workspace = match &retained_job {
-            Some(job) => fs::canonicalize(&job.workspace.directory).map_err(|error| {
+        let workspace = match &retained_child {
+            Some(child) => fs::canonicalize(&child.workspace.directory).map_err(|error| {
                 session_error(format!(
                     "cannot resolve workspace {}: {error}",
-                    job.workspace.directory.display()
+                    child.workspace.directory.display()
                 ))
             })?,
             None => workspace,
@@ -462,19 +462,19 @@ impl InteractiveHost {
             Some(name) => Some(validate_session_name(&name)?),
             None => None,
         };
-        if retained_job.is_some() && model.is_some() {
+        if retained_child.is_some() && model.is_some() {
             return Err(session_error(
                 "cannot override a retained job's pinned model",
             ));
         }
-        let (revision, agent, skills) = if let Some(job) = &retained_job {
+        let (revision, agent, skills) = if let Some(child) = &retained_child {
             let (revision, skills, diagnostics) = backend
-                .fetch_revision(&job.revision_id, true)
+                .fetch_revision(&child.revision_id, true)
                 .map_err(|error| {
                     session_error(format!("the job's pinned revision is unavailable: {error}"))
                 })?;
             let agent = revision
-                .agent(&job.agent)
+                .agent(&child.agent)
                 .cloned()
                 .ok_or_else(|| session_error("the job's agent is absent"))?;
             (
@@ -495,10 +495,10 @@ impl InteractiveHost {
             (revision, agent, skills)
         };
         let mut host = Self {
-            invocation: match retained_job {
-                Some(job) => InvocationContext::Delegated {
-                    cwd: job.workspace.cwd.clone(),
-                    job: Box::new(job),
+            invocation: match retained_child {
+                Some(child) => InvocationContext::Delegated {
+                    cwd: child.workspace.cwd.clone(),
+                    child: Box::new(child),
                 },
                 None => InvocationContext::Standalone {
                     cwd: super::runtime::agent_base_directory(&agent, &workspace),
@@ -740,19 +740,19 @@ impl InteractiveHost {
 
     pub(crate) fn follow_turn(
         &mut self,
-        job: &FollowedTurn,
+        child: &FollowedTurn,
         poll: &mut dyn FnMut() -> Result<(), InterpreterError>,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
         self.backend.subscribe(&self.session)?;
         let submitted = super::SubmittedTurn {
-            queue_item_id: job.queue_item_id.parse::<QueueItemId>()?,
-            run_id: job.run_id.clone(),
+            queue_item_id: child.queue_item_id.parse::<QueueItemId>()?,
+            run_id: child.run_id.clone(),
         };
         let turn = self.next_turn().saturating_sub(1).max(1);
         emit(InterpreterEvent::TurnStarted {
             turn,
-            input: job.objective.clone(),
+            input: child.objective.clone(),
         });
         self.follow_submitted(
             submitted,

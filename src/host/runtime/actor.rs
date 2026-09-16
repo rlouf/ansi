@@ -84,12 +84,12 @@ pub(super) struct ActorState {
     pub(super) lanes: Lanes,
     pub(super) plugins: Arc<LazyPluginService>,
     pub(super) executors: BTreeMap<String, ExecutorLease>,
-    /// Job facts folded from the journal once, then advanced by cursor.
+    /// Child facts folded from the journal once, then advanced by cursor.
     pub(super) index: std::cell::RefCell<JournalIndex>,
     pub(super) stopping: Option<mpsc::Sender<Result<(), RuntimeError>>>,
 }
 
-/// The job facts the actor consults on every tick and request.
+/// The child facts the actor consults on every tick and request.
 ///
 /// Rebuilding them from the whole journal on each use made a runtime with a
 /// large journal spend its time deserializing events; this folds only the
@@ -97,7 +97,7 @@ pub(super) struct ActorState {
 #[derive(Default)]
 pub(super) struct JournalIndex {
     pub(super) cursor: u64,
-    pub(super) jobs: BTreeMap<String, crate::host::runtime_services::Delegation>,
+    pub(super) children: BTreeMap<String, crate::host::runtime_services::Delegation>,
     pub(super) results: BTreeMap<String, Value>,
     pub(super) joined: BTreeSet<String>,
 }
@@ -114,8 +114,10 @@ impl JournalIndex {
             }
             match event.event_type.as_str() {
                 "session.message.requested" => {
-                    if let Some(job) = crate::host::runtime_services::delegation_of(&event)? {
-                        self.jobs.entry(job.session_id.clone()).or_insert(job);
+                    if let Some(child) = crate::host::runtime_services::delegation_of(&event)? {
+                        self.children
+                            .entry(child.session_id.clone())
+                            .or_insert(child);
                     }
                 }
                 "ansi.job.result" => {
@@ -139,14 +141,14 @@ impl JournalIndex {
 }
 
 impl ActorState {
-    /// Returns every admitted job, folding new journal events first.
-    pub(super) fn jobs(
+    /// Returns every admitted child, folding new journal events first.
+    pub(super) fn children(
         &self,
         dispatch: &Dispatch,
     ) -> Result<Vec<crate::host::runtime_services::Delegation>, RuntimeError> {
         let mut index = self.index.borrow_mut();
         index.refresh(dispatch)?;
-        Ok(index.jobs.values().cloned().collect())
+        Ok(index.children.values().cloned().collect())
     }
 }
 
@@ -707,7 +709,7 @@ pub(super) fn refresh_actor_state(
 ) -> Result<bool, RuntimeError> {
     let renewed_agents = renew_due_agents(dispatch, state)?;
     let renewed_egress = renew_due_egress(dispatch, state)?;
-    let joined = record_job_results(dispatch, state)?;
+    let joined = record_child_results(dispatch, state)?;
     if state.stopping.is_some() {
         return Ok(joined || renewed_agents || renewed_egress);
     }
@@ -1066,7 +1068,7 @@ pub(super) fn renew_due_agents(
             let _cancelled = active
                 .cancellation
                 .cancel(ansi_agent::AbortReason::Cancelled);
-            append_job_fact(
+            append_child_fact(
                 dispatch,
                 "interrupted",
                 &active.session,

@@ -1,9 +1,9 @@
 //! Reexports focused host services while preserving the existing public API.
 
 mod delegation;
-pub use delegation::{Delegation, JobLimits};
+pub use delegation::{Delegation, TreeLimits};
 pub(crate) use delegation::{
-    delegated_session_status, delegation_of, delegations, incomplete_delegations, job_questions,
+    child_questions, delegated_session_status, delegation_of, delegations, incomplete_delegations,
     session_status,
 };
 

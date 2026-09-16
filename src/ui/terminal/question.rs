@@ -1,4 +1,4 @@
-//! A question asked on the controlling terminal while a job runs.
+//! A question asked on the controlling terminal while a child runs.
 
 use std::io::{self, BufRead as _, Write as _};
 use std::sync::mpsc;

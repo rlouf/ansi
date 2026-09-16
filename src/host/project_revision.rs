@@ -118,9 +118,9 @@ macro_rules! projecterror_from {
 
 projecterror_from!(std::io::Error, std::path::StripPrefixError);
 
-/// Retains a delegated job's input baseline independently of the parent's index.
+/// Retains a delegated child's input baseline independently of the parent's index.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct JobWorkspace {
+pub struct ChildWorkspace {
     /// Identifies the original repository for inspection and explicit merging.
     pub repository: PathBuf,
     /// Preserves the parent's committed baseline before snapshotting.
@@ -135,7 +135,7 @@ pub struct JobWorkspace {
     pub cwd: PathBuf,
 }
 
-impl JobWorkspace {
+impl ChildWorkspace {
     pub(crate) fn changes(&self) -> Result<serde_json::Value, ProjectError> {
         let stat = snapshot_git(
             &self.directory,
@@ -172,10 +172,10 @@ impl JobWorkspace {
     ///
     /// ```no_run
     /// let directory = tempfile::tempdir()?;
-    /// let job = ansi::host::project_revision::JobWorkspace::snapshot(
+    /// let child = ansi::host::project_revision::ChildWorkspace::snapshot(
     ///     std::path::Path::new("."), &directory.path().join("job"), "ansi/example",
     /// )?;
-    /// assert!(job.cwd.starts_with(&job.directory));
+    /// assert!(child.cwd.starts_with(&child.directory));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     ///

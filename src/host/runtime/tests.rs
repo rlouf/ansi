@@ -132,7 +132,7 @@ fn a_question_has_one_live_input_owner_and_one_durable_answer() {
     let runtime =
         Runtime::start_without_agents_for_test(temporary.path().join("ansi.sqlite"), revision)
             .unwrap();
-    runtime.mutate(|dispatch| append_job_fact(dispatch, "question", "session", "session",
+    runtime.mutate(|dispatch| append_child_fact(dispatch, "question", "session", "session",
         serde_json::json!({"question_id": "question", "run": "run", "text": "Proceed?", "answer": null, "owner": null}), None)).unwrap().unwrap();
     let call = |params: Value| runtime.session_control(params.as_object().unwrap().clone());
     let claim = serde_json::json!({"action": "claim_input", "id": "session", "question_id": "question", "pid": std::process::id(), "owner": "first"});
@@ -213,7 +213,7 @@ fn admission_observes_durable_cancellation_before_the_worker_receives_its_signal
     runtime.shutdown().unwrap();
 }
 
-fn job_runtime() -> (TempDir, Runtime, Value) {
+fn child_runtime() -> (TempDir, Runtime, Value) {
     let temporary = TempDir::new().expect("temporary directory");
     let repository = temporary.path().join("repository");
     fs::create_dir(&repository).expect("repository");
@@ -268,8 +268,8 @@ fn job_runtime() -> (TempDir, Runtime, Value) {
 }
 
 #[test]
-fn job_admission_is_idempotent_and_retains_isolated_inputs_before_queueing() {
-    let (_temporary, runtime, request) = job_runtime();
+fn child_admission_is_idempotent_and_retains_isolated_inputs_before_queueing() {
+    let (_temporary, runtime, request) = child_runtime();
     let first = runtime
         .session_control(request.as_object().unwrap().clone())
         .expect("admit");
@@ -317,7 +317,7 @@ fn job_admission_is_idempotent_and_retains_isolated_inputs_before_queueing() {
 
 #[test]
 fn session_cancellation_preserves_children_and_accepts_followups_after_restart() {
-    let (temporary, runtime, request) = job_runtime();
+    let (temporary, runtime, request) = child_runtime();
     let parent = runtime
         .session_control(request.as_object().unwrap().clone())
         .unwrap();
@@ -367,8 +367,8 @@ fn session_cancellation_preserves_children_and_accepts_followups_after_restart()
     assert_eq!(sent["status"], "queued");
     runtime.shutdown().unwrap();
     let mut dispatch = Dispatch::open(temporary.path().join("ansi.sqlite")).unwrap();
-    recover_interrupted_jobs(&mut dispatch).unwrap();
-    recover_interrupted_jobs(&mut dispatch).unwrap();
+    recover_interrupted_children(&mut dispatch).unwrap();
+    recover_interrupted_children(&mut dispatch).unwrap();
     let turns = crate::host::Projection::new(&dispatch).turns(&id).unwrap();
     assert_eq!(turns.len(), 2);
     assert_eq!(turns[0].status(), ansi_dispatch::QueueItemStatus::Cancelled);
@@ -384,7 +384,7 @@ fn session_cancellation_preserves_children_and_accepts_followups_after_restart()
 
 #[test]
 fn session_tree_cancellation_is_explicit_and_followups_remain_possible() {
-    let (_temporary, runtime, request) = job_runtime();
+    let (_temporary, runtime, request) = child_runtime();
     let parent = runtime
         .session_control(request.as_object().unwrap().clone())
         .unwrap();
@@ -433,17 +433,17 @@ fn session_tree_cancellation_is_explicit_and_followups_remain_possible() {
 }
 
 #[test]
-fn public_job_selectors_prefer_exact_ids_and_include_incomplete_setups() {
-    let (_temporary, runtime, request) = job_runtime();
-    let job = runtime
+fn public_child_selectors_prefer_exact_ids_and_include_incomplete_setups() {
+    let (_temporary, runtime, request) = child_runtime();
+    let child = runtime
         .session_control(request.as_object().unwrap().clone())
         .unwrap();
-    let id = job["id"].as_str().unwrap().to_owned();
+    let id = child["id"].as_str().unwrap().to_owned();
     let setup = format!("{id}-unfinished");
     let setup_id = setup.clone();
     runtime
         .mutate(move |dispatch| {
-            append_job_fact(
+            append_child_fact(
                 dispatch,
                 "preparing",
                 &setup_id,
@@ -505,12 +505,12 @@ fn public_job_selectors_prefer_exact_ids_and_include_incomplete_setups() {
 }
 
 #[test]
-fn public_job_prefixes_persist_canonical_ids_and_leave_question_ids_exact() {
-    let (_temporary, runtime, request) = job_runtime();
-    let job = runtime
+fn public_child_prefixes_persist_canonical_ids_and_leave_question_ids_exact() {
+    let (_temporary, runtime, request) = child_runtime();
+    let child = runtime
         .session_control(request.as_object().unwrap().clone())
         .unwrap();
-    let id = job["id"].as_str().unwrap().to_owned();
+    let id = child["id"].as_str().unwrap().to_owned();
     let prefix = &id[..12];
     let shown = runtime
         .session_control(
@@ -524,7 +524,7 @@ fn public_job_prefixes_persist_canonical_ids_and_leave_question_ids_exact() {
     let session = id.clone();
     runtime
         .mutate(move |dispatch| {
-            append_job_fact(
+            append_child_fact(
                 dispatch,
                 "question",
                 &session,
@@ -599,15 +599,15 @@ fn public_job_prefixes_persist_canonical_ids_and_leave_question_ids_exact() {
 }
 
 #[test]
-fn public_job_prefixes_preserve_direct_child_authorization() {
-    let (temporary, runtime, request) = job_runtime();
-    let job = runtime
+fn public_child_prefixes_preserve_direct_child_authorization() {
+    let (temporary, runtime, request) = child_runtime();
+    let child = runtime
         .session_control(request.as_object().unwrap().clone())
         .unwrap();
     runtime.shutdown().unwrap();
-    let id = job["id"].as_str().unwrap();
+    let id = child["id"].as_str().unwrap();
     let mut dispatch = Dispatch::open(temporary.path().join("ansi.sqlite")).unwrap();
-    append_job_fact(
+    append_child_fact(
         &mut dispatch,
         "question",
         id,
@@ -692,8 +692,8 @@ fn public_job_prefixes_preserve_direct_child_authorization() {
 
 #[test]
 fn admission_refuses_depth_and_outstanding_limits_before_creating_worktrees() {
-    let (_temporary, runtime, request) = job_runtime();
-    runtime.mutate(|dispatch| append_job_fact(dispatch, "limits", "parent", "parent",
+    let (_temporary, runtime, request) = child_runtime();
+    runtime.mutate(|dispatch| append_child_fact(dispatch, "limits", "parent", "parent",
         serde_json::json!({"limits": {"max_depth": 1, "max_outstanding": 1, "max_executing": 1}}),
         Some("job-limits:parent".to_owned()))).unwrap().unwrap();
     let first = runtime
@@ -740,7 +740,7 @@ fn admission_refuses_depth_and_outstanding_limits_before_creating_worktrees() {
 
 #[test]
 fn interrupted_setup_remains_inspectable_and_the_same_key_cannot_replay_it() {
-    let (temporary, runtime, request) = job_runtime();
+    let (temporary, runtime, request) = child_runtime();
     let merge = temporary.path().join("repository/.git/MERGE_HEAD");
     fs::write(&merge, "unfinished").unwrap();
     assert!(
@@ -781,8 +781,8 @@ fn interrupted_setup_remains_inspectable_and_the_same_key_cannot_replay_it() {
 }
 
 #[test]
-fn recovery_finishes_a_durable_subtree_cancellation_without_cancelling_other_jobs() {
-    let (temporary, runtime, request) = job_runtime();
+fn recovery_finishes_a_durable_subtree_cancellation_without_cancelling_other_children() {
+    let (temporary, runtime, request) = child_runtime();
     let first = runtime
         .session_control(request.as_object().unwrap().clone())
         .unwrap();
@@ -808,7 +808,7 @@ fn recovery_finishes_a_durable_subtree_cancellation_without_cancelling_other_job
         .unwrap();
     runtime.shutdown().unwrap();
     let mut dispatch = Dispatch::open(temporary.path().join("ansi.sqlite")).unwrap();
-    append_job_fact(
+    append_child_fact(
         &mut dispatch,
         "cancelled",
         &id,
@@ -817,8 +817,8 @@ fn recovery_finishes_a_durable_subtree_cancellation_without_cancelling_other_job
         Some(format!("job-cancel:{id}")),
     )
     .unwrap();
-    recover_interrupted_jobs(&mut dispatch).unwrap();
-    recover_interrupted_jobs(&mut dispatch).unwrap();
+    recover_interrupted_children(&mut dispatch).unwrap();
+    recover_interrupted_children(&mut dispatch).unwrap();
     for session in [&first["id"], &child["id"]] {
         let turns = super::super::Projection::new(&dispatch)
             .turns(session.as_str().unwrap())
@@ -832,8 +832,8 @@ fn recovery_finishes_a_durable_subtree_cancellation_without_cancelling_other_job
 }
 
 #[test]
-fn recovery_interrupts_claimed_jobs_and_cancels_their_orphaned_children() {
-    let (temporary, runtime, request) = job_runtime();
+fn recovery_interrupts_claimed_children_and_cancels_their_orphaned_children() {
+    let (temporary, runtime, request) = child_runtime();
     let first = runtime
         .session_control(request.as_object().unwrap().clone())
         .unwrap();
@@ -879,8 +879,8 @@ fn recovery_interrupts_claimed_jobs_and_cancels_their_orphaned_children() {
         claimed.session_id().map(|session| session.as_str()),
         Some(id.as_str())
     );
-    recover_interrupted_jobs(&mut dispatch).unwrap();
-    recover_interrupted_jobs(&mut dispatch).unwrap();
+    recover_interrupted_children(&mut dispatch).unwrap();
+    recover_interrupted_children(&mut dispatch).unwrap();
     let projection = super::super::Projection::new(&dispatch);
     assert_eq!(
         projection.turns(&id).unwrap()[0].status(),
@@ -1163,7 +1163,7 @@ fn agent_steps_receive_journal_identity_and_live_progress() {
 
 #[test]
 fn subagent_slots_reserve_capacity_for_human_turns() {
-    let (temporary, runtime, mut request) = job_runtime();
+    let (temporary, runtime, mut request) = child_runtime();
     for index in 0..9 {
         request["key"] = serde_json::json!(format!("slots-{index}"));
         runtime

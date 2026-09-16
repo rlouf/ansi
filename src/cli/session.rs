@@ -437,7 +437,7 @@ fn runtime_socket(
             if let Some(socket) = served_socket(database)? {
                 return Ok(Some(socket));
             }
-            Ok(Some(super::serve::ensure_job_runtime(workspace, database)?))
+            Ok(Some(super::serve::ensure_runtime(workspace, database)?))
         }
     }
 }

@@ -16,7 +16,7 @@ pub(crate) use input::{MAX_STDIN_BYTES, read_prompt_input};
 pub(crate) use oneshot::TurnHeader;
 pub(crate) use picker::{SessionRow, session_line};
 pub(crate) use question::TerminalQuestion;
-pub(crate) use shell::{AnswerPlacement, JobOutput, PipeOutput, ShellOutput};
+pub(crate) use shell::{AnswerPlacement, ChildOutput, PipeOutput, ShellOutput};
 
 use std::io::{self, IsTerminal};
 use std::os::fd::AsFd;
@@ -29,7 +29,7 @@ pub(crate) fn stderr_is_terminal() -> bool {
     io::stderr().is_terminal()
 }
 
-/// Reports whether another job owns the foreground of the controlling terminal.
+/// Reports whether another child owns the foreground of the controlling terminal.
 ///
 /// A backgrounded process must not write to the terminal or claim its input.
 pub(crate) fn background_process() -> bool {

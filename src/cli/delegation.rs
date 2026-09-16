@@ -1,6 +1,6 @@
-//! The client side of durable jobs: delegating a prompt to the runtime,
-//! following a job, answering its questions, and the administrative
-//! commands that list, show, cancel, and message jobs.
+//! The client side of durable children: delegating a prompt to the runtime,
+//! following a child, answering its questions, and the administrative
+//! commands that list, show, cancel, and message children.
 
 use std::env;
 use std::path::Path;
@@ -29,7 +29,7 @@ use crate::interpreter::{InterpreterError, SessionHost, StepBudget, TurnOutcome}
 use crate::transcript::SessionError;
 use crate::ui::terminal::{TerminalQuestion, background_process, runs_as_filter};
 
-/// Reports whether a prompt should run as a durable job rather than a
+/// Reports whether a prompt should run as a durable child rather than a
 /// foreground turn: the process is backgrounded, runs under an executor
 /// lease, or sits inside a session it did not bind itself.
 pub(super) fn delegates(args: &CliSessionArgs) -> bool {
@@ -91,7 +91,7 @@ pub(super) fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result
         None => bind_anonymous_shell(&client, &workspace)?,
     };
     let (host, _header) = open_host(launch)?;
-    let job = client.call(SessionAction::Admit(Admission {
+    let child = client.call(SessionAction::Admit(Admission {
         parent: &parent,
         objective: &prompt,
         stdin: input.as_deref(),
@@ -102,14 +102,14 @@ pub(super) fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result
         strict_filter: runs_as_filter(),
     }))?;
     drop(host);
-    let job = SessionReply::parse(&job)?;
-    client.while_waiting_on(&job.id, || {
-        follow_session_client(&database, &client, &job, format, &cancelled, &received)
+    let child = SessionReply::parse(&child)?;
+    client.while_waiting_on(&child.id, || {
+        follow_session_client(&database, &client, &child, format, &cancelled, &received)
     })
 }
 
 /// A model child inherits its parent's agent and budget, and no delegated
-/// job may pick its own session or runtime.
+/// child may pick its own session or runtime.
 fn reject_delegation_options(args: &CliSessionArgs, delegator: Delegator) -> Result<(), CliError> {
     match delegator {
         Delegator::ModelChild => {
@@ -163,7 +163,7 @@ fn require_registered_shell(shared: &SharedArgs, parent: &str) -> Result<(), Cli
     Ok(())
 }
 
-/// Records a shell binding for a delegation that has no shell, so the job
+/// Records a shell binding for a delegation that has no shell, so the child
 /// still has a parent to report to.
 fn bind_anonymous_shell(
     client: &SessionControlClient,
@@ -308,7 +308,7 @@ pub(super) fn run_session_attachment(
     let database = shared.database()?;
     let workspace = shared.workspace()?;
     let client = SessionControlClient::ensure(&workspace, &database)?;
-    let job = SessionReply::parse(&client.call(SessionAction::Show { id })?)?;
+    let child = SessionReply::parse(&client.call(SessionAction::Show { id })?)?;
     let cancelled = Arc::new(AtomicBool::new(false));
     let received = Arc::new(AtomicUsize::new(0));
     let _signal = CancellationSignal::register(
@@ -316,15 +316,15 @@ pub(super) fn run_session_attachment(
         Arc::clone(&received),
         Signals::InterruptAndTerminate,
     )?;
-    client.while_waiting_on(&job.id, || {
-        follow_session_client(&database, &client, &job, format, &cancelled, &received)
+    client.while_waiting_on(&child.id, || {
+        follow_session_client(&database, &client, &child, format, &cancelled, &received)
     })
 }
 
 fn follow_session_client(
     database: &Path,
     client: &SessionControlClient,
-    job: &SessionReply,
+    child: &SessionReply,
     format: EventEncoding,
     cancelled: &AtomicBool,
     received: &Arc<AtomicUsize>,
@@ -332,10 +332,10 @@ fn follow_session_client(
     let mut host = InteractiveHost::attach(
         InteractiveConfig {
             model: None,
-            workspace: job.workspace.clone(),
+            workspace: child.workspace.clone(),
             database: database.to_path_buf(),
             agent: InteractiveAgent::BuiltIn { instructions: None },
-            session: Some(job.id.clone()),
+            session: Some(child.id.clone()),
             name: None,
             step_budget: StepBudget::Unlimited,
         },
@@ -348,14 +348,14 @@ fn follow_session_client(
         Arc::clone(received),
         Signals::InterruptAndTerminate,
     )?;
-    let mut output = CliOutput::job(1, format);
+    let mut output = CliOutput::child(1, format);
     let mut completion = TurnOutcome::Failed;
     let mut rendering = Ok(());
     let result = host.follow_turn(
-        &job.follow,
+        &child.follow,
         &mut || {
             let _status = client
-                .call(SessionAction::Show { id: &job.id })
+                .call(SessionAction::Show { id: &child.id })
                 .map_err(|error| SessionError::invalid(error.to_string()))?;
             Ok(())
         },

@@ -282,7 +282,7 @@ fn shell_keeps_interim_commentary_and_returns_only_the_terminal_answer() {
 }
 
 #[test]
-fn shell_model_call_limit_cannot_report_a_completed_job() {
+fn shell_model_call_limit_cannot_report_a_completed_child() {
     let fixture = Fixture::new(vec![tool_call_stream(
         "limited-call",
         "bash",
