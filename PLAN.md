@@ -3,7 +3,16 @@
 [ARCHITECTURE.md](ARCHITECTURE.md) tells how a prompt becomes a turn. Writing
 it exposed five places where the sentence had to stop and explain an
 exception. Each is a design smell, and each has a fix. This is the order
-to take them in, why that order, and how to know each one is done.
+they were taken in, why that order, what landed on 2026-09-16, and what the
+doing changed about the plan.
+
+| Item | Landed as | Deviation |
+|---|---|---|
+| 1. One word per thing | code says child and tree limits; journal keeps `ansi.job.*` | attempt stays dispatch's word for a numbered try; run is the host's identity for it |
+| 2. Five plots in one chapter | `runtime/session_control/{admit,cancel,executors,questions,recover,results}.rs` | none |
+| 3. Actor-held state | the actor publishes an executor view after each batch; list, show, questions answer from the reader pool | no durable lease rows: the live handles die with the runtime and the journal already records executor open and close |
+| 4. Two streams | one ordered client stream of events, observations, and gaps | wire method names unchanged; the merge is in the client and the spec text |
+| 5. Two front doors | `/agents` over 9P: list, `new`, `status`, `messages`, `pending`, `config.json`, `ctl` | the frontend still speaks ipc; mounting the filesystem for it is the remaining half |
 
 ## 1. One word per thing, one layer down
 
@@ -104,6 +113,13 @@ ipc handshake is empty.
 
 **Depends on** items 3 and 4: one read path and one stream are what make a
 single door possible.
+
+**Landed:** the `/agents` half, including the dynamic 9P entries it needed
+(`Listing`, `View`, `Control` in `crates/ninep`) and a fix to the vendored
+rs9p readdir decoder. Creation and steering carry a namespace origin the
+runtime trusts as the session acting for itself and the socket refuses.
+**Open:** the frontend's half, where `attach` mounts the session's view
+instead of speaking ipc, and the `client_methods` list shrinks to nothing.
 
 ## Order and shape
 

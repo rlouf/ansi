@@ -98,9 +98,13 @@ operations in `host/filesystem`:
 help, the session's own view, skills, and mounted tools, including MCP
 servers (`crates/mcp`) and installed plugins (`crates/plugin`,
 `host/plugins`). The model reads a file to learn and writes a file to act.
-That filesystem is where the project is heading: sessions, agents, and
-context as paths, so a model delegates by writing to `/agents/new` rather
-than by knowing a command line.
+Its own children are files too (`host/agents.rs`): `/agents` lists them,
+a JSON line written to `/agents/new` admits one with the same tree limits
+and lineage the CLI enforces, and each child's `status`, `messages`,
+`pending`, and `ctl` are computed from the journal when opened. A model
+delegates by writing a file, not by knowing a command line. What remains of
+this direction is the other door: the frontend still reaches the same
+journal over ipc rather than mounting this filesystem.
 
 Every model call, tool call, and shell command becomes an event in the
 journal, with its large bodies in the substrate. Progress that is not worth
