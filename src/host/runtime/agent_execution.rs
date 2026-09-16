@@ -368,11 +368,12 @@ impl AgentExecutor {
             publishable_events,
             authored_base_directory: None,
             working_directory: Some("/".to_owned()),
-            runtime_controls: match &task.invocation {
-                InvocationContext::Shell { .. } | InvocationContext::Delegated { .. } => {
-                    ansi_agent::RuntimeControls::Disabled
-                }
-                InvocationContext::Standalone { .. } => ansi_agent::RuntimeControls::Enabled,
+            runtime_controls: if task.event.event_type == "session.message.requested"
+                || task.invocation.is_shell()
+            {
+                ansi_agent::RuntimeControls::Disabled
+            } else {
+                ansi_agent::RuntimeControls::Enabled
             },
         };
         let invocation = profile.invocation(crate::host::runtime_services::InvocationInputs {

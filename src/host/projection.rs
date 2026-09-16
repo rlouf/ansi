@@ -19,8 +19,9 @@ use serde_json::{Map, Value};
 use crate::host::timeline::{NAME_EVENT, SHELL_BINDING_EVENT, SHELL_COMMAND_EVENT};
 use crate::host::{InvocationContext, ShellCommandRecord};
 use crate::interpreter::{
-    ActionSummary, CommandFinished, CommandOutputInspection, CommandTermination, InterpreterEvent,
-    RecordedOutput, RequestInspection, TurnInspection, TurnSummary, compact_command_result,
+    ActionSummary, CommandFinished, CommandOutcome, CommandOutputInspection, CommandResult,
+    CommandTermination, InterpreterEvent, RecordedOutput, RequestInspection, TurnInspection,
+    TurnSummary, compact_command_result,
 };
 
 /// The agent runner's model-call event.
@@ -682,7 +683,22 @@ pub(crate) fn tool_finished(
     let kind = tool_kind(capability_id);
     if kind == ToolKind::Shell {
         let Some(finished) = command_from_result(result) else {
-            return Vec::new();
+            let message = result
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("shell returned no command result");
+            return vec![
+                InterpreterEvent::CommandResult(CommandResult {
+                    outcome: CommandOutcome::Failed,
+                    exit_code: None,
+                    duration_millis: 0,
+                    captured_lines: 0,
+                    capture_truncated: false,
+                    excerpt: Vec::new(),
+                }),
+                InterpreterEvent::Error(format!("{name}: {message}")),
+            ];
         };
         return vec![InterpreterEvent::CommandResult(compact_command_result(
             &finished,

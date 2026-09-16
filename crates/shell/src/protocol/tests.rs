@@ -721,7 +721,30 @@ async fn closing_a_slow_session_does_not_block_another_session() {
 }
 
 #[tokio::test]
-async fn session_count_and_active_workspace_are_bounded() {
+async fn sessions_share_a_workspace_with_independent_shell_state() {
+    let directory = TestDirectory::create();
+    let TestDirectory { root } = &directory;
+    create_workspace(root, "alpha");
+    let frames = [
+        serde_json::json!({"type":"open","id":"1","session":"first","actor":"p-42","workspace":"alpha"}),
+        serde_json::json!({"type":"open","id":"2","session":"second","actor":"p-42","workspace":"alpha"}),
+        serde_json::json!({"type":"exec","id":"3","session":"first","command":"export PRIVATE=first; printf first"}),
+        serde_json::json!({"type":"exec","id":"4","session":"second","command":r#"printf '%s' "${PRIVATE:-unset}""#}),
+    ];
+    let mut requests = String::new();
+    for frame in frames {
+        requests.push_str(&frame.to_string());
+        requests.push('\n');
+    }
+    let responses = run_protocol(root, requests.as_bytes(), ProtocolLimits::default()).await;
+    assert_eq!(response(&responses, "1").kind, ResponseKind::Opened);
+    assert_eq!(response(&responses, "2").kind, ResponseKind::Opened);
+    assert_eq!(response(&responses, "3").output, "first");
+    assert_eq!(response(&responses, "4").output, "unset");
+}
+
+#[tokio::test]
+async fn session_count_is_bounded() {
     let directory = TestDirectory::create();
     let TestDirectory { root } = &directory;
     create_workspace(root, "alpha");
@@ -744,11 +767,11 @@ async fn session_count_and_active_workspace_are_bounded() {
             .error
             .as_ref()
             .unwrap()
-            .contains("workspace")
+            .contains("maximum")
     );
     assert_eq!(
         response(&responses, "2").code,
-        Some(ErrorCode::WorkspaceInUse)
+        Some(ErrorCode::CapacityExceeded)
     );
     assert!(
         response(&responses, "3")

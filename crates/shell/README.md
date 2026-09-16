@@ -368,7 +368,7 @@ Request errors have a stable `code` and human-readable `error`; `id` and
 | `session_closing` | The session has begun closing |
 | `actor_unavailable` | The actor view is missing, incomplete, not a directory, a symlink, or outside the root |
 | `workspace_unavailable` | The workspace is missing, not a directory, a symlink, or outside the root |
-| `workspace_in_use` | Another active session owns the worktree |
+
 | `capacity_exceeded` | A session or command queue limit was reached |
 | `sandbox_start_failed` | Bubblewrap or Bash could not start |
 | `internal` | Session cleanup failed |
@@ -521,3 +521,6 @@ ownership lease and validates every terminal frame. The host lease is renewed by
 terminal requests, expires after 15 seconds, and never resumes autonomous work
 on expiry. A new attachment can claim an unowned shell; explicit detach returns
 it to the executor with a new generation.
+
+Multiple sessions may mount the same workspace. Each keeps its own Bash state;
+filesystem edits are shared.

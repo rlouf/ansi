@@ -147,6 +147,13 @@ fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
         0
     );
     assert!(first.stdout.starts_with("/\n"));
+    let shared = run(
+        "same-workspace",
+        &a,
+        "printf '%s:' \"${TOKEN:-unset}\"; pwd; cat /workspace/proof",
+    );
+    assert_eq!(shared.status, 0);
+    assert_eq!(shared.stdout, "unset:/\nalpha");
     assert!(first.stdout.contains("ANSI environment"));
     assert_eq!(std::fs::read_to_string(a.join("proof")).unwrap(), "alpha");
     drop(ansi_dispatch::Dispatch::open(&database).unwrap());

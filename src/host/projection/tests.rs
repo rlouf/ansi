@@ -284,3 +284,18 @@ fn started_tools_render_as_shell_commands_or_actions() {
         })
     );
 }
+
+#[test]
+fn bash_transport_errors_are_visible_and_finish_the_command() {
+    let result = json!({"ok": false, "error": {"code": "bash-failed", "message": "workspace is already in use"}});
+    let events = tool_finished(Some(&id("ansi.bash")), "bash", result.as_object().unwrap());
+    let [
+        InterpreterEvent::CommandResult(result),
+        InterpreterEvent::Error(message),
+    ] = events.as_slice()
+    else {
+        panic!("a shell transport error must finish the command and explain the failure");
+    };
+    assert_eq!(result.outcome, CommandOutcome::Failed);
+    assert!(message.contains("workspace is already in use"));
+}

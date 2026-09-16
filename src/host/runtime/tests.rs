@@ -1609,14 +1609,55 @@ fn missing_vm_controller_never_executes_on_the_host() {
 
 #[test]
 fn native_executor_completes_a_direct_model_agent() {
+    check_native_model_tools("example.created", &["bash", "wait_for", "cancel"]);
+}
+
+#[test]
+fn user_turns_expose_only_bash() {
+    check_native_model_tools("session.message.requested", &["bash"]);
+}
+
+fn check_native_model_tools(event_type: &str, expected_tools: &[&'static str]) {
     let temporary = TempDir::new().expect("temporary directory");
     let listener = TcpListener::bind("127.0.0.1:0").expect("model listener");
     let address = listener.local_addr().expect("model address");
+    let expected_tools = expected_tools.to_vec();
     let server = thread::spawn(move || {
         let (mut socket, _address) = listener.accept().expect("model connection");
-        let mut request = [0_u8; 4096];
-        let count = socket.read(&mut request).expect("model request");
-        assert!(count > 0, "the model must receive a request");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = Vec::new();
+        let payload = loop {
+            let mut buffer = [0_u8; 4096];
+            let count = socket.read(&mut buffer).expect("model request");
+            assert!(count > 0);
+            request.extend_from_slice(&buffer[..count]);
+            let Some(header_end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
+                continue;
+            };
+            let header = String::from_utf8_lossy(&request[..header_end]);
+            let mut length = None;
+            for line in header.lines() {
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+            }
+            let length = length.expect("content length");
+            if request.len() >= header_end + 4 + length {
+                break serde_json::from_slice::<Value>(
+                    &request[header_end + 4..header_end + 4 + length],
+                )
+                .unwrap();
+            }
+        };
+        let mut names = Vec::new();
+        for tool in payload["tools"].as_array().unwrap() {
+            names.push(tool["function"]["name"].as_str().unwrap());
+        }
+        assert_eq!(names, expected_tools);
         let body = format!(
             "data: {}\n\ndata: [DONE]\n\n",
             serde_json::json!({
@@ -1661,9 +1702,12 @@ fn native_executor_completes_a_direct_model_agent() {
         agent: revision.agent("worker").expect("worker").clone(),
         event: Event {
             id: "event-1".to_owned(),
-            event_type: "example.created".to_owned(),
+            event_type: event_type.to_owned(),
             source: "test".to_owned(),
-            payload: Map::new(),
+            payload: serde_json::json!({"message":"hello"})
+                .as_object()
+                .unwrap()
+                .clone(),
             idempotency_key: None,
             caused_by: None,
             session_id: None,

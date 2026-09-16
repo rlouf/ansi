@@ -466,7 +466,6 @@ enum SessionState {
 }
 
 struct SessionEntry {
-    workspace: PathBuf,
     requests: mpsc::Sender<SessionRequest>,
     abort: Option<oneshot::Sender<()>>,
     task: JoinHandle<io::Result<()>>,
@@ -945,7 +944,6 @@ async fn finish_session(
     responses: &mpsc::Sender<CommandResponse>,
 ) -> io::Result<()> {
     let SessionEntry {
-        workspace: _,
         requests: _,
         abort: _,
         task,
@@ -994,7 +992,6 @@ async fn stop_sessions(
     let mut first_error = None;
     for (session, entry) in sessions.drain() {
         let SessionEntry {
-            workspace: _,
             requests,
             abort: _,
             task: _,
@@ -1029,22 +1026,6 @@ async fn stop_sessions(
         Some(error) => Err(error),
         None => Ok(()),
     }
-}
-
-fn workspace_in_use(sessions: &HashMap<SessionId, SessionEntry>, workspace: &Path) -> bool {
-    for SessionEntry {
-        workspace: active,
-        requests: _,
-        abort: _,
-        task: _,
-        state: _,
-    } in sessions.values()
-    {
-        if active == workspace {
-            return true;
-        }
-    }
-    false
 }
 
 async fn run_requests<R, F>(
@@ -1206,19 +1187,6 @@ where
                         continue;
                     }
                 };
-                if workspace_in_use(&sessions.entries, &workspace) {
-                    send_response(
-                        responses,
-                        CommandResponse::request_error(
-                            Some(id),
-                            Some(session.0.clone()),
-                            ErrorCode::WorkspaceInUse,
-                            "workspace is already in use",
-                        ),
-                    )
-                    .await?;
-                    continue;
-                }
                 let actor = match select_actor(actor_root, &actor) {
                     Ok(actor) => actor,
                     Err(error) => {
@@ -1316,7 +1284,6 @@ where
                 sessions.entries.insert(
                     session.clone(),
                     SessionEntry {
-                        workspace,
                         requests,
                         abort: Some(abort),
                         task,
