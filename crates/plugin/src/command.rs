@@ -38,7 +38,7 @@ pub enum ArgKind {
     Int,
     /// A flag that is present or absent.
     Bool,
-    /// A path whose content the broker reads, or `-` for stdin.
+    /// A path whose content the runtime reads, or `-` for stdin.
     File,
 }
 

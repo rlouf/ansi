@@ -133,7 +133,6 @@ pub struct Backend {
     namespace: PathBuf,
     root: RootClient,
     instance_id: String,
-    local: bool,
     followed: RefCell<Option<Followed>>,
     /// The connection the last `ctl` line went over, kept for the next one
     /// to the same session.
@@ -281,7 +280,6 @@ impl Backend {
             namespace,
             root,
             instance_id,
-            local: false,
             followed: RefCell::new(None),
             control: RefCell::new(None),
         })
@@ -305,7 +303,6 @@ impl Backend {
             namespace,
             root,
             instance_id,
-            local: false,
             followed: RefCell::new(None),
             control: RefCell::new(None),
         })
@@ -379,11 +376,6 @@ impl Backend {
         };
         serde_json::from_slice(&reply)
             .map_err(|error| BackendError(format!("the session's reply is invalid: {error}")))
-    }
-
-    /// Records that this process started the server it is attached to.
-    pub(crate) fn mark_local(&mut self) {
-        self.local = true;
     }
 
     /// Runs one read against the journal; every read inside `query` is a
@@ -677,14 +669,10 @@ impl Backend {
         Ok(())
     }
 
-    /// Describes the backend for the prompt header.
+    /// The id the server reported at attach.
     #[must_use]
-    pub fn describe(&self) -> String {
-        if self.local {
-            "local".to_owned()
-        } else {
-            format!("attached to {}", self.instance_id)
-        }
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
     }
 }
 

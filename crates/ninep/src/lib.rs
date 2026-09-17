@@ -2,8 +2,8 @@
 //!
 //! The host supplies actor identities and content. This transport does not
 //! authenticate actors from pathnames or own runtime state. The host provides
-//! service execution and persistence. A trusted broker must expose only the
-//! appropriate actor subtree; the shared attachment is not an authentication boundary.
+//! service execution and persistence, and decides which subtree each client
+//! may see; the shared attachment is not an authentication boundary.
 //!
 //! Two kinds of socket serve one tree. The private socket attaches at the
 //! root, and a client walks to an actor whose unguessable name it was given:

@@ -230,7 +230,6 @@ pub struct InteractiveHost {
     backend: Backend,
     frontend: String,
     revision: ProjectRevision,
-    /// The socket this host reads and writes through.
     /// The server this process started for a local or ephemeral run.
     local_server: Option<LocalServer>,
     workspace: PathBuf,
@@ -427,8 +426,7 @@ impl InteractiveHost {
             None => {
                 let (revision, agent) = compile_once(&workspace)?;
                 let server = LocalServer::start(&workspace, &database, revision.clone())?;
-                let mut backend = Backend::attach(server.socket())?;
-                backend.mark_local();
+                let backend = Backend::attach(server.socket())?;
                 (backend, Some(server), Some((revision, agent)))
             }
         };
@@ -680,8 +678,14 @@ impl InteractiveHost {
 
     /// Describes where turns run, for the prompt header.
     #[must_use]
+    /// Describes the backend for the prompt header: `local` when this
+    /// process started the server, else the server it attached to.
     pub fn backend_description(&self) -> String {
-        self.backend.describe()
+        if self.local_server.is_some() {
+            "local".to_owned()
+        } else {
+            format!("attached to {}", self.backend.instance_id())
+        }
     }
 
     fn text(
