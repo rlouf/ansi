@@ -175,12 +175,20 @@ pub struct RuntimeStatus {
 #[derive(Clone)]
 pub struct RuntimeWake {
     sender: watch::Sender<u64>,
+    /// Reads parked at the end of a journal file, woken with the epoch.
+    readers: ansi_ninep::Wake,
 }
 
 impl RuntimeWake {
     fn new() -> (Self, watch::Receiver<u64>) {
         let (sender, receiver) = watch::channel(0_u64);
-        (Self { sender }, receiver)
+        (
+            Self {
+                sender,
+                readers: ansi_ninep::Wake::new(),
+            },
+            receiver,
+        )
     }
 
     /// Returns a receiver for future wake epochs.
@@ -188,9 +196,15 @@ impl RuntimeWake {
         self.sender.subscribe()
     }
 
+    /// The signal a file served from the journal parks on.
+    pub(crate) fn readers(&self) -> ansi_ninep::Wake {
+        self.readers.clone()
+    }
+
     fn signal(&self) -> u64 {
         let next = self.sender.borrow().saturating_add(1);
         self.sender.send_replace(next);
+        self.readers.wake();
         next
     }
 
@@ -199,11 +213,38 @@ impl RuntimeWake {
     }
 }
 
+/// Where a run's transient observations go: every subscriber, and every
+/// read parked at the end of a `progress` file.
+#[derive(Clone)]
+pub(super) struct ProgressSink {
+    sender: broadcast::Sender<AgentProgress>,
+    readers: ansi_ninep::Wake,
+}
+
+impl ProgressSink {
+    fn new() -> Self {
+        let (sender, _initial_receiver) = broadcast::channel(256);
+        Self {
+            sender,
+            readers: ansi_ninep::Wake::new(),
+        }
+    }
+
+    pub(super) fn send(&self, update: AgentProgress) {
+        let _receivers = self.sender.send(update);
+        self.readers.wake();
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<AgentProgress> {
+        self.sender.subscribe()
+    }
+}
+
 /// Owns Dispatch, agent lanes, and connector delivery lanes.
 pub struct Runtime {
     sender: mpsc::Sender<RuntimeCommand>,
     wake: RuntimeWake,
-    progress: broadcast::Sender<AgentProgress>,
+    progress: ProgressSink,
     executors: watch::Receiver<ExecutorViews>,
     thread: Mutex<Option<thread::JoinHandle<()>>>,
     plugins: Arc<LazyPluginService>,
@@ -301,6 +342,7 @@ impl Runtime {
                 .recv()
                 .map_err(|_error| RuntimeError::new("the runtime actor stopped during a request"))?
         });
+        let streams = self.streams();
         environment
             .mount_for_sessions(Arc::new(move |session: &str| {
                 vec![(
@@ -310,6 +352,7 @@ impl Runtime {
                         database.clone(),
                         Arc::clone(&control),
                         Arc::clone(&append),
+                        streams.clone(),
                     ),
                 )]
             }))
@@ -339,7 +382,7 @@ impl Runtime {
         let plugins = Arc::new(LazyPluginService::new(plugins));
         let (sender, receiver) = mpsc::channel();
         let (wake, _initial_receiver) = RuntimeWake::new();
-        let (progress, _initial_progress_receiver) = broadcast::channel(256);
+        let progress = ProgressSink::new();
         let (views, executors) = watch::channel(ExecutorViews::default());
         let actor_wake = wake.clone();
         let actor_sender = sender.clone();
@@ -448,6 +491,15 @@ impl Runtime {
     /// Returns a receiver for transient agent progress updates.
     pub fn subscribe_progress(&self) -> broadcast::Receiver<AgentProgress> {
         self.progress.subscribe()
+    }
+
+    /// What a session's `events` and `progress` files are served from.
+    fn streams(&self) -> crate::host::agents::Streams {
+        crate::host::agents::Streams {
+            journal: self.wake.readers(),
+            progress: self.progress.sender.clone(),
+            progress_wake: self.progress.readers.clone(),
+        }
     }
 
     /// Durably stores and immediately routes one external event.

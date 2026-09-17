@@ -4,8 +4,9 @@
 //! frontend on the host, finds the session itself at `/agents/self` and its
 //! children beside it, one directory each, all of one shape: `status`,
 //! `messages`, `pending`, and `config.json` computed from the journal when
-//! opened, and `ctl` to steer. A child is created by writing a record to
-//! `/agents/new`. The tree is rooted at whoever is looking, so a frontend
+//! opened, `events` and `progress` that grow while they are read, and `ctl`
+//! to steer. A child is created by writing a record to `/agents/new`.
+//! `events` is the source the other files are projections of. The tree is rooted at whoever is looking, so a frontend
 //! and the model use the same paths and no session id appears in one.
 //! Writes go to the runtime actor through the same session-control actions
 //! the CLI uses, so admission limits, lineage, and cancellation apply
@@ -17,12 +18,22 @@ use std::sync::{Arc, Mutex};
 
 use ansi_dispatch::{Dispatch, QueueItemStatus};
 use ansi_journal::Event;
-use ansi_ninep::{Control, Entry, Listing, View};
+use ansi_ninep::{Control, Entry, Listing, Reader, Stream, View, Wake};
 use serde_json::{Map, Value, json};
+use tokio::sync::broadcast;
 
 use super::Projection;
-use super::runtime::RuntimeError;
+use super::runtime::{AgentProgress, RuntimeError};
 use super::runtime_services::{Delegation, delegations, session_status};
+
+/// What the growing files are served from: the signal the actor fires after
+/// each batch it commits, and the runtime's transient observations.
+#[derive(Clone)]
+pub(crate) struct Streams {
+    pub(crate) journal: Wake,
+    pub(crate) progress: broadcast::Sender<AgentProgress>,
+    pub(crate) progress_wake: Wake,
+}
 
 /// Sends one session-control request to the runtime actor.
 pub(crate) type SessionControl =
@@ -37,7 +48,13 @@ optional \"name\" and \"key\"; the reply is the child's path. The child starts o
 objective at once and inherits this session's agent, revision, and workspace.\n\n\
 Each directory, self included, offers status (its current state), config.json (how it \
 was admitted), messages (its turns as JSON lines), pending (queued turns not yet \
-running), and ctl. \
+running), events, progress, and ctl.\n\n\
+events is the session's journal, one event per line, and the source the other files \
+are computed from. The offset of the first read is the cursor to start after, 0 for \
+the beginning; read on from there and a read at the end waits for the next event. \
+progress is what a running turn reports and the journal does not keep, one \
+observation per line from the moment the file is opened; a line {\"gap\":true} means \
+some were missed. \
 Write {\"op\":\"send\",\"text\":\"...\"} to ctl to queue a follow-up, or {\"op\":\"cancel\"} \
 to cancel its active turns; the reply is the child's status.\n";
 
@@ -47,6 +64,7 @@ pub(crate) struct Agents {
     database: PathBuf,
     control: SessionControl,
     append: AppendEvent,
+    streams: Streams,
     reader: Mutex<Option<Dispatch>>,
 }
 
@@ -56,12 +74,14 @@ impl Agents {
         database: PathBuf,
         control: SessionControl,
         append: AppendEvent,
+        streams: Streams,
     ) -> Arc<Self> {
         Arc::new(Self {
             session: session.to_owned(),
             database,
             control,
             append,
+            streams,
             reader: Mutex::new(None),
         })
     }
@@ -274,15 +294,23 @@ struct Agent {
 
 impl Listing for Agent {
     fn entries(&self) -> io::Result<Vec<(String, Entry)>> {
-        Ok(["config.json", "status", "ctl", "messages", "pending"]
-            .into_iter()
-            .filter_map(|name| {
-                self.lookup(name)
-                    .ok()
-                    .flatten()
-                    .map(|entry| (name.to_owned(), entry))
-            })
-            .collect())
+        Ok([
+            "config.json",
+            "status",
+            "ctl",
+            "messages",
+            "pending",
+            "events",
+            "progress",
+        ]
+        .into_iter()
+        .filter_map(|name| {
+            self.lookup(name)
+                .ok()
+                .flatten()
+                .map(|entry| (name.to_owned(), entry))
+        })
+        .collect())
     }
 
     fn lookup(&self, name: &str) -> io::Result<Option<Entry>> {
@@ -300,6 +328,14 @@ impl Listing for Agent {
             "messages" => Some(file(Kind::Messages)),
             "pending" => Some(file(Kind::Pending)),
             "ctl" => Some(Entry::Control(Arc::new(Ctl {
+                agents: Arc::clone(&self.agents),
+                session: self.session.clone(),
+            }))),
+            "events" => Some(Entry::Stream(Arc::new(Events {
+                agents: Arc::clone(&self.agents),
+                session: self.session.clone(),
+            }))),
+            "progress" => Some(Entry::Stream(Arc::new(Progress {
                 agents: Arc::clone(&self.agents),
                 session: self.session.clone(),
             }))),
@@ -460,14 +496,158 @@ impl Control for Ctl {
     }
 }
 
+/// `events`: the session's journal as it grows.
+struct Events {
+    agents: Arc<Agents>,
+    session: String,
+}
+
+impl Stream for Events {
+    fn open(&self) -> io::Result<Box<dyn Reader>> {
+        Ok(Box::new(EventsReader {
+            agents: Arc::clone(&self.agents),
+            session: self.session.clone(),
+            base: None,
+            served: 0,
+            next_cursor: 0,
+            buffered: Vec::new(),
+        }))
+    }
+}
+
+/// One open of `events`. The first read's offset is the cursor to start
+/// after, and every later offset is that first one plus the bytes served,
+/// so `cat` reads from the beginning and a client that saw cursor 41 reads
+/// at 41 and gets what followed. Bytes at a position never change: the
+/// journal is append-only.
+struct EventsReader {
+    agents: Arc<Agents>,
+    session: String,
+    base: Option<u64>,
+    served: u64,
+    next_cursor: u64,
+    buffered: Vec<u8>,
+}
+
+impl Reader for EventsReader {
+    fn read(&mut self, offset: u64, count: u32) -> io::Result<Option<Vec<u8>>> {
+        let base = match self.base {
+            Some(base) => base,
+            None => {
+                self.base = Some(offset);
+                self.next_cursor = offset;
+                offset
+            }
+        };
+        if offset.checked_sub(base) != Some(self.served) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "events are read in order from the first offset",
+            ));
+        }
+        if self.buffered.is_empty() {
+            let session = self.session.clone();
+            let after = self.next_cursor;
+            let batch = self.agents.read(|dispatch| {
+                super::observation::read_events(dispatch, Some(&session), after)
+            })?;
+            if batch.events.is_empty() {
+                return Ok(None);
+            }
+            for event in &batch.events {
+                serde_json::to_writer(&mut self.buffered, event).map_err(io::Error::other)?;
+                self.buffered.push(b'\n');
+            }
+            self.next_cursor = batch.next;
+        }
+        let taken = (count as usize).min(self.buffered.len());
+        let bytes: Vec<u8> = self.buffered.drain(..taken).collect();
+        self.served += bytes.len() as u64;
+        Ok(Some(bytes))
+    }
+
+    fn wake(&self) -> Wake {
+        self.agents.streams.journal.clone()
+    }
+}
+
+/// `progress`: what the session's running turns report and the journal
+/// does not keep, from the moment the file is opened.
+struct Progress {
+    agents: Arc<Agents>,
+    session: String,
+}
+
+impl Stream for Progress {
+    fn open(&self) -> io::Result<Box<dyn Reader>> {
+        Ok(Box::new(ProgressReader {
+            receiver: self.agents.streams.progress.subscribe(),
+            wake: self.agents.streams.progress_wake.clone(),
+            session: self.session.clone(),
+            pending: Vec::new(),
+        }))
+    }
+}
+
+/// One open of `progress`. The offset is ignored: what is transient has no
+/// position to return to. A reader that fell behind gets one gap line and
+/// continues with what is still held.
+struct ProgressReader {
+    receiver: broadcast::Receiver<AgentProgress>,
+    wake: Wake,
+    session: String,
+    pending: Vec<u8>,
+}
+
+impl Reader for ProgressReader {
+    fn read(&mut self, _offset: u64, count: u32) -> io::Result<Option<Vec<u8>>> {
+        loop {
+            match self.receiver.try_recv() {
+                Ok(update) => {
+                    if update.session_id != self.session {
+                        continue;
+                    }
+                    serde_json::to_writer(&mut self.pending, &update).map_err(io::Error::other)?;
+                    self.pending.push(b'\n');
+                }
+                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                    serde_json::to_writer(
+                        &mut self.pending,
+                        &json!({"gap": true, "skipped": skipped}),
+                    )
+                    .map_err(io::Error::other)?;
+                    self.pending.push(b'\n');
+                }
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(broadcast::error::TryRecvError::Closed) => {
+                    if self.pending.is_empty() {
+                        return Ok(Some(Vec::new()));
+                    }
+                    break;
+                }
+            }
+        }
+        if self.pending.is_empty() {
+            return Ok(None);
+        }
+        let taken = (count as usize).min(self.pending.len());
+        Ok(Some(self.pending.drain(..taken).collect()))
+    }
+
+    fn wake(&self) -> Wake {
+        self.wake.clone()
+    }
+}
+
 /// Mounts `/agents` for `session`.
 pub(crate) fn mount(
     session: &str,
     database: PathBuf,
     control: SessionControl,
     append: AppendEvent,
+    streams: Streams,
 ) -> Entry {
     Entry::Directory(Arc::new(AgentsListing(Agents::new(
-        session, database, control, append,
+        session, database, control, append, streams,
     ))))
 }

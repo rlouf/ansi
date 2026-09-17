@@ -2177,7 +2177,15 @@ fn a_session_creates_and_steers_children_through_agents_files() {
         );
         assert_eq!(
             client.list("agents/reviewer").expect("child listing"),
-            ["config.json", "status", "ctl", "messages", "pending"]
+            [
+                "config.json",
+                "status",
+                "ctl",
+                "messages",
+                "pending",
+                "events",
+                "progress"
+            ]
         );
         let config = String::from_utf8(client.read("agents/reviewer/config.json").expect("config"))
             .expect("utf-8");
@@ -2236,7 +2244,10 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_agents_self() {
     use ansi::host::runtime_services::RuntimePaths;
     use ansi_ninep::Client;
 
-    let fixture = Fixture::new(vec![shell_answer("Hello back.")]);
+    let fixture = Fixture::new(vec![
+        shell_answer("Hello back."),
+        shell_answer("Again back."),
+    ]);
     let mut host = fixture.open(None);
     let session = host.session_name().to_owned();
     let socket = RuntimePaths::for_database(fixture.database())
@@ -2255,7 +2266,15 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_agents_self() {
         client
             .list("agents/self")
             .expect("the session's own directory"),
-        ["config.json", "status", "ctl", "messages", "pending"]
+        [
+            "config.json",
+            "status",
+            "ctl",
+            "messages",
+            "pending",
+            "events",
+            "progress"
+        ]
     );
     let config =
         String::from_utf8(client.read("agents/self/config.json").expect("config")).expect("utf-8");
@@ -2282,4 +2301,59 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_agents_self() {
         Client::attach(&socket, "not a session id").is_err(),
         "an attach name that cannot be a session id is refused"
     );
+
+    // events from the beginning is the whole journal of the session, one
+    // event per line, each carrying its cursor.
+    let journal =
+        String::from_utf8(client.read_at("agents/self/events", 0).expect("events")).expect("utf-8");
+    assert!(
+        journal.contains("\"type\":\"ansi.model_call.completed\""),
+        "{journal}"
+    );
+    let last_cursor = journal
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("one event per line"))
+        .filter_map(|event| event["cursor"].as_u64())
+        .max()
+        .expect("events carry cursors");
+
+    // A read after the last cursor parks until the next turn commits; a
+    // progress reader parks until the next turn reports something.
+    let (events_socket, events_session) = (socket.clone(), session.clone());
+    let events = thread::spawn(move || {
+        let mut client = Client::attach(&events_socket, &events_session).expect("attach");
+        client
+            .read_at("agents/self/events", last_cursor)
+            .expect("the parked read completes")
+    });
+    let (progress_socket, progress_session) = (socket.clone(), session.clone());
+    let progress = thread::spawn(move || {
+        let mut client = Client::attach(&progress_socket, &progress_session).expect("attach");
+        client
+            .read_at("agents/self/progress", 0)
+            .expect("the parked read completes")
+    });
+    thread::sleep(Duration::from_millis(300));
+    assert!(!events.is_finished(), "nothing new: the events read waits");
+    assert!(
+        !progress.is_finished(),
+        "nothing running: the progress read waits"
+    );
+
+    let second = text(&mut host, "Again");
+    assert_eq!(assistant_text(&second), "Again back.");
+    let later = String::from_utf8(events.join().expect("events thread")).expect("utf-8");
+    let cursors: Vec<u64> = later
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("one event per line"))
+        .filter_map(|event| event["cursor"].as_u64())
+        .collect();
+    assert!(!cursors.is_empty(), "{later}");
+    assert!(
+        cursors.iter().all(|cursor| *cursor > last_cursor),
+        "only what followed the cursor is served: {cursors:?}"
+    );
+    let reported = String::from_utf8(progress.join().expect("progress thread")).expect("utf-8");
+    assert!(reported.contains(&session), "{reported}");
+    assert!(reported.contains("\"observation\""), "{reported}");
 }

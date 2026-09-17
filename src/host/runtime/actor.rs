@@ -296,7 +296,7 @@ pub(super) fn run_actor(
     receiver: mpsc::Receiver<RuntimeCommand>,
     sender: mpsc::Sender<RuntimeCommand>,
     wake: RuntimeWake,
-    progress: broadcast::Sender<AgentProgress>,
+    progress: ProgressSink,
     views: watch::Sender<ExecutorViews>,
     agent_runner: Option<Arc<AgentRunner>>,
     egress: Option<EgressServices>,
@@ -433,7 +433,7 @@ fn handle_command(
     dispatch: &mut Dispatch,
     state: &mut ActorState,
     wake: &RuntimeWake,
-    progress: &broadcast::Sender<AgentProgress>,
+    progress: &ProgressSink,
     batch: &mut Batch,
 ) {
     match command {
@@ -547,7 +547,7 @@ fn handle_command(
             let _sent = reply.send(result);
         }
         RuntimeCommand::AgentProgress { progress: update } => {
-            let _sent = progress.send(update);
+            progress.send(update);
         }
         RuntimeCommand::RecordAgentTrace { trace, reply } => {
             let result = record_agent_trace(dispatch, &trace);
