@@ -379,6 +379,25 @@ impl Sessions {
         })
     }
 
+    /// `sessions/index`: one line per session, what a picker or a resume
+    /// needs, computed in one pass.
+    fn index(&self) -> Entry {
+        let state = Arc::clone(&self.state);
+        view(move || {
+            let revisions = Arc::clone(&state);
+            let entries = read(&state, move |dispatch| {
+                super::session_index(dispatch, |revision_id| {
+                    revisions
+                        .load_revision(revision_id)
+                        .ok()
+                        .flatten()
+                        .map(|revision| revision.project_root().to_path_buf())
+                })
+            })?;
+            lines(entries)
+        })
+    }
+
     fn incomplete(&self) -> Entry {
         let state = Arc::clone(&self.state);
         view(move || {
@@ -402,7 +421,10 @@ impl Listing for Sessions {
                 .map(|session| session.session_id().as_str().to_owned())
                 .collect())
         })?;
-        let mut entries = vec![("incomplete".to_owned(), self.incomplete())];
+        let mut entries = vec![
+            ("index".to_owned(), self.index()),
+            ("incomplete".to_owned(), self.incomplete()),
+        ];
         for id in ids {
             entries.push((id.clone(), self.directories.session(&id)?));
         }
@@ -414,6 +436,9 @@ impl Listing for Sessions {
     /// that exists only as a shell's binding or does not exist until its
     /// first turn is queued. Anything else is not found at the walk.
     fn lookup(&self, name: &str) -> io::Result<Option<Entry>> {
+        if name == "index" {
+            return Ok(Some(self.index()));
+        }
         if name == "incomplete" {
             return Ok(Some(self.incomplete()));
         }

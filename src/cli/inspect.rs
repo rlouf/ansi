@@ -459,32 +459,29 @@ fn recorded_sessions(
     revisions: &ProjectRevisionStore,
     workspace: Option<&Path>,
 ) -> Result<Vec<SessionRow>, CliError> {
+    let index = crate::host::session_index(projection.journal(), |revision_id| {
+        revisions
+            .load(revision_id)
+            .ok()
+            .flatten()
+            .map(|revision| revision.project_root().to_path_buf())
+    })
+    .map_err(session_backend_error)?;
     let mut rows = Vec::new();
-    let mut names = projection.session_names().map_err(session_backend_error)?;
-    for (session, first) in projection.first_turns().map_err(session_backend_error)? {
-        let Some(revision_id) = first.project_revision() else {
+    for entry in index {
+        if entry.revision_id.is_none() {
             continue;
-        };
-        let revision = revisions.load(revision_id).map_err(session_backend_error)?;
-        if workspace.is_some_and(|workspace| {
-            !revision.is_some_and(|revision| revision.project_root() == workspace)
-        }) {
+        }
+        if workspace.is_some_and(|workspace| entry.workspace.as_deref() != Some(workspace)) {
             continue;
         }
         rows.push(SessionRow {
-            name: names.remove(&session),
-            id: session.clone(),
-            agent: first.target_agent().to_owned(),
-            turns: projection
-                .turns(&session)
-                .map_err(session_backend_error)?
-                .len(),
-            preview: projection
-                .turn_input(&first)
-                .map_err(session_backend_error)?,
-            latest_cursor: projection
-                .latest_cursor(&session)
-                .map_err(session_backend_error)?,
+            id: entry.id,
+            name: entry.name,
+            agent: entry.agent,
+            turns: entry.turns,
+            preview: entry.preview.unwrap_or_default(),
+            latest_cursor: entry.latest_cursor,
         });
     }
     Ok(rows)

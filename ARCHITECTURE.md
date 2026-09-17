@@ -51,7 +51,8 @@ binds that socket, and mounts the root (`host/root.rs`): `status` and
 every attempt, `publish`, and `query`, the one file that takes a question,
 because a filtered read of events is the one thing a directory cannot
 answer; `sessions/`, every session as the directory `/agents/self` shows
-it; `project/revisions` and `project/record`; `plugins/lease` and
+it, with `index`, one line per session for a picker or a resume to read
+at once instead of walking each directory; `project/revisions` and `project/record`; `plugins/lease` and
 `plugins/release`.
 It keeps two kinds of request apart. Reads go to a pool of read-only
 database connections (`host/journal_read.rs`), and the session actions that

@@ -22,6 +22,7 @@ pub mod owned_runtime;
 pub mod plugins;
 pub mod project_revision;
 pub mod projection;
+pub mod session_index;
 mod root;
 mod root_client;
 pub mod runtime;
@@ -51,6 +52,7 @@ pub use project_revision::{
     ProjectRevision, ProjectRevisionStore,
 };
 pub use projection::Projection;
+pub use session_index::{SessionIndexEntry, session_index};
 pub use runtime::AgentProgress;
 pub use runtime::{IngressResult, Runtime, RuntimeError, RuntimeStatus, RuntimeWake};
 pub use runtime_services::{

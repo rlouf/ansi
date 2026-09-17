@@ -2822,7 +2822,7 @@ fn child_request(workspace: &Workspace, params: Value) -> std::process::Output {
     let value = if params["action"] == "list" {
         let mut sessions = Vec::new();
         for id in client.list("sessions").unwrap() {
-            if id == "incomplete" {
+            if id == "index" || id == "incomplete" {
                 continue;
             }
             sessions.push(client.read(&format!("sessions/{id}/status")).unwrap());

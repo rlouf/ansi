@@ -47,6 +47,12 @@ impl<'a> Projection<'a> {
         Self { dispatch }
     }
 
+    /// The reader this projection reads through.
+    #[must_use]
+    pub fn journal(&self) -> &'a dyn JournalRead {
+        self.dispatch
+    }
+
     /// Resolves initialized shells before any model turn has been submitted.
     ///
     /// # Errors

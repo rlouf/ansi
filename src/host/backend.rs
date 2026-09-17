@@ -5,7 +5,7 @@
 //! [`LocalServer`](super::LocalServer); the host cannot tell and does not
 //! need to. A turn is a line written to `ctl`; what a turn reports is read
 //! from `events`, a file that grows while a follower thread reads it. What
-//! is not about one session, journal reads, appended facts, and the
+//! is not about one session, journal reads, the session index, and the
 //! revisions turns pin, goes through the files at the namespace's root.
 //! This process never opens the store, and speaks no protocol but 9P.
 
@@ -378,8 +378,21 @@ impl Backend {
             .map_err(|error| BackendError(format!("the session's reply is invalid: {error}")))
     }
 
-    /// Runs one read against the journal; every read inside `query` is a
-    /// request to the server.
+    /// Every session the runtime records, one entry each, in one request:
+    /// what a picker, a resume, or a lookup by name needs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the index cannot be read.
+    pub fn session_index(&self) -> Result<Vec<super::SessionIndexEntry>, BackendError> {
+        self.root.session_index()
+    }
+
+    /// Runs one read against the journal. The reader is a client of the
+    /// root's files, so every call the closure makes on it is one request
+    /// to the server, and a projection that walks the journal costs a
+    /// request per step: reach for a file that answers in one, such as
+    /// [`session_index`](Self::session_index), before walking here.
     ///
     /// # Errors
     ///

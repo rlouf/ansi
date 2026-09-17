@@ -601,21 +601,16 @@ impl InteractiveHost {
     /// Returns [`InterpreterError`] when the journal cannot be read.
     pub fn resume_latest(&mut self) -> Result<Option<String>, InterpreterError> {
         let mut latest: Option<(u64, String)> = None;
-        for summary in self.sessions()? {
-            if summary.id == self.session && summary.preview.is_none() {
+        for entry in self.workspace_index()? {
+            if entry.id == self.session && entry.preview.is_none() {
                 continue;
             }
-            let session = summary.id.clone();
-            let cursor = {
-                let session = session.clone();
-                self.project(move |projection| projection.latest_cursor(&session))?
-            };
             let newer = match &latest {
-                Some((best, _session)) => cursor > *best,
+                Some((best, _session)) => entry.latest_cursor > *best,
                 None => true,
             };
             if newer {
-                latest = Some((cursor, session));
+                latest = Some((entry.latest_cursor, entry.id));
             }
         }
         let Some((_cursor, session)) = latest else {
@@ -1022,40 +1017,26 @@ impl InteractiveHost {
         self.project(move |projection| projection.turns(&session))
     }
 
-    fn turn_input(&self, item: &QueueItem) -> Result<String, InterpreterError> {
-        let item = item.clone();
-        self.project(move |projection| projection.turn_input(&item))
-    }
-
     fn selected_turn(&self, number: u64) -> Result<Option<QueueItem>, InterpreterError> {
         let session = self.session.clone();
         self.project(move |projection| projection.turn(&session, number))
     }
 
+    /// The sessions of this workspace, from the runtime's index in one read.
+    fn workspace_index(&self) -> Result<Vec<super::SessionIndexEntry>, InterpreterError> {
+        let mut entries = self.backend.session_index()?;
+        entries.retain(|entry| self.belongs_to_workspace(entry));
+        Ok(entries)
+    }
+
     fn sessions(&self) -> Result<Vec<InterpreterSessionSummary>, InterpreterError> {
-        let first_items = self.project(|projection| projection.first_turns())?;
-        let mut names = self.project(|projection| projection.session_names())?;
         let mut sessions = Vec::new();
-        for (session, item) in first_items {
-            if !self.belongs_to_workspace(&item)? {
-                continue;
-            }
+        for entry in self.workspace_index()? {
             sessions.push(InterpreterSessionSummary {
-                name: names.remove(&session),
-                id: session.clone(),
-                preview: Some(self.turn_input(&item)?),
-                current: session == self.session,
-            });
-        }
-        for (session, workspace) in self.project(|projection| projection.shell_bindings())? {
-            if workspace != self.workspace || sessions.iter().any(|summary| summary.id == session) {
-                continue;
-            }
-            sessions.push(InterpreterSessionSummary {
-                name: names.remove(&session),
-                current: session == self.session,
-                id: session,
-                preview: None,
+                current: entry.id == self.session,
+                id: entry.id,
+                name: entry.name,
+                preview: entry.preview,
             });
         }
         if !sessions.iter().any(|summary| summary.current) {
@@ -1115,19 +1096,11 @@ impl InteractiveHost {
         Ok(message)
     }
 
-    fn belongs_to_workspace(&self, item: &QueueItem) -> Result<bool, InterpreterError> {
-        let Some(revision_id) = item.project_revision() else {
-            return Ok(false);
-        };
-        if revision_id == self.revision.revision_id() {
-            return Ok(true);
-        }
-        let revision = self
-            .backend
-            .fetch_revision(revision_id, false)
-            .ok()
-            .map(|(revision, _skills, _diagnostics)| revision);
-        Ok(revision.is_some_and(|revision| revision.project_root() == self.workspace))
+    /// Whether an indexed session is this workspace's: it pinned the
+    /// revision this host runs, or its workspace is this one.
+    fn belongs_to_workspace(&self, entry: &super::SessionIndexEntry) -> bool {
+        entry.revision_id.as_deref() == Some(self.revision.revision_id())
+            || entry.workspace.as_deref() == Some(self.workspace.as_path())
     }
 
     fn resolve_session(&self, selector: &str) -> Result<String, InterpreterError> {

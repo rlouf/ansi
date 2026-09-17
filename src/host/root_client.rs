@@ -20,6 +20,7 @@ use serde_json::Value;
 
 use super::BackendError;
 use super::journal_read::JournalRead;
+use super::session_index::SessionIndexEntry;
 
 /// A connection attached at the namespace's root, where the runtime's
 /// journal and project files are. One request at a time, from any thread.
@@ -104,6 +105,17 @@ impl RootClient {
     /// Returns [`BackendError`] when the directory cannot be listed.
     pub fn list(&self, path: &str) -> Result<Vec<String>, BackendError> {
         Ok(self.client().list(path)?)
+    }
+
+    /// Reads `sessions/index`: every session the runtime records, one
+    /// entry each, in one request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the index cannot be read.
+    pub fn session_index(&self) -> Result<Vec<SessionIndexEntry>, BackendError> {
+        let bytes = self.read_raw("sessions/index")?;
+        Ok(self.records(&bytes, "sessions/index")?)
     }
 
     /// Reads one JSON file as a value, or none when there is no such file.
