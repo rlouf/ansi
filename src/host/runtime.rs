@@ -434,12 +434,22 @@ impl Runtime {
         revision: ProjectRevision,
         agent_runner: Arc<AgentRunner>,
     ) -> Result<Self, RuntimeError> {
+        Self::start_with_test_lanes(database_path, revision, agent_runner, Lanes::server())
+    }
+
+    #[cfg(test)]
+    fn start_with_test_lanes(
+        database_path: impl AsRef<Path>,
+        revision: ProjectRevision,
+        agent_runner: Arc<AgentRunner>,
+        lanes: Lanes,
+    ) -> Result<Self, RuntimeError> {
         Self::start_inner(
             database_path.as_ref(),
             revision,
             Some(agent_runner),
             None,
-            Lanes::server(),
+            lanes,
         )
     }
 

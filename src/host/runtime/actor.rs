@@ -222,6 +222,8 @@ pub struct Lanes {
     pub(super) interactive: usize,
     pub(super) delegated: usize,
     pub(super) background: usize,
+    /// How long a running agent goes between renewing its claim.
+    pub(super) heartbeat_ms: i64,
 }
 
 impl Lanes {
@@ -230,6 +232,7 @@ impl Lanes {
             interactive: INTERACTIVE_CAPACITY,
             delegated: SUBAGENT_CAPACITY,
             background: AGENT_CAPACITY,
+            heartbeat_ms: AGENT_HEARTBEAT_MS,
         }
     }
 
@@ -238,7 +241,16 @@ impl Lanes {
             interactive: INTERACTIVE_CAPACITY,
             delegated: SUBAGENT_CAPACITY,
             background: 0,
+            heartbeat_ms: AGENT_HEARTBEAT_MS,
         }
+    }
+
+    /// A test's runtime renews claims this often, so a test of expiry need
+    /// not wait a real heartbeat.
+    #[cfg(test)]
+    pub(super) fn with_heartbeat_ms(mut self, heartbeat_ms: i64) -> Self {
+        self.heartbeat_ms = heartbeat_ms;
+        self
     }
 
     pub(super) fn configured(mut self) -> Result<Self, RuntimeError> {
@@ -931,7 +943,7 @@ pub(super) fn fill_agent_lane(
             ActiveAgent {
                 claim,
                 cancellation,
-                heartbeat_at_ms: now_ms.saturating_add(AGENT_HEARTBEAT_MS),
+                heartbeat_at_ms: now_ms.saturating_add(state.lanes.heartbeat_ms),
                 thread,
                 lane,
                 session,
@@ -1109,7 +1121,7 @@ pub(super) fn renew_due_agents(
         }
         let renewed = dispatch.renew_claim(&active.claim, AGENT_LEASE_MS, now_ms)?;
         if renewed {
-            active.heartbeat_at_ms = now_ms.saturating_add(AGENT_HEARTBEAT_MS);
+            active.heartbeat_at_ms = now_ms.saturating_add(state.lanes.heartbeat_ms);
             changed = true;
         } else {
             let _cancelled = active
@@ -1132,7 +1144,7 @@ pub(super) fn renew_due_agents(
                     runtime_identity(now_ms),
                 ),
             )?;
-            active.heartbeat_at_ms = now_ms.saturating_add(AGENT_HEARTBEAT_MS);
+            active.heartbeat_at_ms = now_ms.saturating_add(state.lanes.heartbeat_ms);
             changed = true;
         }
     }

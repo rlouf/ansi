@@ -22,9 +22,9 @@ use serde_json::{Value, json};
 use crate::host::CancellationToken;
 
 use super::{
-    AGENT_HEARTBEAT_MS, ActiveAgent, ActorState, AgentEventSink, AgentExecution,
-    AgentExecutionError, Runtime, RuntimeCommand, RuntimeError, current_time_ms,
-    fail_claimed_agent, format_timestamp, runtime_identity,
+    ActiveAgent, ActorState, AgentEventSink, AgentExecution, AgentExecutionError, Runtime,
+    RuntimeCommand, RuntimeError, current_time_ms, fail_claimed_agent, format_timestamp,
+    runtime_identity,
 };
 
 const TARGET: &str = "__ansi_exec";
@@ -308,7 +308,7 @@ pub(super) fn start(
         ActiveAgent {
             claim: claim.clone(),
             cancellation,
-            heartbeat_at_ms: now_ms.saturating_add(AGENT_HEARTBEAT_MS),
+            heartbeat_at_ms: now_ms.saturating_add(state.lanes.heartbeat_ms),
             thread,
             lane,
             session: attempt

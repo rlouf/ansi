@@ -1846,9 +1846,22 @@ fn runtime_lease_removes_only_stale_lifecycle_sockets() {
     let runtime = UnixListener::bind(paths.socket()).expect("the stale fixture must bind");
     drop(runtime);
 
-    let reconciled = lease
-        .reconcile_stale_sockets()
-        .expect("stale sockets must reconcile");
+    // A stale socket in the world belongs to a dead process, whose listener
+    // the kernel closed long ago. Here the listener was closed a moment
+    // ago, and macOS finishes that asynchronously, so under load a connect
+    // may still succeed briefly; the reconciliation is retried until the
+    // close has landed.
+    let mut reconciled = lease.reconcile_stale_sockets();
+    for _ in 0..50 {
+        match &reconciled {
+            Err(error) if error.reason() == "socket_live" => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                reconciled = lease.reconcile_stale_sockets();
+            }
+            _settled => break,
+        }
+    }
+    let reconciled = reconciled.expect("stale sockets must reconcile");
 
     assert_eq!(reconciled.runtime, RuntimeSocketDisposition::RemovedStale);
     assert!(!paths.socket().exists());

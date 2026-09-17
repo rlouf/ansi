@@ -15,7 +15,8 @@ fn expired_active_turn_is_cancelled_before_it_can_be_reclaimed() {
     let (started, received) = mpsc::channel();
     let (release, released) = mpsc::channel();
     let released = Arc::new(Mutex::new(released));
-    let runtime = Runtime::start_with_test_agent_runner(
+    const HEARTBEAT_MS: i64 = 200;
+    let runtime = Runtime::start_with_test_lanes(
         &database,
         project(temporary.path()),
         Arc::new(move |task, cancellation| {
@@ -26,6 +27,7 @@ fn expired_active_turn_is_cancelled_before_it_can_be_reclaimed() {
                 .recv_timeout(Duration::from_secs(30));
             completed_agent_execution()
         }),
+        Lanes::server().with_heartbeat_ms(HEARTBEAT_MS),
     )
     .unwrap();
     runtime.ingest(draft(0)).unwrap();
@@ -37,7 +39,7 @@ fn expired_active_turn_is_cancelled_before_it_can_be_reclaimed() {
             connection
                 .execute("UPDATE queue_claims SET claimed_until = claimed_at + 1", [])
                 .unwrap();
-            thread::sleep(Duration::from_millis(AGENT_HEARTBEAT_MS as u64 + 100));
+            thread::sleep(Duration::from_millis(HEARTBEAT_MS as u64 + 100));
         })
         .unwrap();
     runtime.status().unwrap();
@@ -115,11 +117,26 @@ fn plugin_grants_follow_the_agent_declaration() {
 }
 
 fn project(root: &Path) -> ProjectRevision {
+    project_with_front_matter(root, "")
+}
+
+/// A project whose worker retries after `backoff_seconds`, so a test of a
+/// retry need not wait the default five seconds.
+fn project_with_retry_backoff(root: &Path, backoff_seconds: f64) -> ProjectRevision {
+    project_with_front_matter(
+        root,
+        &format!("retry:\n  backoff_seconds: {backoff_seconds}\n"),
+    )
+}
+
+fn project_with_front_matter(root: &Path, extra: &str) -> ProjectRevision {
     let agents = root.join("agents");
     fs::create_dir_all(&agents).expect("agents directory");
     fs::write(
         agents.join("worker.md"),
-        "---\nname: Worker\ndescription: Routes events.\naccepts: [example.created]\n---\nWork.\n",
+        format!(
+            "---\nname: Worker\ndescription: Routes events.\naccepts: [example.created]\n{extra}---\nWork.\n"
+        ),
     )
     .expect("agent source");
     ProjectRevision::load(root).expect("project revision")
@@ -1269,7 +1286,7 @@ fn agent_lane_runs_four_independent_agents_in_parallel() {
 fn queued_turns_keep_their_own_context_across_restart_and_retry() {
     let temporary = TempDir::new().unwrap();
     let database = temporary.path().join("ansi.sqlite");
-    let revision = project(temporary.path());
+    let revision = project_with_retry_backoff(temporary.path(), 0.05);
     let runtime = Runtime::start_without_agents_for_test(&database, revision.clone()).unwrap();
     let contexts = [
         InvocationContext::Shell {
