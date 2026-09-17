@@ -46,9 +46,13 @@ no name at the root, where the host mounts what only a trusted client may
 see.
 
 The **server** (`host/server.rs`) owns one runtime for one state directory,
-binds that socket, and mounts the root (`host/root.rs`): `status`, `ctl`,
-`journal/read` and `journal/publish`, `project/revisions` and
-`project/record`, `sessions/ctl`, `plugins/lease` and `plugins/release`.
+binds that socket, and mounts the root (`host/root.rs`): `status` and
+`ctl`; `journal/` with one event, one object, and one queue item per path,
+every attempt, `publish`, and `query`, the one file that takes a question,
+because a filtered read of events is the one thing a directory cannot
+answer; `sessions/`, every session as the directory `/agents/self` shows
+it; `project/revisions` and `project/record`; `plugins/lease` and
+`plugins/release`.
 It keeps two kinds of request apart. Reads go to a pool of read-only
 database connections (`host/journal_read.rs`), and the session actions that
 only look, listing sessions, showing one, reading its questions, go there
@@ -161,16 +165,19 @@ next `ansi '…'` continues the same session.
 
 ## One door
 
-The model reaches the journal through files. So does the frontend now:
+The model reaches the journal through files. So does everyone else now.
 `attach` reads `/agents/self`, the session's own view in the shape a child
-already has, and `ansi sessions`, `ansi status`, and `ansi stop` read and
-write the root's files. The protocol the frontend used to speak, ipc-v0,
-is gone with its crate, its spec, and the three host modules that carried
-it. The only protocol in the tree is 9P, and a frontend in any language
-that can open a socket and pack little-endian integers is a client of it
-without reading anything of ours but the `help` files. What remains, in
-PLAN.md, is the plugin shim's line of JSON to the host's broker, and the
-plain 9P2000 dialect that would let the oldest clients in.
+already has. `ansi sessions` writes a line to a parent's `agents/new` or a
+session's `ctl` and reads a `status`; `ansi status` and `ansi stop` read
+the root's `status` and write its `ctl`. A person's shell, holding a
+plugin lease, attaches to the private socket with the lease's token as its
+name and reaches its session's tools the way the guest does. The protocol
+the frontend used to speak, ipc-v0, is gone with its crate, its spec, and
+the three host modules that carried it, and the broker that stood between
+a shell and the tree is gone with its socket. The only protocol in the tree
+is 9P, in both its dialects, and a client in any language that can open a
+socket and pack little-endian integers is a client of it without reading
+anything of ours but the `help` files.
 
 ## What the story requires of the code
 

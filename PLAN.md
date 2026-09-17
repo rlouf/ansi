@@ -13,7 +13,7 @@ doing changed about the plan.
 | 3. Actor-held state | the actor publishes an executor view after each batch; list, show, questions answer from the reader pool | no durable lease rows: the live handles die with the runtime and the journal already records executor open and close |
 | 4. Two streams | one ordered client stream of events, observations, and gaps | wire method names unchanged; the merge is in the client and the spec text |
 | 5. Two front doors | `/agents` with `self` beside the children; the frontend submits, cancels, and follows turns through `/agents/self` and reads the rest from root files | no `turns/<n>/`: `messages` and `events` carried what `attach` needs; observations ride `events` rather than a `progress` file the frontend reads |
-| 6. One protocol | `crates/ipc`, `spec/ipc-v0.md`, `host/remote.rs`, `host/local_socket.rs`, `host/control.rs` deleted; one socket, one dialect | plugins were never ipc peers: the shim's line to the broker is JSON lines now, not 9P |
+| 6. One protocol | `crates/ipc` and its spec deleted; one socket; both 9P dialects; the plugin shim a 9P client of its lease's alias actor, the broker gone | plugins were never ipc peers, so the shim's redesign was a transport swap after all |
 
 ## 1. One word per thing, one layer down
 
@@ -246,18 +246,32 @@ namespace, and `RuntimePaths::socket` names it; the control socket is
 gone from the lifecycle and its metadata. `crates/ninep` is the only
 protocol in the tree.
 
-**Still open.**
+**Landed too, 2026-09-17.**
 
-- The shim's line to the broker is the one exchange that is not 9P. The
-  Plan 9 shape is a per-lease actor named by the lease token, the shim a
-  private 9P client of it, and the broker's argv-to-tool translation
-  moved into the shim; that is a redesign of the plugin path, not a
-  transport swap, and it waits for its own item.
-- The plain 9P2000 dialect. The guest mounts 9P2000.L and rs9p as vendored
-  answers only that; most third-party clients speak the older dialect.
-  Accepting both is a fallback in the `Tversion` handshake plus the plain
-  dialect's open and stat messages, and it is what makes "a frontend in
-  any language" true rather than mostly true.
+- The root's files have the shape of files. `journal/read` and
+  `sessions/ctl` took a record naming an operation; now one event is
+  `journal/events/ID`, one object `journal/objects/ID`, one queue item
+  `journal/queue/ID/` with `item.json` and `attempts`, and one session
+  `sessions/ID/`, the same directory `/agents/self` shows, reached by id,
+  name, or unambiguous prefix. The one question a directory cannot answer,
+  a filtered read of events, is `journal/query`: the filter written as a
+  line, the events read back, as Plan 9's connection server answers a
+  query. A session's directory grew `session.json`, `questions`,
+  `turns/N/`, and its own `agents/`, and its `ctl` carries the whole
+  session-control vocabulary.
+- The plain 9P2000 dialect. The vendored codec gained the eight messages
+  it had commented out and the Plan 9 stat record; a connection negotiates
+  either dialect and the translation lives in the connection loop alone.
+  A raw 9P2000 client in the socket tests stats, opens, reads, lists, and
+  is refused in words.
+- The plugin shim. The broker's argv-to-tool translation had already gone;
+  what remained was a token check and four 9P calls made on the shell's
+  behalf. Now a lease's token is a second name of the session's actor at
+  the root of the private socket, the shim attaches with it and makes the
+  calls itself, and releasing the lease takes the name away. The broker
+  socket, its listener, and its line protocol are deleted. Every client of
+  the runtime, the guest, the frontend, the CLI, and a person's shell, is a
+  9P client of one tree.
 
 ## Order and shape
 
