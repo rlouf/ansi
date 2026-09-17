@@ -4,9 +4,11 @@
 //!
 //! A frontend reads and steers one session through `/agents/self`. What is
 //! not about one session lives here: reading the journal at large, appending
-//! a fact, fetching or recording a revision. These are files for the host's
-//! own clients; a private connection, a guest's, cannot walk to them, and the
-//! namespace enforces that, not this module.
+//! a fact, fetching or recording a revision, the full session-control
+//! vocabulary `ansi sessions` speaks, plugin leases for a person's shell,
+//! and the runtime's own `ctl`. These are files for the host's own clients;
+//! a private connection, a guest's, cannot walk to them, and the namespace
+//! enforces that, not this module.
 
 use std::io;
 use std::sync::Arc;
@@ -16,14 +18,49 @@ use serde_json::{Map, Value, json};
 
 use super::server::ApplicationState;
 
+/// Asks the host process to stop.
+pub(crate) type Shutdown = Arc<dyn Fn() + Send + Sync>;
+
 /// The root entries for `state`, served by the runtime `instance_id` names.
-pub(crate) fn entries(state: &Arc<ApplicationState>, instance_id: &str) -> Vec<(String, Entry)> {
+pub(crate) fn entries(
+    state: &Arc<ApplicationState>,
+    instance_id: &str,
+    shutdown: Shutdown,
+) -> Vec<(String, Entry)> {
     vec![
         (
             "status".to_owned(),
             Entry::View(Arc::new(Status {
+                state: Arc::clone(state),
                 instance_id: instance_id.to_owned(),
             })),
+        ),
+        (
+            "ctl".to_owned(),
+            Entry::Control(Arc::new(Ctl {
+                state: Arc::clone(state),
+                shutdown,
+            })),
+        ),
+        (
+            "sessions".to_owned(),
+            directory(vec![(
+                "ctl".to_owned(),
+                Entry::Control(Arc::new(Sessions(Arc::clone(state)))),
+            )]),
+        ),
+        (
+            "plugins".to_owned(),
+            directory(vec![
+                (
+                    "lease".to_owned(),
+                    Entry::Control(Arc::new(Lease(Arc::clone(state)))),
+                ),
+                (
+                    "release".to_owned(),
+                    Entry::Control(Arc::new(Release(Arc::clone(state)))),
+                ),
+            ]),
         ),
         (
             "journal".to_owned(),
@@ -89,14 +126,105 @@ fn record(line: &[u8]) -> io::Result<Map<String, Value>> {
     }
 }
 
-/// `status`: which runtime this is.
+/// `status`: which runtime this is, and what it serves.
 struct Status {
+    state: Arc<ApplicationState>,
     instance_id: String,
 }
 
 impl View for Status {
     fn read(&self) -> io::Result<Vec<u8>> {
-        Ok(line(&json!({"instance_id": self.instance_id})))
+        let mut status = self.state.status_document().map_err(io::Error::other)?;
+        status["instance_id"] = Value::String(self.instance_id.clone());
+        Ok(line(&status))
+    }
+}
+
+/// `ctl`: the runtime's own controls, one per line: `{"op":"serve"}` loads
+/// the workspace's agents and serves them, `{"op":"reload"}` loads them for
+/// future ingress, `{"op":"shutdown"}` stops the host once the reply is out.
+struct Ctl {
+    state: Arc<ApplicationState>,
+    shutdown: Shutdown,
+}
+
+impl Control for Ctl {
+    fn write(&self, line_bytes: &[u8]) -> io::Result<Vec<u8>> {
+        let request = record(line_bytes)?;
+        let reply = match request.get("op").and_then(Value::as_str) {
+            Some("serve") => self.state.serve_workspace().map_err(io::Error::other)?,
+            Some("reload") => self.state.reload_project().map_err(io::Error::other)?,
+            Some("shutdown") => {
+                (self.shutdown)();
+                json!({"stopping": true})
+            }
+            _other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "op must be serve, reload, or shutdown",
+                ));
+            }
+        };
+        Ok(line(&reply))
+    }
+}
+
+/// `sessions/ctl`: one session-control request per line, in the vocabulary
+/// `ansi sessions` speaks, `{"action":...}` with the action's fields.
+struct Sessions(Arc<ApplicationState>);
+
+impl Control for Sessions {
+    fn write(&self, line_bytes: &[u8]) -> io::Result<Vec<u8>> {
+        let reply = self
+            .0
+            .session_control(record(line_bytes)?)
+            .map_err(io::Error::other)?;
+        Ok(line(&reply))
+    }
+}
+
+/// `plugins/lease`: `{"session":ID,"pid":N}` leases the plugin programs
+/// for a person's shell; the reply names the lease and its secret's file.
+struct Lease(Arc<ApplicationState>);
+
+impl Control for Lease {
+    fn write(&self, line_bytes: &[u8]) -> io::Result<Vec<u8>> {
+        let request = record(line_bytes)?;
+        let session = request
+            .get("session")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "a lease names a session")
+            })?;
+        let pid = request
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid > 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a lease names a pid"))?;
+        let reply = self
+            .0
+            .lease_plugins(session, pid)
+            .map_err(io::Error::other)?;
+        Ok(line(&reply))
+    }
+}
+
+/// `plugins/release`: `{"lease_id":ID}` ends a lease.
+struct Release(Arc<ApplicationState>);
+
+impl Control for Release {
+    fn write(&self, line_bytes: &[u8]) -> io::Result<Vec<u8>> {
+        let request = record(line_bytes)?;
+        let lease_id = request
+            .get("lease_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "a release names a lease")
+            })?;
+        Ok(line(&self.0.release_plugins(lease_id)))
     }
 }
 

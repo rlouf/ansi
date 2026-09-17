@@ -146,6 +146,8 @@ impl Server {
     pub fn serve_named(&self, path: impl AsRef<Path>, resolver: Resolver) -> io::Result<Listener> {
         let path = path.as_ref().to_path_buf();
         let listener = std::os::unix::net::UnixListener::bind(&path)?;
+        // Attaching by name is the trusted client's privilege: the owner's.
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
         let _context = self.handle.enter();
         let listener = tokio::net::UnixListener::from_std(listener)?;

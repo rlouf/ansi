@@ -123,10 +123,6 @@ impl RemoteError {
             message: message.into(),
         }
     }
-
-    pub(crate) fn from_display(error: impl std::fmt::Display) -> Self {
-        Self::new(error.to_string())
-    }
 }
 
 impl std::fmt::Display for RemoteError {

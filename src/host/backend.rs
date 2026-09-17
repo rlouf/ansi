@@ -138,11 +138,26 @@ pub struct Backend {
 
 /// A connection attached at the namespace's root, where the runtime's
 /// journal and project files are. One request at a time, from any thread.
-pub(crate) struct RootClient(std::sync::Mutex<Client>);
+pub struct RootClient(std::sync::Mutex<Client>);
 
 impl RootClient {
-    fn attach(namespace: &Path) -> Result<Self, BackendError> {
+    /// Attaches at the root of the namespace served at `namespace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the socket refuses the connection.
+    pub fn attach(namespace: &Path) -> Result<Self, BackendError> {
         Ok(Self(std::sync::Mutex::new(Client::attach(namespace, "")?)))
+    }
+
+    /// Attaches through the namespace socket served beside the application
+    /// socket `socket`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the socket refuses the connection.
+    pub fn attach_beside(socket: &Path) -> Result<Self, BackendError> {
+        Self::attach(&super::runtime_services::RuntimePaths::namespace_socket_beside(socket))
     }
 
     fn client(&self) -> std::sync::MutexGuard<'_, Client> {
@@ -151,13 +166,24 @@ impl RootClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn call(&self, path: &str, record: &Value) -> Result<Value, BackendError> {
+    /// Writes one JSON record to a control file and returns its JSON reply.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] with the control file's refusal, or the
+    /// transport's failure.
+    pub fn call(&self, path: &str, record: &Value) -> Result<Value, BackendError> {
         let reply = self.client().call(path, format!("{record}\n").as_bytes())?;
         serde_json::from_slice(&reply)
             .map_err(|error| BackendError(format!("the runtime's reply is invalid: {error}")))
     }
 
-    fn read(&self, path: &str) -> Result<Value, BackendError> {
+    /// Reads one JSON file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the file cannot be read or is not JSON.
+    pub fn read(&self, path: &str) -> Result<Value, BackendError> {
         let bytes = self.client().read(path)?;
         serde_json::from_slice(&bytes)
             .map_err(|error| BackendError(format!("the runtime's file is invalid: {error}")))

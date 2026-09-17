@@ -380,6 +380,12 @@ impl LocalSocketServer {
         self.host_shutdown.subscribe()
     }
 
+    /// The sender behind [`LocalSocketServer::host_shutdown`], for another
+    /// door that may ask the host to stop.
+    pub fn host_shutdown_sender(&self) -> watch::Sender<bool> {
+        self.host_shutdown.clone()
+    }
+
     /// Reports whether the listener task stopped before explicit shutdown.
     pub fn is_finished(&self) -> bool {
         self.task.as_ref().is_none_or(JoinHandle::is_finished)

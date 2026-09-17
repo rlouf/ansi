@@ -1861,7 +1861,7 @@ fn the_host_names_its_model_without_touching_the_provider() {
 
 #[test]
 fn an_attached_frontend_reads_the_session_through_the_socket_alone() {
-    use ansi::host::{IpcClient, JournalClient, JournalRead};
+    use ansi::host::{JournalClient, JournalRead, RootClient};
     let fixture = Fixture::new(vec![
         answer_stream(&["Served."]),
         answer_stream(&["Rejoined."]),
@@ -1915,8 +1915,8 @@ fn an_attached_frontend_reads_the_session_through_the_socket_alone() {
     );
     rejoined.shutdown().expect("detaching is clean");
 
-    // The journal read method answers the projections' primitive reads.
-    let client = IpcClient::connect(&server.socket).expect("a client connects");
+    // The namespace's journal/read file answers the projections' primitive reads.
+    let client = RootClient::attach_beside(&server.socket).expect("a client attaches");
     let journal = JournalClient::new(&client);
     assert_eq!(
         journal
@@ -1944,7 +1944,7 @@ fn an_attached_frontend_reads_the_session_through_the_socket_alone() {
 
 #[test]
 fn attached_journal_pages_large_histories_in_both_cursor_orders() {
-    use ansi::host::{Backend, IpcClient, JournalClient, JournalRead};
+    use ansi::host::{Backend, JournalClient, JournalRead, RootClient};
     use ansi_journal::{DraftEvent, Event, EventFilter};
 
     let fixture = Fixture::new(Vec::new());
@@ -1973,7 +1973,7 @@ fn attached_journal_pages_large_histories_in_both_cursor_orders() {
             ))
             .unwrap();
     }
-    let client = IpcClient::connect(&server.socket).unwrap();
+    let client = RootClient::attach_beside(&server.socket).unwrap();
     let journal = JournalClient::new(&client);
     let filter = EventFilter {
         event_type: Some("test.large-history".to_owned()),

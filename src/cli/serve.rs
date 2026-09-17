@@ -1,10 +1,9 @@
 //! Runs the runtime as a foreground server and reports on or stops one.
 //!
 //! `ansi serve` owns the runtime lease for one state directory, starts the
-//! runtime actor with the workspace's declared agents, and answers ipc-v0
-//! clients on two Unix sockets: the application socket for events and
-//! status, and the control socket for health and shutdown. `ansi status` and
-//! `ansi stop` are clients of the control socket.
+//! runtime actor with the workspace's declared agents, and serves its
+//! namespace. `ansi status` and `ansi stop` read the namespace root's
+//! `status` file and write its `ctl`.
 
 use std::fs::{self, File};
 use std::io::{self, Write as _};
@@ -14,14 +13,13 @@ use std::time::Duration;
 use clap::Args;
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 use serde::Serialize;
-use serde_json::Map;
 
 use crate::host::runtime_services::{
     RuntimeLease, RuntimeMetadata, RuntimeOwnerMode, RuntimePaths, RuntimePhase,
 };
 use crate::host::{
-    ActiveProjectStatus, ApplicationState, ControlClient, OwnedRuntime, OwnedRuntimeStart,
-    OwnershipError, RemoteError, RuntimeStatus, Server, check_project_models,
+    ActiveProjectStatus, ApplicationState, OwnedRuntime, OwnedRuntimeStart, OwnershipError,
+    RootClient, RuntimeStatus, Server, check_project_models,
 };
 
 use super::args::SharedArgs;
@@ -233,20 +231,35 @@ async fn status_report(paths: &RuntimePaths) -> StatusReport {
 
 async fn query_running_runtime(
     report: &StatusReport,
-) -> Result<(ActiveProjectStatus, RuntimeStatus), RemoteError> {
+) -> Result<(ActiveProjectStatus, RuntimeStatus), String> {
     let instance_id = report
         .instance_id
         .as_deref()
-        .ok_or_else(|| RemoteError::new("running metadata has no instance id"))?;
+        .ok_or_else(|| "running metadata has no instance id".to_owned())?;
     let socket = report
         .socket
         .as_deref()
-        .ok_or_else(|| RemoteError::new("running metadata has no socket"))?;
-    let mut client = ControlClient::connect(socket).await?;
-    client.verify_instance(instance_id)?;
-    let project = client.active_project().await?;
-    let status = client.runtime_status().await?;
-    Ok((project, status))
+        .ok_or_else(|| "running metadata has no socket".to_owned())?;
+    let status = runtime_status(socket, instance_id)?;
+    let project = serde_json::from_value(status["project"].clone())
+        .map_err(|error| format!("the runtime's project status is invalid: {error}"))?;
+    let runtime = serde_json::from_value(status["runtime"].clone())
+        .map_err(|error| format!("the runtime's status is invalid: {error}"))?;
+    Ok((project, runtime))
+}
+
+/// Reads the `status` file of the runtime serving beside `socket`, and
+/// checks it is the instance the metadata names.
+fn runtime_status(socket: &Path, instance_id: &str) -> Result<serde_json::Value, String> {
+    let client = RootClient::attach_beside(socket).map_err(|error| error.to_string())?;
+    let status = client.read("status").map_err(|error| error.to_string())?;
+    let found = status["instance_id"].as_str().unwrap_or_default();
+    if found != instance_id {
+        return Err(format!(
+            "the runtime answering is instance {found:?}, not {instance_id:?}"
+        ));
+    }
+    Ok(status)
 }
 
 pub(super) fn run_stop(shared: SharedArgs) -> Result<u8, CliError> {
@@ -370,10 +383,9 @@ async fn join_running_runtime(
     let report = probe_runtime(paths).await;
     match report.pid {
         Some(pid) if report.status == DaemonStatus::Running => {
-            let client =
-                crate::host::IpcClient::connect(paths.socket()).map_err(session_backend_error)?;
-            client
-                .request("ansi.runtime.serve", Map::new())
+            RootClient::attach_beside(paths.socket())
+                .map_err(session_backend_error)?
+                .call("ctl", &serde_json::json!({"op": "serve"}))
                 .map_err(session_backend_error)?;
             println!("Runtime is already running.\nPID: {pid}");
             Ok(0)
@@ -476,18 +488,24 @@ async fn probe_runtime(paths: &RuntimePaths) -> StatusReport {
     if metadata.phase == RuntimePhase::Stopping {
         return StatusReport::from_metadata(DaemonStatus::Stopping, paths, metadata, None);
     }
+    let (socket, instance_id) = (metadata.socket.clone(), metadata.instance_id.clone());
     let health = tokio::time::timeout(
         HEALTH_TIMEOUT,
-        control_health(&metadata.control_socket, &metadata.instance_id),
+        tokio::task::spawn_blocking(move || {
+            runtime_status(&socket, &instance_id).map(|_status| ())
+        }),
     )
     .await;
     match health {
-        Ok(Ok(())) => StatusReport::from_metadata(DaemonStatus::Running, paths, metadata, None),
-        Ok(Err(error)) => StatusReport::from_metadata(
+        Ok(Ok(Ok(()))) => StatusReport::from_metadata(DaemonStatus::Running, paths, metadata, None),
+        Ok(Ok(Err(error))) => {
+            StatusReport::from_metadata(DaemonStatus::Degraded, paths, metadata, Some(error))
+        }
+        Ok(Err(join)) => StatusReport::from_metadata(
             DaemonStatus::Degraded,
             paths,
             metadata,
-            Some(error.to_string()),
+            Some(join.to_string()),
         ),
         Err(_elapsed) => StatusReport::from_metadata(
             DaemonStatus::Degraded,
@@ -549,17 +567,16 @@ async fn stop(paths: &RuntimePaths) -> Result<u8, CliError> {
                 .instance_id
                 .as_deref()
                 .ok_or_else(|| usage_error("running metadata has no instance id"))?;
-            let control_socket = report
-                .control_socket
+            let socket = report
+                .socket
                 .as_deref()
-                .ok_or_else(|| usage_error("running metadata has no control socket"))?;
-            let mut client = ControlClient::connect(control_socket)
-                .await
-                .map_err(session_backend_error)?;
-            client
-                .verify_instance(instance_id)
-                .map_err(session_backend_error)?;
-            client.shutdown().await.map_err(session_backend_error)?;
+                .ok_or_else(|| usage_error("running metadata has no socket"))?;
+            runtime_status(socket, instance_id).map_err(session_backend_error)?;
+            // The host stops once the reply is out; a reply lost to the stop
+            // itself is not a failure.
+            let _stopping = RootClient::attach_beside(socket)
+                .map_err(session_backend_error)?
+                .call("ctl", &serde_json::json!({"op": "shutdown"}));
             wait_until_stopped(paths)
                 .await
                 .map_err(session_backend_error)?;
@@ -616,10 +633,4 @@ async fn wait_until_stopped(paths: &RuntimePaths) -> Result<(), String> {
         }
         tokio::time::sleep(STOP_POLL).await;
     }
-}
-
-async fn control_health(path: &Path, instance_id: &str) -> Result<(), RemoteError> {
-    let mut client = ControlClient::connect(path).await?;
-    client.verify_instance(instance_id)?;
-    client.ping().await
 }

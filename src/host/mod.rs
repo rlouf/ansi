@@ -9,7 +9,6 @@ use serde_json::{Map, Value};
 mod agents;
 pub mod backend;
 mod codex_auth;
-mod control;
 mod environment;
 pub mod filesystem;
 mod host_model;
@@ -34,9 +33,8 @@ mod subagents;
 pub(crate) mod terminal;
 mod timeline;
 
-pub use backend::{Backend, BackendError, ProgressSource, SubmittedTurn, TurnProgress};
+pub use backend::{Backend, BackendError, ProgressSource, RootClient, SubmittedTurn, TurnProgress};
 pub use codex_auth::{CodexAuthError, CredentialStore, codex_credentials};
-pub(crate) use control::ControlClient;
 pub use environment::{namespace_actor, namespace_socket};
 pub(crate) use interactive::FollowedTurn;
 pub use interactive::{

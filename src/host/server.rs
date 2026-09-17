@@ -165,39 +165,9 @@ impl ApplicationState {
             "agents.list" => self.without_parameters(&request, Self::active_project),
             "project.reload" => self.without_parameters(&request, Self::reload),
             "ansi.runtime.serve" => self.without_parameters(&request, Self::serve_project),
-            "ansi.sessions" => {
-                if request
-                    .params
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .is_some_and(|action| action.starts_with('_'))
-                {
-                    return Err(application_error(
-                        "session_control_rejected",
-                        "this operation belongs to the runtime executor",
-                    ));
-                }
-                if request.params.contains_key("origin") {
-                    return Err(application_error(
-                        "session_control_rejected",
-                        "the request origin is set by the runtime, not by clients",
-                    ));
-                }
-                if crate::host::runtime::session_read_action(&request.params) {
-                    let executors = self.runtime.executor_views();
-                    let params = request.params;
-                    return self
-                        .readers
-                        .read(move |dispatch| {
-                            crate::host::runtime::answer_session_read(dispatch, &executors, params)
-                        })
-                        .map_err(|error| application_error("dispatch_unavailable", error))?
-                        .map_err(|error| application_error("session_control_rejected", error));
-                }
-                self.runtime
-                    .session_control(request.params)
-                    .map_err(|error| application_error("session_control_rejected", error))
-            }
+            "ansi.sessions" => self
+                .session_control(request.params)
+                .map_err(|error| application_error("session_control_rejected", error)),
             "ansi.plugin.lease" => self.plugin_lease(request.params),
             "ansi.plugin.release" => self.plugin_release(request.params),
             "events.publish" => self.publish(request.params),
@@ -230,6 +200,135 @@ impl ApplicationState {
         handler(self)
     }
 
+    /// One session-control request from a client: what `ansi sessions` and
+    /// the session files send. Reads are answered from the reader pool with
+    /// the actor's published executor view; writes go to the actor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the request is refused or fails.
+    pub(crate) fn session_control(
+        &self,
+        params: Map<String, Value>,
+    ) -> Result<Value, RuntimeError> {
+        if params
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|action| action.starts_with('_'))
+        {
+            return Err(RuntimeError::new(
+                "this operation belongs to the runtime executor",
+            ));
+        }
+        if params.contains_key("origin") {
+            return Err(RuntimeError::new(
+                "the request origin is set by the runtime, not by clients",
+            ));
+        }
+        if crate::host::runtime::session_read_action(&params) {
+            let executors = self.runtime.executor_views();
+            return self.readers.read(move |dispatch| {
+                crate::host::runtime::answer_session_read(dispatch, &executors, params)
+            })?;
+        }
+        self.runtime.session_control(params)
+    }
+
+    /// The runtime's identity and what it serves: the active project's
+    /// status and the durable queue and timer state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the runtime cannot report.
+    pub(crate) fn status_document(&self) -> Result<Value, RuntimeError> {
+        Ok(json!({
+            "pid": std::process::id(),
+            "project": self.revision()?.status(),
+            "runtime": self.runtime.status()?,
+        }))
+    }
+
+    /// Reloads the workspace's declared agents and serves them, as
+    /// `ansi serve` beside a running runtime asks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the workspace cannot be loaded.
+    pub(crate) fn serve_workspace(&self) -> Result<Value, RuntimeError> {
+        let project = self.reload_project()?;
+        self.runtime.serve_project()?;
+        Ok(project)
+    }
+
+    /// Reloads the workspace's declared agents for future ingress.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the workspace cannot be loaded.
+    pub(crate) fn reload_project(&self) -> Result<Value, RuntimeError> {
+        let replacement = served_revision(&self.workspace)?;
+        let mut revision = self
+            .revision
+            .lock()
+            .map_err(|_poisoned| RuntimeError::new("the active project state is unavailable"))?;
+        replacement.write(&self.active_project)?;
+        self.runtime.reload(replacement.clone())?;
+        *revision = replacement;
+        Ok(serde_json::to_value(revision.status())?)
+    }
+
+    /// Leases the plugin programs for a person's shell `pid` in `session`;
+    /// the reply names the lease and the owner-only file holding its secret,
+    /// including when no plugins are installed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the plugin service is unavailable.
+    pub(crate) fn lease_plugins(&self, session: &str, pid: u32) -> Result<Value, RuntimeError> {
+        let plugins = self.runtime.plugins();
+        let installed = plugins
+            .installed()
+            .map_err(|error| RuntimeError::new(error.to_string()))?;
+        let mut grants = std::collections::BTreeMap::new();
+        for plugin in &installed {
+            grants.insert(
+                plugin.manifest.name.as_str().to_owned(),
+                ansi_plugin::Grants::new([
+                    ansi_plugin::Permission::Read,
+                    ansi_plugin::Permission::Write,
+                ]),
+            );
+        }
+        let request = crate::host::plugins::LeaseRequest {
+            session_id: session.to_owned(),
+            tool_context: crate::host::services::Context::new(
+                session.to_owned(),
+                "human".into(),
+                self.database.clone(),
+            ),
+            source: ansi_plugin::Source::Human,
+            source_label: "user".to_owned(),
+            grants,
+            web_search: None,
+            event_id: None,
+            journal: self.runtime.fact_journal(),
+        };
+        let lease = plugins
+            .service()
+            .map_err(|error| RuntimeError::new(error.to_string()))?
+            .lease_owned(request, pid)
+            .map_err(|error| RuntimeError::new(error.to_string()))?;
+        Ok(json!({"lease_id": lease.id, "path": lease.path}))
+    }
+
+    /// Ends a person's lease by the id the lease reply named.
+    pub(crate) fn release_plugins(&self, lease_id: &str) -> Value {
+        if let Some(service) = self.runtime.plugins().started() {
+            service.release_owned(lease_id);
+        }
+        json!({"released": true})
+    }
+
     fn active_project(&self) -> Result<Value, ErrorObject> {
         let revision = self
             .revision()
@@ -259,11 +358,8 @@ impl ApplicationState {
     }
 
     fn serve_project(&self) -> Result<Value, ErrorObject> {
-        let project = self.reload()?;
-        self.runtime
-            .serve_project()
-            .map_err(|error| application_error("project_activation_failed", error))?;
-        Ok(project)
+        self.serve_workspace()
+            .map_err(|error| application_error("project_activation_failed", error))
     }
 
     /// Provides filesystem helpers to a person's shell in another process.
@@ -282,41 +378,8 @@ impl ApplicationState {
             .and_then(|pid| u32::try_from(pid).ok())
             .filter(|pid| *pid > 0)
             .ok_or_else(|| invalid_parameter("pid"))?;
-        let plugins = self.runtime.plugins();
-        let installed = plugins
-            .installed()
-            .map_err(|error| application_error("plugins_unavailable", error))?;
-        let mut grants = std::collections::BTreeMap::new();
-        for plugin in &installed {
-            grants.insert(
-                plugin.manifest.name.as_str().to_owned(),
-                ansi_plugin::Grants::new([
-                    ansi_plugin::Permission::Read,
-                    ansi_plugin::Permission::Write,
-                ]),
-            );
-        }
-        let request = crate::host::plugins::LeaseRequest {
-            session_id: session.to_owned(),
-            tool_context: crate::host::services::Context::new(
-                session.to_owned(),
-                "human".into(),
-                self.database.clone(),
-            ),
-            source: ansi_plugin::Source::Human,
-            source_label: "user".to_owned(),
-            grants,
-            web_search: None,
-            event_id: None,
-            journal: self.runtime.fact_journal(),
-        };
-        let service = plugins
-            .service()
-            .map_err(|error| application_error("plugins_unavailable", error))?;
-        let lease = service
-            .lease_owned(request, pid)
-            .map_err(|error| application_error("plugins_unavailable", error))?;
-        Ok(serde_json::json!({"lease_id": lease.id, "path": lease.path}))
+        self.lease_plugins(session, pid)
+            .map_err(|error| application_error("plugins_unavailable", error))
     }
 
     /// Ends a person's lease by the id the lease reply named.
@@ -326,10 +389,7 @@ impl ApplicationState {
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| invalid_parameter("lease_id"))?;
-        if let Some(service) = self.runtime.plugins().started() {
-            service.release_owned(lease_id);
-        }
-        Ok(serde_json::json!({"released": true}))
+        Ok(self.release_plugins(lease_id))
     }
 
     fn publish(&self, params: Map<String, Value>) -> Result<Value, ErrorObject> {
@@ -768,9 +828,16 @@ impl Server {
                 ));
             }
         };
+        let shutdown_requests = control.host_shutdown_sender();
         if let Err(error) = crate::host::environment::mount_root(
             paths.dispatch(),
-            crate::host::root::entries(&state, instance_id),
+            crate::host::root::entries(
+                &state,
+                instance_id,
+                Arc::new(move || {
+                    shutdown_requests.send_replace(true);
+                }),
+            ),
         ) {
             drop(namespace);
             let _cleanup = control.shutdown().await;

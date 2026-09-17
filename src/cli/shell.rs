@@ -236,15 +236,13 @@ fn lease_plugins(database: &str, session: &str, pid: &str) -> Result<u8, CliErro
     if !super::serve::lease_is_held(&paths).map_err(session_backend_error)? {
         return Ok(NO_RUNTIME_SERVING);
     }
-    let client = crate::host::IpcClient::connect(paths.socket()).map_err(session_backend_error)?;
-    let mut params = serde_json::Map::new();
-    params.insert(
-        "session".to_owned(),
-        serde_json::Value::String(session.to_owned()),
-    );
-    params.insert("pid".to_owned(), serde_json::Value::from(pid));
+    let client =
+        crate::host::RootClient::attach_beside(paths.socket()).map_err(session_backend_error)?;
     let reply = client
-        .request("ansi.plugin.lease", params)
+        .call(
+            "plugins/lease",
+            &serde_json::json!({"session": session, "pid": pid}),
+        )
         .map_err(session_backend_error)?;
     let (Some(lease_id), Some(path)) = (reply["lease_id"].as_str(), reply["path"].as_str()) else {
         return Ok(NO_RUNTIME_SERVING);
@@ -267,13 +265,11 @@ fn release_plugins(database: &str, lease_id: &str) -> Result<u8, CliError> {
     if !super::serve::lease_is_held(&paths).unwrap_or(false) {
         return Ok(0);
     }
-    if let Ok(client) = crate::host::IpcClient::connect(paths.socket()) {
-        let mut params = serde_json::Map::new();
-        params.insert(
-            "lease_id".to_owned(),
-            serde_json::Value::String(lease_id.to_owned()),
+    if let Ok(client) = crate::host::RootClient::attach_beside(paths.socket()) {
+        let _released = client.call(
+            "plugins/release",
+            &serde_json::json!({"lease_id": lease_id}),
         );
-        let _released = client.request("ansi.plugin.release", params);
     }
     Ok(0)
 }

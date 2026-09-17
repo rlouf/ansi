@@ -1,9 +1,10 @@
-//! A typed client for the runtime's `ansi.sessions` method.
+//! A typed client for the runtime's session control, the `sessions/ctl`
+//! file at the root of its namespace.
 //!
-//! Every request the CLI sends is a [`SessionAction`], so the wire format is
-//! spelled out once, in [`SessionAction::params`]. Replies stay JSON values
-//! because the runtime owns their shape; the accessors at the bottom name
-//! the few fields the CLI reads.
+//! Every request the CLI sends is a [`SessionAction`], so the record written
+//! to the file is spelled out once, in [`SessionAction::params`]. Replies
+//! stay JSON values because the runtime owns their shape; the accessors at
+//! the bottom name the few fields the CLI reads.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 use super::{CliError, session_backend_error};
-use crate::host::{FollowedTurn, IpcClient};
+use crate::host::{FollowedTurn, RootClient};
 
 /// The variable that carries an executor lease token into a child process.
 pub(super) const LEASE_VARIABLE: &str = "ANSI_EXECUTOR_LEASE";
@@ -144,9 +145,9 @@ impl SessionAction<'_> {
     }
 }
 
-/// A connection to the child service of the runtime serving one database.
+/// A connection to the session control of the runtime serving one database.
 pub(super) struct SessionControlClient {
-    client: IpcClient,
+    client: RootClient,
     socket: PathBuf,
     lease: Option<String>,
 }
@@ -169,7 +170,7 @@ impl SessionControlClient {
     ///
     /// Returns [`CliError`] when the socket does not answer.
     pub(super) fn connect(socket: &Path) -> Result<Self, CliError> {
-        let client = IpcClient::connect(socket).map_err(session_backend_error)?;
+        let client = RootClient::attach_beside(socket).map_err(session_backend_error)?;
         Ok(Self {
             client,
             socket: socket.to_path_buf(),
@@ -202,7 +203,7 @@ impl SessionControlClient {
         loop {
             let value = self
                 .client
-                .request("ansi.sessions", params.clone())
+                .call("sessions/ctl", &Value::Object(params.clone()))
                 .map_err(session_backend_error)?;
             if !action.retries_until_ready() || value["ready"] != false {
                 return Ok(value);
@@ -232,13 +233,13 @@ impl SessionControlClient {
         result
     }
 
-    /// Cancels the run that asked a question this process cannot answer.
-    pub(super) fn cancel_run(&self, session: &str, run: &str, reason: &str) {
-        let params = json!({"session_id": session, "run_id": run, "reason": reason});
-        let Value::Object(params) = params else {
-            return;
-        };
-        let _cancelled = self.client.request("session.cancel", params);
+    /// Cancels the session whose run asked a question this process cannot
+    /// answer; the session's active turn is that run.
+    pub(super) fn cancel_run(&self, session: &str, _run: &str, _reason: &str) {
+        let _cancelled = self.client.call(
+            "sessions/ctl",
+            &json!({"action": "cancel", "id": session, "cascade": false}),
+        );
     }
 }
 
