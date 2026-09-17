@@ -1916,7 +1916,7 @@ fn an_attached_frontend_reads_the_session_through_the_socket_alone() {
     rejoined.shutdown().expect("detaching is clean");
 
     // The namespace's journal/read file answers the projections' primitive reads.
-    let client = RootClient::attach_beside(&server.socket).expect("a client attaches");
+    let client = RootClient::attach(&server.socket).expect("a client attaches");
     let journal = JournalClient::new(&client);
     assert_eq!(
         journal
@@ -1973,7 +1973,7 @@ fn attached_journal_pages_large_histories_in_both_cursor_orders() {
             ))
             .unwrap();
     }
-    let client = RootClient::attach_beside(&server.socket).unwrap();
+    let client = RootClient::attach(&server.socket).unwrap();
     let journal = JournalClient::new(&client);
     let filter = EventFilter {
         event_type: Some("test.large-history".to_owned()),
@@ -2033,7 +2033,6 @@ fn attached_journal_pages_large_histories_in_both_cursor_orders() {
 fn journal_reads_answer_while_the_actor_is_busy() {
     use ansi::host::ApplicationState;
     use ansi::host::runtime_services::RuntimePaths;
-    use ansi_ipc::{Request, RequestId};
 
     let fixture = Fixture::new(Vec::new());
     let state_dir = fixture.root.path().join("state");
@@ -2060,14 +2059,7 @@ fn journal_reads_answer_while_the_actor_is_busy() {
         .expect("the actor picked up the blocking query");
 
     let clock = std::time::Instant::now();
-    let reply = state.handle(Request::new(
-        RequestId::from("read-1".to_owned()),
-        "ansi.journal.read",
-        json!({"read": "list_sessions", "params": {}})
-            .as_object()
-            .cloned()
-            .expect("object parameters"),
-    ));
+    let reply = state.answer_read("list_sessions", serde_json::Map::new());
     let elapsed = clock.elapsed();
     assert!(reply.is_ok(), "{reply:?}");
     assert!(
@@ -2075,14 +2067,12 @@ fn journal_reads_answer_while_the_actor_is_busy() {
         "a journal read waited {elapsed:?} behind the actor"
     );
     let clock = std::time::Instant::now();
-    let listed = state.handle(Request::new(
-        RequestId::from("list-1".to_owned()),
-        "ansi.sessions",
+    let listed = state.session_control(
         json!({"action": "list"})
             .as_object()
             .cloned()
             .expect("object parameters"),
-    ));
+    );
     let elapsed = clock.elapsed();
     assert!(listed.is_ok(), "{listed:?}");
     assert!(
@@ -2252,7 +2242,7 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_agents_self() {
     let session = host.session_name().to_owned();
     let socket = RuntimePaths::for_database(fixture.database())
         .expect("runtime paths")
-        .namespace_socket()
+        .socket()
         .to_path_buf();
 
     // Before any turn the session exists nowhere but in the frontend's

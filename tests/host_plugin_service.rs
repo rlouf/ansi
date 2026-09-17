@@ -929,7 +929,7 @@ fn native_call_discovers_submits_recovers_and_saves_atomically() {
 }
 
 #[test]
-fn native_call_streams_large_unicode_results_without_ipc_frame_limits() {
+fn native_call_streams_large_unicode_results_without_line_limits() {
     let fixture = Fixture::new();
     fixture.connect("remi@example.test");
     let service = fixture.service();
@@ -938,7 +938,10 @@ fn native_call_streams_large_unicode_results_without_ipc_frame_limits() {
     assert_eq!(code, 0, "{error}");
     assert!(output.is_empty());
     let bytes = fs::read(fixture.workspace.join("large.json")).unwrap();
-    assert!(bytes.len() > ansi_ipc::MAX_FRAME_BYTES);
+    assert!(
+        bytes.len() > 8 * 1024 * 1024,
+        "larger than any one line the shim carries"
+    );
     let result: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
         result["structuredContent"]["text"].as_str().unwrap(),

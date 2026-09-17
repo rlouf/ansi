@@ -1562,7 +1562,6 @@ session_error_from!(
     ansi_dispatch::RuntimeIdParseError,
     super::BackendError,
     super::ProjectError,
-    super::RemoteError,
     super::RuntimeError,
     serde_json::Error,
     std::time::SystemTimeError,

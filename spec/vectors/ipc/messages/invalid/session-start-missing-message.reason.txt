@@ -1,3 +1,0 @@
--32602
-missing_session_message
-`session.start` requires `message` (§7).

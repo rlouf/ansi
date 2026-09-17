@@ -18,7 +18,6 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::remote::IpcClient;
 use super::runtime::RuntimeError;
 
 /// The journal reads a frontend needs, independent of where the store lives.
@@ -84,9 +83,6 @@ impl JournalRead for Dispatch {
         Dispatch::trace_object(self, identifier)
     }
 }
-
-/// The ipc method that answers journal reads for attached frontends.
-pub const JOURNAL_READ_METHOD: &str = "ansi.journal.read";
 
 /// A read waiting for a free connection.
 type ReadTask = Box<dyn FnOnce(&Dispatch) + Send>;
@@ -183,8 +179,7 @@ impl JournalReaders {
 /// machine, or inside this process behind a local server.
 ///
 /// Carries one named journal read to the runtime and brings its result
-/// back: the namespace's `journal/read` file, or the ipc-v0 method while
-/// that still exists.
+/// back: the namespace's `journal/read` file.
 pub trait JournalTransport {
     /// Answers `read` with `params`, as the read's result value.
     ///
@@ -197,21 +192,6 @@ pub trait JournalTransport {
 impl<T: JournalTransport + ?Sized> JournalTransport for &T {
     fn read_journal(&self, read: &str, params: Map<String, Value>) -> Result<Value, String> {
         (**self).read_journal(read, params)
-    }
-}
-
-impl JournalTransport for IpcClient {
-    fn read_journal(&self, read: &str, params: Map<String, Value>) -> Result<Value, String> {
-        let mut request = Map::new();
-        request.insert("read".to_owned(), Value::String(read.to_owned()));
-        request.insert("params".to_owned(), Value::Object(params));
-        let response = self
-            .request(JOURNAL_READ_METHOD, request)
-            .map_err(|error| error.to_string())?;
-        response
-            .get("result")
-            .cloned()
-            .ok_or_else(|| "the server returned no result".to_owned())
     }
 }
 

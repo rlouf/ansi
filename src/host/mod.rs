@@ -15,14 +15,12 @@ mod host_model;
 pub mod interactive;
 pub mod journal_read;
 pub mod local_server;
-pub mod local_socket;
 pub mod mcp;
 pub(crate) mod observation;
 pub mod owned_runtime;
 pub mod plugins;
 pub mod project_revision;
 pub mod projection;
-pub mod remote;
 mod root;
 pub mod runtime;
 pub mod runtime_services;
@@ -44,10 +42,6 @@ pub use interactive::{
 };
 pub use journal_read::{JournalClient, JournalRead};
 pub use local_server::LocalServer;
-pub use local_socket::{
-    GAP_METHOD, LocalSocketConfig, LocalSocketError, LocalSocketPurpose, LocalSocketServer,
-    NotificationHandle, SUBSCRIBE_METHOD,
-};
 pub use mcp::{McpClient, McpError};
 pub use owned_runtime::{OwnedRuntime, OwnedRuntimeStart, OwnershipError};
 pub use project_revision::{
@@ -55,7 +49,6 @@ pub use project_revision::{
     ProjectRevision, ProjectRevisionStore,
 };
 pub use projection::Projection;
-pub use remote::{IpcClient, Push, RemoteError};
 pub use runtime::AgentProgress;
 pub use runtime::{IngressResult, Runtime, RuntimeError, RuntimeStatus, RuntimeWake};
 pub use runtime_services::{

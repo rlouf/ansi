@@ -236,8 +236,7 @@ fn lease_plugins(database: &str, session: &str, pid: &str) -> Result<u8, CliErro
     if !super::serve::lease_is_held(&paths).map_err(session_backend_error)? {
         return Ok(NO_RUNTIME_SERVING);
     }
-    let client =
-        crate::host::RootClient::attach_beside(paths.socket()).map_err(session_backend_error)?;
+    let client = crate::host::RootClient::attach(paths.socket()).map_err(session_backend_error)?;
     let reply = client
         .call(
             "plugins/lease",
@@ -265,7 +264,7 @@ fn release_plugins(database: &str, lease_id: &str) -> Result<u8, CliError> {
     if !super::serve::lease_is_held(&paths).unwrap_or(false) {
         return Ok(0);
     }
-    if let Ok(client) = crate::host::RootClient::attach_beside(paths.socket()) {
+    if let Ok(client) = crate::host::RootClient::attach(paths.socket()) {
         let _released = client.call(
             "plugins/release",
             &serde_json::json!({"lease_id": lease_id}),

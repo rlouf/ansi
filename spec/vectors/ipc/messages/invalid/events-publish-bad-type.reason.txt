@@ -1,3 +1,0 @@
--32602
-invalid_event_type
-`events.publish.type` must be a non-empty string (§6.1).

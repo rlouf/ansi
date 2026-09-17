@@ -1,3 +1,0 @@
--32600
-invalid_request_id
-A request id must be a string or integral JSON number (§3.1).

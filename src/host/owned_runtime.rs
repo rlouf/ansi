@@ -139,7 +139,7 @@ impl OwnedRuntime {
         &self.server
     }
 
-    /// The application socket clients attach to.
+    /// The socket clients attach to.
     #[must_use]
     pub fn socket(&self) -> &Path {
         &self.socket

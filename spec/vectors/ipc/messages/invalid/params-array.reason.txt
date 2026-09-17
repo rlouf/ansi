@@ -1,3 +1,0 @@
--32600
-invalid_params_shape
-When present, `params` must be an object (§3.2).

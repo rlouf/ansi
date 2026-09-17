@@ -150,16 +150,6 @@ impl RootClient {
         Ok(Self(std::sync::Mutex::new(Client::attach(namespace, "")?)))
     }
 
-    /// Attaches through the namespace socket served beside the application
-    /// socket `socket`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] when the socket refuses the connection.
-    pub fn attach_beside(socket: &Path) -> Result<Self, BackendError> {
-        Self::attach(&super::runtime_services::RuntimePaths::namespace_socket_beside(socket))
-    }
-
     fn client(&self) -> std::sync::MutexGuard<'_, Client> {
         self.0
             .lock()
@@ -319,14 +309,14 @@ impl From<std::io::Error> for BackendError {
 }
 
 impl Backend {
-    /// Attaches to the runtime whose application socket is `socket`, through
-    /// the namespace socket served beside it; every read goes through it.
+    /// Attaches to the runtime serving its namespace at `socket`; every read
+    /// and write goes through it.
     ///
     /// # Errors
     ///
     /// Returns [`BackendError`] when the socket refuses the connection.
     pub fn attach(socket: &Path) -> Result<Self, BackendError> {
-        let namespace = super::runtime_services::RuntimePaths::namespace_socket_beside(socket);
+        let namespace = socket.to_path_buf();
         let root = RootClient::attach(&namespace)?;
         let instance_id = root
             .read("status")?

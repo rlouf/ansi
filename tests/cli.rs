@@ -3521,8 +3521,7 @@ fn child_request(workspace: &Workspace, params: Value) -> std::process::Output {
     .unwrap();
     let metadata: Value = serde_json::from_slice(&fs::read(paths.metadata()).unwrap()).unwrap();
     let client =
-        ansi::host::RootClient::attach_beside(Path::new(metadata["socket"].as_str().unwrap()))
-            .unwrap();
+        ansi::host::RootClient::attach(Path::new(metadata["socket"].as_str().unwrap())).unwrap();
     let value = client.call("sessions/ctl", &params).unwrap();
     std::process::Output {
         status: std::process::ExitStatus::from_raw(0),

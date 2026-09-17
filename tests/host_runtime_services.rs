@@ -1633,10 +1633,6 @@ fn runtime_paths_use_the_project_local_lifecycle_names() {
     assert_eq!(paths.lock(), directory.path().join("runtime.lock"));
     assert_eq!(paths.metadata(), directory.path().join("runtime.json"));
     assert_eq!(paths.socket(), paths.socket_dir().join("runtime.sock"));
-    assert_eq!(
-        paths.control_socket(),
-        paths.socket_dir().join("runtime-control.sock")
-    );
     assert_ne!(paths.socket_dir(), directory.path());
     assert_eq!(paths.log(), directory.path().join("runtime.log"));
 }
@@ -1783,7 +1779,6 @@ fn runtime_metadata_replaces_atomically_with_owner_only_permissions() {
     assert_eq!(retained.project_root, directory.path());
     assert_eq!(retained.state_dir, state_dir);
     assert_eq!(retained.socket, paths.socket());
-    assert_eq!(retained.control_socket, paths.control_socket());
     assert_eq!(retained.started_at_ms, 1_786_614_000_000);
     let metadata_mode = fs::symlink_metadata(paths.metadata())
         .expect("the metadata must exist")
@@ -1849,28 +1844,22 @@ fn runtime_lease_removes_only_stale_lifecycle_sockets() {
     let paths = RuntimePaths::new(directory.path());
     let lease = RuntimeLease::acquire(paths.clone()).expect("the owner must acquire");
     let runtime = UnixListener::bind(paths.socket()).expect("the stale fixture must bind");
-    let control = UnixListener::bind(paths.control_socket()).expect("the stale fixture must bind");
     drop(runtime);
-    drop(control);
 
     let reconciled = lease
         .reconcile_stale_sockets()
         .expect("stale sockets must reconcile");
 
     assert_eq!(reconciled.runtime, RuntimeSocketDisposition::RemovedStale);
-    assert_eq!(reconciled.control, RuntimeSocketDisposition::RemovedStale);
     assert!(!paths.socket().exists());
-    assert!(!paths.control_socket().exists());
 }
 
 #[test]
-fn runtime_lease_preserves_live_sockets_without_partial_stale_cleanup() {
+fn runtime_lease_preserves_a_live_socket() {
     let directory = tempdir().expect("the live socket directory must exist");
     let paths = RuntimePaths::new(directory.path());
     let lease = RuntimeLease::acquire(paths.clone()).expect("the owner must acquire");
-    let stale = UnixListener::bind(paths.socket()).expect("the stale fixture must bind");
-    drop(stale);
-    let live = UnixListener::bind(paths.control_socket()).expect("the live fixture must bind");
+    let live = UnixListener::bind(paths.socket()).expect("the live fixture must bind");
 
     let error = lease
         .reconcile_stale_sockets()
@@ -1878,7 +1867,6 @@ fn runtime_lease_preserves_live_sockets_without_partial_stale_cleanup() {
 
     assert_eq!(error.reason(), "socket_live");
     assert!(paths.socket().exists());
-    assert!(paths.control_socket().exists());
     drop(live);
     fs::remove_dir_all(paths.socket_dir()).expect("the socket directory must be removable");
 }
@@ -1889,20 +1877,28 @@ fn runtime_lease_preserves_regular_files_and_symlinks() {
     let paths = RuntimePaths::new(directory.path());
     let lease = RuntimeLease::acquire(paths.clone()).expect("the owner must acquire");
     fs::write(paths.socket(), "occupied").expect("the regular fixture must exist");
-    let target = directory.path().join("control-target");
-    symlink(&target, paths.control_socket()).expect("the symlink fixture must exist");
 
     let error = lease
         .reconcile_stale_sockets()
-        .expect_err("non-socket entries must prevent reconciliation");
+        .expect_err("a regular file must prevent reconciliation");
 
     assert_eq!(error.reason(), "socket_occupied");
     assert_eq!(
         fs::read_to_string(paths.socket()).expect("the regular fixture must remain"),
         "occupied"
     );
+
+    fs::remove_file(paths.socket()).expect("the regular fixture is replaced");
+    let target = directory.path().join("socket-target");
+    symlink(&target, paths.socket()).expect("the symlink fixture must exist");
+
+    let error = lease
+        .reconcile_stale_sockets()
+        .expect_err("a symlink must prevent reconciliation");
+
+    assert_eq!(error.reason(), "socket_occupied");
     assert!(
-        fs::symlink_metadata(paths.control_socket())
+        fs::symlink_metadata(paths.socket())
             .expect("the symlink fixture must remain")
             .file_type()
             .is_symlink()

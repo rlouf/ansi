@@ -585,12 +585,12 @@ fn answer(inner: &Inner, handle: &tokio::runtime::Handle, stream: UnixStream) {
         return;
     };
     match read_request(reader) {
-        Ok((id, request)) => {
+        Ok(request) => {
             let reply = handle.block_on(inner.invoke(&request));
-            let _written = write_reply(&stream, id, &reply);
+            let _written = write_reply(&stream, &reply);
         }
         Err(error) => {
-            let _written = write_failure(&stream, None, &error.to_string());
+            let _written = write_failure(&stream, &error.to_string());
         }
     }
 }

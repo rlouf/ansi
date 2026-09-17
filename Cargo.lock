@@ -42,7 +42,6 @@ dependencies = [
  "ansi-dispatch",
  "ansi-executor",
  "ansi-filesystem",
- "ansi-ipc",
  "ansi-journal",
  "ansi-manifest",
  "ansi-mcp",
@@ -129,15 +128,6 @@ version = "0.1.0"
 dependencies = [
  "tempfile",
  "tokio",
-]
-
-[[package]]
-name = "ansi-ipc"
-version = "0.1.0"
-dependencies = [
- "proptest",
- "serde",
- "serde_json",
 ]
 
 [[package]]

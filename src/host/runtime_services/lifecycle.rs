@@ -15,8 +15,6 @@ const RUNTIME_LOCK_NAME: &str = "runtime.lock";
 const RUNTIME_METADATA_NAME: &str = "runtime.json";
 const RUNTIME_METADATA_TEMP_NAME: &str = "runtime.json.tmp";
 const RUNTIME_SOCKET_NAME: &str = "runtime.sock";
-const RUNTIME_CONTROL_SOCKET_NAME: &str = "runtime-control.sock";
-const RUNTIME_NAMESPACE_SOCKET_NAME: &str = "namespace.sock";
 const RUNTIME_LOG_NAME: &str = "runtime.log";
 const ACTIVE_PROJECT_NAME: &str = "active-project.json";
 const DISPATCH_DATABASE_NAME: &str = "ansi.sqlite";
@@ -79,8 +77,6 @@ pub struct RuntimePaths {
     metadata: PathBuf,
     socket_dir: PathBuf,
     socket: PathBuf,
-    control_socket: PathBuf,
-    namespace_socket: PathBuf,
     log: PathBuf,
     active_project: PathBuf,
     dispatch: PathBuf,
@@ -125,8 +121,6 @@ impl RuntimePaths {
             lock: state_dir.join(RUNTIME_LOCK_NAME),
             metadata: state_dir.join(RUNTIME_METADATA_NAME),
             socket: socket_dir.join(RUNTIME_SOCKET_NAME),
-            control_socket: socket_dir.join(RUNTIME_CONTROL_SOCKET_NAME),
-            namespace_socket: socket_dir.join(RUNTIME_NAMESPACE_SOCKET_NAME),
             log: state_dir.join(RUNTIME_LOG_NAME),
             active_project: state_dir.join(ACTIVE_PROJECT_NAME),
             dispatch: state_dir.join(DISPATCH_DATABASE_NAME),
@@ -155,29 +149,12 @@ impl RuntimePaths {
         &self.metadata
     }
 
-    /// Returns the ordinary application-client socket path.
+    /// Returns the runtime's socket: its namespace, served over 9P, where a
+    /// client attaches by session id to read and steer a session through
+    /// the same files the session's own shell sees, or by no name to reach
+    /// the runtime's journal, project, and controls.
     pub fn socket(&self) -> &Path {
         &self.socket
-    }
-
-    /// Returns the owner-authorized control socket path.
-    pub fn control_socket(&self) -> &Path {
-        &self.control_socket
-    }
-
-    /// Returns the 9P socket a frontend attaches to by session id, where it
-    /// reads and steers a session through the same files the session's
-    /// own shell sees.
-    pub fn namespace_socket(&self) -> &Path {
-        &self.namespace_socket
-    }
-
-    /// The namespace socket served beside the application socket `socket`,
-    /// for a client that was handed the latter: both live in one directory
-    /// the runtime owns.
-    #[must_use]
-    pub fn namespace_socket_beside(socket: &Path) -> PathBuf {
-        socket.with_file_name(RUNTIME_NAMESPACE_SOCKET_NAME)
     }
 
     /// Returns the detached-runtime diagnostics path.
@@ -234,10 +211,8 @@ pub struct RuntimeMetadata {
     pub project_root: PathBuf,
     /// Contains the resolved project state directory.
     pub state_dir: PathBuf,
-    /// Contains the ordinary application socket path.
+    /// Contains the runtime's socket path.
     pub socket: PathBuf,
-    /// Contains the process-authority socket path.
-    pub control_socket: PathBuf,
     /// Records runtime creation in Unix milliseconds.
     pub started_at_ms: i64,
 }
@@ -264,7 +239,6 @@ impl RuntimeMetadata {
             project_root: project_root.as_ref().to_path_buf(),
             state_dir: paths.state_dir.clone(),
             socket: paths.socket.clone(),
-            control_socket: paths.control_socket.clone(),
             started_at_ms,
         }
     }
@@ -419,10 +393,8 @@ pub enum RuntimeSocketDisposition {
 /// Reports stale reconciliation for both lifecycle endpoints.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RuntimeSocketReconciliation {
-    /// Reports the ordinary application socket disposition.
+    /// Reports the runtime socket's disposition.
     pub runtime: RuntimeSocketDisposition,
-    /// Reports the process-authority socket disposition.
-    pub control: RuntimeSocketDisposition,
 }
 
 /// Owns the exclusive advisory lease for one project runtime.
@@ -497,10 +469,7 @@ impl RuntimeLease {
     /// Returns [`RuntimeLifecycleError`] when the document does not describe
     /// these lifecycle paths or cannot be durably replaced.
     pub fn write_metadata(&self, metadata: &RuntimeMetadata) -> Result<(), RuntimeLifecycleError> {
-        if metadata.state_dir != self.paths.state_dir
-            || metadata.socket != self.paths.socket
-            || metadata.control_socket != self.paths.control_socket
-        {
+        if metadata.state_dir != self.paths.state_dir || metadata.socket != self.paths.socket {
             return Err(RuntimeLifecycleError::new(
                 RuntimeLifecycleErrorKind::Metadata,
                 self.paths.metadata(),
@@ -510,24 +479,20 @@ impl RuntimeLease {
         write_runtime_metadata(&self.paths, metadata)
     }
 
-    /// Removes only lifecycle sockets proven stale while this lease is held.
-    ///
-    /// Both paths are inspected before either stale entry is removed. A live
-    /// socket, regular file, symlink, or ambiguous connection error preserves
-    /// both entries.
+    /// Removes the lifecycle socket only when proven stale while this lease
+    /// is held. A live socket, regular file, symlink, or ambiguous
+    /// connection error preserves the entry.
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeLifecycleError`] when either entry is occupied, live,
+    /// Returns [`RuntimeLifecycleError`] when the entry is occupied, live,
     /// cannot be inspected, or cannot be removed.
     pub fn reconcile_stale_sockets(
         &self,
     ) -> Result<RuntimeSocketReconciliation, RuntimeLifecycleError> {
         let runtime = inspect_runtime_socket(self.paths.socket())?;
-        let control = inspect_runtime_socket(self.paths.control_socket())?;
         let runtime = reconcile_runtime_socket(self.paths.socket(), runtime)?;
-        let control = reconcile_runtime_socket(self.paths.control_socket(), control)?;
-        Ok(RuntimeSocketReconciliation { runtime, control })
+        Ok(RuntimeSocketReconciliation { runtime })
     }
 
     /// Removes metadata only when it still names this ownership lifetime.

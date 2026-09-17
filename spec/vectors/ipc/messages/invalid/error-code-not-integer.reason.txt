@@ -1,3 +1,0 @@
--32600
-invalid_error_code
-An error code must be an integral `i64` (§3.5).

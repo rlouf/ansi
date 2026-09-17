@@ -1,3 +1,0 @@
--32600
-invalid_method
-A request method must be a non-empty string (§3.2).

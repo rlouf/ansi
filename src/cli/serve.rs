@@ -33,9 +33,7 @@ pub(super) struct ServeArgs {}
 const RUNTIME_START_TIMEOUT: Duration = Duration::from_secs(15);
 /// How often the start is checked.
 const RUNTIME_START_POLL: Duration = Duration::from_millis(25);
-/// How long a probe waits for the application socket.
-const RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
-/// How long `ansi status` waits for the control socket to answer a ping.
+/// How long `ansi status` waits for the runtime's status file to read.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long `ansi stop` waits for the runtime to release its lease.
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -75,7 +73,6 @@ struct StatusReport {
     instance_id: Option<String>,
     project_root: Option<PathBuf>,
     socket: Option<PathBuf>,
-    control_socket: Option<PathBuf>,
     started_at_ms: Option<i64>,
     detail: Option<String>,
     project: Option<ActiveProjectStatus>,
@@ -91,7 +88,6 @@ impl StatusReport {
             instance_id: None,
             project_root: None,
             socket: None,
-            control_socket: None,
             started_at_ms: None,
             detail,
             project: None,
@@ -112,7 +108,6 @@ impl StatusReport {
             instance_id: Some(metadata.instance_id),
             project_root: Some(metadata.project_root),
             socket: Some(metadata.socket),
-            control_socket: Some(metadata.control_socket),
             started_at_ms: Some(metadata.started_at_ms),
             detail,
             project: None,
@@ -164,11 +159,7 @@ pub(super) fn ensure_runtime(workspace: &Path, database: &Path) -> Result<PathBu
             && let Some(metadata) = RuntimeMetadata::read(&paths).map_err(session_backend_error)?
             && metadata.phase == RuntimePhase::Running
             && metadata.socket.exists()
-            && let Ok(client) = crate::host::IpcClient::connect_with_timeout(
-                &metadata.socket,
-                RUNTIME_PROBE_TIMEOUT,
-            )
-            && client.instance_id() == Some(metadata.instance_id.as_str())
+            && runtime_status(&metadata.socket, &metadata.instance_id).is_ok()
         {
             if !metadata.vm_execution {
                 return Err(session_backend_error(
@@ -248,10 +239,10 @@ async fn query_running_runtime(
     Ok((project, runtime))
 }
 
-/// Reads the `status` file of the runtime serving beside `socket`, and
-/// checks it is the instance the metadata names.
+/// Reads the `status` file of the runtime serving `socket`, and checks it
+/// is the instance the metadata names.
 fn runtime_status(socket: &Path, instance_id: &str) -> Result<serde_json::Value, String> {
-    let client = RootClient::attach_beside(socket).map_err(|error| error.to_string())?;
+    let client = RootClient::attach(socket).map_err(|error| error.to_string())?;
     let status = client.read("status").map_err(|error| error.to_string())?;
     let found = status["instance_id"].as_str().unwrap_or_default();
     if found != instance_id {
@@ -383,7 +374,7 @@ async fn join_running_runtime(
     let report = probe_runtime(paths).await;
     match report.pid {
         Some(pid) if report.status == DaemonStatus::Running => {
-            RootClient::attach_beside(paths.socket())
+            RootClient::attach(paths.socket())
                 .map_err(session_backend_error)?
                 .call("ctl", &serde_json::json!({"op": "serve"}))
                 .map_err(session_backend_error)?;
@@ -462,7 +453,7 @@ async fn probe_runtime(paths: &RuntimePaths) -> StatusReport {
         Err(error) => return StatusReport::bare(DaemonStatus::Degraded, paths, Some(error)),
     };
     if !held {
-        let has_artifacts = [paths.metadata(), paths.socket(), paths.control_socket()]
+        let has_artifacts = [paths.metadata(), paths.socket()]
             .into_iter()
             .any(|path| fs::symlink_metadata(path).is_ok());
         let status = if has_artifacts {
@@ -574,7 +565,7 @@ async fn stop(paths: &RuntimePaths) -> Result<u8, CliError> {
             runtime_status(socket, instance_id).map_err(session_backend_error)?;
             // The host stops once the reply is out; a reply lost to the stop
             // itself is not a failure.
-            let _stopping = RootClient::attach_beside(socket)
+            let _stopping = RootClient::attach(socket)
                 .map_err(session_backend_error)?
                 .call("ctl", &serde_json::json!({"op": "shutdown"}));
             wait_until_stopped(paths)

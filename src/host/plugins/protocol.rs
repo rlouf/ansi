@@ -1,16 +1,13 @@
-//! Frames leased filesystem requests and bounded result chunks for host shells.
+//! Carries leased filesystem requests and bounded result chunks between
+//! a person's shell shim and the host's broker, one JSON line each way.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 
-use ansi_ipc::{
-    ErrorObject, Frame, FrameReader, FrameWriter, Message, Request, RequestId, SuccessResponse,
-};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-/// The method a shim invokes.
-pub const INVOKE_METHOD: &str = "ansi.plugin.invoke";
+/// The longest line the shim and the broker exchange.
+pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 /// The environment variable naming the broker socket.
 pub const SOCKET_VARIABLE: &str = "ANSI_PLUGIN_SOCKET";
@@ -72,52 +69,51 @@ impl ReplyData {
     }
 }
 
-/// Writes one invoke request as a JSON-RPC line.
+/// One line from the broker: the reply, or why there is none.
+#[derive(Deserialize, Serialize)]
+enum BrokerLine {
+    #[serde(rename = "ok")]
+    Reply(InvokeReply),
+    #[serde(rename = "error")]
+    Failure(String),
+}
+
+fn write_line<W: Write>(mut writer: W, value: &impl Serialize) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    line.push(b'\n');
+    writer.write_all(&line)?;
+    writer.flush()
+}
+
+fn read_line<R: Read>(reader: R) -> std::io::Result<Vec<u8>> {
+    let mut reader = BufReader::new(reader.take(MAX_LINE_BYTES as u64 + 1));
+    let mut line = Vec::new();
+    let count = reader.read_until(b'\n', &mut line)?;
+    if count == 0 {
+        return Err(std::io::Error::other("the peer closed without a line"));
+    }
+    if line.len() > MAX_LINE_BYTES {
+        return Err(std::io::Error::other("the line exceeds the limit"));
+    }
+    Ok(line)
+}
+
+/// Writes one invoke request as a JSON line.
 ///
 /// # Errors
 ///
 /// Returns the write error.
 pub fn write_request<W: Write>(writer: W, request: &InvokeRequest) -> std::io::Result<()> {
-    let params = serde_json::to_value(request).map_err(std::io::Error::other)?;
-    let Value::Object(params) = params else {
-        return Err(std::io::Error::other("a request serializes to an object"));
-    };
-    let message = Message::Request(Request::new(RequestId::Unsigned(1), INVOKE_METHOD, params));
-    let mut writer = FrameWriter::new(writer);
-    writer.write_message(&message)
+    write_line(writer, request)
 }
 
-/// Reads one invoke request from a JSON-RPC line.
+/// Reads one invoke request from a JSON line.
 ///
 /// # Errors
 ///
-/// Returns an error when the line is not an `ansi.plugin.invoke` request.
-pub fn read_request<R: Read>(reader: R) -> std::io::Result<(RequestId, InvokeRequest)> {
-    let mut reader = FrameReader::new(reader);
-    let Some(frame) = reader.read_frame()? else {
-        return Err(std::io::Error::other("the shim closed without a request"));
-    };
-    let message = match frame {
-        Frame::Message(message) => message,
-        Frame::Violation(violation) => {
-            return Err(std::io::Error::other(format!(
-                "framing violation: {}",
-                violation.detail
-            )));
-        }
-    };
-    let Message::Request(request) = message else {
-        return Err(std::io::Error::other("expected a request"));
-    };
-    if request.method != INVOKE_METHOD {
-        return Err(std::io::Error::other(format!(
-            "unexpected method {}",
-            request.method
-        )));
-    }
-    let params = Value::Object(request.params);
-    let invoke: InvokeRequest = serde_json::from_value(params).map_err(std::io::Error::other)?;
-    Ok((request.id, invoke))
+/// Returns an error when the line is not an invoke request.
+pub fn read_request<R: Read>(reader: R) -> std::io::Result<InvokeRequest> {
+    serde_json::from_slice(&read_line(reader)?).map_err(std::io::Error::other)
 }
 
 /// Writes one reply.
@@ -125,11 +121,8 @@ pub fn read_request<R: Read>(reader: R) -> std::io::Result<(RequestId, InvokeReq
 /// # Errors
 ///
 /// Returns the write error.
-pub fn write_reply<W: Write>(writer: W, id: RequestId, reply: &InvokeReply) -> std::io::Result<()> {
-    let result = serde_json::to_value(reply).map_err(std::io::Error::other)?;
-    let message = Message::Success(SuccessResponse::new(id, result));
-    let mut writer = FrameWriter::new(writer);
-    writer.write_message(&message)
+pub fn write_reply<W: Write>(writer: W, reply: &InvokeReply) -> std::io::Result<()> {
+    write_line(writer, &BrokerLine::Reply(reply.clone()))
 }
 
 /// Writes one protocol-level failure.
@@ -137,19 +130,8 @@ pub fn write_reply<W: Write>(writer: W, id: RequestId, reply: &InvokeReply) -> s
 /// # Errors
 ///
 /// Returns the write error.
-pub fn write_failure<W: Write>(
-    writer: W,
-    id: Option<RequestId>,
-    message: &str,
-) -> std::io::Result<()> {
-    let error = ErrorObject {
-        code: -32000,
-        message: message.to_owned(),
-        data: None,
-    };
-    let message = Message::Error(ansi_ipc::ErrorResponse::new(id, error));
-    let mut writer = FrameWriter::new(writer);
-    writer.write_message(&message)
+pub fn write_failure<W: Write>(writer: W, message: &str) -> std::io::Result<()> {
+    write_line(writer, &BrokerLine::Failure(message.to_owned()))
 }
 
 /// Reads one reply.
@@ -158,26 +140,10 @@ pub fn write_failure<W: Write>(
 ///
 /// Returns an error when the broker answered with a failure or closed early.
 pub fn read_reply<R: Read>(reader: R) -> std::io::Result<InvokeReply> {
-    let mut reader = FrameReader::new(reader);
-    let Some(frame) = reader.read_frame()? else {
-        return Err(std::io::Error::other("the broker closed without a reply"));
-    };
-    let message = match frame {
-        Frame::Message(message) => message,
-        Frame::Violation(violation) => {
-            return Err(std::io::Error::other(format!(
-                "framing violation: {}",
-                violation.detail
-            )));
-        }
-    };
-    match message {
-        Message::Success(response) => {
-            serde_json::from_value(response.result).map_err(std::io::Error::other)
-        }
-        Message::Error(response) => Err(std::io::Error::other(response.error.message)),
-        Message::Request(_) | Message::Notification(_) => {
-            Err(std::io::Error::other("expected a reply"))
-        }
+    let line: BrokerLine =
+        serde_json::from_slice(&read_line(reader)?).map_err(std::io::Error::other)?;
+    match line {
+        BrokerLine::Reply(reply) => Ok(reply),
+        BrokerLine::Failure(message) => Err(std::io::Error::other(message)),
     }
 }

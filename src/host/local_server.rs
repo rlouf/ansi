@@ -1,9 +1,10 @@
 //! A runtime served from inside the client process.
 //!
 //! A local or ephemeral run owns its runtime, but the frontend still talks
-//! to it the way every other frontend does: over the ipc-v0 socket. This
-//! keeps one rule true everywhere, that only the runtime process opens the
-//! store, and leaves the interactive host with a single backend.
+//! to it the way every other frontend does: through the namespace on its
+//! socket. This keeps one rule true everywhere, that only the runtime
+//! process opens the store, and leaves the interactive host with a single
+//! backend.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -127,7 +128,7 @@ impl LocalServer {
         }
     }
 
-    /// The application socket the runtime listens on.
+    /// The socket the runtime serves its namespace on.
     #[must_use]
     pub fn socket(&self) -> &Path {
         &self.socket

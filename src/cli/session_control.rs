@@ -170,7 +170,7 @@ impl SessionControlClient {
     ///
     /// Returns [`CliError`] when the socket does not answer.
     pub(super) fn connect(socket: &Path) -> Result<Self, CliError> {
-        let client = RootClient::attach_beside(socket).map_err(session_backend_error)?;
+        let client = RootClient::attach(socket).map_err(session_backend_error)?;
         Ok(Self {
             client,
             socket: socket.to_path_buf(),
