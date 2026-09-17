@@ -249,6 +249,42 @@ impl Encodable for SetAttr {
     }
 }
 
+impl Encodable for Dir {
+    fn encode<W: WriteBytesExt>(&self, w: &mut W) -> Result<usize> {
+        match Encoder::new(w)
+            << &self.size()
+            << &self.typ
+            << &self.dev
+            << &self.qid
+            << &self.mode
+            << &self.atime
+            << &self.mtime
+            << &self.length
+            << &self.name
+            << &self.uid
+            << &self.gid
+            << &self.muid
+        {
+            SResult(Ok(enc)) => Ok(enc.bytes_written()),
+            SResult(Err(e)) => Err(e),
+        }
+    }
+}
+
+/// A `stat[n]` field: a `Dir` behind its own `n[2]` byte count.
+struct Counted<'a>(&'a Dir);
+
+impl Encodable for Counted<'_> {
+    fn encode<W: WriteBytesExt>(&self, w: &mut W) -> Result<usize> {
+        let mut bytes = Vec::new();
+        self.0.encode(&mut bytes)?;
+        let mut written = (bytes.len() as u16).encode(w)?;
+        w.write_all(&bytes)?;
+        written += bytes.len();
+        Ok(written)
+    }
+}
+
 impl Encodable for DirEntry {
     fn encode<W: WriteBytesExt>(&self, w: &mut W) -> Result<usize> {
         match Encoder::new(w) << &self.qid << &self.offset << &self.typ << &self.name {
@@ -496,6 +532,26 @@ impl Encodable for Msg {
             RClunk => buf,
             TRemove { ref fid } => buf << fid,
             RRemove => buf,
+            RError { ref ename } => buf << ename,
+            TOpen { ref fid, ref mode } => buf << fid << mode,
+            ROpen {
+                ref qid,
+                ref iounit,
+            } => buf << qid << iounit,
+            TCreate {
+                ref fid,
+                ref name,
+                ref perm,
+                ref mode,
+            } => buf << fid << name << perm << mode,
+            RCreate {
+                ref qid,
+                ref iounit,
+            } => buf << qid << iounit,
+            TStat { ref fid } => buf << fid,
+            RStat { ref stat } => buf << &Counted(stat),
+            TWStat { ref fid, ref stat } => buf << fid << &Counted(stat),
+            RWStat => buf,
         };
 
         match buf {
@@ -633,6 +689,31 @@ impl Decodable for DirEntryData {
         }
         Ok(DirEntryData::with(data))
     }
+}
+
+impl Decodable for Dir {
+    fn decode<R: ReadBytesExt>(r: &mut R) -> Result<Self> {
+        let _size: u16 = Decodable::decode(r)?;
+        Ok(Dir {
+            typ: Decodable::decode(r)?,
+            dev: Decodable::decode(r)?,
+            qid: Decodable::decode(r)?,
+            mode: Decodable::decode(r)?,
+            atime: Decodable::decode(r)?,
+            mtime: Decodable::decode(r)?,
+            length: Decodable::decode(r)?,
+            name: Decodable::decode(r)?,
+            uid: Decodable::decode(r)?,
+            gid: Decodable::decode(r)?,
+            muid: Decodable::decode(r)?,
+        })
+    }
+}
+
+/// Reads a `stat[n]` field: the count, then the `Dir` behind it.
+fn decode_counted<R: ReadBytesExt>(r: &mut R) -> Result<Dir> {
+    let _count: u16 = Decodable::decode(r)?;
+    Decodable::decode(r)
 }
 
 impl Decodable for Data {
@@ -884,6 +965,36 @@ impl Decodable for Msg {
             Some(RClunk) => FCall::RClunk,
             Some(TRemove) => FCall::TRemove { fid: decode!(buf) },
             Some(RRemove) => FCall::RRemove,
+            Some(RError) => FCall::RError {
+                ename: decode!(buf),
+            },
+            Some(TOpen) => FCall::TOpen {
+                fid: decode!(buf),
+                mode: decode!(buf),
+            },
+            Some(ROpen) => FCall::ROpen {
+                qid: decode!(buf),
+                iounit: decode!(buf),
+            },
+            Some(TCreate) => FCall::TCreate {
+                fid: decode!(buf),
+                name: decode!(buf),
+                perm: decode!(buf),
+                mode: decode!(buf),
+            },
+            Some(RCreate) => FCall::RCreate {
+                qid: decode!(buf),
+                iounit: decode!(buf),
+            },
+            Some(TStat) => FCall::TStat { fid: decode!(buf) },
+            Some(RStat) => FCall::RStat {
+                stat: decode_counted(buf)?,
+            },
+            Some(TWStat) => FCall::TWStat {
+                fid: decode!(buf),
+                stat: decode_counted(buf)?,
+            },
+            Some(RWStat) => FCall::RWStat,
             Some(TlError) | None => return res!(io_err!(Other, "Invalid message type")),
         };
 

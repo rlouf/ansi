@@ -508,3 +508,146 @@ fn a_flush_cancels_a_parked_stream_read_and_the_fid_stays_usable() {
         panic!("the fid survives the flush");
     };
 }
+
+/// A plain 9P2000 attach: fid, afid, uname, aname, and no numeric user.
+fn plain_attach(stream: &mut UnixStream, tag: u16, aname: &str) -> Msg {
+    let mut bytes = vec![104_u8];
+    bytes.extend_from_slice(&tag.to_le_bytes());
+    bytes.extend_from_slice(&0_u32.to_le_bytes());
+    bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+    for text in ["plan9", aname] {
+        bytes.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(text.as_bytes());
+    }
+    stream
+        .write_all(&(bytes.len() as u32 + 4).to_le_bytes())
+        .unwrap();
+    stream.write_all(&bytes).unwrap();
+    receive(stream)
+}
+
+#[test]
+fn a_plain_9p2000_client_reads_the_same_tree() {
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let path = directory.path().join("view.sock");
+    let server = ansi_ninep::Server::bind(&path).unwrap();
+    server.add_actor("p-2000", "old school\n").unwrap();
+    let named = directory.path().join("named.sock");
+    let _listener = server
+        .serve_named(&named, Arc::new(|name: &str| Ok(name.to_owned())))
+        .unwrap();
+
+    let mut client = UnixStream::connect(&named).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let FCall::RVersion { version, .. } = exchange(
+        &mut client,
+        FCall::TVersion {
+            msize: 8192,
+            version: "9P2000".into(),
+        },
+    ) else {
+        panic!("version");
+    };
+    assert_eq!(version, "9P2000", "the plain dialect is agreed to");
+    let attached = plain_attach(&mut client, 1, "p-2000");
+    assert!(
+        matches!(attached.body, FCall::RAttach { .. }),
+        "{attached:?}"
+    );
+
+    // Stat the actor itself, then its help file, in Plan 9's record.
+    let FCall::RStat { stat } = exchange(&mut client, FCall::TStat { fid: 0 }) else {
+        panic!("stat");
+    };
+    assert_ne!(stat.mode & rs9p::Dir::DMDIR, 0, "the actor is a directory");
+    assert_eq!(stat.name, "p-2000");
+    let FCall::RWalk { .. } = exchange(
+        &mut client,
+        FCall::TWalk {
+            fid: 0,
+            newfid: 1,
+            wnames: vec!["help".into()],
+        },
+    ) else {
+        panic!("walk");
+    };
+    let FCall::RStat { stat } = exchange(&mut client, FCall::TStat { fid: 1 }) else {
+        panic!("stat");
+    };
+    assert_eq!((stat.name.as_str(), stat.length), ("help", 11));
+
+    // Open with a mode byte, read with an offset.
+    let FCall::ROpen { .. } = exchange(&mut client, FCall::TOpen { fid: 1, mode: 0 }) else {
+        panic!("open");
+    };
+    let FCall::RRead { data } = exchange(
+        &mut client,
+        FCall::TRead {
+            fid: 1,
+            offset: 4,
+            count: 100,
+        },
+    ) else {
+        panic!("read");
+    };
+    assert_eq!(data.0, b"school\n");
+
+    // A write to a read-only file is refused in words.
+    let FCall::RError { ename } = exchange(&mut client, FCall::TOpen { fid: 1, mode: 1 }) else {
+        panic!("a plain client hears errors as text");
+    };
+    assert!(ename.contains("ead-only"), "{ename}");
+
+    // Reading the actor directory yields whole stat records.
+    let FCall::ROpen { .. } = exchange(&mut client, FCall::TOpen { fid: 0, mode: 0 }) else {
+        panic!("open directory");
+    };
+    let FCall::RRead { data } = exchange(
+        &mut client,
+        FCall::TRead {
+            fid: 0,
+            offset: 0,
+            count: 8000,
+        },
+    ) else {
+        panic!("read directory");
+    };
+    let mut names = Vec::new();
+    let mut cursor = data.0.as_slice();
+    while !cursor.is_empty() {
+        let entry: rs9p::Dir = rs9p::serialize::Decodable::decode(&mut cursor).unwrap();
+        names.push(entry.name);
+    }
+    assert_eq!(names, ["help", "self", "skills", "tools"]);
+    let FCall::RRead { data } = exchange(
+        &mut client,
+        FCall::TRead {
+            fid: 0,
+            offset: data.0.len() as u64,
+            count: 8000,
+        },
+    ) else {
+        panic!("read directory end");
+    };
+    assert!(
+        data.0.is_empty(),
+        "the directory ends where the records end"
+    );
+    drop(client);
+
+    // The Linux dialect on the same server is untouched.
+    let mut linux = connect(&path);
+    let FCall::RWalk { wqids } = exchange(
+        &mut linux,
+        FCall::TWalk {
+            fid: 0,
+            newfid: 1,
+            wnames: vec!["p-2000".into(), "help".into()],
+        },
+    ) else {
+        panic!("walk");
+    };
+    assert_eq!(wqids.len(), 2);
+}

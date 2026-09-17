@@ -3,7 +3,9 @@ use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::{Control, Entry, Invocation, Listing, Reader, Service, Stream, View};
-use rs9p::{Data, DirEntry, DirEntryData, Error, FCall, GetAttrMask, QId, QIdType, Stat, Time};
+use rs9p::{
+    Data, Dir, DirEntry, DirEntryData, Error, FCall, GetAttrMask, QId, QIdType, Stat, Time,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -349,6 +351,45 @@ impl Tree {
             .get(name)
             .copied()
             .ok_or(Error::No(rs9p::errno::ENOENT))
+    }
+
+    /// The name `node` has in its parent; the root is `/`.
+    fn name_of(&self, node: usize) -> String {
+        if node == 0 {
+            return "/".to_owned();
+        }
+        let parent = self.nodes[node].parent;
+        match &self.nodes[parent].content {
+            Content::Directory(children) | Content::Listing { children, .. } => children
+                .iter()
+                .find(|(_name, child)| **child == node)
+                .map(|(name, _child)| name.clone())
+                .unwrap_or_default(),
+            _not_a_directory => String::new(),
+        }
+    }
+
+    /// The plain dialect's stat record for `node`, called `name`.
+    fn dir(&self, node: usize, name: String) -> Dir {
+        let qid = self.qid(node);
+        let stat = self.stat(node);
+        let mut mode = stat.mode & 0o777;
+        if qid.typ == QIdType::DIR {
+            mode |= Dir::DMDIR;
+        }
+        Dir {
+            typ: 0,
+            dev: 0,
+            qid,
+            mode,
+            atime: 0,
+            mtime: 0,
+            length: stat.size,
+            name,
+            uid: "ansi".to_owned(),
+            gid: "ansi".to_owned(),
+            muid: "ansi".to_owned(),
+        }
     }
 
     fn qid(&self, id: usize) -> QId {
@@ -858,6 +899,65 @@ impl ActorFilesystem {
 
     pub(crate) async fn rclunk(&self, _fid: &Handle) -> rs9p::Result<FCall> {
         Ok(FCall::RClunk)
+    }
+
+    /// Whether the fid is a directory, which a plain-dialect read of it
+    /// must answer with stat records.
+    pub(crate) fn is_directory(&self, fid: &Handle) -> bool {
+        let tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
+        tree.qid(fid.node()).typ == QIdType::DIR
+    }
+
+    /// The plain dialect's `Tstat`.
+    pub(crate) async fn rstat(&self, fid: &Handle) -> rs9p::Result<FCall> {
+        let tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
+        let node = fid.node();
+        Ok(FCall::RStat {
+            stat: tree.dir(node, tree.name_of(node)),
+        })
+    }
+
+    /// The plain dialect's read of a directory: whole stat records from the
+    /// byte `offset`, which is either zero or where a previous read stopped.
+    pub(crate) async fn rread_plain_directory(
+        &self,
+        fid: &Handle,
+        offset: u64,
+        count: u32,
+    ) -> rs9p::Result<FCall> {
+        let mut tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
+        let node = fid.node();
+        if node == 0 && self.resolver.is_none() {
+            return Err(Error::No(rs9p::errno::EACCES));
+        }
+        let listed: Vec<(String, usize)> = match &tree.nodes[node].content {
+            Content::Directory(children) => children
+                .iter()
+                .map(|(name, child)| (name.clone(), *child))
+                .collect(),
+            Content::Listing { .. } => tree.list(node)?,
+            _not_a_directory => return Err(Error::No(rs9p::errno::ENOTDIR)),
+        };
+        let mut position = 0_u64;
+        let mut data = Vec::new();
+        for (name, child) in listed {
+            let mut record = Vec::new();
+            rs9p::serialize::Encodable::encode(&tree.dir(child, name), &mut record)?;
+            let end = position + record.len() as u64;
+            if end <= offset {
+                position = end;
+                continue;
+            }
+            if data.is_empty() && position != offset {
+                return Err(Error::No(rs9p::errno::EINVAL));
+            }
+            if data.len() + record.len() > count as usize {
+                break;
+            }
+            data.extend(record);
+            position = end;
+        }
+        Ok(FCall::RRead { data: Data(data) })
     }
 }
 

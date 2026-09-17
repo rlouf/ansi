@@ -1,4 +1,12 @@
 //! Multiplexes the rs9p wire codec without holding a connection behind a read.
+//!
+//! A connection negotiates one of two dialects. 9P2000.L is what the Linux
+//! guest mounts and what the host's own client speaks. Plain 9P2000 is what
+//! most other clients speak, and it differs in a handful of messages: its
+//! attach carries no numeric user, it opens with a mode byte rather than
+//! flags, it stats with a Plan 9 record, it reads a directory as a run of
+//! those records, and its errors are text. The tree answers both; the
+//! translation lives here and nowhere else.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -16,6 +24,20 @@ use crate::filesystem::{ActorFilesystem, Handle};
 const MAX_FRAME: u32 = 1024 * 1024;
 const MAX_REQUESTS: usize = 128;
 type Handles = Arc<Mutex<BTreeMap<u32, Arc<Handle>>>>;
+
+/// The 9P dialect a connection negotiated.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    /// 9P2000.L, the Linux dialect.
+    Linux,
+    /// Plain 9P2000.
+    Plain,
+}
+
+/// The message types whose plain-dialect shape lacks the trailing `n_uname`
+/// the 9P2000.u and .L decoders expect.
+const TAUTH: u8 = 102;
+const TATTACH: u8 = 104;
 
 pub(crate) async fn serve(filesystem: ActorFilesystem, path: &Path) -> io::Result<()> {
     let listener = UnixListener::bind(path)?;
@@ -46,7 +68,7 @@ pub(crate) async fn serve_listener(
 
 async fn connection(filesystem: ActorFilesystem, stream: UnixStream) -> io::Result<()> {
     let (mut input, mut output) = stream.into_split();
-    let (sender, mut receiver) = mpsc::channel(32);
+    let (sender, mut receiver) = mpsc::channel::<io::Result<Vec<u8>>>(32);
     let mut reader = JoinSet::new();
     reader.spawn(async move {
         loop {
@@ -57,7 +79,7 @@ async fn connection(filesystem: ActorFilesystem, stream: UnixStream) -> io::Resu
                 }
                 let mut bytes = vec![0; size as usize - 4];
                 input.read_exact(&mut bytes).await?;
-                rs9p::serialize::read_msg(&mut bytes.as_slice()).map_err(io::Error::other)
+                Ok(bytes)
             }
             .await;
             let failed = result.is_err();
@@ -71,12 +93,18 @@ async fn connection(filesystem: ActorFilesystem, stream: UnixStream) -> io::Resu
     let mut pending: BTreeMap<u16, (u64, AbortHandle)> = BTreeMap::new();
     let mut generation = 0_u64;
     let mut msize = MAX_FRAME;
-    let mut versioned = false;
+    let mut dialect: Option<Dialect> = None;
     loop {
         tokio::select! {
             incoming = receiver.recv() => {
                 let Some(incoming) = incoming else { return Ok(()); };
-                let Msg { tag, body } = incoming?;
+                let mut bytes = incoming?;
+                // A plain attach or auth ends at aname; the decoder reads the
+                // .u/.L n_uname after it, so the plain shape is padded.
+                if dialect == Some(Dialect::Plain) && matches!(bytes.first(), Some(&TATTACH) | Some(&TAUTH)) {
+                    bytes.extend_from_slice(&[0, 0, 0, 0]);
+                }
+                let Msg { tag, body } = rs9p::serialize::read_msg(&mut bytes.as_slice()).map_err(io::Error::other)?;
                 if pending.contains_key(&tag) { return Err(io::Error::other("duplicate outstanding 9P tag")); }
                 if let FCall::TVersion { msize: requested, version } = body {
                     tasks.abort_all();
@@ -84,18 +112,23 @@ async fn connection(filesystem: ActorFilesystem, stream: UnixStream) -> io::Resu
                     handles.lock().await.clear();
                     msize = requested.min(MAX_FRAME);
                     if msize < 256 { return Err(io::Error::other("9P msize is too small")); }
-                    versioned = version == "9P2000.L";
-                    send(&mut output, tag, FCall::RVersion { msize, version: if versioned { "9P2000.L" } else { "unknown" }.into() }).await?;
+                    dialect = match version.as_str() {
+                        "9P2000.L" => Some(Dialect::Linux),
+                        "9P2000" => Some(Dialect::Plain),
+                        _other => None,
+                    };
+                    let agreed = match dialect { Some(Dialect::Linux) => "9P2000.L", Some(Dialect::Plain) => "9P2000", None => "unknown" };
+                    send(&mut output, tag, FCall::RVersion { msize, version: agreed.into() }, Dialect::Linux).await?;
                     continue;
                 }
-                if !versioned { return Err(io::Error::other("9P version has not been negotiated")); }
+                let Some(speaking) = dialect else { return Err(io::Error::other("9P version has not been negotiated")); };
                 if let FCall::TFlush { oldtag } = body {
                     if let Some((_generation, task)) = pending.remove(&oldtag) { task.abort(); }
-                    send(&mut output, tag, FCall::RFlush).await?;
+                    send(&mut output, tag, FCall::RFlush, speaking).await?;
                     continue;
                 }
                 if pending.len() >= MAX_REQUESTS {
-                    send(&mut output, tag, FCall::RlError { ecode: rs9p::errno::EBUSY as u32 }).await?;
+                    send(&mut output, tag, refusal(&rs9p::Error::No(rs9p::errno::EBUSY), speaking), speaking).await?;
                     continue;
                 }
                 generation += 1;
@@ -103,9 +136,9 @@ async fn connection(filesystem: ActorFilesystem, stream: UnixStream) -> io::Resu
                 let filesystem = filesystem.clone();
                 let handles = Arc::clone(&handles);
                 let task = tasks.spawn(async move {
-                    let body = match dispatch(filesystem, handles, body, msize).await {
+                    let body = match dispatch(filesystem, handles, body, msize, speaking).await {
                         Ok(body) => body,
-                        Err(error) => FCall::RlError { ecode: linux_errno(&error) },
+                        Err(error) => refusal(&error, speaking),
                     };
                     (tag, generation, body)
                 });
@@ -121,21 +154,50 @@ async fn connection(filesystem: ActorFilesystem, stream: UnixStream) -> io::Resu
                 let Some((current, _task)) = pending.get(&tag) else { continue; };
                 if *current != generation { continue; }
                 pending.remove(&tag);
-                send(&mut output, tag, body).await?;
+                send(&mut output, tag, body, dialect.unwrap_or(Dialect::Linux)).await?;
             }
         }
     }
 }
 
+/// Sends one reply in the connection's dialect: a plain client hears an
+/// open as `Ropen`, since the tree answers every open in .L terms.
 async fn send(
     output: &mut tokio::net::unix::OwnedWriteHalf,
     tag: u16,
     body: FCall,
+    dialect: Dialect,
 ) -> io::Result<()> {
+    let body = match (dialect, body) {
+        (Dialect::Plain, FCall::RlOpen { qid, iounit }) => FCall::ROpen { qid, iounit },
+        (_dialect, body) => body,
+    };
     let mut bytes = Vec::new();
     rs9p::serialize::write_msg(&mut bytes, &Msg { tag, body }).map_err(io::Error::other)?;
     output.write_u32_le(bytes.len() as u32 + 4).await?;
     output.write_all(&bytes).await
+}
+
+/// An error as the dialect carries it: a Linux errno, or its text.
+fn refusal(error: &rs9p::Error, dialect: Dialect) -> FCall {
+    match dialect {
+        Dialect::Linux => FCall::RlError {
+            ecode: linux_errno(error),
+        },
+        Dialect::Plain => FCall::RError {
+            ename: error.errno().desc().to_owned(),
+        },
+    }
+}
+
+/// The .L open flags a plain mode byte means: read, write, or both, with
+/// execute read as read and the truncate and remove-on-close bits ignored.
+fn plain_flags(mode: u8) -> u32 {
+    match mode & 3 {
+        1 => 1,
+        2 => 2,
+        _read_or_exec => 0,
+    }
 }
 
 async fn get(handles: &Handles, id: u32) -> rs9p::Result<Arc<Handle>> {
@@ -152,6 +214,7 @@ async fn dispatch(
     handles: Handles,
     body: FCall,
     msize: u32,
+    dialect: Dialect,
 ) -> rs9p::Result<FCall> {
     if let FCall::TAttach {
         fid,
@@ -195,14 +258,25 @@ async fn dispatch(
     if let FCall::TlOpen { fid, flags } = body {
         return fs.rlopen(get(&handles, fid).await?.as_ref(), flags).await;
     }
-    if let FCall::TRead { fid, offset, count } = body {
+    if let FCall::TOpen { fid, mode } = body {
         return fs
-            .rread(
-                get(&handles, fid).await?.as_ref(),
-                offset,
-                count.min(msize - 24),
-            )
+            .rlopen(get(&handles, fid).await?.as_ref(), plain_flags(mode))
             .await;
+    }
+    if let FCall::TStat { fid } = body {
+        return fs.rstat(get(&handles, fid).await?.as_ref()).await;
+    }
+    if let FCall::TCreate { .. } | FCall::TWStat { .. } = body {
+        return Err(rs9p::Error::No(rs9p::errno::EROFS));
+    }
+    if let FCall::TRead { fid, offset, count } = body {
+        let handle = get(&handles, fid).await?;
+        if dialect == Dialect::Plain && fs.is_directory(&handle) {
+            return fs
+                .rread_plain_directory(&handle, offset, count.min(msize - 24))
+                .await;
+        }
+        return fs.rread(&handle, offset, count.min(msize - 24)).await;
     }
     if let FCall::TWrite {
         fid,

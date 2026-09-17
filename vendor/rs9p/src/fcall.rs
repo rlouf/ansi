@@ -579,15 +579,15 @@ enum_from_primitive! {
         TAttach         = 104,
         RAttach,
         //TError          = 106,  // Illegal, never used
-        //RError,
+        RError          = 107,
         TFlush          = 108,
         RFlush,
         TWalk           = 110,
         RWalk,
-        //TOpen           = 112,
-        //ROpen,
-        //TCreate         = 114,
-        //RCreate,
+        TOpen           = 112,
+        ROpen,
+        TCreate         = 114,
+        RCreate,
         TRead           = 116,
         RRead,
         TWrite          = 118,
@@ -596,10 +596,10 @@ enum_from_primitive! {
         RClunk,
         TRemove         = 122,
         RRemove,
-        //TStat           = 124,
-        //RStat,
-        //TWStat          = 126,
-        //RWStat,
+        TStat           = 124,
+        RStat,
+        TWStat          = 126,
+        RWStat,
     }
 }
 
@@ -644,6 +644,11 @@ impl MsgType {
                 | RWrite
                 | RClunk
                 | RRemove
+                | RError
+                | ROpen
+                | RCreate
+                | RStat
+                | RWStat
         )
     }
 }
@@ -708,7 +713,58 @@ impl<'a> From<&'a FCall> for MsgType {
             FCall::RClunk => MsgType::RClunk,
             FCall::TRemove { .. } => MsgType::TRemove,
             FCall::RRemove => MsgType::RRemove,
+            FCall::RError { .. } => MsgType::RError,
+            FCall::TOpen { .. } => MsgType::TOpen,
+            FCall::ROpen { .. } => MsgType::ROpen,
+            FCall::TCreate { .. } => MsgType::TCreate,
+            FCall::RCreate { .. } => MsgType::RCreate,
+            FCall::TStat { .. } => MsgType::TStat,
+            FCall::RStat { .. } => MsgType::RStat,
+            FCall::TWStat { .. } => MsgType::TWStat,
+            FCall::RWStat => MsgType::RWStat,
         }
+    }
+}
+
+/// A file's attributes as plain 9P2000 carries them in `Rstat` and directory
+/// reads: the `stat` structure of Plan 9, without the 9P2000.u extensions.
+///
+/// # Protocol
+/// 9P2000
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Dir {
+    /// For kernel use; zero on the wire from a user server.
+    pub typ: u16,
+    /// For kernel use; zero on the wire from a user server.
+    pub dev: u32,
+    /// The file's unique identity.
+    pub qid: QId,
+    /// Permissions and type bits (`DMDIR` for a directory).
+    pub mode: u32,
+    /// Last access, seconds since the epoch.
+    pub atime: u32,
+    /// Last modification, seconds since the epoch.
+    pub mtime: u32,
+    /// Length in bytes.
+    pub length: u64,
+    /// The last element of the file's path.
+    pub name: String,
+    /// The owner's name.
+    pub uid: String,
+    /// The group's name.
+    pub gid: String,
+    /// The name of the user who last modified the file.
+    pub muid: String,
+}
+
+impl Dir {
+    /// The directory bit of `mode`.
+    pub const DMDIR: u32 = 0x8000_0000;
+
+    /// The encoded size, not counting the leading `size[2]` itself.
+    pub fn size(&self) -> u16 {
+        let strings = self.name.len() + self.uid.len() + self.gid.len() + self.muid.len();
+        (2 + 4 + 13 + 4 + 4 + 4 + 8 + 4 * 2 + strings) as u16
     }
 }
 
@@ -928,20 +984,42 @@ pub enum FCall {
         fid: u32,
     },
     RRemove,
-    // 9P2000 operations not used for 9P2000.L
-    //TAuth { afid: u32, uname: String, aname: String },
-    //RAuth { aqid: QId },
-    //RError { ename: String },
-    //TAttach { fid: u32, afid: u32, uname: String, aname: String },
-    //RAttach { qid: QId },
-    //TOpen { fid: u32, mode: u8 },
-    //ROpen { qid: QId, iounit: u32 },
-    //TCreate { fid: u32, name: String, perm: u32, mode: u8 },
-    //RCreate { qid: QId, iounit: u32 },
-    //TStat { fid: u32 },
-    //RStat { stat: Stat },
-    //TWStat { fid: u32, stat: Stat },
-    //RWStat,
+    // 9P2000 operations a plain-dialect client speaks; a 9P2000.L server
+    // answers them in the plain dialect's terms.
+    RError {
+        ename: String,
+    },
+    TOpen {
+        fid: u32,
+        mode: u8,
+    },
+    ROpen {
+        qid: QId,
+        iounit: u32,
+    },
+    TCreate {
+        fid: u32,
+        name: String,
+        perm: u32,
+        mode: u8,
+    },
+    RCreate {
+        qid: QId,
+        iounit: u32,
+    },
+    TStat {
+        fid: u32,
+    },
+    RStat {
+        stat: Dir,
+    },
+    TWStat {
+        fid: u32,
+        stat: Dir,
+    },
+    RWStat,
+    // Plain 9P2000 attach and auth carry no n_uname; the transport pads
+    // them so the 9P2000.u/.L shapes above decode them.
 }
 
 impl FCall {
@@ -977,6 +1055,10 @@ impl FCall {
             FCall::TWrite { fid, .. } => vec![fid],
             FCall::TClunk { fid, .. } => vec![fid],
             FCall::TRemove { fid } => vec![fid],
+            FCall::TOpen { fid, .. } => vec![fid],
+            FCall::TCreate { fid, .. } => vec![fid],
+            FCall::TStat { fid } => vec![fid],
+            FCall::TWStat { fid, .. } => vec![fid],
             _ => Vec::new(),
         }
     }
