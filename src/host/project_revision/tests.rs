@@ -1,0 +1,214 @@
+//! Tests for loading, validating, and persisting revisions.
+
+use super::*;
+
+use std::fs;
+
+use tempfile::TempDir;
+
+fn write_agent(root: &Path, name: &str, enabled: bool) {
+    let agents = root.join("agents");
+    fs::create_dir_all(&agents).expect("agents directory");
+    fs::write(
+        agents.join(format!("{name}.md")),
+        format!(
+            "---\nname: {}\ndescription: Reports current state.\nenabled: {enabled}\n---\nReport current state.\n",
+            name.replace('-', " ")
+        ),
+    )
+    .expect("agent source");
+}
+
+#[test]
+fn load_builds_a_stable_revision_and_filters_disabled_agents() {
+    let temporary = TempDir::new().expect("temporary directory");
+    write_agent(temporary.path(), "zulu", true);
+    write_agent(temporary.path(), "alpha", false);
+
+    let revision = ProjectRevision::load(temporary.path()).expect("project loads");
+    assert!(revision.revision_id().starts_with("project:b3:"));
+    assert_eq!(
+        revision.status().agents,
+        vec![ActiveAgent {
+            slug: "zulu".to_owned(),
+            name: "zulu".to_owned(),
+            description: "Reports current state.".to_owned(),
+            schedule_count: 0,
+            source_address: revision.agents["zulu"].content_address.to_string(),
+        }]
+    );
+}
+
+#[test]
+fn load_resolves_a_scalar_executor_profile() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let agents = temporary.path().join("agents");
+    fs::create_dir(&agents).expect("agents directory");
+    fs::write(
+        agents.join("worker.md"),
+        "---\nname: Worker\ndescription: Runs in one profile.\nexecutor: isolated-code\n---\nWork.\n",
+    )
+    .expect("agent source");
+    fs::write(
+        temporary.path().join(EXECUTOR_PROFILES_FILE),
+        "version: 1\nprofiles:\n  isolated-code:\n    provider: local\n    reuse: session\n    network: none\n",
+    )
+    .expect("executor profiles");
+
+    let first = ProjectRevision::load(temporary.path()).expect("project loads");
+    assert_eq!(
+        first
+            .executor_profiles()
+            .get("isolated-code")
+            .expect("profile exists")
+            .provider(),
+        "local"
+    );
+    assert_eq!(
+        first
+            .executor_profiles()
+            .get("isolated-code")
+            .expect("profile exists")
+            .reuse(),
+        ExecutorReuse::Session
+    );
+
+    fs::write(
+        temporary.path().join(EXECUTOR_PROFILES_FILE),
+        "version: 1\nprofiles:\n  isolated-code:\n    provider: local\n    network: restricted\n",
+    )
+    .expect("changed executor profiles");
+    let second = ProjectRevision::load(temporary.path()).expect("project reloads");
+    assert_ne!(first.revision_id(), second.revision_id());
+}
+
+#[test]
+fn load_rejects_an_unknown_executor_reuse_mode() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let agents = temporary.path().join("agents");
+    fs::create_dir(&agents).expect("agents directory");
+    fs::write(
+        agents.join("worker.md"),
+        "---\nname: Worker\ndescription: Runs in one profile.\nexecutor: isolated-code\n---\nWork.\n",
+    )
+    .expect("agent source");
+    fs::write(
+        temporary.path().join(EXECUTOR_PROFILES_FILE),
+        "version: 1\nprofiles:\n  isolated-code:\n    provider: local\n    reuse: forever\n",
+    )
+    .expect("executor profiles");
+
+    let error = ProjectRevision::load(temporary.path()).expect_err("reuse must be known");
+    assert!(error.to_string().contains("reuse"));
+}
+
+#[test]
+fn load_rejects_an_unknown_scalar_executor_profile() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let agents = temporary.path().join("agents");
+    fs::create_dir(&agents).expect("agents directory");
+    fs::write(
+        agents.join("worker.md"),
+        "---\nname: Worker\ndescription: Requires one profile.\nexecutor: missing\n---\nWork.\n",
+    )
+    .expect("agent source");
+
+    let error = ProjectRevision::load(temporary.path()).expect_err("profile must exist");
+    assert!(error.to_string().contains("unavailable executor profile"));
+}
+
+#[test]
+fn write_and_read_preserve_the_exact_revision() {
+    let temporary = TempDir::new().expect("temporary directory");
+    write_agent(temporary.path(), "worker", true);
+    let revision = ProjectRevision::load(temporary.path()).expect("project loads");
+    let state = temporary.path().join("state");
+    fs::create_dir(&state).expect("state directory");
+    let active = state.join("active-project.json");
+
+    revision.write(&active).expect("project writes");
+    let restored = ProjectRevision::read(&active)
+        .expect("project reads")
+        .expect("active project exists");
+    assert_eq!(restored, revision);
+}
+
+#[test]
+fn load_rejects_symbolic_link_agent_entries() {
+    use std::os::unix::fs::symlink;
+
+    let temporary = TempDir::new().expect("temporary directory");
+    write_agent(temporary.path(), "worker", true);
+    let external = temporary.path().join("external.md");
+    fs::write(
+        &external,
+        "---\nname: External\ndescription: External.\n---\nExternal.\n",
+    )
+    .expect("external agent");
+    symlink(&external, temporary.path().join("agents/linked.md")).expect("agent link");
+
+    let error = ProjectRevision::load(temporary.path()).expect_err("link must fail");
+    assert!(error.to_string().contains("symbolic link"));
+}
+
+#[test]
+fn load_rejects_a_project_with_no_enabled_agents() {
+    let temporary = TempDir::new().expect("temporary directory");
+    write_agent(temporary.path(), "worker", false);
+
+    let error = ProjectRevision::load(temporary.path()).expect_err("project must fail");
+    assert!(error.to_string().contains("no enabled agents"));
+}
+
+#[test]
+fn load_rejects_an_unavailable_explicit_model() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let agents = temporary.path().join("agents");
+    fs::create_dir(&agents).expect("agents directory");
+    fs::write(
+        agents.join("worker.md"),
+        "---\nname: Worker\ndescription: Uses one model.\nmodel: missing\n---\nRun.\n",
+    )
+    .expect("agent source");
+
+    let error = ProjectRevision::load(temporary.path()).expect_err("model must fail");
+
+    assert!(error.to_string().contains("unavailable model \"missing\""));
+}
+
+#[test]
+fn routes_preserve_agent_session_locks_and_revision() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let agents = temporary.path().join("agents");
+    fs::create_dir(&agents).expect("agents directory");
+    fs::write(
+        agents.join("worker.md"),
+        "---\nname: Worker\ndescription: Routes work.\nsession: shared\naccepts: [example.created]\nlocks: [account]\n---\nRoute work.\n",
+    )
+    .expect("agent source");
+    let revision = ProjectRevision::load(temporary.path()).expect("project loads");
+    let routes = revision.routes().expect("routes compile");
+    let event = ansi_journal::Event {
+        id: "event-1".to_owned(),
+        event_type: "example.created".to_owned(),
+        source: "test".to_owned(),
+        payload: serde_json::Map::new(),
+        idempotency_key: None,
+        caused_by: None,
+        session_id: None,
+        run_id: None,
+        turn_id: None,
+        timestamp_ms: 1,
+        cursor: None,
+    };
+
+    let decisions = ansi_dispatch::route_event(&event, &routes).expect("event routes");
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].agent_id(), "worker");
+    assert_eq!(decisions[0].session_id().as_str(), "agent/worker");
+    assert_eq!(decisions[0].lock_keys(), ["account"]);
+    assert_eq!(
+        decisions[0].project_revision(),
+        Some(revision.revision_id())
+    );
+}
