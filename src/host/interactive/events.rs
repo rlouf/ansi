@@ -200,3 +200,46 @@ pub fn append_session_event(
     .ok_or_else(|| invalid("command_record"))?;
     dispatch.append_trusted_event(event)
 }
+
+/// Checks a session name the way every entry point does: trimmed, 1 to 64
+/// characters, none of them control characters.
+pub fn validate_session_name(name: &str) -> Result<String, SessionError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(SessionError::invalid("session name cannot be empty"));
+    }
+    if name.chars().count() > 64 {
+        return Err(SessionError::invalid(
+            "session name cannot exceed 64 characters",
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(SessionError::invalid(
+            "session name cannot contain control characters",
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+/// Builds the fact that names a session, or clears its name when `name` is
+/// `None`.
+#[must_use]
+pub fn session_name_event(session: &str, name: Option<&str>, now_ms: i64) -> Event {
+    Event::from_draft(
+        &format!("name_{}", Uuid::new_v4()),
+        now_ms,
+        DraftEvent {
+            event_type: NAME_EVENT.to_owned(),
+            source: "user".to_owned(),
+            payload: json!({ "name": name })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            idempotency_key: None,
+            caused_by: None,
+            session_id: Some(session.to_owned()),
+            run_id: None,
+            turn_id: None,
+        },
+    )
+}

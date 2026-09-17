@@ -696,7 +696,7 @@ impl Backend {
     /// finished. The follower delivers a turn's observations before the
     /// event that ends it, so once it has reached the session's latest
     /// cursor nothing of the turn is still in flight; a follower that never
-    /// gets there is given up after [`SETTLE_TIMEOUT`].
+    /// gets there is given up after the settle timeout.
     pub fn settle(&self, source: &mut ProgressSource, turn: &SubmittedTurn) -> Vec<TurnProgress> {
         let session = match source.mode {
             Mode::Replay => source.session.clone(),
