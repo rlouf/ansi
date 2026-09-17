@@ -8,7 +8,8 @@
 //! [`JournalReaders`], a pool of read-only connections that never waits
 //! behind the runtime actor's mailbox.
 
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
@@ -89,6 +90,54 @@ impl JournalRead for Dispatch {
 
     fn trace_object(&self, identifier: &str) -> Result<Option<Object>, DispatchError> {
         Dispatch::trace_object(self, identifier)
+    }
+}
+
+/// How many idle read-only connections [`SharedReaders`] keeps for reuse.
+const IDLE_READERS: usize = 4;
+
+/// Read-only connections shared by every session directory of one runtime.
+///
+/// A read borrows a connection on the calling thread and returns it, so a
+/// directory walked once does not keep a connection of its own for the life
+/// of the process; a burst opens more and keeps a few idle.
+pub(crate) struct SharedReaders {
+    database: PathBuf,
+    idle: Mutex<Vec<Dispatch>>,
+}
+
+impl SharedReaders {
+    pub(crate) fn new(database: PathBuf) -> Self {
+        Self {
+            database,
+            idle: Mutex::default(),
+        }
+    }
+
+    /// Runs `read` on an idle connection, or a fresh one when none is idle.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error when no connection can be opened, or `read`'s.
+    pub(crate) fn read<T>(&self, read: impl FnOnce(&Dispatch) -> io::Result<T>) -> io::Result<T> {
+        let idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop();
+        let connection = match idle {
+            Some(connection) => connection,
+            None => Dispatch::open_read_only_waiting(&self.database).map_err(io::Error::other)?,
+        };
+        let result = read(&connection);
+        let mut idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if idle.len() < IDLE_READERS {
+            idle.push(connection);
+        }
+        result
     }
 }
 

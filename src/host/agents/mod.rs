@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
 
 use super::Projection;
+use super::journal_read::SharedReaders;
 use super::runtime::{AgentProgress, RuntimeError};
 use super::runtime_services::{Delegation, delegations};
 use session::Agent;
@@ -75,31 +76,28 @@ and context.\n";
 /// The `/agents` directory of one session.
 pub(crate) struct Agents {
     pub(super) session: String,
-    database: PathBuf,
+    readers: Arc<SharedReaders>,
     control: SessionControl,
     append: AppendEvent,
     pub(super) streams: Streams,
-    reader: Mutex<Option<Dispatch>>,
-    /// The `/agents` of other sessions reached through this one's children,
-    /// kept so their read-only connections are reused.
+    /// The `/agents` of other sessions reached through this one's children.
     siblings: Mutex<BTreeMap<String, Arc<Agents>>>,
 }
 
 impl Agents {
     pub(crate) fn new(
         session: &str,
-        database: PathBuf,
+        readers: Arc<SharedReaders>,
         control: SessionControl,
         append: AppendEvent,
         streams: Streams,
     ) -> Arc<Self> {
         Arc::new(Self {
             session: session.to_owned(),
-            database,
+            readers,
             control,
             append,
             streams,
-            reader: Mutex::new(None),
             siblings: Mutex::default(),
         })
     }
@@ -117,7 +115,7 @@ impl Agents {
         Arc::clone(siblings.entry(session.to_owned()).or_insert_with(|| {
             Agents::new(
                 session,
-                self.database.clone(),
+                Arc::clone(&self.readers),
                 Arc::clone(&self.control),
                 Arc::clone(&self.append),
                 self.streams.clone(),
@@ -125,17 +123,9 @@ impl Agents {
         }))
     }
 
-    /// Runs one read against this session's read-only connection.
+    /// Runs one read on a shared read-only connection.
     pub(super) fn read<T>(&self, read: impl FnOnce(&Dispatch) -> io::Result<T>) -> io::Result<T> {
-        let mut reader = self
-            .reader
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if reader.is_none() {
-            *reader =
-                Some(Dispatch::open_read_only_waiting(&self.database).map_err(io::Error::other)?);
-        }
-        read(reader.as_ref().expect("the reader was just opened"))
+        self.readers.read(read)
     }
 
     /// This session's children, with the name each is known by.
@@ -200,11 +190,12 @@ impl Agents {
     }
 }
 
-/// Makes the `/agents` directory of any session, and keeps each one made so
-/// its read-only connection is reused: every actor's mount, and the root's
-/// `sessions/` for a trusted client, come from here.
+/// Makes the `/agents` directory of any session, and keeps each one made:
+/// every actor's mount, and the root's `sessions/` for a trusted client,
+/// come from here, and all of them read through one shared set of
+/// connections.
 pub(crate) struct Directories {
-    database: PathBuf,
+    readers: Arc<SharedReaders>,
     control: SessionControl,
     append: AppendEvent,
     streams: Streams,
@@ -219,7 +210,7 @@ impl Directories {
         streams: Streams,
     ) -> Arc<Self> {
         Arc::new(Self {
-            database,
+            readers: Arc::new(SharedReaders::new(database)),
             control,
             append,
             streams,
@@ -236,7 +227,7 @@ impl Directories {
         Arc::clone(made.entry(session.to_owned()).or_insert_with(|| {
             Agents::new(
                 session,
-                self.database.clone(),
+                Arc::clone(&self.readers),
                 Arc::clone(&self.control),
                 Arc::clone(&self.append),
                 self.streams.clone(),
