@@ -333,38 +333,93 @@ impl ApplicationState {
     }
 
     fn publish(&self, params: Map<String, Value>) -> Result<Value, ErrorObject> {
-        let _revision = self.revision.lock().map_err(|_poisoned| {
-            application_error(
-                "project_runtime_unavailable",
-                "the active project revision is unavailable",
-            )
-        })?;
+        self.publish_fact(params)
+            .map_err(|error| application_error("ingress_rejected", error))
+    }
+
+    /// Appends one fact a client states, `type` and `payload` with the
+    /// optional `source`, `idempotency_key`, `caused_by`, `session_id`,
+    /// `run_id`, and `turn_id`, as runtime ingress.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when a field is malformed or ingress refuses it.
+    pub(crate) fn publish_fact(&self, params: Map<String, Value>) -> Result<Value, RuntimeError> {
+        let _revision = self
+            .revision
+            .lock()
+            .map_err(|_poisoned| RuntimeError::new("the active project revision is unavailable"))?;
         let event_type = params
             .get("type")
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| invalid_parameter("type"))?;
+            .ok_or_else(|| RuntimeError::new("a fact needs a type"))?;
         let payload = params
             .get("payload")
             .and_then(Value::as_object)
-            .ok_or_else(|| invalid_parameter("payload"))?
+            .ok_or_else(|| RuntimeError::new("a fact needs a payload object"))?
             .clone();
-        let optional = |field: &str| optional_string(&params, field);
-        let result = self
-            .runtime
-            .ingest(DraftEvent {
-                event_type: event_type.to_owned(),
-                source: optional("source")?.unwrap_or_else(|| "ansi:ipc".to_owned()),
-                payload,
-                idempotency_key: optional("idempotency_key")?,
-                caused_by: optional("caused_by")?,
-                session_id: optional("session_id")?,
-                run_id: optional("run_id")?,
-                turn_id: optional("turn_id")?,
-            })
-            .map_err(|error| application_error("ingress_rejected", error))?;
-        serde_json::to_value(result)
-            .map_err(|error| application_error("ingress_encoding_failed", error))
+        let optional = |field: &str| -> Result<Option<String>, RuntimeError> {
+            match params.get(field) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(text)) if !text.is_empty() => Ok(Some(text.clone())),
+                Some(_other) => Err(RuntimeError::new(format!(
+                    "{field} must be a non-empty string"
+                ))),
+            }
+        };
+        let result = self.runtime.ingest(DraftEvent {
+            event_type: event_type.to_owned(),
+            source: optional("source")?.unwrap_or_else(|| "ansi:client".to_owned()),
+            payload,
+            idempotency_key: optional("idempotency_key")?,
+            caused_by: optional("caused_by")?,
+            session_id: optional("session_id")?,
+            run_id: optional("run_id")?,
+            turn_id: optional("turn_id")?,
+        })?;
+        Ok(serde_json::to_value(result)?)
+    }
+
+    /// Answers one named journal read from the reader pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the pool is gone or the read fails.
+    pub(crate) fn answer_read(
+        &self,
+        read: &str,
+        params: Map<String, Value>,
+    ) -> Result<Value, RuntimeError> {
+        let read = read.to_owned();
+        Ok(self.readers.read(move |dispatch| {
+            super::journal_read::answer_journal_read(dispatch, &read, &params)
+        })??)
+    }
+
+    /// A retained revision by id: the active one, or one the store holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the store cannot be read.
+    pub(crate) fn load_revision(
+        &self,
+        revision_id: &str,
+    ) -> Result<Option<ProjectRevision>, RuntimeError> {
+        let active = self.revision()?;
+        if active.revision_id() == revision_id {
+            return Ok(Some(active));
+        }
+        Ok(self.revisions.load(revision_id)?)
+    }
+
+    /// Retains a revision a frontend compiled, so its turns can pin it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the store refuses it.
+    pub(crate) fn record_revision(&self, revision: &ProjectRevision) -> Result<(), RuntimeError> {
+        Ok(self.revisions.record(revision)?)
     }
 
     fn list_events(&self, params: Map<String, Value>) -> Result<Value, ErrorObject> {
@@ -406,11 +461,7 @@ impl ApplicationState {
             .cloned()
             .unwrap_or_default();
         let result = self
-            .readers
-            .read(move |dispatch| {
-                super::journal_read::answer_journal_read(dispatch, &read, &arguments)
-            })
-            .map_err(|error| application_error("dispatch_unavailable", error))?
+            .answer_read(&read, arguments)
             .map_err(|error| application_error("journal_read_failed", error))?;
         Ok(json!({"result": result}))
     }
@@ -420,17 +471,10 @@ impl ApplicationState {
     /// reading the archive or the workspace itself.
     fn project_revision(&self, params: Map<String, Value>) -> Result<Value, ErrorObject> {
         let revision_id = required_string(&params, "revision_id")?;
-        let active = self
-            .revision()
-            .map_err(|error| application_error("project_state_poisoned", error))?;
-        let revision = if active.revision_id() == revision_id {
-            active
-        } else {
-            self.revisions
-                .load(&revision_id)
-                .map_err(|error| application_error("revision_unavailable", error))?
-                .ok_or_else(|| application_error("revision_unknown", &revision_id))?
-        };
+        let revision = self
+            .load_revision(&revision_id)
+            .map_err(|error| application_error("revision_unavailable", error))?
+            .ok_or_else(|| application_error("revision_unknown", &revision_id))?;
         let with_skills = params
             .get("skills")
             .and_then(Value::as_bool)
@@ -724,6 +768,19 @@ impl Server {
                 ));
             }
         };
+        if let Err(error) = crate::host::environment::mount_root(
+            paths.dispatch(),
+            crate::host::root::entries(&state, instance_id),
+        ) {
+            drop(namespace);
+            let _cleanup = control.shutdown().await;
+            let _cleanup = application.shutdown().await;
+            return Err(LocalSocketError::new(
+                "bind",
+                paths.namespace_socket(),
+                format!("cannot mount the namespace root: {error}"),
+            ));
+        }
         let notifier = tokio::spawn(notify_committed_events(
             Arc::clone(&state),
             application.notifications_handle(),

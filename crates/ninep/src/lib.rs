@@ -212,6 +212,21 @@ impl Server {
             .mount(actor, name, entry)
     }
 
+    /// Mounts an entry at the root of the tree for clients attached through
+    /// a named socket: what the host offers a trusted client beside the
+    /// actors, such as its journal. A mount of the same name is replaced.
+    /// Private connections can neither walk to it nor list the root.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid name or one an actor already has.
+    pub fn mount_root(&self, name: &str, entry: Entry) -> io::Result<()> {
+        self.tree
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .mount_root(name, entry)
+    }
+
     /// Returns the provider's Unix socket path.
     ///
     /// # Examples

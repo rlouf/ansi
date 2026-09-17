@@ -231,7 +231,6 @@ pub struct InteractiveHost {
     frontend: String,
     revision: ProjectRevision,
     /// The socket this host reads and writes through.
-    socket: PathBuf,
     /// The server this process started for a local or ephemeral run.
     local_server: Option<LocalServer>,
     workspace: PathBuf,
@@ -335,7 +334,6 @@ impl InteractiveHost {
             backend,
             frontend: format!("frontend-{}", Uuid::new_v4()),
             revision,
-            socket: socket.to_path_buf(),
             local_server: None,
             skills: SkillCatalog {
                 skills,
@@ -370,8 +368,7 @@ impl InteractiveHost {
     ///
     /// Returns [`InterpreterError`] when the server refuses the connection.
     pub fn observer_journal(&self) -> Result<Box<dyn JournalRead + Send>, InterpreterError> {
-        let client = super::remote::IpcClient::connect(&self.socket)?;
-        Ok(Box::new(super::journal_read::JournalClient::new(client)))
+        Ok(self.backend.observer_journal()?)
     }
 
     fn start(
@@ -425,18 +422,14 @@ impl InteractiveHost {
                 .take()
                 .expect("the revision is compiled at most once")(workspace)
         };
-        let (backend, socket, local_server, compiled) = match attach_to {
-            Some(socket) => {
-                let backend = Backend::attach(&socket)?;
-                (backend, socket, None, None)
-            }
+        let (backend, local_server, compiled) = match attach_to {
+            Some(socket) => (Backend::attach(&socket)?, None, None),
             None => {
                 let (revision, agent) = compile_once(&workspace)?;
                 let server = LocalServer::start(&workspace, &database, revision.clone())?;
                 let mut backend = Backend::attach(server.socket())?;
                 backend.mark_local();
-                let socket = server.socket().to_path_buf();
-                (backend, socket, Some(server), Some((revision, agent)))
+                (backend, Some(server), Some((revision, agent)))
             }
         };
         let retained_child = match session.as_deref() {
@@ -507,7 +500,6 @@ impl InteractiveHost {
             backend,
             frontend: format!("frontend-{}", Uuid::new_v4()),
             revision,
-            socket,
             local_server,
             workspace,
             agent,

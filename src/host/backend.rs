@@ -4,10 +4,10 @@
 //! The runtime may run in another process or inside this one behind a
 //! [`LocalServer`](super::LocalServer); the host cannot tell and does not
 //! need to. A turn is a line written to `ctl`; what a turn reports is read
-//! from `progress` and `events`, two files that grow while a follower
-//! thread reads them. What has not yet moved to files, journal queries and
-//! revisions, still crosses the ipc-v0 socket beside the namespace socket.
-//! This process never opens the store.
+//! from `events`, a file that grows while a follower thread reads it. What
+//! is not about one session, journal reads, appended facts, and the
+//! revisions turns pin, goes through the files at the namespace's root.
+//! This process never opens the store, and speaks no protocol but 9P.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -17,7 +17,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::journal_read::{JournalClient, JournalRead};
+use super::journal_read::{JournalClient, JournalRead, JournalTransport};
 use super::projection::{
     MODEL_CALL_EVENT, TOOL_COMPLETED_EVENT, TOOL_FAILED_EVENT, TOOL_STARTED_EVENT,
     TURN_FAILED_EVENT,
@@ -28,7 +28,6 @@ use ansi_dispatch::{DispatchError, QueueItemId};
 use ansi_journal::Event;
 use serde_json::{Map, Value, json};
 
-use crate::host::remote::{IpcClient, RemoteError};
 use crate::host::{AgentProgress, RuntimeError};
 use ansi_ninep::{Client, Interrupter};
 
@@ -128,12 +127,48 @@ const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The connection to the runtime that runs a session's turns.
 pub struct Backend {
-    client: IpcClient,
+    /// The namespace socket, where a session is attached to by id and the
+    /// root by no name.
+    namespace: PathBuf,
+    root: RootClient,
     instance_id: String,
     local: bool,
-    /// The namespace socket, where a session is attached to by id.
-    namespace: PathBuf,
     followed: RefCell<Option<Followed>>,
+}
+
+/// A connection attached at the namespace's root, where the runtime's
+/// journal and project files are. One request at a time, from any thread.
+pub(crate) struct RootClient(std::sync::Mutex<Client>);
+
+impl RootClient {
+    fn attach(namespace: &Path) -> Result<Self, BackendError> {
+        Ok(Self(std::sync::Mutex::new(Client::attach(namespace, "")?)))
+    }
+
+    fn client(&self) -> std::sync::MutexGuard<'_, Client> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn call(&self, path: &str, record: &Value) -> Result<Value, BackendError> {
+        let reply = self.client().call(path, format!("{record}\n").as_bytes())?;
+        serde_json::from_slice(&reply)
+            .map_err(|error| BackendError(format!("the runtime's reply is invalid: {error}")))
+    }
+
+    fn read(&self, path: &str) -> Result<Value, BackendError> {
+        let bytes = self.client().read(path)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|error| BackendError(format!("the runtime's file is invalid: {error}")))
+    }
+}
+
+impl JournalTransport for RootClient {
+    fn read_journal(&self, read: &str, params: Map<String, Value>) -> Result<Value, String> {
+        self.call("journal/read", &json!({"read": read, "params": params}))
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// The session this backend follows: its `events` file, read from the
@@ -251,12 +286,6 @@ impl From<DispatchError> for BackendError {
     }
 }
 
-impl From<RemoteError> for BackendError {
-    fn from(error: RemoteError) -> Self {
-        Self(error.to_string())
-    }
-}
-
 impl From<std::io::Error> for BackendError {
     fn from(error: std::io::Error) -> Self {
         Self(error.to_string())
@@ -264,34 +293,51 @@ impl From<std::io::Error> for BackendError {
 }
 
 impl Backend {
-    /// Attaches to the server at `socket`; every journal read goes through it.
+    /// Attaches to the runtime whose application socket is `socket`, through
+    /// the namespace socket served beside it; every read goes through it.
     ///
     /// # Errors
     ///
     /// Returns [`BackendError`] when the socket refuses the connection.
     pub fn attach(socket: &Path) -> Result<Self, BackendError> {
-        let client = IpcClient::connect(socket)?;
-        Ok(Self::over(client, socket))
-    }
-
-    /// Keeps metadata capture from waiting as long as an interactive client.
-    pub(crate) fn attach_with_timeout(
-        socket: &Path,
-        timeout: std::time::Duration,
-    ) -> Result<Self, BackendError> {
-        let client = IpcClient::connect_with_timeout(socket, timeout)?;
-        Ok(Self::over(client, socket))
-    }
-
-    fn over(client: IpcClient, socket: &Path) -> Self {
-        let instance_id = client.instance_id().unwrap_or("unknown").to_owned();
-        Self {
-            client,
+        let namespace = super::runtime_services::RuntimePaths::namespace_socket_beside(socket);
+        let root = RootClient::attach(&namespace)?;
+        let instance_id = root
+            .read("status")?
+            .get("instance_id")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        Ok(Self {
+            namespace,
+            root,
             instance_id,
             local: false,
-            namespace: super::runtime_services::RuntimePaths::namespace_socket_beside(socket),
             followed: RefCell::new(None),
-        }
+        })
+    }
+
+    /// Attaches as [`Backend::attach`] does. The namespace answers an attach
+    /// from its own connection task, not the runtime actor, so a wedged
+    /// runtime does not hold a client here; the timeout is kept for callers
+    /// that state how long they are willing to wait.
+    pub(crate) fn attach_with_timeout(
+        socket: &Path,
+        _timeout: Duration,
+    ) -> Result<Self, BackendError> {
+        Self::attach(socket)
+    }
+
+    /// An independent journal reader on its own connection, for a background
+    /// observer that must not share the backend's.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the namespace refuses the connection.
+    pub(crate) fn observer_journal(&self) -> Result<Box<dyn JournalRead + Send>, BackendError> {
+        Ok(Box::new(JournalClient::new(RootClient::attach(
+            &self.namespace,
+        )?)))
     }
 
     /// Follows `session`: its `events` file is read from the current cursor
@@ -350,7 +396,7 @@ impl Backend {
         &self,
         query: impl FnOnce(&dyn JournalRead) -> Result<T, DispatchError>,
     ) -> Result<T, BackendError> {
-        Ok(query(&JournalClient::new(&self.client))?)
+        Ok(query(&JournalClient::new(&self.root))?)
     }
 
     /// Loads a retained revision from the server, with the skills at its
@@ -365,21 +411,27 @@ impl Backend {
         revision_id: &str,
         with_skills: bool,
     ) -> Result<(super::ProjectRevision, Vec<SkillSummary>, Vec<String>), BackendError> {
-        let mut params = Map::new();
-        params.insert(
-            "revision_id".to_owned(),
-            Value::String(revision_id.to_owned()),
-        );
-        params.insert("skills".to_owned(), Value::Bool(with_skills));
-        let result = self.client.request("ansi.project.revision", params)?;
+        if revision_id.is_empty() || revision_id.contains('/') {
+            return Err(BackendError(format!("invalid revision id {revision_id:?}")));
+        }
+        let revision = self
+            .root
+            .read(&format!("project/revisions/{revision_id}/revision.json"))
+            .map_err(|error| BackendError(format!("revision {revision_id}: {error}")))?;
+        let revision = serde_json::from_value(revision)
+            .map_err(|error| BackendError(format!("the server's revision is invalid: {error}")))?;
+        if !with_skills {
+            return Ok((revision, Vec::new(), Vec::new()));
+        }
+        let catalog = self
+            .root
+            .read(&format!("project/revisions/{revision_id}/skills.json"))?;
         let decode = |field: &str| {
-            result
+            catalog
                 .get(field)
                 .cloned()
                 .ok_or_else(|| BackendError(format!("the server returned no {field}")))
         };
-        let revision = serde_json::from_value(decode("revision")?)
-            .map_err(|error| BackendError(format!("the server's revision is invalid: {error}")))?;
         let skills = serde_json::from_value(decode("skills")?)
             .map_err(|error| BackendError(format!("the server's skills are invalid: {error}")))?;
         let diagnostics = serde_json::from_value(decode("diagnostics")?).map_err(|error| {
@@ -394,12 +446,9 @@ impl Backend {
     ///
     /// Returns [`BackendError`] when the server rejects the revision.
     pub fn record_revision(&self, revision: &super::ProjectRevision) -> Result<(), BackendError> {
-        let mut params = Map::new();
-        params.insert(
-            "revision".to_owned(),
-            serde_json::to_value(revision).map_err(|error| BackendError(error.to_string()))?,
-        );
-        self.client.request("ansi.project.record", params)?;
+        let revision =
+            serde_json::to_value(revision).map_err(|error| BackendError(error.to_string()))?;
+        self.root.call("project/record", &revision)?;
         Ok(())
     }
 
@@ -472,7 +521,7 @@ impl Backend {
     ///
     /// Returns [`BackendError`] when the append is rejected.
     pub fn append(&self, event: Event) -> Result<(), BackendError> {
-        let params = json!({
+        let fact = json!({
             "type": event.event_type,
             "payload": event.payload,
             "idempotency_key": event.idempotency_key,
@@ -480,11 +529,8 @@ impl Backend {
             "session_id": event.session_id,
             "run_id": event.run_id,
             "turn_id": event.turn_id,
-        })
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-        self.client.request("events.publish", params)?;
+        });
+        self.root.call("journal/publish", &fact)?;
         Ok(())
     }
 
@@ -624,7 +670,7 @@ impl Backend {
     /// This never fails today; the signature leaves room for a graceful detach.
     pub fn shutdown(self) -> Result<(), BackendError> {
         drop(self.followed);
-        drop(self.client);
+        drop(self.root);
         Ok(())
     }
 

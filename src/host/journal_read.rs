@@ -7,7 +7,6 @@
 //! answers those requests from [`JournalReaders`], a pool of read-only
 //! connections that never waits behind the runtime actor's mailbox.
 
-use std::borrow::Borrow;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -183,15 +182,48 @@ impl JournalReaders {
 /// method, whether that runtime lives in another process, on another
 /// machine, or inside this process behind a local server.
 ///
-/// The ipc client may be borrowed, as the backend does while a turn runs, or
+/// Carries one named journal read to the runtime and brings its result
+/// back: the namespace's `journal/read` file, or the ipc-v0 method while
+/// that still exists.
+pub trait JournalTransport {
+    /// Answers `read` with `params`, as the read's result value.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure as text.
+    fn read_journal(&self, read: &str, params: Map<String, Value>) -> Result<Value, String>;
+}
+
+impl<T: JournalTransport + ?Sized> JournalTransport for &T {
+    fn read_journal(&self, read: &str, params: Map<String, Value>) -> Result<Value, String> {
+        (**self).read_journal(read, params)
+    }
+}
+
+impl JournalTransport for IpcClient {
+    fn read_journal(&self, read: &str, params: Map<String, Value>) -> Result<Value, String> {
+        let mut request = Map::new();
+        request.insert("read".to_owned(), Value::String(read.to_owned()));
+        request.insert("params".to_owned(), Value::Object(params));
+        let response = self
+            .request(JOURNAL_READ_METHOD, request)
+            .map_err(|error| error.to_string())?;
+        response
+            .get("result")
+            .cloned()
+            .ok_or_else(|| "the server returned no result".to_owned())
+    }
+}
+
+/// The transport may be borrowed, as the backend does while a turn runs, or
 /// owned, as a background observer with its own connection does.
-pub struct JournalClient<C = IpcClient> {
+pub struct JournalClient<C> {
     client: C,
 }
 
 impl<C> JournalClient<C>
 where
-    C: Borrow<IpcClient>,
+    C: JournalTransport,
 {
     /// Reads through `client`.
     pub fn new(client: C) -> Self {
@@ -202,18 +234,11 @@ where
     where
         T: DeserializeOwned,
     {
-        let mut request = Map::new();
-        request.insert("read".to_owned(), Value::String(read.to_owned()));
-        request.insert("params".to_owned(), Value::Object(params));
-        let response = self
+        let result = self
             .client
-            .borrow()
-            .request(JOURNAL_READ_METHOD, request)
+            .read_journal(read, params)
             .map_err(|error| transport(read, error))?;
-        let Some(result) = response.get("result") else {
-            return Err(transport(read, "the server returned no result"));
-        };
-        serde_json::from_value(result.clone()).map_err(|error| transport(read, error))
+        serde_json::from_value(result).map_err(|error| transport(read, error))
     }
 }
 
@@ -225,7 +250,7 @@ fn transport(read: &str, error: impl std::fmt::Display) -> DispatchError {
 
 impl<C> JournalRead for JournalClient<C>
 where
-    C: Borrow<IpcClient>,
+    C: JournalTransport,
 {
     fn list_events(&self, filter: &EventFilter) -> Result<Vec<Event>, DispatchError> {
         let mut filter = filter.clone();

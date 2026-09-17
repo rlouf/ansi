@@ -106,6 +106,20 @@ pub fn serve_namespace(database: &Path, path: &Path) -> io::Result<ansi_ninep::L
     Namespace::shared(database)?.serve(path)
 }
 
+/// Mounts `entries` at the root of this database's namespace, for clients
+/// attached through the named socket; a mount of the same name is replaced.
+///
+/// # Errors
+///
+/// Returns an error when the namespace cannot be opened or a name is invalid.
+pub fn mount_root(database: &Path, entries: Vec<(String, ansi_ninep::Entry)>) -> io::Result<()> {
+    let namespace = Namespace::shared(database)?;
+    for (name, entry) in entries {
+        namespace.server.mount_root(&name, entry)?;
+    }
+    Ok(())
+}
+
 /// The actor name a session attaches as in this database's 9P namespace.
 ///
 /// # Errors

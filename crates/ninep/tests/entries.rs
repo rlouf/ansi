@@ -257,3 +257,54 @@ fn named_sockets_attach_at_the_actor_a_name_resolves_to() {
     assert!(!named.exists(), "dropping the listener unbinds the socket");
     assert!(Client::connect(server.socket(), "p-9").is_ok());
 }
+
+struct Note(&'static str);
+
+impl View for Note {
+    fn read(&self) -> io::Result<Vec<u8>> {
+        Ok(self.0.as_bytes().to_vec())
+    }
+}
+
+#[test]
+fn root_mounts_are_for_named_connections_and_the_root_is_unlistable_privately() {
+    let directory = TempDir::new().expect("socket directory");
+    let server = Server::bind(directory.path().join("view.sock")).expect("server binds");
+    server.add_actor("p-4", "help\n").expect("actor");
+    server
+        .mount_root("journal", Entry::View(Arc::new(Note("first\n"))))
+        .expect("root mount");
+    let named = directory.path().join("named.sock");
+    let _listener = server
+        .serve_named(&named, Arc::new(|name: &str| Ok(name.to_owned())))
+        .expect("named socket");
+
+    let mut trusted = Client::attach(&named, "p-4").expect("attaches at the actor");
+    assert!(
+        trusted.read("../journal").is_err(),
+        "an actor cannot reach above itself"
+    );
+    let mut root = Client::attach(&named, "").expect("attaches at the root");
+    assert_eq!(root.read("journal").expect("root mount"), b"first\n");
+
+    let mut guest = Client::connect(server.socket(), "p-4").expect("the guest walks to its actor");
+    assert!(
+        guest.read("../journal").is_err(),
+        "a private connection cannot reach a root mount"
+    );
+    assert!(
+        guest.list("..").is_err(),
+        "a private connection cannot list the root"
+    );
+
+    server
+        .mount_root("journal", Entry::View(Arc::new(Note("second\n"))))
+        .expect("a root mount is replaced, not refused");
+    assert_eq!(root.read("journal").expect("replaced"), b"second\n");
+    assert!(
+        server
+            .mount_root("p-4", Entry::View(Arc::new(Note("no\n"))))
+            .is_err(),
+        "an actor's name is not a mount point"
+    );
+}

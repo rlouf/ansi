@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -74,15 +74,42 @@ struct Node {
     content: Content,
 }
 
-pub(crate) struct Tree(Vec<Node>);
+pub(crate) struct Tree {
+    nodes: Vec<Node>,
+    /// Root entries the host mounts for trusted clients; a private
+    /// connection cannot walk to them, and cannot list the root at all.
+    host_mounts: BTreeSet<usize>,
+}
+
+/// The longest line a control file accepts.
+const MAX_LINE: usize = 8 << 20;
 
 impl Tree {
     pub(crate) fn new() -> Self {
-        Self(vec![Node {
-            parent: 0,
-            actor: None,
-            content: Content::Directory(BTreeMap::new()),
-        }])
+        Self {
+            nodes: vec![Node {
+                parent: 0,
+                actor: None,
+                content: Content::Directory(BTreeMap::new()),
+            }],
+            host_mounts: BTreeSet::new(),
+        }
+    }
+
+    /// Mounts an entry at the root, replacing one of the same name, for
+    /// clients attached through a named socket.
+    pub(crate) fn mount_root(&mut self, name: &str, entry: Entry) -> io::Result<()> {
+        valid_mount_name(name)?;
+        let node = match self.walk(0, name) {
+            Ok(node) if self.host_mounts.contains(&node) => {
+                self.refresh(node, content_of(entry));
+                node
+            }
+            Ok(_actor) => return Err(io::ErrorKind::AlreadyExists.into()),
+            Err(_absent) => self.insert(0, name, content_of(entry)),
+        };
+        self.host_mounts.insert(node);
+        Ok(())
     }
 
     pub(crate) fn add_actor(&mut self, actor: &str, help: &str) -> io::Result<()> {
@@ -97,14 +124,14 @@ impl Tree {
                 "invalid actor name",
             ));
         }
-        let Content::Directory(children) = &self.0[0].content else {
+        let Content::Directory(children) = &self.nodes[0].content else {
             unreachable!()
         };
         if children.contains_key(actor) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let actor_node = self.insert(0, actor, Content::Directory(BTreeMap::new()));
-        self.0[actor_node].actor = Some(actor_node);
+        self.nodes[actor_node].actor = Some(actor_node);
         self.insert(actor_node, "help", Content::File(help.as_bytes().to_vec()));
         self.insert(
             actor_node,
@@ -176,7 +203,7 @@ impl Tree {
         let help = self
             .walk(tools, "help")
             .map_err(|error| io::Error::other(error.to_string()))?;
-        self.0[help].content = Content::File(
+        self.nodes[help].content = Content::File(
             b"Read each /tools/SERVER/TOOL/help to discover mounted services.\n".to_vec(),
         );
         Ok(())
@@ -204,19 +231,7 @@ impl Tree {
     }
 
     pub(crate) fn mount(&mut self, actor: &str, name: &str, entry: Entry) -> io::Result<()> {
-        if name.is_empty()
-            || name.len() > 128
-            || name == "."
-            || name == ".."
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid mount name",
-            ));
-        }
+        valid_mount_name(name)?;
         let actor = self
             .walk(0, actor)
             .map_err(|error| io::Error::other(error.to_string()))?;
@@ -227,13 +242,13 @@ impl Tree {
         Ok(())
     }
     fn insert(&mut self, parent: usize, name: &str, content: Content) -> usize {
-        let id = self.0.len();
-        self.0.push(Node {
+        let id = self.nodes.len();
+        self.nodes.push(Node {
             parent,
-            actor: self.0[parent].actor,
+            actor: self.nodes[parent].actor,
             content,
         });
-        match &mut self.0[parent].content {
+        match &mut self.nodes[parent].content {
             Content::Directory(children) | Content::Listing { children, .. } => {
                 children.insert(name.to_owned(), id);
             }
@@ -246,7 +261,7 @@ impl Tree {
         if name == "." || name == ".." {
             return self.walk(node, name);
         }
-        let Content::Listing { listing, children } = &self.0[node].content else {
+        let Content::Listing { listing, children } = &self.nodes[node].content else {
             return self.walk(node, name);
         };
         let listing = Arc::clone(listing);
@@ -261,7 +276,7 @@ impl Tree {
             }
             (Some(entry), None) => Ok(self.insert(node, name, content_of(entry))),
             (None, Some(child)) => {
-                if let Content::Listing { children, .. } = &mut self.0[node].content {
+                if let Content::Listing { children, .. } = &mut self.nodes[node].content {
                     children.remove(name);
                 }
                 let _stale = child;
@@ -273,7 +288,7 @@ impl Tree {
     /// Replaces a materialized child's content with what the listing names
     /// now, keeping the node and its identity, and a listing's known children.
     fn refresh(&mut self, node: usize, content: Content) {
-        let content = match (content, &self.0[node].content) {
+        let content = match (content, &self.nodes[node].content) {
             (
                 Content::Listing { listing, .. },
                 Content::Listing {
@@ -285,11 +300,11 @@ impl Tree {
             },
             (content, _previous) => content,
         };
-        self.0[node].content = content;
+        self.nodes[node].content = content;
     }
     /// Every child of a listing, materialized, in listing order.
     fn list(&mut self, node: usize) -> rs9p::Result<Vec<(String, usize)>> {
-        let Content::Listing { listing, .. } = &self.0[node].content else {
+        let Content::Listing { listing, .. } = &self.nodes[node].content else {
             return Err(Error::No(rs9p::errno::ENOTDIR));
         };
         let listing = Arc::clone(listing);
@@ -298,7 +313,7 @@ impl Tree {
             .map_err(|_error| Error::No(rs9p::errno::EIO))?;
         let mut result = Vec::new();
         for (name, entry) in entries {
-            let known = match &self.0[node].content {
+            let known = match &self.nodes[node].content {
                 Content::Listing { children, .. } => children.get(&name).copied(),
                 _not_a_listing => None,
             };
@@ -319,7 +334,7 @@ impl Tree {
             parent,
             actor,
             content,
-        } = &self.0[node];
+        } = &self.nodes[node];
         let children = match content {
             Content::Directory(children) | Content::Listing { children, .. } => children,
             _not_a_directory => return Err(Error::No(rs9p::errno::ENOTDIR)),
@@ -337,7 +352,7 @@ impl Tree {
     }
 
     fn qid(&self, id: usize) -> QId {
-        let typ = match &self.0[id].content {
+        let typ = match &self.nodes[id].content {
             Content::Directory(_) | Content::Listing { .. } => QIdType::DIR,
             Content::File(_)
             | Content::Help(_)
@@ -359,7 +374,7 @@ impl Tree {
     }
 
     fn stat(&self, id: usize) -> Stat {
-        let (mode, nlink, size) = match &self.0[id].content {
+        let (mode, nlink, size) = match &self.nodes[id].content {
             Content::Directory(_) | Content::Listing { .. } => (0o040555, 2, 0),
             Content::File(bytes) => (0o100444, 1, bytes.len() as u64),
             Content::Call { .. } | Content::Control(_) | Content::Writable(_) => (0o100666, 1, 0),
@@ -389,7 +404,7 @@ impl Tree {
 
     #[cfg(test)]
     fn read(&self, id: usize, offset: u64, count: u32) -> rs9p::Result<Data> {
-        let Content::File(bytes) = &self.0[id].content else {
+        let Content::File(bytes) = &self.nodes[id].content else {
             return Err(Error::No(rs9p::errno::EISDIR));
         };
         let start = usize::try_from(offset)
@@ -458,7 +473,14 @@ impl ActorFilesystem {
         let mut node = fid.node();
         let mut wqids = Vec::new();
         for name in names {
-            match tree.walk_mut(node, name) {
+            let step = tree.walk_mut(node, name).and_then(|next| {
+                // The host's root mounts are for trusted clients only.
+                if self.resolver.is_none() && tree.host_mounts.contains(&next) {
+                    return Err(Error::No(rs9p::errno::ENOENT));
+                }
+                Ok(next)
+            });
+            match step {
                 Ok(next) => {
                     node = next;
                     wqids.push(tree.qid(node));
@@ -472,9 +494,13 @@ impl ActorFilesystem {
     }
 
     pub(crate) async fn rlopen(&self, fid: &Handle, flags: u32) -> rs9p::Result<FCall> {
-        let content = self.tree.lock().unwrap_or_else(PoisonError::into_inner).0[fid.node()]
-            .content
-            .clone();
+        let content = self
+            .tree
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .nodes[fid.node()]
+        .content
+        .clone();
         let writable = match content {
             Content::Call { .. } | Content::Control(_) | Content::Writable(_) => true,
             Content::Directory(_)
@@ -522,9 +548,13 @@ impl ActorFilesystem {
             });
         }
         let _operation = fid.operation.lock().await;
-        let content = self.tree.lock().unwrap_or_else(PoisonError::into_inner).0[fid.node()]
-            .content
-            .clone();
+        let content = self
+            .tree
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .nodes[fid.node()]
+        .content
+        .clone();
         let (opened, snapshot) = {
             let state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
             (state.opened, state.snapshot.clone())
@@ -620,7 +650,7 @@ impl ActorFilesystem {
             return Err(Error::No(rs9p::errno::EROFS));
         }
         let tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
-        match &tree.0[fid.node()].content {
+        match &tree.nodes[fid.node()].content {
             Content::Call { .. } | Content::Control(_) | Content::Writable(_) => {
                 Ok(FCall::RSetAttr)
             }
@@ -654,9 +684,13 @@ impl ActorFilesystem {
     }
 
     fn write(&self, fid: &Handle, data: &Data) -> rs9p::Result<FCall> {
-        let content = self.tree.lock().unwrap_or_else(PoisonError::into_inner).0[fid.node()]
-            .content
-            .clone();
+        let content = self
+            .tree
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .nodes[fid.node()]
+        .content
+        .clone();
         let mut state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.opened != Some(1) && state.opened != Some(2) {
             return Err(Error::No(rs9p::errno::EBADF));
@@ -664,7 +698,7 @@ impl ActorFilesystem {
         if state.reply.is_some() {
             return Err(Error::No(rs9p::errno::EBUSY));
         }
-        if state.input.len().saturating_add(data.0.len()) > 65536 {
+        if state.input.len().saturating_add(data.0.len()) > MAX_LINE {
             return Err(Error::No(rs9p::errno::EFBIG));
         }
         state.input.extend_from_slice(&data.0);
@@ -763,7 +797,12 @@ impl ActorFilesystem {
     ) -> rs9p::Result<FCall> {
         let mut tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
         let node = fid.node();
-        let listed: Vec<(String, usize)> = match &tree.0[node].content {
+        // A private connection knows its own actor's name and nothing of
+        // the others; listing the root would tell it.
+        if node == 0 && self.resolver.is_none() {
+            return Err(Error::No(rs9p::errno::EACCES));
+        }
+        let listed: Vec<(String, usize)> = match &tree.nodes[node].content {
             Content::Directory(children) => children
                 .iter()
                 .map(|(name, child)| (name.clone(), *child))
@@ -773,7 +812,7 @@ impl ActorFilesystem {
         };
         let mut entries = vec![
             (".".to_owned(), node),
-            ("..".to_owned(), tree.0[node].parent),
+            ("..".to_owned(), tree.nodes[node].parent),
         ];
         entries.extend(listed);
         let mut data = DirEntryData::new();
@@ -782,7 +821,7 @@ impl ActorFilesystem {
             if cursor <= offset {
                 continue;
             }
-            let typ = match &tree.0[child].content {
+            let typ = match &tree.nodes[child].content {
                 Content::Directory(_) | Content::Listing { .. } => 4,
                 Content::File(_)
                 | Content::Help(_)
@@ -867,6 +906,23 @@ async fn follow(reader: &Mutex<Box<dyn Reader>>, offset: u64, count: u32) -> rs9
         }
         notified.await;
     }
+}
+
+fn valid_mount_name(name: &str) -> io::Result<()> {
+    if name.is_empty()
+        || name.len() > 128
+        || name == "."
+        || name == ".."
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid mount name",
+        ));
+    }
+    Ok(())
 }
 
 fn slice(bytes: &[u8], offset: u64, count: u32) -> Data {

@@ -24,6 +24,7 @@ pub mod plugins;
 pub mod project_revision;
 pub mod projection;
 pub mod remote;
+mod root;
 pub mod runtime;
 pub mod runtime_services;
 pub mod server;
