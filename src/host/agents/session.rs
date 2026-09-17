@@ -19,6 +19,7 @@ use serde_json::{Map, Value, json};
 use super::streams::{Answer, Events, Progress, turn_item};
 use super::{Agents, AgentsListing};
 use crate::host::Projection;
+use crate::host::documents::{document, lines};
 use crate::host::journal_read::JournalRead;
 use crate::host::runtime_services::{
     Delegation, child_questions, delegations, incomplete_delegations, session_status,
@@ -35,23 +36,6 @@ const OPS: [&str; 7] = [
     "wait_off",
     "history_notice",
 ];
-
-fn document(value: &Value) -> io::Result<Vec<u8>> {
-    Ok(format!(
-        "{}\n",
-        serde_json::to_string_pretty(value).map_err(io::Error::other)?
-    )
-    .into_bytes())
-}
-
-fn lines<T: serde::Serialize>(items: impl IntoIterator<Item = T>) -> io::Result<Vec<u8>> {
-    let mut text = Vec::new();
-    for item in items {
-        serde_json::to_writer(&mut text, &item).map_err(io::Error::other)?;
-        text.push(b'\n');
-    }
-    Ok(text)
-}
 
 /// One session's directory: the session itself at `self`, or a child.
 pub(super) struct Agent {

@@ -20,9 +20,10 @@ use std::sync::Arc;
 use ansi_dispatch::{Dispatch, DispatchError, QueueItemId};
 use ansi_journal::EventFilter;
 use ansi_ninep::{Control, Entry, Listing, View};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use super::agents::Directories;
+use super::documents::{line, lines, record};
 use super::journal_read::JournalRead;
 use super::server::ApplicationState;
 
@@ -139,30 +140,6 @@ impl Listing for Static {
             .iter()
             .find(|(known, _entry)| known == name)
             .map(|(_name, entry)| entry.clone()))
-    }
-}
-
-fn line(value: &Value) -> Vec<u8> {
-    format!("{value}\n").into_bytes()
-}
-
-fn lines<T: serde::Serialize>(items: impl IntoIterator<Item = T>) -> io::Result<Vec<u8>> {
-    let mut text = Vec::new();
-    for item in items {
-        serde_json::to_writer(&mut text, &item).map_err(io::Error::other)?;
-        text.push(b'\n');
-    }
-    Ok(text)
-}
-
-fn record(line: &[u8]) -> io::Result<Map<String, Value>> {
-    match serde_json::from_slice(line) {
-        Ok(Value::Object(record)) => Ok(record),
-        Ok(_other) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "a request is one JSON object per line",
-        )),
-        Err(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
     }
 }
 

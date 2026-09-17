@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 mod agents;
 pub mod backend;
 mod codex_auth;
+mod documents;
 mod environment;
 pub mod filesystem;
 mod host_model;
