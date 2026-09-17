@@ -330,25 +330,7 @@ impl Runtime {
                 .recv()
                 .map_err(|_error| RuntimeError::new("the runtime actor stopped during a request"))?
         });
-        let append_sender = self.sender.clone();
-        let append: crate::host::agents::AppendEvent = Arc::new(move |event: Event| {
-            let (reply, receiver) = mpsc::channel();
-            let mutation = Box::new(move |dispatch: &mut Dispatch| {
-                let _sent = reply.send(
-                    dispatch
-                        .append_trusted_event(event)
-                        .map(|_appended| ())
-                        .map_err(RuntimeError::from),
-                );
-            });
-            append_sender
-                .send(RuntimeCommand::Mutate { mutation })
-                .map_err(|_error| RuntimeError::new("the runtime actor is not running"))?;
-            receiver
-                .recv()
-                .map_err(|_error| RuntimeError::new("the runtime actor stopped during a request"))?
-        });
-        crate::host::agents::Directories::new(database, control, append, self.streams())
+        crate::host::agents::Directories::new(database, control, self.streams())
     }
 
     fn start_inner(

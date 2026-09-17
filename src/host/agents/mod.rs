@@ -20,7 +20,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use ansi_dispatch::Dispatch;
-use ansi_journal::Event;
 use ansi_ninep::{Control, Entry, Listing, View, Wake};
 use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
@@ -43,9 +42,6 @@ pub(crate) struct Streams {
 /// Sends one session-control request to the runtime actor.
 pub(crate) type SessionControl =
     Arc<dyn Fn(Map<String, Value>) -> Result<Value, RuntimeError> + Send + Sync>;
-/// Appends one trusted event through the runtime actor.
-pub(crate) type AppendEvent = Arc<dyn Fn(Event) -> Result<(), RuntimeError> + Send + Sync>;
-
 const HELP: &str = "/agents holds this session at self and its children beside it, one \
 directory per child, named by the child's name or session id.\n\n\
 Create a child by writing one JSON line to /agents/new: {\"objective\":\"...\"} with an \
@@ -71,14 +67,18 @@ queued field names its number, queue item, and run; cancel {\"cascade\"?} cancel
 active turns; answer {\"text\",\"question_id\"?} answers a question; claim_input, \
 wait_on, wait_off, and history_notice carry what the runtime's session control takes \
 for them. A session's first turn, sent to its own ctl, also names agent, revision_id, \
-and context.\n";
+and context.\n\n\
+A frontend states facts about its session through the same file: name {\"name\"} \
+names it or clears the name with null; fork {\"turn\"} forks it at a turn and the \
+reply names the new session; bind {\"workspace\"} binds a shell to it; command \
+{\"record\"} records one state of a command that shell ran; recover finishes what a \
+crash left open and names the interrupted calls. An agent cannot state them.\n";
 
 /// The `/agents` directory of one session.
 pub(crate) struct Agents {
     pub(super) session: String,
     readers: Arc<SharedReaders>,
     control: SessionControl,
-    append: AppendEvent,
     pub(super) streams: Streams,
     /// The `/agents` of other sessions reached through this one's children.
     siblings: Mutex<BTreeMap<String, Arc<Agents>>>,
@@ -89,14 +89,12 @@ impl Agents {
         session: &str,
         readers: Arc<SharedReaders>,
         control: SessionControl,
-        append: AppendEvent,
         streams: Streams,
     ) -> Arc<Self> {
         Arc::new(Self {
             session: session.to_owned(),
             readers,
             control,
-            append,
             streams,
             siblings: Mutex::default(),
         })
@@ -117,7 +115,6 @@ impl Agents {
                 session,
                 Arc::clone(&self.readers),
                 Arc::clone(&self.control),
-                Arc::clone(&self.append),
                 self.streams.clone(),
             )
         }))
@@ -197,22 +194,15 @@ impl Agents {
 pub(crate) struct Directories {
     readers: Arc<SharedReaders>,
     control: SessionControl,
-    append: AppendEvent,
     streams: Streams,
     made: Mutex<BTreeMap<String, Arc<Agents>>>,
 }
 
 impl Directories {
-    pub(crate) fn new(
-        database: PathBuf,
-        control: SessionControl,
-        append: AppendEvent,
-        streams: Streams,
-    ) -> Arc<Self> {
+    pub(crate) fn new(database: PathBuf, control: SessionControl, streams: Streams) -> Arc<Self> {
         Arc::new(Self {
             readers: Arc::new(SharedReaders::new(database)),
             control,
-            append,
             streams,
             made: Mutex::default(),
         })
@@ -229,7 +219,6 @@ impl Directories {
                 session,
                 Arc::clone(&self.readers),
                 Arc::clone(&self.control),
-                Arc::clone(&self.append),
                 self.streams.clone(),
             )
         }))
@@ -361,17 +350,11 @@ impl Control for New {
             .ok_or_else(|| io::Error::other("admission returned no session id"))?
             .to_owned();
         if let Some(name) = &name {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(io::Error::other)?
-                .as_millis();
-            let now = i64::try_from(now).map_err(io::Error::other)?;
-            (self.0.append)(crate::host::interactive::session_name_event(
-                &id,
-                Some(name),
-                now,
-            ))
-            .map_err(io::Error::other)?;
+            let mut naming = Map::new();
+            naming.insert("action".to_owned(), json!("name"));
+            naming.insert("id".to_owned(), json!(id));
+            naming.insert("name".to_owned(), json!(name));
+            self.0.act(naming)?;
         }
         Ok(format!("/agents/{}\n", name.unwrap_or(id)).into_bytes())
     }

@@ -27,7 +27,7 @@ use crate::host::runtime_services::{
 
 /// The operations a session's `ctl` accepts, each the session-control
 /// action of the same name.
-const OPS: [&str; 7] = [
+const OPS: [&str; 12] = [
     "send",
     "cancel",
     "answer",
@@ -35,6 +35,11 @@ const OPS: [&str; 7] = [
     "wait_on",
     "wait_off",
     "history_notice",
+    "name",
+    "fork",
+    "bind",
+    "command",
+    "recover",
 ];
 
 /// One session's directory: the session itself at `self`, or a child.

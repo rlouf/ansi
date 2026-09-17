@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,7 +15,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ansi_agent::Observation;
 use ansi_dispatch::{
     Attempt, AttemptStatus, Dispatch, DispatchError, QueueItem, QueueItemId, QueueItemStatus,
-    SessionId,
 };
 use ansi_journal::{AppendOutcome, DraftEvent, Event};
 use ansi_manifest::{AgentSpec, parse_agent, parse_skill};
@@ -26,11 +24,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::host::backend::{Backend, TurnProgress};
-use crate::host::projection::{
-    MODEL_CALL_EVENT, Projection, TOOL_COMPLETED_EVENT, TOOL_FAILED_EVENT, TOOL_STARTED_EVENT,
-    tool_finished, tool_started,
-};
-use crate::host::timeline::{self, FORK_EVENT, NAME_EVENT};
+use crate::host::projection::{MODEL_CALL_EVENT, Projection, tool_finished, tool_started};
+use crate::host::timeline::{self, NAME_EVENT};
 use crate::host::{JournalRead, LocalServer, ProjectRevision, host_model};
 use crate::interpreter::{
     ActivityKind, InterpreterActivity, InterpreterCommand, InterpreterError, InterpreterEvent,
@@ -638,27 +633,16 @@ impl InteractiveHost {
         self.project(move |projection| Ok(projection.session_names()?.remove(&session)))
     }
 
-    /// Names or unnames the current session. A name another session already
-    /// carries is refused when it is visible here; two attached clients can
-    /// still race, and resolution then reports the name as ambiguous.
+    /// Names or unnames the current session. The runtime refuses a name
+    /// another session carries, whichever client asks first.
     fn rename(&mut self, name: Option<&str>) -> Result<(), InterpreterError> {
         let name = match name {
             Some(name) => Some(validate_session_name(name)?),
             None => None,
         };
-        if let Some(name) = &name {
-            let taken = self.sessions()?.into_iter().any(|summary| {
-                summary.id != self.session && summary.name.as_deref() == Some(name.as_str())
-            });
-            if taken {
-                return Err(SessionError::invalid(format!(
-                    "session name {name} is already in use"
-                ))
-                .into());
-            }
-        }
-        let event = session_name_event(&self.session, name.as_deref(), now_ms()?);
-        self.append_event(event)?;
+        self.backend
+            .rename(&self.session, name.as_deref())
+            .map_err(|error| SessionError::invalid(error.to_string()))?;
         self.name = name;
         Ok(())
     }
@@ -1019,11 +1003,6 @@ impl InteractiveHost {
         self.project(move |projection| projection.run_events(&run_id))
     }
 
-    fn session_events(&self, session: &str) -> Result<Vec<Event>, InterpreterError> {
-        let session = session.to_owned();
-        self.project(move |projection| projection.session_events(&session))
-    }
-
     /// Runs one projection query on the actor's dispatch connection.
     fn project<T>(
         &self,
@@ -1037,12 +1016,6 @@ impl InteractiveHost {
             .map_err(|error| session_error(error.to_string()))
     }
 
-    fn append_event(&self, event: Event) -> Result<(), InterpreterError> {
-        self.backend
-            .append(event)
-            .map_err(|error| session_error(error.to_string()))
-    }
-
     /// Returns this session's turns: its queue items in the order they were queued.
     fn turns(&self, session: &str) -> Result<Vec<QueueItem>, InterpreterError> {
         let session = session.to_owned();
@@ -1052,11 +1025,6 @@ impl InteractiveHost {
     fn turn_input(&self, item: &QueueItem) -> Result<String, InterpreterError> {
         let item = item.clone();
         self.project(move |projection| projection.turn_input(&item))
-    }
-
-    fn turn_run(&self, item: &QueueItem) -> Result<Option<String>, InterpreterError> {
-        let item = item.clone();
-        self.project(move |projection| projection.turn_run(&item))
     }
 
     fn selected_turn(&self, number: u64) -> Result<Option<QueueItem>, InterpreterError> {
@@ -1199,54 +1167,16 @@ impl InteractiveHost {
         number: u64,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
-        let Some(item) = self.selected_turn(number)? else {
+        if self.selected_turn(number)?.is_none() {
             emit(InterpreterEvent::Error(format!(
                 "turn {number} does not exist"
             )));
             return Ok(InterpreterOutcome::Continue);
-        };
-        let mut parent_cursor = 0;
-        if let Some(run) = self.turn_run(&item)? {
-            for event in self.run_events(&run)? {
-                parent_cursor = parent_cursor.max(event.cursor.unwrap_or(0));
-            }
         }
-        if let Some(event) = self.event(item.event_id())? {
-            parent_cursor = parent_cursor.max(event.cursor.unwrap_or(0));
-        }
-        let fork = fresh_session_id();
-        let event = Event::from_draft(
-            &format!("fork_{}", Uuid::new_v4()),
-            now_ms()?,
-            DraftEvent {
-                event_type: FORK_EVENT.to_owned(),
-                source: "user".to_owned(),
-                payload: json!({
-                    "parent_session": self.session,
-                    "parent_cursor": parent_cursor,
-                    "turn": number,
-                })
-                .as_object()
-                .cloned()
-                .unwrap_or_default(),
-                idempotency_key: None,
-                caused_by: Some(item.event_id().to_owned()),
-                session_id: Some(fork.clone()),
-                run_id: None,
-                turn_id: None,
-            },
-        );
-        self.append_event(event)?;
+        let fork = self.backend.fork(&self.session, number)?;
         self.session = fork.clone();
         self.name = None;
         Ok(InterpreterOutcome::SessionChanged(fork))
-    }
-
-    fn event(&self, id: &str) -> Result<Option<Event>, InterpreterError> {
-        let id = id.to_owned();
-        self.backend
-            .query(move |dispatch| dispatch.get_event(&id))
-            .map_err(|error| session_error(error.to_string()))
     }
 
     fn emit_inspection(
@@ -1264,92 +1194,12 @@ impl InteractiveHost {
     /// result event. The result is recorded as interrupted, the model sees it
     /// on the next turn, and the person is told. Nothing is re-run.
     fn recover_interrupted_calls(&mut self) -> Result<(), InterpreterError> {
-        let events = self.session_events(&self.session)?;
-        let mut started: BTreeMap<String, Event> = BTreeMap::new();
-        for event in &events {
-            let Some(call_id) = event.payload.get("tool_call_id").and_then(Value::as_str) else {
-                continue;
-            };
-            if event.event_type == TOOL_STARTED_EVENT {
-                started.insert(call_id.to_owned(), event.clone());
-            }
-            if event.event_type == TOOL_COMPLETED_EVENT || event.event_type == TOOL_FAILED_EVENT {
-                started.remove(call_id);
-            }
-        }
-        let session_active = self.session_is_running()?;
-        if session_active {
-            return Ok(());
-        }
-        let session = self.session.clone();
-        let records = self.project(move |projection| projection.shell_commands(&session, 0))?;
-        for mut record in records {
-            if record.actor != "agent" || record.completed_ms.is_some() {
-                continue;
-            }
-            record.completed_ms = Some(now_ms()?);
-            record.outcome = if record.executed {
-                "unknown"
-            } else {
-                "not_executed"
-            }
-            .to_owned();
-            self.append_event(shell_command_event(&self.session, &record))?;
-        }
-        for (call_id, call) in started {
-            let name = call
-                .payload
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("tool")
-                .to_owned();
-            let mut payload = json!({
-                "tool_call_id": call_id,
-                "name": name,
-                "status": "interrupted",
-                "result": {
-                    "ok": false,
-                    "error": {
-                        "code": "interrupted",
-                        "message": "the session ended before this call returned; its outcome is unknown",
-                    },
-                },
-                "_timeline_type": "tool_result",
-            })
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
-            if let Some(capability_id) = call.payload.get("capability_id") {
-                payload.insert("capability_id".to_owned(), capability_id.clone());
-            }
-            let event = Event::from_draft(
-                &format!("interrupted_{}", Uuid::new_v4()),
-                now_ms()?,
-                DraftEvent {
-                    event_type: TOOL_FAILED_EVENT.to_owned(),
-                    source: "ansi".to_owned(),
-                    payload,
-                    idempotency_key: None,
-                    caused_by: Some(call.id.clone()),
-                    session_id: call.session_id.clone(),
-                    run_id: call.run_id.clone(),
-                    turn_id: call.turn_id.clone(),
-                },
-            );
-            self.append_event(event)?;
+        for name in self.backend.recover(&self.session)? {
             self.pending_notices.push(format!(
                 "the previous session ended while {name} was running; its outcome is unknown and it was not re-run"
             ));
         }
         Ok(())
-    }
-
-    fn session_is_running(&self) -> Result<bool, InterpreterError> {
-        let session = parse_id::<SessionId>(&self.session)?;
-        let status = self
-            .backend
-            .query(move |dispatch| Ok(dispatch.session_status(&session).ok()))?;
-        Ok(status.is_some_and(|session| session.active_run_id().is_some()))
     }
 }
 
@@ -1512,7 +1362,7 @@ fn agent_with_model(
         .map_err(|error| session_error(format!("cannot override the agent model: {error}")))
 }
 
-fn fresh_session_id() -> String {
+pub(crate) fn fresh_session_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
@@ -1521,18 +1371,6 @@ fn fresh_session_id() -> String {
     let identity = format!("{nanos}:{}:{nonce}", std::process::id());
     let address = derive(Domain::SessionName, identity.as_bytes()).to_hex();
     format!("session-{}", &address[..16])
-}
-
-fn now_ms() -> Result<i64, InterpreterError> {
-    let duration = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    i64::try_from(duration.as_millis()).map_err(|error| session_error(error.to_string()))
-}
-
-fn parse_id<T: FromStr>(text: &str) -> Result<T, InterpreterError>
-where
-    T::Err: std::fmt::Display,
-{
-    T::from_str(text).map_err(|error| session_error(error.to_string()))
 }
 
 fn session_error(message: impl Into<String>) -> InterpreterError {

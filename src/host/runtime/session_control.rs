@@ -26,6 +26,8 @@ pub(super) use cancel::cancel_turn_tree;
 use cancel::*;
 mod results;
 use results::*;
+mod facts;
+use facts::*;
 pub(super) use results::{append_child_fact, record_child_results};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -57,6 +59,11 @@ enum SessionAction {
     List,
     Show,
     Send,
+    Name,
+    Fork,
+    Bind,
+    Command,
+    Recover,
 }
 
 impl SessionAction {
@@ -429,6 +436,25 @@ pub(super) fn session_control(
         }
         SessionAction::Show | SessionAction::List | SessionAction::Questions => {
             session_read(dispatch, &children, &executor_views(state), params)
+        }
+        SessionAction::Name
+        | SessionAction::Fork
+        | SessionAction::Bind
+        | SessionAction::Command
+        | SessionAction::Recover => {
+            if lease.is_some() {
+                return Err(RuntimeError::new(
+                    "a fact about a session is stated by its frontend, not by an agent",
+                ));
+            }
+            let session = child_field(&params, "id")?;
+            match action {
+                SessionAction::Name => name_session(dispatch, session, &params),
+                SessionAction::Fork => fork_session(dispatch, session, &params),
+                SessionAction::Bind => bind_shell(dispatch, session, &params),
+                SessionAction::Command => record_shell_command(dispatch, session, &params),
+                _recover => recover_session(dispatch, session),
+            }
         }
         SessionAction::Send => {
             let id = child_field(&params, "id")?;

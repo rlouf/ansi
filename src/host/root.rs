@@ -214,8 +214,9 @@ impl Control for Ctl {
     }
 }
 
-/// `journal/publish`: one fact per line, appended through the runtime as
-/// ingress and answered with the retained event's identity.
+/// `journal/publish`: one fact per line from outside the runtime, routed by
+/// the project's rules and answered with the retained event's identity. A
+/// fact about a session is refused here; its session's `ctl` takes it.
 struct Publish(Arc<ApplicationState>);
 
 impl Control for Publish {

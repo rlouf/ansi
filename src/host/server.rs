@@ -304,15 +304,25 @@ impl ApplicationState {
                 ))),
             }
         };
+        // A fact about a session is stated through the session's ctl, where
+        // the actor judges it; the publish file is the door for what comes
+        // from outside and is routed by the project's rules.
+        for field in ["session_id", "run_id", "turn_id"] {
+            if params.get(field).is_some_and(|value| !value.is_null()) {
+                return Err(RuntimeError::new(
+                    "a fact about a session is written through the session's ctl",
+                ));
+            }
+        }
         let result = self.runtime.ingest(DraftEvent {
             event_type: event_type.to_owned(),
             source: optional("source")?.unwrap_or_else(|| "ansi:client".to_owned()),
             payload,
             idempotency_key: optional("idempotency_key")?,
             caused_by: optional("caused_by")?,
-            session_id: optional("session_id")?,
-            run_id: optional("run_id")?,
-            turn_id: optional("turn_id")?,
+            session_id: None,
+            run_id: None,
+            turn_id: None,
         })?;
         Ok(serde_json::to_value(result)?)
     }

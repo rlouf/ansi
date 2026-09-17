@@ -510,23 +510,74 @@ impl Backend {
         Ok(())
     }
 
-    /// Appends one session fact: a fork marker, a captured shell, an interrupted call.
+    /// Names the session, or clears its name with `None`. The runtime
+    /// refuses a name another session carries.
     ///
     /// # Errors
     ///
-    /// Returns [`BackendError`] when the append is rejected.
-    pub fn append(&self, event: Event) -> Result<(), BackendError> {
-        let fact = json!({
-            "type": event.event_type,
-            "payload": event.payload,
-            "idempotency_key": event.idempotency_key,
-            "caused_by": event.caused_by,
-            "session_id": event.session_id,
-            "run_id": event.run_id,
-            "turn_id": event.turn_id,
-        });
-        self.root.call("journal/publish", &fact)?;
+    /// Returns [`BackendError`] when the name is invalid or taken.
+    pub fn rename(&self, session: &str, name: Option<&str>) -> Result<(), BackendError> {
+        self.control(session, json!({"op": "name", "name": name}))?;
         Ok(())
+    }
+
+    /// Forks the session at turn `number` and returns the new session's id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the turn does not exist.
+    pub fn fork(&self, session: &str, number: u64) -> Result<String, BackendError> {
+        let reply = self.control(session, json!({"op": "fork", "turn": number}))?;
+        reply
+            .get("session")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| BackendError("the fork returned no session".to_owned()))
+    }
+
+    /// Binds a shell to the session in `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the runtime refuses the binding.
+    pub fn bind_shell(&self, session: &str, workspace: &Path) -> Result<(), BackendError> {
+        self.control(session, json!({"op": "bind", "workspace": workspace}))?;
+        Ok(())
+    }
+
+    /// Records one state of a command the session's shell ran.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the record is invalid.
+    pub fn record_command(
+        &self,
+        session: &str,
+        record: &super::ShellCommandRecord,
+    ) -> Result<(), BackendError> {
+        self.control(session, json!({"op": "command", "record": record}))?;
+        Ok(())
+    }
+
+    /// Asks the runtime to finish what a crash left open in the session,
+    /// and returns the names of the tool calls it recorded as interrupted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the runtime refuses.
+    pub fn recover(&self, session: &str) -> Result<Vec<String>, BackendError> {
+        let reply = self.control(session, json!({"op": "recover"}))?;
+        Ok(reply
+            .get("interrupted")
+            .and_then(Value::as_array)
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     /// Returns a progress source for a turn this connection is about to

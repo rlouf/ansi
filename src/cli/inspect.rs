@@ -204,8 +204,7 @@ pub(super) fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8,
         }
         SessionsCommand::Rename(rename) => {
             let sessions = workspace_sessions(&Projection::new(&dispatch), &revisions, &workspace)?;
-            let mut writable = Dispatch::open(&database).map_err(session_backend_error)?;
-            rename_session(&mut writable, &sessions, &rename)
+            rename_session(&database, &sessions, &rename)
         }
         SessionsCommand::Show(show) => {
             let projection = Projection::new(&dispatch);
@@ -290,31 +289,41 @@ fn list_sessions(
     Ok(0)
 }
 
+/// Names a session through the serving runtime, which judges the name;
+/// with no runtime serving, the name is appended to the database directly.
 fn rename_session(
-    dispatch: &mut Dispatch,
+    database: &Path,
     sessions: &[SessionRow],
     args: &RenameArgs,
 ) -> Result<u8, CliError> {
     let session = resolve_session(sessions, &args.session)?;
     let name = validate_session_name(&args.name).map_err(session_backend_error)?;
-    let taken = sessions
-        .iter()
-        .any(|row| row.id != session && row.name.as_deref() == Some(name.as_str()));
-    if taken {
-        return Err(usage_error(format!(
-            "session name {name} is already in use"
-        )));
+    if let Some(socket) = super::session::served_socket(database)? {
+        let backend = crate::host::Backend::attach(&socket).map_err(session_backend_error)?;
+        backend
+            .rename(&session, Some(&name))
+            .map_err(|error| usage_error(error.to_string()))?;
+    } else {
+        let taken = sessions
+            .iter()
+            .any(|row| row.id != session && row.name.as_deref() == Some(name.as_str()));
+        if taken {
+            return Err(usage_error(format!(
+                "session name {name} is already in use"
+            )));
+        }
+        let now_ms = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(io_error)?
+                .as_millis(),
+        )
+        .unwrap_or(i64::MAX);
+        let mut dispatch = Dispatch::open(database).map_err(session_backend_error)?;
+        dispatch
+            .append_trusted_event(session_name_event(&session, Some(&name), now_ms))
+            .map_err(session_backend_error)?;
     }
-    let now_ms = i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(io_error)?
-            .as_millis(),
-    )
-    .unwrap_or(i64::MAX);
-    dispatch
-        .append_trusted_event(session_name_event(&session, Some(&name), now_ms))
-        .map_err(session_backend_error)?;
     println!("session {session} named {name}");
     Ok(0)
 }

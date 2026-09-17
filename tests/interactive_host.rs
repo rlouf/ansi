@@ -935,18 +935,12 @@ fn shell_remote_capture_persists_cas_records_without_model_work() {
         "executed": true,
     }))
     .unwrap();
-    backend
-        .append(shell_command_event("remote-session", &record))
-        .unwrap();
+    backend.record_command("remote-session", &record).unwrap();
     record.completed_ms = Some(20);
     record.exit_code = Some(1);
     record.outcome = "completed".to_owned();
-    backend
-        .append(shell_command_event("remote-session", &record))
-        .unwrap();
-    backend
-        .append(shell_command_event("remote-session", &record))
-        .unwrap();
+    backend.record_command("remote-session", &record).unwrap();
+    backend.record_command("remote-session", &record).unwrap();
     let dispatch = ansi_dispatch::Dispatch::open(fixture.database()).unwrap();
     let events = dispatch
         .list_events(&ansi_journal::EventFilter {
@@ -1514,36 +1508,24 @@ fn an_attached_frontend_reads_the_session_through_the_socket_alone() {
 
 #[test]
 fn attached_journal_pages_large_histories_in_both_cursor_orders() {
-    use ansi::host::{Backend, JournalRead, RootClient};
-    use ansi_journal::{DraftEvent, Event, EventFilter};
+    use ansi::host::{JournalRead, RootClient};
+    use ansi_journal::EventFilter;
 
     let fixture = Fixture::new(Vec::new());
     let server = ServedRuntime::start(&fixture.workspace(), &fixture.root.path().join("state"));
-    let backend = Backend::attach(&server.socket).unwrap();
+    let journal = RootClient::attach(&server.socket).unwrap();
     for index in 0..180 {
-        let payload = if index < 180 {
-            json!({"text": "x".repeat(60 * 1024), "index": index})
-        } else {
-            json!({"text": "small"})
-        };
-        backend
-            .append(Event::from_draft(
-                &format!("large-history-{index}"),
-                index,
-                DraftEvent {
-                    event_type: "test.large-history".to_owned(),
-                    source: "test".to_owned(),
-                    payload: payload.as_object().unwrap().clone(),
-                    idempotency_key: None,
-                    caused_by: None,
-                    session_id: None,
-                    run_id: None,
-                    turn_id: None,
-                },
-            ))
+        journal
+            .call(
+                "journal/publish",
+                &json!({
+                    "type": "test.large-history",
+                    "source": "test",
+                    "payload": {"text": "x".repeat(60 * 1024), "index": index},
+                }),
+            )
             .unwrap();
     }
-    let journal = RootClient::attach(&server.socket).unwrap();
     let filter = EventFilter {
         event_type: Some("test.large-history".to_owned()),
         ..EventFilter::default()

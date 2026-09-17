@@ -64,7 +64,9 @@ pub(super) fn run_shell_control(command: &str, arguments: &[OsString]) -> Result
         ("__shell-bind", [database, workspace, selected]) => {
             bind_shell(Path::new(database), Path::new(workspace), selected)
         }
-        ("__shell-bind-retry", [database, event]) => retry_binding(Path::new(database), event),
+        ("__shell-bind-retry", [database, session, workspace]) => {
+            retry_binding(Path::new(database), session, Path::new(workspace))
+        }
         ("__shell-lease", [database, session, pid]) => lease_plugins(database, session, pid),
         ("__shell-release", [database, lease_id]) => release_plugins(database, lease_id),
         ("__shell-record", [database, session, id, cwd, started, status, completed]) => {
@@ -188,12 +190,19 @@ fn bind_shell(database: &Path, workspace: &Path, selected: &str) -> Result<u8, C
         }
         selected.to_owned()
     };
-    let event = shell_binding_event(&session, &workspace, chrono::Utc::now().timestamp_millis());
-    if let Err(error) = append_shell_event(database, event.clone()) {
+    if let Err(error) = record_shell_fact(
+        database,
+        &ShellFact::Bind {
+            session: session.clone(),
+            workspace: workspace.clone(),
+        },
+        BINDING_TIMEOUT,
+    ) {
         let retry = std::process::Command::new(std::env::current_exe()?)
             .arg("__shell-bind-retry")
             .arg(database)
-            .arg(serde_json::to_string(&event).map_err(session_backend_error)?)
+            .arg(&session)
+            .arg(&workspace)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -212,12 +221,14 @@ fn bind_shell(database: &Path, workspace: &Path, selected: &str) -> Result<u8, C
 
 /// Lands a binding event that a busy runtime refused at the prompt; the
 /// binding is idempotent, so a detached retry can take its time.
-fn retry_binding(database: &Path, event: &str) -> Result<u8, CliError> {
-    let event: ansi_journal::Event =
-        serde_json::from_str(event).map_err(|error| usage_error(error.to_string()))?;
+fn retry_binding(database: &Path, session: &str, workspace: &Path) -> Result<u8, CliError> {
+    let fact = ShellFact::Bind {
+        session: session.to_owned(),
+        workspace: workspace.to_path_buf(),
+    };
     let deadline = std::time::Instant::now() + BINDING_RETRY_WINDOW;
     loop {
-        if append_shell_event_within(database, event.clone(), BINDING_RETRY_TIMEOUT).is_ok()
+        if record_shell_fact(database, &fact, BINDING_RETRY_TIMEOUT).is_ok()
             || std::time::Instant::now() >= deadline
         {
             return Ok(0);
@@ -334,7 +345,11 @@ fn record_command(
         .to_owned(),
         executed: true,
     };
-    append_shell_event(database, shell_command_event(session, &record))?;
+    record_shell_fact(
+        database,
+        &ShellFact::Command(Box::new(record)),
+        BINDING_TIMEOUT,
+    )?;
     Ok(0)
 }
 
@@ -445,14 +460,21 @@ pub(super) fn run_history(args: HistoryArgs, shared: SharedArgs) -> Result<u8, C
     Ok(0)
 }
 
-fn append_shell_event(database: &Path, event: ansi_journal::Event) -> Result<(), CliError> {
-    append_shell_event_within(database, event, BINDING_TIMEOUT)
+/// One fact the integrated shell states about its session.
+enum ShellFact {
+    /// The shell is bound to the session in this workspace.
+    Bind { session: String, workspace: PathBuf },
+    /// One state of a command the shell ran.
+    Command(Box<ShellCommandRecord>),
 }
 
-fn append_shell_event_within(
+/// States `fact` through the serving runtime's session `ctl`, waiting at
+/// most `deadline` for it; with no runtime serving, it is appended to the
+/// database directly.
+fn record_shell_fact(
     database: &Path,
-    event: ansi_journal::Event,
-    deadline: std::time::Duration,
+    fact: &ShellFact,
+    deadline: Duration,
 ) -> Result<(), CliError> {
     if let Some(parent) = database.parent() {
         std::fs::create_dir_all(parent)?;
@@ -460,8 +482,18 @@ fn append_shell_event_within(
     if let Some(socket) = served_socket(database)? {
         let backend =
             Backend::attach_with_timeout(&socket, deadline).map_err(session_backend_error)?;
-        backend.append(event).map_err(session_backend_error)?;
+        match fact {
+            ShellFact::Bind { session, workspace } => backend.bind_shell(session, workspace),
+            ShellFact::Command(record) => backend.record_command(&record.session, record),
+        }
+        .map_err(session_backend_error)?;
     } else {
+        let event = match fact {
+            ShellFact::Bind { session, workspace } => {
+                shell_binding_event(session, workspace, chrono::Utc::now().timestamp_millis())
+            }
+            ShellFact::Command(record) => shell_command_event(&record.session, record),
+        };
         let mut dispatch = Dispatch::open(database).map_err(session_backend_error)?;
         crate::host::append_session_event(&mut dispatch, event).map_err(session_backend_error)?;
     }

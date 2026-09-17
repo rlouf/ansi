@@ -42,11 +42,7 @@ pub(in crate::host::runtime) fn ingest_and_route(
     draft: DraftEvent,
 ) -> Result<IngressResult, RuntimeError> {
     let event = Event::from_draft(&next_event_id("evt"), current_time_ms()?, draft);
-    let outcome = if event.event_type == timeline::SHELL_COMMAND_EVENT {
-        crate::host::append_session_event(dispatch, event)
-    } else {
-        dispatch.ingest_event(event)
-    }?;
+    let outcome = dispatch.ingest_event(event)?;
     let _routed = route_unrouted(dispatch, routes)?;
     let route_count = dispatch
         .list_queue_items()?

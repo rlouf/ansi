@@ -22,9 +22,7 @@ use super::session_control::{
     open_question,
 };
 use super::{CliError, OutputFormat, session_backend_error, usage_error};
-use crate::host::{
-    Backend, InteractiveAgent, InteractiveConfig, InteractiveHost, Projection, shell_binding_event,
-};
+use crate::host::{Backend, InteractiveAgent, InteractiveConfig, InteractiveHost, Projection};
 use crate::interpreter::{InterpreterError, SessionHost, StepBudget, TurnOutcome};
 use crate::transcript::SessionError;
 use crate::ui::terminal::{TerminalQuestion, background_process, runs_as_filter};
@@ -170,9 +168,10 @@ fn bind_anonymous_shell(
     workspace: &Path,
 ) -> Result<String, CliError> {
     let parent = format!("shell-{}", uuid::Uuid::new_v4());
-    let event = shell_binding_event(&parent, workspace, chrono::Utc::now().timestamp_millis());
     let backend = Backend::attach(client.socket()).map_err(session_backend_error)?;
-    backend.append(event).map_err(session_backend_error)?;
+    backend
+        .bind_shell(&parent, workspace)
+        .map_err(session_backend_error)?;
     Ok(parent)
 }
 

@@ -60,6 +60,14 @@ too, with a view of the actor's executor leases the actor publishes after
 every batch. Writes go to the runtime actor. A frontend's read therefore
 completes while the actor is busy committing someone else's turn.
 
+What a frontend states about a session, its name, a fork at one of its
+turns, the shell bound to it, a command that shell ran, the calls a crash
+left open, goes to the session's `ctl` as one line each, and the actor
+judges it there: a taken name is refused once, by the one place that sees
+every name. No client appends a session fact of its own making. The root's
+`journal/publish` is for what comes from outside, routed by the project's
+rules, and refuses a fact that names a session.
+
 The client's end is the same crate's `Client`, inside the backend. It
 attaches at the session's directory, writes the turn to `ctl`, and follows
 `events` from the cursor it last saw, on a thread that parks at the end of
