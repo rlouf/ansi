@@ -3,22 +3,6 @@
 //! The client is asynchronous and runs on whatever runtime calls it. The
 //! bearer token is attached to every request and never appears in an error
 //! or a debug rendering.
-//!
-//! # Examples
-//!
-//! ```no_run
-//! # async fn inspect() -> Result<(), ansi_mcp::McpError> {
-//! let client = ansi_mcp::McpClient::connect("https://example.test/mcp", "token", &[]).await?;
-//! let tools = client.list_tools().await?;
-//! for tool in tools {
-//!     println!("{}", tool.name);
-//! }
-//! let result = client.call_tool("search", &serde_json::json!({"query":"9P"})).await?;
-//! assert_ne!(result.is_error, Some(true));
-//! client.close().await;
-//! # Ok(())
-//! # }
-//! ```
 
 use std::collections::HashMap;
 use std::fmt;

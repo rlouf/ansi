@@ -168,17 +168,6 @@ impl ChildWorkspace {
     /// Ignored untracked files are excluded. The resulting worktree is retained;
     /// its edits are measured against `input_snapshot`, not the original HEAD.
     ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// let directory = tempfile::tempdir()?;
-    /// let child = ansi::host::project_revision::ChildWorkspace::snapshot(
-    ///     std::path::Path::new("."), &directory.path().join("job"), "ansi/example",
-    /// )?;
-    /// assert!(child.cwd.starts_with(&child.directory));
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    ///
     /// # Errors
     ///
     /// Returns [`ProjectError`] for non-repositories, unborn or unfinished Git

@@ -30,14 +30,6 @@ use std::time::Duration;
 pub type Resolver = Arc<dyn Fn(&str) -> io::Result<String> + Send + Sync>;
 
 /// Owns a filesystem provider and its serving thread.
-///
-/// # Examples
-///
-/// ```no_run
-/// let server = ansi_ninep::Server::bind("/tmp/ansi-private/view.sock")?;
-/// server.add_actor("p-42", "Read /workspace to inspect the project.\n")?;
-/// # Ok::<(), std::io::Error>(())
-/// ```
 pub struct Server {
     tree: Arc<Mutex<filesystem::Tree>>,
     filesystem: filesystem::ActorFilesystem,
@@ -77,13 +69,6 @@ impl Drop for Listener {
 
 impl Server {
     /// Binds a Unix socket in a caller-owned private directory.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// let server = ansi_ninep::Server::bind("/tmp/ansi-private/view.sock")?;
-    /// # Ok::<(), std::io::Error>(())
-    /// ```
     ///
     /// # Errors
     ///
@@ -171,14 +156,6 @@ impl Server {
 
     /// Adds an actor's immutable help, identity, and empty discovery indexes.
     ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// # let server = ansi_ninep::Server::bind("/tmp/ansi-private/view.sock")?;
-    /// server.add_actor("p-42", "Inspect /workspace.\n")?;
-    /// # Ok::<(), std::io::Error>(())
-    /// ```
-    ///
     /// # Errors
     ///
     /// Returns an error for invalid or duplicate actor names.
@@ -257,14 +234,6 @@ impl Server {
     }
 
     /// Returns the provider's Unix socket path.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// let server = ansi_ninep::Server::bind("/tmp/ansi-private/view.sock")?;
-    /// assert!(server.socket().is_absolute());
-    /// # Ok::<(), std::io::Error>(())
-    /// ```
     pub fn socket(&self) -> &Path {
         &self.path
     }
