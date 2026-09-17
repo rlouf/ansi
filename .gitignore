@@ -12,3 +12,6 @@
 
 /target
 /target-*
+
+# Local agent review reports
+/reports/runtime/
