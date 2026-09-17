@@ -51,10 +51,13 @@ Create a child by writing one JSON line to /agents/new: {\"objective\":\"...\"} 
 optional \"name\" and \"key\"; the reply is the child's path. The child starts on its \
 objective at once and inherits this session's agent, revision, and workspace unless the \
 record names agent, revision_id, and cwd of its own.\n\n\
-Each directory, self included, offers status (its current state), config.json (how it \
-was admitted), session.json (the runtime's record of it), messages (its turns as JSON \
-lines), pending (queued turns not yet running), questions (what its runs asked), \
-turns/N/ with item.json and attempts for each turn, events, progress, and ctl.\n\n\
+The turn is the unit. Each directory has turns/N/ for its turns, numbered from one: \
+input is the prompt, answer is the completed answer and a read of it waits until the \
+answer exists, status is queued, running, completed, cancelled, or failed, progress is \
+what the turn reports while it runs, item.json and attempts are the runtime's records. \
+To wait for a child's answer, read turns/N/answer. status at the top is the session's \
+one summary; config.json says how it was admitted, session.json is the runtime's \
+record, questions what its runs asked, and agents/ its own children.\n\n\
 events is the session's journal, one event per line with its cursor, and the source \
 the other files are computed from. The offset of the first read is the cursor to \
 start after, 0 for the beginning; read on from there and a read at the end waits \
@@ -62,12 +65,12 @@ for what comes next. While the file is open, what a running turn reports and the
 journal does not keep is interleaved in order as lines without a cursor, each an \
 observation; a line {\"gap\":true} means some were missed. progress is those \
 transient lines alone, from the moment the file is opened.\n\n\
-ctl takes one JSON line with an op: send {\"text\"} queues a turn, cancel {\"cascade\"?} \
-cancels active turns, answer {\"text\",\"question_id\"?} answers a question, and \
-claim_input, wait_on, wait_off, and history_notice carry what the runtime's session \
-control takes for them. The reply is the runtime's; after a send its queued field \
-names the turn's queue item and run. A session's first turn, sent to its own ctl, \
-also names agent, revision_id, and context.\n";
+ctl takes one JSON line with an op: send {\"text\"} queues a turn and the reply's \
+queued field names its number, queue item, and run; cancel {\"cascade\"?} cancels \
+active turns; answer {\"text\",\"question_id\"?} answers a question; claim_input, \
+wait_on, wait_off, and history_notice carry what the runtime's session control takes \
+for them. A session's first turn, sent to its own ctl, also names agent, revision_id, \
+and context.\n";
 
 /// The `/agents` directory of one session.
 pub(crate) struct Agents {

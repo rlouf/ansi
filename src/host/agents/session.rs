@@ -1,10 +1,13 @@
 //! One session's directory, the shape shared by `/agents/self`, every
 //! child under `/agents`, and every `sessions/ID` at the root.
 //!
-//! `events` is the source; every other file is computed from the journal
-//! when it is opened. `ctl` carries the runtime's session-control
-//! vocabulary one line at a time, and the runtime judges each request as it
-//! would from any client.
+//! The turn is the unit. Each `turns/N/` holds the turn's `input`, its
+//! `status`, its `answer`, which a reader waits at until it exists, and its
+//! `progress` while it runs; the session's `status` is the one summary. No
+//! file says what another says: `events` is the source, and every other
+//! file is computed from the journal when it is opened. `ctl` carries the
+//! runtime's session-control vocabulary one line at a time, and the runtime
+//! judges each request as it would from any client.
 
 use std::io;
 use std::sync::Arc;
@@ -13,7 +16,7 @@ use ansi_dispatch::{QueueItem, QueueItemStatus};
 use ansi_ninep::{Control, Entry, Listing, View};
 use serde_json::{Map, Value, json};
 
-use super::streams::{Events, Progress};
+use super::streams::{Answer, Events, Progress, turn_item};
 use super::{Agents, AgentsListing};
 use crate::host::Projection;
 use crate::host::journal_read::JournalRead;
@@ -65,8 +68,6 @@ impl Listing for Agent {
             "session.json",
             "status",
             "ctl",
-            "messages",
-            "pending",
             "questions",
             "turns",
             "events",
@@ -96,8 +97,6 @@ impl Listing for Agent {
             "config.json" => Some(file(Kind::Config)),
             "session.json" => Some(file(Kind::Session)),
             "status" => Some(file(Kind::Status)),
-            "messages" => Some(file(Kind::Messages)),
-            "pending" => Some(file(Kind::Pending)),
             "questions" => Some(file(Kind::Questions)),
             "turns" => Some(Entry::Directory(Arc::new(Turns {
                 agents: Arc::clone(&self.agents),
@@ -114,6 +113,7 @@ impl Listing for Agent {
             "progress" => Some(Entry::Stream(Arc::new(Progress {
                 agents: Arc::clone(&self.agents),
                 session: self.session.clone(),
+                turn: None,
             }))),
             // The session's own children, this same listing one level down.
             "agents" => Some(Entry::Directory(Arc::new(AgentsListing {
@@ -130,8 +130,6 @@ enum Kind {
     Config,
     Session,
     Status,
-    Messages,
-    Pending,
     Questions,
 }
 
@@ -191,51 +189,6 @@ impl View for SessionFile {
             Kind::Questions => document(&Value::Array(
                 child_questions(dispatch, session).map_err(io::Error::other)?,
             )),
-            Kind::Messages | Kind::Pending => {
-                let projection = Projection::new(dispatch);
-                let mut lines = Vec::new();
-                for (index, turn) in projection
-                    .turns(session)
-                    .map_err(io::Error::other)?
-                    .iter()
-                    .enumerate()
-                {
-                    let queued = matches!(
-                        turn.status(),
-                        QueueItemStatus::Pending | QueueItemStatus::Available
-                    );
-                    if matches!(self.kind, Kind::Pending) && !queued {
-                        continue;
-                    }
-                    let input = projection.turn_input(turn).map_err(io::Error::other)?;
-                    let mut line = json!({
-                        "turn": index + 1,
-                        "id": turn.id().as_str(),
-                        "status": turn.status().to_string(),
-                        "input": input,
-                    });
-                    if matches!(self.kind, Kind::Messages) {
-                        let answer = match projection.turn_run(turn).map_err(io::Error::other)? {
-                            Some(run) => {
-                                let events =
-                                    projection.run_events(&run).map_err(io::Error::other)?;
-                                crate::host::projection::completed_answer(&events)
-                                    .ok()
-                                    .flatten()
-                                    .map(str::to_owned)
-                            }
-                            None => None,
-                        };
-                        line["answer"] = answer.map_or(Value::Null, Value::String);
-                    }
-                    lines.push(line.to_string());
-                }
-                let mut text = lines.join("\n");
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                Ok(text.into_bytes())
-            }
         })
     }
 }
@@ -283,66 +236,118 @@ impl Listing for Turns {
     }
 }
 
-/// `turns/N/`: the turn's queue item and its attempts.
+/// `turns/N/`: one turn. `input` is the prompt, `status` its state,
+/// `answer` its completed answer, which a read waits for, `progress` what it
+/// reports while it runs, `item.json` the queue item, `attempts` its tries.
 struct Turn {
     agents: Arc<Agents>,
     session: String,
     number: usize,
 }
 
+const TURN_FILES: [&str; 6] = [
+    "input",
+    "status",
+    "answer",
+    "progress",
+    "item.json",
+    "attempts",
+];
+
 impl Turn {
-    fn file(&self, attempts: bool) -> Entry {
+    fn file(&self, kind: TurnKind) -> Entry {
         Entry::View(Arc::new(TurnFile {
             agents: Arc::clone(&self.agents),
             session: self.session.clone(),
             number: self.number,
-            attempts,
+            kind,
         }))
     }
 }
 
 impl Listing for Turn {
     fn entries(&self) -> io::Result<Vec<(String, Entry)>> {
-        Ok(vec![
-            ("item.json".to_owned(), self.file(false)),
-            ("attempts".to_owned(), self.file(true)),
-        ])
+        Ok(TURN_FILES
+            .into_iter()
+            .filter_map(|name| {
+                self.lookup(name)
+                    .ok()
+                    .flatten()
+                    .map(|entry| (name.to_owned(), entry))
+            })
+            .collect())
     }
 
     fn lookup(&self, name: &str) -> io::Result<Option<Entry>> {
         Ok(match name {
-            "item.json" => Some(self.file(false)),
-            "attempts" => Some(self.file(true)),
+            "input" => Some(self.file(TurnKind::Input)),
+            "status" => Some(self.file(TurnKind::Status)),
+            "item.json" => Some(self.file(TurnKind::Item)),
+            "attempts" => Some(self.file(TurnKind::Attempts)),
+            "answer" => Some(Entry::Stream(Arc::new(Answer {
+                agents: Arc::clone(&self.agents),
+                session: self.session.clone(),
+                turn: self.number,
+            }))),
+            "progress" => Some(Entry::Stream(Arc::new(Progress {
+                agents: Arc::clone(&self.agents),
+                session: self.session.clone(),
+                turn: Some(self.number),
+            }))),
             _unknown => None,
         })
     }
+}
+
+#[derive(Clone, Copy)]
+enum TurnKind {
+    Input,
+    Status,
+    Item,
+    Attempts,
 }
 
 struct TurnFile {
     agents: Arc<Agents>,
     session: String,
     number: usize,
-    attempts: bool,
+    kind: TurnKind,
 }
 
 impl View for TurnFile {
     fn read(&self) -> io::Result<Vec<u8>> {
-        let session = self.session.clone();
-        let number = self.number;
-        let attempts = self.attempts;
-        self.agents.read(|dispatch| {
-            let turns = Projection::new(dispatch)
-                .turns(&session)
-                .map_err(io::Error::other)?;
-            let item = turns
-                .get(number.wrapping_sub(1))
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such turn"))?;
-            if attempts {
+        let item = turn_item(&self.agents, &self.session, self.number)?;
+        match self.kind {
+            TurnKind::Input => self.agents.read(|dispatch| {
+                let mut input = Projection::new(dispatch)
+                    .turn_input(&item)
+                    .map_err(io::Error::other)?;
+                if !input.ends_with('\n') {
+                    input.push('\n');
+                }
+                Ok(input.into_bytes())
+            }),
+            TurnKind::Status => Ok(format!("{}\n", turn_status(&item)).into_bytes()),
+            TurnKind::Item => document(&serde_json::to_value(&item).map_err(io::Error::other)?),
+            TurnKind::Attempts => self.agents.read(|dispatch| {
                 lines(dispatch.attempts_for(item.id()).map_err(io::Error::other)?)
-            } else {
-                document(&serde_json::to_value(item).map_err(io::Error::other)?)
-            }
-        })
+            }),
+        }
+    }
+}
+
+/// A turn's state in the words `status` uses for a session.
+fn turn_status(item: &QueueItem) -> &'static str {
+    match item.status() {
+        QueueItemStatus::Pending | QueueItemStatus::Available | QueueItemStatus::RetryScheduled => {
+            "queued"
+        }
+        QueueItemStatus::Claimed => "running",
+        QueueItemStatus::Completed => "completed",
+        QueueItemStatus::Cancelled => "cancelled",
+        QueueItemStatus::Failed | QueueItemStatus::DeadLettered | QueueItemStatus::Unhandled => {
+            "failed"
+        }
     }
 }
 

@@ -137,10 +137,14 @@ session's own view, skills, mounted tools including MCP servers
 the session's children (`host/agents.rs`). The model reads a file to learn
 and writes a file to act. `/agents` lists its children; a JSON line written
 to `/agents/new` admits one, with the same tree limits and lineage the CLI
-enforces, because the namespace is the session acting for itself; each
-child's `status`, `messages`, `pending`, and `config.json` are computed from
-the journal when opened, and its `ctl` takes a follow-up or a cancellation.
-A model delegates by writing a file, not by knowing a command line.
+enforces, because the namespace is the session acting for itself. The turn
+is the unit: each child's `turns/N/` holds the turn's `input`, its
+`status`, its `progress` while it runs, and its `answer`, which a read waits
+for until the answer is committed, so waiting for a child is `cat`. The
+child's `status` is the one summary, its `config.json` how it was
+admitted, and its `ctl` takes a follow-up or a cancellation, all computed
+from the journal when opened. A model delegates by writing a file, and
+waits by reading one, not by knowing a command line.
 
 Every model call, tool call, and shell command becomes an event in the
 journal, with its large bodies in the substrate. Progress not worth

@@ -2170,8 +2170,6 @@ fn a_session_creates_and_steers_children_through_agents_files() {
                 "session.json",
                 "status",
                 "ctl",
-                "messages",
-                "pending",
                 "questions",
                 "turns",
                 "events",
@@ -2199,14 +2197,23 @@ fn a_session_creates_and_steers_children_through_agents_files() {
             thread::sleep(Duration::from_millis(50));
         };
         assert!(status.contains("\"id\""), "{status}");
-        let messages =
-            String::from_utf8(client.read("agents/reviewer/messages").expect("messages"))
-                .expect("utf-8");
-        assert!(messages.contains("Review the code."), "{messages}");
-        assert!(messages.contains("\"answer\":\"Done.\""), "{messages}");
+        assert_eq!(client.list("agents/reviewer/turns").expect("turns"), ["1"]);
+        // A child's input is the brief its parent's request became, with
+        // the objective inside it.
+        let brief = String::from_utf8(client.read("agents/reviewer/turns/1/input").expect("input"))
+            .expect("utf-8");
+        assert!(brief.contains("Review the code."), "{brief}");
         assert_eq!(
-            client.read("agents/reviewer/pending").expect("pending"),
-            b""
+            client
+                .read("agents/reviewer/turns/1/answer")
+                .expect("answer"),
+            b"Done.\n"
+        );
+        assert_eq!(
+            client
+                .read("agents/reviewer/turns/1/status")
+                .expect("status"),
+            b"completed\n"
         );
 
         let reply = String::from_utf8(
@@ -2263,8 +2270,6 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_agents_self() {
             "session.json",
             "status",
             "ctl",
-            "messages",
-            "pending",
             "questions",
             "turns",
             "events",
@@ -2276,20 +2281,44 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_agents_self() {
         String::from_utf8(client.read("agents/self/config.json").expect("config")).expect("utf-8");
     assert!(config.contains(&session), "{config}");
     assert_eq!(
-        client.read("agents/self/messages").expect("no turns yet"),
-        b"",
-        "an unstarted session has no messages"
+        client.list("agents/self/turns").expect("no turns yet"),
+        Vec::<String>::new(),
+        "an unstarted session has no turns"
     );
+
+    // A reader may wait for an answer before the turn has even been sent:
+    // it parks on the turn's answer file once the turn exists.
+    let (waiting_socket, waiting_session) = (socket.clone(), session.clone());
+    let waiting = thread::spawn(move || {
+        let mut client = Client::attach(&waiting_socket, &waiting_session).expect("attach");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            match client.read("agents/self/turns/1/answer") {
+                Ok(answer) => return answer,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    assert!(std::time::Instant::now() < deadline, "no turn appeared");
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("answer: {error}"),
+            }
+        }
+    });
 
     let events = text(&mut host, "Hello");
     assert_eq!(assistant_text(&events), "Hello back.");
-    let messages =
-        String::from_utf8(client.read("agents/self/messages").expect("messages")).expect("utf-8");
-    assert!(messages.contains("\"input\":\"Hello\""), "{messages}");
-    assert!(
-        messages.contains("\"answer\":\"Hello back.\""),
-        "{messages}"
+    assert_eq!(
+        waiting.join().expect("the waiting reader"),
+        b"Hello back.\n",
+        "a read of answer returns once the answer is committed"
     );
+    let messages = format!(
+        "{}{}",
+        String::from_utf8(client.read("agents/self/turns/1/input").expect("input")).expect("utf-8"),
+        String::from_utf8(client.read("agents/self/turns/1/answer").expect("answer"))
+            .expect("utf-8")
+    );
+    assert!(messages.contains("Hello\n"), "{messages}");
+    assert!(messages.contains("Hello back.\n"), "{messages}");
     let status =
         String::from_utf8(client.read("agents/self/status").expect("status")).expect("utf-8");
     assert!(status.contains("\"completed\""), "{status}");
@@ -2300,7 +2329,14 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_agents_self() {
     );
     assert_eq!(
         client.list("agents/self/turns/1").expect("a turn's files"),
-        ["item.json", "attempts"]
+        [
+            "input",
+            "status",
+            "answer",
+            "progress",
+            "item.json",
+            "attempts"
+        ]
     );
     let item: Value =
         serde_json::from_slice(&client.read("agents/self/turns/1/item.json").expect("item"))

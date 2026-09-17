@@ -12,7 +12,7 @@ doing changed about the plan.
 | 2. Five plots in one chapter | `runtime/session_control/{admit,cancel,executors,questions,recover,results}.rs` | none |
 | 3. Actor-held state | the actor publishes an executor view after each batch; list, show, questions answer from the reader pool | no durable lease rows: the live handles die with the runtime and the journal already records executor open and close |
 | 4. Two streams | one ordered client stream of events, observations, and gaps | wire method names unchanged; the merge is in the client and the spec text |
-| 5. Two front doors | `/agents` with `self` beside the children; the frontend submits, cancels, and follows turns through `/agents/self` and reads the rest from root files | no `turns/<n>/`: `messages` and `events` carried what `attach` needs; observations ride `events` rather than a `progress` file the frontend reads |
+| 5. Two front doors | `/agents` with `self` beside the children; the frontend submits, cancels, and follows turns through `/agents/self` and reads the rest from root files | the turn is the unit: `turns/N/{input,status,answer,progress}` with `answer` parking until it exists; `messages` and `pending` are gone; observations ride `events` |
 | 6. One protocol | `crates/ipc` and its spec deleted; one socket; both 9P dialects; the plugin shim a 9P client of its lease's alias actor, the broker gone | plugins were never ipc peers, so the shim's redesign was a transport swap after all |
 
 ## 1. One word per thing, one layer down
@@ -131,13 +131,15 @@ agents/
   new                write a JSON line to admit a child
   self/              the session that is looking
     config.json      how it was admitted, when it is a child
-    status           the session's state
-    ctl              {"op":"send","text"} | {"op":"cancel"}; a first turn also names agent, revision_id, context
-    pending          queued turns not yet running, one per line
-    messages         turn, input, answer per line
+    session.json     the runtime's record of it
+    status           the session's one summary
+    ctl              {"op":"send","text"} and the rest of session control; a first turn also names agent, revision_id, context
+    questions        what its runs asked
+    turns/N/         input, status, answer (a read waits until it exists), progress, item.json, attempts
     events           the journal, one event per line with its cursor; the source of the rest
     progress         the transient lines alone, from the moment it is opened
-  <child>/           a child's self, the same files, its agents/ below
+    agents/          its own children, this listing without self
+  <child>/           a child's self, the same files
 ```
 
 The tree is rooted at whoever is looking, and below the root `self` is
@@ -147,10 +149,12 @@ reads from the beginning and a client that saw cursor 41 reads at 41 and
 gets what followed; a read at the end parks until the actor's next commit
 or the run's next observation, which ride the same file in order as lines
 without a cursor. That is item 4's stream as one file, and it is why a
-turn is never seen to end with observations still to come. `turns/<n>/`
-was not built: nothing `attach` needs is missing from `messages` and
-`events`, and whether `messages` should exist at all is still the open
-question above. What is not about one session, journal reads, appended
+turn is never seen to end with observations still to come. The turn is
+the unit: `turns/N/answer` parks until the answer is committed, so a
+parent waits for its child with `cat`, polls with `turns/N/status`, and
+reads what the turn reports with `turns/N/progress`; `messages` and
+`pending` went, since each was a second place the directory said what the
+turns already say. What is not about one session, journal reads, appended
 facts, revisions, the full session-control vocabulary, plugin leases, the
 runtime's status and `ctl`, is a file at the root of the namespace, which
 only a connection through the runtime's socket can reach; the guest's
@@ -205,11 +209,10 @@ the subscription and `Tflush` is how a reader leaves. `progress` takes the
 same cursor numbering but keeps only a ring of recent lines; a read at an
 offset the ring no longer holds returns one `{"gap":true,"after":n}` line
 and continues. One numbering, one file retained, one not: item 4's stream
-as two files. `events` is the source; `status`, `pending`, and `messages`
-are projections computed from it when opened and store nothing it does
-not. Whether `messages` should exist at all, or whether `turns/<n>/answer`
-already says everything a parent needs, is an open question to settle when
-this lands rather than now.
+as two files. `events` is the source; every other file is a projection
+computed from it when opened and stores nothing it does not. Whether
+`messages` should exist at all was settled on 2026-09-17 by removing it:
+`turns/N/answer` says what a parent needs, and waits for it.
 
 Then each command is a file operation. `ansi 'prompt'` writes `ctl`, takes
 the turn id from the reply, and reads `turns/<n>/events` from offset 0

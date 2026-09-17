@@ -429,6 +429,7 @@ pub(super) fn session_control(
                 // way session.start does, and a caller may pin a newer
                 // revision or a fresh context on any turn.
                 let turns = crate::host::Projection::new(dispatch).turns(id)?;
+                let turn_number = turns.len() + 1;
                 let latest = turns
                     .last()
                     .map(|turn| -> Result<_, RuntimeError> {
@@ -506,6 +507,7 @@ pub(super) fn session_control(
                 let mut status =
                     crate::host::runtime_services::session_status(dispatch, id, delegation)?;
                 status["queued"] = serde_json::json!({
+                    "turn": turn_number,
                     "event_id": submitted.event_id(),
                     "queue_item_id": submitted.queue_item_id().as_str(),
                     "run_id": run_id,
