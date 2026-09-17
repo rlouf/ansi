@@ -569,7 +569,14 @@ impl ActorFilesystem {
             Content::File(bytes) => Arc::new(bytes),
             Content::View(view) => match snapshot {
                 Some(bytes) => bytes,
-                None => Arc::new(view.read().map_err(|_error| Error::No(rs9p::errno::EIO))?),
+                // The host computes the document, and may read a database
+                // to do it; that never holds the protocol thread.
+                None => Arc::new(
+                    tokio::task::spawn_blocking(move || view.read())
+                        .await
+                        .map_err(|_error| Error::No(rs9p::errno::EIO))?
+                        .map_err(service_error)?,
+                ),
             },
             Content::Stream(_) => {
                 let reader = fid
@@ -890,17 +897,27 @@ struct CallRequest {
 /// there. The wake is armed before each attempt, so a byte appended between
 /// the attempt and the wait is not missed; a flushed request drops the
 /// future and the reader stays open for the next read on the same fid.
-async fn follow(reader: &Mutex<Box<dyn Reader>>, offset: u64, count: u32) -> rs9p::Result<FCall> {
+async fn follow(
+    reader: &Arc<Mutex<Box<dyn Reader>>>,
+    offset: u64,
+    count: u32,
+) -> rs9p::Result<FCall> {
     loop {
         let wake = reader.lock().unwrap_or_else(PoisonError::into_inner).wake();
         let notified = wake.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        let bytes = reader
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .read(offset, count)
-            .map_err(service_error)?;
+        // The reader may consult a database; that never holds the protocol thread.
+        let attempt = Arc::clone(reader);
+        let bytes = tokio::task::spawn_blocking(move || {
+            attempt
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .read(offset, count)
+        })
+        .await
+        .map_err(|_error| Error::No(rs9p::errno::EIO))?
+        .map_err(service_error)?;
         if let Some(bytes) = bytes {
             return Ok(FCall::RRead { data: Data(bytes) });
         }
@@ -941,6 +958,8 @@ fn service_error(error: io::Error) -> Error {
         rs9p::errno::EINVAL
     } else if kind == io::ErrorKind::AlreadyExists {
         rs9p::errno::EEXIST
+    } else if kind == io::ErrorKind::NotFound {
+        rs9p::errno::ENOENT
     } else {
         rs9p::errno::EIO
     };
