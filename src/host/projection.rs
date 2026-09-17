@@ -422,17 +422,13 @@ impl<'a> Projection<'a> {
     ///
     /// Returns [`DispatchError`] when the queue cannot be read.
     pub fn first_turns(&self) -> Result<BTreeMap<String, QueueItem>, DispatchError> {
-        let mut first: BTreeMap<String, QueueItem> = BTreeMap::new();
-        for item in self.dispatch.list_queue_items()? {
-            let Some(session) = item.session_id() else {
-                continue;
-            };
-            let replace = match first.get(session.as_str()) {
-                Some(existing) => item.input_cursor() < existing.input_cursor(),
-                None => true,
-            };
-            if replace {
-                first.insert(session.as_str().to_owned(), item);
+        // One indexed read per session, rather than a walk of every queue
+        // item the store has ever held.
+        let mut first = BTreeMap::new();
+        for session in self.dispatch.list_sessions()? {
+            let id = session.session_id().as_str();
+            if let Some(item) = self.dispatch.session_queue_items(id)?.into_iter().next() {
+                first.insert(id.to_owned(), item);
             }
         }
         Ok(first)
@@ -470,18 +466,31 @@ impl<'a> Projection<'a> {
     ///
     /// Returns [`DispatchError`] when the journal cannot be read.
     pub fn latest_cursor(&self, session: &str) -> Result<u64, DispatchError> {
-        let events = self.dispatch.list_events(&EventFilter {
-            session_id: Some(session.to_owned()),
-            newest_first: true,
-            ..EventFilter::default()
-        })?;
-        for event in events {
-            if event.event_type == NAME_EVENT {
-                continue;
+        // Newest first, a page at a time: naming facts are skipped, and a
+        // session is rarely more than a page of them deep.
+        const PAGE: usize = 16;
+        let mut before_cursor = None;
+        loop {
+            let events = self.dispatch.list_events(&EventFilter {
+                session_id: Some(session.to_owned()),
+                newest_first: true,
+                limit: Some(PAGE),
+                before_cursor,
+                ..EventFilter::default()
+            })?;
+            let Some(last) = events.last() else {
+                return Ok(0);
+            };
+            before_cursor = last.cursor;
+            for event in &events {
+                if event.event_type != NAME_EVENT {
+                    return Ok(event.cursor.unwrap_or(0));
+                }
             }
-            return Ok(event.cursor.unwrap_or(0));
+            if before_cursor.is_none() {
+                return Ok(0);
+            }
         }
-        Ok(0)
     }
 
     fn prompt(
