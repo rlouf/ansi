@@ -1,11 +1,12 @@
-//! Read-only journal access shared by local and attached frontends.
+//! Read-only journal access shared by the runtime and its frontends.
 //!
-//! A frontend that owns its runtime reads the journal through the runtime's
-//! own dispatch connection. A frontend attached to a server never opens the
-//! store: every read becomes an `ansi.journal.read` request, so the same
-//! projections work over a forwarded socket on another machine. The server
-//! answers those requests from [`JournalReaders`], a pool of read-only
-//! connections that never waits behind the runtime actor's mailbox.
+//! The runtime reads the journal through dispatch connections. A frontend
+//! never opens the store: it reads the same things through the files at the
+//! namespace's root, and the [`RootClient`](super::RootClient) implements
+//! this trait over them, so the same projections work over a forwarded
+//! socket on another machine. The runtime answers those files from
+//! [`JournalReaders`], a pool of read-only connections that never waits
+//! behind the runtime actor's mailbox.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
@@ -14,9 +15,6 @@ use std::thread;
 use ansi_dispatch::{Attempt, Dispatch, DispatchError, QueueItem, QueueItemId, Session, SessionId};
 use ansi_journal::{Event, EventFilter};
 use ansi_substrate::Object;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
 
 use super::runtime::RuntimeError;
 
@@ -35,6 +33,16 @@ pub trait JournalRead {
     fn queue_item(&self, id: &QueueItemId) -> Result<Option<QueueItem>, DispatchError>;
     /// Lists every attempt.
     fn list_attempts(&self) -> Result<Vec<Attempt>, DispatchError>;
+    /// Lists one queue item's attempts in attempt order.
+    fn attempts_for(&self, id: &QueueItemId) -> Result<Vec<Attempt>, DispatchError> {
+        let mut attempts: Vec<Attempt> = self
+            .list_attempts()?
+            .into_iter()
+            .filter(|attempt| attempt.queue_item_id() == id)
+            .collect();
+        attempts.sort_by_key(Attempt::attempt_number);
+        Ok(attempts)
+    }
     /// Lists session projections.
     fn list_sessions(&self) -> Result<Vec<Session>, DispatchError>;
     /// Returns one session projection.
@@ -172,253 +180,4 @@ impl JournalReaders {
     pub fn connections(&self) -> usize {
         self.workers.len()
     }
-}
-
-/// Reads the journal by asking the runtime, through its `ansi.journal.read`
-/// method, whether that runtime lives in another process, on another
-/// machine, or inside this process behind a local server.
-///
-/// Carries one named journal read to the runtime and brings its result
-/// back: the namespace's `journal/read` file.
-pub trait JournalTransport {
-    /// Answers `read` with `params`, as the read's result value.
-    ///
-    /// # Errors
-    ///
-    /// Returns the failure as text.
-    fn read_journal(&self, read: &str, params: Map<String, Value>) -> Result<Value, String>;
-}
-
-impl<T: JournalTransport + ?Sized> JournalTransport for &T {
-    fn read_journal(&self, read: &str, params: Map<String, Value>) -> Result<Value, String> {
-        (**self).read_journal(read, params)
-    }
-}
-
-/// The transport may be borrowed, as the backend does while a turn runs, or
-/// owned, as a background observer with its own connection does.
-pub struct JournalClient<C> {
-    client: C,
-}
-
-impl<C> JournalClient<C>
-where
-    C: JournalTransport,
-{
-    /// Reads through `client`.
-    pub fn new(client: C) -> Self {
-        Self { client }
-    }
-
-    fn read<T>(&self, read: &str, params: Map<String, Value>) -> Result<T, DispatchError>
-    where
-        T: DeserializeOwned,
-    {
-        let result = self
-            .client
-            .read_journal(read, params)
-            .map_err(|error| transport(read, error))?;
-        serde_json::from_value(result).map_err(|error| transport(read, error))
-    }
-}
-
-fn transport(read: &str, error: impl std::fmt::Display) -> DispatchError {
-    DispatchError::Transport {
-        detail: format!("journal read {read} failed: {error}"),
-    }
-}
-
-impl<C> JournalRead for JournalClient<C>
-where
-    C: JournalTransport,
-{
-    fn list_events(&self, filter: &EventFilter) -> Result<Vec<Event>, DispatchError> {
-        let mut filter = filter.clone();
-        let limit = filter.limit.unwrap_or(usize::MAX);
-        let mut events = Vec::new();
-        while events.len() < limit {
-            filter.limit = Some((limit - events.len()).min(128));
-            let page: EventPage =
-                self.read("list_events_page", object(json!({"filter": filter})))?;
-            let Some(last) = page.events.last() else {
-                break;
-            };
-            let cursor = last
-                .cursor
-                .ok_or_else(|| transport("list_events", "an event has no cursor"))?;
-            if filter.newest_first {
-                filter.before_cursor = Some(cursor);
-            } else {
-                filter.after_cursor = Some(cursor);
-                filter.before_cursor = page.before_cursor;
-            }
-            events.extend(page.events);
-        }
-        Ok(events)
-    }
-
-    fn get_event(&self, event_id: &str) -> Result<Option<Event>, DispatchError> {
-        self.read("get_event", object(json!({"event_id": event_id})))
-    }
-
-    fn list_queue_items(&self) -> Result<Vec<QueueItem>, DispatchError> {
-        self.read("list_queue_items", Map::new())
-    }
-
-    fn session_queue_items(&self, session: &str) -> Result<Vec<QueueItem>, DispatchError> {
-        self.read(
-            "session_queue_items",
-            object(json!({"session_id": session})),
-        )
-    }
-
-    fn queue_item(&self, id: &QueueItemId) -> Result<Option<QueueItem>, DispatchError> {
-        self.read("queue_item", object(json!({"id": id.as_str()})))
-    }
-
-    fn list_attempts(&self) -> Result<Vec<Attempt>, DispatchError> {
-        self.read("list_attempts", Map::new())
-    }
-
-    fn list_sessions(&self) -> Result<Vec<Session>, DispatchError> {
-        self.read("list_sessions", Map::new())
-    }
-
-    fn session_status(&self, session_id: &SessionId) -> Result<Session, DispatchError> {
-        self.read(
-            "session_status",
-            object(json!({"session_id": session_id.as_str()})),
-        )
-    }
-
-    fn trace_object(&self, identifier: &str) -> Result<Option<Object>, DispatchError> {
-        self.read("trace_object", object(json!({"identifier": identifier})))
-    }
-}
-
-/// Answers one `ansi.journal.read` request against a dispatch connection.
-///
-/// # Errors
-///
-/// Returns [`DispatchError`] when the read itself fails; an unknown read name
-/// or malformed parameters are reported as [`DispatchError::Transport`].
-pub fn answer_journal_read(
-    dispatch: &Dispatch,
-    read: &str,
-    params: &Map<String, Value>,
-) -> Result<Value, DispatchError> {
-    fn encode<T: serde::Serialize>(value: T) -> Result<Value, DispatchError> {
-        serde_json::to_value(value).map_err(|error| DispatchError::Transport {
-            detail: format!("journal read result cannot be encoded: {error}"),
-        })
-    }
-    fn string<'a>(params: &'a Map<String, Value>, field: &str) -> Result<&'a str, DispatchError> {
-        params
-            .get(field)
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| DispatchError::Transport {
-                detail: format!("journal read parameter {field:?} is missing"),
-            })
-    }
-    match read {
-        "list_events_page" => {
-            let filter: EventFilter =
-                serde_json::from_value(params.get("filter").cloned().unwrap_or(json!({})))
-                    .map_err(|error| transport(read, error))?;
-            encode(event_page(dispatch, filter)?)
-        }
-        "list_events" => {
-            let filter: EventFilter =
-                serde_json::from_value(params.get("filter").cloned().unwrap_or(json!({})))
-                    .map_err(|error| DispatchError::Transport {
-                        detail: format!("journal read filter is invalid: {error}"),
-                    })?;
-            encode(dispatch.list_events(&filter)?)
-        }
-        "get_event" => encode(dispatch.get_event(string(params, "event_id")?)?),
-        "list_queue_items" => encode(dispatch.list_queue_items()?),
-        "session_queue_items" => encode(JournalRead::session_queue_items(
-            dispatch,
-            string(params, "session_id")?,
-        )?),
-        "queue_item" => {
-            let id: QueueItemId =
-                string(params, "id")?
-                    .parse()
-                    .map_err(|_error| DispatchError::Transport {
-                        detail: "journal read queue item id is invalid".to_owned(),
-                    })?;
-            encode(dispatch.queue_item(&id)?)
-        }
-        "list_attempts" => encode(dispatch.list_attempts()?),
-        "list_sessions" => encode(dispatch.list_sessions()?),
-        "session_status" => {
-            let id: SessionId = string(params, "session_id")?.parse().map_err(|_error| {
-                DispatchError::Transport {
-                    detail: "journal read session id is invalid".to_owned(),
-                }
-            })?;
-            encode(dispatch.session_status(&id)?)
-        }
-        "trace_object" => encode(dispatch.trace_object(string(params, "identifier")?)?),
-        other => Err(DispatchError::Transport {
-            detail: format!("unknown journal read {other:?}"),
-        }),
-    }
-}
-
-fn object(value: Value) -> Map<String, Value> {
-    match value {
-        Value::Object(map) => map,
-        _ => Map::new(),
-    }
-}
-
-#[derive(Deserialize, Serialize)]
-struct EventPage {
-    events: Vec<Event>,
-    before_cursor: Option<u64>,
-}
-
-fn event_page(dispatch: &Dispatch, mut filter: EventFilter) -> Result<EventPage, DispatchError> {
-    const PAGE_BYTES: usize = 7 * 1024 * 1024;
-    if filter.before_cursor.is_none() {
-        let latest = dispatch.list_events(&EventFilter {
-            limit: Some(1),
-            newest_first: true,
-            ..filter.clone()
-        })?;
-        let Some(event) = latest.first() else {
-            return Ok(EventPage {
-                events: Vec::new(),
-                before_cursor: None,
-            });
-        };
-        filter.before_cursor = event.cursor.and_then(|cursor| cursor.checked_add(1));
-    }
-    filter.limit = Some(filter.limit.unwrap_or(128).min(128));
-    let mut bytes = 0;
-    let mut events = Vec::new();
-    for event in dispatch.list_events(&filter)? {
-        let size = serde_json::to_vec(&event)
-            .map_err(|error| transport("list_events", error))?
-            .len()
-            + 1;
-        if bytes + size > PAGE_BYTES {
-            if events.is_empty() {
-                return Err(transport(
-                    "list_events",
-                    format!("event {} exceeds the journal response size limit", event.id),
-                ));
-            }
-            break;
-        }
-        bytes += size;
-        events.push(event);
-    }
-    Ok(EventPage {
-        events,
-        before_cursor: filter.before_cursor,
-    })
 }

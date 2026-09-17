@@ -17,16 +17,17 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::journal_read::{JournalClient, JournalRead, JournalTransport};
+use super::journal_read::JournalRead;
 use super::projection::{
     MODEL_CALL_EVENT, TOOL_COMPLETED_EVENT, TOOL_FAILED_EVENT, TOOL_STARTED_EVENT,
     TURN_FAILED_EVENT,
 };
+pub use super::root_client::RootClient;
 use crate::interpreter::SkillSummary;
 use ansi_agent::{CapabilityId, Observation};
 use ansi_dispatch::{DispatchError, QueueItemId};
 use ansi_journal::Event;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::host::{AgentProgress, RuntimeError};
 use ansi_ninep::{Client, Interrupter};
@@ -136,57 +137,6 @@ pub struct Backend {
     followed: RefCell<Option<Followed>>,
 }
 
-/// A connection attached at the namespace's root, where the runtime's
-/// journal and project files are. One request at a time, from any thread.
-pub struct RootClient(std::sync::Mutex<Client>);
-
-impl RootClient {
-    /// Attaches at the root of the namespace served at `namespace`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] when the socket refuses the connection.
-    pub fn attach(namespace: &Path) -> Result<Self, BackendError> {
-        Ok(Self(std::sync::Mutex::new(Client::attach(namespace, "")?)))
-    }
-
-    fn client(&self) -> std::sync::MutexGuard<'_, Client> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Writes one JSON record to a control file and returns its JSON reply.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] with the control file's refusal, or the
-    /// transport's failure.
-    pub fn call(&self, path: &str, record: &Value) -> Result<Value, BackendError> {
-        let reply = self.client().call(path, format!("{record}\n").as_bytes())?;
-        serde_json::from_slice(&reply)
-            .map_err(|error| BackendError(format!("the runtime's reply is invalid: {error}")))
-    }
-
-    /// Reads one JSON file.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] when the file cannot be read or is not JSON.
-    pub fn read(&self, path: &str) -> Result<Value, BackendError> {
-        let bytes = self.client().read(path)?;
-        serde_json::from_slice(&bytes)
-            .map_err(|error| BackendError(format!("the runtime's file is invalid: {error}")))
-    }
-}
-
-impl JournalTransport for RootClient {
-    fn read_journal(&self, read: &str, params: Map<String, Value>) -> Result<Value, String> {
-        self.call("journal/read", &json!({"read": read, "params": params}))
-            .map_err(|error| error.to_string())
-    }
-}
-
 /// The session this backend follows: its `events` file, read from the
 /// cursor current at subscription, so nothing a later turn reports is
 /// missed and every turn's events arrive in order with its observations.
@@ -280,7 +230,7 @@ fn follow<T: Send + 'static>(
 
 /// Reports a backend failure.
 #[derive(Debug)]
-pub struct BackendError(String);
+pub struct BackendError(pub(crate) String);
 
 impl std::fmt::Display for BackendError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -351,9 +301,7 @@ impl Backend {
     ///
     /// Returns [`BackendError`] when the namespace refuses the connection.
     pub(crate) fn observer_journal(&self) -> Result<Box<dyn JournalRead + Send>, BackendError> {
-        Ok(Box::new(JournalClient::new(RootClient::attach(
-            &self.namespace,
-        )?)))
+        Ok(Box::new(RootClient::attach(&self.namespace)?))
     }
 
     /// Follows `session`: its `events` file is read from the current cursor
@@ -412,7 +360,7 @@ impl Backend {
         &self,
         query: impl FnOnce(&dyn JournalRead) -> Result<T, DispatchError>,
     ) -> Result<T, BackendError> {
-        Ok(query(&JournalClient::new(&self.root))?)
+        Ok(query(&self.root)?)
     }
 
     /// Loads a retained revision from the server, with the skills at its

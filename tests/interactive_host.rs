@@ -1861,7 +1861,7 @@ fn the_host_names_its_model_without_touching_the_provider() {
 
 #[test]
 fn an_attached_frontend_reads_the_session_through_the_socket_alone() {
-    use ansi::host::{JournalClient, JournalRead, RootClient};
+    use ansi::host::{JournalRead, RootClient};
     let fixture = Fixture::new(vec![
         answer_stream(&["Served."]),
         answer_stream(&["Rejoined."]),
@@ -1915,9 +1915,8 @@ fn an_attached_frontend_reads_the_session_through_the_socket_alone() {
     );
     rejoined.shutdown().expect("detaching is clean");
 
-    // The namespace's journal/read file answers the projections' primitive reads.
-    let client = RootClient::attach(&server.socket).expect("a client attaches");
-    let journal = JournalClient::new(&client);
+    // The namespace's journal files answer the projections' primitive reads.
+    let journal = RootClient::attach(&server.socket).expect("a client attaches");
     assert_eq!(
         journal
             .get_event("no-such-event")
@@ -1937,14 +1936,14 @@ fn an_attached_frontend_reads_the_session_through_the_socket_alone() {
     );
     let missing = InteractiveHost::connect_session(&server.socket, "session-nope");
     assert!(missing.is_err(), "an unknown session is refused");
-    drop(client);
+    drop(journal);
     drop(server);
     fixture.requests();
 }
 
 #[test]
 fn attached_journal_pages_large_histories_in_both_cursor_orders() {
-    use ansi::host::{Backend, JournalClient, JournalRead, RootClient};
+    use ansi::host::{Backend, JournalRead, RootClient};
     use ansi_journal::{DraftEvent, Event, EventFilter};
 
     let fixture = Fixture::new(Vec::new());
@@ -1973,8 +1972,7 @@ fn attached_journal_pages_large_histories_in_both_cursor_orders() {
             ))
             .unwrap();
     }
-    let client = RootClient::attach(&server.socket).unwrap();
-    let journal = JournalClient::new(&client);
+    let journal = RootClient::attach(&server.socket).unwrap();
     let filter = EventFilter {
         event_type: Some("test.large-history".to_owned()),
         ..EventFilter::default()
@@ -2059,7 +2057,7 @@ fn journal_reads_answer_while_the_actor_is_busy() {
         .expect("the actor picked up the blocking query");
 
     let clock = std::time::Instant::now();
-    let reply = state.answer_read("list_sessions", serde_json::Map::new());
+    let reply = state.read_journal(|dispatch| dispatch.list_sessions());
     let elapsed = clock.elapsed();
     assert!(reply.is_ok(), "{reply:?}");
     assert!(
@@ -2169,12 +2167,16 @@ fn a_session_creates_and_steers_children_through_agents_files() {
             client.list("agents/reviewer").expect("child listing"),
             [
                 "config.json",
+                "session.json",
                 "status",
                 "ctl",
                 "messages",
                 "pending",
+                "questions",
+                "turns",
                 "events",
-                "progress"
+                "progress",
+                "agents"
             ]
         );
         let config = String::from_utf8(client.read("agents/reviewer/config.json").expect("config"))
@@ -2258,12 +2260,16 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_agents_self() {
             .expect("the session's own directory"),
         [
             "config.json",
+            "session.json",
             "status",
             "ctl",
             "messages",
             "pending",
+            "questions",
+            "turns",
             "events",
-            "progress"
+            "progress",
+            "agents"
         ]
     );
     let config =
@@ -2287,6 +2293,28 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_agents_self() {
     let status =
         String::from_utf8(client.read("agents/self/status").expect("status")).expect("utf-8");
     assert!(status.contains("\"completed\""), "{status}");
+    assert_eq!(
+        client.list("agents/self/turns").expect("turns"),
+        ["1"],
+        "one turn so far, numbered from one"
+    );
+    assert_eq!(
+        client.list("agents/self/turns/1").expect("a turn's files"),
+        ["item.json", "attempts"]
+    );
+    let item: Value =
+        serde_json::from_slice(&client.read("agents/self/turns/1/item.json").expect("item"))
+            .expect("the queue item is JSON");
+    assert_eq!(item["status"], "completed", "{item}");
+    let record: Value =
+        serde_json::from_slice(&client.read("agents/self/session.json").expect("record"))
+            .expect("the session record is JSON");
+    assert_eq!(record["session_id"], session, "{record}");
+    assert_eq!(
+        client.read("agents/self/questions").expect("questions"),
+        b"[]\n",
+        "nothing was asked"
+    );
     assert!(
         Client::attach(&socket, "not a session id").is_err(),
         "an attach name that cannot be a session id is refused"

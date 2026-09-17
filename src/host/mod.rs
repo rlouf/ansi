@@ -22,6 +22,7 @@ pub mod plugins;
 pub mod project_revision;
 pub mod projection;
 mod root;
+mod root_client;
 pub mod runtime;
 pub mod runtime_services;
 pub mod server;
@@ -40,7 +41,7 @@ pub use interactive::{
     ShellCommandRecord, append_session_event, instructions_with_skills, session_name_event,
     shell_binding_event, shell_command_event, validate_session_name,
 };
-pub use journal_read::{JournalClient, JournalRead};
+pub use journal_read::JournalRead;
 pub use local_server::LocalServer;
 pub use mcp::{McpClient, McpError};
 pub use owned_runtime::{OwnedRuntime, OwnedRuntimeStart, OwnershipError};

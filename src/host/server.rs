@@ -317,20 +317,21 @@ impl ApplicationState {
         Ok(serde_json::to_value(result)?)
     }
 
-    /// Answers one named journal read from the reader pool.
+    /// Runs one read on the reader pool, beside the actor.
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeError`] when the pool is gone or the read fails.
-    pub fn answer_read(
+    pub fn read_journal<T>(
         &self,
-        read: &str,
-        params: Map<String, Value>,
-    ) -> Result<Value, RuntimeError> {
-        let read = read.to_owned();
-        Ok(self.readers.read(move |dispatch| {
-            super::journal_read::answer_journal_read(dispatch, &read, &params)
-        })??)
+        read: impl FnOnce(&ansi_dispatch::Dispatch) -> Result<T, ansi_dispatch::DispatchError>
+        + Send
+        + 'static,
+    ) -> Result<T, RuntimeError>
+    where
+        T: Send + 'static,
+    {
+        Ok(self.readers.read(read)??)
     }
 
     /// A retained revision by id: the active one, or one the store holds.
@@ -396,6 +397,7 @@ impl Server {
                 Arc::new(move || {
                     requests.send_replace(true);
                 }),
+                state.runtime().session_directories(paths.dispatch()),
             ),
         )
         .map_err(|error| RuntimeError::new(format!("cannot mount the namespace root: {error}")))?;

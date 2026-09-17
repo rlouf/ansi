@@ -1,10 +1,13 @@
-//! A typed client for the runtime's session control, the `sessions/ctl`
-//! file at the root of its namespace.
+//! A typed client for the runtime's sessions, the `sessions/` directory at
+//! the root of its namespace.
 //!
-//! Every request the CLI sends is a [`SessionAction`], so the record written
-//! to the file is spelled out once, in [`SessionAction::params`]. Replies
-//! stay JSON values because the runtime owns their shape; the accessors at
-//! the bottom name the few fields the CLI reads.
+//! Every request the CLI sends is a [`SessionAction`], so what is written
+//! or read is spelled out once, in [`SessionAction::params`] and
+//! [`SessionControlClient::call`]: a child is admitted by a line to its
+//! parent's `agents/new`, a session shown by reading its `status`, its
+//! questions by reading `questions`, and everything else is a line to its
+//! `ctl`. Replies stay JSON values because the runtime owns their shape;
+//! the accessors at the bottom name the few fields the CLI reads.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -200,16 +203,64 @@ impl SessionControlClient {
         if let Some(lease) = &self.lease {
             params.insert("lease".to_owned(), Value::String(lease.clone()));
         }
-        loop {
-            let value = self
-                .client
-                .call("sessions/ctl", &Value::Object(params.clone()))
-                .map_err(session_backend_error)?;
-            if !action.retries_until_ready() || value["ready"] != false {
-                return Ok(value);
+        let op = params
+            .remove("action")
+            .and_then(|action| action.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let id = params
+            .remove("id")
+            .and_then(|id| id.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        match op.as_str() {
+            "admit" => {
+                let parent = params
+                    .remove("parent")
+                    .and_then(|parent| parent.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let receipt = self
+                    .client
+                    .call_raw(
+                        &format!("sessions/{parent}/agents/new"),
+                        &Value::Object(params),
+                    )
+                    .map_err(session_backend_error)?;
+                let child = String::from_utf8_lossy(&receipt)
+                    .trim()
+                    .trim_start_matches("/agents/")
+                    .to_owned();
+                self.status(&child)
             }
-            std::thread::sleep(WAIT_RETRY_INTERVAL);
+            "show" => self.status(&id),
+            "questions" => Ok(json!({
+                "questions": self
+                    .client
+                    .read(&format!("sessions/{id}/questions"))
+                    .map_err(session_backend_error)?
+            })),
+            _op => {
+                params.insert("op".to_owned(), Value::String(op));
+                loop {
+                    let value = self
+                        .client
+                        .call(
+                            &format!("sessions/{id}/ctl"),
+                            &Value::Object(params.clone()),
+                        )
+                        .map_err(session_backend_error)?;
+                    if !action.retries_until_ready() || value["ready"] != false {
+                        return Ok(value);
+                    }
+                    std::thread::sleep(WAIT_RETRY_INTERVAL);
+                }
+            }
         }
+    }
+
+    /// Reads one session's status by id, name, or unambiguous prefix.
+    fn status(&self, selector: &str) -> Result<Value, CliError> {
+        self.client
+            .read(&format!("sessions/{selector}/status"))
+            .map_err(session_backend_error)
     }
 
     /// Runs `follow` while the parent turn is marked as waiting on `id`,
@@ -237,8 +288,8 @@ impl SessionControlClient {
     /// answer; the session's active turn is that run.
     pub(super) fn cancel_run(&self, session: &str, _run: &str, _reason: &str) {
         let _cancelled = self.client.call(
-            "sessions/ctl",
-            &json!({"action": "cancel", "id": session, "cascade": false}),
+            &format!("sessions/{session}/ctl"),
+            &json!({"op": "cancel", "cascade": false}),
         );
     }
 }

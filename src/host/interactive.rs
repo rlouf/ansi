@@ -988,38 +988,26 @@ impl InteractiveHost {
         &self,
         queue_item_id: &QueueItemId,
     ) -> Result<Option<Option<Attempt>>, InterpreterError> {
-        let id = queue_item_id.clone();
-        let terminal = self.backend.query(move |dispatch| {
-            let items = dispatch.list_queue_items()?;
-            Ok(items.iter().any(|item| {
-                item.id() == &id
-                    && matches!(
-                        item.status(),
-                        QueueItemStatus::Completed
-                            | QueueItemStatus::Cancelled
-                            | QueueItemStatus::DeadLettered
-                    )
-            }))
-        })?;
+        let terminal = self
+            .backend
+            .query(|dispatch| dispatch.queue_item(queue_item_id))?
+            .is_some_and(|item| {
+                matches!(
+                    item.status(),
+                    QueueItemStatus::Completed
+                        | QueueItemStatus::Cancelled
+                        | QueueItemStatus::DeadLettered
+                )
+            });
         if !terminal {
             return Ok(None);
         }
-        let queue_item_id = queue_item_id.clone();
-        let attempts = self.backend.query(|dispatch| dispatch.list_attempts())?;
-        let mut latest: Option<Attempt> = None;
-        for attempt in attempts {
-            if attempt.queue_item_id() != &queue_item_id {
-                continue;
-            }
-            let newer = match &latest {
-                Some(previous) => attempt.attempt_number() >= previous.attempt_number(),
-                None => true,
-            };
-            if newer {
-                latest = Some(attempt);
-            }
-        }
-        Ok(Some(latest))
+        let attempts = self
+            .backend
+            .query(|dispatch| dispatch.attempts_for(queue_item_id))?;
+        Ok(Some(
+            attempts.into_iter().max_by_key(Attempt::attempt_number),
+        ))
     }
 
     fn run_events(&self, run_id: &str) -> Result<Vec<Event>, InterpreterError> {

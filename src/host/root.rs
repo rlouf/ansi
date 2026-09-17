@@ -1,21 +1,29 @@
 //! What a trusted client finds at the root of the namespace, beside the
-//! actors it attaches to by session id: the runtime's identity, its journal,
-//! and the project revisions it retains.
+//! actors it attaches to by session id: the runtime's identity and controls,
+//! its journal, every session, plugin leases, and the project revisions it
+//! retains.
 //!
 //! A frontend reads and steers one session through `/agents/self`. What is
-//! not about one session lives here: reading the journal at large, appending
-//! a fact, fetching or recording a revision, the full session-control
-//! vocabulary `ansi sessions` speaks, plugin leases for a person's shell,
-//! and the runtime's own `ctl`. These are files for the host's own clients;
-//! a private connection, a guest's, cannot walk to them, and the namespace
-//! enforces that, not this module.
+//! not about one session lives here. Each thing is a file: one event at
+//! `journal/events/ID`, one object at `journal/objects/ID`, one queue item
+//! at `journal/queue/ID/` with its attempts beside it, one session at
+//! `sessions/ID/` in the shape `/agents/self` has. A filtered read of events
+//! is the one question a directory cannot answer, so `journal/query` takes
+//! the filter as a line and answers with the events, the way Plan 9's
+//! connection server answers a query. These are files for the host's own
+//! clients; a private connection, a guest's, cannot walk to them, and the
+//! namespace enforces that, not this module.
 
 use std::io;
 use std::sync::Arc;
 
+use ansi_dispatch::{Dispatch, DispatchError, QueueItemId};
+use ansi_journal::EventFilter;
 use ansi_ninep::{Control, Entry, Listing, View};
 use serde_json::{Map, Value, json};
 
+use super::agents::Directories;
+use super::journal_read::JournalRead;
 use super::server::ApplicationState;
 
 /// Asks the host process to stop.
@@ -26,6 +34,7 @@ pub(crate) fn entries(
     state: &Arc<ApplicationState>,
     instance_id: &str,
     shutdown: Shutdown,
+    directories: Arc<Directories>,
 ) -> Vec<(String, Entry)> {
     vec![
         (
@@ -43,11 +52,46 @@ pub(crate) fn entries(
             })),
         ),
         (
+            "journal".to_owned(),
+            directory(vec![
+                (
+                    "publish".to_owned(),
+                    Entry::Control(Arc::new(Publish(Arc::clone(state)))),
+                ),
+                (
+                    "query".to_owned(),
+                    Entry::Control(Arc::new(Query(Arc::clone(state)))),
+                ),
+                (
+                    "events".to_owned(),
+                    Entry::Directory(Arc::new(Objects {
+                        state: Arc::clone(state),
+                        kind: ObjectKind::Event,
+                    })),
+                ),
+                (
+                    "objects".to_owned(),
+                    Entry::Directory(Arc::new(Objects {
+                        state: Arc::clone(state),
+                        kind: ObjectKind::Trace,
+                    })),
+                ),
+                (
+                    "queue".to_owned(),
+                    Entry::Directory(Arc::new(Queue(Arc::clone(state)))),
+                ),
+                (
+                    "attempts".to_owned(),
+                    Entry::View(Arc::new(Attempts(Arc::clone(state)))),
+                ),
+            ]),
+        ),
+        (
             "sessions".to_owned(),
-            directory(vec![(
-                "ctl".to_owned(),
-                Entry::Control(Arc::new(Sessions(Arc::clone(state)))),
-            )]),
+            Entry::Directory(Arc::new(Sessions {
+                state: Arc::clone(state),
+                directories,
+            })),
         ),
         (
             "plugins".to_owned(),
@@ -59,19 +103,6 @@ pub(crate) fn entries(
                 (
                     "release".to_owned(),
                     Entry::Control(Arc::new(Release(Arc::clone(state)))),
-                ),
-            ]),
-        ),
-        (
-            "journal".to_owned(),
-            directory(vec![
-                (
-                    "read".to_owned(),
-                    Entry::Control(Arc::new(JournalRead(Arc::clone(state)))),
-                ),
-                (
-                    "publish".to_owned(),
-                    Entry::Control(Arc::new(Publish(Arc::clone(state)))),
                 ),
             ]),
         ),
@@ -115,6 +146,15 @@ fn line(value: &Value) -> Vec<u8> {
     format!("{value}\n").into_bytes()
 }
 
+fn lines<T: serde::Serialize>(items: impl IntoIterator<Item = T>) -> io::Result<Vec<u8>> {
+    let mut text = Vec::new();
+    for item in items {
+        serde_json::to_writer(&mut text, &item).map_err(io::Error::other)?;
+        text.push(b'\n');
+    }
+    Ok(text)
+}
+
 fn record(line: &[u8]) -> io::Result<Map<String, Value>> {
     match serde_json::from_slice(line) {
         Ok(Value::Object(record)) => Ok(record),
@@ -124,6 +164,34 @@ fn record(line: &[u8]) -> io::Result<Map<String, Value>> {
         )),
         Err(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
     }
+}
+
+/// A read on the reader pool, with a missing thing reported as not found.
+fn read<T: Send + 'static>(
+    state: &ApplicationState,
+    read: impl FnOnce(&Dispatch) -> Result<T, DispatchError> + Send + 'static,
+) -> io::Result<T> {
+    state.read_journal(read).map_err(io::Error::other)
+}
+
+fn absent() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "no such entry")
+}
+
+/// A JSON document computed on open by one read.
+struct Document<F>(F);
+
+impl<F> View for Document<F>
+where
+    F: Fn() -> io::Result<Vec<u8>> + Send + Sync,
+{
+    fn read(&self) -> io::Result<Vec<u8>> {
+        (self.0)()
+    }
+}
+
+fn view(read: impl Fn() -> io::Result<Vec<u8>> + Send + Sync + 'static) -> Entry {
+    Entry::View(Arc::new(Document(read)))
 }
 
 /// `status`: which runtime this is, and what it serves.
@@ -169,17 +237,236 @@ impl Control for Ctl {
     }
 }
 
-/// `sessions/ctl`: one session-control request per line, in the vocabulary
-/// `ansi sessions` speaks, `{"action":...}` with the action's fields.
-struct Sessions(Arc<ApplicationState>);
+/// `journal/publish`: one fact per line, appended through the runtime as
+/// ingress and answered with the retained event's identity.
+struct Publish(Arc<ApplicationState>);
 
-impl Control for Sessions {
+impl Control for Publish {
     fn write(&self, line_bytes: &[u8]) -> io::Result<Vec<u8>> {
-        let reply = self
+        let result = self
             .0
-            .session_control(record(line_bytes)?)
+            .publish_fact(record(line_bytes)?)
             .map_err(io::Error::other)?;
-        Ok(line(&reply))
+        Ok(line(&result))
+    }
+}
+
+/// `journal/query`: an event filter written as one line, the matching events
+/// read back one per line in cursor order.
+struct Query(Arc<ApplicationState>);
+
+impl Control for Query {
+    fn write(&self, line_bytes: &[u8]) -> io::Result<Vec<u8>> {
+        let filter: EventFilter = serde_json::from_slice(line_bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        lines(read(&self.0, move |dispatch| {
+            dispatch.list_events(&filter)
+        })?)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ObjectKind {
+    /// `journal/events/ID`: one event.
+    Event,
+    /// `journal/objects/ID`: one retained substrate object.
+    Trace,
+}
+
+/// A directory of things by id that is not enumerable: a client asks for
+/// the id it holds.
+struct Objects {
+    state: Arc<ApplicationState>,
+    kind: ObjectKind,
+}
+
+impl Listing for Objects {
+    fn entries(&self) -> io::Result<Vec<(String, Entry)>> {
+        Ok(Vec::new())
+    }
+    fn lookup(&self, name: &str) -> io::Result<Option<Entry>> {
+        let id = name.to_owned();
+        let state = Arc::clone(&self.state);
+        let present = match self.kind {
+            ObjectKind::Event => {
+                let id = id.clone();
+                read(&state, move |dispatch| dispatch.get_event(&id))?.is_some()
+            }
+            ObjectKind::Trace => {
+                let id = id.clone();
+                read(&state, move |dispatch| dispatch.trace_object(&id))?.is_some()
+            }
+        };
+        if !present {
+            return Ok(None);
+        }
+        let kind = self.kind;
+        Ok(Some(view(move || {
+            let id = id.clone();
+            let value = match kind {
+                ObjectKind::Event => {
+                    read(&state, move |dispatch| dispatch.get_event(&id))?.map(serde_json::to_value)
+                }
+                ObjectKind::Trace => read(&state, move |dispatch| dispatch.trace_object(&id))?
+                    .map(serde_json::to_value),
+            };
+            let value = value.ok_or_else(absent)?.map_err(io::Error::other)?;
+            Ok(line(&value))
+        })))
+    }
+}
+
+/// `journal/queue/`: every queue item by id, each a directory of its
+/// `item.json` and `attempts`.
+struct Queue(Arc<ApplicationState>);
+
+impl Queue {
+    fn item(&self, id: QueueItemId) -> Entry {
+        let state = Arc::clone(&self.0);
+        let record = {
+            let (state, id) = (Arc::clone(&state), id.clone());
+            view(move || {
+                let id = id.clone();
+                let item =
+                    read(&state, move |dispatch| dispatch.queue_item(&id))?.ok_or_else(absent)?;
+                Ok(line(&serde_json::to_value(item).map_err(io::Error::other)?))
+            })
+        };
+        let attempts = view(move || {
+            let id = id.clone();
+            lines(read(&state, move |dispatch| dispatch.attempts_for(&id))?)
+        });
+        directory(vec![
+            ("item.json".to_owned(), record),
+            ("attempts".to_owned(), attempts),
+        ])
+    }
+}
+
+impl Listing for Queue {
+    fn entries(&self) -> io::Result<Vec<(String, Entry)>> {
+        Ok(read(&self.0, |dispatch| dispatch.list_queue_items())?
+            .into_iter()
+            .map(|item| (item.id().as_str().to_owned(), self.item(item.id().clone())))
+            .collect())
+    }
+    fn lookup(&self, name: &str) -> io::Result<Option<Entry>> {
+        let Ok(id) = name.parse::<QueueItemId>() else {
+            return Ok(None);
+        };
+        let lookup = id.clone();
+        if read(&self.0, move |dispatch| dispatch.queue_item(&lookup))?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(self.item(id)))
+    }
+}
+
+/// `journal/attempts`: every attempt, one per line.
+struct Attempts(Arc<ApplicationState>);
+
+impl View for Attempts {
+    fn read(&self) -> io::Result<Vec<u8>> {
+        lines(read(&self.0, |dispatch| dispatch.list_attempts())?)
+    }
+}
+
+/// `sessions/`: every session by id, each the directory `/agents/self`
+/// shows it as, plus `incomplete`, the children whose setup never finished.
+/// A lookup takes a session id, a session's name, or an unambiguous prefix.
+struct Sessions {
+    state: Arc<ApplicationState>,
+    directories: Arc<Directories>,
+}
+
+impl Sessions {
+    /// Every id a client may name: sessions, sessions with a first turn,
+    /// and children whose setup never finished; and the names sessions go by.
+    fn known(&self) -> io::Result<(Vec<String>, std::collections::BTreeMap<String, String>)> {
+        read(&self.state, |dispatch| {
+            let projection = super::Projection::new(dispatch);
+            let mut ids: std::collections::BTreeSet<String> = dispatch
+                .list_sessions()?
+                .iter()
+                .map(|session| session.session_id().as_str().to_owned())
+                .collect();
+            ids.extend(projection.first_turns()?.into_keys());
+            let children = super::runtime_services::delegations(dispatch)?;
+            for setup in super::runtime_services::incomplete_delegations(dispatch, &children)? {
+                if let Some(id) = setup.get("id").and_then(Value::as_str) {
+                    ids.insert(id.to_owned());
+                }
+            }
+            Ok((ids.into_iter().collect(), projection.session_names()?))
+        })
+    }
+
+    fn incomplete(&self) -> Entry {
+        let state = Arc::clone(&self.state);
+        view(move || {
+            let setups = read(&state, |dispatch| {
+                let children = super::runtime_services::delegations(dispatch)?;
+                super::runtime_services::incomplete_delegations(dispatch, &children)
+            })?;
+            Ok(line(&Value::Array(setups)))
+        })
+    }
+}
+
+impl Listing for Sessions {
+    /// The sessions the runtime has a record of; a shell that only bound
+    /// itself, or a session that has not begun, is reached by name below.
+    fn entries(&self) -> io::Result<Vec<(String, Entry)>> {
+        let ids: Vec<String> = read(&self.state, |dispatch| {
+            Ok(dispatch
+                .list_sessions()?
+                .iter()
+                .map(|session| session.session_id().as_str().to_owned())
+                .collect())
+        })?;
+        let mut entries = vec![("incomplete".to_owned(), self.incomplete())];
+        for id in ids {
+            entries.push((id.clone(), self.directories.session(&id)?));
+        }
+        Ok(entries)
+    }
+
+    /// A known id, then a session's name, then an unambiguous prefix; and
+    /// failing those, the id as given, for a session that exists only as
+    /// a shell's binding or does not exist until its first turn is queued.
+    fn lookup(&self, name: &str) -> io::Result<Option<Entry>> {
+        if name == "incomplete" {
+            return Ok(Some(self.incomplete()));
+        }
+        let (ids, names) = self.known()?;
+        if ids.iter().any(|id| id == name) {
+            return Ok(Some(self.directories.session(name)?));
+        }
+        let mut selected: Option<&str> = None;
+        for id in &ids {
+            if !id.starts_with(name) && names.get(id).map(String::as_str) != Some(name) {
+                continue;
+            }
+            if selected.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("ambiguous session ID {name:?}; use a longer prefix"),
+                ));
+            }
+            selected = Some(id);
+        }
+        if let Some(id) = selected {
+            return Ok(Some(self.directories.session(id)?));
+        }
+        let plain = !name.is_empty()
+            && name.len() <= 128
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+        if !plain {
+            return Ok(None);
+        }
+        Ok(Some(self.directories.session(name)?))
     }
 }
 
@@ -228,42 +515,6 @@ impl Control for Release {
     }
 }
 
-/// `journal/read`: one journal read per line, `{"read":NAME,"params":{...}}`,
-/// answered from the reader pool with the read's result.
-struct JournalRead(Arc<ApplicationState>);
-
-impl Control for JournalRead {
-    fn write(&self, line_bytes: &[u8]) -> io::Result<Vec<u8>> {
-        let request = record(line_bytes)?;
-        let read = request
-            .get("read")
-            .and_then(Value::as_str)
-            .filter(|read| !read.is_empty())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a read names itself"))?;
-        let params = request
-            .get("params")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let result = self.0.answer_read(read, params).map_err(io::Error::other)?;
-        Ok(line(&result))
-    }
-}
-
-/// `journal/publish`: one fact per line, appended through the runtime as
-/// ingress and answered with the retained event's identity.
-struct Publish(Arc<ApplicationState>);
-
-impl Control for Publish {
-    fn write(&self, line_bytes: &[u8]) -> io::Result<Vec<u8>> {
-        let result = self
-            .0
-            .publish_fact(record(line_bytes)?)
-            .map_err(io::Error::other)?;
-        Ok(line(&result))
-    }
-}
-
 /// `project/record`: a revision a frontend compiled, retained so turns can
 /// pin it; the reply names it.
 struct Record(Arc<ApplicationState>);
@@ -293,37 +544,24 @@ impl Listing for Revisions {
             return Ok(None);
         };
         let revision = Arc::new(revision);
+        let record = {
+            let revision = Arc::clone(&revision);
+            view(move || {
+                Ok(line(
+                    &serde_json::to_value(&*revision).map_err(io::Error::other)?,
+                ))
+            })
+        };
+        let skills = view(move || {
+            let skills = super::interactive::discover_skills(revision.project_root());
+            Ok(line(&json!({
+                "skills": skills.skills,
+                "diagnostics": skills.diagnostics,
+            })))
+        });
         Ok(Some(directory(vec![
-            (
-                "revision.json".to_owned(),
-                Entry::View(Arc::new(RevisionFile(Arc::clone(&revision)))),
-            ),
-            (
-                "skills.json".to_owned(),
-                Entry::View(Arc::new(SkillsFile(revision))),
-            ),
+            ("revision.json".to_owned(), record),
+            ("skills.json".to_owned(), skills),
         ])))
-    }
-}
-
-struct RevisionFile(Arc<super::ProjectRevision>);
-
-impl View for RevisionFile {
-    fn read(&self) -> io::Result<Vec<u8>> {
-        Ok(line(
-            &serde_json::to_value(&*self.0).map_err(io::Error::other)?,
-        ))
-    }
-}
-
-struct SkillsFile(Arc<super::ProjectRevision>);
-
-impl View for SkillsFile {
-    fn read(&self) -> io::Result<Vec<u8>> {
-        let skills = super::interactive::discover_skills(self.0.project_root());
-        Ok(line(&json!({
-            "skills": skills.skills,
-            "diagnostics": skills.diagnostics,
-        })))
     }
 }

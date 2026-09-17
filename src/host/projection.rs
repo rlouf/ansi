@@ -190,10 +190,8 @@ impl<'a> Projection<'a> {
     /// Returns [`DispatchError`] when the attempts cannot be read.
     pub fn turn_run(&self, item: &QueueItem) -> Result<Option<String>, DispatchError> {
         let mut run = None;
-        for attempt in self.dispatch.list_attempts()? {
-            if attempt.queue_item_id() == item.id() {
-                run = attempt.run_id().map(|run_id| run_id.as_str().to_owned());
-            }
+        for attempt in self.dispatch.attempts_for(item.id())? {
+            run = attempt.run_id().map(|run_id| run_id.as_str().to_owned());
         }
         Ok(run)
     }

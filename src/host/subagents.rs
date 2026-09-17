@@ -43,10 +43,8 @@ impl Subagents {
         journal: &dyn JournalRead,
         turn: &QueueItemId,
     ) -> Result<(), DispatchError> {
-        for attempt in journal.list_attempts()? {
-            if attempt.queue_item_id() == turn
-                && let Some(run) = attempt.run_id()
-            {
+        for attempt in journal.attempts_for(turn)? {
+            if let Some(run) = attempt.run_id() {
                 self.runs.insert(run.as_str().to_owned());
             }
         }

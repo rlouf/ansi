@@ -3522,15 +3522,22 @@ fn child_request(workspace: &Workspace, params: Value) -> std::process::Output {
     let metadata: Value = serde_json::from_slice(&fs::read(paths.metadata()).unwrap()).unwrap();
     let client =
         ansi::host::RootClient::attach(Path::new(metadata["socket"].as_str().unwrap())).unwrap();
-    let value = client.call("sessions/ctl", &params).unwrap();
+    let value = if params["action"] == "list" {
+        let mut sessions = Vec::new();
+        for id in client.list("sessions").unwrap() {
+            if id == "incomplete" {
+                continue;
+            }
+            sessions.push(client.read(&format!("sessions/{id}/status")).unwrap());
+        }
+        Value::Array(sessions)
+    } else {
+        let id = params["id"].as_str().unwrap();
+        client.read(&format!("sessions/{id}/status")).unwrap()
+    };
     std::process::Output {
         status: std::process::ExitStatus::from_raw(0),
-        stdout: serde_json::to_vec(if params["action"] == "list" {
-            &value["sessions"]
-        } else {
-            &value
-        })
-        .unwrap(),
+        stdout: serde_json::to_vec(&value).unwrap(),
         stderr: Vec::new(),
     }
 }

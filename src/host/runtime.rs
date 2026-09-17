@@ -304,6 +304,21 @@ impl Runtime {
         environment: &crate::host::environment::Environment,
         database: &Path,
     ) -> Result<(), RuntimeError> {
+        let directories = self.session_directories(database);
+        environment
+            .mount_for_sessions(Arc::new(move |session: &str| {
+                vec![("agents".to_owned(), directories.mount(session))]
+            }))
+            .map_err(|error| RuntimeError::new(format!("cannot mount /agents: {error}")))
+    }
+
+    /// The directories of this runtime's sessions, as `/agents` shows them:
+    /// what every actor mounts, and what the namespace root serves a trusted
+    /// client under `sessions/`.
+    pub(crate) fn session_directories(
+        &self,
+        database: &Path,
+    ) -> Arc<crate::host::agents::Directories> {
         let database = database.to_path_buf();
         let control_sender = self.sender.clone();
         let control: crate::host::agents::SessionControl = Arc::new(move |params| {
@@ -333,21 +348,7 @@ impl Runtime {
                 .recv()
                 .map_err(|_error| RuntimeError::new("the runtime actor stopped during a request"))?
         });
-        let streams = self.streams();
-        environment
-            .mount_for_sessions(Arc::new(move |session: &str| {
-                vec![(
-                    "agents".to_owned(),
-                    crate::host::agents::mount(
-                        session,
-                        database.clone(),
-                        Arc::clone(&control),
-                        Arc::clone(&append),
-                        streams.clone(),
-                    ),
-                )]
-            }))
-            .map_err(|error| RuntimeError::new(format!("cannot mount /agents: {error}")))
+        crate::host::agents::Directories::new(database, control, append, self.streams())
     }
 
     fn start_inner(
