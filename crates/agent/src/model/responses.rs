@@ -101,14 +101,13 @@ pub fn responses_request(input: &ModelInput) -> Result<Map<String, Value>, Agent
     if !instructions.is_empty() {
         body.insert("instructions".to_owned(), Value::String(instructions));
     }
-    if let Some(session_id) = &input.session_id {
-        if !session_id.is_empty() {
+    if let Some(session_id) = &input.session_id
+        && !session_id.is_empty() {
             body.insert(
                 "prompt_cache_key".to_owned(),
                 Value::String(session_id.clone()),
             );
         }
-    }
     if !input.tools.is_empty() {
         let tools: Vec<Value> = input.tools.iter().map(responses_tool).collect();
         body.insert("tools".to_owned(), Value::Array(tools));
@@ -449,8 +448,8 @@ fn responses_input_items(messages: &[Map<String, Value>]) -> Vec<Value> {
 }
 
 fn append_assistant_items(items: &mut Vec<Value>, message: &Map<String, Value>) {
-    if let Some(recorded) = message.get(RESPONSES_ITEMS_FIELD).and_then(Value::as_array) {
-        if !recorded.is_empty() {
+    if let Some(recorded) = message.get(RESPONSES_ITEMS_FIELD).and_then(Value::as_array)
+        && !recorded.is_empty() {
             for item in recorded {
                 if item.is_object() {
                     items.push(item.clone());
@@ -458,16 +457,14 @@ fn append_assistant_items(items: &mut Vec<Value>, message: &Map<String, Value>) 
             }
             return;
         }
-    }
-    if let Some(content) = message.get("content").and_then(Value::as_str) {
-        if !content.is_empty() {
+    if let Some(content) = message.get("content").and_then(Value::as_str)
+        && !content.is_empty() {
             items.push(json!({
                 "type": "message",
                 "role": "assistant",
                 "content": [{"type": "output_text", "text": content}],
             }));
         }
-    }
     let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) else {
         return;
     };

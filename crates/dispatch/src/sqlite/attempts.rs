@@ -619,11 +619,10 @@ fn completion_controls(
     let completed_at = parse_completion_timestamp(&completion.finished_at, "finished_at")?;
     validate_optional_completion_string(&completion.metadata, "final_answer")?;
     validate_optional_completion_array(&completion.metadata, "tool_calls")?;
-    if let Some(value) = completion.metadata.get("usage") {
-        if !value.is_object() {
+    if let Some(value) = completion.metadata.get("usage")
+        && !value.is_object() {
             return Err(invalid_completion("usage"));
         }
-    }
     let mut controls = completion.controls.clone();
     let mut positions = HashSet::new();
     for control in &controls {

@@ -336,13 +336,11 @@ fn hoist_local_definitions(
 fn rewrite_local_references(value: &mut Value, renamed: &BTreeMap<String, String>) {
     match value {
         Value::Object(values) => {
-            if let Some(Value::String(reference)) = values.get_mut("$ref") {
-                if let Some(name) = reference.strip_prefix("#/$defs/") {
-                    if let Some(name) = renamed.get(name) {
+            if let Some(Value::String(reference)) = values.get_mut("$ref")
+                && let Some(name) = reference.strip_prefix("#/$defs/")
+                    && let Some(name) = renamed.get(name) {
                         *reference = format!("#/$defs/{name}");
                     }
-                }
-            }
             for value in values.values_mut() {
                 rewrite_local_references(value, renamed);
             }

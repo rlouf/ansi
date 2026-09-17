@@ -228,22 +228,20 @@ impl ChatAccumulator {
         if let Some(role) = delta.get("role").and_then(Value::as_str) {
             self.role = Some(role.to_owned());
         }
-        if let Some(content) = delta.get("content").and_then(Value::as_str) {
-            if !content.is_empty() {
+        if let Some(content) = delta.get("content").and_then(Value::as_str)
+            && !content.is_empty() {
                 self.content.push(content.to_owned());
                 self.observations.push(Observation::TextDelta {
                     text: content.to_owned(),
                 });
             }
-        }
-        if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) {
-            if !reasoning.is_empty() {
+        if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str)
+            && !reasoning.is_empty() {
                 self.reasoning.push(reasoning.to_owned());
                 self.observations.push(Observation::ReasoningDelta {
                     text: reasoning.to_owned(),
                 });
             }
-        }
         if let Some(tool_calls) = delta.get("tool_calls") {
             self.add_tool_calls(tool_calls)?;
         }

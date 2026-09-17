@@ -627,8 +627,8 @@ impl<'a> AgentRunner<'a> {
                     .cloned()
                     .unwrap_or_default();
                 let schema = &invocation.publishable_events[&event_type];
-                if let Some(schema) = schema.as_object() {
-                    if let Some(violation) =
+                if let Some(schema) = schema.as_object()
+                    && let Some(violation) =
                         schema_violation(&Value::Object(payload.clone()), schema)
                     {
                         return Ok(ToolExecution::control(
@@ -637,7 +637,6 @@ impl<'a> AgentRunner<'a> {
                             false,
                         ));
                     }
-                }
                 let at = optional_text_param(canonical_params, "at");
                 let at = match normalize_control_time(at, "at", "invalid-publish-time") {
                     Ok(at) => at,
@@ -1271,16 +1270,14 @@ fn next_event_id(source: &mut dyn IdSource) -> Result<String, AgentError> {
 
 fn model_payload(message: &Map<String, Value>, prompt_object_id: &str) -> Map<String, Value> {
     let mut payload = Map::new();
-    if let Some(reasoning) = message.get("reasoning_content").and_then(Value::as_str) {
-        if !reasoning.is_empty() {
+    if let Some(reasoning) = message.get("reasoning_content").and_then(Value::as_str)
+        && !reasoning.is_empty() {
             payload.insert("reasoning".to_owned(), Value::String(reasoning.to_owned()));
         }
-    }
-    if let Some(content) = message.get("content").and_then(Value::as_str) {
-        if !content.is_empty() {
+    if let Some(content) = message.get("content").and_then(Value::as_str)
+        && !content.is_empty() {
             payload.insert("content".to_owned(), Value::String(content.to_owned()));
         }
-    }
     let tool_calls = assistant_tool_calls(message);
     if !tool_calls.is_empty() {
         payload.insert("tool_calls".to_owned(), Value::Array(tool_calls));

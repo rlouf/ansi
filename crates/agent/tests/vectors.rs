@@ -104,11 +104,10 @@ impl ModelGateway for ScriptedGateway {
                     }
                 }
             }
-            if turn.cancel_after_return {
-                if let Some(cancellation) = &self.cancellation {
+            if turn.cancel_after_return
+                && let Some(cancellation) = &self.cancellation {
                     cancellation.set(Some(AbortReason::Cancelled));
                 }
-            }
             Ok(ModelOutput {
                 message: turn.message,
                 telemetry: turn.telemetry,

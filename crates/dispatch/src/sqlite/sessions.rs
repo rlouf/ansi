@@ -96,8 +96,8 @@ impl Dispatch {
         let retained = retained_session_message(&transaction, &candidate)?;
         let mut events = Vec::new();
         let mut changed = false;
-        if retained.is_none() {
-            if let Some(wait) = active_wait_for_session(&transaction, &request.session_id)? {
+        if retained.is_none()
+            && let Some(wait) = active_wait_for_session(&transaction, &request.session_id)? {
                 let outcome = cancel_resource_in_transaction(
                     &transaction,
                     &wait.handle,
@@ -112,7 +112,6 @@ impl Dispatch {
                     events.push(event);
                 }
             }
-        }
         let (requested, requested_inserted) = match retained {
             Some(retained) => (retained, false),
             None => {

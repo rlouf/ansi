@@ -248,8 +248,8 @@ pub fn validate_agent(
             }
         }
     }
-    if let Some(providers) = context.executor_providers {
-        if !providers.contains_key(&spec.executor.provider) {
+    if let Some(providers) = context.executor_providers
+        && !providers.contains_key(&spec.executor.provider) {
             return Err(ManifestError::new(
                 ManifestErrorKind::UnknownExecutorProvider,
                 Some(&spec.slug),
@@ -260,7 +260,6 @@ pub fn validate_agent(
                 ),
             ));
         }
-    }
     if let Some(events) = context.events {
         validate_event_references(spec, events)?;
     }
@@ -364,15 +363,14 @@ fn validate_agent_declaration(spec: &AgentSpec) -> Result<(), ManifestError> {
             "session must be shared, per-event, or a template",
         ));
     }
-    if let Some(model) = &spec.model {
-        if model.profile().trim().is_empty() {
+    if let Some(model) = &spec.model
+        && model.profile().trim().is_empty() {
             return Err(invalid_agent(
                 spec,
                 Some("model"),
                 "agent model profile must be non-empty",
             ));
         }
-    }
     if spec.executor.provider.is_empty() {
         return Err(invalid_agent(
             spec,
@@ -406,15 +404,14 @@ fn validate_agent_declaration(spec: &AgentSpec) -> Result<(), ManifestError> {
                 "schedule values do not match the authored profile",
             ));
         }
-        if let Some(catchup) = &schedule.catchup {
-            if catchup != "latest" {
+        if let Some(catchup) = &schedule.catchup
+            && catchup != "latest" {
                 return Err(invalid_agent(
                     spec,
                     Some("schedules"),
                     "schedule values do not match the authored profile",
                 ));
             }
-        }
     }
     if let Some(retry) = &spec.retry {
         if retry.max_attempts == Some(0) {
@@ -424,15 +421,14 @@ fn validate_agent_declaration(spec: &AgentSpec) -> Result<(), ManifestError> {
                 "retry values do not match the authored profile",
             ));
         }
-        if let Some(backoff) = retry.backoff_seconds {
-            if !backoff.is_finite() || backoff < 0.0 {
+        if let Some(backoff) = retry.backoff_seconds
+            && (!backoff.is_finite() || backoff < 0.0) {
                 return Err(invalid_agent(
                     spec,
                     Some("retry"),
                     "retry values do not match the authored profile",
                 ));
             }
-        }
     }
     if let Some(base_dir) = &spec.base_dir {
         let Some(base_dir) = base_dir.to_str() else {

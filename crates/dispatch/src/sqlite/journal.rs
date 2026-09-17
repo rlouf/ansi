@@ -267,14 +267,13 @@ pub(super) fn append_in_transaction(
             inserted: false,
         });
     }
-    if let Some(idempotency_key) = &event.idempotency_key {
-        if let Some(entry) = entry_by_field(transaction, "idempotency_key", idempotency_key)? {
+    if let Some(idempotency_key) = &event.idempotency_key
+        && let Some(entry) = entry_by_field(transaction, "idempotency_key", idempotency_key)? {
             return Ok(AppendOutcome {
                 event: entry.event,
                 inserted: false,
             });
         }
-    }
 
     let anchor = last_entry_anchor(transaction)?;
     let (cursor, previous_address) = match anchor {
@@ -414,12 +413,11 @@ fn load_entries_matching(
         values.push(Box::new(i64::try_from(after_cursor).unwrap_or(i64::MAX)));
         clauses.push(format!("cursor > ?{}", values.len()));
     }
-    if let Some(before_cursor) = filter.before_cursor {
-        if let Ok(cursor) = i64::try_from(before_cursor) {
+    if let Some(before_cursor) = filter.before_cursor
+        && let Ok(cursor) = i64::try_from(before_cursor) {
             values.push(Box::new(cursor));
             clauses.push(format!("cursor < ?{}", values.len()));
         }
-    }
     let selection = if clauses.is_empty() {
         String::new()
     } else {
@@ -451,36 +449,30 @@ fn load_entries_matching(
 }
 
 fn event_matches(event: &Event, filter: &EventFilter) -> bool {
-    if let Some(expected) = &filter.event_type {
-        if &event.event_type != expected {
+    if let Some(expected) = &filter.event_type
+        && &event.event_type != expected {
             return false;
         }
-    }
-    if let Some(prefix) = &filter.event_type_prefix {
-        if !event.event_type.starts_with(prefix) {
+    if let Some(prefix) = &filter.event_type_prefix
+        && !event.event_type.starts_with(prefix) {
             return false;
         }
-    }
-    if let Some(expected) = &filter.session_id {
-        if event.session_id.as_ref() != Some(expected) {
+    if let Some(expected) = &filter.session_id
+        && event.session_id.as_ref() != Some(expected) {
             return false;
         }
-    }
-    if let Some(expected) = &filter.run_id {
-        if event.run_id.as_ref() != Some(expected) {
+    if let Some(expected) = &filter.run_id
+        && event.run_id.as_ref() != Some(expected) {
             return false;
         }
-    }
-    if let Some(expected) = &filter.turn_id {
-        if event.turn_id.as_ref() != Some(expected) {
+    if let Some(expected) = &filter.turn_id
+        && event.turn_id.as_ref() != Some(expected) {
             return false;
         }
-    }
-    if let Some(expected) = &filter.caused_by {
-        if event.caused_by.as_ref() != Some(expected) {
+    if let Some(expected) = &filter.caused_by
+        && event.caused_by.as_ref() != Some(expected) {
             return false;
         }
-    }
     if let Some(after_cursor) = filter.after_cursor {
         let Some(cursor) = event.cursor else {
             return false;

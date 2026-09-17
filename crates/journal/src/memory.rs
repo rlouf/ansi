@@ -108,15 +108,14 @@ impl MemoryJournal {
                 inserted: false,
             });
         }
-        if let Some(idempotency_key) = idempotency_key {
-            if let Some(duplicate_index) = self.by_idempotency_key.get(idempotency_key).copied() {
+        if let Some(idempotency_key) = idempotency_key
+            && let Some(duplicate_index) = self.by_idempotency_key.get(idempotency_key).copied() {
                 let duplicate = &self.entries[duplicate_index];
                 return Ok(AppendOutcome {
                     event: duplicate.event.clone(),
                     inserted: false,
                 });
             }
-        }
 
         let cursor = self.next_cursor;
         let Some(next_cursor) = cursor.checked_add(1) else {

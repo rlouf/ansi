@@ -296,8 +296,8 @@ pub fn build_prompt(
         }
         let object_id = insert_component(&mut trace, component)?;
         component.object_id = Some(object_id.clone());
-        if let Some(producer) = producer {
-            if !component.links.is_empty() {
+        if let Some(producer) = producer
+            && !component.links.is_empty() {
                 trace.insert_derivation(Derivation {
                     producer: producer.to_owned(),
                     output_id: object_id,
@@ -305,7 +305,6 @@ pub fn build_prompt(
                     params: Map::new(),
                 })?;
             }
-        }
     }
     let mut component_object_ids = Vec::new();
     for component in &components {
@@ -360,11 +359,10 @@ fn insert_component(
     component: &PromptComponent,
 ) -> Result<String, AgentError> {
     let mut data = component.data.clone();
-    if !data.contains_key("message") {
-        if let Some(message) = &component.message {
+    if !data.contains_key("message")
+        && let Some(message) = &component.message {
             data.insert("message".to_owned(), Value::Object(message.clone()));
         }
-    }
     data.insert(
         "representation".to_owned(),
         Value::String(component.representation.clone()),
@@ -497,11 +495,10 @@ fn trimmed_component(component: PromptComponent) -> Result<PromptComponent, Agen
 fn trimmed_tool_result(result: &Map<String, Value>) -> Map<String, Value> {
     let mut trimmed = Map::new();
     for key in ["ok", "metadata", "error"] {
-        if let Some(value) = result.get(key) {
-            if !value.is_null() {
+        if let Some(value) = result.get(key)
+            && !value.is_null() {
                 trimmed.insert(key.to_owned(), value.clone());
             }
-        }
     }
     let mut content = Vec::new();
     if let Some(items) = result.get("content").and_then(Value::as_array) {
@@ -904,8 +901,8 @@ fn project_message(
     }
     if !role.is_empty() {
         let content = event_text(event, "content");
-        if role == "assistant" {
-            if let Some(tool_calls) = event.get("tool_calls").and_then(Value::as_array) {
+        if role == "assistant"
+            && let Some(tool_calls) = event.get("tool_calls").and_then(Value::as_array) {
                 let content = if content.is_empty() {
                     Value::Null
                 } else {
@@ -917,7 +914,6 @@ fn project_message(
                     "tool_calls": repair_tool_calls(tool_calls),
                 }))));
             }
-        }
         if content.is_empty() {
             return Ok(None);
         }
@@ -1215,11 +1211,9 @@ fn timeline_component_links(event: &Map<String, Value>) -> Vec<String> {
         .and_then(Value::as_object)
         .and_then(|trace| trace.get("assistant_message_object_id"))
         .and_then(Value::as_str)
-    {
-        if !assistant_id.is_empty() {
+        && !assistant_id.is_empty() {
             links.push(assistant_id.to_owned());
         }
-    }
     for field in ["tool_result_object_id", "tool_call_object_id"] {
         let Some(id) = event.get(field).and_then(Value::as_str) else {
             continue;

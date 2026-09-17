@@ -258,11 +258,10 @@ pub fn derived_run_id(attempt_id: &AttemptId) -> RunId {
 
 /// Selects a non-empty caller-claimed run id or derives one from the attempt.
 pub fn run_id_for_attempt(claimed: Option<&str>, attempt_id: &AttemptId) -> RunId {
-    if let Some(claimed) = claimed {
-        if !claimed.is_empty() {
+    if let Some(claimed) = claimed
+        && !claimed.is_empty() {
             return RunId(claimed.to_owned());
         }
-    }
     derived_run_id(attempt_id)
 }
 

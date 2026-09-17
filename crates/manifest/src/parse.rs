@@ -1089,11 +1089,10 @@ fn take_schedules(values: &mut Map<String, Value>) -> Result<Vec<ScheduleEntry>,
         let cron = take_nested_required_string(&mut value, "cron", "schedules")?;
         let timezone = take_optional_string(&mut value, "timezone", "schedules")?;
         let catchup = take_optional_string(&mut value, "catchup", "schedules")?;
-        if let Some(catchup) = &catchup {
-            if catchup != "latest" {
+        if let Some(catchup) = &catchup
+            && catchup != "latest" {
                 return Err(invalid_field("schedules", "catchup must be latest"));
             }
-        }
         schedules.push(ScheduleEntry {
             cron,
             timezone,
