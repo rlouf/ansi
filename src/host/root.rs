@@ -432,8 +432,9 @@ impl Listing for Sessions {
     }
 
     /// A known id, then a session's name, then an unambiguous prefix; and
-    /// failing those, the id as given, for a session that exists only as
-    /// a shell's binding or does not exist until its first turn is queued.
+    /// failing those, an id of the shape the runtime mints, for a session
+    /// that exists only as a shell's binding or does not exist until its
+    /// first turn is queued. Anything else is not found at the walk.
     fn lookup(&self, name: &str) -> io::Result<Option<Entry>> {
         if name == "incomplete" {
             return Ok(Some(self.incomplete()));
@@ -458,12 +459,12 @@ impl Listing for Sessions {
         if let Some(id) = selected {
             return Ok(Some(self.directories.session(id)?));
         }
-        let plain = !name.is_empty()
+        let minted = (name.starts_with("session-") || name.starts_with("shell-"))
             && name.len() <= 128
             && name
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
-        if !plain {
+        if !minted {
             return Ok(None);
         }
         Ok(Some(self.directories.session(name)?))
