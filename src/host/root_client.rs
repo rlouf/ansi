@@ -35,6 +35,22 @@ impl RootClient {
         Ok(Self(Mutex::new(Client::attach(namespace, "")?)))
     }
 
+    /// Attaches at the root, giving up on any one reply that takes longer
+    /// than `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the socket refuses the connection or a
+    /// reply is late.
+    pub fn attach_with_timeout(
+        namespace: &Path,
+        timeout: std::time::Duration,
+    ) -> Result<Self, BackendError> {
+        let client = Client::attach(namespace, "")?;
+        client.set_reply_timeout(Some(timeout))?;
+        Ok(Self(Mutex::new(client)))
+    }
+
     fn client(&self) -> MutexGuard<'_, Client> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }

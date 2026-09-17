@@ -362,6 +362,35 @@ pub(super) fn session_control(
                     "an agent can cancel only itself or its direct children",
                 ));
             }
+            // A cancel that names a run ends that run alone, as a frontend
+            // cancels the turn it submitted; without one it ends the
+            // session's active turns.
+            if let Some(run) = params.get("run").and_then(Value::as_str) {
+                let run_id = run.parse::<ansi_dispatch::RunId>()?;
+                let reason = params
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("explicit run cancellation");
+                let now = current_time_ms()?;
+                let outcome = dispatch.cancel_run(
+                    &run_id,
+                    Some(id),
+                    Some(reason),
+                    ansi_dispatch::CancellationIdentities::new(
+                        runtime_identity(now),
+                        runtime_identity(now),
+                    ),
+                )?;
+                if let Some(item) = outcome.queue_item_id() {
+                    cancel_turn_tree(dispatch, state, item)?;
+                }
+                return crate::host::runtime_services::session_status(
+                    dispatch,
+                    id,
+                    children.iter().find(|child| child.session_id == id),
+                )
+                .map_err(RuntimeError::from);
+            }
             let cascade = params
                 .get("cascade")
                 .and_then(Value::as_bool)

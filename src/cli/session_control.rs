@@ -284,12 +284,11 @@ impl SessionControlClient {
         result
     }
 
-    /// Cancels the session whose run asked a question this process cannot
-    /// answer; the session's active turn is that run.
-    pub(super) fn cancel_run(&self, session: &str, _run: &str, _reason: &str) {
+    /// Cancels the run that asked a question this process cannot answer.
+    pub(super) fn cancel_run(&self, session: &str, run: &str, reason: &str) {
         let _cancelled = self.client.call(
             &format!("sessions/{session}/ctl"),
-            &json!({"op": "cancel", "cascade": false}),
+            &json!({"op": "cancel", "run": run, "reason": reason}),
         );
     }
 }

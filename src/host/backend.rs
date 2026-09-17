@@ -135,6 +135,9 @@ pub struct Backend {
     instance_id: String,
     local: bool,
     followed: RefCell<Option<Followed>>,
+    /// The connection the last `ctl` line went over, kept for the next one
+    /// to the same session.
+    control: RefCell<Option<(String, Client)>>,
 }
 
 /// The session this backend follows: its `events` file, read from the
@@ -280,18 +283,32 @@ impl Backend {
             instance_id,
             local: false,
             followed: RefCell::new(None),
+            control: RefCell::new(None),
         })
     }
 
-    /// Attaches as [`Backend::attach`] does. The namespace answers an attach
-    /// from its own connection task, not the runtime actor, so a wedged
-    /// runtime does not hold a client here; the timeout is kept for callers
-    /// that state how long they are willing to wait.
+    /// Attaches as [`Backend::attach`] does, giving up on any one reply
+    /// that takes longer than `timeout`.
     pub(crate) fn attach_with_timeout(
         socket: &Path,
-        _timeout: Duration,
+        timeout: Duration,
     ) -> Result<Self, BackendError> {
-        Self::attach(socket)
+        let namespace = socket.to_path_buf();
+        let root = RootClient::attach_with_timeout(&namespace, timeout)?;
+        let instance_id = root
+            .read("status")?
+            .get("instance_id")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        Ok(Self {
+            namespace,
+            root,
+            instance_id,
+            local: false,
+            followed: RefCell::new(None),
+            control: RefCell::new(None),
+        })
     }
 
     /// An independent journal reader on its own connection, for a background
@@ -339,8 +356,27 @@ impl Backend {
 
     /// One line to the session's `ctl`, answered with the session's status.
     fn control(&self, session: &str, record: Value) -> Result<Value, BackendError> {
-        let mut client = Client::attach(&self.namespace, session)?;
-        let reply = client.call("agents/self/ctl", format!("{record}\n").as_bytes())?;
+        let mut held = self.control.borrow_mut();
+        if held
+            .as_ref()
+            .is_none_or(|(attached, _client)| attached != session)
+        {
+            *held = Some((
+                session.to_owned(),
+                Client::attach(&self.namespace, session)?,
+            ));
+        }
+        let (_session, client) = held
+            .as_mut()
+            .expect("a control connection was just attached");
+        let reply = match client.call("agents/self/ctl", format!("{record}\n").as_bytes()) {
+            Ok(reply) => reply,
+            Err(error) => {
+                // A connection that failed is not trusted with the next line.
+                *held = None;
+                return Err(error.into());
+            }
+        };
         serde_json::from_slice(&reply)
             .map_err(|error| BackendError(format!("the session's reply is invalid: {error}")))
     }
@@ -474,8 +510,11 @@ impl Backend {
     /// # Errors
     ///
     /// Returns [`BackendError`] when the cancellation is rejected.
-    pub fn cancel_turn(&self, _turn: &SubmittedTurn, session: &str) -> Result<(), BackendError> {
-        self.control(session, json!({"op": "cancel"}))?;
+    pub fn cancel_turn(&self, turn: &SubmittedTurn, session: &str) -> Result<(), BackendError> {
+        self.control(
+            session,
+            json!({"op": "cancel", "run": turn.run_id, "reason": "cancelled by the user"}),
+        )?;
         Ok(())
     }
 
