@@ -12,8 +12,8 @@ doing changed about the plan.
 | 2. Five plots in one chapter | `runtime/session_control/{admit,cancel,executors,questions,recover,results}.rs` | none |
 | 3. Actor-held state | the actor publishes an executor view after each batch; list, show, questions answer from the reader pool | no durable lease rows: the live handles die with the runtime and the journal already records executor open and close |
 | 4. Two streams | one ordered client stream of events, observations, and gaps | wire method names unchanged; the merge is in the client and the spec text |
-| 5. Two front doors | `/agents` over 9P: list, `new`, `status`, `messages`, `pending`, `config.json`, `ctl` | the frontend still speaks ipc; reading `/agents/self` as a 9P client is the remaining half |
-| 6. One protocol | not started | follows 5; plugins serve 9P over stdio, then `crates/ipc` is deleted |
+| 5. Two front doors | `/agents` with `self` beside the children; the frontend submits, cancels, and follows turns through `/agents/self` and reads the rest from root files | no `turns/<n>/`: `messages` and `events` carried what `attach` needs; observations ride `events` rather than a `progress` file the frontend reads |
+| 6. One protocol | `crates/ipc`, `spec/ipc-v0.md`, `host/remote.rs`, `host/local_socket.rs`, `host/control.rs` deleted; one socket, one dialect | plugins were never ipc peers: the shim's line to the broker is JSON lines now, not 9P |
 
 ## 1. One word per thing, one layer down
 
@@ -119,6 +119,55 @@ single door possible.
 (`Listing`, `View`, `Control` in `crates/ninep`) and a fix to the vendored
 rs9p readdir decoder. Creation and steering carry a namespace origin the
 runtime trusts as the session acting for itself and the socket refuses.
+**Landed, 2026-09-17:** the frontend's half. Not a mount: macOS has no
+kernel 9P client, and none is needed. The frontend opens the runtime's
+socket and speaks 9P through the userspace client in `crates/ninep`,
+attaching by session id to the session's own directory, which has the
+shape a child already has:
+
+```
+agents/
+  help
+  new                write a JSON line to admit a child
+  self/              the session that is looking
+    config.json      how it was admitted, when it is a child
+    status           the session's state
+    ctl              {"op":"send","text"} | {"op":"cancel"}; a first turn also names agent, revision_id, context
+    pending          queued turns not yet running, one per line
+    messages         turn, input, answer per line
+    events           the journal, one event per line with its cursor; the source of the rest
+    progress         the transient lines alone, from the moment it is opened
+  <child>/           a child's self, the same files, its agents/ below
+```
+
+The tree is rooted at whoever is looking, and below the root `self` is
+not repeated. `events` makes the offset of a fid's first read the cursor to
+start after, and every later offset that plus the bytes served, so `cat`
+reads from the beginning and a client that saw cursor 41 reads at 41 and
+gets what followed; a read at the end parks until the actor's next commit
+or the run's next observation, which ride the same file in order as lines
+without a cursor. That is item 4's stream as one file, and it is why a
+turn is never seen to end with observations still to come. `turns/<n>/`
+was not built: nothing `attach` needs is missing from `messages` and
+`events`, and whether `messages` should exist at all is still the open
+question above. What is not about one session, journal reads, appended
+facts, revisions, the full session-control vocabulary, plugin leases, the
+runtime's status and `ctl`, is a file at the root of the namespace, which
+only a connection through the runtime's socket can reach; the guest's
+private socket cannot walk there and cannot list the root.
+
+`crates/ninep` gained what this needed: the `Stream` entry whose reads
+park, a second socket that attaches by a name the host resolves, root
+mounts for trusted clients, fids that stay open across reads, and the
+reason a control file refused a line, since the wire carries only an errno.
+
+**Depends on** items 3 and 4: one read path and one stream are what make a
+single door possible.
+
+**Landed:** the `/agents` half, including the dynamic 9P entries it needed
+(`Listing`, `View`, `Control` in `crates/ninep`) and a fix to the vendored
+rs9p readdir decoder. Creation and steering carry a namespace origin the
+runtime trusts as the session acting for itself and the socket refuses.
 **Open:** the frontend's half. Not a mount: macOS has no kernel 9P client,
 and none is needed. The frontend opens the socket it already opens and
 speaks 9P through the userspace client in `crates/ninep`, walking paths
@@ -181,58 +230,43 @@ reads per fid, so parking is holding a reply, not a new protocol. The
 
 ## 6. One protocol
 
-**What stops the story.** Item 5 empties ipc's client role, but ipc-v0 has
-two audiences. The other is the launched peer: a plugin the runtime starts,
-which speaks JSON-RPC on its stdin and stdout, publishes events with
-`events.publish`, and answers the provider methods the runtime calls on it.
-The control socket `ansi serve` uses, with `ansi.runtime.serve`,
-`ansi.plugin.lease`, `ansi.plugin.release`, `ansi.project.record`, and
-`ansi.project.revision`, belongs to that side too. As long as it exists,
-the tree carries two protocols, two specs, and two framings for the same
-idea: a process exposing things to read and things to write.
+**What stopped the story.** Item 5 emptied ipc's client role, and that
+was the whole of it. The plan above expected a second audience, the
+launched peer of the spec's section 11, but no plugin ever spoke ipc-v0:
+the shim in a person's shell talks to the host's broker over a socket of
+its own, and only borrowed ipc's frame codec. The control socket's methods
+were the remaining ipc use.
 
-**Steps.** In order, each a landing on its own.
+**Landed, 2026-09-17.** The control socket's work moved to the root files
+in item 5; the shim's frames became one JSON line each way with no crate
+behind them; and then `crates/ipc` (2,421 lines), `spec/ipc-v0.md` and its
+vectors, `host/remote.rs`, `host/local_socket.rs`, and `host/control.rs`
+were deleted rather than shrunk. The runtime binds one socket, its
+namespace, and `RuntimePaths::socket` names it; the control socket is
+gone from the lifecycle and its metadata. `crates/ninep` is the only
+protocol in the tree.
 
-1. Item 5 lands: the frontend reads `/agents/self` and the `client_methods`
-   list in the handshake is empty.
-2. Plugins serve 9P over their stdio. A plugin exports a small tree the
-   host mounts under `/tools/<plugin>`, which is already how MCP servers
-   appear to the model except that the host stops translating. A provider
-   call is a write to the plugin's `call` file; an event the plugin
-   publishes is a line it writes into `events` on the host's side of the
-   same connection; the `--describe` manifest becomes
-   `/tools/<plugin>/manifest`, read once at mount. The control socket
-   becomes the tree the frontend attaches to, with a `ctl` at the root for
-   `serve` and `shutdown`. `initialize` is `Tversion` and `Tattach`; `ping`
-   is a stat of the root.
-3. Delete rather than shrink: `crates/ipc` (2,421 lines), `spec/ipc-v0.md`,
-   `host/remote.rs`, `host/local_socket.rs`, and `host/control.rs`.
+**Still open.**
 
-**Done when** `crates/ninep` is the only protocol in the tree, and what
-remains is one dialect, one socket path, and one launcher.
-
-**Check before step 2.** That rs9p's server accepts an arbitrary async
-read and write pair rather than only a socket, so a plugin's pipes can
-carry it. If it does not, a socketpair handed to the child at launch does
-the same job.
-
-**Also worth doing, for clients in other languages.** The guest mounts
-9P2000.L, the Linux dialect, and rs9p as vendored answers only that. Most
-third-party clients speak plain 9P2000. Accepting both is a fallback in the
-`Tversion` handshake plus the plain dialect's open and stat messages, not a
-second server, and it is what makes "a frontend in any language" true
-rather than mostly true.
-
-**Depends on** item 5.
+- The shim's line to the broker is the one exchange that is not 9P. The
+  Plan 9 shape is a per-lease actor named by the lease token, the shim a
+  private 9P client of it, and the broker's argv-to-tool translation
+  moved into the shim; that is a redesign of the plugin path, not a
+  transport swap, and it waits for its own item.
+- The plain 9P2000 dialect. The guest mounts 9P2000.L and rs9p as vendored
+  answers only that; most third-party clients speak the older dialect.
+  Accepting both is a fallback in the `Tversion` handshake plus the plain
+  dialect's open and stat messages, and it is what makes "a frontend in
+  any language" true rather than mostly true.
 
 ## Order and shape
 
 1, 2, 3, 4, 5, 6. The first two are renames and splits, safe to land any
 day with the suite green. The third changes what the actor is for and
 should land alone. The fourth changes the wire and the spec together. The
-fifth is the product's own direction and earns its own chapter in
-ARCHITECTURE.md when it lands. The sixth removes the second protocol and
-is the point at which the story no longer has a door to explain.
+fifth is the product's own direction and has its chapter in
+ARCHITECTURE.md. The sixth removed the second protocol, and the story no
+longer has a door to explain.
 
 Every step: its own worktree and branch, lint clean, full suite green,
 one logical change per commit, and a sentence in ARCHITECTURE.md updated

@@ -21,33 +21,50 @@ To run a session the interpreter needs a **host** (`src/host`), the native
 application: everything that touches the operating system, the database,
 sockets, and the model provider. The interactive frontend
 (`host/interactive.rs`) opens a **backend** (`host/backend.rs`), and here
-the house's first rule appears: a frontend reaches its runtime only over
-the ipc-v0 protocol, whether that runtime lives in another process, on
-another machine, or inside this very process behind a **local server**
-(`host/local_server.rs`). There is one client path, and it is the socket.
+the house's first rule appears: a frontend reaches its runtime only through
+the runtime's namespace, a filesystem served over 9P, whether that runtime
+lives in another process, on another machine, or inside this very process
+behind a **local server** (`host/local_server.rs`). There is one client
+path, and it is the socket.
 
 ## The socket
 
-The protocol is the **ipc** crate (`crates/ipc`, specified in
-[`spec/ipc-v0.md`](spec/ipc-v0.md)): JSON-RPC over newline-delimited
-frames, with a session state machine both ends drive. The host's end is
-`host/local_socket.rs`. It accepts connections, hands each request to the
-application state, and pushes to each connection only what that connection
-subscribed to, one session's committed events and live observations, in
-one order. When its buffer overtakes a slow reader it says so, naming the
-last cursor it delivered, rather than dropping silently. The client's end
-is `host/remote.rs`: one ordered buffer of pushes, one gap notice when it
-overflows, the same discipline seen from the other side.
+The runtime serves one socket, and what it serves is a filesystem. The
+**ninep** crate (`crates/ninep`) speaks 9P2000.L, the protocol Plan 9 used
+to make everything a file and Linux still mounts, over the vendored rs9p
+codec. A tree of actors, one per session, hangs from its root, and each
+entry in it is a directory named on demand, a view computed when opened, a
+control file that acts on each line written to it, or a stream, a file
+that grows while it is read and lets a reader wait at its end. The same
+tree is bound twice. On its private socket, the one forwarded into the VM,
+a connection attaches at the root and must walk to an actor whose
+unguessable name it was given: the name is the guest's credential, and the
+root cannot be listed. On the runtime's own socket, the one a frontend
+opens, a connection attaches by session id, and the host resolves the id to
+the actor, creating one when the session has not begun; or it attaches by
+no name at the root, where the host mounts what only a trusted client may
+see.
 
-The **server** (`host/server.rs`) answers on the application socket. It owns
-one runtime for one state directory and translates each method into
-runtime work, and it keeps two kinds of request apart. Reads go to a pool
-of read-only database connections (`host/journal_read.rs`), and the
-session actions that only look, listing sessions, showing one, reading its
-questions, go there too, with a view of the actor's executor leases the
-actor publishes after every batch. Writes go to the runtime actor. A
-frontend's read therefore completes while the actor is busy committing
-someone else's turn.
+The **server** (`host/server.rs`) owns one runtime for one state directory,
+binds that socket, and mounts the root (`host/root.rs`): `status`, `ctl`,
+`journal/read` and `journal/publish`, `project/revisions` and
+`project/record`, `sessions/ctl`, `plugins/lease` and `plugins/release`.
+It keeps two kinds of request apart. Reads go to a pool of read-only
+database connections (`host/journal_read.rs`), and the session actions that
+only look, listing sessions, showing one, reading its questions, go there
+too, with a view of the actor's executor leases the actor publishes after
+every batch. Writes go to the runtime actor. A frontend's read therefore
+completes while the actor is busy committing someone else's turn.
+
+The client's end is the same crate's `Client`, inside the backend. It
+attaches at the session's directory, writes the turn to `ctl`, and follows
+`events` from the cursor it last saw, on a thread that parks at the end of
+the file until the next line arrives. There is no subscription to open, no
+notification to decode, and no gap for committed events to fall into,
+because the journal is append-only and a read at a position returns what
+was there. Observations, the text a run streams before it commits
+anything, ride the same file in order as lines without a cursor, and are
+gone if the reader falls behind, which is what transient means.
 
 ## The runtime
 
@@ -129,11 +146,10 @@ gaps, which is what transient means.
 
 ## Back to the screen
 
-The server's notifier reads newly committed events through the reader pool
-and pushes each to the connections subscribed to its session. The backend
-drains its one stream in order, and when a gap arrives it rereads the
-journal from the last cursor it saw, so a frontend that fell behind catches
-up rather than guessing. The **projection** (`host/projection.rs`) turns
+The actor's wake after each batch releases the backend's parked read, and
+the lines it gets are the observations the run reported and the events just
+committed, in that order, so a turn never looks finished with progress
+still to come. The **projection** (`host/projection.rs`) turns
 events into the transcript a person reads, one implementation used both
 live and by `ansi sessions show`, so a replayed turn never differs from
 the turn the person saw. The **ui** (`src/ui`) draws it: the activity line
@@ -143,16 +159,18 @@ when the output is a pipe.
 The turn ends. The prompt returns. The journal remembers all of it, and the
 next `ansi '…'` continues the same session.
 
-## The door that remains
+## One door
 
-The model reaches the journal through files; the frontend reaches it
-through ipc. Same journal, two doors. The second door is now the one to
-close: `attach` should read `/agents/self`, the session's own view in the
-shape a child already has, as a 9P client over the socket it already
-opens, and ipc should shrink to the transport that carries those frames.
-No mount is involved, so no kernel client is needed. That is the open half
-of the last item in PLAN.md, and it earns its own paragraph here when it
-lands.
+The model reaches the journal through files. So does the frontend now:
+`attach` reads `/agents/self`, the session's own view in the shape a child
+already has, and `ansi sessions`, `ansi status`, and `ansi stop` read and
+write the root's files. The protocol the frontend used to speak, ipc-v0,
+is gone with its crate, its spec, and the three host modules that carried
+it. The only protocol in the tree is 9P, and a frontend in any language
+that can open a socket and pack little-endian integers is a client of it
+without reading anything of ours but the `help` files. What remains, in
+PLAN.md, is the plugin shim's line of JSON to the host's broker, and the
+plain 9P2000 dialect that would let the oldest clients in.
 
 ## What the story requires of the code
 

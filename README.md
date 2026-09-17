@@ -374,11 +374,14 @@ while history and inspection read the shared database directly.
 
 The runtime is a journal-v0 store in SQLite with queues,
 attempts, and claims (`crates/dispatch`), a provider-neutral agent runner
-(`crates/agent`), agent manifests (`crates/manifest`), and an ipc-v0 transport
-(`crates/ipc`), all over content-addressed substrate identities
-(`crates/substrate`). ansi adds the interactive host, which talks to that runtime over its
-ipc-v0 socket whether the runtime is a detached server or one the client
-started inside its own process for an `--ephemeral` run. Only the runtime process opens the store. The shell
+(`crates/agent`), agent manifests (`crates/manifest`), and a 9P file server
+(`crates/ninep`), all over content-addressed substrate identities
+(`crates/substrate`). Every session is a directory: the model inside the VM
+and the person at the terminal read and steer it through the same files,
+and there is no other protocol. ansi adds the interactive host, which
+attaches to that runtime's socket whether the runtime is a detached server
+or one the client started inside its own process for an `--ephemeral` run.
+Only the runtime process opens the store. The shell
 boundary (`crates/executor`) is where the one action, a bash command, runs
 with bounded capture, so a sandbox is a wrapper command rather than a change
 to the agent.
