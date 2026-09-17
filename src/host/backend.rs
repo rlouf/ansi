@@ -1,15 +1,21 @@
-//! How an interactive session reaches its runtime: always over ipc-v0.
+//! How an interactive session reaches its runtime: through the session's
+//! own directory in the namespace, `/agents/self`, over 9P.
 //!
 //! The runtime may run in another process or inside this one behind a
 //! [`LocalServer`](super::LocalServer); the host cannot tell and does not
-//! need to. Writes are requests, and every journal read inside a query
-//! becomes an `ansi.journal.read` request, so this process never opens the
-//! store.
+//! need to. A turn is a line written to `ctl`; what a turn reports is read
+//! from `progress` and `events`, two files that grow while a follower
+//! thread reads them. What has not yet moved to files, journal queries and
+//! revisions, still crosses the ipc-v0 socket beside the namespace socket.
+//! This process never opens the store.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::journal_read::{JournalClient, JournalRead};
 use super::projection::{
@@ -22,8 +28,9 @@ use ansi_dispatch::{DispatchError, QueueItemId};
 use ansi_journal::Event;
 use serde_json::{Map, Value, json};
 
-use crate::host::RuntimeError;
-use crate::host::remote::{IpcClient, Push, RemoteError};
+use crate::host::remote::{IpcClient, RemoteError};
+use crate::host::{AgentProgress, RuntimeError};
+use ansi_ninep::{Client, Interrupter};
 
 /// What a running turn reports back while it runs, whether it was observed
 /// live or read back from the journal.
@@ -115,12 +122,109 @@ pub struct SubmittedTurn {
     pub run_id: String,
 }
 
+/// How long a finished turn's last lines are waited for before the follower
+/// is given up as stuck.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The connection to the runtime that runs a session's turns.
 pub struct Backend {
     client: IpcClient,
     instance_id: String,
     local: bool,
-    subscribed: RefCell<Option<String>>,
+    /// The namespace socket, where a session is attached to by id.
+    namespace: PathBuf,
+    followed: RefCell<Option<Followed>>,
+}
+
+/// The session this backend follows: its `events` file, read from the
+/// cursor current at subscription, so nothing a later turn reports is
+/// missed and every turn's events arrive in order with its observations.
+struct Followed {
+    session: String,
+    events: Follower<Line>,
+}
+
+/// One line of a session's `events` file.
+#[allow(clippy::large_enum_variant)]
+enum Line {
+    /// A committed event, with its cursor.
+    Event(Event),
+    /// A transient observation of a running turn, interleaved in order.
+    Observation(AgentProgress),
+    /// The server dropped observations the reader was too slow for.
+    Gap,
+}
+
+fn parse_line(line: &[u8]) -> Option<Line> {
+    let value: Value = serde_json::from_slice(line).ok()?;
+    if value.get("gap").and_then(Value::as_bool) == Some(true) {
+        return Some(Line::Gap);
+    }
+    if value.get("observation").is_some() {
+        return serde_json::from_value(value).ok().map(Line::Observation);
+    }
+    serde_json::from_value(value).ok().map(Line::Event)
+}
+
+/// A thread reading one growing file, delivering each complete line parsed.
+/// Dropping it ends the connection, which returns the parked read.
+struct Follower<T> {
+    items: mpsc::Receiver<T>,
+    interrupt: Interrupter,
+}
+
+impl<T> Drop for Follower<T> {
+    fn drop(&mut self) {
+        self.interrupt.interrupt();
+    }
+}
+
+/// Follows `path` in `session`'s directory from `offset`. When `advance` is
+/// set the offset moves by the bytes read, as a journal is read; otherwise
+/// every read is at the same offset, as a transient file is.
+fn follow<T: Send + 'static>(
+    namespace: &Path,
+    session: &str,
+    path: &'static str,
+    mut offset: u64,
+    advance: bool,
+    parse: impl Fn(&[u8]) -> Option<T> + Send + 'static,
+) -> Result<Follower<T>, BackendError> {
+    let mut client = Client::attach(namespace, session)?;
+    let interrupt = client.interrupter()?;
+    let fid = client.open_for_reading(path)?;
+    let (sender, items) = mpsc::channel();
+    thread::Builder::new()
+        .name(format!(
+            "ansi-follow-{}",
+            path.rsplit('/').next().unwrap_or(path)
+        ))
+        .spawn(move || {
+            let mut partial = Vec::new();
+            loop {
+                // An error is the connection closing under the parked read,
+                // which is how a dropped follower ends this thread.
+                let Ok(bytes) = client.read_fid_at(&fid, offset) else {
+                    return;
+                };
+                if bytes.is_empty() {
+                    return;
+                }
+                if advance {
+                    offset += bytes.len() as u64;
+                }
+                partial.extend_from_slice(&bytes);
+                while let Some(end) = partial.iter().position(|byte| *byte == b'\n') {
+                    let line: Vec<u8> = partial.drain(..=end).collect();
+                    if let Some(item) = parse(&line)
+                        && sender.send(item).is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        })?;
+    Ok(Follower { items, interrupt })
 }
 
 /// Reports a backend failure.
@@ -153,6 +257,12 @@ impl From<RemoteError> for BackendError {
     }
 }
 
+impl From<std::io::Error> for BackendError {
+    fn from(error: std::io::Error) -> Self {
+        Self(error.to_string())
+    }
+}
+
 impl Backend {
     /// Attaches to the server at `socket`; every journal read goes through it.
     ///
@@ -161,7 +271,7 @@ impl Backend {
     /// Returns [`BackendError`] when the socket refuses the connection.
     pub fn attach(socket: &Path) -> Result<Self, BackendError> {
         let client = IpcClient::connect(socket)?;
-        Ok(Self::over(client))
+        Ok(Self::over(client, socket))
     }
 
     /// Keeps metadata capture from waiting as long as an interactive client.
@@ -170,32 +280,59 @@ impl Backend {
         timeout: std::time::Duration,
     ) -> Result<Self, BackendError> {
         let client = IpcClient::connect_with_timeout(socket, timeout)?;
-        Ok(Self::over(client))
+        Ok(Self::over(client, socket))
     }
 
-    fn over(client: IpcClient) -> Self {
+    fn over(client: IpcClient, socket: &Path) -> Self {
         let instance_id = client.instance_id().unwrap_or("unknown").to_owned();
         Self {
             client,
             instance_id,
             local: false,
-            subscribed: RefCell::new(None),
+            namespace: super::runtime_services::RuntimePaths::namespace_socket_beside(socket),
+            followed: RefCell::new(None),
         }
     }
 
-    /// Follows `session` on this connection, so its events and observations
-    /// are pushed here and nothing else is. Repeating the same session is free.
+    /// Follows `session`: its `events` file is read from the current cursor
+    /// on, so what a turn submitted after this reports is not missed.
+    /// Repeating the same session is free.
     ///
     /// # Errors
     ///
-    /// Returns [`BackendError`] when the server refuses the subscription.
+    /// Returns [`BackendError`] when the namespace refuses the attach.
     pub fn subscribe(&self, session: &str) -> Result<(), BackendError> {
-        if self.subscribed.borrow().as_deref() == Some(session) {
+        if self
+            .followed
+            .borrow()
+            .as_ref()
+            .is_some_and(|followed| followed.session == session)
+        {
             return Ok(());
         }
-        self.client.subscribe(session)?;
-        *self.subscribed.borrow_mut() = Some(session.to_owned());
+        let latest =
+            self.query(|journal| super::Projection::new(journal).latest_cursor(session))?;
+        let events = follow(
+            &self.namespace,
+            session,
+            "agents/self/events",
+            latest,
+            true,
+            parse_line,
+        )?;
+        *self.followed.borrow_mut() = Some(Followed {
+            session: session.to_owned(),
+            events,
+        });
         Ok(())
+    }
+
+    /// One line to the session's `ctl`, answered with the session's status.
+    fn control(&self, session: &str, record: Value) -> Result<Value, BackendError> {
+        let mut client = Client::attach(&self.namespace, session)?;
+        let reply = client.call("agents/self/ctl", format!("{record}\n").as_bytes())?;
+        serde_json::from_slice(&reply)
+            .map_err(|error| BackendError(format!("the session's reply is invalid: {error}")))
     }
 
     /// Records that this process started the server it is attached to.
@@ -292,32 +429,27 @@ impl Backend {
         };
         context.insert("frontend_id".into(), Value::String(frontend.into()));
         self.subscribe(session)?;
-        let started = !JournalClient::new(&self.client)
-            .session_queue_items(session)?
-            .is_empty();
-        let mut params = Map::new();
-        params.insert("message".to_owned(), Value::String(message.to_owned()));
-        params.insert("context".to_owned(), Value::Object(context));
-        params.insert(
-            "revision_id".to_owned(),
-            Value::String(revision_id.to_owned()),
-        );
-        params.insert("session_id".to_owned(), Value::String(session.to_owned()));
-        let method = if started {
-            "session.send"
-        } else {
-            params.insert("agent".to_owned(), Value::String(agent.slug.clone()));
-            "session.start"
-        };
-        let result = self.client.request(method, params)?;
-        let queue_item_id = result
+        // A first turn names the agent, revision, and context the session
+        // runs as; the runtime inherits them for every later one.
+        let status = self.control(
+            session,
+            json!({
+                "op": "send",
+                "text": message,
+                "agent": agent.slug,
+                "revision_id": revision_id,
+                "context": Value::Object(context),
+            }),
+        )?;
+        let queued = &status["queued"];
+        let queue_item_id = queued
             .get("queue_item_id")
             .and_then(Value::as_str)
-            .ok_or_else(|| BackendError("the server returned no queue item".to_owned()))?;
-        let run_id = result
+            .ok_or_else(|| BackendError("the session returned no queue item".to_owned()))?;
+        let run_id = queued
             .get("run_id")
             .and_then(Value::as_str)
-            .ok_or_else(|| BackendError("the server returned no run id".to_owned()))?;
+            .ok_or_else(|| BackendError("the session returned no run id".to_owned()))?;
         Ok(SubmittedTurn {
             queue_item_id: parse_id(queue_item_id)?,
             run_id: run_id.to_owned(),
@@ -329,16 +461,8 @@ impl Backend {
     /// # Errors
     ///
     /// Returns [`BackendError`] when the cancellation is rejected.
-    pub fn cancel_turn(&self, turn: &SubmittedTurn, session: &str) -> Result<(), BackendError> {
-        let params = json!({
-            "run_id": turn.run_id,
-            "session_id": session,
-            "reason": "cancelled by the user",
-        })
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-        self.client.request("session.cancel", params)?;
+    pub fn cancel_turn(&self, _turn: &SubmittedTurn, session: &str) -> Result<(), BackendError> {
+        self.control(session, json!({"op": "cancel"}))?;
         Ok(())
     }
 
@@ -365,8 +489,7 @@ impl Backend {
     }
 
     /// Returns a progress source for a turn this connection is about to
-    /// submit. The server pushes every observation the run reports, so
-    /// nothing the turn produces is missed.
+    /// submit: its observations as the run reports them.
     #[must_use]
     pub fn progress(&self) -> ProgressSource {
         ProgressSource::live()
@@ -374,99 +497,122 @@ impl Backend {
 
     /// Drains what `turn` reported since the last call.
     ///
-    /// A live source follows the run's observations as the server pushes
-    /// them. A replaying source first reads the durable events the turn
-    /// already committed, then continues from the server's event
-    /// notifications, attributing events to the turn by run id, learning
-    /// retried runs from the attempt events that name its queue item, and
-    /// translating each event into the same progress a live run reports.
-    ///
-    /// Pushes are not guaranteed to arrive: events and observations share
-    /// one ordered stream, and when it reports a gap a live source becomes a
-    /// replaying one from the last cursor it saw, while a replaying source
-    /// rereads from there, so nothing the turn committed is missed.
-    /// Progress shown just before the gap may repeat.
+    /// A live source reads the session's `events` file as followed since
+    /// subscription and reports the run's observations from it. A replaying
+    /// source opens the file at the turn's input cursor and translates each
+    /// durable event into the same progress a live run reports, attributing
+    /// events to the turn by run id and learning retried runs from the
+    /// attempt events that name its queue item. Events are never lost: the
+    /// journal is append-only and read in order. Observations can be, and
+    /// when the file reports a gap a live source falls back to translating
+    /// the events that follow, so nothing the turn committed is missed;
+    /// progress shown just before the gap may repeat.
     pub fn poll_progress(
         &self,
         source: &mut ProgressSource,
         turn: &SubmittedTurn,
     ) -> Vec<TurnProgress> {
-        let (pushed, observations, gap) = contiguous(self.client.drain());
-        if source.live {
-            for event in &pushed {
-                if let Some(cursor) = event.cursor {
-                    source.seen_cursor = source.seen_cursor.max(cursor);
-                }
-            }
-            let progress = observations
-                .into_iter()
-                .filter(|update| update.queue_item_id == turn.queue_item_id.as_str())
-                .map(|update| TurnProgress::Observation(update.observation))
-                .collect();
-            if gap {
-                source.live = false;
-                source.replay_after = Some(source.seen_cursor);
-            }
-            return progress;
-        }
-        if gap && source.replay_after.is_none() {
-            source.replay_after = Some(source.seen_cursor);
-        }
-        source.runs.insert(turn.run_id.clone());
-        let mut events = Vec::new();
-        if let Some(mut after) = source.replay_after {
-            let journal = JournalClient::new(&self.client);
-            if source.session.is_none() {
-                let Ok(Some(item)) = journal.queue_item(&turn.queue_item_id) else {
-                    return Vec::new();
-                };
-                let Some(session) = item.session_id() else {
-                    return Vec::new();
-                };
-                source.session = Some(session.as_str().to_owned());
-                after = after.max(item.input_cursor());
-                source.replay_after = Some(after);
-            }
-            match super::observation::read_events(&journal, source.session.as_deref(), after) {
-                Ok(batch) if !batch.events.is_empty() => {
-                    source.replay_after = Some(batch.next);
-                    events.extend(batch.events);
-                }
-                Ok(_caught_up) => source.replay_after = None,
-                Err(_unavailable) => {}
-            }
-        }
-        if source.replay_after.is_none() {
-            events.extend(pushed);
-        }
         let mut progress = Vec::new();
-        for event in events {
-            if let Some(cursor) = event.cursor {
-                if cursor <= source.seen_cursor {
-                    continue;
+        let queue_item = turn.queue_item_id.as_str();
+        if source.runs.is_empty() {
+            source.runs.insert(turn.run_id.clone());
+        }
+        if source.mode == Mode::Replay && source.events.is_none() {
+            let Ok(Some(item)) = self.query(|journal| journal.queue_item(&turn.queue_item_id))
+            else {
+                return progress;
+            };
+            let Some(session) = item.session_id() else {
+                return progress;
+            };
+            match follow(
+                &self.namespace,
+                session.as_str(),
+                "agents/self/events",
+                item.input_cursor(),
+                true,
+                parse_line,
+            ) {
+                Ok(events) => {
+                    source.events = Some(events);
+                    source.session = Some(session.as_str().to_owned());
                 }
-                source.seen_cursor = cursor;
+                Err(_unavailable) => return progress,
             }
-            if event.payload.get("queue_item_id").and_then(Value::as_str)
-                == Some(turn.queue_item_id.as_str())
-                && let Some(run) = &event.run_id
-            {
-                source.runs.insert(run.clone());
+        }
+        let followed = self.followed.borrow();
+        let lines = match source.mode {
+            Mode::Replay => source.events.as_ref().map(|events| &events.items),
+            Mode::Live | Mode::Fallback => followed.as_ref().map(|followed| &followed.events.items),
+        };
+        let Some(lines) = lines else {
+            return progress;
+        };
+        while let Ok(line) = lines.try_recv() {
+            match line {
+                Line::Observation(update) => {
+                    if source.mode == Mode::Live && update.queue_item_id == queue_item {
+                        progress.push(TurnProgress::Observation(update.observation));
+                    }
+                }
+                Line::Gap => {
+                    if source.mode == Mode::Live {
+                        source.mode = Mode::Fallback;
+                    }
+                }
+                Line::Event(event) => {
+                    if let Some(cursor) = event.cursor {
+                        if cursor <= source.seen_cursor {
+                            continue;
+                        }
+                        source.seen_cursor = cursor;
+                    }
+                    if event.payload.get("queue_item_id").and_then(Value::as_str)
+                        == Some(queue_item)
+                        && let Some(run) = &event.run_id
+                    {
+                        source.runs.insert(run.clone());
+                    }
+                    if source.mode != Mode::Live
+                        && event
+                            .run_id
+                            .as_ref()
+                            .is_some_and(|run| source.runs.contains(run))
+                    {
+                        progress.extend(progress_from_event(&event, queue_item));
+                    }
+                }
             }
-            if source
-                .session
-                .as_deref()
-                .is_some_and(|session| event.session_id.as_deref() != Some(session))
-            {
-                continue;
-            }
-            if event
-                .run_id
+        }
+        progress
+    }
+
+    /// Drains what `turn` still has to report once the journal says it has
+    /// finished. The follower delivers a turn's observations before the
+    /// event that ends it, so once it has reached the session's latest
+    /// cursor nothing of the turn is still in flight; a follower that never
+    /// gets there is given up after [`SETTLE_TIMEOUT`].
+    pub fn settle(&self, source: &mut ProgressSource, turn: &SubmittedTurn) -> Vec<TurnProgress> {
+        let session = match source.mode {
+            Mode::Replay => source.session.clone(),
+            Mode::Live | Mode::Fallback => self
+                .followed
+                .borrow()
                 .as_ref()
-                .is_some_and(|run| source.runs.contains(run))
-            {
-                progress.extend(progress_from_event(&event, turn.queue_item_id.as_str()));
-            }
+                .map(|followed| followed.session.clone()),
+        };
+        let latest = session.and_then(|session| {
+            self.query(|journal| super::Projection::new(journal).latest_cursor(&session))
+                .ok()
+        });
+        let mut progress = self.poll_progress(source, turn);
+        let Some(latest) = latest else {
+            return progress;
+        };
+        let deadline = Instant::now() + SETTLE_TIMEOUT;
+        while source.seen_cursor < latest && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+            progress.extend(self.poll_progress(source, turn));
         }
         progress
     }
@@ -477,6 +623,7 @@ impl Backend {
     ///
     /// This never fails today; the signature leaves room for a graceful detach.
     pub fn shutdown(self) -> Result<(), BackendError> {
+        drop(self.followed);
         drop(self.client);
         Ok(())
     }
@@ -492,55 +639,50 @@ impl Backend {
     }
 }
 
-/// Where a turn's progress comes from: the server's live observations for
-/// a turn this connection submitted, or its event notifications, preceded
-/// by a replay of what the turn already committed, for a turn joined later.
+/// Where a turn's progress comes from: the session's `events` file as
+/// followed since subscription for a turn this connection submitted, or the
+/// same file opened at the turn's input cursor for a turn joined later.
 pub struct ProgressSource {
-    live: bool,
-    replay_after: Option<u64>,
-    seen_cursor: u64,
+    mode: Mode,
+    events: Option<Follower<Line>>,
+    /// The session a replaying source opened its own follower on.
     session: Option<String>,
+    seen_cursor: u64,
     runs: BTreeSet<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Observations, as the run reports them.
+    Live,
+    /// Observations were lost; the events that follow are translated instead.
+    Fallback,
+    /// Events from the turn's input cursor, translated.
+    Replay,
+}
+
 impl ProgressSource {
-    /// Follows a turn submitted by this connection: notifications only.
+    /// Follows a turn submitted by this connection: observations only.
     #[must_use]
     pub fn live() -> Self {
         Self {
-            live: true,
-            replay_after: None,
-            seen_cursor: 0,
+            mode: Mode::Live,
+            events: None,
             session: None,
+            seen_cursor: 0,
             runs: BTreeSet::new(),
         }
     }
 
-    /// Follows a turn that may already have progressed: replays its durable
-    /// events from the turn’s input cursor, then continues live.
+    /// Follows a turn that may already have progressed: its durable events
+    /// from the turn's input cursor, translated into progress.
     #[must_use]
     pub fn replay() -> Self {
         Self {
-            live: false,
-            replay_after: Some(0),
+            mode: Mode::Replay,
             ..Self::live()
         }
     }
-}
-
-/// Splits one drained stream at its first gap: the events and observations
-/// that arrived in order, and whether anything after them was lost.
-fn contiguous(pushes: Vec<Push>) -> (Vec<Event>, Vec<super::AgentProgress>, bool) {
-    let mut events = Vec::new();
-    let mut observations = Vec::new();
-    for push in pushes {
-        match push {
-            Push::Event(event) => events.push(event),
-            Push::Observation(update) => observations.push(update),
-            Push::Gap { after_cursor: _ } => return (events, observations, true),
-        }
-    }
-    (events, observations, false)
 }
 
 fn parse_id<T: FromStr>(text: &str) -> Result<T, BackendError>

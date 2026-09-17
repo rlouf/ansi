@@ -10,7 +10,30 @@ pub struct Client {
     stream: UnixStream,
     next: u32,
 }
+
+/// Ends a client's connection from another thread, so a read parked at the
+/// end of a stream returns with an error instead of waiting forever.
+pub struct Interrupter(UnixStream);
+
+/// A file held open on the connection, for reads that must share one open:
+/// a growing file whose reader remembers where it is.
+pub struct Fid(u32);
+
+impl Interrupter {
+    /// Closes the connection; every pending and future call on the client fails.
+    pub fn interrupt(&self) {
+        let _closed = self.0.shutdown(std::net::Shutdown::Both);
+    }
+}
+
 impl Client {
+    /// A handle that can end this connection from another thread.
+    ///
+    /// # Errors
+    /// Returns an error when the socket cannot be duplicated.
+    pub fn interrupter(&self) -> io::Result<Interrupter> {
+        Ok(Interrupter(self.stream.try_clone()?))
+    }
     /// Connects to a private server and selects the actor subtree.
     ///
     /// # Errors
@@ -108,6 +131,40 @@ impl Client {
         self.exchange(FCall::TlOpen { fid, flags })?;
         Ok(fid)
     }
+    fn clunk(&mut self, fid: u32) {
+        let _closed = self.exchange(FCall::TClunk { fid });
+    }
+    /// Opens `path` for reading and keeps it open until [`Client::close`].
+    ///
+    /// # Errors
+    /// Returns path, transport, or open errors.
+    pub fn open_for_reading(&mut self, path: &str) -> io::Result<Fid> {
+        Ok(Fid(self.open(path, 0)?))
+    }
+    /// One read of an open file at `offset`, blocking when the file's
+    /// reader has nothing there yet; empty at the end of the file.
+    ///
+    /// # Errors
+    /// Returns transport or service errors.
+    pub fn read_fid_at(&mut self, fid: &Fid, offset: u64) -> io::Result<Vec<u8>> {
+        let reply = self.exchange(FCall::TRead {
+            fid: fid.0,
+            offset,
+            count: 60000,
+        })?;
+        let FCall::RRead { data } = reply else {
+            return Err(io::Error::other("expected 9P read reply"));
+        };
+        Ok(data.0)
+    }
+    /// Closes an open file.
+    ///
+    /// # Errors
+    /// Returns transport errors.
+    pub fn close(&mut self, fid: Fid) -> io::Result<()> {
+        self.exchange(FCall::TClunk { fid: fid.0 })?;
+        Ok(())
+    }
     fn read_fid(&mut self, fid: u32) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
         loop {
@@ -154,8 +211,9 @@ impl Client {
             fid,
             offset,
             count: 60000,
-        })?;
-        let FCall::RRead { data } = reply else {
+        });
+        self.clunk(fid);
+        let FCall::RRead { data } = reply? else {
             return Err(io::Error::other("expected 9P read reply"));
         };
         Ok(data.0)
@@ -167,7 +225,9 @@ impl Client {
     /// Returns path, transport, or service errors.
     pub fn read(&mut self, path: &str) -> io::Result<Vec<u8>> {
         let fid = self.open(path, 0)?;
-        self.read_fid(fid)
+        let bytes = self.read_fid(fid);
+        self.clunk(fid);
+        bytes
     }
     /// Writes a file, including invocation control files.
     ///
@@ -175,16 +235,29 @@ impl Client {
     /// Returns path, transport, or service errors.
     pub fn write(&mut self, path: &str, bytes: &[u8]) -> io::Result<()> {
         let fid = self.open(path, 1)?;
-        self.write_fid(fid, bytes)
+        let written = self.write_fid(fid, bytes);
+        self.clunk(fid);
+        written
     }
     /// Writes one complete line to a control file and returns its reply.
     ///
     /// # Errors
-    /// Returns path, transport, or control errors.
+    /// Returns path, transport, or control errors; a refused line's error
+    /// carries the text the control file gave for refusing it.
     pub fn call(&mut self, path: &str, line: &[u8]) -> io::Result<Vec<u8>> {
         let fid = self.open(path, 2)?;
-        self.write_fid(fid, line)?;
-        self.read_fid(fid)
+        let reply = match self.write_fid(fid, line) {
+            Ok(()) => self.read_fid(fid),
+            Err(error) => Err(match self.read_fid(fid) {
+                Ok(text) if !text.is_empty() => io::Error::new(
+                    error.kind(),
+                    String::from_utf8_lossy(&text).trim_end().to_owned(),
+                ),
+                _no_text => error,
+            }),
+        };
+        self.clunk(fid);
+        reply
     }
     /// Lists a directory's entry names in listing order.
     ///
@@ -192,6 +265,11 @@ impl Client {
     /// Returns path or transport errors.
     pub fn list(&mut self, path: &str) -> io::Result<Vec<String>> {
         let fid = self.open(path, 0o200000)?;
+        let names = self.list_fid(fid);
+        self.clunk(fid);
+        names
+    }
+    fn list_fid(&mut self, fid: u32) -> io::Result<Vec<String>> {
         let mut names = Vec::new();
         let mut offset = 0;
         loop {
@@ -219,8 +297,6 @@ impl Client {
     /// # Errors
     /// Returns path, transport, or admission errors.
     pub fn submit(&mut self, service: &str, frame: &[u8]) -> io::Result<Vec<u8>> {
-        let fid = self.open(&format!("{service}/call"), 2)?;
-        self.write_fid(fid, frame)?;
-        self.read_fid(fid)
+        self.call(&format!("{service}/call"), frame)
     }
 }

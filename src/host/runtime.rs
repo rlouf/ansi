@@ -180,15 +180,9 @@ pub struct RuntimeWake {
 }
 
 impl RuntimeWake {
-    fn new() -> (Self, watch::Receiver<u64>) {
+    fn new(readers: ansi_ninep::Wake) -> (Self, watch::Receiver<u64>) {
         let (sender, receiver) = watch::channel(0_u64);
-        (
-            Self {
-                sender,
-                readers: ansi_ninep::Wake::new(),
-            },
-            receiver,
-        )
+        (Self { sender, readers }, receiver)
     }
 
     /// Returns a receiver for future wake epochs.
@@ -222,12 +216,9 @@ pub(super) struct ProgressSink {
 }
 
 impl ProgressSink {
-    fn new() -> Self {
+    fn new(readers: ansi_ninep::Wake) -> Self {
         let (sender, _initial_receiver) = broadcast::channel(256);
-        Self {
-            sender,
-            readers: ansi_ninep::Wake::new(),
-        }
+        Self { sender, readers }
     }
 
     pub(super) fn send(&self, update: AgentProgress) {
@@ -381,8 +372,11 @@ impl Runtime {
             .map_err(|error| RuntimeError::new(format!("plugin service: {error}")))?;
         let plugins = Arc::new(LazyPluginService::new(plugins));
         let (sender, receiver) = mpsc::channel();
-        let (wake, _initial_receiver) = RuntimeWake::new();
-        let progress = ProgressSink::new();
+        // One signal wakes every read parked at the end of a session file,
+        // whether a commit or an observation is what arrived.
+        let readers = ansi_ninep::Wake::new();
+        let (wake, _initial_receiver) = RuntimeWake::new(readers.clone());
+        let progress = ProgressSink::new(readers);
         let (views, executors) = watch::channel(ExecutorViews::default());
         let actor_wake = wake.clone();
         let actor_sender = sender.clone();
@@ -496,9 +490,8 @@ impl Runtime {
     /// What a session's `events` and `progress` files are served from.
     fn streams(&self) -> crate::host::agents::Streams {
         crate::host::agents::Streams {
-            journal: self.wake.readers(),
+            wake: self.wake.readers(),
             progress: self.progress.sender.clone(),
-            progress_wake: self.progress.readers.clone(),
         }
     }
 

@@ -172,6 +172,14 @@ impl RuntimePaths {
         &self.namespace_socket
     }
 
+    /// The namespace socket served beside the application socket `socket`,
+    /// for a client that was handed the latter: both live in one directory
+    /// the runtime owns.
+    #[must_use]
+    pub fn namespace_socket_beside(socket: &Path) -> PathBuf {
+        socket.with_file_name(RUNTIME_NAMESPACE_SOCKET_NAME)
+    }
+
     /// Returns the detached-runtime diagnostics path.
     pub fn log(&self) -> &Path {
         &self.log

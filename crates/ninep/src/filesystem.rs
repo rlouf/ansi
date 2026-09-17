@@ -715,8 +715,15 @@ impl ActorFilesystem {
             }
             Content::Writable(control) => {
                 let line = std::mem::take(&mut state.input);
-                let reply = control.write(&line).map_err(service_error)?;
-                state.reply = Some(reply);
+                match control.write(&line) {
+                    Ok(reply) => state.reply = Some(reply),
+                    Err(error) => {
+                        // The wire carries only an errno; the reason is left
+                        // where the client reads next.
+                        state.reply = Some(format!("{error}\n").into_bytes());
+                        return Err(service_error(error));
+                    }
+                }
             }
             Content::Directory(_)
             | Content::Listing { .. }

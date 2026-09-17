@@ -816,7 +816,17 @@ impl InteractiveHost {
                 cancel_requested = true;
                 self.backend.cancel_turn(&submitted, &self.session)?;
             }
-            let progress = self.backend.poll_progress(&mut source, &submitted);
+            // The phase is re-reported before anything can end it, so a phase
+            // that lasted a second is shown to have, whenever it ended.
+            activity.tick(emit);
+            // Once the journal says the turn is over, the follower is drained
+            // to the end of what the turn reported before the loop leaves.
+            let finished = self.finished_turn(&queue_item_id)?;
+            let progress = if finished.is_some() {
+                self.backend.settle(&mut source, &submitted)
+            } else {
+                self.backend.poll_progress(&mut source, &submitted)
+            };
             let mut reported = false;
             for update in progress {
                 reported = true;
@@ -881,7 +891,7 @@ impl InteractiveHost {
             if reported {
                 continue;
             }
-            if let Some(attempt) = self.finished_turn(&queue_item_id)? {
+            if let Some(attempt) = finished {
                 let Some(attempt) = attempt else {
                     activity.finish(emit);
                     emit(InterpreterEvent::TurnFinished {
@@ -896,7 +906,6 @@ impl InteractiveHost {
                 };
                 break attempt;
             }
-            activity.tick(emit);
             std::thread::sleep(PROGRESS_POLL);
         };
         activity.finish(emit);

@@ -221,7 +221,15 @@ pub(super) fn session_control(
     ]
     .contains(&action)
     {
-        let id = resolve_session_id(dispatch, &children, action, child_field(&params, "id")?)?;
+        let selector = child_field(&params, "id")?;
+        // A first turn names a session that does not exist until it is
+        // queued, so its id is taken as given, never as a prefix or a name.
+        let id = if action == SessionAction::Send && params.contains_key("agent") {
+            selector.parse::<ansi_dispatch::SessionId>()?;
+            selector.to_owned()
+        } else {
+            resolve_session_id(dispatch, &children, action, selector)?
+        };
         params.insert("id".to_owned(), Value::String(id));
     }
     let lease = authorize_executor(dispatch, state, action, &mut params)?;
@@ -416,38 +424,67 @@ pub(super) fn session_control(
                         "the delegation tree reached its outstanding turn limit",
                     ));
                 }
+                // A follow-up inherits the session's agent, revision, and
+                // context from its latest turn; a first turn names them, the
+                // way session.start does, and a caller may pin a newer
+                // revision or a fresh context on any turn.
                 let turns = crate::host::Projection::new(dispatch).turns(id)?;
-                let turn = turns
+                let latest = turns
                     .last()
-                    .ok_or_else(|| RuntimeError::new("the session has no turns"))?;
-                let event = dispatch
-                    .get_event(turn.event_id())?
-                    .ok_or_else(|| RuntimeError::new("the session's request is missing"))?;
-                let revision_id = turn
-                    .project_revision()
-                    .ok_or_else(|| RuntimeError::new("the session has no pinned revision"))?;
-                let revision = state
-                    .archive
-                    .load(revision_id)?
-                    .ok_or_else(|| RuntimeError::new("the session's revision is missing"))?;
-                let agent = revision
-                    .agent(turn.target_agent())
-                    .ok_or_else(|| RuntimeError::new("the session's agent is missing"))?;
-                let request = ansi_dispatch::SessionMessageRequest::new(
-                    child_field(&params, "text")?,
-                    turn.target_agent(),
-                    id.parse::<ansi_dispatch::SessionId>()?,
-                    revision_id,
-                    format!("run-{}", Uuid::new_v4()).parse::<ansi_dispatch::RunId>()?,
-                )
-                .with_context(
-                    event
-                        .payload
-                        .get("context")
+                    .map(|turn| -> Result<_, RuntimeError> {
+                        let event = dispatch
+                            .get_event(turn.event_id())?
+                            .ok_or_else(|| RuntimeError::new("the session's request is missing"))?;
+                        Ok((turn, event))
+                    })
+                    .transpose()?;
+                let agent_slug = match &latest {
+                    Some((turn, _event)) => turn.target_agent().to_owned(),
+                    None => child_field(&params, "agent")
+                        .map_err(|_missing| RuntimeError::new("the session has no turns"))?
+                        .to_owned(),
+                };
+                let revision_id = match params.get("revision_id").and_then(Value::as_str) {
+                    Some(revision_id) if !revision_id.is_empty() => revision_id.to_owned(),
+                    _inherited => latest
+                        .as_ref()
+                        .and_then(|(turn, _event)| turn.project_revision())
+                        .ok_or_else(|| RuntimeError::new("the session has no pinned revision"))?
+                        .to_owned(),
+                };
+                let context = match params.get("context") {
+                    Some(context) => {
+                        if let Some(InvocationContext::Delegated { .. }) =
+                            InvocationContext::from_value(Some(context))
+                                .map_err(RuntimeError::new)?
+                        {
+                            return Err(RuntimeError::new("children require validated admission"));
+                        }
+                        context.as_object().cloned().unwrap_or_default()
+                    }
+                    None => latest
+                        .as_ref()
+                        .and_then(|(_turn, event)| event.payload.get("context"))
                         .and_then(Value::as_object)
                         .cloned()
                         .unwrap_or_default(),
+                };
+                let revision = state
+                    .archive
+                    .load(&revision_id)?
+                    .ok_or_else(|| RuntimeError::new("the session's revision is missing"))?;
+                let agent = revision
+                    .agent(&agent_slug)
+                    .ok_or_else(|| RuntimeError::new("the session's agent is missing"))?;
+                let run_id = format!("run-{}", Uuid::new_v4());
+                let request = ansi_dispatch::SessionMessageRequest::new(
+                    child_field(&params, "text")?,
+                    &agent_slug,
+                    id.parse::<ansi_dispatch::SessionId>()?,
+                    &revision_id,
+                    run_id.parse::<ansi_dispatch::RunId>()?,
                 )
+                .with_context(context)
                 .with_lock_keys(agent.locks.clone())
                 .with_idempotency_key(format!(
                     "job-send:{id}:{}",
@@ -458,7 +495,7 @@ pub(super) fn session_control(
                         .unwrap_or_else(|| Uuid::new_v4().to_string())
                 ));
                 let now = current_time_ms()?;
-                dispatch.submit_session_message(
+                let submitted = dispatch.submit_session_message(
                     &request,
                     ansi_dispatch::SessionMessageIdentities::new(
                         runtime_identity(now),
@@ -466,9 +503,15 @@ pub(super) fn session_control(
                         runtime_identity(now),
                     ),
                 )?;
+                let mut status =
+                    crate::host::runtime_services::session_status(dispatch, id, delegation)?;
+                status["queued"] = serde_json::json!({
+                    "event_id": submitted.event_id(),
+                    "queue_item_id": submitted.queue_item_id().as_str(),
+                    "run_id": run_id,
+                });
+                Ok(status)
             }
-            crate::host::runtime_services::session_status(dispatch, id, delegation)
-                .map_err(RuntimeError::from)
         }
     }
 }

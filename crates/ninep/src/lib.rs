@@ -14,7 +14,7 @@
 #![warn(missing_docs)]
 
 mod client;
-pub use client::Client;
+pub use client::{Client, Fid, Interrupter};
 mod filesystem;
 mod server;
 mod service;

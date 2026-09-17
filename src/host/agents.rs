@@ -26,13 +26,13 @@ use super::Projection;
 use super::runtime::{AgentProgress, RuntimeError};
 use super::runtime_services::{Delegation, delegations, session_status};
 
-/// What the growing files are served from: the signal the actor fires after
-/// each batch it commits, and the runtime's transient observations.
+/// What the growing files are served from: the runtime's transient
+/// observations, and the signal fired when a commit or an observation
+/// arrives.
 #[derive(Clone)]
 pub(crate) struct Streams {
-    pub(crate) journal: Wake,
+    pub(crate) wake: Wake,
     pub(crate) progress: broadcast::Sender<AgentProgress>,
-    pub(crate) progress_wake: Wake,
 }
 
 /// Sends one session-control request to the runtime actor.
@@ -49,14 +49,17 @@ objective at once and inherits this session's agent, revision, and workspace.\n\
 Each directory, self included, offers status (its current state), config.json (how it \
 was admitted), messages (its turns as JSON lines), pending (queued turns not yet \
 running), events, progress, and ctl.\n\n\
-events is the session's journal, one event per line, and the source the other files \
-are computed from. The offset of the first read is the cursor to start after, 0 for \
-the beginning; read on from there and a read at the end waits for the next event. \
-progress is what a running turn reports and the journal does not keep, one \
-observation per line from the moment the file is opened; a line {\"gap\":true} means \
-some were missed. \
+events is the session's journal, one event per line with its cursor, and the source \
+the other files are computed from. The offset of the first read is the cursor to \
+start after, 0 for the beginning; read on from there and a read at the end waits \
+for what comes next. While the file is open, what a running turn reports and the \
+journal does not keep is interleaved in order as lines without a cursor, each an \
+observation; a line {\"gap\":true} means some were missed. progress is those \
+transient lines alone, from the moment the file is opened. \
 Write {\"op\":\"send\",\"text\":\"...\"} to ctl to queue a follow-up, or {\"op\":\"cancel\"} \
-to cancel its active turns; the reply is the child's status.\n";
+to cancel its active turns; the reply is the session's status, and after a send its \
+queued field names the turn's queue item and run. A session's first turn, sent to its \
+own ctl, also names agent, revision_id, and context.\n";
 
 /// The `/agents` directory of one session.
 pub(crate) struct Agents {
@@ -467,6 +470,16 @@ impl Control for Ctl {
                 if let Some(key) = record.get("id").and_then(Value::as_str) {
                     params.insert("key".to_owned(), json!(key));
                 }
+                // Only a session's own ctl names what it runs as: a first turn
+                // its agent, revision, and context, a later one a revision or
+                // context of its own. A child inherits from its latest turn.
+                if self.session == self.agents.session {
+                    for field in ["agent", "revision_id", "context"] {
+                        if let Some(value) = record.get(field) {
+                            params.insert(field.to_owned(), value.clone());
+                        }
+                    }
+                }
             }
             Some("cancel") => {
                 params.insert("action".to_owned(), json!("cancel"));
@@ -506,6 +519,7 @@ impl Stream for Events {
     fn open(&self) -> io::Result<Box<dyn Reader>> {
         Ok(Box::new(EventsReader {
             agents: Arc::clone(&self.agents),
+            observations: Observations::open(&self.agents, &self.session),
             session: self.session.clone(),
             base: None,
             served: 0,
@@ -520,8 +534,15 @@ impl Stream for Events {
 /// so `cat` reads from the beginning and a client that saw cursor 41 reads
 /// at 41 and gets what followed. Bytes at a position never change: the
 /// journal is append-only.
+///
+/// Observations reported while the file is open are interleaved as lines
+/// without a cursor. They are drained before the journal is consulted,
+/// because a run reports its observations before the actor commits the
+/// event that ends it, so a reader never sees a turn end with observations
+/// still to come.
 struct EventsReader {
     agents: Arc<Agents>,
+    observations: Observations,
     session: String,
     base: Option<u64>,
     served: u64,
@@ -546,6 +567,9 @@ impl Reader for EventsReader {
             ));
         }
         if self.buffered.is_empty() {
+            self.observations.drain(&mut self.buffered)?;
+        }
+        if self.buffered.is_empty() {
             let session = self.session.clone();
             let after = self.next_cursor;
             let batch = self.agents.read(|dispatch| {
@@ -567,7 +591,46 @@ impl Reader for EventsReader {
     }
 
     fn wake(&self) -> Wake {
-        self.agents.streams.journal.clone()
+        self.agents.streams.wake.clone()
+    }
+}
+
+/// A subscription to the runtime's observations, kept to one session.
+struct Observations {
+    receiver: broadcast::Receiver<AgentProgress>,
+    session: String,
+}
+
+impl Observations {
+    fn open(agents: &Agents, session: &str) -> Self {
+        Self {
+            receiver: agents.streams.progress.subscribe(),
+            session: session.to_owned(),
+        }
+    }
+
+    /// Appends every observation that arrived since the last drain as a
+    /// line, and one gap line for each stretch the reader was too slow for.
+    /// Returns whether the runtime has stopped reporting for good.
+    fn drain(&mut self, lines: &mut Vec<u8>) -> io::Result<bool> {
+        loop {
+            match self.receiver.try_recv() {
+                Ok(update) => {
+                    if update.session_id != self.session {
+                        continue;
+                    }
+                    serde_json::to_writer(&mut *lines, &update).map_err(io::Error::other)?;
+                    lines.push(b'\n');
+                }
+                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                    serde_json::to_writer(&mut *lines, &json!({"gap": true, "skipped": skipped}))
+                        .map_err(io::Error::other)?;
+                    lines.push(b'\n');
+                }
+                Err(broadcast::error::TryRecvError::Empty) => return Ok(false),
+                Err(broadcast::error::TryRecvError::Closed) => return Ok(true),
+            }
+        }
     }
 }
 
@@ -581,9 +644,8 @@ struct Progress {
 impl Stream for Progress {
     fn open(&self) -> io::Result<Box<dyn Reader>> {
         Ok(Box::new(ProgressReader {
-            receiver: self.agents.streams.progress.subscribe(),
-            wake: self.agents.streams.progress_wake.clone(),
-            session: self.session.clone(),
+            observations: Observations::open(&self.agents, &self.session),
+            wake: self.agents.streams.wake.clone(),
             pending: Vec::new(),
         }))
     }
@@ -593,42 +655,16 @@ impl Stream for Progress {
 /// position to return to. A reader that fell behind gets one gap line and
 /// continues with what is still held.
 struct ProgressReader {
-    receiver: broadcast::Receiver<AgentProgress>,
+    observations: Observations,
     wake: Wake,
-    session: String,
     pending: Vec<u8>,
 }
 
 impl Reader for ProgressReader {
     fn read(&mut self, _offset: u64, count: u32) -> io::Result<Option<Vec<u8>>> {
-        loop {
-            match self.receiver.try_recv() {
-                Ok(update) => {
-                    if update.session_id != self.session {
-                        continue;
-                    }
-                    serde_json::to_writer(&mut self.pending, &update).map_err(io::Error::other)?;
-                    self.pending.push(b'\n');
-                }
-                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
-                    serde_json::to_writer(
-                        &mut self.pending,
-                        &json!({"gap": true, "skipped": skipped}),
-                    )
-                    .map_err(io::Error::other)?;
-                    self.pending.push(b'\n');
-                }
-                Err(broadcast::error::TryRecvError::Empty) => break,
-                Err(broadcast::error::TryRecvError::Closed) => {
-                    if self.pending.is_empty() {
-                        return Ok(Some(Vec::new()));
-                    }
-                    break;
-                }
-            }
-        }
+        let closed = self.observations.drain(&mut self.pending)?;
         if self.pending.is_empty() {
-            return Ok(None);
+            return Ok(closed.then(Vec::new));
         }
         let taken = (count as usize).min(self.pending.len());
         Ok(Some(self.pending.drain(..taken).collect()))
