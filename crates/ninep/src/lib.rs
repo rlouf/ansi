@@ -189,6 +189,26 @@ impl Server {
             .add_actor(actor, help)
     }
 
+    /// Gives an actor a second name at the root, so a client holding that
+    /// name reaches the actor the way one holding the actor's own name does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid or taken name, or a missing actor.
+    pub fn link_actor(&self, alias: &str, actor: &str) -> io::Result<()> {
+        self.tree
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .link_actor(alias, actor)
+    }
+
+    /// Takes a second name away; a client holding it reaches nothing.
+    pub fn unlink_actor(&self, alias: &str) {
+        if let Ok(mut tree) = self.tree.lock() {
+            tree.unlink_actor(alias);
+        }
+    }
+
     /// Mounts a host-authorized service in one actor's tool namespace.
     ///
     /// # Errors

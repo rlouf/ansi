@@ -27,6 +27,14 @@ impl Interrupter {
 }
 
 impl Client {
+    /// Bounds how long any one reply is waited for; none waits forever.
+    ///
+    /// # Errors
+    /// Returns an error when the socket refuses the setting.
+    pub fn set_reply_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        self.stream.set_read_timeout(timeout)
+    }
+
     /// A handle that can end this connection from another thread.
     ///
     /// # Errors

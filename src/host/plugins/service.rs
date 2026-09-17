@@ -1,5 +1,9 @@
 //! Owns installed-service credentials, shared connections, and native shell leases.
-//! Filesystem operations use the same journaled objects as the VM's 9P mount.
+//!
+//! A lease names its session's actor in the namespace by the lease's token,
+//! on the private 9P socket, so a person's shell reaches the same journaled
+//! objects the VM's mount does, with the token as its credential; releasing
+//! the lease takes the name away.
 
 #[path = "mounts.rs"]
 mod mounts;
@@ -10,11 +14,9 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::Duration;
 
 use ansi_journal::DraftEvent;
@@ -25,11 +27,15 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::credentials::{CredentialStore, ProviderKey};
-use super::protocol::{
-    InvokeReply, InvokeRequest, SOCKET_VARIABLE, TOKEN_VARIABLE, read_request, write_failure,
-    write_reply,
-};
 use super::store::{InstalledPlugin, PluginStoreError, installed_plugins};
+
+/// The environment variable naming the namespace socket a shell's lease is
+/// good on.
+pub const SOCKET_VARIABLE: &str = "ANSI_PLUGIN_SOCKET";
+
+/// The environment variable carrying the shell's lease token, its name on
+/// that socket.
+pub const TOKEN_VARIABLE: &str = "ANSI_PLUGIN_TOKEN";
 use crate::host::mcp::McpClient;
 
 /// The journal fact recorded when a plugin call begins.
@@ -38,8 +44,7 @@ pub const CALL_STARTED_EVENT: &str = "ansi.plugin.call.started";
 pub const CALL_COMPLETED_EVENT: &str = "ansi.plugin.call.completed";
 /// The journal fact recorded when a plugin call fails.
 pub const CALL_FAILED_EVENT: &str = "ansi.plugin.call.failed";
-/// Roots are named by process and ordinal, which keeps the socket path
-/// short enough for a Unix socket even under a long temporary directory.
+/// Roots are named by process and ordinal.
 const ROOT_PREFIX: &str = "ansi-plugins-";
 static NEXT_ROOT: AtomicU64 = AtomicU64::new(1);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -129,7 +134,6 @@ struct Owner {
 }
 
 struct Leased {
-    request: LeaseRequest,
     namespace: Arc<crate::host::services::namespace::Namespace>,
     owner: Option<Owner>,
 }
@@ -172,7 +176,6 @@ struct Connection {
 struct Inner {
     config: ServiceConfig,
     root: PathBuf,
-    socket_path: PathBuf,
     leases: Mutex<BTreeMap<String, Leased>>,
     shim_dirs: Mutex<BTreeMap<String, PathBuf>>,
     namespaces: Mutex<BTreeMap<PathBuf, Arc<crate::host::services::namespace::Namespace>>>,
@@ -182,12 +185,10 @@ struct Inner {
 
 /// The plugin service of one host process.
 ///
-/// Dropping it stops the listener and removes its socket and shim
-/// directories.
+/// Dropping it ends every lease and removes its shim directories.
 pub struct PluginService {
     inner: Arc<Inner>,
     runtime: Option<Arc<RuntimeOwner>>,
-    listener: Option<thread::JoinHandle<()>>,
 }
 
 struct RuntimeOwner(Option<tokio::runtime::Runtime>);
@@ -209,18 +210,18 @@ impl fmt::Debug for PluginService {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("PluginService")
-            .field("socket_path", &self.inner.socket_path)
+            .field("root", &self.inner.root)
             .finish_non_exhaustive()
     }
 }
 
 impl PluginService {
-    /// Binds the socket and starts serving.
+    /// Starts the service.
     ///
     /// # Errors
     ///
-    /// Returns [`ServiceError`] when the directories, the socket, or the
-    /// runtime cannot be created.
+    /// Returns [`ServiceError`] when the directories or the runtime cannot
+    /// be created.
     pub fn start(config: ServiceConfig) -> Result<Arc<Self>, ServiceError> {
         sweep_stale_roots(&config.runtime_dir);
         let ordinal = NEXT_ROOT.fetch_add(1, Ordering::SeqCst);
@@ -229,9 +230,6 @@ impl PluginService {
             .join(format!("{ROOT_PREFIX}{}-{ordinal}", std::process::id()));
         fs::create_dir_all(&root)?;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
-        let socket_path = root.join("service.sock");
-        let _stale = fs::remove_file(&socket_path);
-        let listener = UnixListener::bind(&socket_path)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("ansi-plugins")
@@ -240,28 +238,16 @@ impl PluginService {
         let inner = Arc::new(Inner {
             config,
             root,
-            socket_path,
             leases: Mutex::new(BTreeMap::new()),
             shim_dirs: Mutex::new(BTreeMap::new()),
             namespaces: Mutex::default(),
             connections: tokio::sync::Mutex::new(BTreeMap::new()),
             stopping: AtomicBool::new(false),
         });
-        let serving = Arc::clone(&inner);
-        let handle = runtime.handle().clone();
-        let thread = thread::Builder::new()
-            .name("ansi-plugin-listener".to_owned())
-            .spawn(move || serve(serving, handle, listener))?;
         Ok(Arc::new(PluginService {
             inner,
             runtime: Some(Arc::new(RuntimeOwner(Some(runtime)))),
-            listener: Some(thread),
         }))
-    }
-
-    /// Returns the socket the shim connects to.
-    pub fn socket_path(&self) -> &Path {
-        &self.inner.socket_path
     }
 
     /// Reads the installed plugins as they are now.
@@ -279,7 +265,7 @@ impl PluginService {
     /// Returns an error if authentication, tool discovery, namespace setup, or
     /// creation of the helper directory fails.
     pub fn lease(self: &Arc<Self>, request: LeaseRequest) -> io::Result<ShellLease> {
-        let (lease, _bin_dir) = self.issue(request, None)?;
+        let (lease, _bin_dir, _socket) = self.issue(request, None)?;
         Ok(lease)
     }
 
@@ -303,9 +289,9 @@ impl PluginService {
             pid,
             path: path.clone(),
         };
-        let (lease, bin_dir) = self.issue(request, Some(owner))?;
+        let (lease, bin_dir, socket) = self.issue(request, Some(owner))?;
         let contents = json!({
-            "socket": self.inner.socket_path,
+            "socket": socket,
             "token": lease.token,
             "path": bin_dir,
         });
@@ -329,7 +315,7 @@ impl PluginService {
         self: &Arc<Self>,
         request: LeaseRequest,
         owner: Option<Owner>,
-    ) -> io::Result<(ShellLease, PathBuf)> {
+    ) -> io::Result<(ShellLease, PathBuf, PathBuf)> {
         let namespace =
             crate::host::services::namespace::Namespace::shared(&request.tool_context.database)?;
         self.inner
@@ -362,31 +348,28 @@ impl PluginService {
         self.inner.sweep_dead_owners();
         let bin_dir = self.inner.shim_dir()?;
         let token = Uuid::new_v4().simple().to_string();
+        // The token is the shell's name for its session's actor on the
+        // private socket, and so its credential, as the guest's actor name
+        // is the guest's.
+        namespace
+            .server
+            .link_actor(&token, &namespace.binding(&request.session_id)?)?;
+        let socket = namespace.server.socket().to_path_buf();
         let mut leases = self
             .inner
             .leases
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        leases.insert(
-            token.clone(),
-            Leased {
-                request,
-                owner,
-                namespace,
-            },
-        );
+        leases.insert(token.clone(), Leased { owner, namespace });
         let mut environment = BTreeMap::new();
         let path = match std::env::var("PATH") {
             Ok(existing) if !existing.is_empty() => format!("{}:{existing}", bin_dir.display()),
             Ok(_) | Err(_) => bin_dir.display().to_string(),
         };
         environment.insert("PATH".to_owned(), path);
-        environment.insert(
-            SOCKET_VARIABLE.to_owned(),
-            self.inner.socket_path.display().to_string(),
-        );
+        environment.insert(SOCKET_VARIABLE.to_owned(), socket.display().to_string());
         environment.insert(TOKEN_VARIABLE.to_owned(), token.clone());
-        Ok((ShellLease { token, environment }, bin_dir))
+        Ok((ShellLease { token, environment }, bin_dir, socket))
     }
 
     /// Ends an owned lease by its public id and removes its file.
@@ -406,12 +389,7 @@ impl PluginService {
         let Some(token) = token else {
             return;
         };
-        if let Some(Leased {
-            owner: Some(owner), ..
-        }) = leases.remove(&token)
-        {
-            let _removed = fs::remove_file(owner.path);
-        }
+        end_lease(&token, leases.remove(&token));
     }
 
     /// Revokes a lease once its shell has returned.
@@ -421,23 +399,7 @@ impl PluginService {
             .leases
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(Leased {
-            owner: Some(owner), ..
-        }) = leases.remove(token)
-        {
-            let _removed = fs::remove_file(owner.path);
-        }
-    }
-
-    /// Answers one request as the listener would, without a socket.
-    pub fn invoke(&self, request: &InvokeRequest) -> InvokeReply {
-        let Some(runtime) = &self.runtime else {
-            return failure(&PluginError::new(
-                ErrorCode::ConnectorUnavailable,
-                "the plugin service is stopping",
-            ));
-        };
-        runtime.block_on(self.inner.invoke(request))
+        end_lease(token, leases.remove(token));
     }
 }
 
@@ -552,9 +514,14 @@ impl Drop for PluginService {
     /// which forbids waiting for this one to wind down.
     fn drop(&mut self) {
         self.inner.stopping.store(true, Ordering::SeqCst);
-        let _woken = UnixStream::connect(&self.inner.socket_path);
-        if let Some(handle) = self.listener.take() {
-            let _joined = handle.join();
+        let tokens: Vec<String> = self
+            .inner
+            .leases
+            .lock()
+            .map(|leases| leases.keys().cloned().collect())
+            .unwrap_or_default();
+        for token in tokens {
+            self.release(&token);
         }
         if let Some(runtime) = self.runtime.take() {
             drop(runtime);
@@ -563,35 +530,15 @@ impl Drop for PluginService {
     }
 }
 
-fn serve(inner: Arc<Inner>, handle: tokio::runtime::Handle, listener: UnixListener) {
-    loop {
-        let Ok((stream, _address)) = listener.accept() else {
-            return;
-        };
-        if inner.stopping.load(Ordering::SeqCst) {
-            return;
-        }
-        let answering = Arc::clone(&inner);
-        let handle = handle.clone();
-        let _spawned = thread::Builder::new()
-            .name("ansi-plugin-call".to_owned())
-            .spawn(move || answer(&answering, &handle, stream));
-    }
-}
-
-fn answer(inner: &Inner, handle: &tokio::runtime::Handle, stream: UnixStream) {
-    let _timeout = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let Ok(reader) = stream.try_clone() else {
+/// Ends a lease that has been taken out of the table: its name at the
+/// namespace root goes, and an owned lease's file with it.
+fn end_lease(token: &str, leased: Option<Leased>) {
+    let Some(leased) = leased else {
         return;
     };
-    match read_request(reader) {
-        Ok(request) => {
-            let reply = handle.block_on(inner.invoke(&request));
-            let _written = write_reply(&stream, &reply);
-        }
-        Err(error) => {
-            let _written = write_failure(&stream, &error.to_string());
-        }
+    leased.namespace.server.unlink_actor(token);
+    if let Some(owner) = leased.owner {
+        let _removed = fs::remove_file(owner.path);
     }
 }
 
@@ -616,12 +563,7 @@ impl Inner {
             }
         }
         for token in dead {
-            if let Some(Leased {
-                owner: Some(owner), ..
-            }) = leases.remove(&token)
-            {
-                let _removed = fs::remove_file(owner.path);
-            }
+            end_lease(&token, leases.remove(&token));
         }
     }
 
@@ -644,83 +586,6 @@ impl Inner {
         }
         dirs.insert(key, directory.clone());
         Ok(directory)
-    }
-
-    async fn invoke(&self, request: &InvokeRequest) -> InvokeReply {
-        let InvokeRequest {
-            token,
-            plugin,
-            argv,
-            cwd: _cwd,
-        } = request;
-        self.sweep_dead_owners();
-        let (lease, namespace) = {
-            let leases = self
-                .leases
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match leases.get(token) {
-                Some(leased) => (leased.request.clone(), Arc::clone(&leased.namespace)),
-                None => {
-                    return failure(&PluginError::new(
-                        ErrorCode::PermissionDenied,
-                        "this shell holds no plugin lease",
-                    ));
-                }
-            }
-        };
-        if plugin == "ansi-fs" {
-            let argv = argv.clone();
-            let session = lease.session_id.clone();
-            let response = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
-                if argv.as_slice() == ["list"] {
-                    return Ok(namespace.listing(&session)?.into_bytes());
-                }
-                let mut client = ansi_ninep::Client::connect(
-                    namespace.server.socket(),
-                    &namespace.binding(&session)?,
-                )?;
-                match argv.as_slice() {
-                    [action, path, offset] if action == "read" => client.read_at(
-                        path,
-                        offset
-                            .parse()
-                            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
-                    ),
-                    [action, path, data] if action == "write" => {
-                        client.write(path, data.as_bytes())?;
-                        Ok(Vec::new())
-                    }
-                    [action, path, frame] if action == "submit" => {
-                        client.submit(path, frame.as_bytes())
-                    }
-                    arguments => Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid filesystem request ({} arguments)", arguments.len()),
-                    )),
-                }
-            })
-            .await;
-            let result = response.map_err(io::Error::other).and_then(|result| result);
-            return match result {
-                Ok(bytes) => InvokeReply {
-                    exit_code: 0,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    data: Some(super::protocol::ReplyData::new(&bytes)),
-                },
-                Err(error) => InvokeReply {
-                    exit_code: 3,
-                    stdout: String::new(),
-                    stderr: format!("call: {error}\n"),
-                    data: None,
-                },
-            };
-        }
-        failure(&PluginError::new(
-            ErrorCode::InvalidArguments,
-            "plugin commands were replaced by call /tools/SERVER/TOOL JSON",
-        ))
     }
 
     async fn connection(
@@ -777,13 +642,4 @@ impl Inner {
 
 fn connection_key(manifest: &PluginManifest, account: &str) -> String {
     format!("{}:{account}", manifest.name)
-}
-
-fn failure(error: &PluginError) -> InvokeReply {
-    InvokeReply {
-        exit_code: error.code.exit_code(),
-        stdout: String::new(),
-        stderr: format!("{error}\n"),
-        data: None,
-    }
 }

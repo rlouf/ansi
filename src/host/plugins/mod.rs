@@ -1,10 +1,10 @@
 //! Installs service packages, manages credentials, and leases filesystem access.
-//! MCP execution uses the shared journaled service namespace. The native call
-//! helper reaches that namespace through this broker; the VM uses its 9P mount.
+//! MCP execution uses the shared journaled service namespace. A person's
+//! shell reaches that namespace with its lease's token as its name on the
+//! private 9P socket; the VM uses its mount.
 
 pub mod authorize;
 pub mod credentials;
-pub mod protocol;
 pub mod service;
 pub mod store;
 
@@ -16,9 +16,9 @@ pub use credentials::{
     CredentialError, CredentialStore, FileCredentialStore, PendingCredentialStore, ProviderKey,
     StoredCredential,
 };
-pub use protocol::{InvokeReply, InvokeRequest, ReplyData, SOCKET_VARIABLE, TOKEN_VARIABLE};
 pub use service::{
     CALL_COMPLETED_EVENT, CALL_FAILED_EVENT, CALL_STARTED_EVENT, LazyPluginService, LeaseRequest,
-    OwnedLease, PluginJournal, PluginService, ServiceConfig, ServiceError, ShellLease,
+    OwnedLease, PluginJournal, PluginService, SOCKET_VARIABLE, ServiceConfig, ServiceError,
+    ShellLease, TOKEN_VARIABLE,
 };
 pub use store::{InstalledPlugin, PluginStoreError, installed_plugins, plugins_dir, read_plugin};

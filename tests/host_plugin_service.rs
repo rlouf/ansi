@@ -9,12 +9,12 @@ use std::thread;
 use std::time::Duration;
 
 use ansi::host::plugins::{
-    CredentialStore, InvokeRequest, LazyPluginService, LeaseRequest, PluginJournal, PluginService,
-    ProviderKey, Registration, ServiceConfig, StoredCredential,
+    CredentialStore, LazyPluginService, LeaseRequest, PluginJournal, PluginService, ProviderKey,
+    Registration, ServiceConfig, StoredCredential,
 };
 use ansi_agent::{AbortReason, AbortSignal, CommandRunner, ShellContext, SystemCommandRunner};
 use ansi_journal::DraftEvent;
-use ansi_plugin::{ErrorCode, Grants, OAuthProvider, Permission, Source};
+use ansi_plugin::{Grants, OAuthProvider, Permission, Source};
 use serde_json::{Value, json};
 
 mod support;
@@ -342,31 +342,30 @@ fn a_forged_or_released_token_is_refused() {
     let fixture = Fixture::new();
     fixture.connect("remi@example.test");
     let service = fixture.service();
-    let reply = service.invoke(&InvokeRequest {
-        token: "forged".to_owned(),
-        plugin: "gmail".to_owned(),
-        argv: vec!["search".to_owned(), "x".to_owned()],
-        cwd: String::new(),
-    });
-    assert_eq!(reply.exit_code, ErrorCode::PermissionDenied.exit_code());
     let lease = service
         .lease(fixture.request(Source::Model, &read_only()))
         .unwrap();
+    let socket = PathBuf::from(&lease.environment[ansi::host::plugins::SOCKET_VARIABLE]);
+    assert!(
+        ansi_ninep::Client::connect(&socket, "forged").is_err(),
+        "a forged token names nothing"
+    );
+    assert!(
+        ansi_ninep::Client::connect(&socket, &lease.token).is_ok(),
+        "a live token names the session's actor"
+    );
     service.release(&lease.token);
-    let reply = service.invoke(&InvokeRequest {
-        token: lease.token,
-        plugin: "gmail".to_owned(),
-        argv: vec!["search".to_owned(), "x".to_owned()],
-        cwd: String::new(),
-    });
-    assert_eq!(reply.exit_code, ErrorCode::PermissionDenied.exit_code());
+    assert!(
+        ansi_ninep::Client::connect(&socket, &lease.token).is_err(),
+        "a released token names nothing"
+    );
     for received in fixture.server.received() {
         assert_ne!(received.message["method"], "tools/call");
     }
 }
 
 #[test]
-fn only_granted_plugins_appear_on_the_path_and_the_socket_goes_with_the_service() {
+fn only_granted_plugins_appear_on_the_path() {
     let fixture = Fixture::new();
     let service = fixture.service();
     let (status, _stdout, _stderr) = fixture.run_shell(
@@ -375,11 +374,7 @@ fn only_granted_plugins_appear_on_the_path_and_the_socket_goes_with_the_service(
         "gmail --help",
     );
     assert_ne!(status, 0);
-    let socket = service.socket_path().to_path_buf();
-    assert!(socket.exists());
     drop(service);
-    assert!(!socket.exists());
-    assert!(!socket.parent().unwrap().exists());
 }
 
 #[test]
@@ -605,9 +600,11 @@ fn an_owned_lease_ends_with_its_process_or_by_its_id() {
     );
     let file: Value = serde_json::from_slice(&fs::read(&dead.path).unwrap()).unwrap();
     let token = file["token"].as_str().unwrap().to_owned();
-    assert_eq!(
-        file["socket"].as_str().unwrap(),
-        service.socket_path().to_str().unwrap()
+    let socket = PathBuf::from(file["socket"].as_str().unwrap());
+    assert!(socket.exists(), "the lease file names the namespace socket");
+    assert!(
+        ansi_ninep::Client::connect(&socket, &token).is_ok(),
+        "the token names the session's actor while the lease lives"
     );
     assert!(
         PathBuf::from(file["path"].as_str().unwrap())
@@ -623,13 +620,10 @@ fn an_owned_lease_ends_with_its_process_or_by_its_id() {
         .unwrap();
     assert!(!dead.path.exists(), "a dead owner's lease is swept");
     assert!(live.path.exists());
-    let reply = service.invoke(&InvokeRequest {
-        token,
-        plugin: "gmail".to_owned(),
-        argv: vec!["--help".to_owned()],
-        cwd: fixture.workspace.display().to_string(),
-    });
-    assert_eq!(reply.exit_code, ErrorCode::PermissionDenied.exit_code());
+    assert!(
+        ansi_ninep::Client::connect(&socket, &token).is_err(),
+        "a swept lease's token names nothing"
+    );
 
     service.release_owned(&live.id);
     assert!(!live.path.exists());
@@ -920,12 +914,7 @@ fn native_call_discovers_submits_recovers_and_saves_atomically() {
     assert_ne!(code, 0);
     let (code, _output, _error) = run("command -v gmail");
     assert_ne!(code, 0, "plugin CLI must not be installed on PATH");
-    let socket = service.socket_path().to_path_buf();
     drop(service);
-    assert!(
-        !socket.exists(),
-        "namespace ownership must not retain the plugin broker"
-    );
 }
 
 #[test]

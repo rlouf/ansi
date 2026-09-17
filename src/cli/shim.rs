@@ -1,20 +1,21 @@
-//! Runs the shared call helper and forwards leased filesystem operations.
-//! Native reads transfer bounded binary chunks; output publication stays local.
+//! Runs the shared call helper and the leased filesystem operations behind
+//! it: a 9P client of the session's actor, named by the shell's lease token
+//! on the private socket. Reads transfer bounded chunks; output publication
+//! stays local.
 
 use std::env;
 use std::fs;
 use std::io::{self, Write as _};
-use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use crate::host::plugins::{
-    InvokeRequest, SOCKET_VARIABLE, TOKEN_VARIABLE,
-    protocol::{read_reply, write_request},
-};
+use ansi_ninep::Client;
 
-/// How long a plugin command may run before the shim gives up on its reply.
-const BROKER_REPLY_TIMEOUT: Duration = Duration::from_secs(600);
+use crate::host::plugins::{SOCKET_VARIABLE, TOKEN_VARIABLE};
+
+/// How long a plugin command may run before the shim gives up on its result.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Runs the call helper, filesystem transport, helper.
 ///
@@ -67,49 +68,77 @@ pub fn run_shell_helper(program: &str, argv: Vec<String>) -> ExitCode {
     }
 }
 
-fn forward(program: &str, argv: Vec<String>) -> Result<u8, String> {
+fn forward(_program: &str, argv: Vec<String>) -> Result<u8, String> {
     let socket = env::var(SOCKET_VARIABLE).map_err(|_| "only available inside ansi".to_owned())?;
     let token =
         env::var(TOKEN_VARIABLE).map_err(|_| "this shell holds no tool lease".to_owned())?;
-    let cwd = env::current_dir().map_err(|error| error.to_string())?;
-    let reading = program == "ansi-fs" && argv.len() == 2 && argv[0] == "read";
-    let mut offset = 0_u64;
-    let mut stdout = io::stdout().lock();
-    loop {
-        let mut argv = argv.clone();
-        if reading {
-            argv.push(offset.to_string());
+    match filesystem(&socket, &token, &argv) {
+        Ok(()) => Ok(0),
+        Err(error) => {
+            eprintln!("call: {error}");
+            Ok(3)
         }
-        let stream = UnixStream::connect(&socket)
-            .map_err(|error| format!("cannot reach the tool broker: {error}"))?;
-        stream
-            .set_read_timeout(Some(BROKER_REPLY_TIMEOUT))
-            .map_err(|error| error.to_string())?;
-        let request = InvokeRequest {
-            token: token.clone(),
-            plugin: program.to_owned(),
-            argv,
-            cwd: cwd.display().to_string(),
-        };
-        write_request(&stream, &request).map_err(|error| error.to_string())?;
-        let reply = read_reply(&stream).map_err(|error| error.to_string())?;
-        if !reply.stderr.is_empty() {
-            eprint!("{}", reply.stderr);
-        }
-        if reply.exit_code != 0 {
-            return Ok(u8::try_from(reply.exit_code).unwrap_or(1));
-        }
-        let bytes = match reply.data {
-            Some(data) => data.bytes()?,
-            None => reply.stdout.into_bytes(),
-        };
-        stdout
-            .write_all(&bytes)
-            .map_err(|error| error.to_string())?;
-        stdout.flush().map_err(|error| error.to_string())?;
-        if !reading || bytes.is_empty() {
-            return Ok(0);
-        }
-        offset += bytes.len() as u64;
     }
+}
+
+/// One leased filesystem operation, as the call helper asks for it.
+fn filesystem(socket: &str, token: &str, argv: &[String]) -> io::Result<()> {
+    let mut client = Client::connect(Path::new(socket), token).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "this shell holds no plugin lease",
+            )
+        } else {
+            io::Error::new(
+                error.kind(),
+                format!("cannot reach the tool namespace: {error}"),
+            )
+        }
+    })?;
+    client.set_reply_timeout(Some(REPLY_TIMEOUT))?;
+    let mut stdout = io::stdout().lock();
+    let arguments: Vec<&str> = argv.iter().map(String::as_str).collect();
+    match arguments.as_slice() {
+        ["list"] => {
+            for server in client.list("tools")? {
+                if server == "help" {
+                    continue;
+                }
+                for tool in client.list(&format!("tools/{server}"))? {
+                    if tool == "help" {
+                        continue;
+                    }
+                    let schema =
+                        client.read(&format!("tools/{server}/{tool}/input.schema.json"))?;
+                    if schema.trim_ascii() != b"false" {
+                        writeln!(stdout, "/tools/{server}/{tool}")?;
+                    }
+                }
+            }
+        }
+        ["read", path] => {
+            let mut offset = 0_u64;
+            loop {
+                let bytes = client.read_at(path, offset)?;
+                if bytes.is_empty() {
+                    break;
+                }
+                stdout.write_all(&bytes)?;
+                offset += bytes.len() as u64;
+            }
+        }
+        ["write", path, data] => client.write(path, data.as_bytes())?,
+        ["submit", service, frame] => {
+            let receipt = client.submit(service, frame.as_bytes())?;
+            stdout.write_all(&receipt)?;
+        }
+        _other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid filesystem request ({} arguments)", argv.len()),
+            ));
+        }
+    }
+    stdout.flush()
 }

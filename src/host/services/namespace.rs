@@ -34,20 +34,6 @@ impl Namespace {
             .get(id)
             .is_some_and(|actor| !actor.services.is_empty()))
     }
-    pub(in crate::host) fn listing(&self, id: &str) -> io::Result<String> {
-        use ansi_ninep::Service;
-        let actors = self.actors.lock().map_err(poison)?;
-        let mut text = String::new();
-        if let Some(actor) = actors.get(id) {
-            for ((server, tool), service) in &actor.services {
-                if service.schema() != serde_json::Value::Bool(false) {
-                    text.push_str(&format!("/tools/{server}/{tool}\n"));
-                }
-            }
-        }
-        Ok(text)
-    }
-
     pub(in crate::host) fn shared(database: &Path) -> io::Result<Arc<Self>> {
         static NAMESPACES: OnceLock<Mutex<BTreeMap<PathBuf, Weak<Namespace>>>> = OnceLock::new();
         let database = std::path::absolute(database)?;

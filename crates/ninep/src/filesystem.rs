@@ -81,6 +81,9 @@ pub(crate) struct Tree {
     /// Root entries the host mounts for trusted clients; a private
     /// connection cannot walk to them, and cannot list the root at all.
     host_mounts: BTreeSet<usize>,
+    /// Other names actors go by at the root: a lease's token, for instance,
+    /// which is a client's credential the way the actor's own name is.
+    aliases: BTreeSet<String>,
 }
 
 /// The longest line a control file accepts.
@@ -95,6 +98,34 @@ impl Tree {
                 content: Content::Directory(BTreeMap::new()),
             }],
             host_mounts: BTreeSet::new(),
+            aliases: BTreeSet::new(),
+        }
+    }
+
+    /// Gives `actor` a second name at the root.
+    pub(crate) fn link_actor(&mut self, alias: &str, actor: &str) -> io::Result<()> {
+        valid_actor_name(alias)?;
+        let node = self
+            .walk(0, actor)
+            .map_err(|_absent| io::Error::new(io::ErrorKind::NotFound, "no such actor"))?;
+        let Content::Directory(children) = &mut self.nodes[0].content else {
+            unreachable!()
+        };
+        if children.contains_key(alias) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        children.insert(alias.to_owned(), node);
+        self.aliases.insert(alias.to_owned());
+        Ok(())
+    }
+
+    /// Takes an actor's second name away; its own name stays.
+    pub(crate) fn unlink_actor(&mut self, alias: &str) {
+        if !self.aliases.remove(alias) {
+            return;
+        }
+        if let Content::Directory(children) = &mut self.nodes[0].content {
+            children.remove(alias);
         }
     }
 
@@ -115,17 +146,7 @@ impl Tree {
     }
 
     pub(crate) fn add_actor(&mut self, actor: &str, help: &str) -> io::Result<()> {
-        if actor.is_empty()
-            || actor.len() > 64
-            || !actor
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid actor name",
-            ));
-        }
+        valid_actor_name(actor)?;
         let Content::Directory(children) = &self.nodes[0].content else {
             unreachable!()
         };
@@ -1023,6 +1044,21 @@ async fn follow(
         }
         notified.await;
     }
+}
+
+fn valid_actor_name(actor: &str) -> io::Result<()> {
+    if actor.is_empty()
+        || actor.len() > 64
+        || !actor
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid actor name",
+        ));
+    }
+    Ok(())
 }
 
 fn valid_mount_name(name: &str) -> io::Result<()> {
