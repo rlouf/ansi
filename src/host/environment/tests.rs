@@ -147,6 +147,33 @@ fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
         0
     );
     assert!(first.stdout.starts_with("/\n"));
+    let toolset = run(
+        "first",
+        &a,
+        r#"(set -e
+for path in /boot /etc /sys /mnt /media /opt /root /srv /var /lost+found /usr/share /usr/sbin /run/agent-toolset; do
+    test ! -e "$path"
+done
+for name in bash cat ls jq rg fd ast-grep call; do
+    test -x "/bin/$name"
+done
+for name in apt apt-get bwrap socat curl; do
+    test ! -e "/bin/$name"
+    test ! -e "/usr/bin/$name"
+done
+printf '{"value":42}' | jq -Mr .value
+printf 'needle\n' | rg --color never needle
+printf 'printf script-ok' > /tmp/toolset-script
+/bin/bash /tmp/toolset-script
+test ! -w /bin/bash
+ls -1 /)"#,
+    );
+    assert_eq!(toolset.status, 0, "{}\n{}", toolset.stdout, toolset.stderr);
+    assert!(
+        toolset.stdout.starts_with("42\nneedle\nscript-ok"),
+        "{:?}",
+        toolset.stdout
+    );
     let shared = run(
         "same-workspace",
         &a,

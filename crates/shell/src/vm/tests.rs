@@ -177,10 +177,8 @@ fn cloud_init_runs_the_guest_as_an_unprivileged_user_from_root() {
     assert!(data.contains(
         "mkdir -p /workspace /run/agent-workspaces /run/agent-runtime /run/agent-9p-mount /agent"
     ));
-    assert!(data.contains("ln -s /agent/help /help"));
-    assert!(data.contains("ln -s /agent/self /self"));
-    assert!(data.contains("ln -s /agent/skills /skills"));
-    assert!(data.contains("ln -s /agent/tools /tools"));
+    assert!(data.contains("/bin/bash /run/agent-runtime/toolset.sh /opt/ansi-toolset"));
+    assert!(!data.contains("ln -s /agent/help /help"));
     assert!(data.contains("modprobe 9pnet_fd"));
     assert!(data.contains("modprobe 9p"));
     assert!(data.contains("--guest-9p-adapter /run/agent-9p/9p.sock"));

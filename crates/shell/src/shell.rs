@@ -62,7 +62,7 @@ pub(crate) fn sandboxed_shell_command(workspace: &Path, actor: &Path) -> io::Res
             "ALL",
             "--die-with-parent",
             "--ro-bind",
-            "/",
+            crate::GUEST_TOOLSET_ROOT,
             "/",
             "--perms",
             "0755",

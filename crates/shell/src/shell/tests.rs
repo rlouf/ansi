@@ -80,7 +80,7 @@ fn bubblewrap_constructs_a_private_filesystem_view() {
             "ALL",
             "--die-with-parent",
             "--ro-bind",
-            "/",
+            "/opt/ansi-toolset",
             "/",
             "--perms",
             "0755",
