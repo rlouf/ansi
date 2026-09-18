@@ -100,42 +100,5 @@ receipt remains recoverable with the same key. The global admission bound is
 
 ### Calling filesystem tools
 
-The guest's `call` command accepts JSON inline or from stdin. Relative service
-names resolve under `/tools`; absolute service paths remain supported.
-
-```bash
-call web/search --help
-call web/search --schema
-call web/search '{"query":"9P"}'
-call web/search <request.json
-call -o results.json web/search '{"query":"9P"}'
-```
-
-`-o` publishes a complete successful result atomically and refuses an existing
-file, including a symlink. Add `--force` to replace it. The default publication
-uses a hard link within the destination directory, so the destination filesystem
-must support hard links. A failed publication preserves the existing file and
-reports recovery information. When stderr is a terminal, successful saves print
-`Saved result to results.json` there; stdout stays empty. Redirected stderr stays
-quiet on success. Ordinary shell redirection still has ordinary shell semantics.
-
-Long-running invocations can be submitted and managed separately:
-
-```bash
-invocation=$(call --no-wait --key research web/search '{"query":"9P"}')
-call status "$invocation"
-call wait "$invocation" -o results.json
-call cancel "$invocation"
-```
-
-`--no-wait` prints the absolute invocation directory as soon as admission succeeds.
-`status` reads its status JSON; `wait` blocks for completion and delivers only a
-successful result; `cancel` requests cancellation without waiting for completion.
-Interrupting `wait` stops only the local wait. The invocation path can be reused
-with `wait`; retry submission with the same `--key` and identical JSON to recover
-when the receipt was lost. A fresh call without a key starts a new invocation.
-
-Service failure payloads are retained on stderr, with the invocation path and
-submission key when known. Admission errors may surface as generic filesystem
-write errors; `call` points to `--schema` rather than fabricating a field error
-or a corrected example. Service-specific flags are not interpreted.
+The guest's `call` command is documented once, in
+[the command contract](../../../crates/shell/CALL.md).
