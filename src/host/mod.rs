@@ -1,4 +1,9 @@
-//! Composes operating-system services for the native ansi application.
+//! Composes operating-system services for the native ansi application: the
+//! runtime actor and its lanes, the scheduler, the interactive host, the
+//! server that serves the namespace, project revisions, the Codex login
+//! store, and plugins. The journal vocabulary the runtime appends is the
+//! appendix of `spec/journal-v0.md`; the `ansi.*` event types there are
+//! format identities and keep their names.
 
 use std::fmt;
 

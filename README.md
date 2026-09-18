@@ -120,7 +120,7 @@ agent commands and results for inspection.
 
 Services are reached from the agent's shell with `call /tools/...`. Profiles
 using `api = "codex-responses"` expose `call /tools/web/search`; search runs
-through the Responses endpoint. Provider credentials stay in the broker.
+through the Responses endpoint. Provider credentials stay on the host.
 
 On first use, ANSI prepares the VM before reading stdin, so piped evidence
 survives setup. The bundled VM supports Apple Silicon macOS and Linux with KVM. Other
@@ -276,13 +276,11 @@ call /tools/gmail/search_threads '{"query":"is:unread","view":"THREAD_VIEW_MINIM
 call -o search.json /tools/gmail/search_threads <request.json
 ```
 
-In the VM, `call` operates on mounted files. In the host shell, it accesses the
-same 9P service objects through a session lease; macOS needs no filesystem mount.
-Both paths preserve complete MCP results, invocation IDs, and journaled recovery.
-Host-side `call` needs Bash and jq. Results can be filtered locally or saved without
-entering the model's context. `-o` saves atomically; add `--force` to replace an
-existing file. `--no-wait` returns an invocation path for `call status`, `call wait`,
-or `call cancel`. Interrupting a wait does not cancel remote work.
+In the VM, `call` operates on the mounted `/tools` files; in the host shell it
+reaches the same 9P objects through the shell's plugin lease, with no mount.
+Results can be filtered locally or saved without entering the model's context.
+[The command contract](crates/shell/CALL.md) has its options, recovery rules,
+and exit codes.
 
 The built-in agent may use installed plugins. Declared agents select their grants:
 
@@ -366,73 +364,39 @@ lease, and each turn pins its own archived project revision. `ansi status` and
 Running `ansi serve` while that host is running explicitly activates its
 workspace's schedules without interrupting existing session work.
 
-While a server is running, plain `ansi` attaches to it: turns are submitted to
-the server over its Unix socket and followed through its event notifications,
-while history and inspection read the shared database directly.
+While a server is running, plain `ansi` attaches to it: a turn is a line
+written to the session's `ctl` in the runtime's 9P namespace and followed by
+reading the session's `events` file. `ansi sessions`, `ansi events`, and
+`ansi queue` read the shared database read-only.
 
-## How it works
-
-The runtime is a journal-v0 store in SQLite with queues,
-attempts, and claims (`crates/dispatch`), a provider-neutral agent runner
-(`crates/agent`), agent manifests (`crates/manifest`), and a 9P file server
-(`crates/ninep`), all over content-addressed substrate identities
-(`crates/substrate`). Every session is a directory: the model inside the VM
-and the person at the terminal read and steer it through the same files,
-and there is no other protocol. ansi adds the interactive host, which
-attaches to that runtime's socket whether the runtime is a detached server
-or one the client started inside its own process for an `--ephemeral` run.
-Only the runtime process opens the store. The shell
-boundary (`crates/executor`) is where the one action, a bash command, runs
-with bounded capture, so a sandbox is a wrapper command rather than a change
-to the agent.
-
-The specifications and their conformance vectors are under `spec/`.
-
-## Development
-
-```bash
-cargo fmt --all -- --check
-cargo test --workspace --all-targets --locked
-cargo test --workspace --doc --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
-```
-
-CI runs every command above on Linux and macOS, plus a build on the minimum
-supported Rust version.
-
-## License
-
-Apache-2.0
-
-## Linux VM execution (Apple Silicon)
+## The VM
 
 ```sh
 cd /path/to/project
 ansi 'Read /help, then inspect this project'
 ```
 
-ANSI prepares and caches the VM on first use; subsequent runs reuse the image.
-Homebrew is required for vfkit. Source builds also prepare the Linux executor
-automatically. One VM serves all agent sessions within the runtime, with the
-selected project at `/workspace` and ANSI's 9P environment at `/help`, `/self`,
-`/skills`, and `/tools`. New sessions use `~/.ansi/ansi.sqlite`; add
-`--continue` to resume a previous conversation. A supplied prompt returns after
-one turn; plain `ansi` opens the REPL. Bash state lasts until the runtime exits.
-See [the backend notes](src/host/shell_backend/README.md) for scope and overrides.
+Every agent Bash command runs in a Linux VM: one-shot, interactive, and
+ephemeral sessions alike, with no host-shell fallback. ANSI prepares and
+caches the VM on first use and reuses the image after; on macOS it needs
+Homebrew for vfkit, and on Linux QEMU with KVM (see
+[the Linux launcher notes](crates/shell/LINUX.md)). One VM serves every
+session in the runtime. Each session has its own persistent Bash that starts
+at `/`, where `/help`, `/self`, `/skills`, `/tools`, and `/agents` describe
+the environment, with the invoking workspace mounted read/write at
+`/workspace`; edits there change the host project. Shell variables and
+directory changes persist within a session, and after shell state is lost
+the replacement shell starts at `/` again. Bash state lasts until the runtime
+exits; closing a frontend leaves its session and its Bash alive, and
+`ansi stop` stops the runtime with its VM. Run `ansi restart` after upgrading
+an older runtime. [The backend notes](src/host/shell_backend/README.md) cover
+scope and overrides.
 
-Persistent REPLs are clients of a background runtime. Closing a frontend leaves
-its session and VM Bash alive. `--ephemeral` runs last for the client process lifetime. Stop the VM runtime with:
+### Attaching to a session
 
 ```bash
-ansi stop
-```
-
-Attach another conversational frontend or take control of an existing VM Bash:
-
-```bash
-ansi attach SESSION_ID
-ansi attach --shell SESSION_ID
+ansi attach SESSION_ID          # conversation and progress
+ansi attach --shell SESSION_ID  # take control of its VM Bash
 ```
 
 An attached REPL reads nothing from disk: the session's turns, history, pinned
@@ -482,15 +446,37 @@ Delegation trees also default to `jobs.max_executing: 8`, configurable in an
 agent's manifest. Limits recorded in already-admitted jobs remain unchanged.
 There are no per-provider concurrency limits.
 
-### VM execution
+## How it works
 
-Agent Bash commands always execute in the Linux VM, including one-shot,
-interactive, and ephemeral sessions. New shells start at `/`, where `/help`,
-`/self`, `/skills`, and `/tools` describe the environment. The invoking workspace
-is mounted read/write at `/workspace`; edits there change the host project.
-Shell variables and directory changes persist within a session. After shell
-state is lost, the replacement shell starts at `/` again.
+The runtime is a journal-v0 store in SQLite with queues,
+attempts, and claims (`crates/dispatch`), a provider-neutral agent runner
+(`crates/agent`), agent manifests (`crates/manifest`), and a 9P file server
+(`crates/ninep`), all over content-addressed substrate identities
+(`crates/substrate`). Every session is a directory: the model inside the VM
+and the person at the terminal read and steer it through the same files,
+and there is no other protocol. ansi adds the interactive host, which
+attaches to that runtime's socket whether the runtime is a detached server
+or one the client started inside its own process for an `--ephemeral` run.
+Only the runtime process opens the store. The shell
+boundary (`crates/executor`) is where the one action, a bash command, runs
+with bounded capture, so a sandbox is a wrapper command rather than a change
+to the agent.
 
-VM setup failure stops execution; ANSI has no host-shell fallback. Use
-`cargo run -- restart` after upgrading an older runtime to activate VM-only
-execution.
+The specifications and their conformance vectors are under `spec/`.
+
+## Development
+
+```bash
+cargo fmt --all -- --check
+cargo test --workspace --all-targets --locked
+cargo test --workspace --doc --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+```
+
+CI runs every command above on Linux and macOS, plus a build on the minimum
+supported Rust version.
+
+## License
+
+Apache-2.0

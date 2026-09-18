@@ -18,11 +18,11 @@ Linux uses QEMU/KVM and requires QEMU and `cloud-localds` to be installed first.
 Its image cache lives under `${XDG_CACHE_HOME:-$HOME/.cache}/ansi/vm-v1/linux-ARCH`.
 See [Linux launcher setup](../../../crates/shell/LINUX.md) for prerequisites.
 
-The runtime runs in the foreground. VM sessions use `~/.ansi/vm.sqlite` by
-default so an existing native runtime cannot capture the invocation. Use
-`--continue` or `--resume` to continue a recorded conversation, `--ephemeral`
-for a disposable run, or `--session-store` to choose another store. An explicitly
-selected store already served by another runtime is rejected. On a terminal, the shared numbered REPL stays open after the initial prompt.
+Sessions use `~/.ansi/ansi.sqlite` by default; `--session-store` chooses
+another store, `--continue` or `--resume` continues a recorded conversation,
+and `--ephemeral` makes a disposable run. A store already served by another
+runtime is rejected. On a terminal, the shared numbered REPL stays open after
+the initial prompt.
 Use Ctrl-C to interrupt a running turn, Ctrl-D or `/quit` to exit. Both the
 conversation and persistent Bash session survive between turns. Pipes and
 `--jsonl` remain one-shot.
@@ -35,23 +35,24 @@ image intact. Explicit `MINIMAL_VM_IMAGE` overrides remain caller-managed.
 Restart the VM runtime after upgrading to use the new image.
 
 The model stays on the host. Its Bash calls run in a persistent guest session,
-initially at `/`. `/help`, `/self`, `/skills`, and `/tools` are provided
-by ANSI over 9P. The host mounts authorized tools, currently web search for Codex Responses
-models. Host CLI commands, plugin shims, and direct network access are not
+initially at `/`. `/help`, `/self`, `/skills`, `/tools`, and `/agents` are
+provided by ANSI over 9P. The host mounts the tools the agent is granted: web
+search for Codex Responses models, installed plugins, and the session's
+`agents/` directory for delegation. Host CLI commands, plugin shims, and direct network access are not
 available in the guest.
 
 One controller and one VM are shared across agent sessions in that runtime.
 Different sessions can execute concurrently, while each has its own Bash state
 and selected workspace. VM startup is lazy, on the first Bash call. The current
-runner accepts at most 16 sessions and requires distinct active workspaces.
+runner accepts at most 16 sessions; several may share one workspace.
 
-The trusted guest broker receives the host root through VirtioFS on macOS or
+The trusted guest executor receives the host root through VirtioFS on macOS or
 9P over virtio on Linux so it can
 select arbitrary canonical project paths without restarting the VM. Each Bash
-sandbox sees only its selected project at `/workspace`; the broker's host tree
+sandbox sees only its selected project at `/workspace`; the executor's host tree
 is hidden. The guest runs as the invoking host user's UID. Relative selectors
-reject traversal, and resolved workspaces must remain beneath the broker root.
-The broker is trusted; its mount is broader than an individual Bash namespace.
+reject traversal, and resolved workspaces must remain beneath the executor's root.
+The guest executor is trusted; its mount is broader than an individual Bash namespace.
 
 Timeout or interruption terminates the affected Bash session. Other sessions
 continue. The next call reopens a fresh shell and reports that previous state
@@ -99,42 +100,5 @@ receipt remains recoverable with the same key. The global admission bound is
 
 ### Calling filesystem tools
 
-The guest's `call` command accepts JSON inline or from stdin. Relative service
-names resolve under `/tools`; absolute service paths remain supported.
-
-```bash
-call web/search --help
-call web/search --schema
-call web/search '{"query":"9P"}'
-call web/search <request.json
-call -o results.json web/search '{"query":"9P"}'
-```
-
-`-o` publishes a complete successful result atomically and refuses an existing
-file, including a symlink. Add `--force` to replace it. The default publication
-uses a hard link within the destination directory, so the destination filesystem
-must support hard links. A failed publication preserves the existing file and
-reports recovery information. When stderr is a terminal, successful saves print
-`Saved result to results.json` there; stdout stays empty. Redirected stderr stays
-quiet on success. Ordinary shell redirection still has ordinary shell semantics.
-
-Long-running invocations can be submitted and managed separately:
-
-```bash
-invocation=$(call --no-wait --key research web/search '{"query":"9P"}')
-call status "$invocation"
-call wait "$invocation" -o results.json
-call cancel "$invocation"
-```
-
-`--no-wait` prints the absolute invocation directory as soon as admission succeeds.
-`status` reads its status JSON; `wait` blocks for completion and delivers only a
-successful result; `cancel` requests cancellation without waiting for completion.
-Interrupting `wait` stops only the local wait. The invocation path can be reused
-with `wait`; retry submission with the same `--key` and identical JSON to recover
-when the receipt was lost. A fresh call without a key starts a new invocation.
-
-Service failure payloads are retained on stderr, with the invocation path and
-submission key when known. Admission errors may surface as generic filesystem
-write errors; `call` points to `--schema` rather than fabricating a field error
-or a corrected example. Service-specific flags are not interpreted.
+The guest's `call` command is documented once, in
+[the command contract](../../../crates/shell/CALL.md).

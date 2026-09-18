@@ -1,10 +1,5 @@
 # ansi-dispatch
 
-Direct session requests can retain authored lock keys. A waiting runtime worker
-may suspend those locks while keeping its fenced invocation claim, then
-atomically reacquire all of them before continuing. Conflicting or stale claims
-cannot partially acquire locks or resume execution.
-
 `ansi-dispatch` owns the durable runtime boundary below authored ansi agents.
 Its current surface provides:
 
@@ -20,6 +15,11 @@ Its current surface provides:
 
 The native `ansi` host converts verified authored manifests into these runtime
 routes. Dispatch remains independent of the complete authoring model.
+
+Direct session requests can retain authored lock keys. A waiting runtime worker
+may suspend those locks while keeping its fenced invocation claim, then
+atomically reacquire all of them before continuing. Conflicting or stale claims
+cannot partially acquire locks or resume execution.
 
 The SQLite connection stays private so journal appends and runtime projections
 can share one transaction owner. File-backed databases use WAL mode,
