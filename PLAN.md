@@ -101,7 +101,7 @@ the diffs do not overlap.
 model reaches it over 9P. Same journal, two protocols, two ways to
 subscribe, two ways to fall behind.
 
-**Steps.** Build `/agents` as designed in observations.md: create, steer,
+**Steps.** Build `/agents` as the design notes sketched it: create, steer,
 and observe sessions through files, backed by the same session-control
 actions and the reader pool. Then serve the session's own view through
 the same filesystem, so a frontend reads what the model reads rather than

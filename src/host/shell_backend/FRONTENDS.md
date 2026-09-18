@@ -41,9 +41,6 @@ waiting at foreground-command boundaries, lease revocation, stale generations,
 explicit recovery, and conversation continuation after all original frontends
 have disconnected.
 
-See [the refactoring plan](REFACTORING.md) for consolidating ownership, transport,
-recovery, and observation while preserving these behaviors.
-
 ## Ownership transition core
 
 The host represents a terminal lease as attaching, attached, or detaching.
