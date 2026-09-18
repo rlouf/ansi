@@ -288,3 +288,59 @@ longer has a door to explain.
 Every step: its own worktree and branch, lint clean, full suite green,
 one logical change per commit, and a sentence in ARCHITECTURE.md updated
 the same day so the story never lags the code.
+
+## Later: context as a file, not a summary
+
+Not planned. Written down because a model running with `cwd: /` and its
+history mounted arrived at it unprompted, and the shape is worth keeping.
+
+Compaction replaces the past with a lossy summary, and a summary is a
+write: it can turn a doubt into a fact, drop provenance, and omit what
+later matters. Here the complete record already exists, as
+`/agents/self/events` with cursors and `/agents/self/turns/N/` with each
+input and answer. So the model need not rewrite anything; it can choose a
+working set for the next call and leave the rest addressable. The model's
+own sketch:
+
+```text
+/agents/self/context/
+├── current.json       # event ranges and artifacts selected for the next call
+├── pins.json          # what must stay present
+├── open-loops.json    # unresolved tasks, questions, promises
+├── proposals/         # requested changes to the working set
+└── checkpoints/       # earlier working sets, for rollback
+```
+
+with a selection such as `{"include": [{"turns": [15, 16]}, {"events":
+{"cursor_after": 3180}}, {"file": "..."}], "retrieve_on_demand":
+[{"turns": [1, 14]}], "reason": "..."}`. Its invariants: the journal is
+immutable, pruning changes attention and not history; policy and the
+user's current instructions cannot be pruned; a user's pin outranks the
+model's choice; open work stays visible; a selection cites events rather
+than restating them; every decision is recorded and reversible; omitted
+material can be reopened during a turn; and the harness keeps a small
+mandatory baseline so one bad selection cannot leave the model lost. The
+model proposes the working set; the harness validates it, enforces pins
+and budgets, and records what was actually supplied.
+
+What holds: selection is a read plan, and a read plan can be diffed,
+replayed, and audited where a paragraph cannot. Propose-and-enforce is the
+whole safety argument. And it maps onto the tree as it stands: numbered
+turns, a cursor per event, the session index as the index layer.
+
+What to change before building it. A directory of files per call is the
+journal again, worse: a proposal should be an event on the session's
+`ctl`, and the working set of turn N a projection at `turns/N/context`,
+so rollback is "the selection turn 14 used" and nothing new is stored.
+The invariants have two owners and should be listed as two lists: the
+harness enforces pins, budgets, and the baseline; the model only proposes
+and retrieves. And retrieval needs a cost: a proposal carries a budget,
+and the harness refuses a retrieval that exceeds it rather than
+truncating in silence, or the model learns that omitting and reopening
+are both free and never prunes at all.
+
+The smallest real step is one op and one file: `context` on the session's
+`ctl` records a proposal as an event, and `turns/N/context` shows the
+selection that turn was given. The rest is runtime policy. It is a second
+product on top of the first, and the first still has a VM path nobody has
+run; it waits.
