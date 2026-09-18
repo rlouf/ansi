@@ -6,7 +6,6 @@
 //! tool calls render, and sessions can be listed, switched, and forked.
 
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -327,82 +326,6 @@ fn shell_binding_resumes_before_a_model_turn_exists() {
     assert!(dispatch.list_queue_items().unwrap().is_empty());
     host.shutdown().unwrap();
     assert!(fixture.requests().is_empty());
-}
-
-#[test]
-fn shell_commands_enter_cas_before_any_model_request() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("dispatch.sqlite");
-    let source = "printf 'never executed by capture'\nexit 7";
-    for (id, status, completed) in [
-        ("human-1", "-", "-"),
-        ("human-1", "7", "20"),
-        ("human-1", "7", "20"),
-        ("human-2", "-", "-"),
-    ] {
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ansi"))
-            .arg("__shell-record")
-            .arg(&database)
-            .args(["capture-session", id])
-            .arg(directory.path())
-            .args(["10", status, completed])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(source.as_bytes())
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(output.stdout.is_empty());
-    }
-    let dispatch = ansi_dispatch::Dispatch::open(&database).unwrap();
-    let events = dispatch
-        .list_events(&ansi_journal::EventFilter::default())
-        .unwrap();
-    assert_eq!(events.len(), 3);
-    let mut addresses = Vec::new();
-    for event in &events {
-        assert_eq!(event.event_type, "ansi.shell.command");
-        assert!(!event.payload.contains_key("command"));
-        let address = event.payload["object_id"]
-            .as_str()
-            .expect("capture-time CAS reference");
-        let object = dispatch
-            .trace_object(address)
-            .unwrap()
-            .expect("durable command object");
-        assert_eq!(object.schema, "ansi.shell_command.v1");
-        assert_eq!(object.data["command"], source);
-        assert_eq!(object.data["actor"], "human");
-        assert_eq!(object.data["cwd"], directory.path().to_str().unwrap());
-        assert_eq!(object.content_address().unwrap().to_string(), address);
-        addresses.push(address.to_owned());
-    }
-    assert_ne!(addresses[0], addresses[1]);
-    assert_ne!(addresses[0], addresses[2]);
-    let start = dispatch.trace_object(&addresses[0]).unwrap().unwrap();
-    assert!(start.data["completed_ms"].is_null());
-    assert!(start.data["exit_code"].is_null());
-    let records = Projection::new(&dispatch)
-        .shell_commands("capture-session", 0)
-        .unwrap();
-    assert_eq!(records.len(), 2);
-    assert_eq!(records[0].id, "human-1");
-    assert_eq!(records[0].exit_code, Some(7));
-    assert_eq!(records[1].id, "human-2");
-    assert_eq!(records[1].completed_ms, None);
-    assert_eq!(records[1].exit_code, None);
-    assert!(dispatch.list_queue_items().unwrap().is_empty());
 }
 
 #[test]

@@ -62,10 +62,14 @@ every batch. Writes go to the runtime actor. A frontend's read therefore
 completes while the actor is busy committing someone else's turn.
 
 What a frontend states about a session, its name, a fork at one of its
-turns, the shell bound to it, a command that shell ran, the calls a crash
-left open, goes to the session's `ctl` as one line each, and the actor
-judges it there: a taken name is refused once, by the one place that sees
-every name. No client appends a session fact of its own making. The root's
+turns, the shell bound to it, a command that shell ran, goes to the
+session's `ctl` as one line each, and the actor judges it there: a taken
+name is refused once, by the one place that sees every name. No client
+appends a session fact of its own making, and no client opens the store to
+write: the CLI's rename and the integrated shell's bind and record start a
+runtime when none serves. What a lost runtime left open, a tool call or an
+agent command without a result, the next runtime closes when it starts,
+so the model sees it on its next turn and nothing is re-run. The root's
 `journal/publish` is for what comes from outside, routed by the project's
 rules, and refuses a fact that names a session.
 

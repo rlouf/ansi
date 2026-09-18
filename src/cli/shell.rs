@@ -20,9 +20,7 @@ use super::entry::{protect_root_command_typos, reject_run_options};
 use super::inspect::open_dispatch;
 use super::session::served_socket;
 use super::{CliError, session_backend_error, usage_error};
-use crate::host::{
-    Backend, Projection, ShellCommandRecord, shell_binding_event, shell_command_event,
-};
+use crate::host::{Backend, Projection, ShellCommandRecord};
 use crate::ui::terminal::{MAX_STDIN_BYTES, zsh};
 
 const JOB_EXECUTOR_SCRIPT: &str = include_str!("shell/executor.bash");
@@ -304,6 +302,26 @@ fn record_command(
             "shell command exceeds 1 MiB or contains a NUL byte",
         ));
     }
+    let record = command_record(session, id, cwd, started, status, completed, command)?;
+    record_shell_fact(
+        database,
+        &ShellFact::Command(Box::new(record)),
+        BINDING_TIMEOUT,
+    )?;
+    Ok(0)
+}
+
+/// One state of a command the person ran, as the shell reports it: a
+/// status of `-` means the command was submitted and has not completed.
+fn command_record(
+    session: &str,
+    id: &str,
+    cwd: &str,
+    started: &str,
+    status: &str,
+    completed: &str,
+    command: String,
+) -> Result<ShellCommandRecord, CliError> {
     let exit_code = if status == "-" {
         None
     } else {
@@ -313,7 +331,7 @@ fn record_command(
                 .map_err(|error| usage_error(format!("invalid status: {error}")))?,
         )
     };
-    let record = ShellCommandRecord {
+    Ok(ShellCommandRecord {
         cursor: 0,
         object_id: None,
         id: id.to_owned(),
@@ -344,13 +362,7 @@ fn record_command(
         }
         .to_owned(),
         executed: true,
-    };
-    record_shell_fact(
-        database,
-        &ShellFact::Command(Box::new(record)),
-        BINDING_TIMEOUT,
-    )?;
-    Ok(0)
+    })
 }
 
 /// Streams the agent's completed commands after `after` as NUL-separated
@@ -468,9 +480,9 @@ enum ShellFact {
     Command(Box<ShellCommandRecord>),
 }
 
-/// States `fact` through the serving runtime's session `ctl`, waiting at
-/// most `deadline` for it; with no runtime serving, it is appended to the
-/// database directly.
+/// States `fact` through the runtime's session `ctl`, waiting at most
+/// `deadline` for a reply; a runtime is started when none serves. The
+/// runtime is the store's only writer.
 fn record_shell_fact(
     database: &Path,
     fact: &ShellFact,
@@ -479,23 +491,56 @@ fn record_shell_fact(
     if let Some(parent) = database.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    if let Some(socket) = served_socket(database)? {
-        let backend =
-            Backend::attach_with_timeout(&socket, deadline).map_err(session_backend_error)?;
-        match fact {
-            ShellFact::Bind { session, workspace } => backend.bind_shell(session, workspace),
-            ShellFact::Command(record) => backend.record_command(&record.session, record),
-        }
-        .map_err(session_backend_error)?;
-    } else {
-        let event = match fact {
-            ShellFact::Bind { session, workspace } => {
-                shell_binding_event(session, workspace, chrono::Utc::now().timestamp_millis())
-            }
-            ShellFact::Command(record) => shell_command_event(&record.session, record),
-        };
-        let mut dispatch = Dispatch::open(database).map_err(session_backend_error)?;
-        crate::host::append_session_event(&mut dispatch, event).map_err(session_backend_error)?;
+    let socket = match served_socket(database)? {
+        Some(socket) => socket,
+        None => super::serve::ensure_runtime(&fact_workspace(database, fact)?, database)?,
+    };
+    let backend = Backend::attach_with_timeout(&socket, deadline).map_err(session_backend_error)?;
+    match fact {
+        ShellFact::Bind { session, workspace } => backend.bind_shell(session, workspace),
+        ShellFact::Command(record) => backend.record_command(&record.session, record),
     }
-    Ok(())
+    .map_err(session_backend_error)
+}
+
+/// The workspace a runtime serves for `fact`: a binding names its own, and
+/// a command's is the one its shell was bound to.
+fn fact_workspace(database: &Path, fact: &ShellFact) -> Result<PathBuf, CliError> {
+    match fact {
+        ShellFact::Bind { workspace, .. } => Ok(workspace.clone()),
+        ShellFact::Command(record) => {
+            if !database.exists() {
+                return Err(usage_error("the shell is not bound to a session"));
+            }
+            let dispatch = Dispatch::open_read_only(database).map_err(session_backend_error)?;
+            Projection::new(&dispatch)
+                .shell_bindings()
+                .map_err(session_backend_error)?
+                .remove(&record.session)
+                .ok_or_else(|| usage_error("the shell is not bound to a session"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_is_submitted_until_its_status_arrives() {
+        let submitted =
+            command_record("s", "human-1", "/w", "10", "-", "-", "exit 7".into()).unwrap();
+        assert_eq!(submitted.outcome, "submitted");
+        assert_eq!(submitted.completed_ms, None);
+        assert_eq!(submitted.exit_code, None);
+        assert!(submitted.executed);
+        let completed =
+            command_record("s", "human-1", "/w", "10", "7", "20", "exit 7".into()).unwrap();
+        assert_eq!(completed.outcome, "completed");
+        assert_eq!(completed.completed_ms, Some(20));
+        assert_eq!(completed.exit_code, Some(7));
+        assert_eq!(completed.cwd, PathBuf::from("/w"));
+        assert!(command_record("s", "human-1", "/w", "ten", "-", "-", String::new()).is_err());
+        assert!(command_record("s", "human-1", "/w", "10", "x", "20", String::new()).is_err());
+    }
 }
