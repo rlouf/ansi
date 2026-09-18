@@ -1,6 +1,13 @@
-//! What a restarted runtime does with children the previous one left
-//! behind: interrupts claimed work, resumes runs, finishes cancellations.
+//! What a restarted runtime does with what the previous one left behind:
+//! children with claimed work are interrupted, their runs resumed, their
+//! cancellations finished; and in every session, a tool call or an agent
+//! command without a result is closed, so nothing waits on a runtime that
+//! is gone and nothing is re-run.
 use super::*;
+use crate::host::Projection;
+use crate::host::interactive::shell_command_event;
+use crate::host::projection::{TOOL_COMPLETED_EVENT, TOOL_FAILED_EVENT, TOOL_STARTED_EVENT};
+use crate::host::timeline::SHELL_COMMAND_EVENT;
 
 pub(in crate::host::runtime) fn recover_interrupted_children(
     dispatch: &mut Dispatch,
@@ -309,6 +316,138 @@ pub(super) fn recover_session_cancellations(
                 )?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Closes what the lost runtime left without a result in every session:
+/// the tool calls it started and the agent commands it ran. Only the
+/// sessions with something open are visited, found by three reads of the
+/// journal by event type.
+pub(in crate::host::runtime) fn recover_open_calls(
+    dispatch: &mut Dispatch,
+) -> Result<(), RuntimeError> {
+    let by_type = |dispatch: &Dispatch, event_type: &str| {
+        dispatch.list_events(&EventFilter {
+            event_type: Some(event_type.to_owned()),
+            ..EventFilter::default()
+        })
+    };
+    let mut closed = BTreeSet::new();
+    for event_type in [TOOL_COMPLETED_EVENT, TOOL_FAILED_EVENT] {
+        for event in by_type(dispatch, event_type)? {
+            if let Some(id) = event.payload.get("tool_call_id").and_then(Value::as_str) {
+                closed.insert(id.to_owned());
+            }
+        }
+    }
+    let mut sessions = BTreeSet::new();
+    for event in by_type(dispatch, TOOL_STARTED_EVENT)? {
+        let open = event
+            .payload
+            .get("tool_call_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !closed.contains(id));
+        if open && let Some(session) = event.session_id {
+            sessions.insert(session);
+        }
+    }
+    for event in by_type(dispatch, SHELL_COMMAND_EVENT)? {
+        if event.payload.get("actor").and_then(Value::as_str) == Some("agent")
+            && let Some(session) = event.session_id
+        {
+            sessions.insert(session);
+        }
+    }
+    for session in sessions {
+        recover_open_calls_in(dispatch, &session)?;
+    }
+    Ok(())
+}
+
+/// Finishes what the lost runtime left open in `session`, when nothing runs
+/// in it: an agent command without an outcome is recorded as unknown, and a
+/// tool call without a result as interrupted, so the model sees it on the
+/// next turn. Nothing is re-run.
+fn recover_open_calls_in(dispatch: &mut Dispatch, session: &str) -> Result<(), RuntimeError> {
+    let running = session
+        .parse::<ansi_dispatch::SessionId>()
+        .ok()
+        .and_then(|id| dispatch.session_status(&id).ok())
+        .is_some_and(|status| status.active_run_id().is_some());
+    if running {
+        return Ok(());
+    }
+    let (started, records) = {
+        let projection = Projection::new(dispatch);
+        let mut started: BTreeMap<String, Event> = BTreeMap::new();
+        for event in projection.session_events(session)? {
+            let Some(call_id) = event.payload.get("tool_call_id").and_then(Value::as_str) else {
+                continue;
+            };
+            if event.event_type == TOOL_STARTED_EVENT {
+                started.insert(call_id.to_owned(), event.clone());
+            }
+            if event.event_type == TOOL_COMPLETED_EVENT || event.event_type == TOOL_FAILED_EVENT {
+                started.remove(call_id);
+            }
+        }
+        (started, projection.shell_commands(session, 0)?)
+    };
+    let now = current_time_ms()?;
+    for mut record in records {
+        if record.actor != "agent" || record.completed_ms.is_some() {
+            continue;
+        }
+        record.completed_ms = Some(now);
+        record.outcome = if record.executed {
+            "unknown"
+        } else {
+            "not_executed"
+        }
+        .to_owned();
+        crate::host::append_session_event(dispatch, shell_command_event(session, &record))?;
+    }
+    for (call_id, call) in started {
+        let name = call
+            .payload
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("tool")
+            .to_owned();
+        let mut payload = serde_json::json!({
+            "tool_call_id": call_id,
+            "name": name,
+            "status": "interrupted",
+            "result": {
+                "ok": false,
+                "error": {
+                    "code": "interrupted",
+                    "message": "the session ended before this call returned; its outcome is unknown",
+                },
+            },
+            "_timeline_type": "tool_result",
+        })
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+        if let Some(capability_id) = call.payload.get("capability_id") {
+            payload.insert("capability_id".to_owned(), capability_id.clone());
+        }
+        dispatch.append_trusted_event(Event::from_draft(
+            &next_event_id("interrupted"),
+            now,
+            DraftEvent {
+                event_type: TOOL_FAILED_EVENT.to_owned(),
+                source: "ansi".to_owned(),
+                payload,
+                idempotency_key: None,
+                caused_by: Some(call.id.clone()),
+                session_id: call.session_id.clone(),
+                run_id: call.run_id.clone(),
+                turn_id: call.turn_id.clone(),
+            },
+        ))?;
     }
     Ok(())
 }

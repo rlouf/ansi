@@ -572,27 +572,6 @@ impl Backend {
         Ok(())
     }
 
-    /// Asks the runtime to finish what a crash left open in the session,
-    /// and returns the names of the tool calls it recorded as interrupted.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] when the runtime refuses.
-    pub fn recover(&self, session: &str) -> Result<Vec<String>, BackendError> {
-        let reply = self.control(session, json!({"op": "recover"}))?;
-        Ok(reply
-            .get("interrupted")
-            .and_then(Value::as_array)
-            .map(|names| {
-                names
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default())
-    }
-
     /// Returns a progress source for a turn this connection is about to
     /// submit: its observations as the run reports them.
     #[must_use]

@@ -1,8 +1,7 @@
 //! The facts a frontend states about a session through its `ctl`: its
-//! name, a fork of one of its turns, the shell bound to it, a command that
-//! shell ran, and the recovery of calls a crash left without a result. Each
-//! is checked here, where the journal is, so no client writes a session
-//! fact the runtime did not judge.
+//! name, a fork of one of its turns, the shell bound to it, and a command
+//! that shell ran. Each is checked here, where the journal is, so no client
+//! writes a session fact the runtime did not judge.
 
 use super::*;
 use crate::host::Projection;
@@ -10,7 +9,6 @@ use crate::host::interactive::{
     ShellCommandRecord, fresh_session_id, session_name_event, shell_binding_event,
     shell_command_event, validate_session_name,
 };
-use crate::host::projection::{TOOL_COMPLETED_EVENT, TOOL_FAILED_EVENT, TOOL_STARTED_EVENT};
 use crate::host::timeline::FORK_EVENT;
 
 /// Names `session`, or clears its name when `name` is null. A name another
@@ -134,96 +132,4 @@ pub(super) fn record_shell_command(
     let outcome =
         crate::host::append_session_event(dispatch, shell_command_event(session, &record))?;
     Ok(serde_json::json!({"event_id": outcome.event.id, "inserted": outcome.inserted}))
-}
-
-/// Finishes what a crash left open in `session`, when nothing runs in it:
-/// an agent command without an outcome is recorded as unknown, and a tool
-/// call without a result as interrupted. Nothing is re-run. The reply names
-/// the interrupted calls so the person can be told.
-pub(super) fn recover_session(
-    dispatch: &mut Dispatch,
-    session: &str,
-) -> Result<Value, RuntimeError> {
-    let running = session
-        .parse::<ansi_dispatch::SessionId>()
-        .ok()
-        .and_then(|id| dispatch.session_status(&id).ok())
-        .is_some_and(|status| status.active_run_id().is_some());
-    if running {
-        return Ok(serde_json::json!({"interrupted": []}));
-    }
-    let (started, records) = {
-        let projection = Projection::new(dispatch);
-        let mut started: BTreeMap<String, Event> = BTreeMap::new();
-        for event in projection.session_events(session)? {
-            let Some(call_id) = event.payload.get("tool_call_id").and_then(Value::as_str) else {
-                continue;
-            };
-            if event.event_type == TOOL_STARTED_EVENT {
-                started.insert(call_id.to_owned(), event.clone());
-            }
-            if event.event_type == TOOL_COMPLETED_EVENT || event.event_type == TOOL_FAILED_EVENT {
-                started.remove(call_id);
-            }
-        }
-        (started, projection.shell_commands(session, 0)?)
-    };
-    let now = current_time_ms()?;
-    for mut record in records {
-        if record.actor != "agent" || record.completed_ms.is_some() {
-            continue;
-        }
-        record.completed_ms = Some(now);
-        record.outcome = if record.executed {
-            "unknown"
-        } else {
-            "not_executed"
-        }
-        .to_owned();
-        crate::host::append_session_event(dispatch, shell_command_event(session, &record))?;
-    }
-    let mut interrupted = Vec::new();
-    for (call_id, call) in started {
-        let name = call
-            .payload
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("tool")
-            .to_owned();
-        let mut payload = serde_json::json!({
-            "tool_call_id": call_id,
-            "name": name,
-            "status": "interrupted",
-            "result": {
-                "ok": false,
-                "error": {
-                    "code": "interrupted",
-                    "message": "the session ended before this call returned; its outcome is unknown",
-                },
-            },
-            "_timeline_type": "tool_result",
-        })
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-        if let Some(capability_id) = call.payload.get("capability_id") {
-            payload.insert("capability_id".to_owned(), capability_id.clone());
-        }
-        dispatch.append_trusted_event(Event::from_draft(
-            &next_event_id("interrupted"),
-            now,
-            DraftEvent {
-                event_type: TOOL_FAILED_EVENT.to_owned(),
-                source: "ansi".to_owned(),
-                payload,
-                idempotency_key: None,
-                caused_by: Some(call.id.clone()),
-                session_id: call.session_id.clone(),
-                run_id: call.run_id.clone(),
-                turn_id: call.turn_id.clone(),
-            },
-        ))?;
-        interrupted.push(name);
-    }
-    Ok(serde_json::json!({"interrupted": interrupted}))
 }

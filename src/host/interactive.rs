@@ -112,7 +112,6 @@ pub struct InteractiveHost {
     cancellation: Arc<AtomicBool>,
     disconnected: Arc<AtomicBool>,
     skills: SkillCatalog,
-    pending_notices: Vec<String>,
     guard: Option<tempfile::TempDir>,
     invocation: InvocationContext,
     input_evidence: Option<String>,
@@ -218,7 +217,6 @@ impl InteractiveHost {
             pending_name: None,
             cancellation: Arc::default(),
             disconnected: Arc::default(),
-            pending_notices: Vec::new(),
             guard: None,
             input_evidence: None,
             question_poll: None,
@@ -379,7 +377,6 @@ impl InteractiveHost {
             cancellation: Arc::new(AtomicBool::new(false)),
             disconnected: Arc::default(),
             skills,
-            pending_notices: Vec::new(),
             guard: None,
             input_evidence: None,
             question_poll: None,
@@ -389,7 +386,6 @@ impl InteractiveHost {
                 let session = host.resolve_session(&selector)?;
                 host.session = session;
                 host.name = host.current_name()?;
-                host.recover_interrupted_calls()?;
             }
             None => host.session = fresh_session_id(),
         }
@@ -585,9 +581,6 @@ impl SessionHost for InteractiveHost {
         request: InterpreterRequest,
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
-        for notice in std::mem::take(&mut self.pending_notices) {
-            emit(InterpreterEvent::Notice(notice));
-        }
         match request {
             InterpreterRequest::Text(text) => self.text(text, emit),
             InterpreterRequest::Command(InterpreterCommand::Fork(number)) => {

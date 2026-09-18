@@ -52,7 +52,7 @@ mod tests;
 use session_control::open_executor;
 use session_control::{
     append_child_fact, cancel_turn_tree, is_read_action, record_child_results,
-    recover_interrupted_children, session_control, session_read,
+    recover_interrupted_children, recover_open_calls, session_control, session_read,
 };
 
 const DUE_ADVANCE_LIMIT: usize = 128;
@@ -351,6 +351,7 @@ impl Runtime {
         let mut dispatch = Dispatch::open(database_path)
             .map_err(|error| RuntimeError::new(format!("cannot open native dispatch: {error}")))?;
         recover_interrupted_children(&mut dispatch)?;
+        recover_open_calls(&mut dispatch)?;
         let plugins = ServiceConfig::for_this_process()
             .map_err(|error| RuntimeError::new(format!("plugin service: {error}")))?;
         let plugins = Arc::new(LazyPluginService::new(plugins));

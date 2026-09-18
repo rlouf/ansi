@@ -71,8 +71,7 @@ and context.\n\n\
 A frontend states facts about its session through the same file: name {\"name\"} \
 names it or clears the name with null; fork {\"turn\"} forks it at a turn and the \
 reply names the new session; bind {\"workspace\"} binds a shell to it; command \
-{\"record\"} records one state of a command that shell ran; recover finishes what a \
-crash left open and names the interrupted calls. An agent cannot state them.\n";
+{\"record\"} records one state of a command that shell ran. An agent cannot state them.\n";
 
 /// The `/agents` directory of one session.
 pub(crate) struct Agents {

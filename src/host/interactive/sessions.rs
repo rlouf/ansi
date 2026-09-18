@@ -33,7 +33,6 @@ impl InteractiveHost {
         };
         self.session = session.clone();
         self.name = self.current_name()?;
-        self.recover_interrupted_calls()?;
         Ok(Some(session))
     }
 
@@ -160,20 +159,6 @@ impl InteractiveHost {
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<(), InterpreterError> {
         emit(InterpreterEvent::Inspection(inspection));
-        Ok(())
-    }
-
-    /// Marks tool calls the previous process accepted but never finished.
-    ///
-    /// A crash between a tool call and its result leaves the call without a
-    /// result event. The result is recorded as interrupted, the model sees it
-    /// on the next turn, and the person is told. Nothing is re-run.
-    pub(super) fn recover_interrupted_calls(&mut self) -> Result<(), InterpreterError> {
-        for name in self.backend.recover(&self.session)? {
-            self.pending_notices.push(format!(
-                "the previous session ended while {name} was running; its outcome is unknown and it was not re-run"
-            ));
-        }
         Ok(())
     }
 }

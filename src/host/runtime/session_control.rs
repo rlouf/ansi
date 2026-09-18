@@ -17,8 +17,8 @@ use executors::*;
 mod questions;
 use questions::*;
 mod recover;
-pub(super) use recover::recover_interrupted_children;
 use recover::*;
+pub(super) use recover::{recover_interrupted_children, recover_open_calls};
 mod admit;
 use admit::*;
 mod cancel;
@@ -63,7 +63,6 @@ enum SessionAction {
     Fork,
     Bind,
     Command,
-    Recover,
 }
 
 impl SessionAction {
@@ -440,8 +439,7 @@ pub(super) fn session_control(
         SessionAction::Name
         | SessionAction::Fork
         | SessionAction::Bind
-        | SessionAction::Command
-        | SessionAction::Recover => {
+        | SessionAction::Command => {
             if lease.is_some() {
                 return Err(RuntimeError::new(
                     "a fact about a session is stated by its frontend, not by an agent",
@@ -452,8 +450,7 @@ pub(super) fn session_control(
                 SessionAction::Name => name_session(dispatch, session, &params),
                 SessionAction::Fork => fork_session(dispatch, session, &params),
                 SessionAction::Bind => bind_shell(dispatch, session, &params),
-                SessionAction::Command => record_shell_command(dispatch, session, &params),
-                _recover => recover_session(dispatch, session),
+                _command => record_shell_command(dispatch, session, &params),
             }
         }
         SessionAction::Send => {
