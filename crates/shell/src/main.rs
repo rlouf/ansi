@@ -19,6 +19,7 @@ const EXECUTOR_PORT: u32 = 1024;
 const NINE_P_PORT: u32 = 1025;
 #[cfg(any(test, target_os = "linux"))]
 const GUEST_BWRAP: &str = "/usr/bin/bwrap";
+const GUEST_TOOLSET_ROOT: &str = "/opt/ansi-toolset";
 const GUEST_WORKSPACE_ROOT: &str = "/run/agent-workspaces";
 const GUEST_ACTOR_ROOT: &str = "/run/agent-9p-mount";
 

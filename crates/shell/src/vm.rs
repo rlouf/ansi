@@ -1,6 +1,6 @@
 #[cfg(any(test, target_os = "macos"))]
 use crate::{EXECUTOR_PORT, NINE_P_PORT};
-use crate::{GUEST_ACTOR_ROOT, GUEST_WORKSPACE_ROOT};
+use crate::{GUEST_ACTOR_ROOT, GUEST_TOOLSET_ROOT, GUEST_WORKSPACE_ROOT};
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -204,6 +204,7 @@ impl SessionPaths {
         create_private_directory(&self.runtime)?;
         copy_private_executable(&inputs.executor, &self.executor)?;
         fs::write(self.runtime.join("call"), include_str!("call.sh"))?;
+        fs::write(self.runtime.join("toolset.sh"), include_str!("toolset.sh"))?;
         fs::write(&self.user_data, cloud_init_user_data(inputs.agent_uid))?;
         let instance = self
             .root
@@ -453,14 +454,10 @@ runcmd:
       set -eu
       mkdir -p /workspace {GUEST_WORKSPACE_ROOT} /run/agent-runtime {GUEST_ACTOR_ROOT} /agent
       install -d -o agent -g agent -m 0700 {GUEST_NINE_P_DIRECTORY}
-      ln -s /agent/help /help
-      ln -s /agent/self /self
-      ln -s /agent/skills /skills
-      ln -s /agent/tools /tools
       {workspace_mount}
       {runtime_mount}
       {devices}
-      install -m 0755 /run/agent-runtime/call /usr/local/bin/call
+      /bin/bash /run/agent-runtime/toolset.sh {GUEST_TOOLSET_ROOT}
       setpriv --reuid=agent --regid=agent --init-groups --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all env -i PATH=/usr/local/bin:/usr/bin:/bin {adapter} &
       adapter_pid=$!
       trap 'kill "$adapter_pid" 2>/dev/null || true' EXIT

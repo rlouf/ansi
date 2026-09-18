@@ -34,6 +34,15 @@ accept writes; passive help, identity, and skill files remain read-only. A shell
 starts at `/` and retains its own directory and environment state. The VM
 receives no network device or inherited host environment.
 
+The shell root is assembled from a curated `/bin` and the shared libraries
+those binaries require. It does not expose the VM's Debian filesystem.
+`src/toolset.sh` selects the commands: Bash, common file/text/archive utilities,
+`jq`, `rg`, `fd`, `ast-grep`, and `call`. Add commands there to extend the toolset;
+VM startup fails if a selected executable or linked library is missing.
+`/usr/bin` and `/usr/local/bin` alias the same curated `/bin` for shebang
+compatibility. The generated root is mounted read-only; workspace scripts can
+still execute, and each session keeps private writable scratch directories.
+
 ## ANSI workspace integration
 
 This crate was imported from `macstudio:~/projects/shell`, including its
@@ -399,7 +408,8 @@ SIGINT and SIGTERM also clean up the VM and its private disk clone.
 The VM protects macOS. Inside it, every agent runs at the controller user's UID
 in a separate Bubblewrap namespace with:
 
-- the Debian root mounted read-only;
+- the curated toolset root mounted read-only, with only selected binaries and
+  their shared libraries;
 - exactly one selected worktree mounted read/write at `/workspace`;
 - exactly one ANSI-assigned 9P actor view mounted read/write at `/agent`, with
   file permissions enforced by the provider;
