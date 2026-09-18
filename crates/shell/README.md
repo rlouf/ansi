@@ -1,62 +1,51 @@
 # ANSI shell execution backend
 
-This experiment runs several isolated, persistent Bash sessions inside one
-small Linux VM on Apple Silicon macOS or Linux with KVM. The brain stays on the host and exchanges
-newline-delimited JSON with the guest over stdin and stdout.
+`ansi-shell` is the VM every agent session runs its Bash in: one small Linux
+VM per runtime on Apple Silicon macOS or Linux with KVM, one persistent Bash
+per session inside it, each in its own Bubblewrap namespace. The host is the
+controller; it exchanges newline-delimited JSON with the guest executor over a
+vsock channel and serves each session's 9P actor view over a second one. The
+same binary is the host controller on macOS and Linux and the Linux guest
+executor when invoked with a guest-mode argument.
 
-See [Linux setup](LINUX.md) for QEMU/KVM installation and launch instructions.
-The standalone walkthrough below describes the macOS vfkit backend.
+See [Linux setup](LINUX.md) for QEMU/KVM prerequisites; the sections below
+describe the macOS vfkit backend.
 
 ```text
-brain stdin/stdout
+host runtime
         |
         | JSONL
         v
-macOS controller -- executor socket -- vfkit/vsock -- Linux executor
-       |                                                 |
-9P service -- private relay -- vfkit/vsock -- broker-only actor views
-                                                         |
-                           +-----------------------------+------------------+
-                           |                                                |
-                     Bubblewrap A                                     Bubblewrap B
-                     persistent Bash                                 persistent Bash
-                           |                                                |
-host workspace root -- VirtioFS -- worktree-a                    worktree-b
+controller -- executor socket -- vfkit/vsock -- Linux executor
+       |                                            |
+9P namespace -- private relay -- vfkit/vsock -- per-session actor views
+                                                    |
+                      +-----------------------------+------------------+
+                      |                                                |
+                Bubblewrap A                                     Bubblewrap B
+                persistent Bash                                 persistent Bash
+                      |                                                |
+host workspace root -- VirtioFS -- workspace-a                   workspace-b
 
-private APFS disk clone -----------------------------------------> guest /
+private APFS disk clone ------------------------------------------> guest /
 ```
 
-The controller's working directory is a common root containing one selected
-worktree per agent. Each shell sees only its selected worktree at `/workspace`
-and its ANSI-assigned actor view at `/agent`. `/help`, `/self`, `/skills`, and
-`/tools` are stable aliases into that view. The 9P provider decides which files
-accept writes; passive help, identity, and skill files remain read-only. A shell
-starts at `/` and retains its own directory and environment state. The VM
-receives no network device or inherited host environment.
+Each shell sees only its selected workspace at `/workspace` and its session's
+actor view at `/agent`; `/help`, `/self`, `/skills`, `/tools`, and `/agents`
+are stable aliases into that view. The 9P provider decides which files accept
+writes; passive help, identity, and skill files are read-only. A shell starts
+at `/` and keeps its own directory and environment state. The VM receives no
+network device and no host environment.
 
-## ANSI workspace integration
-
-This crate was imported from `macstudio:~/projects/shell`, including its
-uncommitted working-tree changes, on 2026-09-13. Source HEAD was
-`88fd4f3` (`Add ANSI actor filesystem views`). Design notes are retained
-alongside this README. The original checkout is unchanged.
-
-The Cargo package and its executable are both `ansi-shell`. The same binary
-is the host controller on macOS and Linux, and the Linux guest executor when
-invoked with a guest-mode argument.
-From the ANSI repository root:
+ANSI prepares the image, builds or downloads the guest executor, and starts
+the controller itself; nothing below is needed for ordinary use. From the
+repository root:
 
 ```sh
 cargo test -p ansi-shell
 cargo build -p ansi-shell --release
 cargo zigbuild -p ansi-shell --release --target aarch64-unknown-linux-musl
 ```
-
-Binaries are in the workspace root's `target/` directory. In the standalone
-commands below, add `-p ansi-shell` to Cargo invocations and resolve `target/`
-relative to the workspace root. Existing `MINIMAL_VM_*` environment variables
-are unchanged. The controller still requires an external 9P provider; importing
-it does not yet connect ANSI's agent loop to this executor.
 
 ## Requirements
 
@@ -79,163 +68,37 @@ cargo install cargo-zigbuild
 vfkit is the runtime dependency. Zig and cargo-zigbuild are needed only when
 building a new guest executor.
 
-## Prepare the Debian image
+## Actor views
 
-Download the latest Debian 13 generic ARM64 archive and its published
-SHA-512 list from the same release directory:
+The provider's root contains one direct-child directory per actor. Every actor
+directory contains regular `help` and `self` files and a real `skills`
+directory with a regular `skills/help` file; the host projects only the
+skills the session is granted, so `skills/help` is a compact index and a
+skill's full instructions enter context only when the model reads its
+`SKILL.md`. Tools and the session's own view are served under `tools/` and
+`agents/` in the same directory.
 
-```console
-image_cache="$HOME/Library/Caches/ansi-shell"
-image_base_url="https://cloud.debian.org/images/cloud/trixie/latest"
-mkdir -p "$image_cache"
-curl --fail --location \
-  --output "$image_cache/debian-13-generic-arm64.tar.xz" \
-  "$image_base_url/debian-13-generic-arm64.tar.xz"
-curl --fail --location \
-  --output "$image_cache/SHA512SUMS" \
-  "$image_base_url/SHA512SUMS"
-expected_checksum=$(awk '$2 == "debian-13-generic-arm64.tar.xz" { print $1 }' \
-  "$image_cache/SHA512SUMS")
-actual_checksum=$(shasum -a 512 \
-  "$image_cache/debian-13-generic-arm64.tar.xz" | awk '{ print $1 }')
-test -n "$expected_checksum"
-test "$actual_checksum" = "$expected_checksum"
-tar -xJf "$image_cache/debian-13-generic-arm64.tar.xz" \
-  -C "$image_cache"
-mv "$image_cache/disk.raw" \
-  "$image_cache/debian-13-generic-arm64.official.raw"
-chmod 0444 "$image_cache/debian-13-generic-arm64.official.raw"
-```
-
-The current archive is approximately 290 MiB. The expanded disk is a 3 GiB
-sparse raw image. Keep this verified official image read-only. The generic
-kernel includes the 9P modules required for `/help`; the smaller GenericCloud
-kernel does not.
-
-## Build
-
-Build the static Linux executor and the macOS controller from this project:
-
-```console
-cargo zigbuild --release --target aarch64-unknown-linux-musl
-cargo build --release
-```
-
-## Prepare the runtime image
-
-Derive the local runtime base once from the verified official image:
-
-```console
-image_cache="$HOME/Library/Caches/ansi-shell"
-./target/release/ansi-shell prepare-image \
-  "$image_cache/debian-13-generic-arm64.official.raw" \
-  "$image_cache/debian-13-generic-arm64.prepared.raw"
-```
-
-The destination must not exist. The command boots an APFS clone, briefly gives
-that trusted preparation VM a NAT interface, installs Debian's signed
-`bubblewrap` package, masks `systemd-networkd-wait-online.service`, and
-publishes the result read-only only after the guest synchronizes the disk and
-powers off successfully. Apt performs its normal repository signature
-verification. The command does not modify the official image.
-On the profiled machine, preparation including the package installation took
-38.27 seconds.
-
-Normal agent VMs clone this prepared base and still receive no network device.
-To rebuild it, remove or rename the old prepared image explicitly and rerun the
-command; the tool never overwrites an existing destination.
-
-## Run
-
-Create a common directory containing the agent worktrees. Session and actor names
-must contain only ASCII letters, digits, `-`, and `_`:
-
-```console
-mkdir -p /path/to/agent-worktrees
-git worktree add /path/to/agent-worktrees/agent_a agent-a-branch
-git worktree add /path/to/agent-worktrees/agent_b agent-b-branch
-```
-
-Change to that common parent and start the controller with explicit runtime
-paths:
-
-```console
-cd /path/to/agent-worktrees
-export MINIMAL_VM_IMAGE="$HOME/Library/Caches/ansi-shell/debian-13-generic-arm64.prepared.raw"
-export MINIMAL_VM_EXECUTOR="/path/to/ansi/target/aarch64-unknown-linux-musl/release/ansi-shell"
-export MINIMAL_VM_9P_SOCKET="/path/to/service.sock"
-/path/to/ansi/target/release/ansi-shell
-```
-
-The 9P service must bind `MINIMAL_VM_9P_SOCKET` before the controller starts and
-stay alive for the VM's lifetime. Its root contains one direct-child directory
-per ANSI actor. Every actor directory contains regular `help` and `self` files,
-plus a real `skills` directory with a regular `skills/help` file. The
-controller does not implement, stop, or remove the service. It accepts one
-guest connection through a private per-VM relay, then closes that relay's
-listener. This makes the single mounted attachment the only attachment
-available through the VM's vsock port.
-
-ANSI accepts individual skill names from its user, resolves those names against
-its own catalog and authorization rules, and projects only the selected skills:
-
-```text
-p-42/
-├── help
-├── self
-└── skills/
-    ├── help
-    └── rust-style/
-        └── SKILL.md
-```
-
-The provider generates `skills/help` from the names and descriptions of exactly
-those linked skills. It gives the model a compact index with paths such as
-`/skills/rust-style/SKILL.md`; full instructions enter context only when the
-model reads that file. An empty selection still provides `skills/help`. Skill
-selection does not enter the executor's JSONL protocol.
-
-The provider may also expose actor-specific tool interfaces under `tools/`,
-available to the shell through `/tools`. The kernel mount and selected actor
-projection permit reads and writes without caching, but retain `nodev`,
+The kernel mount permits reads and writes without caching and keeps `nodev`,
 `nosuid`, and `noexec`. The provider must reject writes to passive files and
-accept them only on documented active interfaces. This runner transports those
-file operations without interpreting tool names or requests. Providers that
-support Bash `<>` on an existing active file must tolerate its harmless
-`O_CREAT` flag without allocating another object. A 9P flush must cancel or
-suppress the pending response; sending the old response after acknowledging
-the flush corrupts subsequent Linux client requests.
-
-Keep that process and its stdin open across agent turns. One VM remains alive,
-and every opened agent session owns one Bash process that preserves its current
-directory, exported variables, functions, and shell options. On the tested
-vfkit 0.6.4 setup, three independent cold starts reached the protocol's `ready`
-frame in 3.172, 3.231, and 3.335 seconds: a 3.246-second mean. Opening an
-additional session does not boot another VM.
-
-The startup profile attributes that time as follows:
-
-| Measurement | Time |
-|---|---:|
-| APFS clone of the 3 GiB sparse base, 10-run mean | 0.0015 s |
-| Controller start to JSONL `ready`, 3-run mean | 3.246 s |
-| Controller start through clean VM shutdown, 3-run mean | 6.887 s |
-
-Before preparing the image, the same path took 123.214 seconds because
-`cloud-final.service` waited for `systemd-networkd-wait-online` to time out in
-the networkless VM. Masking that service in the prepared base removes roughly
-120 seconds. The disk clone is immaterial; the remaining time is EFI, Linux,
-cloud-init, the VirtioFS and 9P mounts, and executor startup.
+accept them only on documented active interfaces; this runner transports file
+operations without interpreting them. A provider must tolerate the harmless
+`O_CREAT` that Bash `<>` sends on an existing active file without allocating
+another object, and a 9P flush must cancel or suppress the pending response:
+sending the old response after acknowledging the flush corrupts the Linux
+client's later requests.
 
 The controller creates an owner-only temporary directory, clones the base
 disk, copies the guest executor into a read-only runtime share, supplies
-cloud-init configuration, and starts vfkit with 1 vCPU and 1 GiB RAM.
-The guest creates a locked, non-sudo `agent` user matching the workspace-root
-owner's numeric UID. It mounts the common workspace root at a broker-only path
-and mounts the caller's 9P service through a separate vsock channel. Only after
-both mounts succeed does it start the executor with an empty, explicit
-environment and `no_new_privs`, with its inheritable, permitted, effective,
-bounding, and ambient capability sets cleared.
+cloud-init configuration, and starts vfkit with 1 vCPU and 1 GiB RAM. The
+guest creates a locked, non-sudo `agent` user matching the workspace-root
+owner's numeric UID, mounts the workspace root at a private path and the 9P
+namespace through its own vsock channel, and only then starts the executor
+with an empty environment, `no_new_privs`, and every capability set cleared.
+Opening another session does not boot another VM.
+
+`ansi-shell prepare-image SOURCE DESTINATION` derives the runtime base from
+the verified official Debian image, installing Bubblewrap and masking the
+network wait that otherwise costs two minutes per boot in a networkless VM.
 
 ## Executor protocol v1
 
@@ -465,14 +328,14 @@ constant-memory host framing, early VM exit, and process cleanup.
 A real integration run on vfkit 0.6.4 with 1 vCPU, 1 GiB RAM, and two worktrees
 also verified initial `pwd` of `/`, UID 501 rather than root, all five capability
 sets empty, `no_new_privs`, disabled nested user namespaces, no inherited vsock
-descriptor, hidden broker/runtime paths, read-only guest root, private
+descriptor, hidden executor and runtime paths, read-only guest root, private
 home/tmp/proc views, immediate host-visible writes, denied peer access through
 absolute and relative symlinks, cross-session concurrency during close,
 background descendant cleanup, explicit shutdown without stdin EOF, graceful VM
 stop, removal of private VM state, and the canonical Protocol v1 transcript.
 The actor-view provider run additionally opened `p-42` and `p-73` in one VM,
 read distinct `/help` and `/self` contents through JSONL, and hid the peer actor
-and broker mount. A subsequent skills run projected only `rust-style` for
+and executor mount. A subsequent skills run projected only `rust-style` for
 `p-42` and `sql-review` for `p-73`; each shell read its generated `/skills/help`
 and selected `SKILL.md`, could not see the other skill, and could not write the
 index. Both runs preserved distinct writable workspaces and left the

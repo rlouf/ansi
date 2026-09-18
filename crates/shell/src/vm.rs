@@ -454,9 +454,11 @@ runcmd:
       mkdir -p /workspace {GUEST_WORKSPACE_ROOT} /run/agent-runtime {GUEST_ACTOR_ROOT} /agent
       install -d -o agent -g agent -m 0700 {GUEST_NINE_P_DIRECTORY}
       ln -s /agent/help /help
+      ln -s /agent/now /now
       ln -s /agent/self /self
       ln -s /agent/skills /skills
       ln -s /agent/tools /tools
+      ln -s /agent/agents /agents
       {workspace_mount}
       {runtime_mount}
       {devices}

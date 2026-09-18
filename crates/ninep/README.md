@@ -11,6 +11,11 @@ so blocking result reads do not hold up unrelated requests or flushes.
     help
     self
     skills/help
+    agents/
+      help
+      new
+      self/          # this session: config.json, status, ctl, events, turns/N/
+      <child>/       # the same shape for each child it admitted
     tools/
       help
       web/search/
@@ -24,11 +29,14 @@ so blocking result reads do not hold up unrelated requests or flushes.
           ctl
 ```
 
-The broker mounts this root once and binds only the selected actor subtree into
-each session. The shared attachment itself is privileged: neither pathnames nor
-9P user names authenticate a caller. The host binds a service instance to each
-authorized actor; the guest cannot supply a different session ID in the input.
-The broker mount and its socket must remain inaccessible to agent processes.
+The tree is bound twice. On the private socket, forwarded into the VM, a
+connection attaches at the root and walks to the actor whose unguessable name
+it was given; the root cannot be listed, so the name is the credential, and a
+plugin lease's token is a second name of its session's actor. On the runtime's
+own socket a connection attaches by session id, which the host resolves, or at
+the root as a trusted client. Neither pathnames nor 9P user names authenticate
+a caller; the host binds a service instance to each actor, and the guest cannot
+name a different session in its input.
 
 The VM's `call` command wraps this protocol without changing it:
 
@@ -59,15 +67,15 @@ Write `cancel` followed by a newline to `ctl` to request cancellation. Status an
 result reads are stable within an open handle. Synthetic files report size zero;
 read them to EOF rather than using their stat size. Linux mounts use `cache=none`.
 
-ANSI currently mounts web search for Codex Responses models, reusing its existing
-host web client and authentication. Credentials never enter the VM. Admission is
+ANSI mounts web search for Codex Responses models, the tools of installed
+plugins, and the session's `agents/` directory this way. Credentials never
+enter the VM. Admission is
 journaled before execution, and completion before publishing the result. Inputs
 and results live in the existing content-addressed object store; journal events
 reference their addresses. Bash can filter results without sending the full
 result to the model. Reissuing a key after a runtime restart restores its retained
 result; an admission with no completion reports an unknown outcome and is not
 replayed. Invocation directories are restored on demand by reissuing the key.
-There is currently a limit of 128 retained invocations per live session.
 
 The host keeps one provider and one VM per runtime. Workspaces remain ordinary
 host directories. Agent management and MCP adapters are not implemented here.

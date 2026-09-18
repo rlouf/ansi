@@ -23,7 +23,7 @@ EFI firmware file when it is installed outside the standard distribution paths.
 Then run from your project:
 
 ```sh
-ansi --vm 'Read /help, then inspect this project'
+ansi 'Read /help, then inspect this project'
 ```
 
 The interactive REPL stays open between turns. First launch downloads and

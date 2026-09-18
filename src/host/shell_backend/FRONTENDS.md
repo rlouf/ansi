@@ -29,13 +29,6 @@ and explicit detach can then return control. Lease state is scoped to the live
 runtime and shell process; these are not claims of process-state survival across
 a runtime restart.
 
-The first milestone covers shared conversation clients and VM shell handoffs.
-Host shell integration keeps its existing proposal/edit/execute protocol.
-Attaching a terminal does not select staged mode. A later VM staged-mode increment
-must use the same durable proposal and `> ~result` semantics, with proposals owned
-by the session and execution checked against the shell lease. No proposal may
-execute merely because its controlling frontend disconnected.
-
 Validation includes two simultaneous REPLs, preserved unexported shell state,
 waiting at foreground-command boundaries, lease revocation, stale generations,
 explicit recovery, and conversation continuation after all original frontends
@@ -105,12 +98,12 @@ replacement, so existing invocation paths and recovery keys retain their meaning
 
 ## Observation and delivery
 
-`host::observation` reads bounded batches of up to 256 retained events after an
-explicit cursor. Remote foreground turn-following uses this reader too. Background
-subscriptions project those events into structured message/output items; they do
-not render terminal text. Existing local live observations still use the runtime's
-broadcast channel, since uncommitted model deltas are not retained journal events.
-Both paths reuse the existing output projection rather than changing event meaning.
+A frontend follows its session's `events` file in the runtime's namespace from
+the cursor it last saw. What a running turn reports and the journal does not keep
+rides the same file as lines without a cursor, and is gone if the reader falls
+behind. `host::observation` is the reader behind that file, in bounded batches
+after an explicit cursor. Live display and replay reuse the same output
+projection rather than changing event meaning.
 
 The CLI renders a pending batch and retains it until the external printer accepts
 it. A full queue neither advances the subscription cursor nor changes the prompt

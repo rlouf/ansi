@@ -169,9 +169,6 @@ Backend-neutral journal values, chaining, verification, and in-memory
 conformance live in the sibling `ansi-journal` package; neither package owns a
 database or durable journal adapter.
 
-The `ansi-ipc` crate carries addresses as protocol data. It validates address
-syntax locally and does not depend on `ansi-substrate` or a hashing library.
-
 ## 6. Conformance vectors
 
 The normative vectors are:
@@ -211,5 +208,6 @@ so no implementation reuses a context another already owns.
 A stored ansi object's data is the payload itself when the payload is a
 JSON object. Any other payload sits alone under a `$value` key, so it still
 satisfies the map-shaped `data` field; no ansi type serializes to an object
-whose only field is `$value`. ansi object kinds and schemas are listed in
-`src/store/journal/schema.rs`.
+whose only field is `$value`. ansi object kinds and schemas are named where
+each object is minted: the shell command and output objects beside the host's
+session facts, the prompt and trace objects in the agent crate.

@@ -120,7 +120,7 @@ agent commands and results for inspection.
 
 Services are reached from the agent's shell with `call /tools/...`. Profiles
 using `api = "codex-responses"` expose `call /tools/web/search`; search runs
-through the Responses endpoint. Provider credentials stay in the broker.
+through the Responses endpoint. Provider credentials stay on the host.
 
 On first use, ANSI prepares the VM before reading stdin, so piped evidence
 survives setup. The bundled VM supports Apple Silicon macOS and Linux with KVM. Other
@@ -366,9 +366,10 @@ lease, and each turn pins its own archived project revision. `ansi status` and
 Running `ansi serve` while that host is running explicitly activates its
 workspace's schedules without interrupting existing session work.
 
-While a server is running, plain `ansi` attaches to it: turns are submitted to
-the server over its Unix socket and followed through its event notifications,
-while history and inspection read the shared database directly.
+While a server is running, plain `ansi` attaches to it: a turn is a line
+written to the session's `ctl` in the runtime's 9P namespace and followed by
+reading the session's `events` file. `ansi sessions`, `ansi events`, and
+`ansi queue` read the shared database read-only.
 
 ## How it works
 
@@ -416,7 +417,7 @@ ANSI prepares and caches the VM on first use; subsequent runs reuse the image.
 Homebrew is required for vfkit. Source builds also prepare the Linux executor
 automatically. One VM serves all agent sessions within the runtime, with the
 selected project at `/workspace` and ANSI's 9P environment at `/help`, `/self`,
-`/skills`, and `/tools`. New sessions use `~/.ansi/ansi.sqlite`; add
+`/skills`, `/tools`, and `/agents`. New sessions use `~/.ansi/ansi.sqlite`; add
 `--continue` to resume a previous conversation. A supplied prompt returns after
 one turn; plain `ansi` opens the REPL. Bash state lasts until the runtime exits.
 See [the backend notes](src/host/shell_backend/README.md) for scope and overrides.
@@ -486,10 +487,15 @@ There are no per-provider concurrency limits.
 
 Agent Bash commands always execute in the Linux VM, including one-shot,
 interactive, and ephemeral sessions. New shells start at `/`, where `/help`,
-`/self`, `/skills`, and `/tools` describe the environment. The invoking workspace
+`/self`, `/skills`, `/tools`, and `/agents` describe the environment. The invoking workspace
 is mounted read/write at `/workspace`; edits there change the host project.
 Shell variables and directory changes persist within a session. After shell
 state is lost, the replacement shell starts at `/` again.
+
+`cat /now` reads the host's current UTC time as a newline-terminated RFC 3339
+timestamp (for example, `2026-09-18T12:34:56.123456789Z`). This read-only file
+captures a fresh timestamp on each open and keeps it stable until that file is
+closed. It is also available at the host namespace root.
 
 VM setup failure stops execution; ANSI has no host-shell fallback. Use
 `cargo run -- restart` after upgrading an older runtime to activate VM-only

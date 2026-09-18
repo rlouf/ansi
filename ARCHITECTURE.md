@@ -147,7 +147,7 @@ composed per session by `host/environment` from the services in
 `host/services` and the mounted operations in `host/filesystem`: help, the
 session's own view, skills, mounted tools including MCP servers
 (`crates/mcp`) and installed plugins (`crates/plugin`, `host/plugins`), and
-the session's children (`host/agents.rs`). The model reads a file to learn
+the session's children (`host/agents`). The model reads a file to learn
 and writes a file to act. `/agents` lists its children; a JSON line written
 to `/agents/new` admits one, with the same tree limits and lineage the CLI
 enforces, because the namespace is the session acting for itself. The turn
