@@ -6,6 +6,30 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::Duration;
 
+#[test]
+fn now_is_read_only_and_refreshes_on_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let namespace = namespace::Namespace::shared(&directory.path().join("ansi.sqlite")).unwrap();
+    let binding = namespace.binding("clock-test").unwrap();
+    let mut client = ansi_ninep::Client::connect(namespace.server.socket(), &binding).unwrap();
+    let before = chrono::Utc::now();
+    let fid = client.open_for_reading("now").unwrap();
+    let first = client.read_fid_at(&fid, 0).unwrap();
+    let after = chrono::Utc::now();
+    let timestamp = String::from_utf8(first.clone()).unwrap();
+    assert!(timestamp.ends_with("Z\n"));
+    let timestamp = chrono::DateTime::parse_from_rfc3339(timestamp.trim()).unwrap();
+    assert!(timestamp >= before && timestamp <= after);
+    std::thread::sleep(Duration::from_millis(2));
+    assert_eq!(client.read_fid_at(&fid, 0).unwrap(), first);
+    assert_eq!(client.read_fid_at(&fid, 10).unwrap(), first[10..]);
+    client.close(fid).unwrap();
+    let next = String::from_utf8(client.read("now").unwrap()).unwrap();
+    let next = chrono::DateTime::parse_from_rfc3339(next.trim()).unwrap();
+    assert!(next > timestamp);
+    assert!(client.call("now", b"change the clock\n").is_err());
+}
+
 fn context(database: PathBuf, port: u16) -> (Context, Arc<dyn Operation>) {
     (
         Context {

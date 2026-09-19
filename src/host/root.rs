@@ -39,6 +39,10 @@ pub(crate) fn entries(
 ) -> Vec<(String, Entry)> {
     vec![
         (
+            "now".to_owned(),
+            Entry::View(Arc::new(super::services::namespace::Now)),
+        ),
+        (
             "status".to_owned(),
             Entry::View(Arc::new(Status {
                 state: Arc::clone(state),

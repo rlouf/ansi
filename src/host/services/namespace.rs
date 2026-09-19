@@ -6,7 +6,17 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-pub(in crate::host) const HELP: &str = "ANSI environment\n\n/workspace is your project in the VM and /tmp is private scratch space. Read /tools/help and tool help/schema files. Use call SERVICE JSON for tools. Read /agents/help to create and steer child sessions through files. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
+pub(in crate::host) const HELP: &str = "ANSI environment\n\n/workspace is your project in the VM and /tmp is private scratch space. Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /tools/help and tool help/schema files. Use call SERVICE JSON for tools. Read /agents/help to create and steer child sessions through files. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
+
+/// Reads the host clock as a newline-terminated RFC 3339 timestamp in UTC.
+pub(in crate::host) struct Now;
+
+impl ansi_ninep::View for Now {
+    fn read(&self) -> io::Result<Vec<u8>> {
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        Ok(format!("{now}\n").into_bytes())
+    }
+}
 
 pub(in crate::host) struct Namespace {
     pub(in crate::host) server: ansi_ninep::Server,
@@ -139,6 +149,8 @@ impl Namespace {
         if !actors.contains_key(id) {
             let binding = format!("p-{}", uuid::Uuid::new_v4());
             self.server.add_actor(&binding, HELP)?;
+            self.server
+                .mount(&binding, "now", ansi_ninep::Entry::View(Arc::new(Now)))?;
             let mounts = self.mounts.lock().map_err(poison)?.clone();
             if let Some(mounts) = mounts {
                 for (name, entry) in mounts(id) {
