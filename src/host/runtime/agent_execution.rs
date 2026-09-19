@@ -171,6 +171,7 @@ impl ansi_agent::DraftRecorder for RuntimeDraftRecorder {
 }
 
 pub(super) struct RuntimeAgentObserver {
+    environment: Arc<crate::host::environment::Environment>,
     pub(super) sink: Option<AgentEventSink>,
     pub(super) queue_item_id: String,
     pub(super) agent_slug: String,
@@ -179,8 +180,12 @@ pub(super) struct RuntimeAgentObserver {
 }
 
 impl RuntimeAgentObserver {
-    pub(super) fn new(task: &AgentTask) -> Self {
+    pub(super) fn new(
+        task: &AgentTask,
+        environment: Arc<crate::host::environment::Environment>,
+    ) -> Self {
         Self {
+            environment,
             sink: task.event_sink.clone(),
             queue_item_id: task.queue_item_id.clone(),
             agent_slug: task.agent.slug.clone(),
@@ -191,6 +196,16 @@ impl RuntimeAgentObserver {
 }
 
 impl ansi_agent::AgentObserver for RuntimeAgentObserver {
+    fn context_prepared(
+        &mut self,
+        prompt: &ansi_agent::PromptBuild,
+        invocation: &ansi_agent::AgentInvocation,
+    ) -> Result<(), ansi_agent::AgentError> {
+        self.environment
+            .publish_context(&self.session_id, prompt, invocation)
+            .map_err(|error| ansi_agent::AgentError::model(error.to_string()))
+    }
+
     fn observe(&mut self, observation: ansi_agent::Observation) {
         let Some(sink) = &self.sink else {
             return;
@@ -486,7 +501,7 @@ impl AgentExecutor {
             workspace: PathBuf::from(base_directory),
         };
         let mut executor = ansi_agent::ShellExecutor::new(commands);
-        let mut observer = RuntimeAgentObserver::new(&task);
+        let mut observer = RuntimeAgentObserver::new(&task, Arc::clone(&self.environment));
         let mut recorder = RuntimeDraftRecorder::new(task.event_sink.clone());
         let mut ids = UuidIdSource::new("agent");
         let clock = SystemClock;

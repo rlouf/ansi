@@ -200,6 +200,7 @@ impl<'a> AgentRunner<'a> {
             },
             &invocation.environment,
         )?;
+        self.observer.context_prepared(&prompt, invocation)?;
         let PromptBuild {
             components: _components,
             model_input,

@@ -15,7 +15,8 @@ use crate::trace::{AddressedDerivation, AddressedObject, TraceBatch};
 const TOOL_PROTOCOL: &str = "Tool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.";
 const GREP_POLICY: &str =
     "Use `grep` to locate occurrences before reading files when the target text/symbol is known.";
-const TIMELINE_TAIL_LIMIT: usize = 50;
+/// Bounds the historical timeline considered for each model call.
+pub const TIMELINE_TAIL_LIMIT: usize = 50;
 const DEFAULT_STRUCTURAL_TRIM_CHARS: usize = 120_000;
 
 fn default_tool_choice() -> Value {

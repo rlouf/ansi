@@ -32,6 +32,7 @@ pub use model::{
     SseByteDecoder,
 };
 pub use prompt::{build_prompt, PromptBuild, PromptComponent, PromptInput, PromptTransform};
+pub use prompt::TIMELINE_TAIL_LIMIT;
 pub use result::{AgentRunResult, RunStopReason, StepName};
 pub use runner::AgentRunner;
 pub use tools::{bash_capability, bounded_output, ShellExecutor, WebSearchClient, WebSearchConfig};

@@ -200,9 +200,19 @@ impl CapabilityExecutor for AbortReturningExecutor {
 #[derive(Default)]
 struct RecordingObserver {
     observations: Vec<Observation>,
+    contexts: Vec<ModelInput>,
 }
 
 impl AgentObserver for RecordingObserver {
+    fn context_prepared(
+        &mut self,
+        prompt: &ansi_agent::PromptBuild,
+        _invocation: &AgentInvocation,
+    ) -> Result<(), ansi_agent::AgentError> {
+        self.contexts.push(prompt.model_input.clone());
+        Ok(())
+    }
+
     fn observe(&mut self, observation: Observation) {
         self.observations.push(observation);
     }
@@ -486,6 +496,7 @@ fn scripted_run(
         &clock,
     );
     let result = block_on(runner.run(invocation));
+    assert_eq!(observer.contexts, gateway.inputs);
     ScriptedRun {
         result,
         gateway,

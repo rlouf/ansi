@@ -15,6 +15,16 @@ pub(crate) struct Environment {
     namespace: Arc<Namespace>,
 }
 impl Environment {
+    /// Publishes the prepared context inside the named session's namespace.
+    pub(crate) fn publish_context(
+        &self,
+        id: &str,
+        prompt: &ansi_agent::PromptBuild,
+        invocation: &ansi_agent::AgentInvocation,
+    ) -> io::Result<()> {
+        self.namespace.publish_context(id, prompt, invocation)
+    }
+
     pub(crate) fn from_environment(database: &Path) -> io::Result<Arc<Self>> {
         if super::shell_backend::controller_executable().is_none() {
             return Err(io::Error::other(

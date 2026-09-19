@@ -47,6 +47,33 @@ sessions rename SESSION NAME` names any session. `ansi sessions show SESSION
 --turn N` replays a turn from the journal, and `--request` on it shows the exact
 request that turn sent.
 
+An agent can inspect its own working context through two read-only files:
+
+```sh
+jq '{run_id, turn_id, prompt_object_id, tokens}' /context/current.json
+jq . /context/pins.json
+```
+
+`current.json` describes the last prepared model call: provider-neutral messages
+and tools, addressed prompt components, history selection, and any configured
+prompt transformation. The history index refers to the timeline supplied to the
+builder; it is not a complete journal index. Token counts and context-window size
+are `null` when unknown; `max_output` is the configured output limit. Provider
+adapters may further translate this input into their wire format.
+
+`pins.json` identifies the harness-required components of that same prompt:
+instructions, tool definitions, the current request, and caller context when
+present. Pins cite component object IDs and state their creator, scope, authority,
+and reason. Reference material remains reference material even when pinned.
+These files report the existing selection policy; they do not enable pruning or
+user-authored pins.
+
+Both files report `not_prepared` before the first model call. Snapshots update
+before each call and remain stable for the lifetime of an open file. They are
+session-local, retained in memory while the host runs, and are not exposed under
+another agent's browsable session directory. After a call finishes, they continue
+to describe that last prepared call; reading them does not assemble a new prompt.
+
 ## Get started
 
 ### Install

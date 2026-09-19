@@ -124,6 +124,18 @@ pub enum Observation {
 
 /// Receives transient observations while a run is active.
 pub trait AgentObserver {
+    /// Observes the assembled context before a model call starts.
+    ///
+    /// # Errors
+    /// Returns an error when the observer cannot publish the context.
+    fn context_prepared(
+        &mut self,
+        _prompt: &crate::PromptBuild,
+        _invocation: &crate::AgentInvocation,
+    ) -> Result<(), AgentError> {
+        Ok(())
+    }
+
     /// Records one transient observation.
     fn observe(&mut self, observation: Observation);
 }

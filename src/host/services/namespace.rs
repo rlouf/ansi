@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-pub(in crate::host) const HELP: &str = "ANSI environment\n\n/workspace is your project in the VM and /tmp is private scratch space. Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /tools/help and tool help/schema files. Use call SERVICE JSON for tools. Read /agents/help to create and steer child sessions through files. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
+pub(in crate::host) const HELP: &str = "ANSI environment\n\n/workspace is your project in the VM and /tmp is private scratch space. Read /context/current.json for the last prepared model context and /context/pins.json for its harness-required components. Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /tools/help and tool help/schema files. Use call SERVICE JSON for tools. Read /agents/help to create and steer child sessions through files. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
 
 /// Reads the host clock as a newline-terminated RFC 3339 timestamp in UTC.
 pub(in crate::host) struct Now;
@@ -33,9 +33,24 @@ pub(in crate::host) struct Actor {
     pub(in crate::host) binding: String,
     pub(in crate::host) services: BTreeMap<(String, String), Arc<JournaledService>>,
     mcp_services: BTreeSet<(String, String)>,
+    context: Arc<super::context::ContextView>,
 }
 
 impl Namespace {
+    /// Updates a session's context without exposing it through other sessions.
+    pub(in crate::host) fn publish_context(
+        &self,
+        id: &str,
+        prompt: &ansi_agent::PromptBuild,
+        invocation: &ansi_agent::AgentInvocation,
+    ) -> io::Result<()> {
+        let context = {
+            let mut actors = self.actors.lock().map_err(poison)?;
+            Arc::clone(&self.actor(&mut actors, id)?.context)
+        };
+        context.publish(prompt, invocation)
+    }
+
     pub(in crate::host) fn has_services(&self, id: &str) -> io::Result<bool> {
         Ok(self
             .actors
@@ -149,6 +164,12 @@ impl Namespace {
         if !actors.contains_key(id) {
             let binding = format!("p-{}", uuid::Uuid::new_v4());
             self.server.add_actor(&binding, HELP)?;
+            let context = Arc::new(super::context::ContextView::default());
+            self.server.mount(
+                &binding,
+                "context",
+                ansi_ninep::Entry::Directory(context.clone()),
+            )?;
             self.server
                 .mount(&binding, "now", ansi_ninep::Entry::View(Arc::new(Now)))?;
             let mounts = self.mounts.lock().map_err(poison)?.clone();
@@ -163,6 +184,7 @@ impl Namespace {
                     binding,
                     services: BTreeMap::new(),
                     mcp_services: BTreeSet::new(),
+                    context,
                 },
             );
         }
