@@ -1,0 +1,99 @@
+//! Exhaustive check that a walk never leaves the actor it starts in.
+//!
+//! A guest reaches its own actor by name and must never reach another
+//! actor's files, the root's listing, or the host's mounts from there. A
+//! walk is a sequence of single steps, so it suffices that one step from any
+//! node inside an actor lands inside that actor; walks of every length then
+//! follow by induction. One step from a directory is `.`, `..`, or one of
+//! its children, so the test checks exactly those, on every node of every
+//! tree built from two actors, an alias, a host mount, and up to two further
+//! directories inserted in every possible place under every name that could
+//! shadow an existing one.
+
+use std::collections::BTreeMap;
+
+use super::{Content, Tree};
+
+const NAMES: [&str; 8] = [
+    "alpha", "beta", "token", "host", "help", "tools", "skills", "extra",
+];
+
+fn base() -> Tree {
+    let mut tree = Tree::new();
+    tree.add_actor("alpha", "").unwrap();
+    tree.add_actor("beta", "").unwrap();
+    tree.link_actor("token", "beta").unwrap();
+    let host = tree.insert(0, "host", Content::Directory(BTreeMap::new()));
+    tree.host_mounts.insert(host);
+    tree
+}
+
+fn build(inserts: &[(usize, &str)]) -> Tree {
+    let mut tree = base();
+    for (parent, name) in inserts {
+        tree.insert(*parent, name, Content::Directory(BTreeMap::new()));
+    }
+    tree
+}
+
+fn children(tree: &Tree, node: usize) -> Vec<usize> {
+    match &tree.nodes[node].content {
+        Content::Directory(children) | Content::Listing { children, .. } => {
+            children.values().copied().collect()
+        }
+        _not_a_directory => Vec::new(),
+    }
+}
+
+/// Every tree reachable from `base` by up to `depth` further directories.
+fn every_tree(depth: usize) -> Vec<Tree> {
+    let mut trees = vec![base()];
+    let mut layer = vec![Vec::new()];
+    for _insert in 0..depth {
+        let mut next = Vec::new();
+        for inserts in &layer {
+            let tree = build(inserts);
+            for parent in 0..tree.nodes.len() {
+                if !matches!(tree.nodes[parent].content, Content::Directory(_)) {
+                    continue;
+                }
+                for name in NAMES {
+                    let mut longer: Vec<(usize, &str)> = inserts.clone();
+                    longer.push((parent, name));
+                    trees.push(build(&longer));
+                    next.push(longer);
+                }
+            }
+        }
+        layer = next;
+    }
+    trees
+}
+
+#[test]
+fn one_step_never_leaves_an_actor() {
+    for tree in every_tree(2) {
+        for (node, entry) in tree.nodes.iter().enumerate() {
+            let Some(actor) = entry.actor else { continue };
+            let mut steps = vec![tree.walk(node, "."), tree.walk(node, "..")];
+            steps.extend(children(&tree, node).into_iter().map(Ok));
+            for next in steps.into_iter().flatten() {
+                assert_eq!(tree.nodes[next].actor, Some(actor), "from node {node}");
+                assert_ne!(next, 0);
+                assert!(!tree.host_mounts.contains(&next));
+            }
+        }
+    }
+}
+
+#[test]
+fn only_an_actors_own_directory_names_it() {
+    for tree in every_tree(2) {
+        for (node, entry) in tree.nodes.iter().enumerate().skip(1) {
+            assert!(entry.parent < node);
+            if entry.actor != Some(node) {
+                assert_eq!(entry.actor, tree.nodes[entry.parent].actor);
+            }
+        }
+    }
+}

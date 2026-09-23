@@ -419,5 +419,5 @@ impl Tree {
     }
 }
 
-#[cfg(kani)]
-mod proofs;
+#[cfg(test)]
+mod tests;
