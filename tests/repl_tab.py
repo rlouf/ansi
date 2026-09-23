@@ -50,7 +50,7 @@ def main():
             os.environ.update(TERM='xterm-256color', HOME=directory,
                               XDG_STATE_HOME=directory)
             for name in ('ANSI_SESSION', 'ANSI_AGENT_EXECUTION', 'ANSI_SESSION_STORE',
-                         'ANSI_SHELL_CONTROLLER', 'NO_COLOR'):
+                         'NO_COLOR'):
                 os.environ.pop(name, None)
             os.execv(binary, [binary, '--ephemeral'])
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 80, 0, 0))

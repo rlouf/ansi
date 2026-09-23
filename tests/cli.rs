@@ -2636,6 +2636,48 @@ fn repl_terminal_keeps_conversation_open_after_completion_and_interrupt() {
 }
 
 #[test]
+fn repl_tab_reveals_the_running_command_once_and_restores_the_terminal() {
+    let output = Command::new("python3")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/repl_tab.py"))
+        .arg(env!("CARGO_BIN_EXE_ansi"))
+        .env(
+            "ANSI_SHELL_CONTROLLER",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/support/host_shell_controller.py"
+            ),
+        )
+        .env_remove("ANSI_EXECUTOR_LEASE")
+        .env_remove("ANSI_AGENT_EXECUTION")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        stdout_of(&output),
+        stderr_of(&output)
+    );
+}
+
+#[test]
+#[ignore = "needs a prepared VM: the script checks files the guest writes under /workspace"]
+fn shared_frontends_hand_one_session_between_terminals_and_shells() {
+    let output = Command::new("python3")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/shared_frontends.py"))
+        .arg(env!("CARGO_BIN_EXE_ansi"))
+        .env_remove("ANSI_EXECUTOR_LEASE")
+        .env_remove("ANSI_AGENT_EXECUTION")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        stdout_of(&output),
+        stderr_of(&output)
+    );
+}
+
+#[test]
 fn unknown_frontmatter_keys_are_rejected_when_the_workspace_loads() {
     let server = FakeServer::new(vec![]);
     let workspace = Workspace::new(&server);
