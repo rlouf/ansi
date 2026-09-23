@@ -27,7 +27,14 @@ use super::{
     runtime_identity,
 };
 
-const TARGET: &str = "__ansi_exec";
+pub(in crate::host::runtime) const TARGET: &str = "__ansi_exec";
+
+/// How a command whose attempt was lost with its lease is retried: at
+/// once, and only so the retry can report the outcome uncertain, because
+/// `prepare` never runs a command a second time.
+pub(in crate::host::runtime) fn lost_lease_retry() -> RetryPolicy {
+    RetryPolicy::new(2, 0.0, 1.0, 0.0).expect("a fixed retry policy is valid")
+}
 
 #[derive(Clone)]
 pub(crate) struct Scope {

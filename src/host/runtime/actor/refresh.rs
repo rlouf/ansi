@@ -345,6 +345,9 @@ pub(in crate::host::runtime) fn retry_policy_for_agent(
     agent_id: &str,
     revision: &ProjectRevision,
 ) -> RetryPolicy {
+    if agent_id == crate::host::runtime::exec::TARGET {
+        return crate::host::runtime::exec::lost_lease_retry();
+    }
     let Some(retry) = revision
         .agent(agent_id)
         .and_then(|agent| agent.retry.as_ref())
