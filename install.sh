@@ -27,7 +27,7 @@ caller_directory=$PWD
 if [ "$mode" = source ]; then
     command -v cargo >/dev/null 2>&1 || fail 'Cargo is required for --source.'
     command -v rustc >/dev/null 2>&1 || fail 'rustc is required for --source.'
-    source_directory=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd)
+    source_directory=$(CDPATH='' cd -P -- "$(dirname -- "$0")" && pwd)
     [ -f "$source_directory/Cargo.toml" ] && [ -f "$source_directory/Cargo.lock" ] ||
         fail 'Run install.sh --source from an ANSI checkout.'
     install_root=${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}
@@ -55,7 +55,7 @@ while [ -L "$startup_file" ]; do
         *) startup_file=$(dirname -- "$startup_file")/$link_target ;;
     esac
 done
-startup_parent=$(CDPATH= cd -P -- "$(dirname -- "$startup_file")" && pwd) ||
+startup_parent=$(CDPATH='' cd -P -- "$(dirname -- "$startup_file")" && pwd) ||
     fail 'The .zshrc target directory does not exist.'
 startup_file=$startup_parent/$(basename -- "$startup_file")
 [ ! -e "$startup_file" ] || [ -f "$startup_file" ] || fail ".zshrc is not a regular file: $startup_file"
