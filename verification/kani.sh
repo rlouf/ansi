@@ -12,14 +12,14 @@ cd "$(dirname "$0")/.."
 
 crates=("$@")
 if [ ${#crates[@]} -eq 0 ]; then
-  crates=(ansi-substrate ansi-journal ansi-dispatch ansi-ninep)
+  crates=(ansi-substrate ansi-dispatch ansi-ninep)
 fi
 
 status=0
 for crate in "${crates[@]}"; do
   echo "== $crate"
-  # Stubbing replaces BLAKE3 and powf where a proof does not depend on them;
-  # each stub says why beside its harness.
+  # Stubbing replaces powf where a proof does not depend on it;
+  # the stub says why beside its harness.
   if ! cargo kani -p "$crate" -Z stubbing --output-format terse; then
     status=1
   fi

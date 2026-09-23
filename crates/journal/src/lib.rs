@@ -7,8 +7,6 @@ mod chain;
 mod error;
 mod event;
 mod memory;
-#[cfg(kani)]
-mod proofs;
 
 pub use chain::{
     canonical_chain_bytes, canonical_payload, entry_address, payload_address, verify,

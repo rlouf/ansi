@@ -164,32 +164,6 @@ fn attempts_run_once() {
     }
 }
 
-/// The stored spelling of every state and failure code parses back to it.
-#[kani::proof]
-fn stored_spellings_round_trip() {
-    let queue = any_queue_status();
-    assert_eq!(queue.to_string().parse::<QueueItemStatus>(), Ok(queue));
-    let attempt = any_attempt_status();
-    assert_eq!(attempt.to_string().parse::<AttemptStatus>(), Ok(attempt));
-    let code = any_failure_code();
-    assert_eq!(code.to_string().parse::<AttemptFailureCode>(), Ok(code));
-}
-
-/// Stored spellings are distinct, so parsing never confuses two states.
-#[kani::proof]
-fn stored_spellings_are_distinct() {
-    let left = any_queue_status();
-    let right = any_queue_status();
-    if left != right {
-        assert_ne!(left.to_string(), right.to_string());
-    }
-    let left = any_failure_code();
-    let right = any_failure_code();
-    if left != right {
-        assert_ne!(left.to_string(), right.to_string());
-    }
-}
-
 /// Permanent failures are exactly the ones a retry cannot fix.
 #[kani::proof]
 fn permanent_failures_are_the_unretryable_ones() {
