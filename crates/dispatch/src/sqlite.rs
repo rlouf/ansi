@@ -28,7 +28,11 @@ use crate::identity::{QueueItemId, SessionId};
 use crate::routing::SessionError;
 use crate::state::TransitionError;
 
+/// The layout of the durable base tables. There is no migration path: a
+/// database from another base epoch is refused, never rewritten.
 const BASE_EPOCH: i64 = 2;
+/// The layout of the projection tables. They hold nothing the journal does
+/// not, so an older projection epoch is dropped and rebuilt from the journal.
 const PROJECTION_EPOCH: i64 = 8;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -38,8 +42,6 @@ const CREATE_SCHEMA: &str = "
         base_epoch INTEGER NOT NULL CHECK (base_epoch > 0),
         projection_epoch INTEGER NOT NULL CHECK (projection_epoch >= 0)
     ) STRICT;
-    INSERT INTO dispatch_schema (singleton, base_epoch, projection_epoch)
-    VALUES (1, 2, 8);
 
     CREATE TABLE journal_entries (
         cursor INTEGER PRIMARY KEY CHECK (cursor > 0),
@@ -928,6 +930,13 @@ fn initialize_schema(connection: &mut Connection) -> Result<(), DispatchError> {
         transaction
             .execute_batch(CREATE_SCHEMA)
             .map_err(|error| database_error("create schema", error))?;
+        transaction
+            .execute(
+                "INSERT INTO dispatch_schema (singleton, base_epoch, projection_epoch)
+                 VALUES (1, ?1, ?2)",
+                params![BASE_EPOCH, PROJECTION_EPOCH],
+            )
+            .map_err(|error| database_error("record schema epochs", error))?;
         transaction
             .execute_batch(CREATE_PROJECTIONS)
             .map_err(|error| database_error("create projections", error))?;
