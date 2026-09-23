@@ -6,10 +6,10 @@ use ansi_substrate::hash_bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::connector::{validate_connector_spec, ConnectorSpec};
+use crate::connector::{ConnectorSpec, validate_connector_spec};
 use crate::error::{ManifestError, ManifestErrorKind};
-use crate::event::{validate_schema, EventRegistry};
-use crate::parse::{validate_prompt, SkillResource, SkillSpec};
+use crate::event::{EventRegistry, validate_schema};
+use crate::parse::{SkillResource, SkillSpec, validate_prompt};
 use crate::spec::{
     AgentSpec, CapabilityId, CapabilitySpec, ExecutorProviderSpec, ImplementationFingerprint,
     ModelSelectionSpec,
@@ -249,17 +249,18 @@ pub fn validate_agent(
         }
     }
     if let Some(providers) = context.executor_providers
-        && !providers.contains_key(&spec.executor.provider) {
-            return Err(ManifestError::new(
-                ManifestErrorKind::UnknownExecutorProvider,
-                Some(&spec.slug),
-                Some("executor"),
-                format!(
-                    "selects unknown executor provider {:?}",
-                    spec.executor.provider
-                ),
-            ));
-        }
+        && !providers.contains_key(&spec.executor.provider)
+    {
+        return Err(ManifestError::new(
+            ManifestErrorKind::UnknownExecutorProvider,
+            Some(&spec.slug),
+            Some("executor"),
+            format!(
+                "selects unknown executor provider {:?}",
+                spec.executor.provider
+            ),
+        ));
+    }
     if let Some(events) = context.events {
         validate_event_references(spec, events)?;
     }
@@ -364,13 +365,14 @@ fn validate_agent_declaration(spec: &AgentSpec) -> Result<(), ManifestError> {
         ));
     }
     if let Some(model) = &spec.model
-        && model.profile().trim().is_empty() {
-            return Err(invalid_agent(
-                spec,
-                Some("model"),
-                "agent model profile must be non-empty",
-            ));
-        }
+        && model.profile().trim().is_empty()
+    {
+        return Err(invalid_agent(
+            spec,
+            Some("model"),
+            "agent model profile must be non-empty",
+        ));
+    }
     if spec.executor.provider.is_empty() {
         return Err(invalid_agent(
             spec,
@@ -405,13 +407,14 @@ fn validate_agent_declaration(spec: &AgentSpec) -> Result<(), ManifestError> {
             ));
         }
         if let Some(catchup) = &schedule.catchup
-            && catchup != "latest" {
-                return Err(invalid_agent(
-                    spec,
-                    Some("schedules"),
-                    "schedule values do not match the authored profile",
-                ));
-            }
+            && catchup != "latest"
+        {
+            return Err(invalid_agent(
+                spec,
+                Some("schedules"),
+                "schedule values do not match the authored profile",
+            ));
+        }
     }
     if let Some(retry) = &spec.retry {
         if retry.max_attempts == Some(0) {
@@ -422,13 +425,14 @@ fn validate_agent_declaration(spec: &AgentSpec) -> Result<(), ManifestError> {
             ));
         }
         if let Some(backoff) = retry.backoff_seconds
-            && (!backoff.is_finite() || backoff < 0.0) {
-                return Err(invalid_agent(
-                    spec,
-                    Some("retry"),
-                    "retry values do not match the authored profile",
-                ));
-            }
+            && (!backoff.is_finite() || backoff < 0.0)
+        {
+            return Err(invalid_agent(
+                spec,
+                Some("retry"),
+                "retry values do not match the authored profile",
+            ));
+        }
     }
     if let Some(base_dir) = &spec.base_dir {
         let Some(base_dir) = base_dir.to_str() else {

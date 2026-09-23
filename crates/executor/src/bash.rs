@@ -3,9 +3,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
-use super::{bounded_output, error_result, object, string_param, CommandOutput, CommandRunner};
+use super::{CommandOutput, CommandRunner, bounded_output, error_result, object, string_param};
 use crate::{AbortSignal, ExecutionError, ShellContext};
 
 const DEFAULT_TIMEOUT_SECONDS: f64 = 120.0;

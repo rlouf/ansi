@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ansi_substrate::{hash_bytes, Hash, Object};
+use ansi_substrate::{Hash, Object, hash_bytes};
 use minijinja::{AutoEscape, Environment};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
@@ -14,8 +14,8 @@ use yaml_serde::Value as YamlValue;
 
 use crate::error::{AgentSpecError, ManifestError, ManifestErrorKind, SpecErrorKind};
 use crate::spec::{
-    scheduled_event_type, AgentSpec, EgressBinding, ExecutorSpec, IngressBinding, JobsSpec,
-    ModelSpec, RetrySpec, ScheduleEntry,
+    AgentSpec, EgressBinding, ExecutorSpec, IngressBinding, JobsSpec, ModelSpec, RetrySpec,
+    ScheduleEntry, scheduled_event_type,
 };
 
 /// Loads one authored agent from a Markdown file.
@@ -1090,9 +1090,10 @@ fn take_schedules(values: &mut Map<String, Value>) -> Result<Vec<ScheduleEntry>,
         let timezone = take_optional_string(&mut value, "timezone", "schedules")?;
         let catchup = take_optional_string(&mut value, "catchup", "schedules")?;
         if let Some(catchup) = &catchup
-            && catchup != "latest" {
-                return Err(invalid_field("schedules", "catchup must be latest"));
-            }
+            && catchup != "latest"
+        {
+            return Err(invalid_field("schedules", "catchup must be latest"));
+        }
         schedules.push(ScheduleEntry {
             cron,
             timezone,

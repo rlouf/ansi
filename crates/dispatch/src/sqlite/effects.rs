@@ -1,13 +1,13 @@
 use std::str::FromStr;
 
 use ansi_journal::Event;
-use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::{Map, Value};
 
 use super::journal::append_runtime_event;
 use super::{
-    corrupt_projection, database_error, invalid_lifecycle, optional_payload_string,
-    required_payload_object, required_payload_string, required_runtime_id, Dispatch, DispatchError,
+    Dispatch, DispatchError, corrupt_projection, database_error, invalid_lifecycle,
+    optional_payload_string, required_payload_object, required_payload_string, required_runtime_id,
 };
 use crate::dispatch::{
     Effect, EffectDeliverySemantics, EffectStatus, EgressDeliveryClaim, RuntimeEventIdentity,

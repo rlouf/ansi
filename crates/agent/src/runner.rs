@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 
 use ansi_journal::DraftEvent;
-use ansi_substrate::{canonical_json, derive, Derivation, Domain, Object};
+use ansi_substrate::{Derivation, Domain, Object, canonical_json, derive};
 use jsonschema::error::ValidationErrorKind;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
@@ -19,7 +19,7 @@ use crate::invocation::AgentInvocation;
 use crate::model::{
     AbortReason, AbortSignal, AgentObserver, Clock, ModelGateway, ModelRequest, Observation,
 };
-use crate::prompt::{build_prompt, PromptBuild, PromptInput, PromptTransform};
+use crate::prompt::{PromptBuild, PromptInput, PromptTransform, build_prompt};
 use crate::result::{AgentRunResult, RunStopReason, StepName};
 use crate::trace::{PromptTrace, TraceBatch};
 
@@ -631,13 +631,13 @@ impl<'a> AgentRunner<'a> {
                 if let Some(schema) = schema.as_object()
                     && let Some(violation) =
                         schema_violation(&Value::Object(payload.clone()), schema)
-                    {
-                        return Ok(ToolExecution::control(
-                            &route.id,
-                            tool_error("invalid-event-payload", &violation.message),
-                            false,
-                        ));
-                    }
+                {
+                    return Ok(ToolExecution::control(
+                        &route.id,
+                        tool_error("invalid-event-payload", &violation.message),
+                        false,
+                    ));
+                }
                 let at = optional_text_param(canonical_params, "at");
                 let at = match normalize_control_time(at, "at", "invalid-publish-time") {
                     Ok(at) => at,
@@ -1272,13 +1272,15 @@ fn next_event_id(source: &mut dyn IdSource) -> Result<String, AgentError> {
 fn model_payload(message: &Map<String, Value>, prompt_object_id: &str) -> Map<String, Value> {
     let mut payload = Map::new();
     if let Some(reasoning) = message.get("reasoning_content").and_then(Value::as_str)
-        && !reasoning.is_empty() {
-            payload.insert("reasoning".to_owned(), Value::String(reasoning.to_owned()));
-        }
+        && !reasoning.is_empty()
+    {
+        payload.insert("reasoning".to_owned(), Value::String(reasoning.to_owned()));
+    }
     if let Some(content) = message.get("content").and_then(Value::as_str)
-        && !content.is_empty() {
-            payload.insert("content".to_owned(), Value::String(content.to_owned()));
-        }
+        && !content.is_empty()
+    {
+        payload.insert("content".to_owned(), Value::String(content.to_owned()));
+    }
     let tool_calls = assistant_tool_calls(message);
     if !tool_calls.is_empty() {
         payload.insert("tool_calls".to_owned(), Value::Array(tool_calls));

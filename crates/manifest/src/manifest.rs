@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use ansi_substrate::{canonical_json, hash_bytes, Hash};
+use ansi_substrate::{Hash, canonical_json, hash_bytes};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -12,7 +12,7 @@ use crate::connector::ConnectorSpec;
 use crate::error::{ManifestError, ManifestErrorKind};
 use crate::event::EventRegistry;
 use crate::parse::{SkillResource, SkillSpec};
-use crate::project::{compile_project, AgentProject, AgentProjectInput};
+use crate::project::{AgentProject, AgentProjectInput, compile_project};
 use crate::spec::{
     AgentSpec, CapabilitySpec, ExecutorProviderSpec, ImplementationFingerprint, ModelSelectionSpec,
 };

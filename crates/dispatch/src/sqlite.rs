@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use ansi_journal::{AppendError, Event, VerificationError};
 use rusqlite::ffi::ErrorCode;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Map, Value};
 
 use crate::identity::{QueueItemId, SessionId};

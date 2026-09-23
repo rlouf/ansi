@@ -1,18 +1,18 @@
 use std::str::FromStr;
 
 use ansi_journal::Event;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Map, Value};
 
 use super::attempts::{attempt_payload, load_latest_running_attempt};
 use super::journal::{append_runtime_event, entry_by_field};
 use super::routing::{load_queue_item, queue_item_payload};
-use super::{corrupt_projection, database_error, Dispatch, DispatchError};
+use super::{Dispatch, DispatchError, corrupt_projection, database_error};
 use crate::dispatch::{
     Attempt, CancellationFinalizationIdentities, CancellationIdentities, CancellationOutcome,
     CancellationStatus, QueueItem, RuntimeEventIdentity,
 };
-use crate::identity::{queue_item_idempotency_key, QueueItemId, RunId, SessionId};
+use crate::identity::{QueueItemId, RunId, SessionId, queue_item_idempotency_key};
 use crate::state::{AttemptStatus, QueueItemStatus};
 
 impl Dispatch {

@@ -1,5 +1,5 @@
-use ansi_journal::{verify, Event, HeadExpectation};
-use rusqlite::{params, Connection, TransactionBehavior};
+use ansi_journal::{Event, HeadExpectation, verify};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::attempts::index_attempt;
 use super::effects::index_effect;
@@ -9,7 +9,7 @@ use super::routing::{
     index_pending_queue_item, index_queue_item, index_queue_item_cancel_requested,
 };
 use super::{
-    database_error, Dispatch, DispatchError, CREATE_PROJECTIONS, DROP_PROJECTIONS, PROJECTION_EPOCH,
+    CREATE_PROJECTIONS, DROP_PROJECTIONS, Dispatch, DispatchError, PROJECTION_EPOCH, database_error,
 };
 
 impl Dispatch {
@@ -96,11 +96,13 @@ pub(super) fn rebuild_projections_in_transaction(
                 .execute(
                     "UPDATE queue_items SET status = 'available'
                      WHERE queue_item_id = ?1 AND status = 'claimed'",
-                    params![entry
-                        .event
-                        .payload
-                        .get("queue_item_id")
-                        .and_then(serde_json::Value::as_str)],
+                    params![
+                        entry
+                            .event
+                            .payload
+                            .get("queue_item_id")
+                            .and_then(serde_json::Value::as_str)
+                    ],
                 )
                 .map_err(|error| database_error("replay renewed queue ownership", error))?;
         }

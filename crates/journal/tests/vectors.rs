@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use ansi_journal::{
-    canonical_chain_bytes, canonical_payload, entry_address, payload_address, verify, Event,
-    EventFilter, HeadExpectation, MemoryJournal,
+    Event, EventFilter, HeadExpectation, MemoryJournal, canonical_chain_bytes, canonical_payload,
+    entry_address, payload_address, verify,
 };
 use ansi_substrate::Hash;
 use serde_json::Value;

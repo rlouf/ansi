@@ -10,17 +10,17 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
-pub use crate::connector::{parse_connector, ConnectorOperation, ConnectorSpec};
+pub use crate::connector::{ConnectorOperation, ConnectorSpec, parse_connector};
 use crate::error::{ManifestError, ManifestErrorKind};
-pub use crate::event::{derive_returns_schema, scheduled_event_type, EventRegistry};
+pub use crate::event::{EventRegistry, derive_returns_schema, scheduled_event_type};
 pub use crate::manifest::{
+    EXECUTION_MANIFEST_SCHEMA, EXECUTION_MANIFEST_VERSION, ExecutionManifest, ExecutionManifestId,
+    PROJECT_MANIFEST_SCHEMA, PROJECT_MANIFEST_VERSION, ProjectManifest, ProjectRevisionId,
     execution_manifest, project_manifest, restore_execution_manifest, restore_project_manifest,
-    verify_execution_manifest, verify_project_manifest, ExecutionManifest, ExecutionManifestId,
-    ProjectManifest, ProjectRevisionId, EXECUTION_MANIFEST_SCHEMA, EXECUTION_MANIFEST_VERSION,
-    PROJECT_MANIFEST_SCHEMA, PROJECT_MANIFEST_VERSION,
+    verify_execution_manifest, verify_project_manifest,
 };
 pub use crate::project::{
-    compile_project, validate_agent, AgentProject, AgentProjectInput, AgentValidationContext,
+    AgentProject, AgentProjectInput, AgentValidationContext, compile_project, validate_agent,
 };
 
 /// Identifies the exact implementation behind one host-supplied declaration.

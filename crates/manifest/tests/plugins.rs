@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use ansi_manifest::{parse_agent, SpecErrorKind};
+use ansi_manifest::{SpecErrorKind, parse_agent};
 
 fn agent(frontmatter: &str) -> Result<ansi_manifest::AgentSpec, ansi_manifest::AgentSpecError> {
     let source = format!("---\nname: Worker\ndescription: Works.\n{frontmatter}\n---\nWork.\n");

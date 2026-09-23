@@ -1,7 +1,7 @@
 //! In-memory reference behavior independent of a storage backend.
 
 use ansi_journal::{Event, EventFilter, MemoryJournal};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 fn fields(value: Value) -> Map<String, Value> {
     value.as_object().unwrap().clone()

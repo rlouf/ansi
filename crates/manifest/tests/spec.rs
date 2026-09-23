@@ -4,12 +4,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ansi_manifest::{
+    AgentSpec, EgressBinding, EventRegistry, ExecutorSpec, IngressBinding, ManifestErrorKind,
+    ModelSpec, RetrySpec, ScheduleEntry, SkillResource, SkillSpec, SpecErrorKind,
     agent_accepts_event, derive_returns_schema, load_agent, parse_agent, parse_skill,
-    render_prompt, scheduled_event_type, validate_prompt, AgentSpec, EgressBinding, EventRegistry,
-    ExecutorSpec, IngressBinding, ManifestErrorKind, ModelSpec, RetrySpec, ScheduleEntry,
-    SkillResource, SkillSpec, SpecErrorKind,
+    render_prompt, scheduled_event_type, validate_prompt,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 const COMPLETE_AGENT: &[u8] = br#"---
 name: Slack Q&A
@@ -1533,10 +1533,12 @@ fn execution_manifests_select_only_agent_relevant_declarations() {
     let manifest =
         ansi_manifest::execution_manifest(&project, &project_manifest.id, "worker").unwrap();
 
-    assert!(manifest
-        .id
-        .to_string()
-        .starts_with("execution_manifest:b3:"));
+    assert!(
+        manifest
+            .id
+            .to_string()
+            .starts_with("execution_manifest:b3:")
+    );
     assert_eq!(manifest.project_revision, project_manifest.id);
     assert_eq!(
         manifest

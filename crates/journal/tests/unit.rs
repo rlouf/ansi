@@ -1,11 +1,12 @@
 //! Unit behavior for journal values, chain coverage, and verification.
 
 use ansi_journal::{
-    canonical_payload, entry_address, payload_address, verify, AppendError, DraftEvent, Event,
-    HeadExpectation, JournalEntry, MemoryJournal, VerificationError, VerificationErrorKind,
+    AppendError, DraftEvent, Event, HeadExpectation, JournalEntry, MemoryJournal,
+    VerificationError, VerificationErrorKind, canonical_payload, entry_address, payload_address,
+    verify,
 };
 use ansi_substrate::Hash;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 fn fields(value: Value) -> Map<String, Value> {
     value.as_object().unwrap().clone()

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ansi_journal::Event;
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Map, Value};
-use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::attempts::load_attempts;
 use super::journal::{
@@ -12,14 +12,14 @@ use super::journal::{
 };
 use super::projection::index_event;
 use super::resources::{active_wait_for_session, cancel_resource_in_transaction, load_waits};
-use super::routing::{load_queue_items, queue_lifecycle_event, QueueLifecycleFields};
-use super::{corrupt_projection, database_error, Dispatch, DispatchError};
+use super::routing::{QueueLifecycleFields, load_queue_items, queue_lifecycle_event};
+use super::{Dispatch, DispatchError, corrupt_projection, database_error};
 use crate::dispatch::{
     Attempt, QueueItem, ResourceKind, RuntimeEventIdentity, Session, SessionActiveWait,
     SessionActivityStatus, SessionLatestAttempt, SessionMessageIdentities, SessionMessageRequest,
     SubmittedSessionMessage, Wait, WaitStatus,
 };
-use crate::identity::{queue_item_id, SessionId};
+use crate::identity::{SessionId, queue_item_id};
 use crate::state::{AttemptStatus, QueueItemStatus};
 
 impl Dispatch {
@@ -97,21 +97,22 @@ impl Dispatch {
         let mut events = Vec::new();
         let mut changed = false;
         if retained.is_none()
-            && let Some(wait) = active_wait_for_session(&transaction, &request.session_id)? {
-                let outcome = cancel_resource_in_transaction(
-                    &transaction,
-                    &wait.handle,
-                    Some("The user continued the session."),
-                    Some(&request.agent_id),
-                    Some(request.session_id.as_str()),
-                    &identities.wait_cancelled,
-                    ResourceKind::Wait,
-                )?;
-                if let Some(event) = outcome.event {
-                    changed = true;
-                    events.push(event);
-                }
+            && let Some(wait) = active_wait_for_session(&transaction, &request.session_id)?
+        {
+            let outcome = cancel_resource_in_transaction(
+                &transaction,
+                &wait.handle,
+                Some("The user continued the session."),
+                Some(&request.agent_id),
+                Some(request.session_id.as_str()),
+                &identities.wait_cancelled,
+                ResourceKind::Wait,
+            )?;
+            if let Some(event) = outcome.event {
+                changed = true;
+                events.push(event);
             }
+        }
         let (requested, requested_inserted) = match retained {
             Some(retained) => (retained, false),
             None => {

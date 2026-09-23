@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use ansi_executor::{CommandRunner, ShellContext, SystemCommandRunner};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::{
     AbortSignal, AgentError, Capability, CapabilityExecutor, CapabilityFuture,

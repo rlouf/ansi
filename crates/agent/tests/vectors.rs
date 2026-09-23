@@ -5,19 +5,19 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::future::Future;
 use std::path::Path;
-use std::pin::{pin, Pin};
+use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use ansi_agent::{
-    build_prompt, AbortReason, AbortSignal, AgentErrorKind, AgentInvocation, AgentObserver,
-    AgentProposal, AgentRunError, AgentRunResult, AgentRunner, Capability, CapabilityExecutor,
+    AbortReason, AbortSignal, AgentErrorKind, AgentInvocation, AgentObserver, AgentProposal,
+    AgentRunError, AgentRunResult, AgentRunner, Capability, CapabilityExecutor,
     CapabilityInvocation, Clock, DeliverySemantics, DraftRecorder, IdSource, ModelGateway,
     ModelInput, ModelOutput, ModelRequest, Observation, PromptEnvironment, PromptInput,
-    PromptTransform, RunStopReason, StepName,
+    PromptTransform, RunStopReason, StepName, build_prompt,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 #[derive(Deserialize)]
 struct PromptVectors {
@@ -105,9 +105,10 @@ impl ModelGateway for ScriptedGateway {
                 }
             }
             if turn.cancel_after_return
-                && let Some(cancellation) = &self.cancellation {
-                    cancellation.set(Some(AbortReason::Cancelled));
-                }
+                && let Some(cancellation) = &self.cancellation
+            {
+                cancellation.set(Some(AbortReason::Cancelled));
+            }
             Ok(ModelOutput {
                 message: turn.message,
                 telemetry: turn.telemetry,
@@ -327,11 +328,7 @@ impl Clock for ToolDeadlineClock {
     fn now_millis(&self) -> i64 {
         let calls = self.calls.get();
         self.calls.set(calls + 1);
-        if calls < 2 {
-            99
-        } else {
-            101
-        }
+        if calls < 2 { 99 } else { 101 }
     }
 }
 
@@ -339,11 +336,7 @@ impl Clock for CrossingDeadlineClock {
     fn now_millis(&self) -> i64 {
         let calls = self.calls.get();
         self.calls.set(calls + 1);
-        if calls == 0 {
-            99
-        } else {
-            101
-        }
+        if calls == 0 { 99 } else { 101 }
     }
 }
 

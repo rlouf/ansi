@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use ansi_substrate::{hash_bytes, Hash};
+use ansi_substrate::{Hash, hash_bytes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -362,12 +362,13 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         return Err(ManifestError::new(Some("description"), "must not be empty"));
     }
     if let Some(skill) = &skill
-        && (skill.is_empty() || skill.contains('/') || skill.contains('\\')) {
-            return Err(ManifestError::new(
-                Some("skill"),
-                "must be a file name beside the manifest",
-            ));
-        }
+        && (skill.is_empty() || skill.contains('/') || skill.contains('\\'))
+    {
+        return Err(ManifestError::new(
+            Some("skill"),
+            "must be a file name beside the manifest",
+        ));
+    }
     let ServerDocument { transport, url } = server;
     if !is_secure_url(&url) {
         return Err(ManifestError::new(Some("server.url"), "must use https"));
@@ -380,12 +381,13 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         identity,
     } = auth;
     if let Some(identity) = &identity
-        && (identity.tool.is_empty() || identity.field.is_empty()) {
-            return Err(ManifestError::new(
-                Some("auth.identity"),
-                "must name a tool and a field",
-            ));
-        }
+        && (identity.tool.is_empty() || identity.field.is_empty())
+    {
+        return Err(ManifestError::new(
+            Some("auth.identity"),
+            "must name a tool and a field",
+        ));
+    }
     if scopes.is_empty() {
         return Err(ManifestError::new(
             Some("auth.scopes"),

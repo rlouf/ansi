@@ -11,7 +11,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::hash::{hash_bytes, Hash};
+use crate::hash::{Hash, hash_bytes};
 
 /// A content-addressed blob store rooted at one directory.
 ///

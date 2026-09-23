@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use ansi_substrate::{BlobStore, Derivation, Domain, Hash, HashParseError, Object, Ref, RefUpdate};
-use serde_json::{json, Map, Number, Value};
+use serde_json::{Map, Number, Value, json};
 
 fn fields(value: serde_json::Value) -> Map<String, serde_json::Value> {
     value.as_object().unwrap().clone()
@@ -54,10 +54,7 @@ fn hash_file_matches_hash_bytes_for_small_files() {
 #[test]
 fn active_domains_have_distinct_frozen_contexts() {
     assert_eq!(Domain::Object.context(), "ansi 2026-09 cas object");
-    assert_eq!(
-        Domain::Derivation.context(),
-        "ansi 2026-09 cas derivation"
-    );
+    assert_eq!(Domain::Derivation.context(), "ansi 2026-09 cas derivation");
     assert_eq!(Domain::Chain.context(), "ansi 2026-09 cas chain");
 
     let input = b"same identity";
