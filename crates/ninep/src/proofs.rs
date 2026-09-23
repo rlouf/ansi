@@ -17,22 +17,34 @@ fn decodes_totally<T: Decodable>() {
     let _decoded = T::decode(&mut input);
 }
 
-/// Decoding a string, a name list, or a write payload from any input of up
-/// to eight bytes returns a value or an error, never a panic, whatever
-/// length prefix the input claims.
+/// Decoding a string from any input of up to eight bytes returns a value or
+/// an error, never a panic, whatever length prefix the input claims.
 ///
-/// These are the only request fields whose size the sender states; every
-/// other field is a fixed-width integer or a bitmask truncated to its known
-/// bits. Decoding whole messages symbolically exhausts the solver, whose
-/// match over every message type is the codec's largest function.
+/// Strings, name lists, and write payloads are the only request fields
+/// whose size the sender states; every other field is a fixed-width integer
+/// or a bitmask truncated to its known bits. Decoding whole messages
+/// symbolically exhausts the solver, whose match over every message type is
+/// the codec's largest function.
 #[kani::proof]
 #[kani::unwind(10)]
-fn decoding_counted_fields_is_total() {
-    match kani::any::<u8>() % 3 {
-        0 => decodes_totally::<String>(),
-        1 => decodes_totally::<Vec<String>>(),
-        _ => decodes_totally::<Data>(),
-    }
+fn decoding_strings_is_total() {
+    decodes_totally::<String>();
+}
+
+/// Decoding a walk's name list from any input of up to eight bytes returns a
+/// value or an error, never a panic.
+#[kani::proof]
+#[kani::unwind(10)]
+fn decoding_name_lists_is_total() {
+    decodes_totally::<Vec<String>>();
+}
+
+/// Decoding a write payload from any input of up to eight bytes returns a
+/// value or an error, never a panic.
+#[kani::proof]
+#[kani::unwind(10)]
+fn decoding_payloads_is_total() {
+    decodes_totally::<Data>();
 }
 
 fn any_name() -> String {
