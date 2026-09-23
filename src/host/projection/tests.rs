@@ -4,6 +4,8 @@ use ansi_journal::DraftEvent;
 use serde_json::json;
 
 use super::*;
+use crate::interpreter::{ActionSummary, CommandOutcome, InterpreterEvent};
+use ansi_agent::CapabilityId;
 
 fn id(capability_id: &str) -> CapabilityId {
     capability_id.parse().unwrap()
