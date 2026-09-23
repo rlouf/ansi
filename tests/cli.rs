@@ -135,17 +135,11 @@ impl Workspace {
     /// Tests point it at a host-side stand-in that runs each session's
     /// commands in a persistent Bash on this machine instead.
     fn install_host_shell_controller(&self) {
-        let controller = self.controller();
-        fs::copy(
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/support/host_shell_controller.py"
-            ),
-            &controller,
+        std::os::unix::fs::symlink(
+            env!("CARGO_BIN_EXE_ansi-test-shell-controller"),
+            self.controller(),
         )
         .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&controller, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     fn controller(&self) -> std::path::PathBuf {
@@ -2651,10 +2645,7 @@ fn repl_terminal_keeps_conversation_open_after_completion_and_interrupt() {
         .arg(env!("CARGO_BIN_EXE_ansi"))
         .env(
             "ANSI_SHELL_CONTROLLER",
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/support/host_shell_controller.py"
-            ),
+            env!("CARGO_BIN_EXE_ansi-test-shell-controller"),
         )
         .env_remove("ANSI_EXECUTOR_LEASE")
         .env_remove("ANSI_AGENT_EXECUTION")
@@ -2675,10 +2666,7 @@ fn repl_tab_reveals_the_running_command_once_and_restores_the_terminal() {
         .arg(env!("CARGO_BIN_EXE_ansi"))
         .env(
             "ANSI_SHELL_CONTROLLER",
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/support/host_shell_controller.py"
-            ),
+            env!("CARGO_BIN_EXE_ansi-test-shell-controller"),
         )
         .env_remove("ANSI_EXECUTOR_LEASE")
         .env_remove("ANSI_AGENT_EXECUTION")

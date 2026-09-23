@@ -37,10 +37,7 @@ impl Fixture {
     fn with_delay(responses: Vec<String>, delay: Duration) -> Self {
         // Runtimes started in this process execute agent commands only
         // through a VM controller; name the host-side stand-in for them.
-        ansi::host::configure_shell_controller(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/support/host_shell_controller.py"
-        ));
+        ansi::host::configure_shell_controller(env!("CARGO_BIN_EXE_ansi-test-shell-controller"));
         let root = TempDir::new().expect("temporary root");
         let workspace = root.path().join("workspace");
         fs::create_dir_all(&workspace).expect("workspace");

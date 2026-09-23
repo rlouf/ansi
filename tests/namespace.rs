@@ -10,7 +10,6 @@
 //! from what the runtime serves, then review the diff.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -37,16 +36,6 @@ impl Runtime {
     fn start() -> Self {
         let home = TempDir::new().unwrap();
         let root = TempDir::new().unwrap();
-        let controller = home.path().join("host-shell-controller");
-        fs::copy(
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/support/host_shell_controller.py"
-            ),
-            &controller,
-        )
-        .unwrap();
-        fs::set_permissions(&controller, fs::Permissions::from_mode(0o700)).unwrap();
         // Nothing listens on port 1, so the one turn fails at once.
         fs::write(
             root.path().join("ansi.toml"),
@@ -100,7 +89,7 @@ impl Runtime {
             .env("XDG_STATE_HOME", self.home.path().join(".local/state"))
             .env(
                 "ANSI_SHELL_CONTROLLER",
-                self.home.path().join("host-shell-controller"),
+                env!("CARGO_BIN_EXE_ansi-test-shell-controller"),
             )
             .env_remove("ANSI_SESSION")
             .env_remove("ANSI_SESSION_STORE")

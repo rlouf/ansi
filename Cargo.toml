@@ -110,6 +110,15 @@ name = "ansi"
 path = "src/main.rs"
 required-features = ["tui"]
 
+# The VM shell controller's host-side stand-in, for the tests; the
+# installer and the release name the binaries they ship, and this is not
+# one of them.
+[[bin]]
+name = "ansi-test-shell-controller"
+path = "tests/support/shell_controller.rs"
+test = false
+doc = false
+
 [lints]
 workspace = true
 
