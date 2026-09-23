@@ -41,11 +41,12 @@ CONSTANTS
     MaxSuspends,    \* bound: suspend_claim_locks calls
     MaxRebuilds,    \* bound: projection rebuilds
     MaxFaults,      \* bound on the total of the five kinds above
-    FinalizeAnytime,\* TRUE : a Dispatch client may call
-                    \*        finalize_next_requested_cancellation at any time
-                    \* FALSE: only what the host does (recover:161-176)
+    LibraryMode,    \* TRUE : a Dispatch client may rebuild_projections at
+                    \*        any time, while its workers carry on
+                    \* FALSE: the host, which rebuilds only on restart
+                    \*        recovery with idle workers (recover:140-176)
     HostRenewCancels,\* TRUE: renewal failure triggers cancel_queue_item
-                    \*        (refresh:396-422)
+                    \*        (refresh:412-438)
     AllowUnstartedRelease \* TRUE: a client may release_claim a claim it never
                     \*        started (the host only does this after a failed
                     \*        start, refresh:117-121)
@@ -468,7 +469,7 @@ Resume(w) ==
 (* renew_claim (coord:204-244) succeeds only while current and then just   *)
 (* moves both deadlines, a no-op in this abstraction.  When it fails the   *)
 (* host aborts the agent and calls cancel_queue_item for its item          *)
-(* (refresh:386-423); the agent stays in active_agents (and is renewed and *)
+(* (refresh:402-439); the agent stays in active_agents (and is renewed and *)
 (* cancelled again every heartbeat) until its thread reports back.         *)
 CancelEffect(i) ==
     \* cancel_queue_item (cancel:92-225) decides on the *observed* status.
@@ -502,7 +503,11 @@ CancelItem(i) ==
 
 (* finalize_next_requested_cancellation (cancel:236-344): an unclaimed     *)
 (* pending/available/retry_scheduled item with a cancellation request is   *)
-(* cancelled together with its latest running attempt.                     *)
+(* cancelled together with its latest running attempt.  The host calls it  *)
+(* in a loop until None on every refresh, right after abandoned-attempt    *)
+(* recovery (refresh:386-399), and a library client may call it at any     *)
+(* time, so it is one fair step in both modes.  It finishes a cancellation *)
+(* requested while a claim that never started an attempt was expiring.     *)
 FinalizeEnabled(i) ==
     /\ cancelReq[i] /\ st[i] \in {"pending", "available", "retry_scheduled"}
     /\ ~HasClaim(i)
@@ -515,7 +520,7 @@ FinalizeEffect(i) ==
                    IN SetAttempt(i, n, "cancelled")
 
 Finalize(i) ==
-    /\ FinalizeAnytime /\ FinalizeEnabled(i)
+    /\ FinalizeEnabled(i)
     /\ FinalizeEffect(i)
     /\ UNCHANGED <<cur, nextCur, cancelReq, due, claim, lock, wait, ws, wItem,
                    wTok, Ghosts>>
@@ -537,7 +542,7 @@ Finalize(i) ==
 (* Otherwise (terminal item, or an older attempt superseded by a later     *)
 (* one) only the attempt is failed (abandoned:156-161).                    *)
 (* The host calls it in a loop until None on every refresh, after renewal  *)
-(* and before claiming (refresh:16, :366-384); a library client is         *)
+(* and before claiming (refresh:16, :373-385); a library client is         *)
 (* documented to do the same, so it is one fair step in both modes.  A     *)
 (* call that finds nothing to recover only reconciles, which is Reconcile. *)
 AbandonedIn(i, C) == RunningIdx(i) # {} /\ C[i].tok = NoTok
@@ -607,7 +612,7 @@ Rebuild ==
                                                 "retry_scheduled"}
            R(i) == {n \in DOMAIN T[i] : T[i][n].st = "running"}
            top(i) == CHOOSE m \in R(i) : \A m2 \in R(i) : m2 <= m
-       IN IF FinalizeAnytime
+       IN IF LibraryMode
           THEN /\ st' = S /\ att' = T
                /\ UNCHANGED <<ws, wItem, wTok>>
           ELSE /\ st' = [i \in Items |-> IF fin(i) THEN "cancelled" ELSE S[i]]
@@ -763,6 +768,10 @@ AttemptBound == \A i \in Items : Len(att[i]) <= MaxAttempts
 
 \* (4) At most one attempt of an item is 'running'.
 SingleRunningAttempt == \A i \in Items : Cardinality(RunningIdx(i)) <= 1
+
+\* (4) Only an item's latest attempt can be running, so abandoned-attempt
+\* recovery never takes its "superseded" branch (abandoned:116-119).
+RunningIsLatest == \A i \in Items : \A n \in RunningIdx(i) : n = Len(att[i])
 
 \* (4)/(5) A terminal item has no running attempt left behind.
 TerminalNoRunningAttempt ==
