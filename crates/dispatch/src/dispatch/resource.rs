@@ -1,0 +1,274 @@
+//! Waits, deferred publications, and the outcome of cancelling either.
+//!
+//! Both are resources a session holds on the clock or on a future event.
+
+use ansi_journal::Event;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::identity::{QueueItemId, RunId, SessionId};
+
+/// Describes the durable lifecycle of one event wait.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitStatus {
+    /// A matching event or deadline may consume the wait.
+    Active,
+    /// One event resumed the waiting session.
+    Matched,
+    /// The deadline resumed the waiting session.
+    TimedOut,
+    /// An authorized request terminated the wait.
+    Cancelled,
+}
+
+/// Describes one durable wait read model.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Wait {
+    pub(crate) handle: String,
+    pub(crate) agent_id: String,
+    pub(crate) session_id: SessionId,
+    pub(crate) event_type: String,
+    pub(crate) fields: Map<String, Value>,
+    pub(crate) deadline_ms: Option<i64>,
+    pub(crate) source_queue_item_id: QueueItemId,
+    pub(crate) project_revision: Option<String>,
+    pub(crate) created_event_id: String,
+    pub(crate) status: WaitStatus,
+    pub(crate) matched_event_id: Option<String>,
+    pub(crate) terminal_event_id: Option<String>,
+    pub(crate) updated_at: i64,
+}
+
+impl Wait {
+    /// Returns the retry-stable request handle.
+    pub fn handle(&self) -> &str {
+        &self.handle
+    }
+
+    /// Returns the agent resumed by this wait.
+    pub fn agent_id(&self) -> &str {
+        &self.agent_id
+    }
+
+    /// Returns the single session that owns this wait.
+    pub fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    /// Returns the exact accepted event type.
+    pub fn event_type(&self) -> &str {
+        &self.event_type
+    }
+
+    /// Returns required top-level payload fields.
+    pub fn fields(&self) -> &Map<String, Value> {
+        &self.fields
+    }
+
+    /// Returns the optional Unix deadline in milliseconds.
+    pub fn deadline_ms(&self) -> Option<i64> {
+        self.deadline_ms
+    }
+
+    /// Returns the queue item whose completion created the wait.
+    pub fn source_queue_item_id(&self) -> &QueueItemId {
+        &self.source_queue_item_id
+    }
+
+    /// Returns the revision used for its continuation.
+    pub fn project_revision(&self) -> Option<&str> {
+        self.project_revision.as_deref()
+    }
+
+    /// Returns the lifecycle fact that created the wait.
+    pub fn created_event_id(&self) -> &str {
+        &self.created_event_id
+    }
+
+    /// Returns the current event-sourced state.
+    pub fn status(&self) -> WaitStatus {
+        self.status
+    }
+
+    /// Returns the external event that matched this wait.
+    pub fn matched_event_id(&self) -> Option<&str> {
+        self.matched_event_id.as_deref()
+    }
+
+    /// Returns the matched, timeout, or cancellation fact.
+    pub fn terminal_event_id(&self) -> Option<&str> {
+        self.terminal_event_id.as_deref()
+    }
+
+    /// Returns the latest lifecycle time in Unix milliseconds.
+    pub fn updated_at(&self) -> i64 {
+        self.updated_at
+    }
+}
+
+/// Describes the durable lifecycle of a future publication.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeferredPublicationStatus {
+    /// The publication time has not been consumed.
+    Pending,
+    /// A transaction is currently publishing the event.
+    Claimed,
+    /// The requested event and terminal fact committed.
+    Published,
+    /// An authorized request prevented publication.
+    Cancelled,
+}
+
+/// Describes one durable future publication read model.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DeferredPublication {
+    pub(crate) handle: String,
+    pub(crate) event_type: String,
+    pub(crate) payload: Map<String, Value>,
+    pub(crate) publish_at_ms: i64,
+    pub(crate) source_agent_id: String,
+    pub(crate) source_session_id: Option<SessionId>,
+    pub(crate) source_run_id: Option<RunId>,
+    pub(crate) source_queue_item_id: QueueItemId,
+    pub(crate) position: u64,
+    pub(crate) created_event_id: String,
+    pub(crate) status: DeferredPublicationStatus,
+    pub(crate) published_event_id: Option<String>,
+    pub(crate) terminal_event_id: Option<String>,
+    pub(crate) updated_at: i64,
+}
+
+impl DeferredPublication {
+    /// Returns the retry-stable publication handle.
+    pub fn handle(&self) -> &str {
+        &self.handle
+    }
+
+    /// Returns the future event type.
+    pub fn event_type(&self) -> &str {
+        &self.event_type
+    }
+
+    /// Returns the future event payload.
+    pub fn payload(&self) -> &Map<String, Value> {
+        &self.payload
+    }
+
+    /// Returns the due time in Unix milliseconds.
+    pub fn publish_at_ms(&self) -> i64 {
+        self.publish_at_ms
+    }
+
+    /// Returns the agent that requested publication.
+    pub fn source_agent_id(&self) -> &str {
+        &self.source_agent_id
+    }
+
+    /// Returns the originating session when one exists.
+    pub fn source_session_id(&self) -> Option<&SessionId> {
+        self.source_session_id.as_ref()
+    }
+
+    /// Returns the originating run when one exists.
+    pub fn source_run_id(&self) -> Option<&RunId> {
+        self.source_run_id.as_ref()
+    }
+
+    /// Returns the queue item that requested publication.
+    pub fn source_queue_item_id(&self) -> &QueueItemId {
+        &self.source_queue_item_id
+    }
+
+    /// Returns the request's global control position.
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
+    /// Returns the lifecycle fact that created the publication.
+    pub fn created_event_id(&self) -> &str {
+        &self.created_event_id
+    }
+
+    /// Returns the current event-sourced state.
+    pub fn status(&self) -> DeferredPublicationStatus {
+        self.status
+    }
+
+    /// Returns the published event identity after success.
+    pub fn published_event_id(&self) -> Option<&str> {
+        self.published_event_id.as_deref()
+    }
+
+    /// Returns the publication or cancellation fact.
+    pub fn terminal_event_id(&self) -> Option<&str> {
+        self.terminal_event_id.as_deref()
+    }
+
+    /// Returns the latest lifecycle time in Unix milliseconds.
+    pub fn updated_at(&self) -> i64 {
+        self.updated_at
+    }
+}
+
+/// Identifies the durable resource addressed by a cancellation handle.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceKind {
+    /// An event wait owned by one agent session.
+    Wait,
+    /// A pending one-shot publication.
+    DeferredPublication,
+}
+
+/// Describes the terminal winner observed by resource cancellation.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceCancellationStatus {
+    /// Cancellation won while the resource was active.
+    Cancelled,
+    /// An external event already consumed the wait.
+    Matched,
+    /// The deadline already consumed the wait.
+    TimedOut,
+    /// The deferred publication already committed.
+    Published,
+}
+
+/// Returns the terminal state observed by one resource cancellation request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResourceCancellationOutcome {
+    pub(crate) handle: String,
+    pub(crate) resource_kind: ResourceKind,
+    pub(crate) status: ResourceCancellationStatus,
+    pub(crate) changed: bool,
+    pub(crate) event: Option<Event>,
+}
+
+impl ResourceCancellationOutcome {
+    /// Returns the retry-stable resource handle.
+    pub fn handle(&self) -> &str {
+        &self.handle
+    }
+
+    /// Returns whether the handle names a wait or one-shot publication.
+    pub fn resource_kind(&self) -> ResourceKind {
+        self.resource_kind
+    }
+
+    /// Returns the terminal winner after this request.
+    pub fn status(&self) -> ResourceCancellationStatus {
+        self.status
+    }
+
+    /// Reports whether this call appended the cancellation fact.
+    pub fn changed(&self) -> bool {
+        self.changed
+    }
+
+    /// Returns the newly appended cancellation fact when this call won.
+    pub fn event(&self) -> Option<&Event> {
+        self.event.as_ref()
+    }
+}
