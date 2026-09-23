@@ -7,13 +7,17 @@
 //!
 //! The properties proved here hold whatever the hash function is, so BLAKE3
 //! is replaced by a cheap stand-in: its security is BLAKE3's concern, and
-//! symbolic execution of it would decide nothing about this crate.
+//! symbolic execution of it would decide nothing about this crate. For the
+//! same reason `entry_address` is replaced by a stand-in over the fields it
+//! covers: rendering the canonical chain bytes, hex addresses included, is
+//! what exhausts the solver, and those bytes are pinned by
+//! `spec/vectors/journal/chain.json` instead.
 
 use ansi_substrate::{Domain, Hash};
 use serde_json::Map;
 
 use crate::chain::{HeadExpectation, verify};
-use crate::error::VerificationErrorKind;
+use crate::error::{AppendError, VerificationErrorKind};
 use crate::event::Event;
 use crate::memory::MemoryJournal;
 
@@ -31,6 +35,21 @@ fn stand_in_hash(bytes: &[u8]) -> Hash {
 
 fn stand_in_derive(_domain: Domain, input: &[u8]) -> Hash {
     stand_in_hash(input)
+}
+
+fn stand_in_entry_address(
+    event: &Event,
+    payload_address: &Hash,
+    previous_address: Option<&Hash>,
+) -> Result<Hash, AppendError> {
+    crate::chain::validate_identity_fields(event)?;
+    let mut bytes = event.id.as_bytes().to_vec();
+    bytes.extend_from_slice(&event.cursor.unwrap_or(0).to_le_bytes());
+    bytes.extend_from_slice(payload_address.as_bytes());
+    if let Some(previous) = previous_address {
+        bytes.extend_from_slice(previous.as_bytes());
+    }
+    Ok(stand_in_hash(&bytes))
 }
 
 fn any_event() -> Event {
@@ -83,6 +102,7 @@ fn any_journal() -> MemoryJournal {
 #[kani::unwind(5)]
 #[kani::stub(ansi_substrate::hash_bytes, stand_in_hash)]
 #[kani::stub(ansi_substrate::derive, stand_in_derive)]
+#[kani::stub(crate::chain::entry_address, stand_in_entry_address)]
 fn appended_journals_verify() {
     let journal = any_journal();
     let entries = journal.entries();
@@ -105,6 +125,7 @@ fn appended_journals_verify() {
 #[kani::unwind(5)]
 #[kani::stub(ansi_substrate::hash_bytes, stand_in_hash)]
 #[kani::stub(ansi_substrate::derive, stand_in_derive)]
+#[kani::stub(crate::chain::entry_address, stand_in_entry_address)]
 fn reordered_journals_fail() {
     let journal = any_journal();
     let mut entries = journal.entries().to_vec();
@@ -125,6 +146,7 @@ fn reordered_journals_fail() {
 #[kani::unwind(5)]
 #[kani::stub(ansi_substrate::hash_bytes, stand_in_hash)]
 #[kani::stub(ansi_substrate::derive, stand_in_derive)]
+#[kani::stub(crate::chain::entry_address, stand_in_entry_address)]
 fn repeated_entries_fail() {
     let journal = any_journal();
     let mut entries = journal.entries().to_vec();
@@ -142,6 +164,7 @@ fn repeated_entries_fail() {
 #[kani::unwind(5)]
 #[kani::stub(ansi_substrate::hash_bytes, stand_in_hash)]
 #[kani::stub(ansi_substrate::derive, stand_in_derive)]
+#[kani::stub(crate::chain::entry_address, stand_in_entry_address)]
 fn truncated_journals_fail_against_their_head() {
     let journal = any_journal();
     let mut entries = journal.entries().to_vec();
