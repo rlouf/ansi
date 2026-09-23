@@ -20,16 +20,19 @@ mod live_tests;
 #[cfg(test)]
 mod vector_tests;
 
-pub use chat_completions::{
-    chat_completions_request, decode_chat_completions_stream, http_error_detail,
-};
+pub(crate) use chat_completions::http_error_detail;
+#[cfg(test)]
+pub(crate) use chat_completions::{chat_completions_request, decode_chat_completions_stream};
 pub use http::{
     HttpModelGateway, HttpModelGatewayConfig, ModelHttpEndpoint, ModelTransportTimeouts,
 };
-pub use responses::{
-    CodexCredentials, codex_request_headers, decode_responses_stream, responses_request,
-};
-pub use sse::{ModelStreamTimeout, SseByteDecoder, model_stream_timeout, parse_sse_lines};
+pub use responses::{CodexCredentials, codex_request_headers};
+#[cfg(test)]
+pub(crate) use responses::{decode_responses_stream, responses_request};
+pub use sse::ModelStreamTimeout;
+pub(crate) use sse::SseByteDecoder;
+#[cfg(test)]
+pub(crate) use sse::{model_stream_timeout, parse_sse_lines};
 
 /// Carries a model-ready request without provider transport details.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -79,7 +82,7 @@ pub struct ModelOutput {
 
 /// Carries one reconstructed provider response and its transient deltas.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct DecodedModelStream {
+pub(crate) struct DecodedModelStream {
     /// Carries the provider response after all stream fragments are joined.
     pub response: Map<String, Value>,
     /// Preserves visible deltas in arrival order.

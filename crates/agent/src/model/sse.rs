@@ -15,14 +15,6 @@ pub struct SseByteDecoder {
 
 impl SseByteDecoder {
     /// Creates a decoder with one maximum event size.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut decoder = ansi_agent::SseByteDecoder::new(1024);
-    /// assert!(decoder.push(b"data: hel").unwrap().is_empty());
-    /// assert_eq!(decoder.push(b"lo\n\n").unwrap(), ["hello"]);
-    /// ```
     pub fn new(max_event_bytes: usize) -> Self {
         SseByteDecoder {
             line: Vec::new(),
@@ -134,6 +126,7 @@ pub struct ModelStreamTimeout {
 /// assert_eq!(timeout.connect, 10.0);
 /// assert_eq!(timeout.read, 2.5);
 /// ```
+#[cfg(test)]
 pub fn model_stream_timeout(first_output_seconds: f64, idle_seconds: f64) -> ModelStreamTimeout {
     ModelStreamTimeout {
         connect: first_output_seconds,
@@ -151,6 +144,7 @@ pub fn model_stream_timeout(first_output_seconds: f64, idle_seconds: f64) -> Mod
 /// let lines = vec!["data: first".to_owned(), String::new()];
 /// assert_eq!(ansi_agent::parse_sse_lines(&lines), ["first"]);
 /// ```
+#[cfg(test)]
 pub fn parse_sse_lines(lines: &[String]) -> Vec<String> {
     let mut frames = Vec::new();
     let mut data = Vec::new();
@@ -202,6 +196,7 @@ pub(super) fn format_stream_error(error: &Value) -> String {
     message.to_owned()
 }
 
+#[cfg(test)]
 fn push_frame(frames: &mut Vec<String>, data: &mut Vec<String>) {
     if data.is_empty() {
         return;

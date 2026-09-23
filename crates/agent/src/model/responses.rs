@@ -55,26 +55,6 @@ impl CodexCredentials {
 /// The Codex backend rejects `max_output_tokens`, so the input's token cap is
 /// never sent.
 ///
-/// # Examples
-///
-/// ```
-/// use serde_json::json;
-/// use ansi_agent::{responses_request, ModelInput};
-///
-/// let input = ModelInput {
-///     messages: vec![json!({"role": "user", "content": "Hello"})
-///         .as_object().unwrap().clone()],
-///     tools: Vec::new(),
-///     tool_choice: json!("auto"),
-///     max_tokens: 64,
-///     selected_model: Some("unit-model".to_owned()),
-///     session_id: Some("session".to_owned()),
-///     thinking: None,
-/// };
-/// let request = responses_request(&input).unwrap();
-/// assert_eq!(request["prompt_cache_key"], "session");
-/// ```
-///
 /// # Errors
 ///
 /// Returns [`AgentError`] when the model input has no resolved model name.
@@ -176,6 +156,7 @@ pub fn codex_request_headers(
 ///
 /// Returns [`AgentError`] when a frame is invalid, the provider reports a
 /// failure, or no terminal response event arrives.
+#[cfg(test)]
 pub fn decode_responses_stream(frames: &[String]) -> Result<DecodedModelStream, AgentError> {
     let mut decoder = ResponsesStreamDecoder::default();
     for frame in frames {
