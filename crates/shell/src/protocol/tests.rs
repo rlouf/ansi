@@ -1,14 +1,15 @@
+//! End-to-end checks of the protocol: request transcripts run through the
+//! whole loop against real bash sessions, pinning the canonical v1 vectors.
+
+pub(super) mod support;
+
 use super::*;
-use crate::shell::BASH_EXECUTABLE;
-use std::{
-    fs,
-    os::unix::fs::symlink,
-    path::{Path, PathBuf},
+use std::{fs, time::Duration};
+use support::{
+    TestDirectory, V1_HELLO_REQUEST, create_actor, create_workspace, response, run_protocol,
+    run_protocol_exact, run_protocol_with_defaults, test_shell_command,
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::Command,
-};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const V1_HAPPY_PATH_REQUESTS: &[u8] = b"{\"type\":\"hello\",\"version\":1}\n\
 {\"type\":\"open\",\"id\":\"1\",\"session\":\"agent\",\"actor\":\"p-42\",\"workspace\":\"alpha\"}\n\
@@ -17,7 +18,6 @@ const V1_HAPPY_PATH_REQUESTS: &[u8] = b"{\"type\":\"hello\",\"version\":1}\n\
 {\"type\":\"shutdown\"}\n";
 
 const V1_UNSUPPORTED_VERSION_REQUESTS: &[u8] = b"{\"type\":\"hello\",\"version\":2}\n";
-const V1_HELLO_REQUEST: &[u8] = b"{\"type\":\"hello\",\"version\":1}\n";
 const V1_ERROR_RECOVERY_REQUESTS: &[u8] = b"{\"type\":\"hello\",\"version\":1}\r\n\
 {\"type\":\"open\",\"id\":\"bad\",\"session\":\"../agent\",\"actor\":\"p-42\",\"workspace\":\"alpha\"}\r\n\
 {\"type\":\"exec\",\"id\":\"missing\",\"session\":\"agent\",\"command\":\":\"}\r\n\
@@ -28,136 +28,6 @@ const V1_ABORT_REQUESTS: &[u8] = b"{\"type\":\"hello\",\"version\":1}\n\
 {\"type\":\"exec\",\"id\":\"queued\",\"session\":\"agent\",\"command\":\"touch queued-ran\"}\n\
 {\"type\":\"abort\",\"id\":\"abort\",\"session\":\"agent\"}\n\
 {\"type\":\"shutdown\"}\n";
-
-struct TestDirectory {
-    root: PathBuf,
-}
-
-impl TestDirectory {
-    fn create() -> Self {
-        let parent = std::env::temp_dir().canonicalize().unwrap();
-        let process = std::process::id();
-        for suffix in 0..u16::MAX {
-            let root = parent.join(format!("ansi-shell-protocol-test-{process}-{suffix}"));
-            match fs::create_dir(&root) {
-                Ok(()) => return Self { root },
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("could not create test directory: {error}"),
-            }
-        }
-        panic!("could not allocate a test directory");
-    }
-}
-
-impl Drop for TestDirectory {
-    fn drop(&mut self) {
-        let Self { root } = self;
-        let _result = fs::remove_dir_all(root);
-    }
-}
-
-fn test_shell_command(workspace: &Path, actor: &Path) -> io::Result<Command> {
-    let mut command = Command::new(BASH_EXECUTABLE);
-    command
-        .env_clear()
-        .arg("--noprofile")
-        .arg("--norc")
-        .current_dir(workspace)
-        .env("HOME", workspace)
-        .env("HISTFILE", "/dev/null")
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .env("SHELL", BASH_EXECUTABLE)
-        .env("TMPDIR", workspace)
-        .env("ACTOR_VIEW", actor);
-    Ok(command)
-}
-
-fn create_workspace(root: &Path, name: &str) -> PathBuf {
-    let workspace = root.join(name);
-    fs::create_dir(&workspace).unwrap();
-    workspace
-}
-
-fn create_actor_view(actors: &Path, name: &str) -> PathBuf {
-    let actor = actors.join(name);
-    fs::create_dir_all(&actor).unwrap();
-    fs::write(actor.join("help"), b"help\n").unwrap();
-    fs::write(actor.join("self"), format!("{name}\n")).unwrap();
-    actor
-}
-
-fn create_skill_index(actor: &Path) {
-    let skills = actor.join("skills");
-    fs::create_dir_all(&skills).unwrap();
-    fs::write(skills.join("help"), b"No skills are available.\n").unwrap();
-}
-
-fn create_actor(root: &Path, name: &str) -> PathBuf {
-    let actors = root.join("actors");
-    fs::create_dir_all(&actors).unwrap();
-    let actor = create_actor_view(&actors, name);
-    create_skill_index(&actor);
-    actor
-}
-
-async fn run_protocol_exact(
-    root: &Path,
-    requests: &[u8],
-    limits: ProtocolLimits,
-) -> Vec<CommandResponse> {
-    create_actor(root, "p-42");
-    let actor_root = root.join("actors");
-    let (mut request_writer, request_reader) = tokio::io::duplex(64 * 1024);
-    let (response_writer, mut response_reader) = tokio::io::duplex(64 * 1024);
-    let protocol = run_with_limits(
-        request_reader,
-        response_writer,
-        root.to_path_buf(),
-        actor_root,
-        test_shell_command,
-        limits,
-    );
-    let client = async {
-        request_writer.write_all(requests).await.unwrap();
-        request_writer.shutdown().await.unwrap();
-        let mut output = Vec::new();
-        response_reader.read_to_end(&mut output).await.unwrap();
-        output
-    };
-
-    let (protocol_result, output) = tokio::join!(protocol, client);
-
-    protocol_result.unwrap();
-    let output = String::from_utf8(output).unwrap();
-    let mut responses = Vec::new();
-    for line in output.lines() {
-        responses.push(serde_json::from_str::<CommandResponse>(line).unwrap());
-    }
-    responses
-}
-
-async fn run_protocol(
-    root: &Path,
-    requests: &[u8],
-    limits: ProtocolLimits,
-) -> Vec<CommandResponse> {
-    let mut transcript = V1_HELLO_REQUEST.to_vec();
-    transcript.extend_from_slice(requests);
-    run_protocol_exact(root, &transcript, limits).await
-}
-
-async fn run_protocol_with_defaults(root: &Path, requests: &[u8]) -> Vec<CommandResponse> {
-    run_protocol(root, requests, ProtocolLimits::default()).await
-}
-
-fn response<'a>(responses: &'a [CommandResponse], id: &str) -> &'a CommandResponse {
-    for response in responses {
-        if response.id.as_deref() == Some(id) {
-            return response;
-        }
-    }
-    panic!("response {id} was not found");
-}
 
 #[tokio::test]
 async fn protocol_v1_happy_path_matches_the_canonical_vector() {
@@ -802,104 +672,6 @@ async fn shutdown_drains_commands_that_were_already_accepted() {
     assert!(alpha.join("drained").is_file());
 }
 
-#[test]
-fn identifiers_and_workspaces_reject_ambiguous_paths() {
-    let directory = TestDirectory::create();
-    let TestDirectory { root } = &directory;
-    let alpha = create_workspace(root, "alpha");
-    symlink(&alpha, root.join("alias")).unwrap();
-
-    assert!(SessionId::parse("agent-a").is_ok());
-    assert!(SessionId::parse("").is_err());
-    assert!(SessionId::parse("../agent").is_err());
-    assert!(WorkspaceName::parse("alpha").is_ok());
-    assert!(WorkspaceName::parse("..").is_err());
-    for invalid in [
-        "/alpha",
-        "alpha/../beta",
-        "alpha//beta",
-        "./alpha",
-        "alpha/",
-        "a\0b",
-    ] {
-        assert!(WorkspaceName::parse(invalid).is_err(), "{invalid:?}");
-    }
-    fs::create_dir_all(root.join("nested/My project")).unwrap();
-    assert!(select_workspace(root, &WorkspaceName::parse("nested/My project").unwrap()).is_ok());
-    let outside = TestDirectory::create();
-    symlink(outside.root.as_path(), root.join("escape")).unwrap();
-    fs::create_dir(outside.root.as_path().join("child")).unwrap();
-    assert!(select_workspace(root, &WorkspaceName::parse("escape/child").unwrap()).is_err());
-    assert!(select_workspace(root, &WorkspaceName::parse("alpha").unwrap()).is_ok());
-    assert!(select_workspace(root, &WorkspaceName::parse("alias").unwrap()).is_err());
-}
-
-#[test]
-fn actors_require_complete_direct_child_views() {
-    let directory = TestDirectory::create();
-    let TestDirectory { root } = &directory;
-    let actors = root.join("actors");
-    fs::create_dir(&actors).unwrap();
-    let actor = create_actor_view(&actors, "p-42");
-    create_skill_index(&actor);
-
-    assert!(ActorId::parse("p-42").is_ok());
-    assert!(ActorId::parse("").is_err());
-    assert!(ActorId::parse("../p-42").is_err());
-    assert_eq!(
-        select_actor(&actors, &ActorId::parse("p-42").unwrap()).unwrap(),
-        actor
-    );
-
-    let incomplete = actors.join("incomplete");
-    fs::create_dir(&incomplete).unwrap();
-    fs::write(incomplete.join("self"), b"incomplete\n").unwrap();
-    assert!(select_actor(&actors, &ActorId::parse("incomplete").unwrap()).is_err());
-
-    fs::write(actors.join("regular"), b"not a directory").unwrap();
-    assert!(select_actor(&actors, &ActorId::parse("regular").unwrap()).is_err());
-
-    let linked_file = actors.join("linked-file");
-    fs::create_dir(&linked_file).unwrap();
-    symlink(actor.join("help"), linked_file.join("help")).unwrap();
-    fs::write(linked_file.join("self"), b"linked-file\n").unwrap();
-    create_skill_index(&linked_file);
-    assert!(select_actor(&actors, &ActorId::parse("linked-file").unwrap()).is_err());
-
-    create_actor_view(&actors, "missing-skills");
-    assert!(select_actor(&actors, &ActorId::parse("missing-skills").unwrap()).is_err());
-
-    let regular_skills = create_actor_view(&actors, "regular-skills");
-    fs::write(regular_skills.join("skills"), b"not a directory").unwrap();
-    assert!(select_actor(&actors, &ActorId::parse("regular-skills").unwrap()).is_err());
-
-    let linked_skills = create_actor_view(&actors, "linked-skills");
-    symlink(actor.join("skills"), linked_skills.join("skills")).unwrap();
-    assert!(select_actor(&actors, &ActorId::parse("linked-skills").unwrap()).is_err());
-
-    let missing_skill_help = create_actor_view(&actors, "missing-skill-help");
-    fs::create_dir(missing_skill_help.join("skills")).unwrap();
-    assert!(select_actor(&actors, &ActorId::parse("missing-skill-help").unwrap()).is_err());
-
-    let directory_skill_help = create_actor_view(&actors, "directory-skill-help");
-    fs::create_dir(directory_skill_help.join("skills")).unwrap();
-    fs::create_dir(directory_skill_help.join("skills/help")).unwrap();
-    assert!(select_actor(&actors, &ActorId::parse("directory-skill-help").unwrap()).is_err());
-
-    let linked_skill_help = create_actor_view(&actors, "linked-skill-help");
-    fs::create_dir(linked_skill_help.join("skills")).unwrap();
-    symlink(
-        actor.join("skills/help"),
-        linked_skill_help.join("skills/help"),
-    )
-    .unwrap();
-    assert!(select_actor(&actors, &ActorId::parse("linked-skill-help").unwrap()).is_err());
-
-    symlink(&actor, actors.join("alias")).unwrap();
-    assert!(select_actor(&actors, &ActorId::parse("alias").unwrap()).is_err());
-    assert!(select_actor(&actors, &ActorId::parse("missing").unwrap()).is_err());
-}
-
 #[tokio::test]
 async fn malformed_and_oversized_lines_are_non_terminal() {
     let directory = TestDirectory::create();
@@ -934,24 +706,4 @@ async fn malformed_and_oversized_lines_are_non_terminal() {
     );
     assert_eq!(responses[2].code, Some(ErrorCode::InvalidRequest));
     assert_eq!(response(&responses, "ok").kind, ResponseKind::Opened);
-}
-
-#[test]
-fn request_timeout_applies_defaults_and_bounds() {
-    assert_eq!(
-        request_timeout(None).unwrap(),
-        Duration::from_millis(DEFAULT_TIMEOUT_MS)
-    );
-    assert_eq!(
-        request_timeout(Some(MAX_TIMEOUT_MS)).unwrap(),
-        Duration::from_millis(MAX_TIMEOUT_MS)
-    );
-    assert_eq!(
-        request_timeout(Some(0)).unwrap_err(),
-        "timeout_ms must be greater than zero"
-    );
-    assert_eq!(
-        request_timeout(Some(MAX_TIMEOUT_MS + 1)).unwrap_err(),
-        format!("timeout_ms cannot exceed {MAX_TIMEOUT_MS}")
-    );
 }
