@@ -107,6 +107,8 @@ enum ErrorCode {
     WorkspaceInUse,
     CapacityExceeded,
     SandboxStartFailed,
+    /// A command outlived its deadline and the shell was terminated.
+    TimedOut,
     Internal,
 }
 
@@ -243,7 +245,17 @@ impl CommandResponse {
         }
     }
 
-    fn execution_error(id: String, session: &SessionId, error: impl Into<String>) -> Self {
+    /// A result that ends the shell: its error, and `TimedOut` as the code
+    /// when a deadline ended it, so the host need not read the message.
+    fn execution_error(id: String, session: &SessionId, error: &io::Error) -> Self {
+        let code = (error.kind() == io::ErrorKind::TimedOut).then_some(ErrorCode::TimedOut);
+        Self {
+            code,
+            ..Self::execution_lost(id, session, error.to_string())
+        }
+    }
+
+    fn execution_lost(id: String, session: &SessionId, error: impl Into<String>) -> Self {
         Self {
             kind: ResponseKind::Result,
             id: Some(id),
@@ -588,7 +600,7 @@ async fn run_session(
     mut abort: oneshot::Receiver<()>,
     responses: mpsc::Sender<CommandResponse>,
 ) -> io::Result<()> {
-    let mut terminal_error: Option<String> = None;
+    let mut terminal_error: Option<io::Error> = None;
     let mut current_generation = 0;
     let mut attached = false;
     let mut operation = Ok(());
@@ -622,7 +634,7 @@ async fn run_session(
                 }
                 current_generation = generation;
                 let response = match &terminal_error {
-                    Some(error) => CommandResponse::execution_error(id, &session, error.clone()),
+                    Some(error) => CommandResponse::execution_error(id, &session, error),
                     None => {
                         let execution = execute_or_abort(
                             &mut shell,
@@ -638,9 +650,10 @@ async fn run_session(
                                 CommandResponse::execution(id, &session, output)
                             }
                             ExecutionEnd::Completed(Err(error)) => {
-                                let error = error.to_string();
-                                terminal_error = Some(error.clone());
-                                CommandResponse::execution_error(id, &session, error)
+                                let response =
+                                    CommandResponse::execution_error(id, &session, &error);
+                                terminal_error = Some(error);
+                                response
                             }
                         }
                     }
@@ -682,7 +695,7 @@ async fn run_session(
                         }
                         CommandResponse::execution(id, &session, output)
                     }
-                    Err(error) => CommandResponse::execution_error(id, &session, error.to_string()),
+                    Err(error) => CommandResponse::execution_error(id, &session, &error),
                 };
                 send_response(&responses, response).await?;
             }
@@ -745,7 +758,7 @@ async fn run_session(
         return combine(operation, acknowledgement);
     };
     for id in ids {
-        let response = CommandResponse::execution_error(id, &session, "session aborted");
+        let response = CommandResponse::execution_lost(id, &session, "session aborted");
         if let Err(error) = send_response(&responses, response).await {
             operation = Err(error);
             break;

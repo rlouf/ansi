@@ -231,35 +231,58 @@ fn follow<T: Send + 'static>(
     Ok(Follower { items, interrupt })
 }
 
-/// Reports a backend failure.
+/// Reports a backend failure: what went wrong, and the lower-level error it
+/// came from when there was one.
 #[derive(Debug)]
-pub struct BackendError(pub(crate) String);
+pub struct BackendError {
+    message: String,
+    source: Option<Box<dyn std::error::Error + Send + Sync>>,
+}
+
+impl BackendError {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            source: None,
+        }
+    }
+}
 
 impl std::fmt::Display for BackendError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.message)
     }
 }
 
-impl std::error::Error for BackendError {}
-
-impl From<RuntimeError> for BackendError {
-    fn from(error: RuntimeError) -> Self {
-        Self(error.to_string())
+impl std::error::Error for BackendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|source| source as &(dyn std::error::Error + 'static))
     }
 }
 
-impl From<DispatchError> for BackendError {
-    fn from(error: DispatchError) -> Self {
-        Self(error.to_string())
-    }
+/// Lets `?` carry a lower-level failure into the backend: its message
+/// becomes the backend's, and the error itself stays as the source.
+macro_rules! backend_error_from {
+    ($($error:ty),* $(,)?) => {$(
+        impl From<$error> for BackendError {
+            fn from(error: $error) -> Self {
+                Self {
+                    message: error.to_string(),
+                    source: Some(Box::new(error)),
+                }
+            }
+        }
+    )*};
 }
 
-impl From<std::io::Error> for BackendError {
-    fn from(error: std::io::Error) -> Self {
-        Self(error.to_string())
-    }
-}
+backend_error_from!(
+    RuntimeError,
+    DispatchError,
+    std::io::Error,
+    serde_json::Error
+);
 
 impl Backend {
     /// Attaches to the runtime serving its namespace at `socket`; every read
@@ -374,7 +397,7 @@ impl Backend {
             }
         };
         serde_json::from_slice(&reply)
-            .map_err(|error| BackendError(format!("the session's reply is invalid: {error}")))
+            .map_err(|error| BackendError::new(format!("the session's reply is invalid: {error}")))
     }
 
     /// Every session the runtime records, one entry each, in one request:
@@ -416,14 +439,17 @@ impl Backend {
         with_skills: bool,
     ) -> Result<(super::ProjectRevision, Vec<SkillSummary>, Vec<String>), BackendError> {
         if revision_id.is_empty() || revision_id.contains('/') {
-            return Err(BackendError(format!("invalid revision id {revision_id:?}")));
+            return Err(BackendError::new(format!(
+                "invalid revision id {revision_id:?}"
+            )));
         }
         let revision = self
             .root
             .read(&format!("project/revisions/{revision_id}/revision.json"))
-            .map_err(|error| BackendError(format!("revision {revision_id}: {error}")))?;
-        let revision = serde_json::from_value(revision)
-            .map_err(|error| BackendError(format!("the server's revision is invalid: {error}")))?;
+            .map_err(|error| BackendError::new(format!("revision {revision_id}: {error}")))?;
+        let revision = serde_json::from_value(revision).map_err(|error| {
+            BackendError::new(format!("the server's revision is invalid: {error}"))
+        })?;
         if !with_skills {
             return Ok((revision, Vec::new(), Vec::new()));
         }
@@ -434,12 +460,13 @@ impl Backend {
             catalog
                 .get(field)
                 .cloned()
-                .ok_or_else(|| BackendError(format!("the server returned no {field}")))
+                .ok_or_else(|| BackendError::new(format!("the server returned no {field}")))
         };
-        let skills = serde_json::from_value(decode("skills")?)
-            .map_err(|error| BackendError(format!("the server's skills are invalid: {error}")))?;
+        let skills = serde_json::from_value(decode("skills")?).map_err(|error| {
+            BackendError::new(format!("the server's skills are invalid: {error}"))
+        })?;
         let diagnostics = serde_json::from_value(decode("diagnostics")?).map_err(|error| {
-            BackendError(format!("the server's diagnostics are invalid: {error}"))
+            BackendError::new(format!("the server's diagnostics are invalid: {error}"))
         })?;
         Ok((revision, skills, diagnostics))
     }
@@ -450,8 +477,7 @@ impl Backend {
     ///
     /// Returns [`BackendError`] when the server rejects the revision.
     pub fn record_revision(&self, revision: &super::ProjectRevision) -> Result<(), BackendError> {
-        let revision =
-            serde_json::to_value(revision).map_err(|error| BackendError(error.to_string()))?;
+        let revision = serde_json::to_value(revision)?;
         self.root.call("project/record", &revision)?;
         Ok(())
     }
@@ -471,12 +497,13 @@ impl Backend {
         frontend: &str,
     ) -> Result<SubmittedTurn, BackendError> {
         if !context.cwd().is_absolute() {
-            return Err(BackendError("invocation cwd must be absolute".to_owned()));
+            return Err(BackendError::new(
+                "invocation cwd must be absolute".to_owned(),
+            ));
         }
-        let context =
-            serde_json::to_value(context).map_err(|error| BackendError(error.to_string()))?;
+        let context = serde_json::to_value(context)?;
         let Value::Object(mut context) = context else {
-            return Err(BackendError(
+            return Err(BackendError::new(
                 "invocation context must be an object".to_owned(),
             ));
         };
@@ -499,11 +526,11 @@ impl Backend {
         let queue_item_id = queued
             .get("queue_item_id")
             .and_then(Value::as_str)
-            .ok_or_else(|| BackendError("the session returned no queue item".to_owned()))?;
+            .ok_or_else(|| BackendError::new("the session returned no queue item".to_owned()))?;
         let run_id = queued
             .get("run_id")
             .and_then(Value::as_str)
-            .ok_or_else(|| BackendError("the session returned no run id".to_owned()))?;
+            .ok_or_else(|| BackendError::new("the session returned no run id".to_owned()))?;
         Ok(SubmittedTurn {
             queue_item_id: parse_id(queue_item_id)?,
             run_id: run_id.to_owned(),
@@ -562,7 +589,7 @@ impl Backend {
             .get("session")
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .ok_or_else(|| BackendError("the fork returned no session".to_owned()))
+            .ok_or_else(|| BackendError::new("the fork returned no session".to_owned()))
     }
 
     /// Binds a shell to the session in `workspace`.
@@ -798,7 +825,7 @@ fn parse_id<T: FromStr>(text: &str) -> Result<T, BackendError>
 where
     T::Err: std::fmt::Display,
 {
-    T::from_str(text).map_err(|error| BackendError(error.to_string()))
+    T::from_str(text).map_err(|error| BackendError::new(error.to_string()))
 }
 
 #[cfg(test)]

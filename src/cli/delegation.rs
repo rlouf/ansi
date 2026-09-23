@@ -24,7 +24,7 @@ use crate::host::{
     Backend, InteractiveAgent, InteractiveConfig, InteractiveHost, Projection, SessionRequest,
 };
 use crate::interpreter::{InterpreterError, SessionHost, StepBudget, TurnOutcome};
-use crate::transcript::SessionError;
+use crate::interpreter::{SessionError, SessionErrorKind};
 use crate::ui::terminal::{TerminalQuestion, background_process, runs_as_filter};
 
 /// Reports whether a prompt should run as a durable child rather than a
@@ -211,9 +211,10 @@ impl QuestionClient {
         };
         let text = question["text"].as_str().unwrap_or_default().to_owned();
         if self.client.delegated() {
-            return Err(poll_error(format!(
+            return Err(SessionError::needs_input(format!(
                 "job-needs-input: {session}: {text}. Attach to the session to respond."
-            )));
+            ))
+            .into());
         }
         let claim = self.client.call(&SessionRequest::ClaimInput {
             id: session.to_owned(),
@@ -377,7 +378,9 @@ fn follow_session_client(
     output.finish()?;
     rendering?;
     if let Err(error) = result {
-        if error.to_string().contains("session-needs-input:") {
+        if let InterpreterError::Session(cause) = &error
+            && cause.kind() == SessionErrorKind::NeedsInput
+        {
             eprintln!("{error}");
             return Ok(EXIT_BLOCKED);
         }

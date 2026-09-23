@@ -7,9 +7,6 @@ mod renderer;
 mod summary;
 pub(crate) mod terminal;
 
-pub use crate::interpreter::{
-    ActivityKind, CommandOutcome, CommandResult, InterpreterActivity, InterpreterEvent, TurnOutcome,
-};
 pub use inspection::render_inspection;
 pub use renderer::{OutputStyle, ReplRenderer};
 pub use summary::{DetailHint, HumanTurnPresenter, PresentationMode};

@@ -3,12 +3,11 @@
 
 use std::path::PathBuf;
 
-use ansi::interpreter::ActionSummary;
-use ansi::interpreter::{InterpreterInspection, RecordedOutput, TurnInspection};
-use ansi::ui::{
-    ActivityKind, CommandOutcome, CommandResult, InterpreterActivity, InterpreterEvent,
-    OutputStyle, ReplRenderer, render_inspection,
+use ansi::interpreter::{
+    ActionSummary, ActivityKind, CommandOutcome, CommandResult, InterpreterActivity,
+    InterpreterEvent, InterpreterInspection, RecordedOutput, TurnInspection,
 };
+use ansi::ui::{OutputStyle, ReplRenderer, render_inspection};
 use unicode_width::UnicodeWidthStr as _;
 
 #[test]

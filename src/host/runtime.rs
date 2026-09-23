@@ -94,17 +94,26 @@ pub fn answer_session_read(
     )
 }
 
-/// Reports a native runtime failure.
+/// Reports a native runtime failure: what went wrong, and the lower-level
+/// error it came from when there was one.
 #[derive(Debug)]
 pub struct RuntimeError {
     detail: String,
+    source: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
 
 impl RuntimeError {
     pub(crate) fn new(detail: impl Into<String>) -> Self {
         Self {
             detail: detail.into(),
+            source: None,
         }
+    }
+
+    /// The lower-level error of type `E` this failure came from, if any.
+    #[must_use]
+    pub fn source_of<E: std::error::Error + 'static>(&self) -> Option<&E> {
+        self.source.as_deref()?.downcast_ref()
     }
 }
 
@@ -114,14 +123,24 @@ impl fmt::Display for RuntimeError {
     }
 }
 
-impl std::error::Error for RuntimeError {}
+impl std::error::Error for RuntimeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|source| source as &(dyn std::error::Error + 'static))
+    }
+}
 
-/// Lets `?` carry a lower-level failure into the runtime as its message.
+/// Lets `?` carry a lower-level failure into the runtime: its message
+/// becomes the runtime's, and the error itself stays as the source.
 macro_rules! runtime_error_from {
     ($($error:ty),* $(,)?) => {$(
         impl From<$error> for RuntimeError {
             fn from(error: $error) -> Self {
-                Self::new(error.to_string())
+                Self {
+                    detail: error.to_string(),
+                    source: Some(Box::new(error)),
+                }
             }
         }
     )*};
@@ -133,7 +152,10 @@ runtime_error_from!(
     ansi_dispatch::RuntimeIdParseError,
     ansi_dispatch::SessionError,
     ansi_substrate::CanonicalJsonError,
+    crate::host::plugins::PluginStoreError,
+    crate::host::plugins::ServiceError,
     crate::host::project_revision::ProjectError,
+    crate::interpreter::SessionError,
     crate::host::runtime_services::SchedulerError,
     crate::interpreter::InterpreterError,
     serde_json::Error,

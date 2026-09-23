@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::host::timeline::{self, NAME_EVENT};
-use crate::transcript::SessionError;
+use crate::interpreter::SessionError;
 
 static SESSION_NONCE: AtomicU64 = AtomicU64::new(0);
 

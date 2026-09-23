@@ -390,7 +390,7 @@ pub(super) fn entry_by_field(
     } else {
         return Err(DispatchError::Database {
             operation: "select journal entry",
-            message: format!("unsupported lookup field {field:?}"),
+            source: format!("unsupported lookup field {field:?}").into(),
         });
     };
     let stored = connection

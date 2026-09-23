@@ -7,13 +7,11 @@
 mod error;
 mod event;
 mod jsonl;
+pub(crate) mod output;
 mod request;
+mod session_error;
 mod session_host;
 
-pub use crate::transcript::output::{
-    ActionSummary, CommandFinished, CommandOutcome, CommandResult, CommandTermination,
-    RecordedOutput, compact_command_result,
-};
 pub use error::InterpreterError;
 pub use event::{
     ActivityKind, CommandOutputInspection, ContextPreview, InterpreterActivity, InterpreterEvent,
@@ -21,5 +19,10 @@ pub use event::{
     SkillSummary, SubagentActivity, TurnInspection, TurnOutcome, TurnSummary,
 };
 pub use jsonl::{RUNTIME_EVENT_SCHEMA, runtime_event_value};
+pub use output::{
+    ActionSummary, CommandFinished, CommandOutcome, CommandResult, CommandTermination,
+    RecordedOutput, compact_command_result,
+};
 pub use request::{InterpreterCommand, InterpreterOutcome, InterpreterRequest};
+pub use session_error::{SessionError, SessionErrorKind};
 pub use session_host::{SessionHost, StepBudget};

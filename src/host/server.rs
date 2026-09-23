@@ -230,9 +230,7 @@ impl ApplicationState {
     /// Returns [`RuntimeError`] when the plugin service is unavailable.
     pub(crate) fn lease_plugins(&self, session: &str, pid: u32) -> Result<Value, RuntimeError> {
         let plugins = self.runtime.plugins();
-        let installed = plugins
-            .installed()
-            .map_err(|error| RuntimeError::new(error.to_string()))?;
+        let installed = plugins.installed()?;
         let mut grants = std::collections::BTreeMap::new();
         for plugin in &installed {
             grants.insert(
@@ -257,11 +255,7 @@ impl ApplicationState {
             event_id: None,
             journal: self.runtime.fact_journal(),
         };
-        let lease = plugins
-            .service()
-            .map_err(|error| RuntimeError::new(error.to_string()))?
-            .lease_owned(request, pid)
-            .map_err(|error| RuntimeError::new(error.to_string()))?;
+        let lease = plugins.service()?.lease_owned(request, pid)?;
         Ok(json!({"lease_id": lease.id, "path": lease.path}))
     }
 

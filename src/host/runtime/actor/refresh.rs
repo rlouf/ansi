@@ -117,7 +117,7 @@ pub(in crate::host::runtime) fn fill_agent_lane(
             Err(error) => {
                 let _released = dispatch
                     .release_claim(&claim, now_ms)
-                    .map_err(|release| RuntimeError::new(release.to_string()))?;
+                    .map_err(RuntimeError::from)?;
                 return Err(RuntimeError::from(error));
             }
         };
