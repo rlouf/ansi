@@ -40,7 +40,8 @@ impl Dispatch {
     /// failed with [`AttemptFailureCode::AgentExecutionFailed`], and the retry
     /// policy `retry_policy` returns for the item's target agent decides
     /// whether the item becomes available again or is dead-lettered. An item
-    /// already terminal only has its attempt closed. Call it until it returns
+    /// already terminal, or an attempt older than its item's latest, only has
+    /// the attempt closed. Call it until it returns
     /// `None`; until then the item cannot be claimed.
     ///
     /// # Errors
@@ -112,9 +113,13 @@ impl Dispatch {
             retry_policy: policy,
             now_ms,
         };
+        // Journals written before claiming skipped running attempts can hold
+        // an older attempt left running beside a later one. Only the item's
+        // latest attempt decides its fate; an older one is closed alone.
+        let latest = attempt.attempt_number == queue_item.attempt_count;
         let candidates = match queue_item.status {
             QueueItemStatus::Available | QueueItemStatus::Claimed
-                if queue_item.cancellation_requested_event_id.is_some() =>
+                if latest && queue_item.cancellation_requested_event_id.is_some() =>
             {
                 live_cancelled_events(
                     &identities,
@@ -126,7 +131,7 @@ impl Dispatch {
                 )
                 .to_vec()
             }
-            QueueItemStatus::Available | QueueItemStatus::Claimed => {
+            QueueItemStatus::Available | QueueItemStatus::Claimed if latest => {
                 // Reconciliation made the item available without a journal
                 // fact; its last recorded state is still `claimed`, which is
                 // where the failure's retry or dead-letter decision starts.
@@ -148,7 +153,7 @@ impl Dispatch {
                     )?,
                 ]
             }
-            _terminal_or_unclaimed => vec![failed_attempt_event(
+            _terminal_or_superseded => vec![failed_attempt_event(
                 &identities[0],
                 &input,
                 &attempt,

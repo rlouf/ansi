@@ -1387,6 +1387,21 @@ fn projection_rebuild_preserves_attempts_after_expired_claim_is_reclaimed() {
             )
             .unwrap();
         dispatch.reconcile_expired_claims(now + 100).unwrap();
+        // The expired claim's attempt is closed, and retried, before the
+        // item can be claimed again.
+        let retry = RetryPolicy::new(3, 0.0, 1.0, 0.0).unwrap();
+        dispatch
+            .recover_next_abandoned_attempt(
+                now + 100,
+                [
+                    RuntimeEventIdentity::new(format!("abandoned-{number}"), now + 100).unwrap(),
+                    RuntimeEventIdentity::new(format!("retried-{number}"), now + 100).unwrap(),
+                ],
+                "2026-09-09T10:00:01Z",
+                |_agent| retry,
+            )
+            .unwrap()
+            .unwrap();
     }
     let events = dispatch.list_events(&EventFilter::default()).unwrap();
     for _replay in 0..2 {
@@ -1398,7 +1413,7 @@ fn projection_rebuild_preserves_attempts_after_expired_claim_is_reclaimed() {
         let attempts = dispatch.list_attempts().unwrap();
         assert_eq!(attempts.len(), 2);
         for attempt in attempts {
-            assert_eq!(attempt.status(), AttemptStatus::Running);
+            assert_eq!(attempt.status(), AttemptStatus::Failed);
         }
         let item = dispatch
             .queue_item(&pending_queue_item_id("evt_reclaimed"))

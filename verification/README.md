@@ -11,8 +11,7 @@ decides the question at hand:
 - **TLA+** checks the concurrency protocol of `ansi-dispatch`, which no
   single function contains, over every interleaving of a bounded topology.
 
-Three defects were found and remain open; one more was found and fixed.
-They are listed last.
+Five defects were found and fixed; they are listed last.
 
 ## Running it
 
@@ -21,7 +20,6 @@ cargo install --locked kani-verifier && cargo kani setup   # once
 verification/kani.sh                 # Kani, about 20 minutes
 verification/tla/check.sh            # TLC, about 3 minutes (--quick, --deep)
 python3 verification/fnmatch_reference.py   # glob matching against CPython
-(cd verification/dispatch-repro && cargo test)   # open defects, reproduced
 ```
 
 The exhaustive tests run with `cargo test --workspace` like any other.
@@ -97,61 +95,68 @@ multi-process SQLite access are not modeled. Configurations that reproduce
 a defect are marked `violates:<Property>` in `check.sh`; flip them to
 `pass` when it is fixed.
 
-## Defects
+## Defects found, and their fixes
 
-Each open defect is reproduced through the public API in
-`verification/dispatch-repro`, whose tests assert the defective behavior
-and so fail once it is fixed.
+Five defects were found; all are fixed, each with a regression test. Line
+numbers below refer to `9cdb975`, before the fixes.
 
-**1. A lease expiry strands the item and its whole session (host).** After
-a stall longer than the 60-second lease, `renew_due_agents`
-(`src/host/runtime/actor/refresh.rs:370-394`) calls `cancel_queue_item`
-while the expired claim row still exists, so it records only a
-cancellation request. `reconcile_expired_claims` then returns the item to
-`available`, and the worker's completion is refused as `ClaimNotCurrent`
-and dropped (`src/host/runtime/actor.rs:586-591`). Claiming skips items
-with a cancellation request (`crates/dispatch/src/sqlite/coordination.rs:377`),
-while an `available` item blocks every later item of its session
-(`:384-392`), and its attempt stays `running`. Only
-`finalize_next_requested_cancellation` clears it, which the host calls
-only when recovering interrupted children. A laptop sleeping through a
-turn is enough to trigger it.
+**1. A lease expiry stranded the item and its whole session.** After a
+stall longer than the 60-second lease, `renew_due_agents`
+(`src/host/runtime/actor/refresh.rs:370-394`) called `cancel_queue_item`
+while the expired claim row still existed, so it recorded only a
+cancellation request. Reconciliation then returned the item to
+`available`, where claiming skips items with a cancellation request
+(`crates/dispatch/src/sqlite/coordination.rs:377`) while an `available`
+item blocks every later item of its session (`:384-392`), and its attempt
+stayed `running`. A laptop sleeping through a turn was enough.
 
-**2. Attempts orphaned by lease expiry stay `running`.** Re-claiming after
-an expiry starts attempt n+1 (`crates/dispatch/src/sqlite/attempts.rs:165-205`),
-but completion and failure close only the attempt carrying the current
-claim token (`:1538-1565`), so attempt n runs forever: two attempts are
-running at once, and a terminal item still reports a running attempt, so
-its session reads as running indefinitely.
+**2. Attempts orphaned by lease expiry stayed `running`.** Re-claiming
+after an expiry started attempt n+1
+(`crates/dispatch/src/sqlite/attempts.rs:165-205`), but completion and
+failure close only the attempt carrying the current claim token
+(`:1538-1565`), so attempt n ran forever beside it, and a finished item's
+session read as running indefinitely.
 
-**3. `max_attempts` is not enforced across crashes.** The policy is
-consulted only when an attempt fails (`attempts.rs:1095-1099`), never when
-one starts. Every crash or expiry followed by a re-claim runs one more
-attempt: an interactive turn (`max_attempts` 1) re-runs after a crash, and
-a job that keeps crashing its worker is retried without limit.
+**3. `max_attempts` was not enforced across crashes.** The policy was
+consulted only when an attempt failed (`attempts.rs:1095-1099`), so every
+crash or expiry followed by a re-claim ran one more attempt: an
+interactive turn (`max_attempts` 1) re-ran after a crash.
 
-**4. Queue item ids collide across events (library only).** Ids join the
-event and agent ids with `_` (`crates/dispatch/src/identity.rs`), so the
-child of event `evt` routed to agent `a` and the pending row of a later
-event `evt_a` are both `qi_evt_a`. The later event is journaled, its
-pending row silently dropped by `ON CONFLICT DO NOTHING`, recovery cannot
-see it, and routing it is refused. The host mints `evt_<uuid>` ids, which
-cannot collide; other callers of `ansi-dispatch` can. The id format is
-pinned by the spec vectors, so it is left as is.
+*Fix for 1–3.* `Dispatch::recover_next_abandoned_attempt`
+(`crates/dispatch/src/sqlite/abandoned.rs`) closes the oldest running
+attempt no live claim holds: as cancelled with its item when cancellation
+was requested, otherwise as failed under the agent's retry policy, which
+retries or dead-letters the item. Claiming skips an item while it has a
+running attempt, starting refuses a second one, and cancelling an item
+whose attempt is still running records intent for recovery to finish. The
+host actor calls it on every refresh, after renewal. An attempt a crash
+interrupts now counts against the retry limit. Tests:
+`crates/dispatch/tests/abandoned.rs`.
 
-**Fixed: the 9P decoder allocated what a length prefix claimed.** A
-19-byte `Twrite` claiming a `u32::MAX` payload made `rs9p` allocate 4 GiB
-inside the host before noticing the short read, aborting the host wherever
-memory is capped. Buffers now grow as bytes arrive
+**4. Queue item ids collided across events.** Ids join the event and
+agent ids with `_` (`crates/dispatch/src/identity.rs`), so the child of
+event `evt` routed to agent `a` and the pending row of a later event
+`evt_a` were both `qi_evt_a`: the later event was journaled, its pending
+row silently dropped, and it never ran. The id format is pinned by the
+spec vectors, so `ingest_event` instead refuses an id that extends a
+retained one by `_`, or is extended by one
+(`DispatchError::IngressEventIdOverlaps`). Host-minted `evt_<uuid>` ids
+never overlap. Test: `crates/dispatch/tests/abandoned.rs`.
+
+**5. The 9P decoder allocated what a length prefix claimed.** A 19-byte
+`Twrite` claiming a `u32::MAX` payload made `rs9p` allocate 4 GiB inside
+the host before noticing the short read, aborting the host wherever memory
+is capped. Buffers now grow as bytes arrive
 (`vendor/rs9p/src/serialize.rs`); `crates/ninep/tests/codec.rs` decodes
 that frame under a 1 GiB limit.
 
-Lesser observations from the model: a cancellation landing between claim
-and start does not stop the start (the host claims and starts back to
-back, so it is not exposed); `Failed` and `RetryScheduled` are never
-produced, as failure goes straight to `available` or `dead_lettered`; and
-two queue edges, pending to completed and pending to cancelled, bypass
-`can_transition` by design (`crates/dispatch/src/sqlite/routing.rs:531-552`).
+Lesser observations from the model, left as they are: a cancellation
+landing between claim and start does not stop the start (the host claims
+and starts back to back, so it is not exposed); `Failed` and
+`RetryScheduled` are never produced, as failure goes straight to
+`available` or `dead_lettered`; and two queue edges, pending to completed
+and pending to cancelled, bypass `can_transition` by design
+(`crates/dispatch/src/sqlite/routing.rs:531-552`).
 
 ## What is not verified
 
