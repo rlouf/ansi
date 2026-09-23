@@ -37,10 +37,11 @@ proptest = "1"
 rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"] }
 rustpython-format = { version = "0.4", default-features = false, features = ["num-bigint"] }
 serde = { version = "1.0.219", features = ["derive"] }
-# Exact: canonical float rendering is part of the on-disk identity format.
-# Features are set once here so every crate, tested alone or linked into the
-# binary, serializes JSON the same way.
-serde_json = { version = "=1.0.140", features = ["arbitrary_precision", "preserve_order"] }
+# Canonical float rendering, part of the on-disk identity format, is pinned
+# where it happens: ryu in the substrate crate. Features are set once here so
+# every crate, tested alone or linked into the binary, parses and serializes
+# JSON the same way.
+serde_json = { version = "1.0.140", features = ["arbitrary_precision", "preserve_order"] }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 yaml_serde = "0.10"
