@@ -121,6 +121,7 @@
 pub mod error;
 pub mod fcall;
 pub mod serialize;
+#[cfg(feature = "srv")]
 pub mod srv;
 #[macro_use]
 pub mod utils;
