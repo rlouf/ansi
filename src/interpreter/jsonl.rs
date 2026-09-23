@@ -5,10 +5,10 @@ use serde_json::{Value, json};
 use super::{ActivityKind, CommandOutcome, InterpreterActivity, InterpreterEvent};
 
 /// The schema every `--jsonl` line declares.
-pub(crate) const RUNTIME_EVENT_SCHEMA: &str = "ansi.runtime_event.v1";
+pub const RUNTIME_EVENT_SCHEMA: &str = "ansi.runtime_event.v1";
 
 /// Encodes one event as a tagged object under a `kind` key.
-pub(crate) fn runtime_event_value(event: &InterpreterEvent) -> Value {
+pub fn runtime_event_value(event: &InterpreterEvent) -> Value {
     match event {
         InterpreterEvent::TurnStarted { turn, input } => {
             json!({"kind": "turn_started", "turn": turn, "input": input})

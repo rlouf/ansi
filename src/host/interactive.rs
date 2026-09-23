@@ -91,10 +91,13 @@ pub struct InteractiveConfig {
 /// A child to follow: its queue item and run, and the objective shown as the
 /// turn's input.
 #[derive(Clone, Debug)]
-pub(crate) struct FollowedTurn {
-    pub(crate) queue_item_id: String,
-    pub(crate) run_id: String,
-    pub(crate) objective: String,
+pub struct FollowedTurn {
+    /// The child's queue item, the turn being followed.
+    pub queue_item_id: String,
+    /// The run executing that turn.
+    pub run_id: String,
+    /// The objective shown as the turn's input.
+    pub objective: String,
 }
 
 /// Runs interactive sessions on the runtime without a server.
@@ -118,7 +121,8 @@ pub struct InteractiveHost {
     question_poll: Option<QuestionPoll>,
 }
 
-type QuestionPoll = Box<dyn FnMut(&str) -> Result<(), InterpreterError>>;
+/// Answers questions a followed turn asks, given the session id.
+pub type QuestionPoll = Box<dyn FnMut(&str) -> Result<(), InterpreterError>>;
 
 impl InteractiveHost {
     /// Starts the runtime for one workspace and opens or resumes a session.
@@ -225,7 +229,9 @@ impl InteractiveHost {
         Ok(host)
     }
 
-    pub(crate) fn frontend_id(&self) -> &str {
+    /// Returns the id this frontend presents to the runtime.
+    #[must_use]
+    pub fn frontend_id(&self) -> &str {
         &self.frontend
     }
 
@@ -439,11 +445,14 @@ impl InteractiveHost {
         &self.agent.slug
     }
 
-    pub(crate) fn revision_id(&self) -> &str {
+    /// Returns the project revision the session's turns are pinned to.
+    #[must_use]
+    pub fn revision_id(&self) -> &str {
         self.revision.revision_id()
     }
 
-    pub(crate) fn set_question_poll(&mut self, poll: QuestionPoll) {
+    /// Installs the callback that answers questions while a turn is followed.
+    pub fn set_question_poll(&mut self, poll: QuestionPoll) {
         self.question_poll = Some(poll);
     }
 
@@ -477,10 +486,9 @@ impl InteractiveHost {
         Ok(())
     }
 
-    /// Describes where turns run, for the prompt header.
-    #[must_use]
     /// Describes the backend for the prompt header: `local` when this
     /// process started the server, else the server it attached to.
+    #[must_use]
     pub fn backend_description(&self) -> String {
         if self.local_server.is_some() {
             "local".to_owned()
@@ -515,10 +523,11 @@ impl InteractiveHost {
     }
 
     /// Submits a background turn and persists its requested session name.
-    pub(crate) fn submit_text(
-        &mut self,
-        text: String,
-    ) -> Result<super::SubmittedTurn, InterpreterError> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InterpreterError`] when the runtime refuses the turn.
+    pub fn submit_text(&mut self, text: String) -> Result<super::SubmittedTurn, InterpreterError> {
         let text = self.shell_prompt(text)?;
         self.cancellation.store(false, Ordering::SeqCst);
         let submitted = self.backend.submit_turn(
@@ -535,7 +544,12 @@ impl InteractiveHost {
         Ok(submitted)
     }
 
-    pub(crate) fn follow_turn(
+    /// Follows a child's turn to its outcome, emitting its progress.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InterpreterError`] when the turn cannot be followed.
+    pub fn follow_turn(
         &mut self,
         child: &FollowedTurn,
         poll: &mut dyn FnMut() -> Result<(), InterpreterError>,
