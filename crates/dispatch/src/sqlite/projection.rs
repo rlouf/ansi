@@ -8,9 +8,8 @@ use super::resources::{index_deferred_publication, index_wait};
 use super::routing::{
     index_pending_queue_item, index_queue_item, index_queue_item_cancel_requested,
 };
-use super::{
-    CREATE_PROJECTIONS, DROP_PROJECTIONS, Dispatch, DispatchError, PROJECTION_EPOCH, database_error,
-};
+use super::schema::{CREATE_PROJECTIONS, DROP_PROJECTIONS, PROJECTION_EPOCH};
+use super::{Dispatch, DispatchError, database_error};
 
 impl Dispatch {
     /// Rebuilds every event-sourced projection from the ordered journal.
