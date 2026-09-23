@@ -4,10 +4,10 @@
 //! untrusted bytes, so a panic there would take the host's 9P thread down with
 //! it. These harnesses prove, for every frame body up to a bound, that
 //! decoding returns a message or an error and nothing else, and that the
-//! requests the server answers read back exactly as they were written.
+//! variable-length fields requests carry read back exactly as written.
 
-use rs9p::serialize::{read_msg, write_msg};
-use rs9p::{FCall, Msg};
+use rs9p::Data;
+use rs9p::serialize::{Decodable, Encodable, read_msg};
 
 /// Decoding any body of up to 16 bytes never panics or reads out of bounds.
 ///
@@ -33,54 +33,42 @@ fn any_name() -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
-/// A walk, the one request carrying a counted list, reads back exactly.
-#[kani::proof]
-#[kani::unwind(8)]
-fn walks_round_trip() {
-    let count: usize = kani::any();
-    kani::assume(count <= 2);
-    let mut wnames = Vec::new();
-    for _index in 0..count {
-        wnames.push(any_name());
-    }
-    let message = Msg {
-        tag: kani::any(),
-        body: FCall::TWalk {
-            fid: kani::any(),
-            newfid: kani::any(),
-            wnames,
-        },
-    };
+fn round_trips<T: Encodable + Decodable + PartialEq + std::fmt::Debug>(value: &T) {
     let mut bytes = Vec::new();
-    write_msg(&mut bytes, &message).unwrap();
-    assert_eq!(read_msg(&mut bytes.as_slice()).unwrap(), message);
+    let written = value.encode(&mut bytes).unwrap();
+    assert_eq!(written, bytes.len());
+    let mut input = bytes.as_slice();
+    assert_eq!(&T::decode(&mut input).unwrap(), value);
+    assert!(input.is_empty());
 }
 
-/// Reads and writes, the requests that move data, read back exactly.
+/// A walk's name list, the one counted list a request carries, reads back
+/// exactly and consumes exactly what was written.
+///
+/// Every request is its type, its tag, and its fields encoded in order, so
+/// a request round-trips when each field does. Whole messages are too large
+/// for the solver: the codec's match over every message type exhausts
+/// memory. The fixed-width integers are `byteorder`'s; the variable-length
+/// fields are these.
 #[kani::proof]
 #[kani::unwind(8)]
-fn reads_and_writes_round_trip() {
-    let body = if kani::any() {
-        FCall::TRead {
-            fid: kani::any(),
-            offset: kani::any(),
-            count: kani::any(),
-        }
-    } else {
-        let length: usize = kani::any();
-        kani::assume(length <= 3);
-        let data: [u8; 3] = kani::any();
-        FCall::TWrite {
-            fid: kani::any(),
-            offset: kani::any(),
-            data: rs9p::Data(data[..length].to_vec()),
-        }
-    };
-    let message = Msg {
-        tag: kani::any(),
-        body,
-    };
-    let mut bytes = Vec::new();
-    write_msg(&mut bytes, &message).unwrap();
-    assert_eq!(read_msg(&mut bytes.as_slice()).unwrap(), message);
+fn name_lists_round_trip() {
+    let count: usize = kani::any();
+    kani::assume(count <= 2);
+    let mut names = Vec::new();
+    for _index in 0..count {
+        names.push(any_name());
+    }
+    round_trips(&names);
+}
+
+/// A write's payload reads back exactly and consumes exactly what was
+/// written.
+#[kani::proof]
+#[kani::unwind(8)]
+fn payloads_round_trip() {
+    let length: usize = kani::any();
+    kani::assume(length <= 4);
+    let data: [u8; 4] = kani::any();
+    round_trips(&Data(data[..length].to_vec()));
 }
