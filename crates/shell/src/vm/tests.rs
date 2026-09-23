@@ -1,3 +1,6 @@
+//! Checks VM input validation, private directories, cloud-init data and the
+//! generated launch arguments.
+
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 

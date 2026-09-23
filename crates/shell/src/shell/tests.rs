@@ -1,3 +1,6 @@
+//! Checks the sandbox command line, marker framing, terminal attachment and
+//! shutdown of the persistent shell.
+
 use super::*;
 use std::{
     ffi::OsStr,

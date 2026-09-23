@@ -1,3 +1,7 @@
+//! One persistent Bash per session, sandboxed in Bubblewrap and driven over a
+//! pseudo-terminal with random markers, so state survives between commands
+//! while each command still gets its own bounded output and exit status.
+
 use nix::{
     errno::Errno,
     sys::signal::{Signal, kill},

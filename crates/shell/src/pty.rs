@@ -1,3 +1,6 @@
+//! The pseudo-terminal a persistent shell runs on, switched between a quiet
+//! agent mode for framed commands and the cooked human mode for attachment.
+
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::sys::termios::{self, LocalFlags, OutputFlags, SetArg, SpecialCharacterIndices, Termios};
