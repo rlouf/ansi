@@ -12,7 +12,7 @@ use tokio::{
 use super::{
     combine,
     request::SessionId,
-    wire::{CommandResponse, ErrorCode, ResponseKind, send_response},
+    wire::{CommandResponse, ErrorCode, ResponseKind, Responses, TerminalAction, send_response},
 };
 
 pub(super) enum SessionRequest {
@@ -24,7 +24,7 @@ pub(super) enum SessionRequest {
     },
     Terminal {
         id: String,
-        action: String,
+        action: TerminalAction,
         data: Vec<u8>,
         rows: u16,
         columns: u16,
@@ -239,12 +239,12 @@ pub(super) async fn run_session(
                     continue;
                 }
                 current_generation = generation;
-                let response = match shell.terminal(&action, &data, rows, columns).await {
+                let response = match shell.terminal(action.as_str(), &data, rows, columns).await {
                     Ok(output) => {
-                        if action == "attach" {
+                        if action == TerminalAction::Attach {
                             attached = true;
                         }
-                        if action == "detach" && output.exit_code == 0 {
+                        if action == TerminalAction::Detach && output.exit_code == 0 {
                             attached = false;
                         }
                         CommandResponse::execution(id, &session, output)

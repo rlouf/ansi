@@ -6,20 +6,20 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use ansi_shell_protocol::{PROTOCOL_VERSION, Request, Response, ResponseKind};
 
 const MAX_RESPONSE: u64 = 32 * 1024 * 1024;
 const MAX_REQUEST: usize = 256 * 1024;
-type Pending = Arc<Mutex<BTreeMap<String, mpsc::SyncSender<Result<Value, String>>>>>;
+type Pending = Arc<Mutex<BTreeMap<String, mpsc::SyncSender<Result<Response, String>>>>>;
 
 pub(super) struct Reply {
     id: String,
-    receiver: mpsc::Receiver<Result<Value, String>>,
+    receiver: mpsc::Receiver<Result<Response, String>>,
     pending: Pending,
 }
 
 impl Reply {
-    pub(super) fn poll(&self, timeout: Duration) -> io::Result<Option<Value>> {
+    pub(super) fn poll(&self, timeout: Duration) -> io::Result<Option<Response>> {
         match self.receiver.recv_timeout(timeout) {
             Ok(Ok(value)) => Ok(Some(value)),
             Ok(Err(error)) => Err(io::Error::new(io::ErrorKind::BrokenPipe, error)),
@@ -28,7 +28,7 @@ impl Reply {
         }
     }
 
-    pub(super) fn wait(&self, timeout: Duration) -> io::Result<Value> {
+    pub(super) fn wait(&self, timeout: Duration) -> io::Result<Response> {
         self.poll(timeout)?.ok_or_else(|| {
             io::Error::new(io::ErrorKind::TimedOut, "shell controller reply timed out")
         })
@@ -118,13 +118,13 @@ impl Controller {
             reader: Some(reader),
             failed,
         };
-        controller.write(&json!({"type":"hello","version":1}))?;
+        controller.write(&Request::Hello {
+            version: PROTOCOL_VERSION,
+        })?;
         let response = ready
             .recv_timeout(Duration::from_secs(190))
             .map_err(io::Error::other)??;
-        if response.get("type").and_then(Value::as_str) != Some("ready")
-            || response.get("version").and_then(Value::as_u64) != Some(1)
-        {
+        if response.kind != ResponseKind::Ready || response.version != Some(PROTOCOL_VERSION) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "shell controller did not negotiate protocol v1",
@@ -133,7 +133,7 @@ impl Controller {
         Ok(controller)
     }
 
-    fn write(&self, request: &Value) -> io::Result<()> {
+    fn write(&self, request: &Request) -> io::Result<()> {
         let mut bytes = serde_json::to_vec(request)?;
         bytes.push(b'\n');
         if bytes.len() > MAX_REQUEST {
@@ -150,7 +150,7 @@ impl Controller {
         input.flush()
     }
 
-    pub(super) fn request(&self, mut request: Value) -> io::Result<Reply> {
+    pub(super) fn request(&self, mut request: Request) -> io::Result<Reply> {
         let failure = self
             .failed
             .lock()
@@ -159,7 +159,7 @@ impl Controller {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, error.clone()));
         }
         let id = uuid::Uuid::new_v4().to_string();
-        request["id"] = Value::String(id.clone());
+        request.set_id(id.clone());
         let (sender, receiver) = mpsc::sync_channel(1);
         self.pending
             .lock()
@@ -179,7 +179,7 @@ impl Controller {
 fn read_responses(
     output: impl Read,
     pending: &Pending,
-    ready: mpsc::SyncSender<io::Result<Value>>,
+    ready: mpsc::SyncSender<io::Result<Response>>,
 ) -> io::Result<()> {
     let mut output = BufReader::new(output);
     let mut ready = Some(ready);
@@ -197,12 +197,12 @@ fn read_responses(
                 "invalid shell response framing",
             ));
         }
-        let response: Value = serde_json::from_slice(&line)?;
+        let response: Response = serde_json::from_slice(&line)?;
         if let Some(ready) = ready.take() {
             let _sent = ready.send(Ok(response));
             continue;
         }
-        if let Some(id) = response.get("id").and_then(Value::as_str) {
+        if let Some(id) = &response.id {
             let sender = pending
                 .lock()
                 .map_err(|error| io::Error::other(error.to_string()))?
@@ -216,7 +216,7 @@ fn read_responses(
 
 impl Drop for Controller {
     fn drop(&mut self) {
-        let _sent = self.write(&json!({"type":"shutdown"}));
+        let _sent = self.write(&Request::Shutdown);
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             match self.child.try_wait() {
@@ -244,6 +244,16 @@ impl Drop for Controller {
 mod tests {
     use super::*;
 
+    fn exec(command: &str) -> Request {
+        Request::Exec {
+            id: String::new(),
+            session: "session".to_owned(),
+            command: command.to_owned(),
+            timeout_ms: None,
+            generation: 0,
+        }
+    }
+
     #[test]
     fn routes_out_of_order_replies_and_handles_disconnect() {
         let script = r#"
@@ -261,17 +271,11 @@ json.loads(sys.stdin.readline())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         let controller = Controller::spawn(command).unwrap();
-        let a = controller
-            .request(json!({"type":"exec","command":"first"}))
-            .unwrap();
-        let b = controller
-            .request(json!({"type":"exec","command":"second"}))
-            .unwrap();
-        assert_eq!(a.wait(Duration::from_secs(3)).unwrap()["output"], "first");
-        assert_eq!(b.wait(Duration::from_secs(3)).unwrap()["output"], "second");
-        let c = controller
-            .request(json!({"type":"exec","command":"disconnect"}))
-            .unwrap();
+        let a = controller.request(exec("first")).unwrap();
+        let b = controller.request(exec("second")).unwrap();
+        assert_eq!(a.wait(Duration::from_secs(3)).unwrap().output, "first");
+        assert_eq!(b.wait(Duration::from_secs(3)).unwrap().output, "second");
+        let c = controller.request(exec("disconnect")).unwrap();
         assert!(c.wait(Duration::from_secs(3)).is_err());
     }
 }

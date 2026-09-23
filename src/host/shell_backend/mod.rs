@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ansi_executor::{AbortSignal, CommandOutput};
-use serde_json::{Value, json};
+use ansi_shell_protocol::{ErrorCode, Request, Response, ResponseKind};
 
 use controller::Controller;
 
@@ -91,7 +91,16 @@ impl Session {
         if self.opened {
             return Ok(());
         }
-        expect(controller.request(json!({"type":"open","session":self.incarnation,"actor":self.actor,"workspace":self.workspace}))?.wait(Duration::from_secs(15))?, "opened")?;
+        let open = Request::Open {
+            id: String::new(),
+            session: self.incarnation.clone(),
+            actor: self.actor.to_string(),
+            workspace: self.workspace.to_string(),
+        };
+        expect(
+            controller.request(open)?.wait(Duration::from_secs(15))?,
+            ResponseKind::Opened,
+        )?;
         self.opened = true;
         Ok(())
     }
@@ -190,8 +199,19 @@ impl ShellBackend {
         let incarnation = binding.process.lock().unwrap().incarnation.clone();
         move || {
             assert_ne!(binding.process.lock().unwrap().incarnation, incarnation);
-            let response = controller.request(json!({"type":"exec","session":incarnation,"command":"printf forbidden","generation":u64::MAX,"timeout_ms":5000})).unwrap().wait(Duration::from_secs(5)).unwrap();
-            assert!(response.get("error").is_some(), "{response}");
+            let forbidden = Request::Exec {
+                id: String::new(),
+                session: incarnation,
+                command: "printf forbidden".to_owned(),
+                timeout_ms: Some(5000),
+                generation: u64::MAX,
+            };
+            let response = controller
+                .request(forbidden)
+                .unwrap()
+                .wait(Duration::from_secs(5))
+                .unwrap();
+            assert!(response.error.is_some(), "{response:?}");
         }
     }
 
@@ -240,12 +260,18 @@ impl ShellBackend {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let begin = Instant::now();
-        let reply = controller.request(json!({"type":"exec","session":session.incarnation,"command":command,"generation":generation.wire(),"timeout_ms":timeout_ms}))?;
+        let reply = controller.request(Request::Exec {
+            id: String::new(),
+            session: session.incarnation.clone(),
+            command: command.to_owned(),
+            timeout_ms: Some(timeout_ms),
+            generation: generation.wire(),
+        })?;
         if let Err(error) = started() {
             let response = controller
-                .request(json!({"type":"abort","session":session.incarnation}))?
+                .request(abort_request(&session.incarnation))?
                 .wait(Duration::from_secs(15))?;
-            expect(response, "aborted")?;
+            expect(response, ResponseKind::Aborted)?;
             session.lost();
             return Err(error);
         }
@@ -253,9 +279,9 @@ impl ShellBackend {
         let response = loop {
             if abort.reason().is_some() || begin.elapsed() > timeout + Duration::from_secs(5) {
                 let reason = controller
-                    .request(json!({"type":"abort","session":session.incarnation}))?
+                    .request(abort_request(&session.incarnation))?
                     .wait(Duration::from_secs(15))?;
-                expect(reason, "aborted")?;
+                expect(reason, ResponseKind::Aborted)?;
                 session.lost();
                 interrupted = true;
                 break reply.wait(Duration::from_secs(5))?;
@@ -270,40 +296,32 @@ impl ShellBackend {
                 "shell session aborted; persistent Bash state was lost; next call starts at /",
             ));
         }
-        if response.get("terminal").and_then(Value::as_bool) == Some(true) {
-            let error = response
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("shell terminated");
+        if response.terminal {
+            let error = response.error.as_deref().unwrap_or("shell terminated");
             let close = controller
-                .request(json!({"type":"close","session":session.incarnation}))?
+                .request(Request::Close {
+                    id: String::new(),
+                    session: session.incarnation.clone(),
+                })?
                 .wait(Duration::from_secs(15))?;
-            expect(close, "closed")?;
+            expect(close, ResponseKind::Closed)?;
             session.lost();
             return Ok(CommandOutput {
                 status: -1,
                 stdout: String::new(),
                 stderr: format!("{error}; persistent Bash state was lost; next call starts at /"),
-                timed_out: response.get("code").and_then(Value::as_str) == Some("timed_out"),
+                timed_out: response.code == Some(ErrorCode::TimedOut),
                 duration_ms: begin.elapsed().as_millis() as u64,
             });
         }
-        let response = expect(response, "result")?;
-        let status = response
-            .get("exit_code")
-            .and_then(Value::as_i64)
-            .and_then(|status| i32::try_from(status).ok())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "shell result has no exit status",
-                )
-            })?;
-        let stdout = response
-            .get("output")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
+        let response = expect(response, ResponseKind::Result)?;
+        let status = response.exit_code.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shell result has no exit status",
+            )
+        })?;
+        let stdout = response.output;
         let stderr = if session.reset {
             "A fresh Bash session was opened at /; prior variables and working-directory state were lost.\n".to_owned()
         } else {
@@ -320,17 +338,24 @@ impl ShellBackend {
     }
 }
 
-fn expect(response: Value, kind: &str) -> io::Result<Value> {
-    if let Some(error) = response.get("error").and_then(Value::as_str) {
-        return Err(io::Error::other(error.to_owned()));
+fn expect(response: Response, kind: ResponseKind) -> io::Result<Response> {
+    if let Some(error) = response.error {
+        return Err(io::Error::other(error));
     }
-    if response.get("type").and_then(Value::as_str) != Some(kind) {
+    if response.kind != kind {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("expected shell {kind} response"),
+            format!("expected shell {kind:?} response"),
         ));
     }
     Ok(response)
+}
+
+fn abort_request(session: &str) -> Request {
+    Request::Abort {
+        id: String::new(),
+        session: session.to_owned(),
+    }
 }
 
 fn poison(error: impl std::fmt::Display) -> io::Error {
