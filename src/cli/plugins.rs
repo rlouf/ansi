@@ -8,7 +8,7 @@ use ansi_plugin::{AuthKind, OAuthProvider, Permission, PluginName};
 use clap::{Args, Subcommand};
 
 use super::{CliError, OutputFormat, block_on, session_backend_error, usage_error};
-use crate::host::McpClient;
+use crate::host::McpPluginClient;
 use crate::host::plugins::authorize::{Authorized, GOOGLE_IDENTITY_SCOPES};
 use crate::host::plugins::{
     CredentialStore, InstalledPlugin, ProviderKey, StoredCredential, authorize, google_identity,
@@ -511,7 +511,7 @@ async fn learn_identity(
             .await
             .map_err(session_backend_error),
         (OAuthProvider::Mcp, Some(identity)) => {
-            let client = McpClient::connect(&manifest.server.url, &bearer, &[])
+            let client = McpPluginClient::connect(&manifest.server.url, &bearer, &[])
                 .await
                 .map_err(session_backend_error)?;
             let result = client

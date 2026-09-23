@@ -2,6 +2,7 @@
 
 use super::ownership::Event;
 use super::{ShellBackend, expect};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io;
 use std::sync::Arc;
@@ -13,19 +14,14 @@ pub(in crate::host) struct Input {
     pub(in crate::host) columns: u16,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// What a terminal frame asks of the VM's shell; the same words on the
+/// frontend's socket and in the controller protocol.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(in crate::host) enum Action {
+    Attach,
     Poll,
     Detach,
-}
-
-impl Action {
-    fn wire(self) -> &'static str {
-        match self {
-            Self::Poll => "poll",
-            Self::Detach => "detach",
-        }
-    }
 }
 
 pub(in crate::host) struct Request {
@@ -97,7 +93,7 @@ impl ShellBackend {
                 ));
             }
             let incarnation = session.incarnation.clone();
-            let request = |action: &str, frame: &Input| -> io::Result<(Vec<u8>, bool)> {
+            let request = |action: Action, frame: &Input| -> io::Result<(Vec<u8>, bool)> {
                 let response = expect(controller.request(json!({"type":"terminal", "session":incarnation,"action":action,"generation":generation,"data":frame.data,"rows":frame.rows,"columns":frame.columns}))?.wait(Duration::from_secs(5))?, "result")?;
                 let bytes = serde_json::from_str(
                     response["output"]
@@ -107,7 +103,11 @@ impl ShellBackend {
                 .map_err(io::Error::other)?;
                 Ok((bytes, response["exit_code"].as_i64() == Some(0)))
             };
-            let action = if session.attached { "poll" } else { "attach" };
+            let action = if session.attached {
+                Action::Poll
+            } else {
+                Action::Attach
+            };
             let (data, _ready) = request(action, &initial)?;
             session.attached = true;
             ownership.transition(&lease, Event::Attached)?;
@@ -129,7 +129,7 @@ impl ShellBackend {
                 if action == Action::Detach {
                     ownership.transition(&lease, Event::RequestDetach)?;
                 }
-                let (data, ready) = request(action.wire(), &input)?;
+                let (data, ready) = request(action, &input)?;
                 if action == Action::Detach && ready {
                     session.attached = false;
                     ownership.transition(&lease, Event::Detached)?;

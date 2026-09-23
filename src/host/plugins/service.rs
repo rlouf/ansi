@@ -36,7 +36,7 @@ pub const SOCKET_VARIABLE: &str = "ANSI_PLUGIN_SOCKET";
 /// The environment variable carrying the shell's lease token, its name on
 /// that socket.
 pub const TOKEN_VARIABLE: &str = "ANSI_PLUGIN_TOKEN";
-use crate::host::mcp::McpClient;
+use crate::host::mcp::McpPluginClient;
 
 /// The journal fact recorded when a plugin call begins.
 pub const CALL_STARTED_EVENT: &str = "ansi.plugin.call.started";
@@ -170,7 +170,7 @@ impl From<io::Error> for ServiceError {
 }
 
 struct Connection {
-    client: McpClient,
+    client: McpPluginClient,
 }
 
 struct Inner {
@@ -610,7 +610,7 @@ impl Inner {
                 PluginError::new(ErrorCode::ConnectorUnavailable, error.to_string())
             })?;
         let authorized = AuthClient::new(http, manager);
-        let client = McpClient::connect_with(authorized, &manifest.server.url, &[]).await?;
+        let client = McpPluginClient::connect_with(authorized, &manifest.server.url, &[]).await?;
         let connection = Arc::new(Connection { client });
         connections.insert(connection_key, Arc::clone(&connection));
         Ok(connection)

@@ -77,7 +77,7 @@ impl PluginService {
                         .inner
                         .connection(credentials, &manifest, &key, &account)
                         .await?;
-                    let client = connection.client.native();
+                    let client = connection.client.protocol_client();
                     let tools = match client.list_tools().await {
                         Ok(tools) => tools,
                         Err(error) => {

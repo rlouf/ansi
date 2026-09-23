@@ -56,14 +56,18 @@ impl From<ansi_mcp::McpError> for McpError {
     }
 }
 
-/// Adapts an MCP connection for the existing plugin API.
+/// An MCP connection seen as a plugin: its tools as a [`ToolCatalogue`],
+/// its results in the plugin presentation, and its failures as plugin
+/// error codes. The protocol client itself is [`ansi_mcp::McpClient`].
 #[derive(Debug)]
-pub struct McpClient {
+pub struct McpPluginClient {
     client: Arc<ansi_mcp::McpClient>,
 }
 
-impl McpClient {
-    pub(crate) fn native(&self) -> Arc<ansi_mcp::McpClient> {
+impl McpPluginClient {
+    /// The protocol client underneath, for a mount that serves complete
+    /// results rather than the plugin projection.
+    pub(crate) fn protocol_client(&self) -> Arc<ansi_mcp::McpClient> {
         Arc::clone(&self.client)
     }
 

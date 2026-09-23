@@ -13,7 +13,7 @@ use std::time::Duration;
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Frame {
-    pub(crate) action: String,
+    pub(in crate::host) action: Action,
     #[serde(default)]
     pub(crate) generation: Option<u64>,
     #[serde(default)]
@@ -165,7 +165,7 @@ fn serve(
         .get_mut()
         .set_write_timeout(Some(Duration::from_secs(5)))?;
     let frame = receive(connection)?;
-    if frame.action != "attach" {
+    if frame.action != Action::Attach {
         return Err(io::Error::other("expected attach request"));
     }
     let environment = environment
@@ -208,13 +208,12 @@ impl Frame {
     }
 
     fn request(&self) -> io::Result<Request> {
-        let action = match self.action.as_str() {
-            "poll" => Action::Poll,
-            "detach" => Action::Detach,
-            action => {
-                return Err(io::Error::other(format!(
-                    "invalid terminal action: {action}"
-                )));
+        let action = match self.action {
+            Action::Poll | Action::Detach => self.action,
+            Action::Attach => {
+                return Err(io::Error::other(
+                    "attach opens a connection; it is not a request",
+                ));
             }
         };
         let generation = self
@@ -299,8 +298,8 @@ mod tests {
             serde_json::json!({"action":"unknown","generation":1}),
             serde_json::json!({"action":"poll","generation":1,"data":vec![0;8193]}),
         ] {
-            let frame: Frame = serde_json::from_value(value).unwrap();
-            assert!(frame.request().is_err());
+            let frame = serde_json::from_value::<Frame>(value);
+            assert!(frame.is_err() || frame.unwrap().request().is_err());
         }
     }
 
