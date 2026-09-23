@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::str::FromStr;
 
 use ansi_journal::Event;
-use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::{Map, Value};
 
 use super::journal::{
@@ -11,13 +11,13 @@ use super::journal::{
 };
 use super::projection::index_event;
 use super::{
-    corrupt_projection, database_error, nonnegative_u32_projection, optional_payload_string,
-    positive_u64_projection, required_payload_string, required_runtime_id,
-    validate_optional_runtime_id, Dispatch, DispatchError,
+    Dispatch, DispatchError, corrupt_projection, database_error, nonnegative_u32_projection,
+    optional_payload_string, positive_u64_projection, required_payload_string, required_runtime_id,
+    validate_optional_runtime_id,
 };
 use crate::dispatch::{QueueItem, RoutingOutcome, RuntimeEventIdentity};
-use crate::identity::{pending_queue_item_id, queue_item_idempotency_key, QueueItemId, SessionId};
-use crate::routing::{route_event, Route};
+use crate::identity::{QueueItemId, SessionId, pending_queue_item_id, queue_item_idempotency_key};
+use crate::routing::{Route, route_event};
 use crate::state::QueueItemStatus;
 
 impl Dispatch {

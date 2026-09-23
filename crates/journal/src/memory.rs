@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use ansi_substrate::Hash;
 
-use crate::chain::{canonical_payload, payload_address, validate_identity_fields, JournalEntry};
+use crate::chain::{JournalEntry, canonical_payload, payload_address, validate_identity_fields};
 use crate::error::AppendError;
 use crate::event::{AppendOutcome, Event, EventFilter};
 
@@ -109,13 +109,14 @@ impl MemoryJournal {
             });
         }
         if let Some(idempotency_key) = idempotency_key
-            && let Some(duplicate_index) = self.by_idempotency_key.get(idempotency_key).copied() {
-                let duplicate = &self.entries[duplicate_index];
-                return Ok(AppendOutcome {
-                    event: duplicate.event.clone(),
-                    inserted: false,
-                });
-            }
+            && let Some(duplicate_index) = self.by_idempotency_key.get(idempotency_key).copied()
+        {
+            let duplicate = &self.entries[duplicate_index];
+            return Ok(AppendOutcome {
+                event: duplicate.event.clone(),
+                inserted: false,
+            });
+        }
 
         let cursor = self.next_cursor;
         let Some(next_cursor) = cursor.checked_add(1) else {

@@ -14,10 +14,10 @@ mod hash;
 mod objects;
 mod store;
 
-pub use domain::{derive, Domain};
-pub use hash::{hash_bytes, hash_file, Hash, HashParseError};
+pub use domain::{Domain, derive};
+pub use hash::{Hash, HashParseError, hash_bytes, hash_file};
 pub use objects::{
-    canonical_json, derive_value, CanonicalJsonError, Derivation, Object, ObjectId, Ref, RefName,
-    RefUpdate,
+    CanonicalJsonError, Derivation, Object, ObjectId, Ref, RefName, RefUpdate, canonical_json,
+    derive_value,
 };
 pub use store::BlobStore;

@@ -1,15 +1,15 @@
 use std::collections::HashSet;
 
 use ansi_journal::{
-    canonical_payload, payload_address, verify, AppendError, AppendOutcome, Event, EventFilter,
-    HeadExpectation, JournalEntry, VerificationReport,
+    AppendError, AppendOutcome, Event, EventFilter, HeadExpectation, JournalEntry,
+    VerificationReport, canonical_payload, payload_address, verify,
 };
 use ansi_substrate::Hash;
-use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value};
 
 use super::projection::index_event;
-use super::{database_error, Dispatch, DispatchError};
+use super::{Dispatch, DispatchError, database_error};
 use crate::dispatch::RuntimeEventIdentity;
 
 const ENTRY_COLUMNS: &str = "cursor, event_id, event_type, source, payload_bytes, \
@@ -320,12 +320,13 @@ pub(super) fn append_in_transaction(
         });
     }
     if let Some(idempotency_key) = &event.idempotency_key
-        && let Some(entry) = entry_by_field(transaction, "idempotency_key", idempotency_key)? {
-            return Ok(AppendOutcome {
-                event: entry.event,
-                inserted: false,
-            });
-        }
+        && let Some(entry) = entry_by_field(transaction, "idempotency_key", idempotency_key)?
+    {
+        return Ok(AppendOutcome {
+            event: entry.event,
+            inserted: false,
+        });
+    }
 
     let anchor = last_entry_anchor(transaction)?;
     let (cursor, previous_address) = match anchor {
@@ -466,10 +467,11 @@ fn load_entries_matching(
         clauses.push(format!("cursor > ?{}", values.len()));
     }
     if let Some(before_cursor) = filter.before_cursor
-        && let Ok(cursor) = i64::try_from(before_cursor) {
-            values.push(Box::new(cursor));
-            clauses.push(format!("cursor < ?{}", values.len()));
-        }
+        && let Ok(cursor) = i64::try_from(before_cursor)
+    {
+        values.push(Box::new(cursor));
+        clauses.push(format!("cursor < ?{}", values.len()));
+    }
     let selection = if clauses.is_empty() {
         String::new()
     } else {
@@ -502,29 +504,35 @@ fn load_entries_matching(
 
 fn event_matches(event: &Event, filter: &EventFilter) -> bool {
     if let Some(expected) = &filter.event_type
-        && &event.event_type != expected {
-            return false;
-        }
+        && &event.event_type != expected
+    {
+        return false;
+    }
     if let Some(prefix) = &filter.event_type_prefix
-        && !event.event_type.starts_with(prefix) {
-            return false;
-        }
+        && !event.event_type.starts_with(prefix)
+    {
+        return false;
+    }
     if let Some(expected) = &filter.session_id
-        && event.session_id.as_ref() != Some(expected) {
-            return false;
-        }
+        && event.session_id.as_ref() != Some(expected)
+    {
+        return false;
+    }
     if let Some(expected) = &filter.run_id
-        && event.run_id.as_ref() != Some(expected) {
-            return false;
-        }
+        && event.run_id.as_ref() != Some(expected)
+    {
+        return false;
+    }
     if let Some(expected) = &filter.turn_id
-        && event.turn_id.as_ref() != Some(expected) {
-            return false;
-        }
+        && event.turn_id.as_ref() != Some(expected)
+    {
+        return false;
+    }
     if let Some(expected) = &filter.caused_by
-        && event.caused_by.as_ref() != Some(expected) {
-            return false;
-        }
+        && event.caused_by.as_ref() != Some(expected)
+    {
+        return false;
+    }
     if let Some(after_cursor) = filter.after_cursor {
         let Some(cursor) = event.cursor else {
             return false;

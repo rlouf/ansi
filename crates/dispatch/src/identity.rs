@@ -3,7 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use ansi_substrate::{canonical_json, derive, CanonicalJsonError, Domain};
+use ansi_substrate::{CanonicalJsonError, Domain, canonical_json, derive};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -259,9 +259,10 @@ pub fn derived_run_id(attempt_id: &AttemptId) -> RunId {
 /// Selects a non-empty caller-claimed run id or derives one from the attempt.
 pub fn run_id_for_attempt(claimed: Option<&str>, attempt_id: &AttemptId) -> RunId {
     if let Some(claimed) = claimed
-        && !claimed.is_empty() {
-            return RunId(claimed.to_owned());
-        }
+        && !claimed.is_empty()
+    {
+        return RunId(claimed.to_owned());
+    }
     derived_run_id(attempt_id)
 }
 

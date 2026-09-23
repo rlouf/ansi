@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::sse::{decode_stream_event, format_stream_error};
 use super::{DecodedModelStream, ModelInput, Observation};
@@ -229,19 +229,21 @@ impl ChatAccumulator {
             self.role = Some(role.to_owned());
         }
         if let Some(content) = delta.get("content").and_then(Value::as_str)
-            && !content.is_empty() {
-                self.content.push(content.to_owned());
-                self.observations.push(Observation::TextDelta {
-                    text: content.to_owned(),
-                });
-            }
+            && !content.is_empty()
+        {
+            self.content.push(content.to_owned());
+            self.observations.push(Observation::TextDelta {
+                text: content.to_owned(),
+            });
+        }
         if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str)
-            && !reasoning.is_empty() {
-                self.reasoning.push(reasoning.to_owned());
-                self.observations.push(Observation::ReasoningDelta {
-                    text: reasoning.to_owned(),
-                });
-            }
+            && !reasoning.is_empty()
+        {
+            self.reasoning.push(reasoning.to_owned());
+            self.observations.push(Observation::ReasoningDelta {
+                text: reasoning.to_owned(),
+            });
+        }
         if let Some(tool_calls) = delta.get("tool_calls") {
             self.add_tool_calls(tool_calls)?;
         }

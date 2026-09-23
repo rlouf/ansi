@@ -27,13 +27,13 @@ pub mod owned_runtime;
 pub mod plugins;
 pub mod project_revision;
 pub mod projection;
-pub mod session_index;
 mod root;
 mod root_client;
 pub mod runtime;
 pub mod runtime_services;
 pub mod server;
 pub mod services;
+pub mod session_index;
 mod shell_backend;
 mod subagents;
 pub(crate) mod terminal;
@@ -57,7 +57,6 @@ pub use project_revision::{
     ProjectRevision, ProjectRevisionStore,
 };
 pub use projection::Projection;
-pub use session_index::{SessionIndexEntry, session_index};
 pub use runtime::AgentProgress;
 pub use runtime::{IngressResult, Runtime, RuntimeError, RuntimeStatus, RuntimeWake};
 pub use runtime_services::{
@@ -66,6 +65,7 @@ pub use runtime_services::{
     Scheduler, SchedulerError, SchedulerErrorKind, SystemClock, UuidIdSource, prepare_agent,
 };
 pub use server::{ApplicationState, Server};
+pub use session_index::{SessionIndexEntry, session_index};
 pub use shell_backend::configure_shell_controller;
 
 /// Checks model profiles and verifies their endpoints before runtime startup.

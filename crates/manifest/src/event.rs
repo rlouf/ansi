@@ -338,9 +338,10 @@ fn rewrite_local_references(value: &mut Value, renamed: &BTreeMap<String, String
         Value::Object(values) => {
             if let Some(Value::String(reference)) = values.get_mut("$ref")
                 && let Some(name) = reference.strip_prefix("#/$defs/")
-                    && let Some(name) = renamed.get(name) {
-                        *reference = format!("#/$defs/{name}");
-                    }
+                && let Some(name) = renamed.get(name)
+            {
+                *reference = format!("#/$defs/{name}");
+            }
             for value in values.values_mut() {
                 rewrite_local_references(value, renamed);
             }

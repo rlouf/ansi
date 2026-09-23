@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 pub use bash::bash;
 pub use process::{CommandOutput, CommandRunner, SystemCommandRunner};

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::{ManifestError, ManifestErrorKind};
-use crate::event::{validate_schema, EventRegistry};
+use crate::event::{EventRegistry, validate_schema};
 use crate::spec::{DeliverySemantics, ImplementationFingerprint};
 
 /// Declares one effectful operation exposed by a connector.

@@ -1,9 +1,9 @@
 //! Durable storage for immutable substrate trace values.
 
 use ansi_substrate::{Derivation, Object};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 
-use super::{database_error, Dispatch, DispatchError};
+use super::{Dispatch, DispatchError, database_error};
 
 impl Dispatch {
     /// Stores immutable trace values after validating their content addresses.

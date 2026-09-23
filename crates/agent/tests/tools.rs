@@ -5,17 +5,17 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use ansi_agent::{
-    bash_capability, bounded_output, AbortReason, AbortSignal, CapabilityExecutor,
-    CapabilityInvocation, CommandRunner, ShellContext, ShellExecutor, SystemCommandRunner,
+    AbortReason, AbortSignal, CapabilityExecutor, CapabilityInvocation, CommandRunner,
+    ShellContext, ShellExecutor, SystemCommandRunner, bash_capability, bounded_output,
 };
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 

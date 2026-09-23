@@ -10,7 +10,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 
-use crate::domain::{derive, Domain};
+use crate::domain::{Domain, derive};
 use crate::hash::Hash;
 
 /// Identifies one immutable substrate object.

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use ansi_substrate::{derive, hash_bytes, CanonicalJsonError, Domain, Hash};
+use ansi_substrate::{CanonicalJsonError, Domain, Hash, derive, hash_bytes};
 use serde_json::{Map, Value};
 
 use crate::error::{AppendError, VerificationError, VerificationErrorKind, VerificationReport};

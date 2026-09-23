@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 use std::str::FromStr;
 
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use super::{corrupt_projection, database_error, Dispatch, DispatchError};
+use super::{Dispatch, DispatchError, corrupt_projection, database_error};
 use crate::dispatch::{LockLease, QueueClaim};
 use crate::identity::{ClaimToken, QueueItemId};
 

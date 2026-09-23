@@ -5,9 +5,9 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 use super::{
-    chat_completions_request, decode_chat_completions_stream, decode_responses_stream,
-    http_error_detail, model_stream_timeout, parse_sse_lines, responses_request, CodexCredentials,
-    ModelInput, ModelStreamTimeout, Observation,
+    CodexCredentials, ModelInput, ModelStreamTimeout, Observation, chat_completions_request,
+    decode_chat_completions_stream, decode_responses_stream, http_error_detail,
+    model_stream_timeout, parse_sse_lines, responses_request,
 };
 
 fn vectors() -> Value {

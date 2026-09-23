@@ -5,21 +5,21 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use ansi_dispatch::{
-    attempt_id, attempt_idempotency_key, classify_attempt_failure_code, derived_run_id, effect_key,
-    pending_queue_item_id, publish_event_handle, queue_item_attempt_idempotency_key, queue_item_id,
-    queue_item_idempotency_key, route_event, run_id_for_attempt, safe_agent_id,
-    unhandled_queue_item_id, unhandled_queue_item_idempotency_key, wait_handle, AttemptCompletion,
-    AttemptCompletionDisposition, AttemptControl, AttemptFailure, AttemptFailureCode,
-    AttemptStatus, CancellationFinalizationIdentities, CancellationIdentities, CancellationStatus,
-    ClaimToken, DeferredPublicationStatus, Dispatch, DispatchError, EffectDeliverySemantics,
-    EffectStatus, EventPattern, FailureClass, QueueClaim, QueueItemId, QueueItemStatus,
-    ResourceCancellationStatus, ResourceKind, RetryPolicy, Route, RunId, RuntimeEventIdentity,
-    SessionId, SessionMessageIdentities, SessionMessageRequest, SessionRule, WaitStatus,
+    AttemptCompletion, AttemptCompletionDisposition, AttemptControl, AttemptFailure,
+    AttemptFailureCode, AttemptStatus, CancellationFinalizationIdentities, CancellationIdentities,
+    CancellationStatus, ClaimToken, DeferredPublicationStatus, Dispatch, DispatchError,
+    EffectDeliverySemantics, EffectStatus, EventPattern, FailureClass, QueueClaim, QueueItemId,
+    QueueItemStatus, ResourceCancellationStatus, ResourceKind, RetryPolicy, Route, RunId,
+    RuntimeEventIdentity, SessionId, SessionMessageIdentities, SessionMessageRequest, SessionRule,
+    WaitStatus, attempt_id, attempt_idempotency_key, classify_attempt_failure_code, derived_run_id,
+    effect_key, pending_queue_item_id, publish_event_handle, queue_item_attempt_idempotency_key,
+    queue_item_id, queue_item_idempotency_key, route_event, run_id_for_attempt, safe_agent_id,
+    unhandled_queue_item_id, unhandled_queue_item_idempotency_key, wait_handle,
 };
 use ansi_journal::{Event, EventFilter, HeadExpectation};
 use proptest::prelude::*;
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use tempfile::tempdir;
 
 #[derive(Debug, Deserialize)]
@@ -422,11 +422,13 @@ fn runtime_transition_vectors_are_exhaustive() {
         QueueItemStatus::ALL.len()
     );
     for status in QueueItemStatus::ALL {
-        assert!(vectors
-            .transitions
-            .queue
-            .states
-            .contains(&status.to_string()));
+        assert!(
+            vectors
+                .transitions
+                .queue
+                .states
+                .contains(&status.to_string())
+        );
     }
     assert_eq!(
         vectors.transitions.queue.rows.len(),
@@ -455,11 +457,13 @@ fn runtime_transition_vectors_are_exhaustive() {
         AttemptStatus::ALL.len()
     );
     for status in AttemptStatus::ALL {
-        assert!(vectors
-            .transitions
-            .attempt
-            .states
-            .contains(&status.to_string()));
+        assert!(
+            vectors
+                .transitions
+                .attempt
+                .states
+                .contains(&status.to_string())
+        );
     }
     assert_eq!(
         vectors.transitions.attempt.rows.len(),
@@ -1548,10 +1552,12 @@ fn ingress_projection_failure_rolls_back_the_journal_append() {
 
     assert_eq!(error.reason(), "database");
     assert_eq!(dispatch.head().unwrap(), None);
-    assert!(dispatch
-        .list_events(&EventFilter::default())
-        .unwrap()
-        .is_empty());
+    assert!(
+        dispatch
+            .list_events(&EventFilter::default())
+            .unwrap()
+            .is_empty()
+    );
     assert!(dispatch.list_queue_items().unwrap().is_empty());
 }
 
@@ -1694,15 +1700,17 @@ fn claims_acquire_all_locks_and_respect_session_order() {
     assert_eq!(locks.len(), 2);
     assert_eq!(locks[0].key(), "branch:main");
     assert_eq!(locks[1].key(), "repo:ansi");
-    assert!(dispatch
-        .claim_next_queue_item(
-            "worker-b",
-            ClaimToken::new("token-blocked").unwrap(),
-            1_000,
-            100,
-        )
-        .unwrap()
-        .is_none());
+    assert!(
+        dispatch
+            .claim_next_queue_item(
+                "worker-b",
+                ClaimToken::new("token-blocked").unwrap(),
+                1_000,
+                100,
+            )
+            .unwrap()
+            .is_none()
+    );
 
     assert!(dispatch.release_claim(&first_claim, 101).unwrap());
     assert!(dispatch.list_locks().unwrap().is_empty());
@@ -1786,10 +1794,12 @@ fn session_queue_items_keep_queue_order_within_one_session() {
     assert!(items.iter().all(|item| item.session_id() == Some(&session)));
     assert_eq!(dispatch.list_queue_items().unwrap().len(), 3);
     let unknown: SessionId = "session-missing".parse().unwrap();
-    assert!(dispatch
-        .list_session_queue_items(&unknown)
-        .unwrap()
-        .is_empty());
+    assert!(
+        dispatch
+            .list_session_queue_items(&unknown)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -2138,9 +2148,11 @@ fn failed_attempts_retry_then_dead_letter_from_vector() {
     assert!(dispatch.list_locks().unwrap().is_empty());
     let attempts = dispatch.list_attempts().unwrap();
     assert_eq!(attempts.len(), 2);
-    assert!(attempts
-        .iter()
-        .all(|attempt| attempt.status() == AttemptStatus::Failed));
+    assert!(
+        attempts
+            .iter()
+            .all(|attempt| attempt.status() == AttemptStatus::Failed)
+    );
 }
 
 #[test]
@@ -2461,15 +2473,17 @@ fn cancellation_wins_inside_a_fenced_failure_transaction() {
     );
     assert!(!dispatch.claim_is_current(&claim, 104).unwrap());
     assert!(dispatch.list_locks().unwrap().is_empty());
-    assert!(dispatch
-        .list_events(&EventFilter {
-            event_type: Some("runtime.queue_item.available".to_owned()),
-            ..EventFilter::default()
-        })
-        .unwrap()
-        .iter()
-        .all(|event| event.idempotency_key.as_deref()
-            != Some("queue_item:evt_cancel_running:worker:available:2")));
+    assert!(
+        dispatch
+            .list_events(&EventFilter {
+                event_type: Some("runtime.queue_item.available".to_owned()),
+                ..EventFilter::default()
+            })
+            .unwrap()
+            .iter()
+            .all(|event| event.idempotency_key.as_deref()
+                != Some("queue_item:evt_cancel_running:worker:available:2"))
+    );
 }
 
 #[test]
@@ -2524,15 +2538,17 @@ fn recovery_finalizes_requested_running_work_before_claiming() {
         recovered.cancellation_requested_event_id(),
         Some("recovery-cancel-request")
     );
-    assert!(dispatch
-        .claim_next_queue_item(
-            "worker-b",
-            ClaimToken::new("blocked-after-recovery").unwrap(),
-            1_000,
-            200,
-        )
-        .unwrap()
-        .is_none());
+    assert!(
+        dispatch
+            .claim_next_queue_item(
+                "worker-b",
+                ClaimToken::new("blocked-after-recovery").unwrap(),
+                1_000,
+                200,
+            )
+            .unwrap()
+            .is_none()
+    );
 
     let finalized = dispatch
         .finalize_next_requested_cancellation(
@@ -2555,10 +2571,12 @@ fn recovery_finalizes_requested_running_work_before_claiming() {
         finalized.events()[1].event_type,
         "runtime.queue_item.cancelled"
     );
-    assert!(finalized
-        .events()
-        .iter()
-        .all(|event| event.caused_by.as_deref() == Some("recovery-cancel-request")));
+    assert!(
+        finalized
+            .events()
+            .iter()
+            .all(|event| event.caused_by.as_deref() == Some("recovery-cancel-request"))
+    );
     assert_eq!(
         finalized.events()[0].payload["result"]["reason"],
         "worker stopped"
@@ -2575,16 +2593,18 @@ fn recovery_finalizes_requested_running_work_before_claiming() {
             .status(),
         QueueItemStatus::Cancelled
     );
-    assert!(dispatch
-        .finalize_next_requested_cancellation(
-            CancellationFinalizationIdentities::new(
-                RuntimeEventIdentity::new("unused-recovered-attempt", 202).unwrap(),
-                RuntimeEventIdentity::new("unused-recovered-queue", 202).unwrap(),
-            ),
-            "1970-01-01T00:00:00.202Z",
-        )
-        .unwrap()
-        .is_none());
+    assert!(
+        dispatch
+            .finalize_next_requested_cancellation(
+                CancellationFinalizationIdentities::new(
+                    RuntimeEventIdentity::new("unused-recovered-attempt", 202).unwrap(),
+                    RuntimeEventIdentity::new("unused-recovered-queue", 202).unwrap(),
+                ),
+                "1970-01-01T00:00:00.202Z",
+            )
+            .unwrap()
+            .is_none()
+    );
     dispatch.rebuild_projections().unwrap();
     assert_eq!(
         dispatch.list_attempts().unwrap()[0].status(),
@@ -3444,10 +3464,12 @@ fn matching_event_resumes_wait_once() {
         )
         .unwrap();
     assert_eq!(resumed.len(), 2);
-    assert!(dispatch
-        .resume_waits_for_event(&matching_input.id, &[])
-        .unwrap()
-        .is_empty());
+    assert!(
+        dispatch
+            .resume_waits_for_event(&matching_input.id, &[])
+            .unwrap()
+            .is_empty()
+    );
 
     let events = dispatch.list_events(&EventFilter::default()).unwrap();
     let expected = case["expected"]["events"].as_array().unwrap();
@@ -3526,16 +3548,19 @@ fn due_wait_timeout_resumes_session_once() {
         })
         .unwrap();
 
-    assert!(dispatch
-        .timeout_next_due_wait(
-            1_249,
-            [
-                RuntimeEventIdentity::new("wait-timeout-too-early", 1_249).unwrap(),
-                RuntimeEventIdentity::new("wait-timeout-continuation-too-early", 1_249).unwrap(),
-            ],
-        )
-        .unwrap()
-        .is_none());
+    assert!(
+        dispatch
+            .timeout_next_due_wait(
+                1_249,
+                [
+                    RuntimeEventIdentity::new("wait-timeout-too-early", 1_249).unwrap(),
+                    RuntimeEventIdentity::new("wait-timeout-continuation-too-early", 1_249)
+                        .unwrap(),
+                ],
+            )
+            .unwrap()
+            .is_none()
+    );
     let timed_out = dispatch
         .timeout_next_due_wait(
             1_250,
@@ -3547,16 +3572,18 @@ fn due_wait_timeout_resumes_session_once() {
         .unwrap()
         .unwrap();
     assert_eq!(timed_out.len(), 2);
-    assert!(dispatch
-        .timeout_next_due_wait(
-            1_250,
-            [
-                RuntimeEventIdentity::new("wait-timeout-retry", 1_252).unwrap(),
-                RuntimeEventIdentity::new("wait-timeout-continuation-retry", 1_253).unwrap(),
-            ],
-        )
-        .unwrap()
-        .is_none());
+    assert!(
+        dispatch
+            .timeout_next_due_wait(
+                1_250,
+                [
+                    RuntimeEventIdentity::new("wait-timeout-retry", 1_252).unwrap(),
+                    RuntimeEventIdentity::new("wait-timeout-continuation-retry", 1_253).unwrap(),
+                ],
+            )
+            .unwrap()
+            .is_none()
+    );
 
     assert_eq!(timed_out[0].event_type, "runtime.wait.timed_out");
     assert_eq!(
@@ -3728,10 +3755,12 @@ fn resource_cancellation_is_authorized_atomic_and_idempotent() {
         cancelled_event.idempotency_key.as_deref(),
         Some("deferred_publication.cancelled:pub_cancel")
     );
-    assert!(dispatch
-        .publish_next_due_deferred_publication(1_000, &[])
-        .unwrap()
-        .is_none());
+    assert!(
+        dispatch
+            .publish_next_due_deferred_publication(1_000, &[])
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         dispatch.list_deferred_publications().unwrap()[0].status(),
         DeferredPublicationStatus::Cancelled
@@ -3885,16 +3914,18 @@ fn direct_session_message_cancels_wait_and_binds_queue_atomically() {
             .unwrap()
             .clone(),
     );
-    assert!(dispatch
-        .submit_session_message(
-            &changed_context,
-            SessionMessageIdentities::new(
-                RuntimeEventIdentity::new("context-conflict-cancelled", 400).unwrap(),
-                RuntimeEventIdentity::new("context-conflict-requested", 401).unwrap(),
-                RuntimeEventIdentity::new("context-conflict-available", 402).unwrap(),
-            ),
-        )
-        .is_err());
+    assert!(
+        dispatch
+            .submit_session_message(
+                &changed_context,
+                SessionMessageIdentities::new(
+                    RuntimeEventIdentity::new("context-conflict-cancelled", 400).unwrap(),
+                    RuntimeEventIdentity::new("context-conflict-requested", 401).unwrap(),
+                    RuntimeEventIdentity::new("context-conflict-available", 402).unwrap(),
+                ),
+            )
+            .is_err()
+    );
     assert_eq!(
         dispatch.list_events(&EventFilter::default()).unwrap().len(),
         4
@@ -3995,10 +4026,12 @@ fn due_publication_consumes_pending_deferred_publication_once() {
         .unwrap()
         .unwrap();
     assert_eq!(published.len(), 2);
-    assert!(dispatch
-        .publish_next_due_deferred_publication(case["now_ms"].as_i64().unwrap(), &[])
-        .unwrap()
-        .is_none());
+    assert!(
+        dispatch
+            .publish_next_due_deferred_publication(case["now_ms"].as_i64().unwrap(), &[])
+            .unwrap()
+            .is_none()
+    );
 
     let events = dispatch.list_events(&EventFilter::default()).unwrap();
     let expected = case["expected"]["events"].as_array().unwrap();
@@ -4658,10 +4691,12 @@ fn egress_delivery_claim_retries_with_the_same_effect_key() {
             Some(100),
         )
         .unwrap();
-    assert!(dispatch
-        .claim_next_egress_delivery("test", ClaimToken::new("egress-claim-2").unwrap(), 100, 99)
-        .unwrap()
-        .is_none());
+    assert!(
+        dispatch
+            .claim_next_egress_delivery("test", ClaimToken::new("egress-claim-2").unwrap(), 100, 99)
+            .unwrap()
+            .is_none()
+    );
 
     let (claim, _) = dispatch
         .claim_next_egress_delivery("test", ClaimToken::new("egress-claim-3").unwrap(), 100, 100)
@@ -4792,15 +4827,17 @@ fn egress_delivery_stops_after_a_final_retry_safe_failure() {
         )
         .unwrap();
 
-    assert!(dispatch
-        .claim_next_egress_delivery(
-            "test",
-            ClaimToken::new("egress-final-claim-2").unwrap(),
-            100,
-            12,
-        )
-        .unwrap()
-        .is_none());
+    assert!(
+        dispatch
+            .claim_next_egress_delivery(
+                "test",
+                ClaimToken::new("egress-final-claim-2").unwrap(),
+                100,
+                12,
+            )
+            .unwrap()
+            .is_none()
+    );
     let effect = &dispatch.list_effects().unwrap()[0];
     assert_eq!(effect.key(), key);
     assert_eq!(effect.status(), EffectStatus::Failed);
@@ -5214,16 +5251,18 @@ fn delegated_requests_use_their_own_lane_including_legacy_jobs() {
         ansi_dispatch::QueueLane::Interactive,
         ansi_dispatch::QueueLane::Background,
     ] {
-        assert!(dispatch
-            .claim_next_queue_item_in_lane(
-                "worker",
-                ClaimToken::new(format!("empty-{lane:?}")).unwrap(),
-                1000,
-                200,
-                lane,
-            )
-            .unwrap()
-            .is_none());
+        assert!(
+            dispatch
+                .claim_next_queue_item_in_lane(
+                    "worker",
+                    ClaimToken::new(format!("empty-{lane:?}")).unwrap(),
+                    1000,
+                    200,
+                    lane,
+                )
+                .unwrap()
+                .is_none()
+        );
     }
     for mode in ["job", "delegated"] {
         let claim = dispatch

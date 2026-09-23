@@ -13,7 +13,7 @@ use rustpython_format::{
 };
 use serde_json::Value;
 
-use crate::identity::{queue_item_id, QueueItemId, SessionId};
+use crate::identity::{QueueItemId, SessionId, queue_item_id};
 
 /// Matches an event type with case-sensitive shell-style glob semantics.
 ///

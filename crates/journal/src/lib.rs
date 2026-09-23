@@ -9,8 +9,8 @@ mod event;
 mod memory;
 
 pub use chain::{
-    canonical_chain_bytes, canonical_payload, entry_address, payload_address, verify,
-    HeadExpectation, JournalEntry,
+    HeadExpectation, JournalEntry, canonical_chain_bytes, canonical_payload, entry_address,
+    payload_address, verify,
 };
 pub use error::{AppendError, VerificationError, VerificationErrorKind, VerificationReport};
 pub use event::{AppendOutcome, DraftEvent, Event, EventFilter};

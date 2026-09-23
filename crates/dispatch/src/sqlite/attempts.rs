@@ -2,9 +2,9 @@ use std::collections::HashSet;
 use std::str::FromStr;
 
 use ansi_journal::Event;
-use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::{Map, Value};
-use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::cancellation::live_cancelled_events;
 use super::coordination::{claim_is_current_in, release_claim_in_transaction};
@@ -16,20 +16,20 @@ use super::projection::index_event;
 use super::resources::{cancel_resource_in_transaction, resource_kind_for_handle};
 use super::routing::{load_queue_item, queue_item_payload};
 use super::{
-    corrupt_projection, database_error, nonnegative_u32_projection, optional_payload_string,
-    required_runtime_id, validate_optional_runtime_id, Dispatch, DispatchError,
+    Dispatch, DispatchError, corrupt_projection, database_error, nonnegative_u32_projection,
+    optional_payload_string, required_runtime_id, validate_optional_runtime_id,
 };
 use crate::dispatch::{
     Attempt, AttemptCompletion, AttemptCompletionDisposition, AttemptControl, AttemptFailure,
     QueueClaim, QueueItem, RuntimeEventIdentity, StartedAttempt,
 };
 use crate::identity::{
-    attempt_id, queue_item_attempt_idempotency_key, queue_item_idempotency_key, run_id_for_attempt,
-    AttemptId, QueueItemId, RunId, SessionId,
+    AttemptId, QueueItemId, RunId, SessionId, attempt_id, queue_item_attempt_idempotency_key,
+    queue_item_idempotency_key, run_id_for_attempt,
 };
 use crate::state::{
-    classify_attempt_failure_code, AttemptFailureCode, AttemptStatus, FailureClass,
-    QueueItemStatus, RetryPolicy,
+    AttemptFailureCode, AttemptStatus, FailureClass, QueueItemStatus, RetryPolicy,
+    classify_attempt_failure_code,
 };
 
 impl Dispatch {
@@ -627,9 +627,10 @@ fn completion_controls(
     validate_optional_completion_string(&completion.metadata, "final_answer")?;
     validate_optional_completion_array(&completion.metadata, "tool_calls")?;
     if let Some(value) = completion.metadata.get("usage")
-        && !value.is_object() {
-            return Err(invalid_completion("usage"));
-        }
+        && !value.is_object()
+    {
+        return Err(invalid_completion("usage"));
+    }
     let mut controls = completion.controls.clone();
     let mut positions = HashSet::new();
     for control in &controls {
