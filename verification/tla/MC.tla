@@ -33,5 +33,5 @@ SmallRow == (1 :> 1 @@ 2 :> 3)
 SmallKids == (1 :> {1} @@ 2 :> {})
 SmallCont == (s1 :> 0)
 
-Symm == Permutations({w1, w2}) \cup Permutations({t1, t2, t3, t4})
+Symm == Permutations({w1, w2})
 =============================================================================
