@@ -1,7 +1,7 @@
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 
-use crate::{Request, RequestId, Service};
+use super::{Request, RequestId, Service};
 
 /// Bounds per-open buffering independently of service execution limits.
 #[derive(Clone, Copy, Debug)]

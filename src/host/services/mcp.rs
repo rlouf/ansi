@@ -8,7 +8,7 @@
 //! use std::sync::Arc;
 //!
 //! let runtime = Arc::new(tokio::runtime::Runtime::new()?);
-//! let client = Arc::new(runtime.block_on(ansi_mcp::McpClient::connect(
+//! let client = Arc::new(runtime.block_on(ansi::host::mcp::client::McpClient::connect(
 //!     "https://mcp.example.test", "host-managed-token", &[],
 //! ))?);
 //! let server = ansi_ninep::Server::bind("/tmp/ansi-tools.sock")?;
@@ -32,7 +32,7 @@
 //! Dropping a filesystem read alone does not cancel execution.
 
 use super::{Operation, Outcome, failure, poison};
-use ansi_mcp::{McpClient, Tool};
+use crate::host::mcp::client::{McpClient, Tool};
 use serde_json::Value;
 use std::io;
 use std::sync::Arc;

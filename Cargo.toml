@@ -50,14 +50,12 @@ yaml_serde = "0.10"
 crossterm = { version = "0.29", optional = true }
 ansi-agent = { path = "crates/agent" }
 ansi-executor = { path = "crates/executor" }
-ansi-filesystem = { path = "crates/filesystem" }
 ansi-ninep = { path = "crates/ninep" }
 ansi-dispatch = { path = "crates/dispatch" }
 ansi-journal = { path = "crates/journal" }
 ansi-manifest = { path = "crates/manifest" }
 ansi-plugin = { path = "crates/plugin" }
 ansi-shell-protocol = { path = "crates/shell-protocol" }
-ansi-mcp = { path = "crates/mcp" }
 ansi-substrate = { path = "crates/substrate" }
 async-trait.workspace = true
 base64 = "0.22"

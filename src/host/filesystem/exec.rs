@@ -2,7 +2,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use ansi_filesystem::{Namespace, Request, RequestId, Service};
+use super::{Namespace, Request, RequestId, Service};
 use serde::Deserialize;
 
 use crate::host::Runtime;

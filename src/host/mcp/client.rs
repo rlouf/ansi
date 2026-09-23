@@ -1,4 +1,13 @@
-//! An MCP client over streamable HTTP, built on the official `rmcp` crate.
+//! An MCP client over streamable HTTP, built on the official `rmcp` crate:
+//! connection, initialization, paginated tool discovery, calls, and
+//! shutdown. It adds no transport and no second MCP stack.
+//!
+//! Callers supply a bearer token or a credential-aware HTTP client;
+//! credential storage, OAuth, authorization policy, sessions, and
+//! journaling stay with the host. `list_tools` returns native MCP tool
+//! descriptions and `call_tool` the complete `CallToolResult`. Tool-level
+//! errors remain results; transport and JSON-RPC failures are [`McpError`],
+//! classified without reference to plugins or the CLI.
 //!
 //! The client is asynchronous and runs on whatever runtime calls it. The
 //! bearer token is attached to every request and never appears in an error
@@ -48,7 +57,7 @@ impl ErrorKind {
     /// # Examples
     ///
     /// ```
-    /// assert_eq!(ansi_mcp::ErrorKind::RateLimited.name(), "rate_limited");
+    /// assert_eq!(ansi::host::mcp::client::ErrorKind::RateLimited.name(), "rate_limited");
     /// ```
     pub const fn name(self) -> &'static str {
         match self {
@@ -338,7 +347,7 @@ fn status_of_response(text: &str) -> Option<u16> {
 /// # Examples
 ///
 /// ```
-/// assert_eq!(ansi_mcp::status_error(401).code, ansi_mcp::ErrorKind::AuthenticationRequired);
+/// assert_eq!(ansi::host::mcp::client::status_error(401).code, ansi::host::mcp::client::ErrorKind::AuthenticationRequired);
 /// ```
 pub fn status_error(status: u16) -> McpError {
     match status {

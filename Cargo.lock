@@ -41,10 +41,8 @@ dependencies = [
  "ansi-agent",
  "ansi-dispatch",
  "ansi-executor",
- "ansi-filesystem",
  "ansi-journal",
  "ansi-manifest",
- "ansi-mcp",
  "ansi-ninep",
  "ansi-plugin",
  "ansi-shell-protocol",
@@ -124,14 +122,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ansi-filesystem"
-version = "0.1.0"
-dependencies = [
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "ansi-journal"
 version = "0.1.0"
 dependencies = [
@@ -151,16 +141,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "yaml_serde",
-]
-
-[[package]]
-name = "ansi-mcp"
-version = "0.1.0"
-dependencies = [
- "reqwest",
- "rmcp",
- "serde_json",
- "tokio",
 ]
 
 [[package]]

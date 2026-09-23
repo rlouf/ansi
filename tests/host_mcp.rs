@@ -456,7 +456,7 @@ async fn native_mcp_client_preserves_catalogue_metadata_and_complete_error_resul
             }),
         )
     });
-    let client = ansi_mcp::McpClient::connect(&server.url(), "secret-token", &[])
+    let client = ansi::host::mcp::client::McpClient::connect(&server.url(), "secret-token", &[])
         .await
         .unwrap();
     let tools = client.list_tools().await.unwrap();
@@ -479,7 +479,10 @@ async fn native_mcp_client_preserves_catalogue_metadata_and_complete_error_resul
         .call_tool("inspect", &json!([1, 2]))
         .await
         .unwrap_err();
-    assert_eq!(error.code, ansi_mcp::ErrorKind::InvalidArguments);
+    assert_eq!(
+        error.code,
+        ansi::host::mcp::client::ErrorKind::InvalidArguments
+    );
     assert_eq!(server.posted().len(), before);
     client.close().await;
 }
@@ -517,7 +520,11 @@ fn mcp_service_mount_retains_results_and_recovers_without_remote_reexecution() {
     let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
     let client = Arc::new(
         runtime
-            .block_on(ansi_mcp::McpClient::connect(&server.url(), "token", &[]))
+            .block_on(ansi::host::mcp::client::McpClient::connect(
+                &server.url(),
+                "token",
+                &[],
+            ))
             .unwrap(),
     );
     let mut tools = McpTool::discover(client, runtime).unwrap();

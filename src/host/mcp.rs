@@ -1,9 +1,11 @@
 //! Adapts the MCP client to the existing plugin catalogue and result presentation.
 //!
-//! Protocol consumers should use `ansi_mcp` directly to retain complete results.
+//! Protocol consumers should use [`client`] directly to retain complete results.
 
-use ansi_mcp::model::{CallToolResult, ContentBlock};
+pub mod client;
+
 use ansi_plugin::{ErrorCode, PluginError, ToolCatalogue, ToolSpec};
+use client::model::{CallToolResult, ContentBlock};
 use rmcp::transport::streamable_http_client::StreamableHttpClient;
 use serde_json::Value;
 use std::fmt;
@@ -41,16 +43,16 @@ impl From<McpError> for PluginError {
     }
 }
 
-impl From<ansi_mcp::McpError> for McpError {
-    fn from(error: ansi_mcp::McpError) -> Self {
-        let ansi_mcp::McpError { code, message } = error;
+impl From<client::McpError> for McpError {
+    fn from(error: client::McpError) -> Self {
+        let client::McpError { code, message } = error;
         let code = match code {
-            ansi_mcp::ErrorKind::AuthenticationRequired => ErrorCode::AuthenticationRequired,
-            ansi_mcp::ErrorKind::InsufficientScope => ErrorCode::AuthorizationScopeRequired,
-            ansi_mcp::ErrorKind::NotFound => ErrorCode::NotFound,
-            ansi_mcp::ErrorKind::RateLimited => ErrorCode::RateLimited,
-            ansi_mcp::ErrorKind::InvalidArguments => ErrorCode::InvalidArguments,
-            ansi_mcp::ErrorKind::Unavailable => ErrorCode::ConnectorUnavailable,
+            client::ErrorKind::AuthenticationRequired => ErrorCode::AuthenticationRequired,
+            client::ErrorKind::InsufficientScope => ErrorCode::AuthorizationScopeRequired,
+            client::ErrorKind::NotFound => ErrorCode::NotFound,
+            client::ErrorKind::RateLimited => ErrorCode::RateLimited,
+            client::ErrorKind::InvalidArguments => ErrorCode::InvalidArguments,
+            client::ErrorKind::Unavailable => ErrorCode::ConnectorUnavailable,
         };
         Self { code, message }
     }
@@ -58,16 +60,16 @@ impl From<ansi_mcp::McpError> for McpError {
 
 /// An MCP connection seen as a plugin: its tools as a [`ToolCatalogue`],
 /// its results in the plugin presentation, and its failures as plugin
-/// error codes. The protocol client itself is [`ansi_mcp::McpClient`].
+/// error codes. The protocol client itself is [`client::McpClient`].
 #[derive(Debug)]
 pub struct McpPluginClient {
-    client: Arc<ansi_mcp::McpClient>,
+    client: Arc<client::McpClient>,
 }
 
 impl McpPluginClient {
     /// The protocol client underneath, for a mount that serves complete
     /// results rather than the plugin projection.
-    pub(crate) fn protocol_client(&self) -> Arc<ansi_mcp::McpClient> {
+    pub(crate) fn protocol_client(&self) -> Arc<client::McpClient> {
         Arc::clone(&self.client)
     }
 
@@ -82,7 +84,7 @@ impl McpPluginClient {
         extra_headers: &[(String, String)],
     ) -> Result<Self, McpError> {
         Ok(Self {
-            client: Arc::new(ansi_mcp::McpClient::connect(url, bearer_token, extra_headers).await?),
+            client: Arc::new(client::McpClient::connect(url, bearer_token, extra_headers).await?),
         })
     }
 
@@ -100,7 +102,7 @@ impl McpPluginClient {
         C: StreamableHttpClient + Send + Sync + 'static,
     {
         Ok(Self {
-            client: Arc::new(ansi_mcp::McpClient::connect_with(http, url, extra_headers).await?),
+            client: Arc::new(client::McpClient::connect_with(http, url, extra_headers).await?),
         })
     }
 

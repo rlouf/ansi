@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Cursor, Read, Write};
 use std::sync::Arc;
 
-use crate::{Exchange, Limits, Service};
+use super::{Exchange, Limits, Service};
 
 /// Composes the operation capabilities visible to one invocation.
 #[derive(Default)]

@@ -1,8 +1,8 @@
 use std::io::{Read, Write};
 use std::time::Instant;
 
+use crate::host::filesystem::{File, Limits, Namespace};
 use ansi_dispatch::ClaimToken;
-use ansi_filesystem::{File, Limits, Namespace};
 use tempfile::TempDir;
 
 use crate::host::ProjectRevision;

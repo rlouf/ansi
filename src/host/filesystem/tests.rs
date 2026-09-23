@@ -1,7 +1,7 @@
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 
-use ansi_filesystem::{Exchange, Limits, Namespace, Request, RequestId, Service};
+use super::{Exchange, Limits, Namespace, Request, RequestId, Service};
 
 #[derive(Default)]
 struct Backend {
