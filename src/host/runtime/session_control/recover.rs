@@ -299,8 +299,7 @@ pub(super) fn recover_session_cancellations(
             let turns = crate::host::Projection::new(dispatch).turns(&session)?;
             for turn in turns {
                 let request = dispatch.get_event(turn.event_id())?;
-                if request
-                    .is_none_or(|request| request.cursor.is_none_or(|cursor| cursor > cutoff))
+                if request.is_none_or(|request| request.cursor.is_none_or(|cursor| cursor > cutoff))
                 {
                     continue;
                 }

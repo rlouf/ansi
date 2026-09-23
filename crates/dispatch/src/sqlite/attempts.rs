@@ -11,12 +11,12 @@ use ansi_journal::Event;
 use rusqlite::{TransactionBehavior, params};
 
 pub(super) use self::events::attempt_payload;
+pub(super) use self::events::{
+    AttemptFailureFields, failed_attempt_event, failed_queue_disposition_event,
+};
 use self::events::{
     AttemptStartFields, claimed_queue_event, completed_attempt_event, completed_queue_event,
     completion_control_event, completion_controls, completion_result, started_attempt_event,
-};
-pub(super) use self::events::{
-    AttemptFailureFields, failed_attempt_event, failed_queue_disposition_event,
 };
 pub(super) use self::index::index_attempt;
 use self::load::load_running_attempt_for_claim;
