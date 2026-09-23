@@ -373,19 +373,27 @@ fn two_processes_refreshing_one_rotating_token_both_succeed() {
         secrets.push(worker.join().unwrap().expect("each process refreshes"));
     }
     secrets.sort();
-    assert_eq!(secrets, vec!["at-2", "at-3"]);
-    let record = store.read(&key, "a@example.test").unwrap().unwrap();
-    assert_eq!(
-        record.credentials["token_response"]["refresh_token"],
-        "rt-3"
-    );
+    // A process that reads the store after the other's refresh was saved
+    // hands out that fresh token; one that read the expired token first
+    // refreshes again under the lock with the rotated refresh token. Either
+    // way both succeed and rt-1 is never presented twice.
     let refreshes = requests
         .lock()
         .unwrap()
         .iter()
         .filter(|request| request.path == "/token")
         .count();
-    assert_eq!(refreshes, 2);
+    let (expected_secrets, newest_refresh_token) = match refreshes {
+        1 => (vec!["at-2", "at-2"], "rt-2"),
+        2 => (vec!["at-2", "at-3"], "rt-3"),
+        other => panic!("expected one or two refreshes, got {other}"),
+    };
+    assert_eq!(secrets, expected_secrets);
+    let record = store.read(&key, "a@example.test").unwrap().unwrap();
+    assert_eq!(
+        record.credentials["token_response"]["refresh_token"],
+        newest_refresh_token
+    );
 }
 
 #[test]

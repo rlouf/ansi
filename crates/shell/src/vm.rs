@@ -56,6 +56,19 @@ impl VmInputs {
         workspace: PathBuf,
         nine_p_socket: PathBuf,
     ) -> io::Result<Self> {
+        let agent_uid = AgentUid(nix::unistd::geteuid().as_raw());
+        Self::for_agent(image, executor, workspace, nine_p_socket, agent_uid)
+    }
+
+    /// Validates the inputs for a controller running as `agent_uid`, which
+    /// must not be root.
+    fn for_agent(
+        image: PathBuf,
+        executor: PathBuf,
+        workspace: PathBuf,
+        nine_p_socket: PathBuf,
+        agent_uid: AgentUid,
+    ) -> io::Result<Self> {
         let image = canonical_regular_file(&image, "VM image")?;
         if image.extension() != Some(OsStr::new("raw")) {
             return Err(io::Error::new(
@@ -75,7 +88,6 @@ impl VmInputs {
             ));
         }
         validate_device_path(&workspace)?;
-        let agent_uid = AgentUid(nix::unistd::geteuid().as_raw());
         if agent_uid == AgentUid(0) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
