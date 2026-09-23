@@ -693,7 +693,12 @@ impl ansi_agent::ModelGateway for RuntimeModelGateway {
                         return Err(ansi_agent::AgentError::model("the turn was cancelled"));
                     }
                     let ready = sink
-                        .session_control(serde_json::json!({"action": "_resume", "run": self.run}))
+                        .session_control(Value::Object(
+                            crate::host::SessionRequest::Resume {
+                                run: self.run.clone(),
+                            }
+                            .to_params(),
+                        ))
                         .map_err(|error| ansi_agent::AgentError::model(error.to_string()))?;
                     if ready == Value::Bool(true) {
                         break;

@@ -66,22 +66,32 @@ pub(super) fn active_tree_limits(
     Ok((root, limits))
 }
 
+/// Who is admitting a child: an agent through its executor lease, a session
+/// through its own namespace, or a person through a registered shell.
+pub(super) enum AdmissionOrigin<'a> {
+    Lease(&'a ExecutorLease),
+    Namespace,
+    Shell,
+}
+
 pub(super) fn admit_child(
     dispatch: &mut Dispatch,
     state: &ActorState,
-    params: &Map<String, Value>,
+    admission: &Admission,
+    origin: AdmissionOrigin<'_>,
     children: &[crate::host::runtime_services::Delegation],
 ) -> Result<Value, RuntimeError> {
     use crate::host::runtime_services::{Delegation, delegated_session_status};
     use ansi_dispatch::{RunId, SessionId, SessionMessageIdentities, SessionMessageRequest};
-    let parent = child_field(params, "parent")?;
-    let objective = child_field(params, "objective")?;
-    let key = child_field(params, "key")?;
-    // A request from the session's own namespace, written to /agents/new, is
-    // the session acting for itself; the socket never accepts that origin.
-    let from_namespace = params.get("origin").and_then(Value::as_str) == Some("namespace");
+    let parent = required(Some(&admission.parent), "parent")?;
+    let objective = admission.objective.as_str();
+    let key = admission.key.as_str();
+    let lease = match origin {
+        AdmissionOrigin::Lease(lease) => Some(lease),
+        AdmissionOrigin::Namespace | AdmissionOrigin::Shell => None,
+    };
     let bindings = crate::host::Projection::new(dispatch).shell_bindings()?;
-    if !params.contains_key("lease") && !from_namespace && !bindings.contains_key(parent) {
+    if matches!(origin, AdmissionOrigin::Shell) && !bindings.contains_key(parent) {
         return Err(RuntimeError::new(
             "human delegation requires a registered parent shell binding",
         ));
@@ -114,8 +124,8 @@ pub(super) fn admit_child(
         dispatch,
         state,
         root,
-        child_field(params, "revision_id")?,
-        child_field(params, "agent")?,
+        required(Some(&admission.revision_id), "revision_id")?,
+        required(Some(&admission.agent), "agent")?,
     )?;
     let depth = parent_delegation.map_or(1, |child| child.depth + 1);
     if depth > limits.max_depth {
@@ -131,26 +141,26 @@ pub(super) fn admit_child(
             limits.max_outstanding
         )));
     }
-    let revision_id = child_field(params, "revision_id")?;
+    let revision_id = admission.revision_id.as_str();
     let revision = state
         .archive
         .load(revision_id)?
         .ok_or_else(|| RuntimeError::new("the requested project revision is not retained"))?;
-    let agent = child_field(params, "agent")?;
+    let agent = admission.agent.as_str();
     if revision.agent(agent).is_none() {
         return Err(RuntimeError::new(
             "the agent is absent from the selected revision",
         ));
     }
-    let cwd = Path::new(child_field(params, "cwd")?);
+    let cwd = admission
+        .cwd
+        .as_deref()
+        .filter(|cwd| !cwd.as_os_str().is_empty())
+        .ok_or_else(|| RuntimeError::new("job request requires cwd"))?;
     if !cwd.is_absolute() {
         return Err(RuntimeError::new("the invoking directory must be absolute"));
     }
-    let (parent_cursor, brief) = match params
-        .get("lease")
-        .and_then(Value::as_str)
-        .and_then(|token| state.executors.get(token))
-    {
+    let (parent_cursor, brief) = match lease {
         Some(lease) => (lease.parent_cursor, lease.brief.clone()),
         None => completed_parent_brief(dispatch, parent)?,
     };
@@ -206,11 +216,7 @@ pub(super) fn admit_child(
         key: key.to_owned(),
         parent_session: parent.to_owned(),
         root_session: root.to_owned(),
-        parent_run: params
-            .get("lease")
-            .and_then(Value::as_str)
-            .and_then(|token| state.executors.get(token))
-            .map(|lease| lease.run.clone()),
+        parent_run: lease.map(|lease| lease.run.clone()),
         parent_cursor,
         depth,
         limits,
@@ -218,16 +224,12 @@ pub(super) fn admit_child(
         revision_id: revision_id.to_owned(),
         agent: agent.to_owned(),
         workspace,
-        history_notice: params
-            .get("history_notice")
-            .and_then(Value::as_str)
-            .map(PathBuf::from)
+        history_notice: admission
+            .history_notice
+            .clone()
             .or_else(|| parent_delegation.and_then(|child| child.history_notice.clone()))
             .or(history_notices(dispatch, root)?.into_iter().next()),
-        strict_filter: params
-            .get("strict_filter")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        strict_filter: admission.strict_filter,
     };
     let invocation = InvocationContext::Delegated {
         cwd: child.workspace.cwd.clone(),
@@ -237,9 +239,10 @@ pub(super) fn admit_child(
         "parent": {"session": parent, "completed_cursor": parent_cursor, "brief": brief,
             "history_reference": format!("ansi sessions show {parent} --json"),
             "command_reference": format!("ansi history --session {parent} --json")},
-        "stdin": {"provenance": "explicit input; untrusted evidence", "text": params.get("stdin").cloned().unwrap_or(Value::Null)},
+        "stdin": {"provenance": "explicit input; untrusted evidence", "text": admission.stdin},
         "instruction": objective,
-    }).to_string();
+    })
+    .to_string();
     let context = serde_json::to_value(invocation)?;
     let request = SessionMessageRequest::new(
         message,

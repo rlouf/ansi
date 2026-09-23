@@ -4,17 +4,15 @@ use super::*;
 use crate::host::runtime_services::child_questions;
 
 pub(super) fn question_request(
-    action: SessionAction,
+    request: &SessionRequest,
     dispatch: &mut Dispatch,
     state: &mut ActorState,
-    params: &Map<String, Value>,
     lease: Option<&ExecutorLease>,
 ) -> Result<Value, RuntimeError> {
-    if action == SessionAction::Ask {
+    if let SessionRequest::Ask { text } = request {
         let lease = lease.ok_or_else(|| {
             RuntimeError::new("asking a question requires an active agent executor")
         })?;
-        let text = child_field(params, "text")?;
         if lease.strict_filter {
             append_child_fact(
                 dispatch,
@@ -61,20 +59,27 @@ pub(super) fn question_request(
         set_executor_waiting(dispatch, state, &lease.token, &id, true)?;
         return Ok(question);
     }
-    let session = match lease {
-        Some(lease) if action == SessionAction::QuestionShow => lease.session.as_str(),
-        Some(_) | None => child_field(params, "id")?,
+    let (session, requested) = match request {
+        SessionRequest::QuestionShow { id, question_id } => (
+            match lease {
+                Some(lease) => lease.session.as_str(),
+                None => required(id.as_deref(), "id")?,
+            },
+            question_id,
+        ),
+        SessionRequest::ClaimInput {
+            id, question_id, ..
+        }
+        | SessionRequest::Answer {
+            id, question_id, ..
+        } => (id.as_str(), question_id),
+        _other => return Err(RuntimeError::new("unknown question operation")),
     };
-    let requested = params.get("question_id").and_then(Value::as_str);
-    let view = question_view(dispatch, session, action, requested)?;
-    if action == SessionAction::Questions {
-        return Ok(view);
-    }
-    let mut question = view;
+    let mut question = question_view(dispatch, session, false, requested.as_deref())?;
     let id = question["question_id"]
         .as_str()
         .expect("questions carry identities");
-    if action == SessionAction::QuestionShow {
+    if let SessionRequest::QuestionShow { .. } = request {
         if !question["answer"].is_null()
             && let Some(lease) = lease
         {
@@ -83,18 +88,15 @@ pub(super) fn question_request(
         }
         return Ok(question);
     }
-    if action == SessionAction::ClaimInput {
-        let owner = child_field(params, "owner")?;
-        if question["owner"]["owner"] == owner {
+    if let SessionRequest::ClaimInput { owner, pid, .. } = request {
+        if question["owner"]["owner"] == owner.as_str() {
             return Ok(question);
         }
         if !question["answer"].is_null() || input_owner_alive(&question["owner"]) {
             return Err(RuntimeError::new("another live client owns this question"));
         }
-        let pid = params
-            .get("pid")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| RuntimeError::new("input ownership requires the client process"))?;
+        let pid =
+            pid.ok_or_else(|| RuntimeError::new("input ownership requires the client process"))?;
         let started = process_stamp(pid)
             .ok_or_else(|| RuntimeError::new("the input client is no longer alive"))?;
         let claim =
@@ -111,12 +113,11 @@ pub(super) fn question_request(
         question["owner"] = claim;
         return Ok(question);
     }
-    if action != SessionAction::Answer {
+    let SessionRequest::Answer { text, owner, .. } = request else {
         return Err(RuntimeError::new("unknown question operation"));
-    }
-    let text = params
-        .get("text")
-        .and_then(Value::as_str)
+    };
+    let text = text
+        .as_deref()
         .ok_or_else(|| RuntimeError::new("an answer requires text"))?;
     let actor = match lease {
         Some(lease) => {
@@ -140,13 +141,14 @@ pub(super) fn question_request(
         return Err(RuntimeError::new("the question already has an answer"));
     }
     if input_owner_alive(&question["owner"])
-        && params.get("owner") != question["owner"].get("owner")
+        && owner.as_deref() != question["owner"].get("owner").and_then(Value::as_str)
     {
         return Err(RuntimeError::new(
             "another live client owns this question; foreground that client first",
         ));
     }
-    let answer = serde_json::json!({"question_id": id, "text": text, "actor": actor, "owner": params.get("owner")});
+    let answer =
+        serde_json::json!({"question_id": id, "text": text, "actor": actor, "owner": owner});
     append_child_fact(
         dispatch,
         "answer",
@@ -158,16 +160,16 @@ pub(super) fn question_request(
     Ok(answer)
 }
 
-/// A session's questions, or the one question `requested` names, else the
-/// oldest still pending.
+/// A session's questions when `all`, or else the one question `requested`
+/// names, else the oldest still pending.
 pub(super) fn question_view(
     dispatch: &Dispatch,
     session: &str,
-    action: SessionAction,
+    all: bool,
     requested: Option<&str>,
 ) -> Result<Value, RuntimeError> {
     let questions = child_questions(dispatch, session)?;
-    if action == SessionAction::Questions {
+    if all {
         return Ok(serde_json::json!({"questions": questions}));
     }
     questions

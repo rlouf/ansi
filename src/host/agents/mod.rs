@@ -28,6 +28,7 @@ use super::Projection;
 use super::journal_read::SharedReaders;
 use super::runtime::{AgentProgress, RuntimeError};
 use super::runtime_services::{Delegation, delegations};
+use super::session_request::{Admission, SessionRequest};
 use session::Agent;
 
 /// What the growing files are served from: the runtime's transient
@@ -313,34 +314,35 @@ impl Control for New {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let mut params = Map::new();
-        params.insert("action".to_owned(), json!("admit"));
-        params.insert("key".to_owned(), json!(key));
-        params.insert("objective".to_owned(), json!(objective));
-        params.insert("parent".to_owned(), json!(self.0.session));
         // A child inherits the revision, agent, and working directory of
         // its parent's latest turn unless the record names them: a shell
         // session with no turn of its own names them from the CLI.
         let named = |field: &str| record.get(field).and_then(Value::as_str);
-        match (named("revision_id"), named("agent"), named("cwd")) {
+        let (revision_id, agent, cwd) = match (named("revision_id"), named("agent"), named("cwd")) {
             (Some(revision), Some(agent), Some(cwd)) => {
-                params.insert("revision_id".to_owned(), json!(revision));
-                params.insert("agent".to_owned(), json!(agent));
-                params.insert("cwd".to_owned(), json!(cwd));
+                (revision.to_owned(), agent.to_owned(), cwd.to_owned())
             }
-            _inherited => {
-                let (revision, agent, cwd) = self
-                    .0
-                    .read(|dispatch| parent_context(dispatch, &self.0.session))?;
-                params.insert("revision_id".to_owned(), json!(revision));
-                params.insert("agent".to_owned(), json!(agent));
-                params.insert("cwd".to_owned(), json!(cwd));
-            }
-        }
-        for field in ["stdin", "history_notice", "strict_filter", "lease"] {
-            if let Some(value) = record.get(field).filter(|value| !value.is_null()) {
-                params.insert(field.to_owned(), value.clone());
-            }
+            _inherited => self
+                .0
+                .read(|dispatch| parent_context(dispatch, &self.0.session))?,
+        };
+        let admission = SessionRequest::Admit(Admission {
+            parent: self.0.session.clone(),
+            objective: objective.to_owned(),
+            key,
+            revision_id,
+            agent,
+            cwd: Some(PathBuf::from(cwd)),
+            stdin: named("stdin").map(str::to_owned),
+            history_notice: named("history_notice").map(PathBuf::from),
+            strict_filter: record
+                .get("strict_filter")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        });
+        let mut params = admission.to_params();
+        if let Some(lease) = named("lease") {
+            params.insert("lease".to_owned(), json!(lease));
         }
         let admitted = self.0.act(params)?;
         let id = admitted
@@ -349,11 +351,13 @@ impl Control for New {
             .ok_or_else(|| io::Error::other("admission returned no session id"))?
             .to_owned();
         if let Some(name) = &name {
-            let mut naming = Map::new();
-            naming.insert("action".to_owned(), json!("name"));
-            naming.insert("id".to_owned(), json!(id));
-            naming.insert("name".to_owned(), json!(name));
-            self.0.act(naming)?;
+            self.0.act(
+                SessionRequest::Name {
+                    id: id.clone(),
+                    name: Some(name.clone()),
+                }
+                .to_params(),
+            )?;
         }
         Ok(format!("/agents/{}\n", name.unwrap_or(id)).into_bytes())
     }

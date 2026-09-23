@@ -36,6 +36,7 @@ pub mod server;
 pub mod services;
 mod session_facts;
 pub mod session_index;
+pub mod session_request;
 mod shell_backend;
 mod skills;
 mod subagents;
@@ -71,6 +72,7 @@ pub use session_facts::{
     shell_command_event, validate_session_name,
 };
 pub use session_index::{Selection, SessionIndexEntry, select_session, session_index};
+pub use session_request::{SessionEnvelope, SessionRequest};
 pub use shell_backend::configure_shell_controller;
 pub use skills::instructions_with_skills;
 

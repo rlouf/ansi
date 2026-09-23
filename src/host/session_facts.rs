@@ -21,7 +21,7 @@ use crate::transcript::SessionError;
 static SESSION_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps executable history separate from proposals and unavailable outcomes.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ShellCommandRecord {
     /// Orders the latest retained state for incremental history import.
     #[serde(default)]

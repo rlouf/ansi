@@ -1,14 +1,15 @@
 //! Handles child lifecycle operations within the runtime actor.
 
 use super::{
-    ActorState, BTreeMap, BTreeSet, Deserialize, Dispatch, DraftEvent, Event, EventFilter,
-    ExecutorLease, ExecutorView, InvocationContext, Map, Path, PathBuf, QueueItemId, QueueLane,
-    RuntimeError, Uuid, Value, current_time_ms, executor_views, format_timestamp, next_event_id,
+    ActorState, BTreeMap, BTreeSet, Dispatch, DraftEvent, Event, EventFilter, ExecutorLease,
+    ExecutorView, InvocationContext, Map, Path, PathBuf, QueueItemId, QueueLane, RuntimeError,
+    Uuid, Value, current_time_ms, executor_views, format_timestamp, next_event_id,
     runtime_identity, terminate_shell_session,
 };
 
 #[cfg(test)]
 use super::{Arc, CancellationToken};
+use crate::host::session_request::{Admission, Message, SessionEnvelope, SessionRequest};
 
 mod executors;
 #[cfg(test)]
@@ -30,64 +31,48 @@ mod facts;
 use facts::*;
 pub(super) use results::{append_child_fact, record_child_results};
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum SessionAction {
-    HistoryNotice,
-    Ask,
-    Questions,
-    QuestionShow,
-    ClaimInput,
+/// Which lookup a selector takes: an answer may name a session that only
+/// has questions, and a cancel may name any session by its name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lookup {
     Answer,
-    ExecutionRequests,
-    ExecutionAccepted,
-    ExecutionStarted,
-    ExecutionResult,
-    ExecutionCancel,
-    #[serde(rename = "_executor_close")]
-    ExecutorClose,
-    #[serde(rename = "_executor_started")]
-    ExecutorStarted,
-    #[serde(rename = "_source_done")]
-    SourceDone,
-    #[serde(rename = "_resume")]
-    Resume,
-    WaitOn,
-    WaitOff,
-    Admit,
     Cancel,
-    List,
-    Show,
-    Send,
-    Name,
-    Fork,
-    Bind,
-    Command,
+    Other,
 }
 
-impl SessionAction {
-    fn parse(params: &Map<String, Value>) -> Result<Self, RuntimeError> {
-        let action = child_field(params, "action")?;
-        serde_json::from_value(Value::String(action.to_owned()))
-            .map_err(|_error| RuntimeError::new("unknown job action"))
-    }
+/// A parent starts or stops waiting on child `id`; the reply says whether it
+/// is waiting and whether its run is ready to go on.
+fn wait_on_child(
+    dispatch: &mut Dispatch,
+    state: &mut ActorState,
+    lease: Option<ExecutorLease>,
+    id: &str,
+    waiting: bool,
+) -> Result<Value, RuntimeError> {
+    let lease = lease.ok_or_else(|| RuntimeError::new("an executor lease is required"))?;
+    let waiting = set_executor_waiting(dispatch, state, &lease.token, id, waiting)?;
+    let ready = waiting
+        || !lease
+            .source_active
+            .load(std::sync::atomic::Ordering::SeqCst)
+        || resume_child_run(dispatch, state, &lease.run)?;
+    Ok(serde_json::json!({"waiting": waiting, "ready": ready}))
 }
 
-fn child_field<'a>(params: &'a Map<String, Value>, name: &str) -> Result<&'a str, RuntimeError> {
-    params
-        .get(name)
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
+/// A field the request carries only in some cases, which this case needs.
+fn required<'a>(value: Option<&'a str>, name: &str) -> Result<&'a str, RuntimeError> {
+    value
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| RuntimeError::new(format!("job request requires {name}")))
 }
 
 fn resolve_session_id(
     dispatch: &Dispatch,
     children: &[crate::host::runtime_services::Delegation],
-    action: SessionAction,
+    lookup: Lookup,
     selector: &str,
 ) -> Result<String, RuntimeError> {
-    if action == SessionAction::Answer
+    if lookup == Lookup::Answer
         && !crate::host::runtime_services::child_questions(dispatch, selector)?.is_empty()
     {
         return Ok(selector.to_owned());
@@ -102,7 +87,7 @@ fn resolve_session_id(
         }
     }
     let mut names = BTreeMap::new();
-    if action == SessionAction::Cancel {
+    if lookup == Lookup::Cancel {
         let projection = crate::host::Projection::new(dispatch);
         names = projection.session_names()?;
         for id in projection.first_turns()?.keys() {
@@ -123,15 +108,12 @@ fn resolve_session_id(
     }
 }
 
-/// Whether a request only reads: listing or showing sessions, listing a
-/// session's questions, or showing a question without a lease that would
-/// make the show a wait-releasing write.
+/// Whether a request only reads, so the reader pool may answer it: see
+/// [`SessionRequest::is_read`]. A request that does not parse is not a read,
+/// and the actor refuses it.
 pub(super) fn is_read_action(params: &Map<String, Value>) -> bool {
-    match SessionAction::parse(params) {
-        Ok(SessionAction::List | SessionAction::Show | SessionAction::Questions) => true,
-        Ok(SessionAction::QuestionShow) => params.get("lease").is_none(),
-        Ok(_) | Err(_) => false,
-    }
+    SessionEnvelope::parse(params.clone())
+        .is_ok_and(|envelope| envelope.request.is_read(envelope.lease.as_deref()))
 }
 
 /// Answers a read-only request from the journal and the executor view.
@@ -142,21 +124,18 @@ pub(super) fn session_read(
     dispatch: &Dispatch,
     children: &[crate::host::runtime_services::Delegation],
     executors: &BTreeMap<String, ExecutorView>,
-    params: Map<String, Value>,
+    lease: Option<&str>,
+    request: &SessionRequest,
 ) -> Result<Value, RuntimeError> {
-    let action = SessionAction::parse(&params)?;
     // The selector is judged before the lease, as the actor judges it, so an
     // ambiguous or unknown id is what a caller with a stale lease hears.
-    let shown = match action {
-        SessionAction::Show => Some(resolve_session_id(
-            dispatch,
-            children,
-            action,
-            child_field(&params, "id")?,
-        )?),
+    let shown = match request {
+        SessionRequest::Show { id } => {
+            Some(resolve_session_id(dispatch, children, Lookup::Other, id)?)
+        }
         _other => None,
     };
-    if let Some(token) = params.get("lease").and_then(Value::as_str) {
+    if let Some(token) = lease {
         let lease = executors
             .get(token)
             .ok_or_else(|| RuntimeError::new("the executor lease is not active"))?;
@@ -164,8 +143,8 @@ pub(super) fn session_read(
             return Err(RuntimeError::new("the executor lease was cancelled"));
         }
     }
-    match action {
-        SessionAction::List => {
+    match request {
+        SessionRequest::List => {
             let mut result = Vec::new();
             for session in dispatch.list_sessions()? {
                 let id = session.session_id().as_str();
@@ -180,7 +159,7 @@ pub(super) fn session_read(
                 "setups": crate::host::runtime_services::incomplete_delegations(dispatch, children)?,
             }))
         }
-        SessionAction::Show => {
+        SessionRequest::Show { .. } => {
             let id = shown.expect("a show resolved its selector above");
             let delegation = children.iter().find(|child| child.session_id == id);
             if delegation.is_none() {
@@ -195,11 +174,12 @@ pub(super) fn session_read(
             crate::host::runtime_services::session_status(dispatch, &id, delegation)
                 .map_err(RuntimeError::from)
         }
-        SessionAction::Questions | SessionAction::QuestionShow => question_view(
+        SessionRequest::Questions { id } => question_view(dispatch, id, true, None),
+        SessionRequest::QuestionShow { id, question_id } => question_view(
             dispatch,
-            child_field(&params, "id")?,
-            action,
-            params.get("question_id").and_then(Value::as_str),
+            required(id.as_deref(), "id")?,
+            false,
+            question_id.as_deref(),
         ),
         _write => Err(RuntimeError::new("this session action changes state")),
     }
@@ -208,74 +188,80 @@ pub(super) fn session_read(
 pub(super) fn session_control(
     dispatch: &mut Dispatch,
     state: &mut ActorState,
-    mut params: Map<String, Value>,
+    params: Map<String, Value>,
 ) -> Result<Value, RuntimeError> {
-    let action = SessionAction::parse(&params)?;
+    let SessionEnvelope {
+        lease: token,
+        origin,
+        mut request,
+    } = SessionEnvelope::parse(params).map_err(RuntimeError::new)?;
     let children = state.children(dispatch)?;
-    if is_read_action(&params) {
-        return session_read(dispatch, &children, &executor_views(state), params);
+    if request.is_read(token.as_deref()) {
+        return session_read(
+            dispatch,
+            &children,
+            &executor_views(state),
+            token.as_deref(),
+            &request,
+        );
     }
-    if [
-        SessionAction::Show,
-        SessionAction::Send,
-        SessionAction::Cancel,
-        SessionAction::Answer,
-    ]
-    .contains(&action)
-    {
-        let selector = child_field(&params, "id")?;
+    match &mut request {
         // A first turn names a session that does not exist until it is
         // queued, so its id is taken as given, never as a prefix or a name.
-        let id = if action == SessionAction::Send && params.contains_key("agent") {
-            selector.parse::<ansi_dispatch::SessionId>()?;
-            selector.to_owned()
-        } else {
-            resolve_session_id(dispatch, &children, action, selector)?
-        };
-        params.insert("id".to_owned(), Value::String(id));
+        SessionRequest::Send(message) if message.agent.is_some() => {
+            message.id.parse::<ansi_dispatch::SessionId>()?;
+        }
+        SessionRequest::Send(Message { id, .. }) | SessionRequest::Show { id } => {
+            *id = resolve_session_id(dispatch, &children, Lookup::Other, id)?;
+        }
+        SessionRequest::Cancel { id, .. } => {
+            *id = resolve_session_id(dispatch, &children, Lookup::Cancel, id)?;
+        }
+        SessionRequest::Answer { id, .. } => {
+            *id = resolve_session_id(dispatch, &children, Lookup::Answer, id)?;
+        }
+        _unresolved => {}
     }
-    let lease = authorize_executor(dispatch, state, action, &mut params)?;
-    match action {
-        SessionAction::HistoryNotice => {
-            let session = child_field(&params, "id")?;
+    let lease = authorize_executor(dispatch, state, token.as_deref(), &mut request)?;
+    match request {
+        SessionRequest::HistoryNotice { id: session, path } => {
             if lease.is_some()
                 || !crate::host::Projection::new(dispatch)
                     .shell_bindings()?
-                    .contains_key(session)
+                    .contains_key(&session)
             {
                 return Err(RuntimeError::new(
                     "history notices belong to registered human shells",
                 ));
             }
-            let path = child_field(&params, "path")?;
-            if !Path::new(path).is_absolute() {
+            if !Path::new(&path).is_absolute() {
                 return Err(RuntimeError::new("a history notice path must be absolute"));
             }
             append_child_fact(
                 dispatch,
                 "history_notice",
-                session,
-                session,
+                &session,
+                &session,
                 serde_json::json!({"path": path}),
                 Some(format!("history-notice:{session}:{path}")),
             )?;
             Ok(serde_json::json!({"registered": true}))
         }
-        SessionAction::Ask
-        | SessionAction::QuestionShow
-        | SessionAction::ClaimInput
-        | SessionAction::Answer => {
-            question_request(action, dispatch, state, &params, lease.as_ref())
+        request @ (SessionRequest::Ask { .. }
+        | SessionRequest::QuestionShow { .. }
+        | SessionRequest::ClaimInput { .. }
+        | SessionRequest::Answer { .. }) => {
+            question_request(&request, dispatch, state, lease.as_ref())
         }
-        SessionAction::ExecutionRequests
-        | SessionAction::ExecutionAccepted
-        | SessionAction::ExecutionStarted
-        | SessionAction::ExecutionResult
-        | SessionAction::ExecutionCancel => Err(RuntimeError::new(
+        SessionRequest::ExecutionRequests
+        | SessionRequest::ExecutionAccepted
+        | SessionRequest::ExecutionStarted
+        | SessionRequest::ExecutionResult
+        | SessionRequest::ExecutionCancel => Err(RuntimeError::new(
             "host command staging has been removed; commands execute in the runtime",
         )),
-        SessionAction::ExecutorClose => {
-            let token = child_field(&params, "lease")?;
+        SessionRequest::ExecutorClose => {
+            let token = required(token.as_deref(), "lease")?;
             if let Some(lease) = state.executors.remove(token) {
                 append_child_fact(
                     dispatch,
@@ -305,12 +291,9 @@ pub(super) fn session_control(
             }
             Ok(Value::Null)
         }
-        SessionAction::ExecutorStarted => {
+        SessionRequest::ExecutorStarted { pid } => {
             let lease = lease.ok_or_else(|| RuntimeError::new("an executor lease is required"))?;
-            let pid = params
-                .get("pid")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| RuntimeError::new("the executor has no process"))?;
+            let pid = pid.ok_or_else(|| RuntimeError::new("the executor has no process"))?;
             let stamp = process_stamp(pid)
                 .ok_or_else(|| RuntimeError::new("the executor process exited before admission"))?;
             append_child_fact(
@@ -323,37 +306,37 @@ pub(super) fn session_control(
             )?;
             Ok(Value::Null)
         }
-        SessionAction::SourceDone => {
+        SessionRequest::SourceDone => {
             let lease = lease.ok_or_else(|| RuntimeError::new("an executor lease is required"))?;
             lease
                 .source_active
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             Ok(Value::Null)
         }
-        SessionAction::Resume => {
-            let run = child_field(&params, "run")?;
-            Ok(Value::Bool(resume_child_run(dispatch, state, run)?))
-        }
-        SessionAction::WaitOn | SessionAction::WaitOff => {
-            let lease = lease.ok_or_else(|| RuntimeError::new("an executor lease is required"))?;
-            let id = child_field(&params, "id")?;
-            let waiting = action == SessionAction::WaitOn;
-            let waiting = set_executor_waiting(dispatch, state, &lease.token, id, waiting)?;
-            let ready = waiting
-                || !lease
-                    .source_active
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                || resume_child_run(dispatch, state, &lease.run)?;
-            Ok(serde_json::json!({"waiting": waiting, "ready": ready}))
-        }
-        SessionAction::Admit => {
+        SessionRequest::Resume { run } => Ok(Value::Bool(resume_child_run(dispatch, state, &run)?)),
+        SessionRequest::WaitOn { id } => wait_on_child(dispatch, state, lease, &id, true),
+        SessionRequest::WaitOff { id } => wait_on_child(dispatch, state, lease, &id, false),
+        SessionRequest::Admit(admission) => {
             if state.stopping.is_some() {
                 return Err(RuntimeError::new("the runtime is stopping"));
             }
-            admit_child(dispatch, state, &params, &children)
+            // A request from the session's own namespace, written to
+            // /agents/new, is the session acting for itself; the socket
+            // never accepts that origin.
+            let origin = match (&lease, origin.as_deref()) {
+                (Some(lease), _origin) => AdmissionOrigin::Lease(lease),
+                (None, Some("namespace")) => AdmissionOrigin::Namespace,
+                (None, _other) => AdmissionOrigin::Shell,
+            };
+            admit_child(dispatch, state, &admission, origin, &children)
         }
-        SessionAction::Cancel => {
-            let id = child_field(&params, "id")?;
+        SessionRequest::Cancel {
+            id,
+            run,
+            reason,
+            cascade,
+        } => {
+            let id = id.as_str();
             if let Some(lease) = &lease
                 && id != lease.session
                 && !children
@@ -367,12 +350,9 @@ pub(super) fn session_control(
             // A cancel that names a run ends that run alone, as a frontend
             // cancels the turn it submitted; without one it ends the
             // session's active turns.
-            if let Some(run) = params.get("run").and_then(Value::as_str) {
+            if let Some(run) = run {
                 let run_id = run.parse::<ansi_dispatch::RunId>()?;
-                let reason = params
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("explicit run cancellation");
+                let reason = reason.as_deref().unwrap_or("explicit run cancellation");
                 let now = current_time_ms()?;
                 let outcome = dispatch.cancel_run(
                     &run_id,
@@ -393,10 +373,6 @@ pub(super) fn session_control(
                 )
                 .map_err(RuntimeError::from);
             }
-            let cascade = params
-                .get("cascade")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
             let sessions = BTreeSet::from([id.to_owned()]);
             let sessions = if cascade {
                 cancel_child_turns(
@@ -429,28 +405,39 @@ pub(super) fn session_control(
             )
             .map_err(RuntimeError::from)
         }
-        SessionAction::Show | SessionAction::List | SessionAction::Questions => {
-            session_read(dispatch, &children, &executor_views(state), params)
+        request @ (SessionRequest::Show { .. }
+        | SessionRequest::List
+        | SessionRequest::Questions { .. }) => session_read(
+            dispatch,
+            &children,
+            &executor_views(state),
+            token.as_deref(),
+            &request,
+        ),
+        SessionRequest::Name { .. }
+        | SessionRequest::Fork { .. }
+        | SessionRequest::Bind { .. }
+        | SessionRequest::Command { .. }
+            if lease.is_some() =>
+        {
+            Err(RuntimeError::new(
+                "a fact about a session is stated by its frontend, not by an agent",
+            ))
         }
-        SessionAction::Name
-        | SessionAction::Fork
-        | SessionAction::Bind
-        | SessionAction::Command => {
-            if lease.is_some() {
-                return Err(RuntimeError::new(
-                    "a fact about a session is stated by its frontend, not by an agent",
-                ));
-            }
-            let session = child_field(&params, "id")?;
-            match action {
-                SessionAction::Name => name_session(dispatch, session, &params),
-                SessionAction::Fork => fork_session(dispatch, session, &params),
-                SessionAction::Bind => bind_shell(dispatch, session, &params),
-                _command => record_shell_command(dispatch, session, &params),
-            }
-        }
-        SessionAction::Send => {
-            let id = child_field(&params, "id")?;
+        SessionRequest::Name { id, name } => name_session(dispatch, &id, name.as_deref()),
+        SessionRequest::Fork { id, turn } => fork_session(dispatch, &id, turn),
+        SessionRequest::Bind { id, workspace } => bind_shell(dispatch, &id, &workspace),
+        SessionRequest::Command { id, record } => record_shell_command(dispatch, &id, &record),
+        SessionRequest::Send(message) => {
+            let Message {
+                id,
+                text,
+                agent,
+                revision_id,
+                context,
+                key,
+            } = message;
+            let id = id.as_str();
             let delegation = children.iter().find(|child| child.session_id == id);
             {
                 if state.stopping.is_some() {
@@ -489,27 +476,31 @@ pub(super) fn session_control(
                     .transpose()?;
                 let agent_slug = match &latest {
                     Some((turn, _event)) => turn.target_agent().to_owned(),
-                    None => child_field(&params, "agent")
-                        .map_err(|_missing| RuntimeError::new("the session has no turns"))?
-                        .to_owned(),
+                    None => agent
+                        .filter(|agent| !agent.is_empty())
+                        .ok_or_else(|| RuntimeError::new("the session has no turns"))?,
                 };
-                let revision_id = match params.get("revision_id").and_then(Value::as_str) {
-                    Some(revision_id) if !revision_id.is_empty() => revision_id.to_owned(),
+                let revision_id = match revision_id {
+                    Some(revision_id) if !revision_id.is_empty() => revision_id,
                     _inherited => latest
                         .as_ref()
                         .and_then(|(turn, _event)| turn.project_revision())
                         .ok_or_else(|| RuntimeError::new("the session has no pinned revision"))?
                         .to_owned(),
                 };
-                let context = match params.get("context") {
+                let context = match context {
                     Some(context) => {
+                        let value = Value::Object(context);
                         if let Some(InvocationContext::Delegated { .. }) =
-                            InvocationContext::from_value(Some(context))
+                            InvocationContext::from_value(Some(&value))
                                 .map_err(RuntimeError::new)?
                         {
                             return Err(RuntimeError::new("children require validated admission"));
                         }
-                        context.as_object().cloned().unwrap_or_default()
+                        match value {
+                            Value::Object(context) => context,
+                            _scalar => unreachable!("the context was an object"),
+                        }
                     }
                     None => latest
                         .as_ref()
@@ -527,7 +518,7 @@ pub(super) fn session_control(
                     .ok_or_else(|| RuntimeError::new("the session's agent is missing"))?;
                 let run_id = format!("run-{}", Uuid::new_v4());
                 let request = ansi_dispatch::SessionMessageRequest::new(
-                    child_field(&params, "text")?,
+                    &text,
                     &agent_slug,
                     id.parse::<ansi_dispatch::SessionId>()?,
                     &revision_id,
@@ -537,11 +528,7 @@ pub(super) fn session_control(
                 .with_lock_keys(agent.locks.clone())
                 .with_idempotency_key(format!(
                     "job-send:{id}:{}",
-                    params
-                        .get("key")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| Uuid::new_v4().to_string())
+                    key.unwrap_or_else(|| Uuid::new_v4().to_string())
                 ));
                 let now = current_time_ms()?;
                 let submitted = dispatch.submit_session_message(

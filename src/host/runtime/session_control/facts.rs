@@ -17,15 +17,12 @@ use crate::host::timeline::FORK_EVENT;
 pub(super) fn name_session(
     dispatch: &mut Dispatch,
     session: &str,
-    params: &Map<String, Value>,
+    name: Option<&str>,
 ) -> Result<Value, RuntimeError> {
-    let name = match params.get("name") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(name)) => Some(
-            validate_session_name(name).map_err(|error| RuntimeError::new(error.to_string()))?,
-        ),
-        Some(_other) => return Err(RuntimeError::new("a session name is a string or null")),
-    };
+    let name = name
+        .map(validate_session_name)
+        .transpose()
+        .map_err(|error| RuntimeError::new(error.to_string()))?;
     if let Some(name) = &name {
         let taken = Projection::new(dispatch)
             .session_names()?
@@ -50,12 +47,8 @@ pub(super) fn name_session(
 pub(super) fn fork_session(
     dispatch: &mut Dispatch,
     session: &str,
-    params: &Map<String, Value>,
+    number: u64,
 ) -> Result<Value, RuntimeError> {
-    let number = params
-        .get("turn")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| RuntimeError::new("a fork names a turn number"))?;
     let (item, mut parent_cursor) = {
         let projection = Projection::new(dispatch);
         let item = projection
@@ -102,9 +95,8 @@ pub(super) fn fork_session(
 pub(super) fn bind_shell(
     dispatch: &mut Dispatch,
     session: &str,
-    params: &Map<String, Value>,
+    workspace: &str,
 ) -> Result<Value, RuntimeError> {
-    let workspace = child_field(params, "workspace")?;
     if !Path::new(workspace).is_absolute() {
         return Err(RuntimeError::new("a shell binds to an absolute workspace"));
     }
@@ -118,18 +110,12 @@ pub(super) fn bind_shell(
 pub(super) fn record_shell_command(
     dispatch: &mut Dispatch,
     session: &str,
-    params: &Map<String, Value>,
+    record: &ShellCommandRecord,
 ) -> Result<Value, RuntimeError> {
-    let record = params
-        .get("record")
-        .cloned()
-        .ok_or_else(|| RuntimeError::new("a command carries its record"))?;
-    let record: ShellCommandRecord = serde_json::from_value(record)
-        .map_err(|error| RuntimeError::new(format!("invalid command record: {error}")))?;
     if record.session != session {
         return Err(RuntimeError::new("the record names another session"));
     }
     let outcome =
-        crate::host::append_session_event(dispatch, shell_command_event(session, &record))?;
+        crate::host::append_session_event(dispatch, shell_command_event(session, record))?;
     Ok(serde_json::json!({"event_id": outcome.event.id, "inserted": outcome.inserted}))
 }
