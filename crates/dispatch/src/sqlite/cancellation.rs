@@ -450,7 +450,7 @@ pub(super) fn live_cancelled_events(
     terminal_attempt.insert("result".to_owned(), Value::Object(result.clone()));
     let attempt_event = Event {
         id: identities[0].id().to_owned(),
-        event_type: "runtime.attempt.cancelled".to_owned(),
+        event_type: crate::event_types::ATTEMPT_CANCELLED.to_owned(),
         source: "ansi".to_owned(),
         payload: terminal_attempt,
         idempotency_key: Some(crate::identity::attempt_idempotency_key(
@@ -512,7 +512,7 @@ fn recovered_attempt_cancelled_event(
     payload.insert("result".to_owned(), Value::Object(result));
     Event {
         id: identity.id().to_owned(),
-        event_type: "runtime.attempt.cancelled".to_owned(),
+        event_type: crate::event_types::ATTEMPT_CANCELLED.to_owned(),
         source: "ansi".to_owned(),
         payload,
         idempotency_key: Some(crate::identity::attempt_idempotency_key(

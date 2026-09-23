@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 
 use crate::host::RuntimeError;
 
-const USER_MESSAGE_EVENT: &str = "session.message.requested";
+const USER_MESSAGE_EVENT: &str = ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED;
 /// Marks the first event of a forked session; its payload names the parent.
 pub(crate) const FORK_EVENT: &str = "ansi.session.forked";
 /// The fact that names a session, or clears its name with a null payload.

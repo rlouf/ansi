@@ -147,7 +147,7 @@ impl Subscription {
             {
                 continue;
             }
-            if event.event_type == "session.message.requested" {
+            if event.event_type == ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED {
                 if event
                     .payload
                     .get("context")

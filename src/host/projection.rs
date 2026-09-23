@@ -261,7 +261,7 @@ impl<'a> Projection<'a> {
             let events = self.run_events(&run)?;
             let requested = self.dispatch.get_event(item.event_id())?;
             let context = InvocationContext::from_value(requested.as_ref().and_then(|event| {
-                if event.event_type == "session.message.requested" {
+                if event.event_type == ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED {
                     event.payload.get("context")
                 } else {
                     None
@@ -284,15 +284,17 @@ impl<'a> Projection<'a> {
                 output.extend(recorded_output(event));
                 if shell {
                     match event.event_type.as_str() {
-                        "runtime.attempt.failed" => output.push(RecordedOutput::Error(
-                            event
-                                .payload
-                                .get("error")
-                                .and_then(Value::as_str)
-                                .unwrap_or("The run failed.")
-                                .to_owned(),
-                        )),
-                        "runtime.attempt.cancelled" => {
+                        ansi_dispatch::event_types::ATTEMPT_FAILED => {
+                            output.push(RecordedOutput::Error(
+                                event
+                                    .payload
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("The run failed.")
+                                    .to_owned(),
+                            ))
+                        }
+                        ansi_dispatch::event_types::ATTEMPT_CANCELLED => {
                             output.push(RecordedOutput::Notice("The run was cancelled.".to_owned()))
                         }
                         _other => {}
@@ -521,16 +523,16 @@ pub(crate) fn completed_answer(events: &[Event]) -> Result<Option<&str>, &'stati
     let mut terminal = None;
     for event in events {
         match event.event_type.as_str() {
-            "runtime.attempt.completed"
-            | "runtime.attempt.failed"
-            | "runtime.attempt.cancelled" => terminal = Some(event),
+            ansi_dispatch::event_types::ATTEMPT_COMPLETED
+            | ansi_dispatch::event_types::ATTEMPT_FAILED
+            | ansi_dispatch::event_types::ATTEMPT_CANCELLED => terminal = Some(event),
             _other => {}
         }
     }
     let Some(terminal) = terminal else {
         return Ok(None);
     };
-    if terminal.event_type != "runtime.attempt.completed" {
+    if terminal.event_type != ansi_dispatch::event_types::ATTEMPT_COMPLETED {
         return Ok(None);
     }
     let result = terminal

@@ -604,7 +604,7 @@ fn started_attempt_event(
     }
     Event {
         id: identity.id().to_owned(),
-        event_type: "runtime.attempt.started".to_owned(),
+        event_type: crate::event_types::ATTEMPT_STARTED.to_owned(),
         source: "ansi".to_owned(),
         payload,
         idempotency_key: Some(format!(
@@ -873,7 +873,7 @@ fn completed_attempt_event(
     }
     Event {
         id: identity.id().to_owned(),
-        event_type: "runtime.attempt.completed".to_owned(),
+        event_type: crate::event_types::ATTEMPT_COMPLETED.to_owned(),
         source: "ansi".to_owned(),
         payload,
         idempotency_key: Some(crate::identity::attempt_idempotency_key(
@@ -1077,7 +1077,7 @@ pub(super) fn failed_attempt_event(
     );
     Event {
         id: identity.id().to_owned(),
-        event_type: "runtime.attempt.failed".to_owned(),
+        event_type: crate::event_types::ATTEMPT_FAILED.to_owned(),
         source: "ansi".to_owned(),
         payload,
         idempotency_key: Some(crate::identity::attempt_idempotency_key(

@@ -50,7 +50,7 @@ pub enum TurnProgress {
 }
 
 /// The runtime's attempt-started event, which names the queue item it serves.
-const ATTEMPT_STARTED_EVENT: &str = "runtime.attempt.started";
+const ATTEMPT_STARTED_EVENT: &str = ansi_dispatch::event_types::ATTEMPT_STARTED;
 
 /// Reads the progress a committed event carries for the turn with
 /// `queue_item_id`, in the same vocabulary the runner reports live.

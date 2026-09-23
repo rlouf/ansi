@@ -257,16 +257,17 @@ pub(in crate::host::runtime) fn build_agent_task(
         .to_owned();
     let retry_policy = retry_policy_for_agent(&agent.slug, &revision);
     let timeline = timeline::session_timeline(dispatch, &session_id, event.cursor)?;
-    let invocation =
-        InvocationContext::from_value(if event.event_type == "session.message.requested" {
+    let invocation = InvocationContext::from_value(
+        if event.event_type == ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED {
             event.payload.get("context")
         } else {
             None
-        })
-        .map_err(RuntimeError::new)?
-        .unwrap_or_else(|| InvocationContext::Standalone {
-            cwd: agent_base_directory(&agent, revision.project_root()),
-        });
+        },
+    )
+    .map_err(RuntimeError::new)?
+    .unwrap_or_else(|| InvocationContext::Standalone {
+        cwd: agent_base_directory(&agent, revision.project_root()),
+    });
     Ok(AgentTask {
         queue_item_id: claim.queue_item_id().as_str().to_owned(),
         project_root: revision.project_root().to_path_buf(),

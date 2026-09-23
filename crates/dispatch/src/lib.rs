@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod dispatch;
+pub mod event_types;
 mod identity;
 mod routing;
 mod sqlite;
