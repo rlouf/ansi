@@ -1,3 +1,8 @@
+//! Derives session read models and accepts a message into a session.
+//!
+//! Sessions have no table of their own: their status is assembled from queue
+//! items, attempts, and waits, so it cannot drift from those records.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use ansi_journal::Event;

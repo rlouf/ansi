@@ -1,3 +1,8 @@
+//! Claims queue items for workers and holds the locks those claims take.
+//!
+//! A claim and its locks are coordination state, not journal facts, so they
+//! expire, renew, and are discarded when projections are rebuilt.
+
 use std::collections::HashSet;
 use std::str::FromStr;
 

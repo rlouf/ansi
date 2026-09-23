@@ -1,3 +1,8 @@
+//! Appends events to the hash-chained journal and reads them back.
+//!
+//! Every write in the store goes through these appends, which keep each
+//! lifecycle event idempotent and indexed into projections in one transaction.
+
 use std::collections::HashSet;
 
 use ansi_journal::{

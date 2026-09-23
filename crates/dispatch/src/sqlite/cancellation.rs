@@ -1,3 +1,8 @@
+//! Requests and finalizes cancellation of a run or a queue item.
+//!
+//! Intent is journaled first and finalized later, so an item a live claim still
+//! holds is left to its worker instead of being cancelled underneath it.
+
 use std::str::FromStr;
 
 use ansi_journal::Event;

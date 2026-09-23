@@ -1,3 +1,8 @@
+//! Rebuilds the event-sourced projections by replaying the journal.
+//!
+//! Projections are derived state; replay is how a store with a stale or missing
+//! projection epoch recovers them without losing a journal fact.
+
 use ansi_journal::{Event, HeadExpectation, verify};
 use rusqlite::{Connection, TransactionBehavior, params};
 
