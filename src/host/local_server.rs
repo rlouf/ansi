@@ -7,9 +7,11 @@
 //! backend.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError};
+
 use std::thread::JoinHandle;
 use std::time::Duration;
+use tokio::sync::oneshot;
 
 use super::owned_runtime::{OwnedRuntime, OwnedRuntimeStart, OwnershipError};
 use super::runtime_services::RuntimePaths;
@@ -17,14 +19,16 @@ use super::{ProjectRevision, RuntimeError};
 
 /// How long the client waits for its own server to bind.
 const BIND_TIMEOUT: Duration = Duration::from_secs(10);
-/// How often the serving thread looks for a stop request.
-const STOP_POLL: Duration = Duration::from_millis(20);
+/// How often the serving thread checks whether the server ended on its own;
+/// a stop request and a host shutdown wake it at once.
+const FINISHED_POLL: Duration = Duration::from_millis(250);
 
 /// A server bound inside this process, stopped when the host shuts down.
 pub struct LocalServer {
     socket: PathBuf,
     instance_id: String,
-    stop: Option<Sender<()>>,
+    /// Dropping it asks the serving thread to stop.
+    stop: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<Result<(), String>>>,
 }
 
@@ -47,7 +51,7 @@ impl LocalServer {
         let socket = paths.socket().to_path_buf();
         let workspace = workspace.to_path_buf();
         let (ready, bound) = mpsc::channel::<Result<(), OwnershipError>>();
-        let (stop, stop_requested) = mpsc::channel::<()>();
+        let (stop, mut stop_requested) = oneshot::channel::<()>();
         let served_id = instance_id.clone();
         let thread = std::thread::Builder::new()
             .name("ansi-local-server".to_owned())
@@ -81,11 +85,8 @@ impl LocalServer {
                                     break;
                                 }
                             }
-                            () = tokio::time::sleep(STOP_POLL) => {
-                                match stop_requested.try_recv() {
-                                    Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
-                                    Err(mpsc::TryRecvError::Empty) => {}
-                                }
+                            _stopped = &mut stop_requested => break,
+                            () = tokio::time::sleep(FINISHED_POLL) => {
                                 if owned.server().is_finished() {
                                     break;
                                 }
