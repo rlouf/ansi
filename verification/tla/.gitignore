@@ -1,4 +1,3 @@
-MC_TTrace_*
-states/
 .tools/
+states/
 *.out
