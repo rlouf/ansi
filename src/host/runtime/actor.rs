@@ -405,11 +405,13 @@ pub(super) fn run_actor(
         if refreshed == Ok(true) {
             batch.wake = true;
         }
-        for deferred in batch.deferred {
-            deferred(&refreshed);
-        }
+        // Wake before replying, so a caller that has its reply already sees
+        // the change it caused.
         if batch.wake {
             wake.signal();
+        }
+        for deferred in batch.deferred {
+            deferred(&refreshed);
         }
         publish_executor_views(&state, &views);
         if state.stopping.is_some()
