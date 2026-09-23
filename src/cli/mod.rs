@@ -9,6 +9,7 @@ mod entry;
 mod inspect;
 mod observer;
 mod output;
+mod paths;
 mod plugins;
 mod repl;
 mod serve;

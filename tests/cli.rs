@@ -560,12 +560,49 @@ fn near_miss_commands_require_the_literal_prompt_escape() {
 
 #[test]
 fn administrative_commands_reject_session_options() {
+    for options in [&["--max-steps", "3"][..], &["--name", "reviewer"]] {
+        let output = command()
+            .args(options)
+            .args(["completions", "bash"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{options:?}");
+        assert!(
+            stderr_of(&output).contains("session options"),
+            "{options:?}"
+        );
+    }
+    let store = TempDir::new().unwrap();
     let output = command()
-        .args(["--max-steps", "3", "completions", "bash"])
+        .arg("--session-store")
+        .arg(store.path().join("ansi.sqlite"))
+        .arg("status")
+        .output()
+        .unwrap();
+    assert_ne!(output.status.code(), Some(2), "{}", stderr_of(&output));
+    assert!(stdout_of(&output).contains("Runtime: stopped"));
+}
+
+#[test]
+fn a_renamed_binary_is_told_to_take_the_ansi_prefix() {
+    let directory = TempDir::new().unwrap();
+    let renamed = directory.path().join("ai");
+    fs::copy(env!("CARGO_BIN_EXE_ansi"), &renamed).unwrap();
+    let output = Command::new(&renamed)
+        .arg("hello")
+        .env_remove("ANSI_PLUGIN_TOKEN")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
-    assert!(stderr_of(&output).contains("session options"));
+    assert!(
+        stderr_of(&output).contains("name it ansi-ai"),
+        "{}",
+        stderr_of(&output)
+    );
+    let prefixed = directory.path().join("ansi-ai");
+    fs::rename(&renamed, &prefixed).unwrap();
+    let output = Command::new(&prefixed).arg("--version").output().unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
 }
 
 #[test]

@@ -110,27 +110,16 @@ impl InteractiveHost {
             return Err(SessionError::invalid("session id cannot be empty").into());
         }
         let sessions = self.sessions()?;
-        let mut named = Vec::new();
-        let mut prefixed = Vec::new();
-        for summary in sessions {
-            if summary.id == selector {
-                return Ok(summary.id);
-            }
-            if summary.name.as_deref() == Some(selector) {
-                named.push(summary.id.clone());
-            }
-            if summary.id.starts_with(selector) {
-                prefixed.push(summary.id);
-            }
-        }
-        let matches = if named.is_empty() { prefixed } else { named };
-        match matches.as_slice() {
-            [session] => Ok(session.clone()),
-            [] => Err(SessionError::not_found(format!(
+        let candidates = sessions
+            .iter()
+            .map(|summary| (summary.id.as_str(), summary.name.as_deref()));
+        match crate::host::select_session(candidates, selector) {
+            crate::host::Selection::Unique(id) => Ok(id),
+            crate::host::Selection::None => Err(SessionError::not_found(format!(
                 "session {selector} does not exist in this workspace"
             ))
             .into()),
-            _several => {
+            crate::host::Selection::Ambiguous => {
                 Err(SessionError::invalid(format!("session {selector} is ambiguous")).into())
             }
         }

@@ -55,7 +55,10 @@ pub fn run_shell_helper(program: &str, argv: Vec<String>) -> ExitCode {
             };
         }
     } else {
-        eprintln!("{program}: plugin commands were replaced by call /tools/{program}/TOOL JSON");
+        eprintln!(
+            "{program}: plugin commands were replaced by call /tools/{program}/TOOL JSON; \
+             to run ansi under another name, name it ansi-{program}"
+        );
         return ExitCode::from(2);
     }
 

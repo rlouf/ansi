@@ -52,12 +52,12 @@ pub(super) struct SharedArgs {
 impl SharedArgs {
     /// The runtime database this invocation reads and writes.
     pub(super) fn database(&self) -> Result<PathBuf, CliError> {
-        super::inspect::database_path(self.session_store.clone())
+        super::paths::database_path(self.session_store.clone())
     }
 
     /// The selected workspace, canonicalized.
     pub(super) fn workspace(&self) -> Result<PathBuf, CliError> {
-        super::inspect::canonical_workspace(self.workspace.as_deref())
+        super::paths::canonical_workspace(self.workspace.as_deref())
     }
 }
 

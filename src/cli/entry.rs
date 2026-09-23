@@ -4,7 +4,8 @@ use std::env;
 use std::io::{self, Write as _};
 use std::process::ExitCode;
 
-use clap::{CommandFactory, FromArgMatches};
+use clap::parser::ValueSource;
+use clap::{ArgMatches, Args as _, CommandFactory, FromArgMatches};
 use clap_complete::Shell;
 
 use super::args::{Cli, CliSessionArgs, Command, SharedArgs};
@@ -90,7 +91,7 @@ pub fn run_coding_cli() -> ExitCode {
             return report_result(Err(error));
         }
     }
-    let result = execute(cli);
+    let result = execute(cli, &matches);
     report_result(result)
 }
 
@@ -105,7 +106,10 @@ fn report_result(result: Result<u8, CliError>) -> ExitCode {
     ExitCode::from(exit_code)
 }
 
-/// Recognizes shell helper aliases; retired plugin aliases report migration guidance.
+/// Recognizes the shell helpers by the name the binary was run as. Only
+/// `ansi` and `ansi-*` run the command line: any other name is taken as a
+/// helper, so a plugin alias left on a PATH is refused with guidance and
+/// never read as a prompt.
 fn helper_program(arguments: &[std::ffi::OsString]) -> Option<String> {
     let program = arguments.first()?;
     let program = std::path::Path::new(program).file_name()?.to_str()?;
@@ -177,7 +181,7 @@ fn edit_distance(left: &str, right: &str) -> usize {
     previous[right.len()]
 }
 
-fn execute(cli: Cli) -> Result<u8, CliError> {
+fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
     let Cli {
         shared,
         command,
@@ -186,7 +190,7 @@ fn execute(cli: Cli) -> Result<u8, CliError> {
     let Some(command) = command else {
         return run_root(session, shared);
     };
-    reject_run_options(&session)?;
+    reject_run_options(matches)?;
     match command {
         Command::History(args) => run_history(args, shared),
         Command::Cancel(args) => run_cancel(
@@ -254,19 +258,27 @@ fn reject_shared_options(shared: &SharedArgs, command: &str) -> Result<(), CliEr
     Ok(())
 }
 
-pub(super) fn reject_run_options(args: &CliSessionArgs) -> Result<(), CliError> {
-    let persistence = &args.persistence;
-    if args.prompt.is_some()
-        || persistence.new_session
-        || persistence.resume.is_some()
-        || persistence.continue_session
-        || persistence.ephemeral
-        || args.max_steps.is_some()
-        || args.jsonl
-        || args.agent.is_some()
-        || args.model.is_some()
-        || args.instructions.is_some()
-    {
+/// Refuses a run option beside a subcommand. Every visible root argument
+/// but the shared ones is a run option, and clap records which ones the
+/// command line set, so an option added to [`CliSessionArgs`] is refused
+/// without being listed here. The hidden `--shell-*` arguments are the
+/// integrated shell's plumbing and ride along with any command.
+pub(super) fn reject_run_options(matches: &ArgMatches) -> Result<(), CliError> {
+    let command = Cli::command();
+    let shared = SharedArgs::group_id();
+    let shared: Vec<&str> = command
+        .get_groups()
+        .filter(|group| Some(group.get_id()) == shared.as_ref())
+        .flat_map(|group| group.get_args())
+        .map(clap::Id::as_str)
+        .collect();
+    let given = command
+        .get_arguments()
+        .filter(|argument| !argument.is_hide_set())
+        .map(|argument| argument.get_id().as_str())
+        .filter(|id| !shared.contains(id))
+        .any(|id| matches.value_source(id) == Some(ValueSource::CommandLine));
+    if given {
         return Err(usage_error(
             "session options cannot be used with an administrative command",
         ));
