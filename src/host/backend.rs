@@ -27,8 +27,9 @@ use crate::interpreter::SkillSummary;
 use ansi_agent::{CapabilityId, Observation};
 use ansi_dispatch::{DispatchError, QueueItemId};
 use ansi_journal::Event;
-use serde_json::{Value, json};
+use serde_json::Value;
 
+use crate::host::session_request::{Message, SessionRequest};
 use crate::host::{AgentProgress, RuntimeError};
 use ansi_ninep::{Client, Interrupter};
 
@@ -349,7 +350,8 @@ impl Backend {
     }
 
     /// One line to the session's `ctl`, answered with the session's status.
-    fn control(&self, session: &str, record: Value) -> Result<Value, BackendError> {
+    fn control(&self, session: &str, request: &SessionRequest) -> Result<Value, BackendError> {
+        let record = Value::Object(request.to_ctl_line());
         let mut held = self.control.borrow_mut();
         if held
             .as_ref()
@@ -484,12 +486,13 @@ impl Backend {
         // runs as; the runtime inherits them for every later one.
         let status = self.control(
             session,
-            json!({
-                "op": "send",
-                "text": message,
-                "agent": agent.slug,
-                "revision_id": revision_id,
-                "context": Value::Object(context),
+            &SessionRequest::Send(Message {
+                id: session.to_owned(),
+                text: message.to_owned(),
+                agent: Some(agent.slug.clone()),
+                revision_id: Some(revision_id.to_owned()),
+                context: Some(context),
+                key: None,
             }),
         )?;
         let queued = &status["queued"];
@@ -515,7 +518,12 @@ impl Backend {
     pub fn cancel_turn(&self, turn: &SubmittedTurn, session: &str) -> Result<(), BackendError> {
         self.control(
             session,
-            json!({"op": "cancel", "run": turn.run_id, "reason": "cancelled by the user"}),
+            &SessionRequest::Cancel {
+                id: session.to_owned(),
+                run: Some(turn.run_id.clone()),
+                reason: Some("cancelled by the user".to_owned()),
+                cascade: false,
+            },
         )?;
         Ok(())
     }
@@ -527,7 +535,13 @@ impl Backend {
     ///
     /// Returns [`BackendError`] when the name is invalid or taken.
     pub fn rename(&self, session: &str, name: Option<&str>) -> Result<(), BackendError> {
-        self.control(session, json!({"op": "name", "name": name}))?;
+        self.control(
+            session,
+            &SessionRequest::Name {
+                id: session.to_owned(),
+                name: name.map(str::to_owned),
+            },
+        )?;
         Ok(())
     }
 
@@ -537,7 +551,13 @@ impl Backend {
     ///
     /// Returns [`BackendError`] when the turn does not exist.
     pub fn fork(&self, session: &str, number: u64) -> Result<String, BackendError> {
-        let reply = self.control(session, json!({"op": "fork", "turn": number}))?;
+        let reply = self.control(
+            session,
+            &SessionRequest::Fork {
+                id: session.to_owned(),
+                turn: number,
+            },
+        )?;
         reply
             .get("session")
             .and_then(Value::as_str)
@@ -551,7 +571,13 @@ impl Backend {
     ///
     /// Returns [`BackendError`] when the runtime refuses the binding.
     pub fn bind_shell(&self, session: &str, workspace: &Path) -> Result<(), BackendError> {
-        self.control(session, json!({"op": "bind", "workspace": workspace}))?;
+        self.control(
+            session,
+            &SessionRequest::Bind {
+                id: session.to_owned(),
+                workspace: workspace.to_string_lossy().into_owned(),
+            },
+        )?;
         Ok(())
     }
 
@@ -565,7 +591,13 @@ impl Backend {
         session: &str,
         record: &super::ShellCommandRecord,
     ) -> Result<(), BackendError> {
-        self.control(session, json!({"op": "command", "record": record}))?;
+        self.control(
+            session,
+            &SessionRequest::Command {
+                id: session.to_owned(),
+                record: record.clone(),
+            },
+        )?;
         Ok(())
     }
 

@@ -1,9 +1,9 @@
 //! A typed client for the runtime's sessions, the `sessions/` directory at
 //! the root of its namespace.
 //!
-//! Every request the CLI sends is a [`SessionAction`], so what is written
-//! or read is spelled out once, in [`SessionAction::params`] and
-//! [`SessionControlClient::call`]: a child is admitted by a line to its
+//! Every request the CLI sends is a [`SessionRequest`], the runtime's own
+//! vocabulary, and [`SessionControlClient::call`] says where it goes: a
+//! child is admitted by a line to its
 //! parent's `agents/new`, a session shown by reading its `status`, its
 //! questions by reading `questions`, and everything else is a line to its
 //! `ctl`. Replies stay JSON values because the runtime owns their shape;
@@ -16,137 +16,13 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 use super::{CliError, session_backend_error};
-use crate::host::{FollowedTurn, RootClient};
+use crate::host::{FollowedTurn, RootClient, SessionRequest};
 
 /// The variable that carries an executor lease token into a child process.
 pub(super) const LEASE_VARIABLE: &str = "ANSI_EXECUTOR_LEASE";
 
 /// How often a parent retries releasing its wait until the child is ready.
 const WAIT_RETRY_INTERVAL: Duration = Duration::from_millis(25);
-
-/// One request to the runtime's child service.
-pub(super) enum SessionAction<'a> {
-    /// Queues a new child.
-    Admit(Admission<'a>),
-    /// Lists every child and every failed setup.
-    /// Shows one child by id or unique prefix.
-    Show { id: &'a str },
-    /// Cancels a child and its descendants.
-    Cancel { id: &'a str, cascade: bool },
-    /// Queues a follow-up in a child's worktree.
-    Send { id: &'a str, text: &'a str },
-    /// Answers a child's pending question; a terminal answer names the claim
-    /// it fulfils, an administrative one does not.
-    Answer {
-        id: &'a str,
-        text: &'a str,
-        claim: Option<QuestionClaim<'a>>,
-    },
-    /// Lists a child's questions.
-    Questions { id: &'a str },
-    /// Claims a question for this process's terminal.
-    ClaimInput {
-        id: &'a str,
-        claim: QuestionClaim<'a>,
-        pid: u32,
-    },
-    /// Marks the parent as waiting on a child child.
-    WaitOn { id: &'a str },
-    /// Releases the parent's wait on a child child.
-    WaitOff { id: &'a str },
-    /// Registers where a shell wants its history import notice written.
-    HistoryNotice { id: &'a str, path: &'a Path },
-}
-
-/// What a new child needs to start.
-pub(super) struct Admission<'a> {
-    pub(super) parent: &'a str,
-    pub(super) objective: &'a str,
-    pub(super) stdin: Option<&'a str>,
-    pub(super) cwd: PathBuf,
-    pub(super) revision_id: &'a str,
-    pub(super) agent: &'a str,
-    pub(super) history_notice: Option<&'a Path>,
-    pub(super) strict_filter: bool,
-}
-
-/// Which question a terminal is answering, and who claimed it.
-pub(super) struct QuestionClaim<'a> {
-    pub(super) question_id: &'a str,
-    pub(super) owner: &'a str,
-}
-
-impl SessionAction<'_> {
-    fn params(&self) -> Map<String, Value> {
-        let value = match self {
-            Self::Admit(admission) => json!({
-                "action": "admit",
-                "key": uuid::Uuid::new_v4().to_string(),
-                "parent": admission.parent,
-                "objective": admission.objective,
-                "stdin": admission.stdin,
-                "cwd": admission.cwd,
-                "revision_id": admission.revision_id,
-                "agent": admission.agent,
-                "history_notice": admission.history_notice,
-                "strict_filter": admission.strict_filter,
-            }),
-            Self::Show { id } => json!({"action": "show", "id": id}),
-            Self::Cancel { id, cascade } => {
-                json!({"action": "cancel", "id": id, "cascade": cascade})
-            }
-            Self::Send { id, text } => json!({"action": "send", "id": id, "text": text}),
-            Self::Answer { id, text, claim } => match claim {
-                Some(claim) => json!({
-                    "action": "answer",
-                    "id": id,
-                    "text": text,
-                    "question_id": claim.question_id,
-                    "owner": claim.owner,
-                }),
-                None => json!({"action": "answer", "id": id, "text": text}),
-            },
-            Self::Questions { id } => json!({"action": "questions", "id": id}),
-            Self::ClaimInput { id, claim, pid } => json!({
-                "action": "claim_input",
-                "id": id,
-                "question_id": claim.question_id,
-                "owner": claim.owner,
-                "pid": pid,
-            }),
-            Self::WaitOn { id } => json!({"action": "wait_on", "id": id}),
-            Self::WaitOff { id } => json!({"action": "wait_off", "id": id}),
-            Self::HistoryNotice { id, path } => {
-                json!({"action": "history_notice", "id": id, "path": path})
-            }
-        };
-        match value {
-            Value::Object(map) => map,
-            Value::Null
-            | Value::Bool(_)
-            | Value::Number(_)
-            | Value::String(_)
-            | Value::Array(_) => Map::new(),
-        }
-    }
-
-    /// A parent's release of its wait is retried until the runtime confirms
-    /// the child is ready to be left alone.
-    const fn retries_until_ready(&self) -> bool {
-        match self {
-            Self::WaitOff { id: _id } => true,
-            Self::Admit(_)
-            | Self::Show { .. }
-            | Self::Send { .. }
-            | Self::Cancel { .. }
-            | Self::Answer { .. }
-            | Self::Questions { .. }
-            | Self::ClaimInput { .. }
-            | Self::WaitOn { .. }
-            | Self::HistoryNotice { .. } => false,
-        }
-    }
-}
 
 /// A connection to the session control of the runtime serving one database.
 pub(super) struct SessionControlClient {
@@ -198,30 +74,23 @@ impl SessionControlClient {
     ///
     /// Returns [`CliError`] when the runtime rejects the request or the
     /// connection fails.
-    pub(super) fn call(&self, action: SessionAction<'_>) -> Result<Value, CliError> {
-        let mut params = action.params();
-        if let Some(lease) = &self.lease {
-            params.insert("lease".to_owned(), Value::String(lease.clone()));
-        }
-        let op = params
-            .remove("action")
-            .and_then(|action| action.as_str().map(str::to_owned))
-            .unwrap_or_default();
-        let id = params
-            .remove("id")
-            .and_then(|id| id.as_str().map(str::to_owned))
-            .unwrap_or_default();
-        match op.as_str() {
-            "admit" => {
-                let parent = params
-                    .remove("parent")
-                    .and_then(|parent| parent.as_str().map(str::to_owned))
-                    .unwrap_or_default();
+    pub(super) fn call(&self, request: &SessionRequest) -> Result<Value, CliError> {
+        let lease = |mut params: Map<String, Value>| {
+            if let Some(lease) = &self.lease {
+                params.insert("lease".to_owned(), Value::String(lease.clone()));
+            }
+            Value::Object(params)
+        };
+        match request {
+            SessionRequest::Admit(admission) => {
+                let mut params = request.to_params();
+                params.remove("action");
+                params.remove("parent");
                 let receipt = self
                     .client
                     .call_raw(
-                        &format!("sessions/{parent}/agents/new"),
-                        &Value::Object(params),
+                        &format!("sessions/{}/agents/new", admission.parent),
+                        &lease(params),
                     )
                     .map_err(session_backend_error)?;
                 let child = String::from_utf8_lossy(&receipt)
@@ -230,24 +99,25 @@ impl SessionControlClient {
                     .to_owned();
                 self.status(&child)
             }
-            "show" => self.status(&id),
-            "questions" => Ok(json!({
+            SessionRequest::Show { id } => self.status(id),
+            SessionRequest::Questions { id } => Ok(json!({
                 "questions": self
                     .client
                     .read(&format!("sessions/{id}/questions"))
                     .map_err(session_backend_error)?
             })),
-            _op => {
-                params.insert("op".to_owned(), Value::String(op));
+            _ctl => {
+                let id = request.session_id().unwrap_or_default();
+                let line = lease(request.to_ctl_line());
+                // A parent's release of its wait is retried until the
+                // runtime confirms the child is ready to be left alone.
+                let retries = matches!(request, SessionRequest::WaitOff { .. });
                 loop {
                     let value = self
                         .client
-                        .call(
-                            &format!("sessions/{id}/ctl"),
-                            &Value::Object(params.clone()),
-                        )
+                        .call(&format!("sessions/{id}/ctl"), &line)
                         .map_err(session_backend_error)?;
-                    if !action.retries_until_ready() || value["ready"] != false {
+                    if !retries || value["ready"] != false {
                         return Ok(value);
                     }
                     std::thread::sleep(WAIT_RETRY_INTERVAL);
@@ -278,9 +148,9 @@ impl SessionControlClient {
         if !self.delegated() {
             return follow();
         }
-        self.call(SessionAction::WaitOn { id })?;
+        self.call(&SessionRequest::WaitOn { id: id.to_owned() })?;
         let result = follow();
-        let _released = self.call(SessionAction::WaitOff { id });
+        let _released = self.call(&SessionRequest::WaitOff { id: id.to_owned() });
         result
     }
 
@@ -288,7 +158,15 @@ impl SessionControlClient {
     pub(super) fn cancel_run(&self, session: &str, run: &str, reason: &str) {
         let _cancelled = self.client.call(
             &format!("sessions/{session}/ctl"),
-            &json!({"op": "cancel", "run": run, "reason": reason}),
+            &Value::Object(
+                SessionRequest::Cancel {
+                    id: session.to_owned(),
+                    run: Some(run.to_owned()),
+                    reason: Some(reason.to_owned()),
+                    cascade: false,
+                }
+                .to_ctl_line(),
+            ),
         );
     }
 }

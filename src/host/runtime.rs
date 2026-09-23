@@ -83,8 +83,15 @@ pub fn answer_session_read(
     executors: &ExecutorViews,
     params: Map<String, Value>,
 ) -> Result<Value, RuntimeError> {
+    let envelope = crate::host::SessionEnvelope::parse(params).map_err(RuntimeError::new)?;
     let children = crate::host::runtime_services::delegations(dispatch)?;
-    session_read(dispatch, &children, executors, params)
+    session_read(
+        dispatch,
+        &children,
+        executors,
+        envelope.lease.as_deref(),
+        &envelope.request,
+    )
 }
 
 /// Reports a native runtime failure.

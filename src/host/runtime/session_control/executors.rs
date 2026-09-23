@@ -103,31 +103,39 @@ pub(super) fn input_owner_alive(owner: &Value) -> bool {
         .is_some_and(|stamp| owner.get("started").and_then(Value::as_str) == Some(stamp.as_str()))
 }
 
+/// Resolves the executor lease a request carries. An agent acting through
+/// its shell admits children and sends follow-ups as its own session, at its
+/// own revision, as its own agent, so those fields come from the lease.
 pub(super) fn authorize_executor(
     dispatch: &Dispatch,
     state: &ActorState,
-    action: SessionAction,
-    params: &mut Map<String, Value>,
+    token: Option<&str>,
+    request: &mut SessionRequest,
 ) -> Result<Option<ExecutorLease>, RuntimeError> {
-    let lease = match params.get("lease").and_then(Value::as_str) {
-        Some(token) => {
-            let lease = state
-                .executors
-                .get(token)
-                .cloned()
-                .ok_or_else(|| RuntimeError::new("the executor lease is not active"))?;
-            if ansi_agent::AbortSignal::reason(&lease.cancellation).is_some()
-                && action != SessionAction::ExecutorClose
-                && action != SessionAction::SourceDone
-                && action != SessionAction::WaitOff
-            {
-                return Err(RuntimeError::new("the executor lease was cancelled"));
-            }
-            if action == SessionAction::Admit
-                && let Some(active) = state
-                    .active_agents
-                    .values()
-                    .find(|active| active.run == lease.run)
+    let Some(token) = token else {
+        return Ok(None);
+    };
+    let lease = state
+        .executors
+        .get(token)
+        .cloned()
+        .ok_or_else(|| RuntimeError::new("the executor lease is not active"))?;
+    if ansi_agent::AbortSignal::reason(&lease.cancellation).is_some()
+        && !matches!(
+            request,
+            SessionRequest::ExecutorClose
+                | SessionRequest::SourceDone
+                | SessionRequest::WaitOff { .. }
+        )
+    {
+        return Err(RuntimeError::new("the executor lease was cancelled"));
+    }
+    match request {
+        SessionRequest::Admit(admission) => {
+            if let Some(active) = state
+                .active_agents
+                .values()
+                .find(|active| active.run == lease.run)
                 && dispatch
                     .queue_item(active.claim.queue_item_id())?
                     .is_some_and(|item| item.cancellation_requested_event_id().is_some())
@@ -136,29 +144,17 @@ pub(super) fn authorize_executor(
                     "the parent turn has a durable cancellation request",
                 ));
             }
-            Some(lease)
+            admission.strict_filter |= lease.strict_filter;
+            admission.parent = lease.session.clone();
+            admission.revision_id = lease.revision.clone();
+            admission.agent = lease.agent.clone();
+            admission.cwd.get_or_insert_with(|| lease.cwd.clone());
         }
-        None => None,
-    };
-    if let Some(lease) = &lease {
-        if lease.strict_filter {
-            params.insert("strict_filter".to_owned(), Value::Bool(true));
+        SessionRequest::Send(message) => {
+            message.revision_id = Some(lease.revision.clone());
+            message.agent = Some(lease.agent.clone());
         }
-        params.insert("parent".to_owned(), Value::String(lease.session.clone()));
-        params.insert(
-            "revision_id".to_owned(),
-            Value::String(lease.revision.clone()),
-        );
-        params.insert("agent".to_owned(), Value::String(lease.agent.clone()));
-        let requested_cwd = params
-            .get("cwd")
-            .and_then(Value::as_str)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| lease.cwd.clone());
-        params.insert(
-            "cwd".to_owned(),
-            Value::String(requested_cwd.to_string_lossy().into_owned()),
-        );
+        _other => {}
     }
-    Ok(lease)
+    Ok(Some(lease))
 }

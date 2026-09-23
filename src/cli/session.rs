@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use super::args::{CliSessionArgs, PersistenceArgs, SharedArgs};
 use super::delegation::configure_questions;
 use super::output::{CliOutput, EventEncoding, submit_interpreter_request};
-use super::session_control::{SessionAction, SessionControlClient};
+use super::session_control::SessionControlClient;
 use super::{CliError, io_error, session_backend_error, usage_error};
+use crate::host::SessionRequest;
 use crate::host::{
     InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext, Selection,
 };
@@ -20,20 +21,20 @@ use crate::interpreter::{InterpreterRequest, SessionHost, StepBudget, TurnOutcom
 use crate::ui::DetailHint;
 use crate::ui::terminal::{TurnHeader, background_process, read_prompt_input, runs_as_filter};
 
-pub(super) enum SessionRequest {
+pub(super) enum SessionChoice {
     Fresh,
     Continue,
     Resume(String),
 }
 
 impl PersistenceArgs {
-    fn request(&self) -> SessionRequest {
+    fn request(&self) -> SessionChoice {
         if self.continue_session {
-            return SessionRequest::Continue;
+            return SessionChoice::Continue;
         }
         match &self.resume {
-            Some(query) => SessionRequest::Resume(query.clone()),
-            None => SessionRequest::Fresh,
+            Some(query) => SessionChoice::Resume(query.clone()),
+            None => SessionChoice::Fresh,
         }
     }
 
@@ -55,7 +56,7 @@ pub(super) struct SessionLaunch {
     pub(super) ephemeral: Option<tempfile::TempDir>,
     pub(super) agent: InteractiveAgent,
     pub(super) model: Option<ansi_manifest::ModelSpec>,
-    pub(super) session: SessionRequest,
+    pub(super) session: SessionChoice,
     pub(super) name: Option<String>,
     pub(super) step_budget: StepBudget,
     pub(super) runtime: RuntimeChoice,
@@ -240,7 +241,7 @@ pub(super) fn resolve_launch(
     })?;
     let (database, ephemeral) = session_database(&persistence, &shared)?;
     let session = match shell_session {
-        Some(session) => SessionRequest::Resume(session),
+        Some(session) => SessionChoice::Resume(session),
         None => persistence.request(),
     };
     let instructions = match instructions {
@@ -366,9 +367,9 @@ fn attach_shell_services(
     };
     configure_questions(backend, &socket)?;
     if let Some(notice) = history_notice {
-        SessionControlClient::connect(&socket)?.call(SessionAction::HistoryNotice {
-            id: backend.session_name(),
-            path: notice,
+        SessionControlClient::connect(&socket)?.call(&SessionRequest::HistoryNotice {
+            id: backend.session_name().to_owned(),
+            path: notice.to_string_lossy().into_owned(),
         })?;
     }
     Ok(())
@@ -390,8 +391,8 @@ pub(super) fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, TurnH
         runtime,
     } = launch;
     let resume = match &session {
-        SessionRequest::Resume(query) => Some(query.clone()),
-        SessionRequest::Fresh | SessionRequest::Continue => None,
+        SessionChoice::Resume(query) => Some(query.clone()),
+        SessionChoice::Fresh | SessionChoice::Continue => None,
     };
     let socket = runtime_socket(runtime, invocation.as_ref(), &workspace, &database)?;
     let config = InteractiveConfig {
@@ -408,7 +409,7 @@ pub(super) fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, TurnH
         None => InteractiveHost::open(config),
     };
     let mut host = host.map_err(session_backend_error)?;
-    if let SessionRequest::Continue = session {
+    if let SessionChoice::Continue = session {
         let resumed = host.resume_latest().map_err(session_backend_error)?;
         if resumed.is_none() {
             return Err(usage_error(
@@ -708,10 +709,13 @@ fn connect_control(
 
 pub(super) fn send(shared: SharedArgs, session: &str, text: String) -> Result<u8, CliError> {
     let (host, _database, client) = connect_control(&shared, session)?;
-    client.call(super::session_control::SessionAction::Send {
-        id: host.session_name(),
-        text: &text,
-    })?;
+    client.call(&SessionRequest::Send(
+        crate::host::session_request::Message {
+            id: host.session_name().to_owned(),
+            text,
+            ..Default::default()
+        },
+    ))?;
     println!("{}", host.session_name());
     Ok(0)
 }
@@ -739,8 +743,8 @@ mod tests {
 
         let cli = crate::cli::args::Cli::try_parse_from(["ansi"]).unwrap();
         match cli.session.persistence.request() {
-            super::SessionRequest::Fresh => {}
-            super::SessionRequest::Continue | super::SessionRequest::Resume(_) => {
+            super::SessionChoice::Fresh => {}
+            super::SessionChoice::Continue | super::SessionChoice::Resume(_) => {
                 panic!("bare ansi must start a fresh session")
             }
         }

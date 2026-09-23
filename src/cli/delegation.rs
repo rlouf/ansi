@@ -17,12 +17,12 @@ use super::session::{
     CancellationSignal, EXIT_BLOCKED, Signals, exit_code, interruption_exit_code, open_host,
     resolve_launch,
 };
-use super::session_control::{
-    Admission, LEASE_VARIABLE, QuestionClaim, SessionAction, SessionControlClient, SessionReply,
-    open_question,
-};
+use super::session_control::{LEASE_VARIABLE, SessionControlClient, SessionReply, open_question};
 use super::{CliError, OutputFormat, session_backend_error, usage_error};
-use crate::host::{Backend, InteractiveAgent, InteractiveConfig, InteractiveHost, Projection};
+use crate::host::session_request::Admission;
+use crate::host::{
+    Backend, InteractiveAgent, InteractiveConfig, InteractiveHost, Projection, SessionRequest,
+};
 use crate::interpreter::{InterpreterError, SessionHost, StepBudget, TurnOutcome};
 use crate::transcript::SessionError;
 use crate::ui::terminal::{TerminalQuestion, background_process, runs_as_filter};
@@ -89,14 +89,15 @@ pub(super) fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result
         None => bind_anonymous_shell(&client, &workspace)?,
     };
     let (host, _header) = open_host(launch)?;
-    let child = client.call(SessionAction::Admit(Admission {
-        parent: &parent,
-        objective: &prompt,
-        stdin: input.as_deref(),
-        cwd: std::env::current_dir()?,
-        revision_id: host.revision_id(),
-        agent: host.agent_slug(),
-        history_notice: notice.as_deref(),
+    let child = client.call(&SessionRequest::Admit(Admission {
+        parent: parent.clone(),
+        objective: prompt.clone(),
+        key: uuid::Uuid::new_v4().to_string(),
+        stdin: input.clone(),
+        cwd: Some(std::env::current_dir()?),
+        revision_id: host.revision_id().to_owned(),
+        agent: host.agent_slug().to_owned(),
+        history_notice: notice.clone(),
         strict_filter: runs_as_filter(),
     }))?;
     drop(host);
@@ -201,7 +202,9 @@ impl QuestionClient {
         }
         let questions = self
             .client
-            .call(SessionAction::Questions { id: session })
+            .call(&SessionRequest::Questions {
+                id: session.to_owned(),
+            })
             .map_err(poll_error)?;
         let Some(question) = open_question(&questions).cloned() else {
             return Ok(());
@@ -212,13 +215,11 @@ impl QuestionClient {
                 "job-needs-input: {session}: {text}. Attach to the session to respond."
             )));
         }
-        let claim = self.client.call(SessionAction::ClaimInput {
-            id: session,
-            claim: QuestionClaim {
-                question_id: question["question_id"].as_str().unwrap_or_default(),
-                owner: &self.owner,
-            },
-            pid: std::process::id(),
+        let claim = self.client.call(&SessionRequest::ClaimInput {
+            id: session.to_owned(),
+            question_id: question["question_id"].as_str().map(str::to_owned),
+            owner: self.owner.clone(),
+            pid: Some(u64::from(std::process::id())),
         });
         if let Err(cause) = claim {
             if cause.to_string().contains("another live client") {
@@ -252,13 +253,11 @@ impl QuestionClient {
             return Ok(());
         };
         self.client
-            .call(SessionAction::Answer {
-                id: session,
-                text: &answer,
-                claim: Some(QuestionClaim {
-                    question_id: question["question_id"].as_str().unwrap_or_default(),
-                    owner: &self.owner,
-                }),
+            .call(&SessionRequest::Answer {
+                id: session.to_owned(),
+                text: Some(answer),
+                question_id: question["question_id"].as_str().map(str::to_owned),
+                owner: Some(self.owner.clone()),
             })
             .map_err(poll_error)?;
         self.pending = None;
@@ -288,7 +287,12 @@ pub(super) fn run_cancel(
     let database = super::session::attachment_database(shared.session_store.clone(), id)?;
     let workspace = shared.workspace()?;
     let client = SessionControlClient::ensure(&workspace, &database)?;
-    let value = client.call(SessionAction::Cancel { id, cascade })?;
+    let value = client.call(&SessionRequest::Cancel {
+        id: id.to_owned(),
+        run: None,
+        reason: None,
+        cascade,
+    })?;
     match format {
         OutputFormat::Json => println!(
             "{}",
@@ -307,7 +311,7 @@ pub(super) fn run_session_attachment(
     let database = shared.database()?;
     let workspace = shared.workspace()?;
     let client = SessionControlClient::ensure(&workspace, &database)?;
-    let child = SessionReply::parse(&client.call(SessionAction::Show { id })?)?;
+    let child = SessionReply::parse(&client.call(&SessionRequest::Show { id: id.to_owned() })?)?;
     let cancelled = Arc::new(AtomicBool::new(false));
     let received = Arc::new(AtomicUsize::new(0));
     let _signal = CancellationSignal::register(
@@ -354,7 +358,9 @@ fn follow_session_client(
         &child.follow,
         &mut || {
             let _status = client
-                .call(SessionAction::Show { id: &child.id })
+                .call(&SessionRequest::Show {
+                    id: child.id.clone(),
+                })
                 .map_err(|error| SessionError::invalid(error.to_string()))?;
             Ok(())
         },
