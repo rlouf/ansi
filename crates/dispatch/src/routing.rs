@@ -799,3 +799,6 @@ fn character_class(pattern: &[char], start: usize, candidate: char) -> Option<(u
     }
     Some((index, matched))
 }
+
+#[cfg(kani)]
+mod proofs;

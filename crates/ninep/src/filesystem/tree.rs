@@ -418,3 +418,6 @@ impl Tree {
         Ok(Data(bytes[start..end].to_vec()))
     }
 }
+
+#[cfg(kani)]
+mod proofs;
