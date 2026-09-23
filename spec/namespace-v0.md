@@ -1,0 +1,140 @@
+# ansi namespace, version 0 (`ansi-namespace-v0`)
+
+Status: normative.
+
+This specification defines the tree a runtime serves over 9P2000.L: the
+paths a client can walk, whether each is a directory, a file to read, or a
+control file that also takes writes, and what each one means. Frontends,
+scripts, and the model inside the VM all read and steer ansi through these
+paths, so they are a contract; how the runtime computes them is not.
+
+The key words MUST, MUST NOT, SHOULD, and MAY are interpreted as described
+in RFC 2119. [README.md](README.md) says what counts as a compatible change.
+
+## 1. Attaching
+
+A runtime serves one tree on two sockets.
+
+- **The runtime's socket**, `RuntimePaths::socket()` beside the database,
+  is for the host's own clients. Attaching with an empty name gives the
+  root (§3). Attaching with a session id gives that session's namespace
+  (§4); the runtime creates the session's actor if it has none yet.
+- **The private socket**, forwarded into the VM, is for the guest. A client
+  attaches at the root and MUST walk to the actor whose name it was given,
+  `p-` and a UUID. That root MUST NOT be listable: the actor's name is the
+  guest's credential. A plugin lease's token is a second name for its
+  session's actor.
+
+Paths below are relative to the attach point. `{session}`, `{turn}`,
+`{queue_item}`, `{event}`, `{object}`, `{revision}`, and `{actor}` stand for
+names the runtime generates.
+
+Every file ends each record with a newline. A **document** is one JSON
+object on one line. A **control file** accepts one line per write and
+answers on the same open handle; a line it refuses is answered with an
+error, not a partial effect. A **stream** is a file a read may wait at the
+end of for more.
+
+## 2. Version
+
+`version` exists at the root and at the top of every session's namespace.
+It reads `ansi-namespace-v0` and a newline. A client SHOULD read it on
+attach and MUST refuse a version it does not know. A runtime from before
+this file existed serves this layout; a client MAY treat a missing `version`
+as `ansi-namespace-v0`.
+
+## 3. The root
+
+Served only to a client attached with an empty name on the runtime's own
+socket.
+
+| Path | Kind | Meaning |
+|---|---|---|
+| `version` | file | §2 |
+| `now` | file | the host clock, RFC 3339 in UTC, read on each open |
+| `status` | file | a document: which runtime this is (`instance_id`), and what it serves |
+| `ctl` | control | `{"op":"serve"}` loads the workspace's agents and serves them; `{"op":"reload"}` loads them for future ingress; `{"op":"shutdown"}` stops the host after replying |
+| `journal/publish` | control | one fact from outside the runtime per line, routed by the project's rules; answered with the retained event's identity. A fact about a session is refused here; its `ctl` takes it |
+| `journal/query` | control | an event filter as one line; answered with the matching events, one per line, in cursor order |
+| `journal/events/{event}` | file | one event, as `journal-v0` defines it. The directory is not listable: a client asks for the id it holds |
+| `journal/objects/{object}` | file | one content-addressed object. Not listable |
+| `journal/queue/{queue_item}/item.json` | file | a queue item |
+| `journal/queue/{queue_item}/attempts` | file | its attempts, one per line |
+| `journal/attempts` | file | every attempt, one per line |
+| `sessions/index` | file | every session, one document per line, for a picker to read at once |
+| `sessions/incomplete` | file | children whose admission never finished, one per line |
+| `sessions/{session}/` | directory | the session, in the shape of §4.2. A lookup takes an id, a name, or an unambiguous id prefix |
+| `plugins/lease` | control | `{"session":ID,"pid":N}` leases the plugin programs for a person's shell; the reply names the lease and its secret's file |
+| `plugins/release` | control | `{"lease_id":ID}` ends a lease |
+| `project/record` | control | a project revision a frontend compiled, retained so turns can pin it; the reply names it |
+| `project/revisions/{revision}/` | directory | a retained revision: `revision.json`, and `skills.json` for the skills its root offers. Not listable |
+| `{actor}/` | directory | each session's namespace (§4), by its actor name |
+
+## 4. A session's namespace
+
+What a client attached by session id sees, and what the model in that
+session's VM sees at `/`.
+
+### 4.1 Top level
+
+| Path | Kind | Meaning |
+|---|---|---|
+| `version` | file | §2 |
+| `help` | file | what the namespace offers, in prose for the model |
+| `now` | file | as at the root |
+| `self` | file | this namespace's actor name, `p-` and a UUID: the name that reaches it on the private socket |
+| `context/current.json` | file | the last model call prepared for this session: messages, tools, addressed prompt components, history selection; `not_prepared` before the first |
+| `context/pins.json` | file | which components of that call the harness requires, with creator, scope, authority, and reason |
+| `skills/help` | file | the skills the session's agent may use |
+| `tools/help` | file | the tool services mounted for the session |
+| `tools/{group}/{name}/` | directory | one tool service (§4.3), mounted while the session's agent may use it |
+| `agents/help` | file | how to work with sessions through files |
+| `agents/new` | control | `{"objective":…}` with optional `name` and `key` admits a child; the reply is its path |
+| `agents/self/` | directory | this session (§4.2) |
+| `agents/{child}/` | directory | each child it admitted, by name or id, in the same shape |
+
+### 4.2 A session directory
+
+The shape of `agents/self/`, each child under `agents/`, and each
+`sessions/{session}/` at the root. `events` is the source; every other file
+is computed from the journal when it is opened.
+
+| Path | Kind | Meaning |
+|---|---|---|
+| `status` | file | the session's one summary |
+| `config.json` | file | how the session was admitted |
+| `session.json` | file | the runtime's record of it |
+| `questions` | file | what its runs asked a person, one per line |
+| `events` | stream | the session's journal, one event per line with its cursor. The offset of the first read is the cursor to start after. While open, observations a running turn reports and the journal does not keep are interleaved as lines without a cursor; `{"gap":true}` means some were missed |
+| `progress` | stream | those observations alone, from when the file was opened |
+| `ctl` | control | one `{"op":…}` per line: `send`, `cancel`, `answer`, `claim_input`, `wait_on`, `wait_off`, `history_notice`, and, from a frontend only, `name`, `fork`, `bind`, `command`. A session's first `send`, to its own `ctl`, also names `agent`, `revision_id`, and `context` |
+| `agents/` | directory | its children, with `help` and `new` as in §4.1 |
+| `turns/{turn}/` | directory | one turn, numbered from 1 |
+| `turns/{turn}/input` | file | the prompt |
+| `turns/{turn}/status` | file | `queued`, `running`, `completed`, `cancelled`, or `failed` |
+| `turns/{turn}/answer` | stream | the completed answer; a read waits until it exists |
+| `turns/{turn}/progress` | stream | what the turn reports while it runs |
+| `turns/{turn}/item.json` | file | the turn's queue item |
+| `turns/{turn}/attempts` | file | its attempts, one per line |
+
+### 4.3 A tool service
+
+| Path | Kind | Meaning |
+|---|---|---|
+| `help` | file | what the tool does |
+| `input.schema.json` | file | the JSON Schema its input satisfies |
+| `call` | control | read-only, it returns help. Written with one line `{"id":KEY,"input":…}`, at most 64 KiB, it admits an invocation, and a read of the same handle returns the invocation's path. A repeated `id` names the same invocation |
+| `{invocation}/input` | file | the admitted input |
+| `{invocation}/status` | file | the invocation's state |
+| `{invocation}/result` | stream | its result; a read waits until it exists |
+| `{invocation}/ctl` | control | controls the invocation |
+
+Closing a handle never cancels accepted work.
+
+## 5. Conformance
+
+`vectors/namespace/tree.json` lists every path a fresh runtime serves at
+both attach points after one turn, with its kind, generated names replaced
+by the placeholders of §1. `tests/namespace.rs` starts a runtime, walks it,
+and compares. Paths that are not listable, and tool services, which exist
+only while mounted, are specified above and not in the vector.

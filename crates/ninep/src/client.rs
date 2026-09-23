@@ -1,6 +1,6 @@
 //! A synchronous client for host-side access to the same mounted files.
 
-use rs9p::{Data, FCall, Msg};
+use rs9p::{Data, FCall, GetAttrMask, Msg};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -127,7 +127,9 @@ impl Client {
     }
     fn open(&mut self, path: &str, flags: u32) -> io::Result<u32> {
         let mut names = Vec::new();
-        for name in path.trim_start_matches('/').split('/') {
+        let path = path.trim_start_matches('/');
+        // An empty path names the attach point itself.
+        for name in path.split('/').filter(|_| !path.is_empty()) {
             if name.is_empty() || name == "." || name == ".." {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
@@ -266,6 +268,34 @@ impl Client {
         };
         self.clunk(fid);
         reply
+    }
+    /// Returns the permission and type bits of `path`: a directory, a file
+    /// only to read, or a file that also takes writes.
+    ///
+    /// # Errors
+    /// Returns path or transport errors.
+    pub fn mode(&mut self, path: &str) -> io::Result<u32> {
+        let mut names = Vec::new();
+        for name in path.trim_start_matches('/').split('/') {
+            if name == "." || name == ".." {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            if !name.is_empty() {
+                names.push(name);
+            }
+        }
+        let fid = self.next;
+        self.next += 1;
+        self.walk(1, fid, &names)?;
+        let reply = self.exchange(FCall::TGetAttr {
+            fid,
+            req_mask: GetAttrMask::MODE,
+        });
+        self.clunk(fid);
+        let FCall::RGetAttr { stat, .. } = reply? else {
+            return Err(io::Error::other("expected 9P getattr reply"));
+        };
+        Ok(stat.mode)
     }
     /// Lists a directory's entry names in listing order.
     ///

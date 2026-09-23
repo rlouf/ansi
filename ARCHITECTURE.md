@@ -35,8 +35,11 @@ to make everything a file and Linux still mounts, over the vendored rs9p
 codec. A tree of actors, one per session, hangs from its root, and each
 entry in it is a directory named on demand, a view computed when opened, a
 control file that acts on each line written to it, or a stream, a file
-that grows while it is read and lets a reader wait at its end. The same
-tree is bound twice. On its private socket, the one forwarded into the VM,
+that grows while it is read and lets a reader wait at its end. The tree
+is a contract, [`spec/namespace-v0.md`](spec/namespace-v0.md), served with
+its version in a `version` file and held to a live runtime by
+`tests/namespace.rs`; [`spec/README.md`](spec/README.md) says which changes
+keep a version and which need a new one. The same tree is bound twice. On its private socket, the one forwarded into the VM,
 a connection attaches at the root and must walk to an actor whose
 unguessable name it was given: the name is the guest's credential, and the
 root cannot be listed. On the runtime's own socket, the one a frontend

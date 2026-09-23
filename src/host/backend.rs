@@ -23,6 +23,7 @@ use super::projection::{
     TURN_FAILED_EVENT,
 };
 pub use super::root_client::RootClient;
+use super::services::namespace::NAMESPACE_VERSION;
 
 mod follow;
 use crate::interpreter::SkillSummary;
@@ -214,19 +215,7 @@ impl Backend {
     pub fn attach(socket: &Path) -> Result<Self, BackendError> {
         let namespace = socket.to_path_buf();
         let root = RootClient::attach(&namespace)?;
-        let instance_id = root
-            .read("status")?
-            .get("instance_id")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_owned();
-        Ok(Self {
-            namespace,
-            root,
-            instance_id,
-            followed: RefCell::new(None),
-            control: RefCell::new(None),
-        })
+        Self::over(namespace, root)
     }
 
     /// Attaches as [`Backend::attach`] does, giving up on any one reply
@@ -234,6 +223,23 @@ impl Backend {
     pub fn attach_with_timeout(socket: &Path, timeout: Duration) -> Result<Self, BackendError> {
         let namespace = socket.to_path_buf();
         let root = RootClient::attach_with_timeout(&namespace, timeout)?;
+        Self::over(namespace, root)
+    }
+
+    /// A backend over an attached root, once the runtime is known to serve
+    /// the namespace layout this client reads. A runtime from before the
+    /// layout was versioned has no `version` file and serves the same one.
+    fn over(namespace: PathBuf, root: RootClient) -> Result<Self, BackendError> {
+        if let Ok(served) = root.read_raw("version") {
+            let served = String::from_utf8_lossy(&served);
+            let served = served.trim();
+            if served != NAMESPACE_VERSION {
+                return Err(BackendError::new(format!(
+                    "the runtime serves namespace {served}, but this ansi reads \
+                     {NAMESPACE_VERSION}; run the same version of ansi on both sides"
+                )));
+            }
+        }
         let instance_id = root
             .read("status")?
             .get("instance_id")

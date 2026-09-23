@@ -8,6 +8,21 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 pub(in crate::host) const HELP: &str = "ANSI environment\n\n/workspace is your project in the VM and /tmp is private scratch space. Read /context/current.json for the last prepared model context and /context/pins.json for its harness-required components. Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /tools/help and tool help/schema files. Use call SERVICE JSON for tools. Read /agents/help to create and steer child sessions through files. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
 
+/// The version of the namespace's layout, `spec/namespace-v0.md`: what a
+/// client finds at the root and in a session, and what each file means. It
+/// is served as `version` at both, so a client can refuse a layout it does
+/// not know.
+pub(crate) const NAMESPACE_VERSION: &str = "ansi-namespace-v0";
+
+/// Reads [`NAMESPACE_VERSION`] as one line.
+pub(in crate::host) struct Version;
+
+impl ansi_ninep::View for Version {
+    fn read(&self) -> io::Result<Vec<u8>> {
+        Ok(format!("{NAMESPACE_VERSION}\n").into_bytes())
+    }
+}
+
 /// Reads the host clock as a newline-terminated RFC 3339 timestamp in UTC.
 pub(in crate::host) struct Now;
 
@@ -172,6 +187,11 @@ impl Namespace {
             )?;
             self.server
                 .mount(&binding, "now", ansi_ninep::Entry::View(Arc::new(Now)))?;
+            self.server.mount(
+                &binding,
+                "version",
+                ansi_ninep::Entry::View(Arc::new(Version)),
+            )?;
             let mounts = self.mounts.lock().map_err(poison)?.clone();
             if let Some(mounts) = mounts {
                 for (name, entry) in mounts(id) {

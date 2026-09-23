@@ -43,6 +43,10 @@ pub(crate) fn entries(
             Entry::View(Arc::new(super::services::namespace::Now)),
         ),
         (
+            "version".to_owned(),
+            Entry::View(Arc::new(super::services::namespace::Version)),
+        ),
+        (
             "status".to_owned(),
             Entry::View(Arc::new(Status {
                 state: Arc::clone(state),
