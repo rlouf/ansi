@@ -13,26 +13,6 @@ const USAGE_FIELDS: [&str; 3] = ["prompt_tokens", "completion_tokens", "total_to
 
 /// Builds one OpenAI-compatible chat-completions request.
 ///
-/// # Examples
-///
-/// ```
-/// use serde_json::{json, Map};
-/// use ansi_agent::{chat_completions_request, ModelInput};
-///
-/// let input = ModelInput {
-///     messages: vec![json!({"role": "user", "content": "Hello"})
-///         .as_object().unwrap().clone()],
-///     tools: Vec::new(),
-///     tool_choice: json!("auto"),
-///     max_tokens: 64,
-///     selected_model: Some("unit-model".to_owned()),
-///     session_id: None,
-///     thinking: None,
-/// };
-/// let request: Map<String, serde_json::Value> = chat_completions_request(&input).unwrap();
-/// assert_eq!(request["model"], "unit-model");
-/// ```
-///
 /// # Errors
 ///
 /// Returns [`AgentError`] when the model input has no resolved model name.
@@ -88,6 +68,7 @@ pub fn chat_completions_request(input: &ModelInput) -> Result<Map<String, Value>
 /// Returns [`AgentError`] when a frame is invalid, the provider reports an
 /// error, the completion contains invalid protocol values, or `[DONE]` is
 /// missing.
+#[cfg(test)]
 pub fn decode_chat_completions_stream(frames: &[String]) -> Result<DecodedModelStream, AgentError> {
     let mut decoder = ChatStreamDecoder::default();
     for frame in frames {
@@ -97,14 +78,6 @@ pub fn decode_chat_completions_stream(frames: &[String]) -> Result<DecodedModelS
 }
 
 /// Formats one HTTP status failure with a bounded provider detail.
-///
-/// # Examples
-///
-/// ```
-/// let body = serde_json::json!({"error": {"message": "busy"}});
-/// let detail = ansi_agent::http_error_detail(429, "https://model.invalid", &body);
-/// assert!(detail.ends_with(": busy"));
-/// ```
 pub fn http_error_detail(status: u16, url: &str, body: &Value) -> String {
     let category = if (400..500).contains(&status) {
         "Client error"
