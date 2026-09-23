@@ -291,8 +291,12 @@ Eligible(i, S, C) ==
 (* are all free (coord:426-446), inserts the claim and every lock row.     *)
 Claim(w) ==
     /\ ws[w] = "idle"
-    /\ \E t \in FreeToks, i \in Items :
-        LET C == RecClaim  S == RecSt  L == RecLock
+    /\ FreeToks # {}
+    \* Tokens are opaque and interchangeable, so taking a fixed fresh one
+    \* loses no behaviour (the host uses next_event_id("claim"), refresh:84).
+    /\ \E i \in Items :
+        LET t == CHOOSE x \in FreeToks : TRUE
+            C == RecClaim  S == RecSt  L == RecLock
             live(k) == L[k] # NoTok /\ \E j \in Items : C[j].tok = L[k]
         IN /\ Eligible(i, S, C)
            /\ \A k \in Locks[i] : ~live(k)
