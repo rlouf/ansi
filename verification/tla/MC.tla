@@ -107,5 +107,16 @@ NotBarrierBlocked ==
     ~\E b, i \in Items : st[b] = "pending" /\ st[i] = "available" /\ cur[b] < cur[i]
 NotRebuiltWhileRunning == ~(rebuilds > 0 /\ \E w \in Workers : ws[w] = "running")
 
+(* Abandoned-attempt recovery witnesses, checked as action properties:     *)
+(* each branch of RecoverAbandoned is taken in some behaviour.             *)
+NotRecoverCancelled == [][~\E i \in Items : RecoverCancel(i)]_vars
+NotRecoverRetried ==
+    [][~\E i \in Items : RecoverFail(i) /\ st'[i] = "available"]_vars
+NotRecoverDeadLettered ==
+    [][~\E i \in Items : RecoverFail(i) /\ st'[i] = "dead_lettered"]_vars
+\* The terminal/superseded branch; expected unreachable now that claiming
+\* and starting refuse an item with a running attempt.
+NotRecoverClosed == [][~\E i \in Items : RecoverClosed(i)]_vars
+
 Symm == Permutations({w1, w2})
 =============================================================================
