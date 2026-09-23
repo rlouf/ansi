@@ -8,12 +8,12 @@
 //! is not about one session, journal reads, the session index, and the
 //! revisions turns pin, goes through the files at the namespace's root.
 //! This process never opens the store, and speaks no protocol but 9P.
+//! The thread that follows a growing file is in `follow`.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,15 +23,18 @@ use super::projection::{
     TURN_FAILED_EVENT,
 };
 pub use super::root_client::RootClient;
+
+mod follow;
 use crate::interpreter::SkillSummary;
 use ansi_agent::{CapabilityId, Observation};
 use ansi_dispatch::{DispatchError, QueueItemId};
 use ansi_journal::Event;
+use follow::{Follower, Line, follow, parse_line};
 use serde_json::Value;
 
+use crate::host::RuntimeError;
 use crate::host::session_request::{Message, SessionRequest};
-use crate::host::{AgentProgress, RuntimeError};
-use ansi_ninep::{Client, Interrupter};
+use ansi_ninep::Client;
 
 /// What a running turn reports back while it runs, whether it was observed
 /// live or read back from the journal.
@@ -146,89 +149,6 @@ pub struct Backend {
 struct Followed {
     session: String,
     events: Follower<Line>,
-}
-
-/// One line of a session's `events` file.
-#[allow(clippy::large_enum_variant)]
-enum Line {
-    /// A committed event, with its cursor.
-    Event(Event),
-    /// A transient observation of a running turn, interleaved in order.
-    Observation(AgentProgress),
-    /// The server dropped observations the reader was too slow for.
-    Gap,
-}
-
-fn parse_line(line: &[u8]) -> Option<Line> {
-    let value: Value = serde_json::from_slice(line).ok()?;
-    if value.get("gap").and_then(Value::as_bool) == Some(true) {
-        return Some(Line::Gap);
-    }
-    if value.get("observation").is_some() {
-        return serde_json::from_value(value).ok().map(Line::Observation);
-    }
-    serde_json::from_value(value).ok().map(Line::Event)
-}
-
-/// A thread reading one growing file, delivering each complete line parsed.
-/// Dropping it ends the connection, which returns the parked read.
-struct Follower<T> {
-    items: mpsc::Receiver<T>,
-    interrupt: Interrupter,
-}
-
-impl<T> Drop for Follower<T> {
-    fn drop(&mut self) {
-        self.interrupt.interrupt();
-    }
-}
-
-/// Follows `path` in `session`'s directory from `offset`. When `advance` is
-/// set the offset moves by the bytes read, as a journal is read; otherwise
-/// every read is at the same offset, as a transient file is.
-fn follow<T: Send + 'static>(
-    namespace: &Path,
-    session: &str,
-    path: &'static str,
-    mut offset: u64,
-    advance: bool,
-    parse: impl Fn(&[u8]) -> Option<T> + Send + 'static,
-) -> Result<Follower<T>, BackendError> {
-    let mut client = Client::attach(namespace, session)?;
-    let interrupt = client.interrupter()?;
-    let fid = client.open_for_reading(path)?;
-    let (sender, items) = mpsc::channel();
-    thread::Builder::new()
-        .name(format!(
-            "ansi-follow-{}",
-            path.rsplit('/').next().unwrap_or(path)
-        ))
-        .spawn(move || {
-            let mut partial = Vec::new();
-            loop {
-                // An error is the connection closing under the parked read,
-                // which is how a dropped follower ends this thread.
-                let Ok(bytes) = client.read_fid_at(&fid, offset) else {
-                    return;
-                };
-                if bytes.is_empty() {
-                    return;
-                }
-                if advance {
-                    offset += bytes.len() as u64;
-                }
-                partial.extend_from_slice(&bytes);
-                while let Some(end) = partial.iter().position(|byte| *byte == b'\n') {
-                    let line: Vec<u8> = partial.drain(..=end).collect();
-                    if let Some(item) = parse(&line)
-                        && sender.send(item).is_err()
-                    {
-                        return;
-                    }
-                }
-            }
-        })?;
-    Ok(Follower { items, interrupt })
 }
 
 /// Reports a backend failure: what went wrong, and the lower-level error it
