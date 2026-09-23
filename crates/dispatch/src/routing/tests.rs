@@ -1,13 +1,15 @@
-//! Kani proof that event patterns match exactly as Python's `fnmatch` does.
+//! Exhaustive check that event patterns match exactly as Python's `fnmatch` does.
 //!
 //! Authored agents were first routed by a Python host, whose patterns went
 //! through `fnmatch.fnmatchcase`; a pattern that matched differently here
 //! would silently route an event to a different set of agents. The reference
 //! below transcribes CPython 3.12's `fnmatch._translate`, including its
 //! chunking of `-` inside brackets and its removal of reversed ranges, into
-//! a token list with a naive backtracking matcher, and the harness proves the
-//! memoized matcher agrees with it on every pattern and candidate within the
-//! bounds.
+//! a token list with a naive backtracking matcher, and the test checks the
+//! memoized matcher against it on every pattern and candidate within the
+//! bounds. The domain is finite, so enumerating it is a complete proof for
+//! those bounds; `verification/fnmatch_reference.py` checks the reference
+//! itself against CPython on the same domain.
 
 use super::shell_glob_matches;
 
@@ -158,27 +160,39 @@ fn reference_matches(tokens: &[Token], candidate: &[char]) -> bool {
     }
 }
 
-fn any_text<const N: usize>(alphabet: &[char]) -> String {
-    let length: usize = kani::any();
-    kani::assume(length <= N);
-    let mut text = String::new();
-    for _index in 0..length {
-        let choice: usize = kani::any();
-        kani::assume(choice < alphabet.len());
-        text.push(alphabet[choice]);
+/// Every string of at most `length` characters drawn from `alphabet`.
+fn every_text(alphabet: &[char], length: usize) -> Vec<String> {
+    let mut all = vec![String::new()];
+    let mut layer = vec![String::new()];
+    for _position in 0..length {
+        let mut next = Vec::new();
+        for text in &layer {
+            for character in alphabet {
+                let mut longer = text.clone();
+                longer.push(*character);
+                next.push(longer);
+            }
+        }
+        all.extend(next.iter().cloned());
+        layer = next;
     }
-    text
+    all
 }
 
 /// Every pattern of up to five characters, drawn from the glob syntax and
 /// two letters, accepts exactly the candidates `fnmatchcase` accepts.
-#[kani::proof]
-#[kani::unwind(8)]
+#[test]
 fn globs_match_like_fnmatch() {
-    let pattern = any_text::<PATTERN_LENGTH>(&PATTERN_ALPHABET);
-    let candidate = any_text::<CANDIDATE_LENGTH>(&CANDIDATE_ALPHABET);
-    let pattern_characters: Vec<char> = pattern.chars().collect();
-    let candidate_characters: Vec<char> = candidate.chars().collect();
-    let expected = reference_matches(&translate(&pattern_characters), &candidate_characters);
-    assert_eq!(shell_glob_matches(&pattern, &candidate), expected);
+    let candidates = every_text(&CANDIDATE_ALPHABET, CANDIDATE_LENGTH);
+    for pattern in every_text(&PATTERN_ALPHABET, PATTERN_LENGTH) {
+        let tokens = translate(&pattern.chars().collect::<Vec<_>>());
+        for candidate in &candidates {
+            let expected = reference_matches(&tokens, &candidate.chars().collect::<Vec<_>>());
+            assert_eq!(
+                shell_glob_matches(&pattern, candidate),
+                expected,
+                "pattern {pattern:?} against {candidate:?}"
+            );
+        }
+    }
 }
