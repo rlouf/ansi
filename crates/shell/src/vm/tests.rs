@@ -27,6 +27,19 @@ impl Drop for TestDirectory {
     }
 }
 
+/// The uid the tests validate inputs for, so they also run where the test
+/// process itself is root.
+const AGENT: AgentUid = AgentUid(1000);
+
+fn inputs_for_agent(
+    image: PathBuf,
+    executor: PathBuf,
+    workspace: PathBuf,
+    nine_p_socket: PathBuf,
+) -> io::Result<VmInputs> {
+    VmInputs::for_agent(image, executor, workspace, nine_p_socket, AGENT)
+}
+
 fn valid_inputs(root: &Path) -> VmInputs {
     let image = root.join("debian.raw");
     let executor = root.join("executor");
@@ -39,7 +52,7 @@ fn valid_inputs(root: &Path) -> VmInputs {
     fs::set_permissions(&executor, permissions).unwrap();
     fs::create_dir(&workspace).unwrap();
     std::os::unix::net::UnixListener::bind(&nine_p_socket).unwrap();
-    VmInputs::new(image, executor, workspace, nine_p_socket).unwrap()
+    inputs_for_agent(image, executor, workspace, nine_p_socket).unwrap()
 }
 
 fn valid_preparation_inputs(root: &Path) -> PreparationInputs {
@@ -62,7 +75,7 @@ fn vm_inputs_require_a_raw_file_executable_and_workspace_directory() {
 
     let missing = root.path().join("missing");
     assert!(
-        VmInputs::new(
+        inputs_for_agent(
             missing,
             inputs.executor.clone(),
             inputs.workspace.clone(),
@@ -71,7 +84,7 @@ fn vm_inputs_require_a_raw_file_executable_and_workspace_directory() {
         .is_err()
     );
     assert!(
-        VmInputs::new(
+        inputs_for_agent(
             inputs.workspace.clone(),
             inputs.executor.clone(),
             inputs.workspace.clone(),
@@ -80,7 +93,7 @@ fn vm_inputs_require_a_raw_file_executable_and_workspace_directory() {
         .is_err()
     );
     assert!(
-        VmInputs::new(
+        inputs_for_agent(
             inputs.image.clone(),
             inputs.image.clone(),
             inputs.workspace.clone(),
@@ -89,7 +102,7 @@ fn vm_inputs_require_a_raw_file_executable_and_workspace_directory() {
         .is_err()
     );
     assert!(
-        VmInputs::new(
+        inputs_for_agent(
             inputs.image.clone(),
             inputs.executor.clone(),
             inputs.image.clone(),
@@ -105,7 +118,7 @@ fn vm_inputs_require_an_external_nine_p_socket() {
     let inputs = valid_inputs(root.path());
     let missing = root.path().join("missing.sock");
 
-    let error = VmInputs::new(
+    let error = inputs_for_agent(
         inputs.image.clone(),
         inputs.executor.clone(),
         inputs.workspace.clone(),
@@ -117,7 +130,7 @@ fn vm_inputs_require_an_external_nine_p_socket() {
     let regular = root.path().join("regular.sock");
     fs::write(&regular, b"not a socket").unwrap();
     let error =
-        VmInputs::new(inputs.image, inputs.executor, inputs.workspace, regular).unwrap_err();
+        inputs_for_agent(inputs.image, inputs.executor, inputs.workspace, regular).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 }
 
@@ -128,7 +141,7 @@ fn vm_inputs_reject_paths_that_vfkit_cannot_encode() {
     let workspace = root.path().join("workspace,other");
     fs::create_dir(&workspace).unwrap();
 
-    let result = VmInputs::new(
+    let result = inputs_for_agent(
         inputs.image,
         inputs.executor,
         workspace,
@@ -430,4 +443,19 @@ async fn disk_clone_is_private_and_does_not_modify_the_base() {
     assert_eq!(mode, 0o600);
     assert_eq!(fs::read(&inputs.image).unwrap(), b"raw disk");
     session.remove().unwrap();
+}
+
+#[test]
+fn vm_inputs_refuse_a_root_controller() {
+    let root = TestDirectory::create();
+    let inputs = valid_inputs(root.path());
+    let error = VmInputs::for_agent(
+        inputs.image,
+        inputs.executor,
+        inputs.workspace,
+        inputs.nine_p_socket,
+        AgentUid(0),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
 }

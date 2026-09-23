@@ -461,8 +461,8 @@ pub(super) fn session_control(
                     return Err(RuntimeError::new("the runtime is stopping"));
                 }
                 if let Some(lease) = &lease
-                    && !delegation
-                        .is_some_and(|delegation| delegation.parent_session == lease.session)
+                    && delegation
+                        .is_none_or(|delegation| delegation.parent_session != lease.session)
                 {
                     return Err(RuntimeError::new(
                         "an agent can send follow-ups only to its direct children",

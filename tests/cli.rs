@@ -1971,6 +1971,10 @@ fn native_children_stop_for_tty_input_resume_and_preserve_real_exit_status() {
         }
         let offset = terminal
             .send(b"fg %1; probe_status=$?; printf '\\nPROBE_EXIT=%s\\n' \"$probe_status\"\n");
+        // Both shells name the job as they resume it. zsh's line editor reads
+        // ahead, so an answer typed before then becomes its next command line
+        // instead of reaching the job.
+        terminal.until(b"_job_probe", offset);
         terminal.send(b"answer from the terminal\n");
         let output = terminal.until(b"\r\nPROBE_EXIT=7\r\n", offset);
         assert!(output.contains("PROBE_EXIT=7"));

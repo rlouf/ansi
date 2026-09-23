@@ -419,15 +419,9 @@ async fn persistent_shell_shutdown_kills_background_processes() {
         .parse::<u32>()
         .unwrap();
 
+    wait_until_running(process, "sleep");
     shell.shutdown().await.unwrap();
-    let status = std::process::Command::new("/bin/kill")
-        .arg("-0")
-        .arg(process.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(!status.success());
+    assert_process_exits(process);
 }
 
 #[tokio::test]
@@ -464,13 +458,59 @@ async fn persistent_shell_shutdown_finishes_a_cancelled_execution() {
         .await
         .expect("background process did not start")
     };
+    wait_until_running(process, "sleep");
     shell.shutdown().await.unwrap();
-    let status = std::process::Command::new("/bin/kill")
-        .arg("-0")
-        .arg(process.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(!status.success());
+    assert_process_exits(process);
+}
+
+/// Waits until `process` is running `command`. Bash prints `$!` as soon as
+/// it forks a background job, before the child resets bash's signal
+/// handlers and execs; a hangup landing in that gap is swallowed by the
+/// child's inherited handler, so a shutdown there would not show whether
+/// shutdown kills a running job.
+fn wait_until_running(process: u32, command: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "comm=", "-p", &process.to_string()])
+            .stderr(Stdio::null())
+            .output()
+            .unwrap();
+        if String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .ends_with(command)
+        {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "process {process} never ran {command}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Asserts that `process` exits, or becomes a zombie, within five seconds.
+/// A signalled process takes a moment to die, and one that has died but
+/// whose parent has not reaped it still answers `kill -0`; where the
+/// orphan's new parent never reaps, as in some containers, it stays so.
+fn assert_process_exits(process: u32) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "stat=,ppid=,pgid=,comm=", "-p", &process.to_string()])
+            .stderr(Stdio::null())
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&output.stdout);
+        let state = state.trim();
+        if state.is_empty() || state.starts_with('Z') {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "process {process} survived shutdown: {state}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
