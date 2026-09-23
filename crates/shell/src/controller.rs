@@ -1,3 +1,7 @@
+//! The host-side VM controller: it boots the VM, relays the host's JSON lines
+//! to the guest executor and 9P to the actor views, and always stops the VM,
+//! so no guest outlives the runtime that started it.
+
 use crate::vm::{self, PreparationInputs, PreparationPaths, SessionPaths, VmInputs};
 use nix::{
     errno::Errno,

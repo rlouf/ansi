@@ -1,3 +1,7 @@
+//! One binary for both sides of the VM boundary: on the host it is the VM
+//! controller, and inside the Linux guest a mode argument makes it the executor
+//! or the 9P adapter, so host and guest never run mismatched protocol code.
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod controller;
 #[cfg(any(test, target_os = "linux"))]

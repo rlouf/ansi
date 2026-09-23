@@ -1,3 +1,7 @@
+//! Everything a VM launch needs before it starts: validated inputs, private
+//! directories and disk clones, cloud-init data and the launch command, kept
+//! apart from the controller that runs them.
+
 #[cfg(any(test, target_os = "macos"))]
 use crate::{EXECUTOR_PORT, NINE_P_PORT};
 use crate::{GUEST_ACTOR_ROOT, GUEST_TOOLSET_ROOT, GUEST_WORKSPACE_ROOT};
