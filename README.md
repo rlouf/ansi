@@ -494,15 +494,15 @@ The specifications and their conformance vectors are under `spec/`.
 ## Development
 
 ```bash
-cargo fmt --all -- --check
-cargo test --workspace --all-targets --locked
-cargo test --workspace --doc --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+scripts/ci.sh           # everything CI runs on Linux
+scripts/ci.sh --quick   # formatting, Clippy, docs, and ShellCheck only
 ```
 
-CI runs every command above on Linux and macOS, plus a build on the minimum
-supported Rust version.
+The script and `.github/workflows/ci.yml` run the same checks. On GitHub,
+pull requests and `main` are tested on Linux, with a build on the minimum
+supported Rust version; macOS runs on `main` and on request, because its
+minutes cost ten times as much. The dependency audit runs when the
+dependency set changes and weekly.
 
 ## License
 

@@ -1,39 +1,73 @@
 name: CI
 
+# Pull requests and main get checked; a branch push without a pull request
+# does not, so a pushed pull-request branch runs once, not twice. The
+# top-level prose and the TLA+ models compile into nothing, so a change to
+# them alone skips the run; crate READMEs and plugin skills are compiled in
+# and are not ignored.
 on:
   push:
+    branches: [main]
+    paths-ignore:
+      - ARCHITECTURE.md
+      - PLAN.md
+      - README.md
+      - verification/tla/**
   pull_request:
+    paths-ignore:
+      - ARCHITECTURE.md
+      - PLAN.md
+      - README.md
+      - verification/tla/**
+  workflow_dispatch:
+
+# A newer push to the same pull request cancels the run it supersedes; runs
+# on main always finish, so every commit there keeps its verdict.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
   RUSTFLAGS: -D warnings
 
 jobs:
-  format:
-    name: Format
+  # The static checks share one build cache, so the workspace is compiled
+  # for them once rather than once per check.
+  lint:
+    name: Lint
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component rustfmt
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Cache the build
+        uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo +stable fmt --all -- --check
+      - name: Run Clippy
+        run: cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Check the headless library, without the terminal frontend
+        run: cargo +stable check --lib --no-default-features --locked
+      - name: Build documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo +stable doc --workspace --no-deps --locked
+      - name: Run ShellCheck
+        run: git ls-files '*.sh' '*.bash' | xargs shellcheck --severity=warning
 
   test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    name: Test (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -43,8 +77,9 @@ jobs:
         run: rustup toolchain install stable --profile minimal
       # The CLI tests drive zsh as well as bash; macOS ships it, Ubuntu does not.
       - name: Install zsh
-        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y zsh
+      - name: Cache the build
+        uses: Swatinem/rust-cache@v2
       - name: Run tests
         run: cargo +stable test --workspace --all-targets --locked
       - name: Test VM setup and retry behavior
@@ -52,22 +87,13 @@ jobs:
       - name: Run doctests
         run: cargo +stable test --workspace --doc --locked
 
-  shell:
-    name: Shell scripts
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Run ShellCheck
-        run: git ls-files '*.sh' '*.bash' | xargs shellcheck --severity=warning
-
-  features:
-    name: Feature subsets
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+  # A macOS minute is billed as ten Linux minutes, so macOS runs on main and
+  # on request rather than on every pull-request push.
+  test-macos:
+    name: Test (macos-latest)
+    if: github.event_name != 'pull_request'
+    runs-on: macos-latest
+    timeout-minutes: 25
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -75,8 +101,10 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal
-      - name: Check the headless library, without the terminal frontend
-        run: cargo +stable check --lib --no-default-features --locked
+      - name: Cache the build
+        uses: Swatinem/rust-cache@v2
+      - name: Run tests
+        run: cargo +stable test --workspace --all-targets --locked
 
   msrv:
     name: Minimum Rust version
@@ -89,54 +117,7 @@ jobs:
           persist-credentials: false
       - name: Install the minimum supported Rust
         run: rustup toolchain install 1.91 --profile minimal
+      - name: Cache the build
+        uses: Swatinem/rust-cache@v2
       - name: Build with the minimum supported Rust
         run: cargo +1.91 check --workspace --all-targets --locked
-
-  docs:
-    name: Docs
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      RUSTDOCFLAGS: -D warnings
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal
-      - name: Build documentation
-        run: cargo +stable doc --workspace --no-deps --locked
-
-  clippy:
-    name: Clippy
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component clippy
-      - name: Run Clippy
-        run: cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
-
-  dependencies:
-    name: Dependencies
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Install dependency checks
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit@0.22.2,cargo-deny@0.20.2
-          fallback: none
-      - name: Audit RustSec advisories
-        run: cargo audit --deny warnings
-      - name: Check dependency policy
-        run: cargo deny check advisories bans sources
