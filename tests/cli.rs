@@ -14,7 +14,10 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use support::poll_until;
 use tempfile::TempDir;
+
+mod support;
 
 struct FakeServer {
     endpoint: String,
@@ -1407,16 +1410,14 @@ fn serve_owns_the_runtime_until_stopped() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut running = None;
-    for _attempt in 0..100 {
-        let status = workspace.command().arg("status").output().unwrap();
-        if status.status.success() {
-            running = Some(stdout_of(&status));
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    let running = running.expect("the server reports running within ten seconds");
+    let running = poll_until(
+        Duration::from_secs(10),
+        "the server reports running",
+        || {
+            let status = workspace.command().arg("status").output().unwrap();
+            status.status.success().then(|| stdout_of(&status))
+        },
+    );
     assert!(running.starts_with("Runtime: running\n"), "{running}");
     assert!(running.contains("map  Maps the workspace."), "{running}");
 
@@ -1479,19 +1480,14 @@ fn a_repl_beside_a_server_attaches_to_it() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    for _attempt in 0..100 {
-        if workspace
-            .command()
-            .arg("status")
-            .output()
-            .unwrap()
-            .status
-            .success()
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
+    poll_until(
+        Duration::from_secs(10),
+        "the server reports running",
+        || {
+            let status = workspace.command().arg("status").output().unwrap();
+            status.status.success().then_some(())
+        },
+    );
 
     let attached = workspace
         .command()

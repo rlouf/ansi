@@ -172,3 +172,25 @@ pub fn now() -> u64 {
         .expect("the clock is after the Unix epoch")
         .as_secs()
 }
+
+pub mod mcp;
+
+/// Calls `ready` every 20 ms until it yields a value, and returns it.
+///
+/// Panics with `what` when `timeout` passes first, so a test that waits on
+/// something that never happens fails with a reason instead of hanging or
+/// carrying on without it.
+pub fn poll_until<T>(
+    timeout: Duration,
+    what: impl std::fmt::Display,
+    mut ready: impl FnMut() -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(value) = ready() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting: {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
