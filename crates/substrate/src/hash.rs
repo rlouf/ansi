@@ -199,3 +199,6 @@ pub fn hash_file(path: &Path) -> io::Result<Hash> {
     hasher.update_mmap(path)?;
     Ok(Hash(*hasher.finalize().as_bytes()))
 }
+
+#[cfg(kani)]
+mod proofs;
