@@ -1,178 +1,31 @@
-use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+mod support;
+
+use std::net::TcpListener;
+use std::sync::Arc;
 use std::thread;
 
-use ansi::host::McpClient;
+use ansi::host::McpPluginClient;
 use ansi_plugin::ErrorCode;
 use serde_json::{Value, json};
+use support::mcp::{FakeMcpServer, Received, Reply, initialize_result};
 
-#[derive(Clone, Debug)]
-struct Received {
-    headers: BTreeMap<String, String>,
-    message: Value,
-}
-
-impl Received {
-    fn method(&self) -> &str {
-        self.message["method"].as_str().unwrap_or_default()
-    }
-}
-
-struct Reply {
-    status: u16,
-    content_type: &'static str,
-    body: String,
-    session_id: Option<String>,
-}
-
-impl Reply {
-    fn json(status: u16, body: Value) -> Self {
-        Reply {
-            status,
-            content_type: "application/json",
-            body: body.to_string(),
-            session_id: None,
+/// Serves MCP at `/mcp` as the Streamable HTTP transport does: the
+/// handler answers each POST, a GET for a server stream is refused, and a
+/// DELETE ends the session.
+fn mcp_server(handler: impl Fn(&Received) -> Reply + Send + Sync + 'static) -> FakeMcpServer {
+    FakeMcpServer::start(move |request| {
+        assert_eq!(request.path, "/mcp", "unexpected request {request:?}");
+        match request.method.as_str() {
+            "POST" => handler(request),
+            "GET" => Reply::empty(405),
+            "DELETE" => Reply::empty(200),
+            method => panic!("unexpected method {method}"),
         }
-    }
-
-    fn result(request: &Received, result: Value) -> Self {
-        let id = request.message["id"].clone();
-        Reply::json(200, json!({"jsonrpc": "2.0", "id": id, "result": result}))
-    }
-
-    fn accepted() -> Self {
-        Reply {
-            status: 202,
-            content_type: "text/plain",
-            body: String::new(),
-            session_id: None,
-        }
-    }
-}
-
-type Handler = dyn Fn(&Received) -> Reply + Send + 'static;
-
-struct FakeServer {
-    url: String,
-    received: Arc<Mutex<Vec<Received>>>,
-}
-
-impl FakeServer {
-    fn start(handler: impl Fn(&Received) -> Reply + Send + 'static) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback listener");
-        let address = listener.local_addr().expect("read the bound address");
-        let received: Arc<Mutex<Vec<Received>>> = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&received);
-        let handler: Box<Handler> = Box::new(handler);
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else { break };
-                serve_one(stream, &log, &handler);
-            }
-        });
-        FakeServer {
-            url: format!("http://{address}/mcp"),
-            received,
-        }
-    }
-
-    fn received(&self) -> Vec<Received> {
-        self.received.lock().expect("lock the request log").clone()
-    }
-}
-
-fn serve_one(mut stream: TcpStream, log: &Mutex<Vec<Received>>, handler: &Handler) {
-    let mut reader = BufReader::new(stream.try_clone().expect("clone the stream"));
-    let mut request_line = String::new();
-    reader
-        .read_line(&mut request_line)
-        .expect("read the request line");
-    if request_line.is_empty() {
-        return;
-    }
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or_default().to_owned();
-    assert_eq!(
-        parts.next(),
-        Some("/mcp"),
-        "unexpected request line {request_line:?}"
-    );
-    let mut headers = BTreeMap::new();
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).expect("read a header line");
-        let line = line.trim_end_matches("\r\n");
-        if line.is_empty() {
-            break;
-        }
-        let Some((name, value)) = line.split_once(':') else {
-            panic!("malformed header line {line:?}");
-        };
-        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
-    }
-    let reply = match method.as_str() {
-        "POST" => {
-            let length: usize = headers
-                .get("content-length")
-                .expect("every request carries a content length")
-                .parse()
-                .expect("the content length is a number");
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).expect("read the request body");
-            let message: Value = serde_json::from_slice(&body).expect("the body is JSON");
-            let received = Received { headers, message };
-            let reply = handler(&received);
-            log.lock().expect("lock the request log").push(received);
-            reply
-        }
-        "GET" => Reply {
-            status: 405,
-            content_type: "text/plain",
-            body: String::new(),
-            session_id: None,
-        },
-        "DELETE" => Reply {
-            status: 200,
-            content_type: "text/plain",
-            body: String::new(),
-            session_id: None,
-        },
-        method => panic!("unexpected method {method}"),
-    };
-    let Reply {
-        status,
-        content_type,
-        body,
-        session_id,
-    } = reply;
-    let mut response = format!(
-        "HTTP/1.1 {status} Reply\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        body.len()
-    );
-    if let Some(session_id) = session_id {
-        response.push_str(&format!("Mcp-Session-Id: {session_id}\r\n"));
-    }
-    response.push_str("\r\n");
-    response.push_str(&body);
-    stream
-        .write_all(response.as_bytes())
-        .expect("write the response");
-    stream.flush().expect("flush the response");
-    let _ = stream.shutdown(Shutdown::Both);
-}
-
-fn initialize_result() -> Value {
-    json!({
-        "protocolVersion": "2025-06-18",
-        "capabilities": {"tools": {}},
-        "serverInfo": {"name": "fake", "version": "0"},
     })
 }
 
 fn handshake(request: &Received) -> Option<Reply> {
-    match request.method() {
+    match request.rpc_method() {
         "initialize" => Some(Reply::result(request, initialize_result())),
         "notifications/initialized" => Some(Reply::accepted()),
         "tools/list" | "tools/call" => None,
@@ -183,14 +36,14 @@ fn handshake(request: &Received) -> Option<Reply> {
 fn methods(received: &[Received]) -> Vec<&str> {
     let mut methods = Vec::new();
     for request in received {
-        methods.push(request.method());
+        methods.push(request.rpc_method());
     }
     methods
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connect_completes_the_handshake_and_echoes_the_session() {
-    let server = FakeServer::start(|request| match request.method() {
+    let server = mcp_server(|request| match request.rpc_method() {
         "initialize" => {
             let mut reply = Reply::result(request, initialize_result());
             reply.session_id = Some("session-7".to_owned());
@@ -201,12 +54,12 @@ async fn connect_completes_the_handshake_and_echoes_the_session() {
         method => panic!("unexpected method {method}"),
     });
 
-    let client = McpClient::connect(&server.url, "secret-token", &[])
+    let client = McpPluginClient::connect(&server.url(), "secret-token", &[])
         .await
         .expect("connect");
     client.list_tools().await.expect("list tools");
 
-    let received = server.received();
+    let received = server.posted();
     assert_eq!(
         methods(&received),
         ["initialize", "notifications/initialized", "tools/list"]
@@ -258,18 +111,18 @@ async fn connect_completes_the_handshake_and_echoes_the_session() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_request_carries_the_bearer_token_and_extra_headers() {
-    let server = FakeServer::start(|request| match handshake(request) {
+    let server = mcp_server(|request| match handshake(request) {
         Some(reply) => reply,
         None => Reply::result(request, json!({"tools": []})),
     });
     let project = ("x-goog-user-project".to_owned(), "proj-1".to_owned());
 
-    let client = McpClient::connect(&server.url, "secret-token", &[project])
+    let client = McpPluginClient::connect(&server.url(), "secret-token", &[project])
         .await
         .expect("connect");
     client.list_tools().await.expect("list tools");
 
-    let received = server.received();
+    let received = server.posted();
     assert_eq!(received.len(), 3);
     for request in &received {
         assert_eq!(
@@ -288,7 +141,7 @@ async fn every_request_carries_the_bearer_token_and_extra_headers() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_tools_follows_the_cursor_across_pages() {
-    let server = FakeServer::start(|request| {
+    let server = mcp_server(|request| {
         if let Some(reply) = handshake(request) {
             return reply;
         }
@@ -315,7 +168,7 @@ async fn list_tools_follows_the_cursor_across_pages() {
         }
     });
 
-    let client = McpClient::connect(&server.url, "secret-token", &[])
+    let client = McpPluginClient::connect(&server.url(), "secret-token", &[])
         .await
         .expect("connect");
     let catalogue = client.list_tools().await.expect("list tools");
@@ -329,12 +182,12 @@ async fn list_tools_follows_the_cursor_across_pages() {
     );
     let search = catalogue.get("search").expect("search is listed");
     assert_eq!(search.description, "");
-    assert_eq!(methods(&server.received()).len(), 4);
+    assert_eq!(methods(&server.posted()).len(), 4);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn call_tool_returns_structured_content() {
-    let server = FakeServer::start(|request| match handshake(request) {
+    let server = mcp_server(|request| match handshake(request) {
         Some(reply) => reply,
         None => Reply::result(
             request,
@@ -345,7 +198,7 @@ async fn call_tool_returns_structured_content() {
         ),
     });
 
-    let client = McpClient::connect(&server.url, "secret-token", &[])
+    let client = McpPluginClient::connect(&server.url(), "secret-token", &[])
         .await
         .expect("connect");
     let result = client
@@ -354,7 +207,7 @@ async fn call_tool_returns_structured_content() {
         .expect("call the tool");
 
     assert_eq!(result, json!({"subject": "Invoice"}));
-    let received = server.received();
+    let received = server.posted();
     let call = &received[2];
     assert_eq!(call.message["method"], "tools/call");
     assert_eq!(call.message["params"]["name"], "get_thread");
@@ -366,7 +219,7 @@ async fn call_tool_returns_structured_content() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn call_tool_parses_a_single_json_text_item() {
-    let server = FakeServer::start(|request| match handshake(request) {
+    let server = mcp_server(|request| match handshake(request) {
         Some(reply) => reply,
         None => Reply::result(
             request,
@@ -374,7 +227,7 @@ async fn call_tool_parses_a_single_json_text_item() {
         ),
     });
 
-    let client = McpClient::connect(&server.url, "secret-token", &[])
+    let client = McpPluginClient::connect(&server.url(), "secret-token", &[])
         .await
         .expect("connect");
     let result = client
@@ -387,7 +240,7 @@ async fn call_tool_parses_a_single_json_text_item() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn call_tool_joins_plain_text_items() {
-    let server = FakeServer::start(|request| match handshake(request) {
+    let server = mcp_server(|request| match handshake(request) {
         Some(reply) => reply,
         None => Reply::result(
             request,
@@ -399,7 +252,7 @@ async fn call_tool_joins_plain_text_items() {
         ),
     });
 
-    let client = McpClient::connect(&server.url, "secret-token", &[])
+    let client = McpPluginClient::connect(&server.url(), "secret-token", &[])
         .await
         .expect("connect");
     let result = client
@@ -412,7 +265,7 @@ async fn call_tool_joins_plain_text_items() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn call_tool_reports_an_error_result() {
-    let server = FakeServer::start(|request| match handshake(request) {
+    let server = mcp_server(|request| match handshake(request) {
         Some(reply) => reply,
         None => Reply::result(
             request,
@@ -420,7 +273,7 @@ async fn call_tool_reports_an_error_result() {
         ),
     });
 
-    let client = McpClient::connect(&server.url, "secret-token", &[])
+    let client = McpPluginClient::connect(&server.url(), "secret-token", &[])
         .await
         .expect("connect");
     let error = client
@@ -434,7 +287,7 @@ async fn call_tool_reports_an_error_result() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_error_result_opening_with_the_invalid_params_code_is_invalid_arguments() {
-    let server = FakeServer::start(|request| match handshake(request) {
+    let server = mcp_server(|request| match handshake(request) {
         Some(reply) => reply,
         None => Reply::result(
             request,
@@ -442,7 +295,7 @@ async fn an_error_result_opening_with_the_invalid_params_code_is_invalid_argumen
         ),
     });
 
-    let client = McpClient::connect(&server.url, "secret-token", &[])
+    let client = McpPluginClient::connect(&server.url(), "secret-token", &[])
         .await
         .expect("connect");
     let error = client
@@ -456,7 +309,7 @@ async fn an_error_result_opening_with_the_invalid_params_code_is_invalid_argumen
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn responses_may_arrive_as_an_event_stream() {
-    let server = FakeServer::start(|request| {
+    let server = mcp_server(|request| {
         if let Some(reply) = handshake(request) {
             return reply;
         }
@@ -475,7 +328,7 @@ async fn responses_may_arrive_as_an_event_stream() {
         }
     });
 
-    let client = McpClient::connect(&server.url, "secret-token", &[])
+    let client = McpPluginClient::connect(&server.url(), "secret-token", &[])
         .await
         .expect("connect");
     let result = client
@@ -488,9 +341,9 @@ async fn responses_may_arrive_as_an_event_stream() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unauthorized_status_requires_authentication() {
-    let server = FakeServer::start(|_| Reply::json(401, json!({"error": "invalid_token"})));
+    let server = mcp_server(|_| Reply::json(401, json!({"error": "invalid_token"})));
 
-    let error = McpClient::connect(&server.url, "secret-token", &[])
+    let error = McpPluginClient::connect(&server.url(), "secret-token", &[])
         .await
         .expect_err("rejected");
 
@@ -516,8 +369,8 @@ async fn other_statuses_map_onto_plugin_codes() {
         (503, ErrorCode::ConnectorUnavailable),
     ];
     for (status, code) in cases {
-        let server = FakeServer::start(move |_| Reply::json(status, json!({})));
-        let error = McpClient::connect(&server.url, "secret-token", &[])
+        let server = mcp_server(move |_| Reply::json(status, json!({})));
+        let error = McpPluginClient::connect(&server.url(), "secret-token", &[])
             .await
             .expect_err("rejected");
         assert_eq!(error.code, code, "HTTP {status}: {}", error.message);
@@ -526,7 +379,7 @@ async fn other_statuses_map_onto_plugin_codes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_json_rpc_error_maps_onto_a_plugin_code() {
-    let server = FakeServer::start(|request| {
+    let server = mcp_server(|request| {
         if let Some(reply) = handshake(request) {
             return reply;
         }
@@ -541,7 +394,7 @@ async fn a_json_rpc_error_maps_onto_a_plugin_code() {
         )
     });
 
-    let client = McpClient::connect(&server.url, "secret-token", &[])
+    let client = McpPluginClient::connect(&server.url(), "secret-token", &[])
         .await
         .expect("connect");
     let invalid = client
@@ -565,7 +418,7 @@ async fn an_unreachable_server_is_unavailable() {
     let address = listener.local_addr().expect("read the bound address");
     drop(listener);
 
-    let error = McpClient::connect(&format!("http://{address}/mcp"), "secret-token", &[])
+    let error = McpPluginClient::connect(&format!("http://{address}/mcp"), "secret-token", &[])
         .await
         .expect_err("nothing listens");
 
@@ -575,11 +428,11 @@ async fn an_unreachable_server_is_unavailable() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_mcp_client_preserves_catalogue_metadata_and_complete_error_results() {
-    let server = FakeServer::start(|request| {
+    let server = mcp_server(|request| {
         if let Some(reply) = handshake(request) {
             return reply;
         }
-        if request.method() == "tools/list" {
+        if request.rpc_method() == "tools/list" {
             return Reply::result(
                 request,
                 json!({"tools":[{
@@ -603,7 +456,7 @@ async fn native_mcp_client_preserves_catalogue_metadata_and_complete_error_resul
             }),
         )
     });
-    let client = ansi_mcp::McpClient::connect(&server.url, "secret-token", &[])
+    let client = ansi_mcp::McpClient::connect(&server.url(), "secret-token", &[])
         .await
         .unwrap();
     let tools = client.list_tools().await.unwrap();
@@ -621,13 +474,13 @@ async fn native_mcp_client_preserves_catalogue_metadata_and_complete_error_resul
     assert_eq!(result["content"][2]["uri"], "file:///report");
     assert_eq!(result["structuredContent"]["partial"], true);
     assert_eq!(result["_meta"]["request"], "42");
-    let before = server.received().len();
+    let before = server.posted().len();
     let error = client
         .call_tool("inspect", &json!([1, 2]))
         .await
         .unwrap_err();
     assert_eq!(error.code, ansi_mcp::ErrorKind::InvalidArguments);
-    assert_eq!(server.received().len(), before);
+    assert_eq!(server.posted().len(), before);
     client.close().await;
 }
 
@@ -639,11 +492,11 @@ fn mcp_service_mount_retains_results_and_recovers_without_remote_reexecution() {
 
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("journal.sqlite");
-    let server = FakeServer::start(|request| {
+    let server = mcp_server(|request| {
         if let Some(reply) = handshake(request) {
             return reply;
         }
-        if request.method() == "tools/list" {
+        if request.rpc_method() == "tools/list" {
             return Reply::result(
                 request,
                 json!({"tools":[{
@@ -652,7 +505,7 @@ fn mcp_service_mount_retains_results_and_recovers_without_remote_reexecution() {
                 }]}),
             );
         }
-        assert_eq!(request.method(), "tools/call");
+        assert_eq!(request.rpc_method(), "tools/call");
         Reply::result(
             request,
             json!({
@@ -664,7 +517,7 @@ fn mcp_service_mount_retains_results_and_recovers_without_remote_reexecution() {
     let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
     let client = Arc::new(
         runtime
-            .block_on(ansi_mcp::McpClient::connect(&server.url, "token", &[]))
+            .block_on(ansi_mcp::McpClient::connect(&server.url(), "token", &[]))
             .unwrap(),
     );
     let mut tools = McpTool::discover(client, runtime).unwrap();
@@ -684,9 +537,9 @@ fn mcp_service_mount_retains_results_and_recovers_without_remote_reexecution() {
         ansi::host::services::Outcome::Succeeded(value)
         | ansi::host::services::Outcome::Failed(value) => panic!("unexpected outcome: {value}"),
     }
-    for request in server.received() {
+    for request in server.posted() {
         assert_ne!(
-            request.method(),
+            request.rpc_method(),
             "tools/call",
             "cancelled work must not be submitted"
         );
@@ -732,8 +585,8 @@ fn mcp_service_mount_retains_results_and_recovers_without_remote_reexecution() {
     let recovered = create().call("key", json!({})).unwrap();
     assert_eq!(recovered.id(), call.id());
     let mut calls = 0;
-    for request in server.received() {
-        if request.method() == "tools/call" {
+    for request in server.posted() {
+        if request.rpc_method() == "tools/call" {
             calls += 1;
         }
     }

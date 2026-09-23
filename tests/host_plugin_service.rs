@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -18,6 +18,7 @@ use ansi_plugin::{Grants, OAuthProvider, Permission, Source};
 use serde_json::{Value, json};
 
 mod support;
+use support::mcp::{FakeMcpServer, Reply, initialize_result};
 use support::now;
 
 struct Active;
@@ -28,97 +29,30 @@ impl AbortSignal for Active {
     }
 }
 
-#[derive(Clone, Debug)]
-struct Received {
-    bearer: Option<String>,
-    message: Value,
-}
-
-/// A fake MCP server and attachment endpoint on one port.
-struct FakeServer {
-    base: String,
-    received: Arc<Mutex<Vec<Received>>>,
-}
-
-impl FakeServer {
-    fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let received = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&received);
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else {
-                    return;
-                };
-                let log = Arc::clone(&log);
-                thread::spawn(move || serve_one(stream, &log));
-            }
-        });
-        FakeServer { base, received }
-    }
-
-    fn received(&self) -> Vec<Received> {
-        self.received.lock().unwrap().clone()
-    }
-}
-
-fn serve_one(mut stream: TcpStream, log: &Mutex<Vec<Received>>) {
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).is_err() || request_line.is_empty() {
-        return;
-    }
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_owned();
-    let path = parts.next().unwrap_or("").to_owned();
-    let mut length = 0;
-    let mut bearer = None;
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let line = line.trim_end();
-        if line.is_empty() {
-            break;
+/// A fake MCP server and attachment endpoint on one port, which accepts
+/// only the fresh access token.
+fn plugin_server() -> FakeMcpServer {
+    FakeMcpServer::start(|request| {
+        let message = &request.message;
+        if request.bearer() != Some("Bearer at-fresh") {
+            return Reply::json(401, json!({"error": "invalid_token"}));
         }
-        if let Some((name, value)) = line.split_once(':') {
-            if name.eq_ignore_ascii_case("content-length") {
-                length = value.trim().parse().unwrap_or(0);
-            }
-            if name.eq_ignore_ascii_case("authorization") {
-                bearer = Some(value.trim().to_owned());
-            }
+        if request.method == "GET" && request.path.starts_with("/attachments/") {
+            return Reply::json(
+                200,
+                json!({"attachmentId": "ATT1", "size": 5, "data": "aGVsbG8"}),
+            );
         }
-    }
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body).unwrap();
-    let message: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    log.lock().unwrap().push(Received {
-        bearer: bearer.clone(),
-        message: message.clone(),
-    });
-    let (status, body) = if bearer.as_deref() != Some("Bearer at-fresh") {
-        (401, json!({"error": "invalid_token"}).to_string())
-    } else if method == "GET" && path.starts_with("/attachments/") {
-        (
-            200,
-            json!({"attachmentId": "ATT1", "size": 5, "data": "aGVsbG8"}).to_string(),
-        )
-    } else if method == "GET" {
-        (405, String::new())
-    } else if method == "DELETE" {
-        (200, String::new())
-    } else {
+        match request.method.as_str() {
+            "GET" => return Reply::empty(405),
+            "DELETE" => return Reply::empty(200),
+            _post => {}
+        }
         let id = message["id"].clone();
-        match message["method"].as_str().unwrap_or("") {
+        let (status, body) = match request.rpc_method() {
             "initialize" => (
                 200,
-                json!({"jsonrpc": "2.0", "id": id, "result": {
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "fake", "version": "0"},
-                }})
-                .to_string(),
+                json!({"jsonrpc": "2.0", "id": id, "result": initialize_result()}).to_string(),
             ),
             "notifications/initialized" => (202, String::new()),
             "tools/list" => (
@@ -146,14 +80,14 @@ fn serve_one(mut stream: TcpStream, log: &Mutex<Vec<Received>>) {
                 )
             }
             other => panic!("unexpected method {other}"),
+        };
+        Reply {
+            status,
+            content_type: "application/json",
+            body,
+            session_id: None,
         }
-    };
-    let response = format!(
-        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(response.as_bytes()).unwrap();
-    let _ = stream.shutdown(Shutdown::Both);
+    })
 }
 
 #[derive(Default)]
@@ -207,7 +141,7 @@ commands:
 
 struct Fixture {
     _root: tempfile::TempDir,
-    server: FakeServer,
+    server: FakeMcpServer,
     workspace: PathBuf,
     journal: Arc<MemoryJournal>,
     config: ServiceConfig,
@@ -218,7 +152,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().expect("a temporary directory");
-        let server = FakeServer::start();
+        let server = plugin_server();
         let plugins_dir = root.path().join("plugins");
         fs::create_dir_all(plugins_dir.join("gmail")).unwrap();
         fs::write(
@@ -698,7 +632,7 @@ fn filesystem_tools_share_auth_and_enforce_manifest_grants() {
             initialized += 1;
         }
         if received.message["method"] == "tools/call" {
-            assert_eq!(received.bearer.as_deref(), Some("Bearer at-fresh"));
+            assert_eq!(received.bearer(), Some("Bearer at-fresh"));
             calls.push(received.message);
         }
     }

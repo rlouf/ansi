@@ -1607,16 +1607,11 @@ fn a_session_creates_and_steers_children_through_agents_files() {
 
     let files = thread::spawn(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        let actor = loop {
-            if let Ok(actor) = ansi::host::namespace_actor(&database, &session) {
-                break actor;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the session never ran a command"
-            );
-            thread::sleep(Duration::from_millis(50));
-        };
+        let actor = support::poll_until(
+            Duration::from_secs(20),
+            "the session never ran a command",
+            || ansi::host::namespace_actor(&database, &session).ok(),
+        );
         // The parent has run its command and is asking the model again.
         thread::sleep(Duration::from_millis(300));
         let mut client = Client::connect(&socket, &actor).expect("a 9P client attaches");
@@ -1660,18 +1655,16 @@ fn a_session_creates_and_steers_children_through_agents_files() {
             "{config}"
         );
 
-        let status = loop {
-            let status = String::from_utf8(client.read("agents/reviewer/status").expect("status"))
-                .expect("utf-8");
-            if status.contains("\"completed\"") {
-                break status;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the child never completed: {status}"
-            );
-            thread::sleep(Duration::from_millis(50));
-        };
+        let status = support::poll_until(
+            deadline.saturating_duration_since(std::time::Instant::now()),
+            "the child never completed",
+            || {
+                let status =
+                    String::from_utf8(client.read("agents/reviewer/status").expect("status"))
+                        .expect("utf-8");
+                status.contains("\"completed\"").then_some(status)
+            },
+        );
         assert!(status.contains("\"id\""), "{status}");
         assert_eq!(client.list("agents/reviewer/turns").expect("turns"), ["1"]);
         // A child's input is the brief its parent's request became, with
