@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 (
 set -e
 call --list | grep -Fx /tools/test/echo
