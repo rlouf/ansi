@@ -1,7 +1,14 @@
 //! Discovers the skills a workspace offers and folds them into an agent's
-//! instructions.
+//! instructions. Revisions check agents' skills against it when they are
+//! pinned, the root lists it, and the interactive frontend inspects it.
 
-use super::*;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use ansi_manifest::{AgentSpec, parse_skill};
+
+use crate::interpreter::SkillSummary;
 
 /// The skills a workspace offers, and what discovery had to skip.
 #[derive(Clone, Debug, Default)]
@@ -86,7 +93,7 @@ pub fn instructions_with_skills(agent: &AgentSpec, workspace: &Path) -> String {
     instructions
 }
 
-pub(super) fn skills_section(skills: &[&SkillSummary]) -> String {
+pub(crate) fn skills_section(skills: &[&SkillSummary]) -> String {
     let mut section = String::new();
     if skills.is_empty() {
         return section;

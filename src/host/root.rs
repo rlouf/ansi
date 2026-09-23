@@ -561,7 +561,7 @@ impl Listing for Revisions {
             })
         };
         let skills = view(move || {
-            let skills = super::interactive::discover_skills(revision.project_root());
+            let skills = super::skills::discover_skills(revision.project_root());
             Ok(line(&json!({
                 "skills": skills.skills,
                 "diagnostics": skills.diagnostics,

@@ -828,7 +828,7 @@ pub(super) fn plugin_grants(
     let mut grants = BTreeMap::new();
     for plugin in plugins {
         let name = plugin.manifest.name.as_str();
-        if agent.slug == crate::host::interactive::INTERACTIVE_AGENT {
+        if agent.slug == crate::host::INTERACTIVE_AGENT {
             grants.insert(
                 name.to_owned(),
                 ansi_plugin::Grants::new([

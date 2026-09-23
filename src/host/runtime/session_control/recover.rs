@@ -5,8 +5,8 @@
 //! is gone and nothing is re-run.
 use super::*;
 use crate::host::Projection;
-use crate::host::interactive::shell_command_event;
 use crate::host::projection::{TOOL_COMPLETED_EVENT, TOOL_FAILED_EVENT, TOOL_STARTED_EVENT};
+use crate::host::session_facts::shell_command_event;
 use crate::host::timeline::SHELL_COMMAND_EVENT;
 
 pub(in crate::host::runtime) fn recover_interrupted_children(

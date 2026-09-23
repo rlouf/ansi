@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::host::Projection;
-use crate::host::interactive::{
+use crate::host::session_facts::{
     ShellCommandRecord, fresh_session_id, session_name_event, shell_binding_event,
     shell_command_event, validate_session_name,
 };
