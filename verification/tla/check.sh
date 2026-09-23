@@ -36,6 +36,7 @@ configs=(
     "MC_safety|pass|quick"
     "MC_routing|pass|quick"
     "MC_waits|pass|quick"
+    "MC_waits_cancel|pass|quick"
     "MC_live_api|pass|default"
     "MC_safety_deep|pass|deep"
     "MC_attempt_bound|violates:AttemptBound|quick"
@@ -87,7 +88,7 @@ for entry in "${configs[@]}"; do
     echo "=== $name (expect $expect)"
     set +e
     java -XX:+UseParallelGC -Xmx"$heap" -cp "$jar" tlc2.TLC \
-        -workers "$workers" -deadlock -cleanup -metadir "$meta/$name" \
+        -workers "$workers" -deadlock -cleanup -noGenerateSpecTE -metadir "$meta/$name" \
         -config "$name.cfg" MC.tla > "$log" 2>&1
     status=$?
     set -e

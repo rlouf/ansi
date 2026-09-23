@@ -1,0 +1,167 @@
+# Verification
+
+What in ansi is proved, and how far. Three techniques, each used where it
+decides the question at hand:
+
+- **Kani** model-checks Rust functions for every input within stated bounds,
+  including every panic, overflow, and out-of-bounds access on the way.
+- **Exhaustive tests** enumerate a finite domain completely. For the
+  domains below that is a proof for those bounds, and it runs in CI; each
+  replaced a Kani harness that exhausted the solver.
+- **TLA+** checks the concurrency protocol of `ansi-dispatch`, which no
+  single function contains, over every interleaving of a bounded topology.
+
+Three defects were found and remain open; one more was found and fixed.
+They are listed last.
+
+## Running it
+
+```sh
+cargo install --locked kani-verifier && cargo kani setup   # once
+verification/kani.sh                 # Kani, about 20 minutes
+verification/tla/check.sh            # TLC, about 3 minutes (--quick, --deep)
+python3 verification/fnmatch_reference.py   # glob matching against CPython
+(cd verification/dispatch-repro && cargo test)   # open defects, reproduced
+```
+
+The exhaustive tests run with `cargo test --workspace` like any other.
+
+## Kani proofs
+
+Harnesses live beside the code they prove in `proofs.rs` modules compiled
+only under `cfg(kani)`, so ordinary builds never see them. All 15 pass.
+
+| Crate | Harness | Property |
+|---|---|---|
+| substrate | `digit_round_trips` | every nibble's digit parses back to it |
+| substrate | `only_lowercase_hex_parses` | a character parses only if it is the digit `to_hex` writes for its value |
+| substrate | `every_byte_round_trips` | each byte's two digits combine back into it, the body of the parse loop |
+| substrate | `malformed_frames_are_refused` | every string under 7 bytes is refused, with the right reason, before a digit is read |
+| dispatch | `queue_validation_agrees_with_table` | `validate_transition` accepts exactly `can_transition`'s edges |
+| dispatch | `queue_terminal_states_are_exactly_the_absorbing_ones` | completed, cancelled, dead-lettered, unhandled never move; every other state can |
+| dispatch | `queue_items_enter_unclaimed` | a new item is pending, available, or unhandled |
+| dispatch | `only_claimed_work_finishes` | completion and failure come only from `claimed` |
+| dispatch | `every_queue_state_can_finish` | every state reaches a terminal state in at most three edges |
+| dispatch | `attempts_run_once` | an attempt starts running, finishes once, never changes after |
+| dispatch | `permanent_failures_are_the_unretryable_ones` | exactly three failure codes are permanent |
+| dispatch | `policy_construction_checks_every_bound` | `RetryPolicy::new` accepts exactly the valid parameters |
+| dispatch | `retries_stop_at_the_limit` | a retry is permitted exactly below `max_attempts` |
+| dispatch | `delays_are_bounded` | every delay of every valid policy is a number in `[0, max]` |
+| dispatch | `millisecond_delays_are_bounded` | whole-millisecond delays never exceed the maximum |
+
+Together the substrate proofs establish the promise `hash.rs` opens with:
+an address string has exactly one spelling. The two delay proofs replace
+`f64::powf` with any function returning at least one, infinity included,
+so they hold for every conforming `powf`.
+
+## Exhaustive tests
+
+| Test | Domain | Property |
+|---|---|---|
+| `dispatch/src/routing/tests.rs` | every pattern of ≤5 characters over `ac-![]*?` against every candidate of ≤3 over `abc-]`: 5.8M pairs | the glob matcher equals a transcription of CPython's `fnmatch._translate`; `fnmatch_reference.py` checks both against CPython itself, 0 mismatches |
+| `dispatch/src/state/tests.rs` | every queue status, attempt status, failure code | stored spellings round-trip and are distinct |
+| `journal/tests/exhaustive.rs` | every history of ≤4 appends over 3 ids × 3 idempotency keys: 7,381 histories, real BLAKE3 | `MemoryJournal` output verifies against its head with cursors `1..=n` and no repeated id or key; every swap, repeat, or drop of an entry is caught |
+| `ninep/src/filesystem/tree/tests.rs` | every tree of two actors, an alias, a host mount, and ≤2 directories placed anywhere under any shadowing name | one step from any node inside an actor stays inside it, so by induction no walk of any length reaches another actor, the root, or a host mount |
+| `ninep/tests/codec.rs` | every write payload of ≤2 bytes | payloads round-trip and consume exactly their bytes |
+
+## TLA+ model of the dispatch runtime
+
+`verification/tla/Dispatch.tla` models ingest and routing (the unbound
+pending barrier included), direct session messages, claims with opaque
+tokens and exclusive leases, all-or-nothing lock acquisition, session and
+barrier ordering, the fenced attempt start, completion, failure with retry
+or dead-lettering, cancellation intent and finalization, lock suspension
+and resumption around waits, durable waits and continuations, lease
+renewal failure and the host's reaction, projection rebuild, and worker
+crash and lease expiry. Each action is one SQLite `IMMEDIATE` transaction
+or one host actor step, and cites the Rust lines it abstracts.
+
+| Property | Result |
+|---|---|
+| Queue and attempt histories follow `can_transition`; terminal states absorb | holds |
+| Fenced commits: a stale claim never starts or finishes an attempt; one current holder per item; lock mutual exclusion; no lock without an owner | holds |
+| Session serial and in order; barriers respected | holds |
+| Dead-lettering justified; cancellation wins its race; terminal items hold no claim or lock; suspended work holds nothing and resumes all-or-nothing | holds |
+| Every item eventually terminal (weak fairness), library use | holds |
+| Every item eventually terminal, as the host drives it | **fails**: defect 1 |
+| At most one running attempt per item; none once it is terminal | **fails**: defect 2 |
+| At most `max_attempts` attempts | **fails**: defect 3 |
+
+Bounds: two workers (one for liveness), two sessions, two lock keys, four
+tokens, three or four queue rows per topology, and a shared budget of one
+or two faults. Thirteen witness predicates confirm the passing invariants
+are not vacuous. The largest default run explores 714,283 distinct states;
+`--deep` explores 8.3M. Wall-clock time is abstracted to expiry and
+due-ness flags; payloads, publications, external effects, lanes, and
+multi-process SQLite access are not modeled. Configurations that reproduce
+a defect are marked `violates:<Property>` in `check.sh`; flip them to
+`pass` when it is fixed.
+
+## Defects
+
+Each open defect is reproduced through the public API in
+`verification/dispatch-repro`, whose tests assert the defective behavior
+and so fail once it is fixed.
+
+**1. A lease expiry strands the item and its whole session (host).** After
+a stall longer than the 60-second lease, `renew_due_agents`
+(`src/host/runtime/actor/refresh.rs:370-394`) calls `cancel_queue_item`
+while the expired claim row still exists, so it records only a
+cancellation request. `reconcile_expired_claims` then returns the item to
+`available`, and the worker's completion is refused as `ClaimNotCurrent`
+and dropped (`src/host/runtime/actor.rs:586-591`). Claiming skips items
+with a cancellation request (`crates/dispatch/src/sqlite/coordination.rs:377`),
+while an `available` item blocks every later item of its session
+(`:384-392`), and its attempt stays `running`. Only
+`finalize_next_requested_cancellation` clears it, which the host calls
+only when recovering interrupted children. A laptop sleeping through a
+turn is enough to trigger it.
+
+**2. Attempts orphaned by lease expiry stay `running`.** Re-claiming after
+an expiry starts attempt n+1 (`crates/dispatch/src/sqlite/attempts.rs:165-205`),
+but completion and failure close only the attempt carrying the current
+claim token (`:1538-1565`), so attempt n runs forever: two attempts are
+running at once, and a terminal item still reports a running attempt, so
+its session reads as running indefinitely.
+
+**3. `max_attempts` is not enforced across crashes.** The policy is
+consulted only when an attempt fails (`attempts.rs:1095-1099`), never when
+one starts. Every crash or expiry followed by a re-claim runs one more
+attempt: an interactive turn (`max_attempts` 1) re-runs after a crash, and
+a job that keeps crashing its worker is retried without limit.
+
+**4. Queue item ids collide across events (library only).** Ids join the
+event and agent ids with `_` (`crates/dispatch/src/identity.rs`), so the
+child of event `evt` routed to agent `a` and the pending row of a later
+event `evt_a` are both `qi_evt_a`. The later event is journaled, its
+pending row silently dropped by `ON CONFLICT DO NOTHING`, recovery cannot
+see it, and routing it is refused. The host mints `evt_<uuid>` ids, which
+cannot collide; other callers of `ansi-dispatch` can. The id format is
+pinned by the spec vectors, so it is left as is.
+
+**Fixed: the 9P decoder allocated what a length prefix claimed.** A
+19-byte `Twrite` claiming a `u32::MAX` payload made `rs9p` allocate 4 GiB
+inside the host before noticing the short read, aborting the host wherever
+memory is capped. Buffers now grow as bytes arrive
+(`vendor/rs9p/src/serialize.rs`); `crates/ninep/tests/codec.rs` decodes
+that frame under a 1 GiB limit.
+
+Lesser observations from the model: a cancellation landing between claim
+and start does not stop the start (the host claims and starts back to
+back, so it is not exposed); `Failed` and `RetryScheduled` are never
+produced, as failure goes straight to `available` or `dead_lettered`; and
+two queue edges, pending to completed and pending to cancelled, bypass
+`can_transition` by design (`crates/dispatch/src/sqlite/routing.rs:531-552`).
+
+## What is not verified
+
+- The 9P codec beyond payloads: decoding strings and name lists, and whole
+  messages, exhausts CBMC in 15 GB. Kani also panics compiling the 9P tree,
+  whose string-keyed maps reach an intrinsic it models with a different
+  signature, which is why confinement is an exhaustive test.
+- Canonical JSON and float rendering, which are pinned by the spec vectors
+  rather than proved.
+- The agent loop, model adapters, shell, executor, manifest parsing,
+  plugins, and the host beyond the dispatch protocol.
+- SQLite itself: the TLA+ model assumes each transaction is atomic and
+  serializable, which `IMMEDIATE` transactions provide.
