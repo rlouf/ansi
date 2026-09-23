@@ -52,7 +52,7 @@ pub use interactive::{
 };
 pub use journal_read::JournalRead;
 pub use local_server::LocalServer;
-pub use mcp::{McpClient, McpError};
+pub use mcp::{McpError, McpPluginClient};
 pub use owned_runtime::{OwnedRuntime, OwnedRuntimeStart, OwnershipError};
 pub use project_revision::{
     ActiveAgent, ActiveProjectStatus, ExecutorProfile, ExecutorReuse, Project, ProjectError,
