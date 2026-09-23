@@ -9,7 +9,8 @@ use tokio::{
 };
 
 use super::wire::{
-    CommandRequest, CommandResponse, ErrorCode, PROTOCOL_VERSION, ProtocolLimits, send_response,
+    CommandRequest, CommandResponse, ErrorCode, PROTOCOL_VERSION, ProtocolLimits, Responses,
+    send_response,
 };
 
 pub(super) enum InputLine {

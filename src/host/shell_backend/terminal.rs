@@ -2,8 +2,7 @@
 
 use super::ownership::Event;
 use super::{ShellBackend, expect};
-use serde::{Deserialize, Serialize};
-use serde_json::json;
+use ansi_shell_protocol::{Request as WireRequest, ResponseKind};
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,13 +15,7 @@ pub(in crate::host) struct Input {
 
 /// What a terminal frame asks of the VM's shell; the same words on the
 /// frontend's socket and in the controller protocol.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(in crate::host) enum Action {
-    Attach,
-    Poll,
-    Detach,
-}
+pub(in crate::host) use ansi_shell_protocol::TerminalAction as Action;
 
 pub(in crate::host) struct Request {
     pub(in crate::host) action: Action,
@@ -94,14 +87,21 @@ impl ShellBackend {
             }
             let incarnation = session.incarnation.clone();
             let request = |action: Action, frame: &Input| -> io::Result<(Vec<u8>, bool)> {
-                let response = expect(controller.request(json!({"type":"terminal", "session":incarnation,"action":action,"generation":generation,"data":frame.data,"rows":frame.rows,"columns":frame.columns}))?.wait(Duration::from_secs(5))?, "result")?;
-                let bytes = serde_json::from_str(
-                    response["output"]
-                        .as_str()
-                        .ok_or_else(|| io::Error::other("missing terminal output"))?,
-                )
-                .map_err(io::Error::other)?;
-                Ok((bytes, response["exit_code"].as_i64() == Some(0)))
+                let terminal = WireRequest::Terminal {
+                    id: String::new(),
+                    session: incarnation.clone(),
+                    action,
+                    data: frame.data.clone(),
+                    rows: frame.rows,
+                    columns: frame.columns,
+                    generation,
+                };
+                let response = expect(
+                    controller.request(terminal)?.wait(Duration::from_secs(5))?,
+                    ResponseKind::Result,
+                )?;
+                let bytes = serde_json::from_str(&response.output).map_err(io::Error::other)?;
+                Ok((bytes, response.exit_code == Some(0)))
             };
             let action = if session.attached {
                 Action::Poll

@@ -26,7 +26,7 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 use wire::{
-    CommandRequest, CommandResponse, ErrorCode, ProtocolLimits, ResponseKind,
+    CommandRequest, CommandResponse, ErrorCode, ProtocolLimits, ResponseKind, Responses,
     SESSION_START_TIMEOUT, send_response, write_responses,
 };
 

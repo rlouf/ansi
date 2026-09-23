@@ -140,7 +140,10 @@ shell provided by the **executor** crate (`crates/executor`) inside a Linux
 VM managed by the **shell** crate (`crates/shell`), one VM shared by the
 runtime with a persistent Bash per session; the host names the VM's
 controller once, at the process boundary, and the tests name a stand-in
-that runs the same protocol against a host Bash instead.
+that runs the same protocol against a host Bash instead. That protocol,
+one JSON line each way, is the **shell-protocol** crate
+(`crates/shell-protocol`), which the host and the controller both
+compile against.
 
 Into that VM the host serves a small filesystem over 9P (`crates/ninep`),
 composed per session by `host/environment` from the services in

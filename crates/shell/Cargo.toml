@@ -11,6 +11,7 @@ name = "ansi-shell"
 path = "src/main.rs"
 
 [dependencies]
+ansi-shell-protocol = { path = "../shell-protocol" }
 nix = { workspace = true, features = ["fs", "process", "signal", "user", "term"] }
 rustix = { workspace = true, features = ["termios"] }
 serde.workspace = true

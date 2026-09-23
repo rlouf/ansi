@@ -47,6 +47,7 @@ dependencies = [
  "ansi-mcp",
  "ansi-ninep",
  "ansi-plugin",
+ "ansi-shell-protocol",
  "ansi-substrate",
  "async-trait",
  "base64 0.22.1",
@@ -189,12 +190,21 @@ dependencies = [
 name = "ansi-shell"
 version = "0.1.0"
 dependencies = [
+ "ansi-shell-protocol",
  "nix",
  "rustix",
  "serde",
  "serde_json",
  "tokio",
  "tokio-vsock",
+]
+
+[[package]]
+name = "ansi-shell-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
