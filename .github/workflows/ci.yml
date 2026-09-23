@@ -41,6 +41,10 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal
+      # The CLI tests drive zsh as well as bash; macOS ships it, Ubuntu does not.
+      - name: Install zsh
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y zsh
       - name: Run tests
         run: cargo +stable test --workspace --all-targets --locked
       - name: Test VM setup and retry behavior
