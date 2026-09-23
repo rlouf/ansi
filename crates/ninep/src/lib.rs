@@ -19,6 +19,8 @@ mod filesystem;
 mod server;
 mod service;
 pub use service::{Control, Entry, Invocation, Listing, Reader, Service, Stream, View, Wake};
+#[cfg(kani)]
+mod proofs;
 
 use std::io;
 use std::path::{Path, PathBuf};

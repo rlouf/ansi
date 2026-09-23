@@ -568,3 +568,6 @@ impl fmt::Display for RetryPolicyError {
 }
 
 impl std::error::Error for RetryPolicyError {}
+
+#[cfg(kani)]
+mod proofs;
