@@ -13,6 +13,7 @@ use serde_json::{Map, Value};
 
 mod agents;
 pub mod backend;
+mod builtin_agent;
 mod codex_auth;
 mod documents;
 mod environment;
@@ -33,19 +34,20 @@ pub mod runtime;
 pub mod runtime_services;
 pub mod server;
 pub mod services;
+mod session_facts;
 pub mod session_index;
 mod shell_backend;
+mod skills;
 mod subagents;
 pub(crate) mod terminal;
 mod timeline;
 
 pub use backend::{Backend, BackendError, ProgressSource, RootClient, SubmittedTurn, TurnProgress};
+pub use builtin_agent::INTERACTIVE_AGENT;
 pub use codex_auth::{CodexAuthError, CredentialStore, codex_credentials};
 pub use environment::{namespace_actor, namespace_socket};
 pub use interactive::{
-    FollowedTurn, INTERACTIVE_AGENT, InteractiveAgent, InteractiveConfig, InteractiveHost,
-    InvocationContext, ShellCommandRecord, append_session_event, instructions_with_skills,
-    session_name_event, shell_binding_event, shell_command_event, validate_session_name,
+    FollowedTurn, InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext,
 };
 pub use journal_read::JournalRead;
 pub use local_server::LocalServer;
@@ -64,8 +66,13 @@ pub use runtime_services::{
     Scheduler, SchedulerError, SchedulerErrorKind, SystemClock, UuidIdSource, prepare_agent,
 };
 pub use server::{ApplicationState, Server};
+pub use session_facts::{
+    ShellCommandRecord, append_session_event, session_name_event, shell_binding_event,
+    shell_command_event, validate_session_name,
+};
 pub use session_index::{Selection, SessionIndexEntry, select_session, session_index};
 pub use shell_backend::configure_shell_controller;
+pub use skills::instructions_with_skills;
 
 /// Checks model profiles and verifies their endpoints before runtime startup.
 pub async fn check_project_models(revision: &ProjectRevision) -> Result<Vec<String>, String> {

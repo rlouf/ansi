@@ -9,54 +9,44 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use ansi_agent::Observation;
 use ansi_dispatch::{
-    Attempt, AttemptStatus, Dispatch, DispatchError, QueueItem, QueueItemId, QueueItemStatus,
+    Attempt, AttemptStatus, DispatchError, QueueItem, QueueItemId, QueueItemStatus,
 };
-use ansi_journal::{AppendOutcome, DraftEvent, Event};
-use ansi_manifest::{AgentSpec, parse_agent, parse_skill};
-use ansi_substrate::{Domain, Object, derive};
+use ansi_journal::Event;
+use ansi_manifest::{AgentSpec, parse_agent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::host::backend::{Backend, TurnProgress};
 use crate::host::projection::{MODEL_CALL_EVENT, Projection, tool_finished, tool_started};
-use crate::host::timeline::{self, NAME_EVENT};
+use crate::host::timeline;
 use crate::host::{JournalRead, LocalServer, ProjectRevision, host_model};
 use crate::interpreter::{
     ActivityKind, InterpreterActivity, InterpreterCommand, InterpreterError, InterpreterEvent,
     InterpreterInspection, InterpreterOutcome, InterpreterRequest, InterpreterSessionSummary,
-    SessionHost, SkillInspection, SkillSummary, StepBudget, TurnOutcome,
+    SessionHost, SkillInspection, StepBudget, TurnOutcome,
 };
 use crate::transcript::SessionError;
 
 mod activity;
+use crate::host::builtin_agent::built_in_agent;
+use crate::host::session_facts::*;
 use activity::*;
-mod events;
-pub use events::{
-    ShellCommandRecord, append_session_event, session_name_event, shell_binding_event,
-    shell_command_event, validate_session_name,
-};
 mod invocation;
 pub use invocation::{ExternalExecution, InvocationContext};
 mod sessions;
-mod skills;
 mod turn;
-pub use skills::instructions_with_skills;
-pub(crate) use skills::{SkillCatalog, discover_skills, unknown_skills};
+use crate::host::skills::{SkillCatalog, discover_skills};
 #[cfg(test)]
 mod tests;
 
-/// Names the built-in agent every plain `ansi` session runs.
-pub const INTERACTIVE_AGENT: &str = "interactive";
-const DEFAULT_INSTRUCTIONS: &str = "You are an expert coding assistant working inside ansi, an interactive session in the user's workspace. Use the tools to read, search, edit, and run things rather than guessing. Read a file before editing it. Keep working until the task is complete, then finish with a concise summary and the checks you ran.";
 const PROGRESS_POLL: Duration = Duration::from_millis(50);
 const SHELL_OBSERVATION_LIMIT: usize = 32_768;
-static SESSION_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Selects which agent an interactive session runs as.
 #[derive(Clone, Debug)]
@@ -651,28 +641,6 @@ impl SessionHost for InteractiveHost {
     }
 }
 
-/// Builds the built-in interactive agent. Skills are not part of its
-/// instructions: every agent gets its skill catalog at invocation time, see
-/// [`instructions_with_skills`].
-pub(crate) fn built_in_agent(
-    instructions: Option<&str>,
-    step_budget: StepBudget,
-) -> Result<AgentSpec, InterpreterError> {
-    let body = instructions
-        .unwrap_or(DEFAULT_INSTRUCTIONS)
-        .trim()
-        .to_owned();
-    let max_model_calls = match step_budget {
-        StepBudget::Unlimited => usize::MAX,
-        StepBudget::Limited(limit) => limit.get(),
-    };
-    let source = format!(
-        "---\nname: Interactive\ndescription: Answers a person in an ansi session.\nsession: shared\nmax_model_calls: {max_model_calls}\nretry:\n  max_attempts: 1\n---\n{body}\n"
-    );
-    parse_agent(INTERACTIVE_AGENT, source.as_bytes())
-        .map_err(|error| session_error(format!("cannot build the interactive agent: {error}")))
-}
-
 fn agent_with_model(
     agent: AgentSpec,
     model: Option<&ansi_manifest::ModelSpec>,
@@ -700,17 +668,6 @@ fn agent_with_model(
     let source = format!("---\n{metadata}---\n{}", agent.instructions);
     parse_agent(&agent.slug, source.as_bytes())
         .map_err(|error| session_error(format!("cannot override the agent model: {error}")))
-}
-
-pub(crate) fn fresh_session_id() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let nonce = SESSION_NONCE.fetch_add(1, Ordering::Relaxed);
-    let identity = format!("{nanos}:{}:{nonce}", std::process::id());
-    let address = derive(Domain::SessionName, identity.as_bytes()).to_hex();
-    format!("session-{}", &address[..16])
 }
 
 fn session_error(message: impl Into<String>) -> InterpreterError {

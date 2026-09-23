@@ -1,4 +1,6 @@
 use super::*;
+use crate::host::INTERACTIVE_AGENT;
+use crate::host::skills::{instructions_with_skills, unknown_skills};
 
 #[test]
 fn invocation_context_requires_an_explicit_mode_and_absolute_directory() {

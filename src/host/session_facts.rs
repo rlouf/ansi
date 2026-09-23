@@ -1,7 +1,24 @@
-//! The session facts a frontend appends: shell bindings, shell commands,
-//! names, and forks, as journal events.
+//! The session facts a frontend states and the runtime records: shell
+//! bindings, shell commands, names, and fresh session ids. Both the
+//! interactive frontend and the runtime's session control build them, so
+//! they live beneath both.
 
-use super::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ansi_dispatch::{Dispatch, DispatchError};
+use ansi_journal::{AppendOutcome, DraftEvent, Event};
+use ansi_substrate::{Domain, Object, derive};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::host::timeline::{self, NAME_EVENT};
+use crate::transcript::SessionError;
+
+static SESSION_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps executable history separate from proposals and unavailable outcomes.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -242,4 +259,16 @@ pub fn session_name_event(session: &str, name: Option<&str>, now_ms: i64) -> Eve
             turn_id: None,
         },
     )
+}
+
+/// Mints an id for a new session, unique across processes and time.
+pub(crate) fn fresh_session_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let nonce = SESSION_NONCE.fetch_add(1, Ordering::Relaxed);
+    let identity = format!("{nanos}:{}:{nonce}", std::process::id());
+    let address = derive(Domain::SessionName, identity.as_bytes()).to_hex();
+    format!("session-{}", &address[..16])
 }

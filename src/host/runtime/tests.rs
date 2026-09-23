@@ -92,7 +92,7 @@ fn plugin_grants_follow_the_agent_declaration() {
         directory: PathBuf::from("/plugins/gmail"),
     }];
     let interactive =
-        crate::host::interactive::built_in_agent(None, crate::interpreter::StepBudget::default())
+        crate::host::builtin_agent::built_in_agent(None, crate::interpreter::StepBudget::default())
             .unwrap();
     let grants = plugin_grants(&interactive, &installed);
     assert!(grants["gmail"].covers(ansi_plugin::Permission::Read));

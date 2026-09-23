@@ -17,7 +17,7 @@ use ansi_journal::DraftEvent;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
-use crate::host::interactive::{INTERACTIVE_AGENT, built_in_agent};
+use crate::host::builtin_agent::{INTERACTIVE_AGENT, built_in_agent};
 use crate::host::journal_read::JournalReaders;
 use crate::host::runtime_services::RuntimePaths;
 use crate::host::{ProjectRevision, Runtime, RuntimeError};
