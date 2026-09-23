@@ -64,7 +64,7 @@ pub use runtime_services::{
     Scheduler, SchedulerError, SchedulerErrorKind, SystemClock, UuidIdSource, prepare_agent,
 };
 pub use server::{ApplicationState, Server};
-pub use session_index::{SessionIndexEntry, session_index};
+pub use session_index::{Selection, SessionIndexEntry, select_session, session_index};
 pub use shell_backend::configure_shell_controller;
 
 /// Checks model profiles and verifies their endpoints before runtime startup.

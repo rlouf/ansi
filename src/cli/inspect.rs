@@ -6,14 +6,14 @@
 //! person saw in the REPL.
 
 use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use ansi_dispatch::{Dispatch, QueueItem};
 use ansi_journal::EventFilter;
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
-use crate::host::{Project, ProjectRevisionStore, Projection, validate_session_name};
+use crate::host::{Project, ProjectRevisionStore, Projection, Selection, validate_session_name};
 use crate::interpreter::InterpreterInspection;
 use crate::ui::render_inspection;
 use crate::ui::terminal::{SessionRow, session_line};
@@ -469,27 +469,16 @@ fn recorded_sessions(
 }
 
 fn resolve_session(sessions: &[SessionRow], selector: &str) -> Result<String, CliError> {
+    let candidates = sessions
+        .iter()
+        .map(|session| (session.id.as_str(), session.name.as_deref()));
     let selector = selector.trim();
-    let mut named = Vec::new();
-    let mut prefixed = Vec::new();
-    for session in sessions {
-        if session.id == selector {
-            return Ok(session.id.clone());
-        }
-        if session.name.as_deref() == Some(selector) {
-            named.push(session.id.clone());
-        }
-        if session.id.starts_with(selector) {
-            prefixed.push(session.id.clone());
-        }
-    }
-    let matches = if named.is_empty() { prefixed } else { named };
-    match matches.as_slice() {
-        [session] => Ok(session.clone()),
-        [] => Err(usage_error(format!(
+    match crate::host::select_session(candidates, selector) {
+        Selection::Unique(id) => Ok(id),
+        Selection::None => Err(usage_error(format!(
             "session {selector} does not exist in this workspace"
         ))),
-        _several => Err(usage_error(format!("session {selector} is ambiguous"))),
+        Selection::Ambiguous => Err(usage_error(format!("session {selector} is ambiguous"))),
     }
 }
 
@@ -558,29 +547,4 @@ pub(super) fn revision_store(database: &Path) -> ProjectRevisionStore {
             .unwrap_or_else(|| Path::new("."))
             .join("revisions"),
     )
-}
-
-pub(super) fn database_path(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> {
-    if let Some(path) = explicit {
-        return Ok(path);
-    }
-    if let Some(path) = std::env::var_os("ANSI_SESSION_STORE") {
-        return Ok(PathBuf::from(path));
-    }
-    let Some(home) = std::env::var_os("HOME") else {
-        return Err(usage_error(
-            "HOME is not set; pass --session-store to choose the runtime database",
-        ));
-    };
-    Ok(PathBuf::from(home).join(".ansi").join("ansi.sqlite"))
-}
-
-pub(super) fn canonical_workspace(path: Option<&Path>) -> Result<PathBuf, CliError> {
-    let path = path.unwrap_or_else(|| Path::new("."));
-    std::fs::canonicalize(path).map_err(|error| {
-        io_error(format!(
-            "could not resolve workspace {}: {error}",
-            path.display()
-        ))
-    })
 }

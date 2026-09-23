@@ -13,7 +13,9 @@ use super::delegation::configure_questions;
 use super::output::{CliOutput, EventEncoding, submit_interpreter_request};
 use super::session_control::{SessionAction, SessionControlClient};
 use super::{CliError, io_error, session_backend_error, usage_error};
-use crate::host::{InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext};
+use crate::host::{
+    InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext, Selection,
+};
 use crate::interpreter::{InterpreterRequest, SessionHost, StepBudget, TurnOutcome};
 use crate::ui::DetailHint;
 use crate::ui::terminal::{TurnHeader, background_process, read_prompt_input, runs_as_filter};
@@ -639,9 +641,9 @@ pub(super) fn attachment_database(
     selector: &str,
 ) -> Result<PathBuf, CliError> {
     if explicit.is_some() || env::var_os("ANSI_SESSION_STORE").is_some() {
-        return super::inspect::database_path(explicit);
+        return super::paths::database_path(explicit);
     }
-    let default = super::inspect::database_path(None)?;
+    let default = super::paths::database_path(None)?;
     let mut candidates = vec![default.clone()];
     if let Some(parent) = default.parent() {
         candidates.push(parent.join("vm.sqlite"));
@@ -656,18 +658,23 @@ pub(super) fn attachment_database(
         let projection = crate::host::projection::Projection::new(&dispatch);
         let names = projection.session_names().map_err(session_backend_error)?;
         let sessions = projection.first_turns().map_err(session_backend_error)?;
-        for id in sessions.keys() {
-            if id == selector
-                || (!selector.is_empty() && id.starts_with(selector))
-                || names.get(id).is_some_and(|name| name == selector)
-            {
-                if found.as_ref().is_some_and(|previous| previous != &database) {
-                    return Err(usage_error(
-                        "session selector matches multiple journals; pass --session-store PATH",
-                    ));
-                }
-                found = Some(database.clone());
+        let candidates = sessions
+            .keys()
+            .map(|id| (id.as_str(), names.get(id).map(String::as_str)));
+        match crate::host::select_session(candidates, selector) {
+            Selection::None => continue,
+            Selection::Ambiguous => {
+                return Err(usage_error(format!(
+                    "session {} is ambiguous",
+                    selector.trim()
+                )));
             }
+            Selection::Unique(_) if found.is_some() => {
+                return Err(usage_error(
+                    "session selector matches multiple journals; pass --session-store PATH",
+                ));
+            }
+            Selection::Unique(_) => found = Some(database.clone()),
         }
     }
     found.ok_or_else(|| {
@@ -677,22 +684,30 @@ pub(super) fn attachment_database(
     })
 }
 
+/// Connects to the runtime that serves `session`, starting one when none
+/// does, and returns the session's host, its database, and the control
+/// client that reached it.
 fn connect_control(
     shared: &SharedArgs,
     session: &str,
-) -> Result<(InteractiveHost, PathBuf), CliError> {
+) -> Result<
+    (
+        InteractiveHost,
+        PathBuf,
+        super::session_control::SessionControlClient,
+    ),
+    CliError,
+> {
     let database = attachment_database(shared.session_store.clone(), session)?;
     let client =
         super::session_control::SessionControlClient::ensure(&shared.workspace()?, &database)?;
     let host = InteractiveHost::connect_session(client.socket(), session)
         .map_err(session_backend_error)?;
-    Ok((host, database))
+    Ok((host, database, client))
 }
 
 pub(super) fn send(shared: SharedArgs, session: &str, text: String) -> Result<u8, CliError> {
-    let (host, database) = connect_control(&shared, session)?;
-    let client =
-        super::session_control::SessionControlClient::ensure(&shared.workspace()?, &database)?;
+    let (host, _database, client) = connect_control(&shared, session)?;
     client.call(super::session_control::SessionAction::Send {
         id: host.session_name(),
         text: &text,
@@ -706,7 +721,7 @@ pub(super) fn wait(
     session: &str,
     format: EventEncoding,
 ) -> Result<u8, CliError> {
-    let (host, database) = connect_control(&shared, session)?;
+    let (host, database, _client) = connect_control(&shared, session)?;
     let shared = SharedArgs {
         workspace: shared.workspace,
         session_store: Some(database),

@@ -84,3 +84,82 @@ pub fn session_index(
     }
     Ok(entries)
 }
+
+/// What a session selector names among a set of sessions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Selection {
+    /// Exactly one session.
+    Unique(String),
+    /// More than one session, none of them by its exact id.
+    Ambiguous,
+    /// No session.
+    None,
+}
+
+/// Resolves a selector the one way every lookup does: surrounding space is
+/// ignored, an exact id wins, then a session's exact name, then an id prefix.
+/// A name or prefix that fits more than one session is ambiguous, and an
+/// empty selector names nothing.
+pub fn select_session<'a>(
+    sessions: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    selector: &str,
+) -> Selection {
+    let selector = selector.trim();
+    if selector.is_empty() {
+        return Selection::None;
+    }
+    let mut named = Vec::new();
+    let mut prefixed = Vec::new();
+    for (id, name) in sessions {
+        if id == selector {
+            return Selection::Unique(id.to_owned());
+        }
+        if name == Some(selector) {
+            named.push(id);
+        }
+        if id.starts_with(selector) {
+            prefixed.push(id);
+        }
+    }
+    let mut matches = if named.is_empty() { prefixed } else { named };
+    matches.dedup();
+    match matches.as_slice() {
+        [id] => Selection::Unique((*id).to_owned()),
+        [] => Selection::None,
+        _several => Selection::Ambiguous,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Selection, select_session};
+
+    const SESSIONS: [(&str, Option<&str>); 3] = [
+        ("session-abc", Some("tests")),
+        ("session-abd", None),
+        ("session-xyz", Some("session-ab")),
+    ];
+
+    #[test]
+    fn an_exact_id_wins_then_a_name_then_a_unique_prefix() {
+        assert_eq!(
+            select_session(SESSIONS, " session-abd "),
+            Selection::Unique("session-abd".into())
+        );
+        assert_eq!(
+            select_session(SESSIONS, "session-ab"),
+            Selection::Unique("session-xyz".into())
+        );
+        assert_eq!(
+            select_session(SESSIONS, "session-x"),
+            Selection::Unique("session-xyz".into())
+        );
+    }
+
+    #[test]
+    fn a_shared_prefix_is_ambiguous_and_nothing_is_none() {
+        assert_eq!(select_session(SESSIONS, "session-a"), Selection::Ambiguous);
+        assert_eq!(select_session(SESSIONS, "other"), Selection::None);
+        assert_eq!(select_session(SESSIONS, "  "), Selection::None);
+    }
+}

@@ -132,7 +132,7 @@ fn rotate_session(arguments: &[&str]) -> Result<u8, CliError> {
     let cli = Cli::from_arg_matches(&matches).map_err(|error| usage_error(error.to_string()))?;
     protect_root_command_typos(&cli, arguments.contains(&"--"))?;
     if cli.command.is_some() {
-        reject_run_options(&cli.session)?;
+        reject_run_options(&matches)?;
     }
     if !cli.session.persistence.new_session || cli.session.shell_session.is_none() {
         return Err(usage_error("session rotation requires an integrated shell"));

@@ -109,22 +109,18 @@ fn resolve_session_id(
             ids.insert(id.clone());
         }
     }
-    if ids.contains(selector) {
-        return Ok(selector.to_owned());
+    let candidates = ids
+        .iter()
+        .map(|id| (id.as_str(), names.get(id).map(String::as_str)));
+    match crate::host::select_session(candidates, selector) {
+        crate::host::Selection::Unique(id) => Ok(id),
+        crate::host::Selection::Ambiguous => Err(RuntimeError::new(format!(
+            "ambiguous session ID {selector:?}; use a longer prefix"
+        ))),
+        crate::host::Selection::None => Err(RuntimeError::new(format!(
+            "unknown session ID {selector:?}"
+        ))),
     }
-    let mut selected = None;
-    for id in ids {
-        if !id.starts_with(selector) && names.get(&id).map(String::as_str) != Some(selector) {
-            continue;
-        }
-        if selected.is_some() {
-            return Err(RuntimeError::new(format!(
-                "ambiguous session ID {selector:?}; use a longer prefix"
-            )));
-        }
-        selected = Some(id);
-    }
-    selected.ok_or_else(|| RuntimeError::new(format!("unknown session ID {selector:?}")))
 }
 
 /// Whether a request only reads: listing or showing sessions, listing a
