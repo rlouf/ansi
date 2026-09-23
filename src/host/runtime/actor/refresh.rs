@@ -360,7 +360,9 @@ pub(in crate::host::runtime) fn retry_policy_for_agent(
 }
 
 /// Closes every attempt an expired claim left running, so its item can be
-/// retried, dead-lettered, or cancelled instead of blocking its session.
+/// retried, dead-lettered, or cancelled instead of blocking its session,
+/// then finishes every cancellation no claim or attempt is left to finish:
+/// one requested while a claim that never started an attempt was expiring.
 /// Runs after renewal, so a lease this runtime just lost is closed as the
 /// cancellation renewal requested rather than retried.
 pub(in crate::host::runtime) fn recover_abandoned_attempts(
@@ -377,6 +379,20 @@ pub(in crate::host::runtime) fn recover_abandoned_attempts(
             |agent| retry_policy_for_agent(agent, &state.revision),
         )?;
         if closed.is_none() {
+            break;
+        }
+        recovered = true;
+    }
+    loop {
+        let now_ms = current_time_ms()?;
+        let finished = dispatch.finalize_next_requested_cancellation(
+            ansi_dispatch::CancellationFinalizationIdentities::new(
+                runtime_identity(now_ms),
+                runtime_identity(now_ms),
+            ),
+            &format_timestamp(now_ms)?,
+        )?;
+        if finished.is_none() {
             return Ok(recovered);
         }
         recovered = true;
