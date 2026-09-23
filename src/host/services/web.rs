@@ -48,9 +48,7 @@ The underlying descriptor protocol remains available: open call bidirectionally,
     }
 
     fn execute(&self, input: Value, cancellation: Arc<AtomicBool>) -> io::Result<Outcome> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        let runtime = crate::host::io_runtime::io_runtime()?;
         let client = WebSearchClient::new(self.config.clone()).map_err(poison)?;
         let params = input
             .as_object()

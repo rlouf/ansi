@@ -20,6 +20,7 @@ mod environment;
 pub mod filesystem;
 mod host_model;
 pub mod interactive;
+mod io_runtime;
 pub mod journal_read;
 pub mod local_server;
 pub mod mcp;

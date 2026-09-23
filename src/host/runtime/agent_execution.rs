@@ -305,10 +305,7 @@ impl AgentExecutor {
         let capabilities = vec![ansi_agent::bash_capability()];
         let web_search = web_search_config(task, &model)?;
         let invocation = agent_invocation(task, model, base_directory)?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build();
-        let Ok(runtime) = runtime else {
+        let Ok(runtime) = crate::host::io_runtime::io_runtime() else {
             return Err(execution_failed("the native agent runtime cannot start"));
         };
         self.mount_tools(task, web_search)?;
