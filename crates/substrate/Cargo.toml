@@ -9,6 +9,8 @@ publish = false
 
 [dependencies]
 blake3.workspace = true
+# Exact: float rendering is part of the on-disk identity format.
+ryu = "=1.0.23"
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

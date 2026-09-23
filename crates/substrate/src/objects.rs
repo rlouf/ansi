@@ -400,9 +400,9 @@ fn python_number(number: &Number) -> Result<String, CanonicalJsonError> {
     let number = number
         .as_f64()
         .expect("is_f64 guarantees a finite binary64 value");
-    let text = Number::from_f64(number)
-        .expect("is_f64 guarantees a finite binary64 value")
-        .to_string();
+    // The shortest round-trip digits, from ryu pinned exactly in the
+    // manifest: this text is part of every content address.
+    let text = ryu::Buffer::new().format_finite(number).to_owned();
     let Some((mantissa, exponent)) = text.split_once('e') else {
         return Ok(fixed_float(text));
     };
