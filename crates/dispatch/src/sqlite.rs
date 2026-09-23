@@ -1,5 +1,6 @@
 //! Private SQLite persistence for journal-v0.
 
+mod abandoned;
 mod attempts;
 mod cancellation;
 mod coordination;
@@ -412,6 +413,14 @@ pub enum DispatchError {
         /// Carries the triggering event id.
         event_id: String,
     },
+    /// An ingress event id extends another's by `_`, so their queue item ids
+    /// could collide.
+    IngressEventIdOverlaps {
+        /// Carries the refused event id.
+        event_id: String,
+        /// Carries the retained event id it overlaps.
+        existing_event_id: String,
+    },
     /// A runtime-owned lifecycle event is missing or mistypes one field.
     InvalidLifecycleEvent {
         /// Carries the malformed lifecycle event id.
@@ -554,6 +563,10 @@ impl DispatchError {
             DispatchError::IngressAlreadyRouted {
                 event_id: _event_id,
             } => "ingress_already_routed",
+            DispatchError::IngressEventIdOverlaps {
+                event_id: _event_id,
+                existing_event_id: _existing_event_id,
+            } => "ingress_event_id_overlaps",
             DispatchError::InvalidLifecycleEvent {
                 event_id: _event_id,
                 field: _field,
@@ -660,6 +673,15 @@ impl fmt::Display for DispatchError {
             DispatchError::IngressAlreadyRouted { event_id } => write!(
                 formatter,
                 "ingress event {event_id:?} already has a different durable route"
+            ),
+            DispatchError::IngressEventIdOverlaps {
+                event_id,
+                existing_event_id,
+            } => write!(
+                formatter,
+                "ingress event id {event_id:?} overlaps retained event id \
+                 {existing_event_id:?}: one extends the other by `_`, so their \
+                 queue item ids could collide"
             ),
             DispatchError::InvalidLifecycleEvent { event_id, field } => write!(
                 formatter,
@@ -770,6 +792,10 @@ impl std::error::Error for DispatchError {
             } => None,
             DispatchError::IngressAlreadyRouted {
                 event_id: _event_id,
+            } => None,
+            DispatchError::IngressEventIdOverlaps {
+                event_id: _event_id,
+                existing_event_id: _existing_event_id,
             } => None,
             DispatchError::InvalidLifecycleEvent {
                 event_id: _event_id,

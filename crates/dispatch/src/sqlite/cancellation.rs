@@ -77,7 +77,9 @@ impl Dispatch {
     /// Makes cancellation intent durable and closes queued work immediately.
     ///
     /// Claimed work retains its live claim and returns `cancelling`; the worker
-    /// must observe the durable intent and record its terminal attempt. Pending,
+    /// must observe the durable intent and record its terminal attempt. Work
+    /// whose attempt an expired claim left running also returns `cancelling`,
+    /// and [`Dispatch::recover_next_abandoned_attempt`] closes both. Pending,
     /// available, and retry-scheduled work records intent and cancellation in
     /// one immediate transaction. Repeated calls return stable dispositions
     /// without replacing the first reason.
@@ -187,7 +189,11 @@ impl Dispatch {
                 (outcome.event, outcome.inserted)
             }
         };
-        if queue_item.status == QueueItemStatus::Claimed {
+        // A running attempt, live or abandoned by an expired claim, is closed
+        // with its item by its worker or by abandoned-attempt recovery.
+        if queue_item.status == QueueItemStatus::Claimed
+            || load_latest_running_attempt(&transaction, &queue_item.id)?.is_some()
+        {
             transaction
                 .commit()
                 .map_err(|database| database_error("commit cancellation intent", database))?;

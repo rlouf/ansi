@@ -376,6 +376,11 @@ fn claim_candidates(
                )
                AND queue.cancel_requested_event_id IS NULL
                AND NOT EXISTS (
+                 SELECT 1 FROM attempts AS running
+                 WHERE running.queue_item_id = queue.queue_item_id
+                   AND running.status = 'running'
+               )
+               AND NOT EXISTS (
                  SELECT 1 FROM queue_items AS barrier
                  WHERE barrier.input_cursor < queue.input_cursor
                    AND barrier.target_agent = ''
@@ -518,7 +523,7 @@ fn lease_deadline(now_ms: i64, lease_ms: u64) -> Result<i64, DispatchError> {
         .ok_or(DispatchError::InvalidCoordinationInput { field: "lease_ms" })
 }
 
-fn reconcile_expired_in_transaction(
+pub(super) fn reconcile_expired_in_transaction(
     connection: &Connection,
     now_ms: i64,
 ) -> Result<usize, DispatchError> {
