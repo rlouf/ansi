@@ -21,6 +21,16 @@ MainRow == (1 :> 1 @@ 2 :> 4)
 MainKids == (1 :> {2, 3} @@ 2 :> {4})
 MainCont == (s1 :> 6 @@ s2 :> 0)
 
+(* Core topology: Main without the wait continuation (rows 1..5).          *)
+CoreItems == 1..5
+CoreKind == [i \in CoreItems |-> MainKind[i]]
+CoreSess == [i \in CoreItems |-> MainSess[i]]
+CoreLocks == [i \in CoreItems |-> MainLocks[i]]
+CoreEvents == MainEvents
+CoreRow == MainRow
+CoreKids == MainKids
+CoreCont == (s1 :> 0 @@ s2 :> 0)
+
 (* Small topology for liveness (3 row slots, one worker-contended key):    *)
 (*   event 1 -> single row 1 (s1,{k1}); row 2 direct (s1,{k1});            *)
 (*   event 2 matches nothing -> row 3 becomes unhandled.                   *)
