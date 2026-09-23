@@ -1,5 +1,5 @@
 use super::*;
-use crate::interpreter::{CommandResult, InterpreterEvent};
+use crate::interpreter::{ActionSummary, CommandResult, InterpreterActivity, InterpreterEvent};
 
 #[test]
 fn subagent_counts_share_the_activity_stack_with_the_running_command() {
