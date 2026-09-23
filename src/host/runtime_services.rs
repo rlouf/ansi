@@ -1,4 +1,12 @@
-//! Reexports focused host services while preserving the existing public API.
+//! The services a runtime is assembled from, each testable without an actor:
+//! who owns a runtime and where its files live (`lifecycle`), when declared
+//! schedules fire (`scheduler`), how an agent invocation is prepared
+//! (`invocation`), the adapters that give the agent crate a clock, ids, and
+//! sinks (`adapters`), and what the journal says about a session's children
+//! (`delegation`).
+//!
+//! The re-exports below are the names the rest of the host and the binary
+//! use, so a service can be split without its callers changing.
 
 mod delegation;
 pub use delegation::{Delegation, TreeLimits};

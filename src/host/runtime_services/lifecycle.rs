@@ -1,23 +1,31 @@
-//! Owns runtime paths, process leases, and socket reconciliation.
+//! Who owns a runtime: the exclusive lease one process holds on a state
+//! directory, and the metadata document that tells clients which process
+//! that is and where its socket lives.
+//!
+//! Without the lease two servers could open one database; without the
+//! metadata a client could not find the socket. The paths both use are in
+//! `paths`, the failures they report in `error`, and the proof that a
+//! leftover socket is stale before it is removed in `socket`.
 
-use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 use serde::{Deserialize, Serialize};
 
 const RUNTIME_METADATA_SCHEMA_VERSION: u64 = 1;
-const RUNTIME_LOCK_NAME: &str = "runtime.lock";
-const RUNTIME_METADATA_NAME: &str = "runtime.json";
 const RUNTIME_METADATA_TEMP_NAME: &str = "runtime.json.tmp";
-const RUNTIME_SOCKET_NAME: &str = "runtime.sock";
-const RUNTIME_LOG_NAME: &str = "runtime.log";
-const ACTIVE_PROJECT_NAME: &str = "active-project.json";
-const DISPATCH_DATABASE_NAME: &str = "ansi.sqlite";
+
+mod error;
+mod paths;
+mod socket;
+pub use error::{RuntimeLifecycleError, RuntimeLifecycleErrorKind};
+pub use paths::RuntimePaths;
+pub(crate) use paths::{prepare_socket_dir, runtime_dir};
+pub use socket::{RuntimeSocketDisposition, RuntimeSocketReconciliation};
+use socket::{inspect_runtime_socket, reconcile_runtime_socket};
 
 /// Names the process mode recorded by one runtime owner.
 ///
@@ -55,125 +63,6 @@ pub enum RuntimePhase {
     Stopping,
 }
 
-/// Contains every path owned by the runtime lifecycle.
-///
-/// Durable state lives in the state directory. The two sockets live in a
-/// short per-user runtime directory keyed by the state directory, because a
-/// Unix socket path is capped near a hundred bytes and a database under a
-/// deep path could otherwise never be served. Clients learn the socket paths
-/// from the owner metadata rather than deriving them.
-///
-/// # Examples
-///
-/// ```
-/// let paths = ansi::host::runtime_services::RuntimePaths::new("/tmp/project/.ansi");
-/// assert_eq!(paths.dispatch(), std::path::Path::new("/tmp/project/.ansi/ansi.sqlite"));
-/// assert_eq!(paths.socket().parent(), Some(paths.socket_dir()));
-/// ```
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RuntimePaths {
-    state_dir: PathBuf,
-    lock: PathBuf,
-    metadata: PathBuf,
-    socket_dir: PathBuf,
-    socket: PathBuf,
-    log: PathBuf,
-    active_project: PathBuf,
-    dispatch: PathBuf,
-}
-
-impl RuntimePaths {
-    /// Gives independently selected databases distinct runtime owners and sockets.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let paths = ansi::host::runtime_services::RuntimePaths::for_database("state.sqlite")?;
-    /// assert!(paths.dispatch().is_absolute());
-    /// assert!(paths.dispatch().ends_with("state.sqlite"));
-    /// # Ok::<(), std::io::Error>(())
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns [`io::Error`] when the database cannot be resolved to an absolute path.
-    pub fn for_database(database: impl AsRef<Path>) -> io::Result<Self> {
-        let database = resolved_state_dir(&std::path::absolute(database)?);
-        let directory = database
-            .parent()
-            .ok_or_else(|| io::Error::other("the database has no parent directory"))?;
-        let mut paths =
-            if database.file_name() == Some(std::ffi::OsStr::new(DISPATCH_DATABASE_NAME)) {
-                Self::new(directory)
-            } else {
-                let identity = blake3::hash(database.as_os_str().as_encoded_bytes()).to_hex();
-                Self::new(directory.join(format!(".ansi-runtime-{}", &identity[..16])))
-            };
-        paths.dispatch = database;
-        Ok(paths)
-    }
-
-    /// Derives lifecycle entries beneath one resolved state directory.
-    pub fn new(state_dir: impl AsRef<Path>) -> Self {
-        let state_dir = state_dir.as_ref().to_path_buf();
-        let socket_dir = socket_dir(&state_dir);
-        Self {
-            lock: state_dir.join(RUNTIME_LOCK_NAME),
-            metadata: state_dir.join(RUNTIME_METADATA_NAME),
-            socket: socket_dir.join(RUNTIME_SOCKET_NAME),
-            log: state_dir.join(RUNTIME_LOG_NAME),
-            active_project: state_dir.join(ACTIVE_PROJECT_NAME),
-            dispatch: state_dir.join(DISPATCH_DATABASE_NAME),
-            state_dir,
-            socket_dir,
-        }
-    }
-
-    /// Returns the directory containing native runtime state.
-    pub fn state_dir(&self) -> &Path {
-        &self.state_dir
-    }
-
-    /// Returns the owner-only directory holding both lifecycle sockets.
-    pub fn socket_dir(&self) -> &Path {
-        &self.socket_dir
-    }
-
-    /// Returns the persistent advisory-lock path.
-    pub fn lock(&self) -> &Path {
-        &self.lock
-    }
-
-    /// Returns the atomically replaced owner-metadata path.
-    pub fn metadata(&self) -> &Path {
-        &self.metadata
-    }
-
-    /// Returns the runtime's socket: its namespace, served over 9P, where a
-    /// client attaches by session id to read and steer a session through
-    /// the same files the session's own shell sees, or by no name to reach
-    /// the runtime's journal, project, and controls.
-    pub fn socket(&self) -> &Path {
-        &self.socket
-    }
-
-    /// Returns the detached-runtime diagnostics path.
-    pub fn log(&self) -> &Path {
-        &self.log
-    }
-
-    /// Returns the atomically replaced active project revision document.
-    pub fn active_project(&self) -> &Path {
-        &self.active_project
-    }
-
-    /// Returns the durable native Dispatch database path.
-    pub fn dispatch(&self) -> &Path {
-        &self.dispatch
-    }
-}
-
-/// Records the identity and filesystem contract of one runtime owner.
 ///
 /// # Examples
 ///
@@ -237,8 +126,8 @@ impl RuntimeMetadata {
             mode,
             phase,
             project_root: project_root.as_ref().to_path_buf(),
-            state_dir: paths.state_dir.clone(),
-            socket: paths.socket.clone(),
+            state_dir: paths.state_dir().to_path_buf(),
+            socket: paths.socket().to_path_buf(),
             started_at_ms,
         }
     }
@@ -283,118 +172,6 @@ impl RuntimeMetadata {
             )
         })
     }
-}
-
-/// Classifies one native runtime lifecycle failure.
-///
-/// # Examples
-///
-/// ```
-/// let kind = ansi::host::runtime_services::RuntimeLifecycleErrorKind::LeaseHeld;
-/// assert_eq!(kind.reason(), "lease_held");
-/// ```
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RuntimeLifecycleErrorKind {
-    /// The state directory cannot be created or inspected safely.
-    StateDirectory,
-    /// The socket directory cannot be created or is not owner-only.
-    SocketDirectory,
-    /// The persistent lease file cannot be opened or locked.
-    Lease,
-    /// Another process currently owns the lifecycle lease.
-    LeaseHeld,
-    /// Owner metadata cannot be encoded, committed, or read.
-    Metadata,
-    /// A lifecycle socket path contains a non-socket entry.
-    SocketOccupied,
-    /// A lifecycle socket accepts connections without this lease owner.
-    SocketLive,
-    /// A lifecycle socket cannot be inspected safely.
-    SocketInspect,
-    /// A proven stale lifecycle socket cannot be removed.
-    SocketCleanup,
-}
-
-impl RuntimeLifecycleErrorKind {
-    /// Returns the stable machine-readable failure reason.
-    pub fn reason(self) -> &'static str {
-        match self {
-            RuntimeLifecycleErrorKind::StateDirectory => "state_directory",
-            RuntimeLifecycleErrorKind::SocketDirectory => "socket_directory",
-            RuntimeLifecycleErrorKind::Lease => "lease",
-            RuntimeLifecycleErrorKind::LeaseHeld => "lease_held",
-            RuntimeLifecycleErrorKind::Metadata => "metadata",
-            RuntimeLifecycleErrorKind::SocketOccupied => "socket_occupied",
-            RuntimeLifecycleErrorKind::SocketLive => "socket_live",
-            RuntimeLifecycleErrorKind::SocketInspect => "socket_inspect",
-            RuntimeLifecycleErrorKind::SocketCleanup => "socket_cleanup",
-        }
-    }
-}
-
-/// Reports why a runtime lease, metadata, or stale socket operation failed.
-#[derive(Debug)]
-pub struct RuntimeLifecycleError {
-    kind: RuntimeLifecycleErrorKind,
-    path: PathBuf,
-    detail: String,
-}
-
-impl RuntimeLifecycleError {
-    fn new(kind: RuntimeLifecycleErrorKind, path: &Path, detail: impl Into<String>) -> Self {
-        Self {
-            kind,
-            path: path.to_path_buf(),
-            detail: detail.into(),
-        }
-    }
-
-    /// Returns the structured lifecycle failure class.
-    pub fn kind(&self) -> RuntimeLifecycleErrorKind {
-        self.kind
-    }
-
-    /// Returns the stable machine-readable failure reason.
-    pub fn reason(&self) -> &'static str {
-        self.kind.reason()
-    }
-}
-
-impl fmt::Display for RuntimeLifecycleError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{} at '{}': {}",
-            self.reason(),
-            self.path.display(),
-            self.detail
-        )
-    }
-}
-
-impl std::error::Error for RuntimeLifecycleError {}
-
-/// Reports how one lifecycle socket changed during stale reconciliation.
-///
-/// # Examples
-///
-/// ```
-/// let disposition = ansi::host::runtime_services::RuntimeSocketDisposition::Missing;
-/// assert_eq!(disposition, ansi::host::runtime_services::RuntimeSocketDisposition::Missing);
-/// ```
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RuntimeSocketDisposition {
-    /// No filesystem entry existed.
-    Missing,
-    /// A Unix socket that refused connections was removed.
-    RemovedStale,
-}
-
-/// Reports stale reconciliation for both lifecycle endpoints.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RuntimeSocketReconciliation {
-    /// Reports the runtime socket's disposition.
-    pub runtime: RuntimeSocketDisposition,
 }
 
 /// Owns the exclusive advisory lease for one project runtime.
@@ -469,7 +246,7 @@ impl RuntimeLease {
     /// Returns [`RuntimeLifecycleError`] when the document does not describe
     /// these lifecycle paths or cannot be durably replaced.
     pub fn write_metadata(&self, metadata: &RuntimeMetadata) -> Result<(), RuntimeLifecycleError> {
-        if metadata.state_dir != self.paths.state_dir || metadata.socket != self.paths.socket {
+        if metadata.state_dir != self.paths.state_dir() || metadata.socket != self.paths.socket() {
             return Err(RuntimeLifecycleError::new(
                 RuntimeLifecycleErrorKind::Metadata,
                 self.paths.metadata(),
@@ -640,83 +417,6 @@ fn sweep_shell_locks(state_dir: &Path) {
     }
 }
 
-/// Keys the socket directory by the state directory it serves, so a
-/// restarted server finds its own stale sockets and two databases never share
-/// sockets. The directory sits under the per-user runtime directory, which is
-/// short on every platform where the state directory might not be.
-fn socket_dir(state_dir: &Path) -> PathBuf {
-    let resolved = resolved_state_dir(state_dir);
-    let key = blake3::hash(resolved.as_os_str().as_encoded_bytes()).to_hex();
-    runtime_dir().join(format!("ansi-{}", &key[..16]))
-}
-
-/// Resolves the state directory the same way before and after it exists, so
-/// the server that creates it and the clients that find it agree on the key.
-fn resolved_state_dir(state_dir: &Path) -> PathBuf {
-    let mut current = state_dir.to_path_buf();
-    if current.is_relative()
-        && let Ok(working_directory) = std::env::current_dir()
-    {
-        current = working_directory.join(current);
-    }
-    let mut missing = Vec::new();
-    loop {
-        if let Ok(mut resolved) = fs::canonicalize(&current) {
-            for component in missing.iter().rev() {
-                resolved.push(component);
-            }
-            return resolved;
-        }
-        let (Some(name), Some(parent)) = (current.file_name(), current.parent()) else {
-            return state_dir.to_path_buf();
-        };
-        missing.push(name.to_os_string());
-        current = parent.to_path_buf();
-    }
-}
-
-pub(crate) fn runtime_dir() -> PathBuf {
-    for variable in ["XDG_RUNTIME_DIR", "TMPDIR"] {
-        if let Some(directory) = std::env::var_os(variable)
-            && !directory.is_empty()
-        {
-            return PathBuf::from(directory);
-        }
-    }
-    PathBuf::from("/tmp")
-}
-
-/// Creates the socket directory and refuses one this user does not own or
-/// that others can enter, since the runtime directory may be shared.
-pub(crate) fn prepare_socket_dir(paths: &RuntimePaths) -> Result<(), RuntimeLifecycleError> {
-    let directory = paths.socket_dir();
-    let socket_error = |message: String| {
-        RuntimeLifecycleError::new(
-            RuntimeLifecycleErrorKind::SocketDirectory,
-            directory,
-            message,
-        )
-    };
-    fs::create_dir_all(directory).map_err(|error| socket_error(error.to_string()))?;
-    let metadata =
-        fs::symlink_metadata(directory).map_err(|error| socket_error(error.to_string()))?;
-    if !metadata.is_dir() {
-        return Err(socket_error(
-            "the socket path is not a directory".to_owned(),
-        ));
-    }
-    if metadata.uid() != rustix::process::geteuid().as_raw() {
-        return Err(socket_error(
-            "the socket directory belongs to another user".to_owned(),
-        ));
-    }
-    if metadata.permissions().mode() & 0o777 != 0o700 {
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
-            .map_err(|error| socket_error(error.to_string()))?;
-    }
-    Ok(())
-}
-
 fn write_runtime_metadata(
     paths: &RuntimePaths,
     metadata: &RuntimeMetadata,
@@ -786,78 +486,6 @@ fn write_runtime_metadata_file(
     file.sync_all().map_err(|error| {
         RuntimeLifecycleError::new(RuntimeLifecycleErrorKind::Metadata, path, error.to_string())
     })
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RuntimeSocketInspection {
-    Missing,
-    Stale,
-}
-
-fn inspect_runtime_socket(path: &Path) -> Result<RuntimeSocketInspection, RuntimeLifecycleError> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            if error.kind() == io::ErrorKind::NotFound {
-                return Ok(RuntimeSocketInspection::Missing);
-            }
-            return Err(RuntimeLifecycleError::new(
-                RuntimeLifecycleErrorKind::SocketInspect,
-                path,
-                error.to_string(),
-            ));
-        }
-    };
-    if !metadata.file_type().is_socket() {
-        return Err(RuntimeLifecycleError::new(
-            RuntimeLifecycleErrorKind::SocketOccupied,
-            path,
-            "the lifecycle socket path contains a non-socket entry",
-        ));
-    }
-    match UnixStream::connect(path) {
-        Ok(stream) => {
-            drop(stream);
-            Err(RuntimeLifecycleError::new(
-                RuntimeLifecycleErrorKind::SocketLive,
-                path,
-                "the lifecycle socket accepts connections",
-            ))
-        }
-        Err(error) => {
-            let kind = error.kind();
-            if kind == io::ErrorKind::ConnectionRefused {
-                return Ok(RuntimeSocketInspection::Stale);
-            }
-            if kind == io::ErrorKind::NotFound {
-                return Ok(RuntimeSocketInspection::Missing);
-            }
-            Err(RuntimeLifecycleError::new(
-                RuntimeLifecycleErrorKind::SocketInspect,
-                path,
-                error.to_string(),
-            ))
-        }
-    }
-}
-
-fn reconcile_runtime_socket(
-    path: &Path,
-    inspection: RuntimeSocketInspection,
-) -> Result<RuntimeSocketDisposition, RuntimeLifecycleError> {
-    match inspection {
-        RuntimeSocketInspection::Missing => Ok(RuntimeSocketDisposition::Missing),
-        RuntimeSocketInspection::Stale => {
-            fs::remove_file(path).map_err(|error| {
-                RuntimeLifecycleError::new(
-                    RuntimeLifecycleErrorKind::SocketCleanup,
-                    path,
-                    error.to_string(),
-                )
-            })?;
-            Ok(RuntimeSocketDisposition::RemovedStale)
-        }
-    }
 }
 
 #[cfg(test)]
