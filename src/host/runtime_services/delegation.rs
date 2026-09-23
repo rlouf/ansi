@@ -120,7 +120,7 @@ pub(crate) fn delegations(
 ) -> Result<Vec<Delegation>, DispatchError> {
     let mut children = BTreeMap::new();
     for event in dispatch.list_events(&EventFilter {
-        event_type: Some("session.message.requested".to_owned()),
+        event_type: Some(ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED.to_owned()),
         ..EventFilter::default()
     })? {
         let Some(child) = delegation_of(&event)? else {
@@ -135,7 +135,7 @@ pub(crate) fn delegations(
 pub(crate) fn delegation_of(
     event: &ansi_journal::Event,
 ) -> Result<Option<Delegation>, DispatchError> {
-    if event.event_type != "session.message.requested" {
+    if event.event_type != ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED {
         return Ok(None);
     }
     let Some(context) = event.payload.get("context") else {

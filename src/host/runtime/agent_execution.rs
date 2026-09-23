@@ -383,7 +383,8 @@ impl AgentExecutor {
             publishable_events,
             authored_base_directory: None,
             working_directory: Some("/".to_owned()),
-            runtime_controls: if task.event.event_type == "session.message.requested"
+            runtime_controls: if task.event.event_type
+                == ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED
                 || task.invocation.is_shell()
             {
                 ansi_agent::RuntimeControls::Disabled

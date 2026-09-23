@@ -239,7 +239,7 @@ fn published_event_origin(
 ) -> Result<Option<(String, Option<String>)>, RuntimeError> {
     let chain = dispatch.causal_chain(&event.id)?;
     for ancestor in chain.into_iter().rev() {
-        if ancestor.event_type != "runtime.attempt.completed" {
+        if ancestor.event_type != ansi_dispatch::event_types::ATTEMPT_COMPLETED {
             continue;
         }
         let Some(revision_id) = ancestor

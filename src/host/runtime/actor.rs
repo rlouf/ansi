@@ -120,7 +120,7 @@ impl JournalIndex {
                 self.cursor = self.cursor.max(cursor);
             }
             match event.event_type.as_str() {
-                "session.message.requested" => {
+                ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED => {
                     if let Some(child) = crate::host::runtime_services::delegation_of(&event)? {
                         self.children
                             .entry(child.session_id.clone())

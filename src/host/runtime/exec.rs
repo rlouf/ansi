@@ -185,7 +185,9 @@ impl Runtime {
                 QueueItemStatus::Completed => {
                     let events = dispatch
                         .list_events(&EventFilter {
-                            event_type: Some("runtime.attempt.completed".to_owned()),
+                            event_type: Some(
+                                ansi_dispatch::event_types::ATTEMPT_COMPLETED.to_owned(),
+                            ),
                             caused_by: Some(identity),
                             ..EventFilter::default()
                         })

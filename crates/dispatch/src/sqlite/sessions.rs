@@ -219,7 +219,7 @@ fn session_message_requested_event(
     );
     Event {
         id: identity.id().to_owned(),
-        event_type: "session.message.requested".to_owned(),
+        event_type: crate::event_types::SESSION_MESSAGE_REQUESTED.to_owned(),
         source: "user".to_owned(),
         payload,
         idempotency_key: request.idempotency_key.clone(),

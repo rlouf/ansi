@@ -56,7 +56,7 @@ impl Subagents {
         journal: &dyn JournalRead,
     ) -> Result<SubagentActivity, DispatchError> {
         for event in journal.list_events(&EventFilter {
-            event_type: Some("session.message.requested".to_owned()),
+            event_type: Some(ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED.to_owned()),
             after_cursor: self.cursor,
             ..EventFilter::default()
         })? {
