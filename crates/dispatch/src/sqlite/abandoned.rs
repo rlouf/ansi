@@ -13,8 +13,8 @@ use ansi_journal::Event;
 use rusqlite::{OptionalExtension, TransactionBehavior};
 
 use super::attempts::{
-    failed_attempt_event, failed_queue_disposition_event, load_latest_running_attempt,
-    AttemptFailureFields,
+    AttemptFailureFields, failed_attempt_event, failed_queue_disposition_event,
+    load_latest_running_attempt,
 };
 use super::cancellation::live_cancelled_events;
 use super::coordination::reconcile_expired_in_transaction;
@@ -23,7 +23,7 @@ use super::journal::{
 };
 use super::projection::index_event;
 use super::routing::load_queue_item;
-use super::{corrupt_projection, database_error, Dispatch, DispatchError};
+use super::{Dispatch, DispatchError, corrupt_projection, database_error};
 use crate::dispatch::RuntimeEventIdentity;
 use crate::identity::QueueItemId;
 use crate::state::{AttemptFailureCode, QueueItemStatus, RetryPolicy};
@@ -116,8 +116,15 @@ impl Dispatch {
             QueueItemStatus::Available | QueueItemStatus::Claimed
                 if queue_item.cancellation_requested_event_id.is_some() =>
             {
-                live_cancelled_events(&identities, &input, &queue_item, &attempt, finished_at, None)
-                    .to_vec()
+                live_cancelled_events(
+                    &identities,
+                    &input,
+                    &queue_item,
+                    &attempt,
+                    finished_at,
+                    None,
+                )
+                .to_vec()
             }
             QueueItemStatus::Available | QueueItemStatus::Claimed => {
                 // Reconciliation made the item available without a journal
