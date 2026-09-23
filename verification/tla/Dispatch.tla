@@ -39,6 +39,7 @@ CONSTANTS
     MaxCancels,     \* bound: external cancel_queue_item calls
     MaxSuspends,    \* bound: suspend_claim_locks calls
     MaxRebuilds,    \* bound: projection rebuilds
+    MaxFaults,      \* bound on the total of the five kinds above
     FinalizeAnytime,\* TRUE : a Dispatch client may call
                     \*        finalize_next_requested_cancellation at any time
                     \* FALSE: only what the host does (recover:161-176)
@@ -162,6 +163,9 @@ FreeToks == Tokens \ UsedToks
 
 \* Deleting a claim row cascades to its locks (sqlite.rs:144-145, FK ON).
 DropLocksOf(t) == [k \in Keys |-> IF lock[k] = t THEN NoTok ELSE lock[k]]
+
+Faults == crashes + stalls + cancels + suspends + rebuilds
+FaultOK == Faults < MaxFaults
 
 SetAttempt(i, n, s) == [att EXCEPT ![i][n] = [st |-> s, tok |-> NoTok]]
 
@@ -436,7 +440,7 @@ Fail(w) ==
 (* rows but keeps the claim.  The host marks the agent paused whatever the *)
 (* result (recover:239-244).                                               *)
 Suspend(w) ==
-    /\ ws[w] = "running" /\ suspends < MaxSuspends
+    /\ ws[w] = "running" /\ suspends < MaxSuspends /\ FaultOK
     /\ suspends' = suspends + 1
     /\ lock' = IF Current(w) THEN DropLocksOf(wTok[w]) ELSE lock
     /\ ws' = [ws EXCEPT ![w] = "suspended"]
@@ -481,7 +485,7 @@ HostRenewFails(w) ==
 
 (* External cancel_queue_item (user / session cancellation).               *)
 CancelItem(i) ==
-    /\ cancels < MaxCancels /\ st[i] # "none"
+    /\ cancels < MaxCancels /\ FaultOK /\ st[i] # "none"
     /\ cancels' = cancels + 1
     /\ CancelEffect(i)
     /\ UNCHANGED <<cur, nextCur, due, claim, lock, att, wait, ws, wItem, wTok,
@@ -514,7 +518,7 @@ Finalize(i) ==
 (* only on restart recovery with interrupted child work, after which the   *)
 (* host finalizes every requested cancellation (recover:140-176).          *)
 Rebuild ==
-    /\ rebuilds < MaxRebuilds
+    /\ rebuilds < MaxRebuilds /\ FaultOK
     /\ rebuilds' = rebuilds + 1
     /\ claim' = [i \in Items |-> NoClaim]
     /\ lock' = [k \in Keys |-> NoTok]
@@ -547,7 +551,7 @@ Rebuild ==
 
 (* A worker thread or the whole runtime dies; its claim row survives.      *)
 Crash(w) ==
-    /\ ws[w] # "idle" /\ crashes < MaxCrashes
+    /\ ws[w] # "idle" /\ crashes < MaxCrashes /\ FaultOK
     /\ crashes' = crashes + 1
     /\ GoIdle(w)
     /\ UNCHANGED <<st, cur, nextCur, cancelReq, due, claim, lock, att, wait,
@@ -568,7 +572,7 @@ ExpireOrphan(i) ==
 
 ExpireStalled(i) ==
     /\ HasClaim(i) /\ ~claim[i].exp /\ HeldByLiveWorker(i)
-    /\ stalls < MaxStalls
+    /\ stalls < MaxStalls /\ FaultOK
     /\ stalls' = stalls + 1
     /\ claim' = [claim EXCEPT ![i].exp = TRUE]
     /\ UNCHANGED <<st, cur, nextCur, cancelReq, due, lock, att, wait, ws, wItem,
