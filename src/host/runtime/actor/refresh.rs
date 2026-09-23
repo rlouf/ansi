@@ -377,7 +377,7 @@ pub(in crate::host::runtime) fn recover_abandoned_attempts(
             now_ms,
             [runtime_identity(now_ms), runtime_identity(now_ms)],
             &format_timestamp(now_ms)?,
-            |agent| retry_policy_for_agent(agent, &state.revision),
+            |agent| retry_policy_for_agent(agent, &state.project.revision),
         )?;
         if closed.is_none() {
             break;
