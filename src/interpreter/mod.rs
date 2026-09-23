@@ -20,6 +20,6 @@ pub use event::{
     InterpreterInspection, InterpreterSessionSummary, RequestInspection, SkillInspection,
     SkillSummary, SubagentActivity, TurnInspection, TurnOutcome, TurnSummary,
 };
-pub(crate) use jsonl::{RUNTIME_EVENT_SCHEMA, runtime_event_value};
+pub use jsonl::{RUNTIME_EVENT_SCHEMA, runtime_event_value};
 pub use request::{InterpreterCommand, InterpreterOutcome, InterpreterRequest};
 pub use session_host::{SessionHost, StepBudget};

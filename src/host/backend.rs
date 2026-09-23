@@ -287,10 +287,7 @@ impl Backend {
 
     /// Attaches as [`Backend::attach`] does, giving up on any one reply
     /// that takes longer than `timeout`.
-    pub(crate) fn attach_with_timeout(
-        socket: &Path,
-        timeout: Duration,
-    ) -> Result<Self, BackendError> {
+    pub fn attach_with_timeout(socket: &Path, timeout: Duration) -> Result<Self, BackendError> {
         let namespace = socket.to_path_buf();
         let root = RootClient::attach_with_timeout(&namespace, timeout)?;
         let instance_id = root

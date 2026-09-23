@@ -22,7 +22,7 @@ pub mod interactive;
 pub mod journal_read;
 pub mod local_server;
 pub mod mcp;
-pub(crate) mod observation;
+pub mod observation;
 pub mod owned_runtime;
 pub mod plugins;
 pub mod project_revision;
@@ -42,11 +42,10 @@ mod timeline;
 pub use backend::{Backend, BackendError, ProgressSource, RootClient, SubmittedTurn, TurnProgress};
 pub use codex_auth::{CodexAuthError, CredentialStore, codex_credentials};
 pub use environment::{namespace_actor, namespace_socket};
-pub(crate) use interactive::FollowedTurn;
 pub use interactive::{
-    INTERACTIVE_AGENT, InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext,
-    ShellCommandRecord, append_session_event, instructions_with_skills, session_name_event,
-    shell_binding_event, shell_command_event, validate_session_name,
+    FollowedTurn, INTERACTIVE_AGENT, InteractiveAgent, InteractiveConfig, InteractiveHost,
+    InvocationContext, ShellCommandRecord, append_session_event, instructions_with_skills,
+    session_name_event, shell_binding_event, shell_command_event, validate_session_name,
 };
 pub use journal_read::JournalRead;
 pub use local_server::LocalServer;

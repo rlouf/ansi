@@ -9,12 +9,17 @@
 //!
 //! The crate exposes the layers that shape that product: [`interpreter`] is
 //! the boundary a user interface talks to, [`host`] runs sessions on the
-//! runtime, and [`ui`] renders a turn in the terminal.
+//! runtime, and `ui` renders a turn in the terminal. The terminal frontend,
+//! `ui` and the command line, is the default `tui` feature; without it the
+//! crate is the headless host and interpreter.
 
+#[cfg(feature = "tui")]
 mod cli;
 pub mod host;
 pub mod interpreter;
 mod transcript;
+#[cfg(feature = "tui")]
 pub mod ui;
 
+#[cfg(feature = "tui")]
 pub use crate::cli::run_coding_cli;

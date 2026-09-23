@@ -32,17 +32,30 @@ pub(crate) fn read_events(
     Ok(Events { events, next })
 }
 
-pub(crate) enum Item {
-    Message { turn: usize, text: String },
+/// One thing another frontend or a child did in an observed session.
+pub enum Item {
+    /// A message another frontend sent, with the turn it opened.
+    Message {
+        /// The turn the message opened.
+        turn: usize,
+        /// The message text.
+        text: String,
+    },
+    /// Recorded output of a run this frontend did not start.
     Output(Vec<RecordedOutput>),
 }
 
-pub(crate) struct Batch {
-    pub(crate) session: String,
+/// The items read from one session since the last acknowledged cursor.
+pub struct Batch {
+    /// The session the batch was read from.
+    pub session: String,
     after: u64,
-    pub(crate) next: u64,
-    pub(crate) next_turn: u64,
-    pub(crate) items: Vec<Item>,
+    /// The cursor to resume after once the batch is acknowledged.
+    pub next: u64,
+    /// The number the session's next turn will take.
+    pub next_turn: u64,
+    /// What happened, in journal order.
+    pub items: Vec<Item>,
 }
 
 #[derive(Default)]
@@ -51,20 +64,29 @@ struct Position {
     next_turn: u64,
 }
 
+/// Per-session cursors for a frontend observing sessions it did not drive.
 #[derive(Default)]
-pub(crate) struct Subscription {
+pub struct Subscription {
     cursors: BTreeMap<String, Position>,
 }
 
 impl Subscription {
-    pub(crate) fn next_turn(&self, session: &str) -> u64 {
+    /// Returns the number the session's next turn will take.
+    #[must_use]
+    pub fn next_turn(&self, session: &str) -> u64 {
         self.cursors
             .get(session)
             .map(|position| position.next_turn)
             .unwrap_or(1)
     }
 
-    pub(crate) fn read(
+    /// Reads what others did in `session` after the acknowledged cursor,
+    /// skipping the turns `frontend` submitted itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the journal cannot be read.
+    pub fn read(
         &self,
         dispatch: &dyn JournalRead,
         session: &str,
@@ -160,7 +182,12 @@ impl Subscription {
         }))
     }
 
-    pub(crate) fn acknowledge(&mut self, batch: &Batch) -> io::Result<()> {
+    /// Advances the session's cursor past `batch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `batch` no longer follows the accepted cursor.
+    pub fn acknowledge(&mut self, batch: &Batch) -> io::Result<()> {
         let cursor = self.cursors.entry(batch.session.clone()).or_default();
         if cursor.cursor != batch.after {
             return Err(io::Error::other(
