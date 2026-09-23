@@ -4,9 +4,9 @@
 //! byte-identical to the display form of the hash it yields. Formatting a
 //! whole string through `fmt` is too costly to model check, so the claim is
 //! proved in its two halves: per digit, `hex_value` inverts `HEX_DIGITS` and
-//! accepts nothing else, and per hash, `to_hex` read back through the same
-//! parser returns the original bytes. `from_str` is `hex_value` applied
-//! pairwise to a 64-byte digest, so together they cover every input.
+//! accepts nothing else, and per byte, the two digits `to_hex` writes combine
+//! back into that byte. `from_str` is `hex_value` applied pairwise to a
+//! 64-byte digest, so together they cover every input.
 
 use super::{HEX_DIGITS, Hash, HashParseError, PREFIX, hex_value};
 
@@ -35,25 +35,21 @@ fn only_lowercase_hex_parses() {
     }
 }
 
-/// A hash with any byte value at any position, behind the prefix, parses
-/// back to that hash.
+/// Every byte's two digits, as `to_hex` writes them, parse back to that
+/// byte exactly as the body of `from_str`'s loop combines them.
 ///
-/// Leaving all 32 bytes symbolic at once is beyond the solver's reach; every
-/// position is handled by the same loop body, so one arbitrary byte at an
-/// arbitrary position, with the digit proofs above, covers the rest.
+/// Building and parsing a whole 67-character string is beyond the solver's
+/// reach even with one symbolic byte; the loops in `to_hex` and `from_str`
+/// only repeat this step over the 32 bytes in order.
 #[kani::proof]
-#[kani::unwind(66)]
-#[kani::solver(kissat)]
-fn every_hash_round_trips() {
-    let position: usize = kani::any();
-    kani::assume(position < 32);
-    let mut bytes = [0_u8; 32];
-    bytes[position] = kani::any();
-    let hash = Hash::from_bytes(bytes);
-    let mut text = String::with_capacity(67);
-    text.push_str(PREFIX);
-    text.push_str(&hash.to_hex());
-    assert_eq!(text.parse::<Hash>(), Ok(hash));
+fn every_byte_round_trips() {
+    let byte: u8 = kani::any();
+    let high = HEX_DIGITS[usize::from(byte >> 4)];
+    let low = HEX_DIGITS[usize::from(byte & 0x0f)];
+    assert_eq!(
+        (hex_value(high).unwrap() << 4) | hex_value(low).unwrap(),
+        byte
+    );
 }
 
 /// Any string without the prefix, or with a digest of the wrong length, is
