@@ -1,4 +1,19 @@
 //! Reactively routes durable native runtime ingress and agent work.
+//!
+//! Threads, and where async runs:
+//!
+//! - The actor (`runtime/actor.rs`) is one plain thread. It owns the writing
+//!   database connection and a mailbox of `RuntimeCommand`s, and never
+//!   blocks on async work.
+//! - Each claimed turn, egress delivery, and mounted operation runs on a
+//!   worker thread of its own, reporting back through the mailbox. A worker
+//!   that needs async I/O, a model call or an MCP request, builds a
+//!   current-thread tokio runtime for its lifetime and blocks on it there.
+//! - The plugin service keeps one small multi-thread runtime that its
+//!   connections share, and the namespace server runs on its own runtime,
+//!   in `server.rs` or on the local server's thread.
+//! - Observers learn of commits through [`RuntimeWake`], a tokio `watch`
+//!   the actor signals once per batch, before any caller hears its reply.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
