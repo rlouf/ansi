@@ -43,5 +43,28 @@ SmallRow == (1 :> 1 @@ 2 :> 3)
 SmallKids == (1 :> {1} @@ 2 :> {})
 SmallCont == (s1 :> 0)
 
+(* Lock topology: three direct session messages contending on two keys:   *)
+(*   row 1 (s1,{k1}), row 2 (s2,{k1,k2}), row 3 (s1,{k2}).                *)
+LockItems == 1..3
+LockKind == (1 :> "direct" @@ 2 :> "direct" @@ 3 :> "direct")
+LockSess == (1 :> s1 @@ 2 :> s2 @@ 3 :> s1)
+LockLocks == (1 :> {k1} @@ 2 :> {k1, k2} @@ 3 :> {k2})
+LockEvents == {}
+LockRow == [e \in {} |-> 0]
+LockKids == [e \in {} |-> {}]
+LockCont == (s1 :> 0 @@ s2 :> 0)
+
+(* Wait topology: row 1 direct (s1,{k1}) may complete with a Wait control; *)
+(* row 2 is s1's continuation (s1,{k1}); row 3 a later direct message in   *)
+(* s1 that cancels an active wait; row 4 direct (s2,{k1}).                 *)
+WaitItems == 1..4
+WaitKind == (1 :> "direct" @@ 2 :> "cont" @@ 3 :> "direct" @@ 4 :> "direct")
+WaitSess == (1 :> s1 @@ 2 :> s1 @@ 3 :> s1 @@ 4 :> s2)
+WaitLocks == (1 :> {k1} @@ 2 :> {k1} @@ 3 :> {} @@ 4 :> {k1})
+WaitEvents == {}
+WaitRow == [e \in {} |-> 0]
+WaitKids == [e \in {} |-> {}]
+WaitCont == (s1 :> 2 @@ s2 :> 0)
+
 Symm == Permutations({w1, w2})
 =============================================================================
