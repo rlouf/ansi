@@ -12,7 +12,7 @@ cd "$(dirname "$0")/.."
 
 crates=("$@")
 if [ ${#crates[@]} -eq 0 ]; then
-  crates=(ansi-substrate ansi-dispatch ansi-ninep)
+  crates=(ansi-substrate ansi-dispatch)
 fi
 
 status=0
