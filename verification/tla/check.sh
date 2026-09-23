@@ -39,11 +39,13 @@ configs=(
     "MC_waits_cancel|pass|quick"
     "MC_live_api|pass|default"
     "MC_safety_deep|pass|deep"
-    "MC_attempt_bound|violates:AttemptBound|quick"
-    "MC_orphan_attempt|violates:SingleRunningAttempt|quick"
-    "MC_terminal_orphan|violates:TerminalNoRunningAttempt|quick"
-    "MC_host_orphan|violates:TerminalNoRunningAttempt|quick"
-    "MC_live_host|violates:EventuallyTerminal|quick"
+    "MC_attempt_bound|pass|quick"
+    "MC_orphan_attempt|pass|quick"
+    "MC_terminal_orphan|pass|quick"
+    "MC_host_orphan|pass|quick"
+    "MC_live_host|pass|quick"
+    "MC_live_host_cancel|pass|default"
+    "MC_live_host_crash|pass|default"
     "MC_strict_transitions|violates:StrictQueueTransitions|quick"
 )
 
