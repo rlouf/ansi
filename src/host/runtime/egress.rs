@@ -141,6 +141,13 @@ pub(super) fn egress_targets(
     Ok(targets)
 }
 
+/// The actor's outbound deliveries: the services that carry them, absent
+/// until the runtime serves its project, and the deliveries now running.
+pub(super) struct EgressLane {
+    pub(super) services: Option<EgressServices>,
+    pub(super) active: BTreeMap<String, ActiveEgress>,
+}
+
 pub(super) struct ActiveEgress {
     pub(super) claim: EgressDeliveryClaim,
     pub(super) cancellation: CancellationToken,
@@ -152,7 +159,7 @@ pub(super) fn plan_pending_egress(
     dispatch: &mut Dispatch,
     state: &ActorState,
 ) -> Result<bool, RuntimeError> {
-    let Some(services) = &state.egress else {
+    let Some(services) = &state.egress.services else {
         return Ok(false);
     };
     let events = dispatch.list_events(&EventFilter::default())?;
@@ -164,10 +171,10 @@ pub(super) fn plan_pending_egress(
         let Some((revision_id, queue_item_id)) = published_event_origin(dispatch, &event)? else {
             continue;
         };
-        let revision = if revision_id == state.revision.revision_id() {
-            state.revision.clone()
+        let revision = if revision_id == state.project.revision.revision_id() {
+            state.project.revision.clone()
         } else {
-            state.archive.load(&revision_id)?.ok_or_else(|| {
+            state.project.archive.load(&revision_id)?.ok_or_else(|| {
                 RuntimeError::new(format!(
                     "the egress project revision is unavailable: {revision_id}"
                 ))
@@ -318,11 +325,11 @@ pub(super) fn fill_egress_lane(
     state: &mut ActorState,
     sender: &mpsc::Sender<RuntimeCommand>,
 ) -> Result<bool, RuntimeError> {
-    let Some(services) = &state.egress else {
+    let Some(services) = &state.egress.services else {
         return Ok(false);
     };
     let mut claimed = false;
-    while state.active_egress.len() < EGRESS_CAPACITY {
+    while state.egress.active.len() < EGRESS_CAPACITY {
         let now_ms = current_time_ms()?;
         let token = ClaimToken::new(next_event_id("egress_claim")).map_err(|error| {
             RuntimeError::new(format!("cannot create native egress claim: {error}"))
@@ -345,7 +352,8 @@ pub(super) fn fill_egress_lane(
             Ok(effect) => effect,
             Err(error) => return Err(RuntimeError::from(error)),
         };
-        let task = match build_egress_task(&effect, &state.revision, &state.archive) {
+        let task = match build_egress_task(&effect, &state.project.revision, &state.project.archive)
+        {
             Ok(task) => task,
             Err(error) => {
                 commit_egress_execution(
@@ -397,7 +405,7 @@ pub(super) fn fill_egress_lane(
                 continue;
             }
         };
-        state.active_egress.insert(
+        state.egress.active.insert(
             claim.token().as_str().to_owned(),
             ActiveEgress {
                 claim,
@@ -510,7 +518,7 @@ pub(super) fn renew_due_egress(
 ) -> Result<bool, RuntimeError> {
     let now_ms = current_time_ms()?;
     let mut changed = false;
-    for active in state.active_egress.values_mut() {
+    for active in state.egress.active.values_mut() {
         if active.heartbeat_at_ms > now_ms {
             continue;
         }

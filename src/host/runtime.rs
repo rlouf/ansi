@@ -31,7 +31,7 @@ use crate::host::{InvocationContext, timeline};
 mod egress;
 pub(crate) mod exec;
 use egress::{
-    ActiveEgress, EGRESS_CAPACITY, EgressExecution, EgressServices, built_in_egress_services,
+    EGRESS_CAPACITY, EgressExecution, EgressLane, EgressServices, built_in_egress_services,
     commit_egress_execution, egress_targets, fill_egress_lane, plan_pending_egress,
     renew_due_egress,
 };
@@ -398,22 +398,25 @@ impl Runtime {
         let thread = thread::Builder::new()
             .name("ansi-dispatch".to_owned())
             .spawn(move || {
-                run_actor(
+                run_actor(ActorConfig {
                     dispatch,
-                    revision,
-                    routes,
-                    scheduler,
-                    archive,
+                    project: ServedProject {
+                        revision,
+                        routes,
+                        scheduler,
+                        next_schedule_tick_ms: current_time_ms().unwrap_or(0),
+                        archive,
+                    },
                     receiver,
-                    actor_sender,
-                    actor_wake,
-                    actor_progress,
+                    sender: actor_sender,
+                    wake: actor_wake,
+                    progress: actor_progress,
                     views,
                     agent_runner,
                     egress,
                     lanes,
-                    actor_plugins,
-                )
+                    plugins: actor_plugins,
+                })
             })
             .map_err(|error| RuntimeError::new(format!("cannot start dispatch actor: {error}")))?;
         Ok(Self {

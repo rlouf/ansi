@@ -10,14 +10,14 @@ pub(in crate::host::runtime) fn reload_actor(
 ) -> Result<(), RuntimeError> {
     let routes = revision.routes()?;
     let scheduler = Scheduler::from_agents(revision.agents())?;
-    state.archive.record(&revision)?;
-    if let Some(egress) = state.egress.as_mut() {
+    state.project.archive.record(&revision)?;
+    if let Some(egress) = state.egress.services.as_mut() {
         egress.targets = egress_targets(&revision)?;
     }
-    state.revision = revision;
-    state.routes = routes;
-    state.scheduler = scheduler;
-    state.next_schedule_tick_ms = current_time_ms()?;
+    state.project.revision = revision;
+    state.project.routes = routes;
+    state.project.scheduler = scheduler;
+    state.project.next_schedule_tick_ms = current_time_ms()?;
     Ok(())
 }
 
@@ -26,13 +26,13 @@ pub(in crate::host::runtime) fn tick_schedules(
     state: &mut ActorState,
     now_ms: i64,
 ) -> Result<usize, RuntimeError> {
-    state.next_schedule_tick_ms = now_ms.saturating_add(SCHEDULE_TICK_INTERVAL_MS);
+    state.project.next_schedule_tick_ms = now_ms.saturating_add(SCHEDULE_TICK_INTERVAL_MS);
     if state.lanes.background == 0 {
         return Ok(0);
     }
     let mut ids = UuidIdSource::new("scheduler");
-    let requested = state.scheduler.tick(dispatch, now_ms, &mut ids)?;
-    route_unrouted(dispatch, &state.routes)?;
+    let requested = state.project.scheduler.tick(dispatch, now_ms, &mut ids)?;
+    route_unrouted(dispatch, &state.project.routes)?;
     Ok(requested.len())
 }
 

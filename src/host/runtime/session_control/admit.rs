@@ -18,6 +18,7 @@ pub(super) fn retained_tree_limits(
         return serde_json::from_value(event.payload["limits"].clone()).map_err(RuntimeError::from);
     }
     let revision = state
+        .project
         .archive
         .load(revision)?
         .ok_or_else(|| RuntimeError::new("the root project revision is not retained"))?;
@@ -143,6 +144,7 @@ pub(super) fn admit_child(
     }
     let revision_id = admission.revision_id.as_str();
     let revision = state
+        .project
         .archive
         .load(revision_id)?
         .ok_or_else(|| RuntimeError::new("the requested project revision is not retained"))?;

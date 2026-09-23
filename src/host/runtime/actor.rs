@@ -1,12 +1,14 @@
 //! The runtime actor: its mailbox, its state, and the loop that drains the
-//! one and refreshes the other. What enters from outside is in `ingress`;
-//! the refresh pass that claims, renews, commits, and reports is in
-//! `refresh`.
+//! one and refreshes the other. What each command does is in `commands`;
+//! what enters from outside is in `ingress`; the refresh pass that claims,
+//! renews, commits, and reports is in `refresh`.
 
 use super::*;
 
+mod commands;
 mod ingress;
 mod refresh;
+use commands::{ACTOR_BATCH, Batch, handle_command};
 pub(super) use ingress::*;
 pub(super) use refresh::*;
 
@@ -79,21 +81,30 @@ pub(super) enum RuntimeCommand {
     },
 }
 
+/// Everything the actor owns between commands. What changes together is
+/// grouped: the served project with what is compiled from it, and the
+/// egress lane with its services.
 pub(super) struct ActorState {
-    pub(super) revision: ProjectRevision,
-    pub(super) routes: Vec<Route>,
-    pub(super) scheduler: Scheduler,
-    pub(super) next_schedule_tick_ms: i64,
-    pub(super) archive: ProjectRevisionStore,
+    pub(super) project: ServedProject,
+    pub(super) egress: EgressLane,
     pub(super) active_agents: BTreeMap<String, ActiveAgent>,
-    pub(super) active_egress: BTreeMap<String, ActiveEgress>,
-    pub(super) egress: Option<EgressServices>,
     pub(super) lanes: Lanes,
     pub(super) plugins: Arc<LazyPluginService>,
     pub(super) executors: BTreeMap<String, ExecutorLease>,
     /// Child facts folded from the journal once, then advanced by cursor.
     pub(super) index: std::cell::RefCell<JournalIndex>,
     pub(super) stopping: Option<mpsc::Sender<Result<(), RuntimeError>>>,
+}
+
+/// The revision the actor serves and what is compiled from it, replaced
+/// together when the project reloads, beside the archive that keeps every
+/// revision a queued turn may still pin.
+pub(super) struct ServedProject {
+    pub(super) revision: ProjectRevision,
+    pub(super) routes: Vec<Route>,
+    pub(super) scheduler: Scheduler,
+    pub(super) next_schedule_tick_ms: i64,
+    pub(super) archive: ProjectRevisionStore,
 }
 
 /// The child facts the actor consults on every tick and request.
@@ -305,33 +316,43 @@ pub(super) struct ActiveAgent {
     pub(super) paused: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run_actor(
-    mut dispatch: Dispatch,
-    revision: ProjectRevision,
-    routes: Vec<Route>,
-    scheduler: Scheduler,
-    archive: ProjectRevisionStore,
-    receiver: mpsc::Receiver<RuntimeCommand>,
-    sender: mpsc::Sender<RuntimeCommand>,
-    wake: RuntimeWake,
-    progress: ProgressSink,
-    views: watch::Sender<ExecutorViews>,
-    agent_runner: Option<Arc<AgentRunner>>,
-    egress: Option<EgressServices>,
-    lanes: Lanes,
-    plugins: Arc<LazyPluginService>,
-) {
-    let now_ms = current_time_ms().unwrap_or(0);
-    let mut state = ActorState {
-        revision,
-        routes,
-        scheduler,
-        next_schedule_tick_ms: now_ms,
-        archive,
-        active_agents: BTreeMap::new(),
-        active_egress: BTreeMap::new(),
+/// What the actor thread starts with: its store, the project it serves, its
+/// mailbox, the signals it raises for readers, and what runs its lanes.
+pub(super) struct ActorConfig {
+    pub(super) dispatch: Dispatch,
+    pub(super) project: ServedProject,
+    pub(super) receiver: mpsc::Receiver<RuntimeCommand>,
+    pub(super) sender: mpsc::Sender<RuntimeCommand>,
+    pub(super) wake: RuntimeWake,
+    pub(super) progress: ProgressSink,
+    pub(super) views: watch::Sender<ExecutorViews>,
+    pub(super) agent_runner: Option<Arc<AgentRunner>>,
+    pub(super) egress: Option<EgressServices>,
+    pub(super) lanes: Lanes,
+    pub(super) plugins: Arc<LazyPluginService>,
+}
+
+pub(super) fn run_actor(config: ActorConfig) {
+    let ActorConfig {
+        mut dispatch,
+        project,
+        receiver,
+        sender,
+        wake,
+        progress,
+        views,
+        agent_runner,
         egress,
+        lanes,
+        plugins,
+    } = config;
+    let mut state = ActorState {
+        project,
+        egress: EgressLane {
+            services: egress,
+            active: BTreeMap::new(),
+        },
+        active_agents: BTreeMap::new(),
         lanes,
         executors: BTreeMap::new(),
         index: std::cell::RefCell::default(),
@@ -380,7 +401,7 @@ pub(super) fn run_actor(
             Received::Deadline => {
                 let scheduled = current_time_ms()
                     .ok()
-                    .filter(|now_ms| *now_ms >= state.next_schedule_tick_ms)
+                    .filter(|now_ms| *now_ms >= state.project.next_schedule_tick_ms)
                     .map(|now_ms| tick_schedules(&mut dispatch, &mut state, now_ms))
                     .transpose()
                     .map(|count| count.unwrap_or(0) > 0)
@@ -416,214 +437,13 @@ pub(super) fn run_actor(
         publish_executor_views(&state, &views);
         if state.stopping.is_some()
             && state.active_agents.is_empty()
-            && state.active_egress.is_empty()
+            && state.egress.active.is_empty()
             && state.executors.is_empty()
         {
             if let Some(reply) = state.stopping.take() {
                 let _sent = reply.send(Ok(()));
             }
             return;
-        }
-    }
-}
-
-/// How many queued commands one actor iteration handles before it refreshes.
-const ACTOR_BATCH: usize = 64;
-
-/// A reply held back until the batch's refresh has run, so a caller that
-/// changed durable state sees that change acted on when its reply arrives.
-type Deferred = Box<dyn FnOnce(&Result<bool, String>)>;
-
-/// What one drained mailbox asks of the actor once its commands are handled.
-///
-/// Sixteen children reporting at once used to cost sixteen refresh passes
-/// and sixteen wake signals; a batch costs one of each.
-#[derive(Default)]
-struct Batch {
-    refresh: bool,
-    wake: bool,
-    deferred: Vec<Deferred>,
-}
-
-fn refresh_failure(error: &str) -> RuntimeError {
-    RuntimeError::new(error.to_owned())
-}
-
-fn handle_command(
-    command: RuntimeCommand,
-    dispatch: &mut Dispatch,
-    state: &mut ActorState,
-    wake: &RuntimeWake,
-    progress: &ProgressSink,
-    batch: &mut Batch,
-) {
-    match command {
-        #[cfg(test)]
-        RuntimeCommand::ExecutorOpen {
-            session,
-            run,
-            cwd,
-            reply,
-        } => {
-            let result = open_executor(dispatch, state, session, run, cwd);
-            let _sent = reply.send(result);
-        }
-        RuntimeCommand::SessionControl { params, reply } => {
-            let result = session_control(dispatch, state, params);
-            batch.refresh = true;
-            batch.wake = true;
-            batch.deferred.push(Box::new(move |_refreshed| {
-                let _sent = reply.send(result);
-            }));
-        }
-        RuntimeCommand::ServeProject { reply } => {
-            let prepared = built_in_egress_services(&state.revision).map(|egress| {
-                state.egress = Some(egress);
-                state.lanes.background = AGENT_CAPACITY;
-            });
-            batch.refresh = true;
-            batch.wake = true;
-            batch.deferred.push(Box::new(move |refreshed| {
-                let result = prepared.and_then(|()| {
-                    refreshed
-                        .as_ref()
-                        .map(|_changed| ())
-                        .map_err(|error| refresh_failure(error))
-                });
-                let _sent = reply.send(result);
-            }));
-        }
-        RuntimeCommand::Ingest { draft, reply } => {
-            let result = ingest_and_route(dispatch, &state.routes, draft);
-            if result.is_ok() {
-                batch.refresh = true;
-                batch.wake = true;
-            }
-            batch.deferred.push(Box::new(move |_refreshed| {
-                let _sent = reply.send(result);
-            }));
-        }
-        RuntimeCommand::Reload { revision, reply } => {
-            let result = reload_actor(state, revision);
-            if result.is_ok() {
-                batch.refresh = true;
-                batch.wake = true;
-            }
-            batch.deferred.push(Box::new(move |refreshed| {
-                let result = result.and_then(|()| {
-                    refreshed
-                        .as_ref()
-                        .map(|_changed| ())
-                        .map_err(|error| refresh_failure(error))
-                });
-                let _sent = reply.send(result);
-            }));
-        }
-        RuntimeCommand::Status { reply } => {
-            let _sent = reply.send(status(dispatch, wake, state));
-        }
-        RuntimeCommand::TickSchedules { now_ms, reply } => {
-            let result = tick_schedules(dispatch, state, now_ms);
-            if result.is_ok() {
-                batch.refresh = true;
-                batch.wake = true;
-            }
-            batch.deferred.push(Box::new(move |refreshed| {
-                let result = result.and_then(|count| {
-                    refreshed
-                        .as_ref()
-                        .map(|_changed| count)
-                        .map_err(|error| refresh_failure(error))
-                });
-                let _sent = reply.send(result);
-            }));
-        }
-        RuntimeCommand::Shutdown { reply } => {
-            state.stopping = Some(reply);
-            for active in state.active_agents.values() {
-                let _cancelled = active
-                    .cancellation
-                    .cancel(ansi_agent::AbortReason::Cancelled);
-            }
-            for active in state.active_egress.values() {
-                let _cancelled = active
-                    .cancellation
-                    .cancel(ansi_agent::AbortReason::Cancelled);
-            }
-            for executor in state.executors.values() {
-                let _cancelled = executor
-                    .cancellation
-                    .cancel(ansi_agent::AbortReason::Cancelled);
-            }
-        }
-        RuntimeCommand::RecordAgentDraft {
-            event_id,
-            draft,
-            reply,
-        } => {
-            let result = record_agent_draft(dispatch, &event_id, draft);
-            if result.is_ok() {
-                batch.wake = true;
-            }
-            let _sent = reply.send(result);
-        }
-        RuntimeCommand::AgentProgress { progress: update } => {
-            progress.send(update);
-        }
-        RuntimeCommand::RecordAgentTrace { trace, reply } => {
-            let result = record_agent_trace(dispatch, &trace);
-            let _sent = reply.send(result);
-        }
-        RuntimeCommand::AgentFinished {
-            claim,
-            execution,
-            retry_policy,
-        } => {
-            let key = claim.token().as_str().to_owned();
-            let Some(active) = state.active_agents.remove(&key) else {
-                return;
-            };
-            let _joined = active.thread.join();
-            let changed =
-                commit_agent_execution(dispatch, &state.routes, &claim, execution, retry_policy)
-                    .or_else(|error| {
-                        fail_claimed_agent(dispatch, &claim, retry_policy, error.to_string())
-                    })
-                    .unwrap_or(false);
-            batch.refresh = true;
-            batch.wake |= changed;
-        }
-        RuntimeCommand::Query { query } => {
-            query(dispatch);
-        }
-        RuntimeCommand::Mutate { mutation } => {
-            mutation(dispatch);
-            batch.refresh = true;
-            batch.wake = true;
-        }
-        RuntimeCommand::CancelActiveRun {
-            queue_item_id,
-            reply,
-        } => {
-            let cancelled = cancel_turn_tree(dispatch, state, &queue_item_id).unwrap_or(false);
-            let _sent = reply.send(cancelled);
-        }
-        RuntimeCommand::EgressFinished {
-            claim,
-            effect,
-            execution,
-            retry_policy,
-        } => {
-            let key = claim.token().as_str().to_owned();
-            let Some(active) = state.active_egress.remove(&key) else {
-                return;
-            };
-            let _joined = active.thread.join();
-            let changed =
-                commit_egress_execution(dispatch, &claim, &effect, execution, retry_policy)
-                    .unwrap_or(false);
-            batch.refresh = true;
-            batch.wake |= changed;
         }
     }
 }
@@ -666,7 +486,8 @@ pub(super) fn next_actor_deadline(
         .map(|active| active.heartbeat_at_ms)
         .min();
     let egress_heartbeat = state
-        .active_egress
+        .egress
+        .active
         .values()
         .map(|active| active.heartbeat_at_ms)
         .min();
@@ -675,7 +496,7 @@ pub(super) fn next_actor_deadline(
         egress,
         agent_heartbeat,
         egress_heartbeat,
-        Some(state.next_schedule_tick_ms),
+        Some(state.project.next_schedule_tick_ms),
     ]
     .into_iter()
     .flatten()
