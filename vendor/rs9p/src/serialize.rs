@@ -17,9 +17,19 @@ macro_rules! decode {
     };
 }
 
+/// Reads exactly `size` bytes, growing the buffer only as bytes arrive.
+///
+/// `size` comes from a length prefix the sender chose, so allocating it up
+/// front would let a 19-byte frame claiming a 4 GiB payload allocate 4 GiB
+/// before the short read is noticed, and abort the process wherever memory
+/// is capped.
 fn read_exact<R: Read + ?Sized>(r: &mut R, size: usize) -> Result<Vec<u8>> {
-    let mut buf = vec![0; size];
-    r.read_exact(&mut buf[..]).and(Ok(buf))
+    let mut buf = Vec::new();
+    r.take(size as u64).read_to_end(&mut buf)?;
+    if buf.len() != size {
+        return Err(io_err!(UnexpectedEof, "failed to fill whole buffer"));
+    }
+    Ok(buf)
 }
 
 /// A serializing specific result to overload operators on `Result`
@@ -680,8 +690,7 @@ impl Decodable for DirEntryData {
         // The prefix is the byte length of the entries that follow, as the
         // encoder writes it, not a count of entries.
         let length: u32 = Decodable::decode(r)?;
-        let mut bytes = vec![0_u8; length as usize];
-        r.read_exact(&mut bytes)?;
+        let bytes = read_exact(r, length as usize)?;
         let mut cursor = std::io::Cursor::new(bytes);
         let mut data: Vec<DirEntry> = Vec::new();
         while (cursor.position() as usize) < cursor.get_ref().len() {
