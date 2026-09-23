@@ -510,6 +510,7 @@ pub(super) fn session_control(
                         .unwrap_or_default(),
                 };
                 let revision = state
+                    .project
                     .archive
                     .load(&revision_id)?
                     .ok_or_else(|| RuntimeError::new("the session's revision is missing"))?;

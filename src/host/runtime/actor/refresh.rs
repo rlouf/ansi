@@ -18,7 +18,7 @@ pub(in crate::host::runtime) fn refresh_actor_state(
     if state.stopping.is_some() {
         return Ok(joined || renewed_agents || renewed_egress || recovered);
     }
-    let advanced = advance_actor_state(dispatch, &state.routes)?;
+    let advanced = advance_actor_state(dispatch, &state.project.routes)?;
     let planned = plan_pending_egress(dispatch, state)?;
     let claimed_agents = fill_agent_lane(dispatch, state, sender, agent_runner)?;
     let claimed_egress = fill_egress_lane(dispatch, state, sender)?;
@@ -224,10 +224,10 @@ pub(in crate::host::runtime) fn build_agent_task(
     let revision_id = queue_item
         .project_revision()
         .ok_or_else(|| RuntimeError::new("a claimed queue item has no project revision"))?;
-    let revision = if revision_id == state.revision.revision_id() {
-        state.revision.clone()
+    let revision = if revision_id == state.project.revision.revision_id() {
+        state.project.revision.clone()
     } else {
-        state.archive.load(revision_id)?.ok_or_else(|| {
+        state.project.archive.load(revision_id)?.ok_or_else(|| {
             RuntimeError::new(format!(
                 "the queued project revision is unavailable: {revision_id}"
             ))
@@ -509,7 +509,7 @@ pub(in crate::host::runtime) fn status(
         queue,
         active_agents: state.active_agents.len(),
         agent_capacity: state.lanes.capacity(),
-        active_egress: state.active_egress.len(),
+        active_egress: state.egress.active.len(),
         egress_capacity: EGRESS_CAPACITY,
         pending_egress,
         active_waits,

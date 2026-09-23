@@ -651,14 +651,18 @@ fn public_child_prefixes_preserve_direct_child_authorization() {
         strict_filter: false,
     };
     let mut state = ActorState {
-        routes: revision.routes().unwrap(),
-        scheduler: Scheduler::from_agents(revision.agents()).unwrap(),
-        revision,
-        next_schedule_tick_ms: 0,
-        archive: ProjectRevisionStore::new(temporary.path().join("revisions")),
+        project: ServedProject {
+            routes: revision.routes().unwrap(),
+            scheduler: Scheduler::from_agents(revision.agents()).unwrap(),
+            revision,
+            next_schedule_tick_ms: 0,
+            archive: ProjectRevisionStore::new(temporary.path().join("revisions")),
+        },
+        egress: EgressLane {
+            services: None,
+            active: BTreeMap::new(),
+        },
         active_agents: BTreeMap::new(),
-        active_egress: BTreeMap::new(),
-        egress: None,
         lanes: Lanes::server(),
         plugins: Arc::new(LazyPluginService::new(ServiceConfig {
             plugins_dir: None,
