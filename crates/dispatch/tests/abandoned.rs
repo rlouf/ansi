@@ -10,8 +10,8 @@ use std::str::FromStr;
 
 use ansi_dispatch::{
     AttemptCompletion, AttemptCompletionDisposition, AttemptStatus, CancellationIdentities,
-    CancellationStatus, ClaimToken, Dispatch, DispatchError, EventPattern, QueueClaim,
-    QueueItemId, QueueItemStatus, RetryPolicy, Route, RuntimeEventIdentity, SessionActivityStatus,
+    CancellationStatus, ClaimToken, Dispatch, DispatchError, EventPattern, QueueClaim, QueueItemId,
+    QueueItemStatus, RetryPolicy, Route, RuntimeEventIdentity, SessionActivityStatus,
     SessionMessageIdentities, SessionMessageRequest, SessionRule,
 };
 use ansi_journal::Event;
@@ -223,7 +223,10 @@ fn recovered_histories_replay_to_the_same_projection() {
     assert!(recover(&mut dispatch, "a1", 2_000, 1));
     let before = dispatch.queue_item(&item).unwrap().unwrap().status();
     dispatch.rebuild_projections().unwrap();
-    assert_eq!(dispatch.queue_item(&item).unwrap().unwrap().status(), before);
+    assert_eq!(
+        dispatch.queue_item(&item).unwrap().unwrap().status(),
+        before
+    );
     assert_eq!(running_attempts(&dispatch), 0);
 }
 
@@ -287,5 +290,8 @@ fn ingress_ids_extending_another_by_underscore_are_refused() {
     assert!(dispatch.get_event("evt_a").unwrap().is_none());
     assert!(!dispatch.ingest_event(event("job_1", 6)).unwrap().inserted);
     assert!(dispatch.ingest_event(event("evt-a", 8)).unwrap().inserted);
-    assert_eq!(dispatch.unrouted_ingress_events().unwrap(), ["job_1", "evt-a"]);
+    assert_eq!(
+        dispatch.unrouted_ingress_events().unwrap(),
+        ["job_1", "evt-a"]
+    );
 }
