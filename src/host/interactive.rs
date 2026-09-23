@@ -26,12 +26,12 @@ use crate::host::backend::{Backend, TurnProgress};
 use crate::host::projection::{MODEL_CALL_EVENT, Projection, tool_finished, tool_started};
 use crate::host::timeline;
 use crate::host::{JournalRead, LocalServer, ProjectRevision, host_model};
+use crate::interpreter::SessionError;
 use crate::interpreter::{
     ActivityKind, InterpreterActivity, InterpreterCommand, InterpreterError, InterpreterEvent,
     InterpreterInspection, InterpreterOutcome, InterpreterRequest, InterpreterSessionSummary,
     SessionHost, SkillInspection, StepBudget, TurnOutcome,
 };
-use crate::transcript::SessionError;
 
 mod activity;
 use crate::host::builtin_agent::built_in_agent;

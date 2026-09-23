@@ -120,7 +120,10 @@ def handle_exec(frame):
             exit_code, output = session.run(frame.get("command", ""), frame.get("timeout_ms"))
         except (TimeoutError, ConnectionError, BrokenPipeError, ValueError) as error:
             reason = "shell session aborted" if session.aborted and not isinstance(error, TimeoutError) else str(error)
-            send({"type": "result", "id": frame.get("id"), "session": session_id, "terminal": True, "error": reason})
+            reply = {"type": "result", "id": frame.get("id"), "session": session_id, "terminal": True, "error": reason}
+            if isinstance(error, TimeoutError):
+                reply["code"] = "timed_out"
+            send(reply)
             return
     send({"type": "result", "id": frame.get("id"), "session": session_id, "exit_code": exit_code, "output": output})
 

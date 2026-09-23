@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fmt;
 
-use crate::transcript::SessionError;
+use super::SessionError;
 
 use super::TurnOutcome;
 

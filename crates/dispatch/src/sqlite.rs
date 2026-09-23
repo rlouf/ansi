@@ -526,8 +526,9 @@ pub enum DispatchError {
     Database {
         /// Names the failed storage operation.
         operation: &'static str,
-        /// Preserves diagnostic detail without exposing a backend error type.
-        message: String,
+        /// The storage backend's own error, kept as the source without
+        /// exposing its type.
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
 }
 
@@ -631,7 +632,7 @@ impl DispatchError {
             } => "storage_busy",
             DispatchError::Database {
                 operation: _operation,
-                message: _message,
+                source: _source,
             } => "database",
         }
     }
@@ -752,10 +753,10 @@ impl fmt::Display for DispatchError {
                     "Dispatch storage remained busy during {operation}"
                 )
             }
-            DispatchError::Database { operation, message } => {
+            DispatchError::Database { operation, source } => {
                 write!(
                     formatter,
-                    "Dispatch database failed during {operation}: {message}"
+                    "Dispatch database failed during {operation}: {source}"
                 )
             }
         }
@@ -846,8 +847,8 @@ impl std::error::Error for DispatchError {
             } => None,
             DispatchError::Database {
                 operation: _operation,
-                message: _message,
-            } => None,
+                source,
+            } => Some(source.as_ref()),
         }
     }
 }
@@ -894,7 +895,7 @@ fn open_connection(
             if mode.to_lowercase() != "wal" {
                 return Err(DispatchError::Database {
                     operation: "enable WAL",
-                    message: format!("SQLite selected journal mode {mode:?}"),
+                    source: format!("SQLite selected journal mode {mode:?}").into(),
                 });
             }
         }
@@ -1115,6 +1116,6 @@ fn database_error(operation: &'static str, error: rusqlite::Error) -> DispatchEr
     }
     DispatchError::Database {
         operation,
-        message: error.to_string(),
+        source: Box::new(error),
     }
 }

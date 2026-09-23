@@ -284,7 +284,7 @@ impl ShellBackend {
                 status: -1,
                 stdout: String::new(),
                 stderr: format!("{error}; persistent Bash state was lost; next call starts at /"),
-                timed_out: error.contains("timed out"),
+                timed_out: response.get("code").and_then(Value::as_str) == Some("timed_out"),
                 duration_ms: begin.elapsed().as_millis() as u64,
             });
         }

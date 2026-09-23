@@ -343,7 +343,8 @@ mod tests {
             AnswerPlacement::Stream,
         );
         output.begin_submission(1).unwrap();
-        for event in completed_command("cargo test", crate::ui::CommandOutcome::Succeeded) {
+        for event in completed_command("cargo test", crate::interpreter::CommandOutcome::Succeeded)
+        {
             output.render(&event).unwrap();
         }
         output

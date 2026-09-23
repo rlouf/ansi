@@ -17,7 +17,6 @@
 mod cli;
 pub mod host;
 pub mod interpreter;
-mod transcript;
 #[cfg(feature = "tui")]
 pub mod ui;
 

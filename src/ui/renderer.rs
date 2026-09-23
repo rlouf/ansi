@@ -151,7 +151,8 @@ impl<W: Write> ReplRenderer<W> {
     /// # Examples
     ///
     /// ```
-    /// use ansi::ui::{OutputStyle, InterpreterEvent, ReplRenderer};
+    /// use ansi::interpreter::InterpreterEvent;
+    /// use ansi::ui::{OutputStyle, ReplRenderer};
     ///
     /// let mut renderer = ReplRenderer::new(Vec::new(), 12, OutputStyle::Plain);
     /// renderer.render(&InterpreterEvent::AssistantText("Done.".into()))?;

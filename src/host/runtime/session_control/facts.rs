@@ -22,7 +22,7 @@ pub(super) fn name_session(
     let name = name
         .map(validate_session_name)
         .transpose()
-        .map_err(|error| RuntimeError::new(error.to_string()))?;
+        .map_err(RuntimeError::from)?;
     if let Some(name) = &name {
         let taken = Projection::new(dispatch)
             .session_names()?

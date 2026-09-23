@@ -10,9 +10,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use super::renderer::format_duration;
-use super::{
-    ActivityKind, CommandOutcome, InterpreterActivity, InterpreterEvent, OutputStyle, ReplRenderer,
-    TurnOutcome,
+use super::{OutputStyle, ReplRenderer};
+use crate::interpreter::{
+    ActivityKind, CommandOutcome, InterpreterActivity, InterpreterEvent, TurnOutcome,
 };
 
 const MAX_TRANSIENT_ACTIVITY_ROWS: usize = 5;
@@ -61,9 +61,8 @@ impl DetailHint {
 /// # Examples
 ///
 /// ```
-/// use ansi::ui::{
-///     HumanTurnPresenter, InterpreterEvent, OutputStyle, PresentationMode, TurnOutcome,
-/// };
+/// use ansi::interpreter::{InterpreterEvent, TurnOutcome};
+/// use ansi::ui::{HumanTurnPresenter, OutputStyle, PresentationMode};
 ///
 /// let mut presenter = HumanTurnPresenter::new(Vec::new(), 1, OutputStyle::Plain);
 /// presenter.begin_submission(12, PresentationMode::CompactAgentTurn)?;
@@ -104,10 +103,8 @@ impl<W: Write> HumanTurnPresenter<W> {
     /// # Examples
     ///
     /// ```
-    /// use ansi::ui::{
-    ///     DetailHint, HumanTurnPresenter, InterpreterEvent, OutputStyle, PresentationMode,
-    ///     TurnOutcome,
-    /// };
+    /// use ansi::interpreter::{InterpreterEvent, TurnOutcome};
+    /// use ansi::ui::{DetailHint, HumanTurnPresenter, OutputStyle, PresentationMode};
     ///
     /// let mut presenter = HumanTurnPresenter::new(Vec::new(), 1, OutputStyle::Plain)
     ///     .with_detail_hint(DetailHint::Omitted);

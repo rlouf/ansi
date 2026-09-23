@@ -1,3 +1,6 @@
+//! Why durable session state could not be used, classified so a user
+//! interface can react to the kind rather than read the message.
+
 use std::error::Error;
 use std::fmt;
 
@@ -14,6 +17,9 @@ pub enum SessionErrorKind {
     Io,
     /// The requested operation is invalid for the current session state.
     Invalid,
+    /// A delegated turn asked a question this process cannot answer; a
+    /// person must attach to the session to respond.
+    NeedsInput,
 }
 
 /// Reports invalid, unavailable, or unreadable durable session state.
@@ -24,23 +30,32 @@ pub struct SessionError {
 }
 
 impl SessionError {
-    pub(crate) fn new(kind: SessionErrorKind, message: impl Into<String>) -> Self {
+    /// A failure of `kind`, described by `message`.
+    pub fn new(kind: SessionErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
         }
     }
 
-    pub(crate) fn not_found(message: impl Into<String>) -> Self {
+    /// The selected session, turn, or object does not exist.
+    pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(SessionErrorKind::NotFound, message)
     }
 
-    pub(crate) fn io(message: impl Into<String>) -> Self {
+    /// Storage or the runtime failed to read or write.
+    pub fn io(message: impl Into<String>) -> Self {
         Self::new(SessionErrorKind::Io, message)
     }
 
-    pub(crate) fn invalid(message: impl Into<String>) -> Self {
+    /// The operation is invalid for the session's state.
+    pub fn invalid(message: impl Into<String>) -> Self {
         Self::new(SessionErrorKind::Invalid, message)
+    }
+
+    /// A delegated turn needs a person's answer.
+    pub fn needs_input(message: impl Into<String>) -> Self {
+        Self::new(SessionErrorKind::NeedsInput, message)
     }
 
     /// Returns the classification callers react to.

@@ -75,7 +75,7 @@ impl RootClient {
     pub fn call(&self, path: &str, record: &Value) -> Result<Value, BackendError> {
         let reply = self.call_raw(path, record)?;
         serde_json::from_slice(&reply)
-            .map_err(|error| BackendError(format!("the runtime's reply is invalid: {error}")))
+            .map_err(|error| BackendError::new(format!("the runtime's reply is invalid: {error}")))
     }
 
     /// Reads one file's bytes.
@@ -95,7 +95,7 @@ impl RootClient {
     pub fn read(&self, path: &str) -> Result<Value, BackendError> {
         let bytes = self.read_raw(path)?;
         serde_json::from_slice(&bytes)
-            .map_err(|error| BackendError(format!("the runtime's file is invalid: {error}")))
+            .map_err(|error| BackendError::new(format!("the runtime's file is invalid: {error}")))
     }
 
     /// Lists a directory's entries.

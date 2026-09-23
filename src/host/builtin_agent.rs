@@ -4,8 +4,8 @@
 
 use ansi_manifest::{AgentSpec, parse_agent};
 
+use crate::interpreter::SessionError;
 use crate::interpreter::{InterpreterError, StepBudget};
-use crate::transcript::SessionError;
 
 /// Names the built-in agent every plain `ansi` session runs.
 pub const INTERACTIVE_AGENT: &str = "interactive";
