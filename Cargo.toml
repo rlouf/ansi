@@ -1,17 +1,34 @@
 [package]
 name = "ansi"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.91"
-license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 
 [workspace]
 members = ["crates/*"]
 exclude = ["vendor/rs9p"]
 resolver = "2"
 
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+# Kani proof harnesses (verification/kani.sh) compile under cfg(kani).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
 [workspace.dependencies]
 rs9p = { path = "vendor/rs9p" }
+async-trait = "0.1"
+futures-util = "0.3"
+nix = "0.31"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+rustix = "1"
+tokio = "1"
 blake3 = { version = "1.8.6", features = ["mmap"] }
 jsonschema = { version = "0.33", default-features = false }
 minijinja = { version = "2", default-features = false, features = ["builtins", "macros", "serde"] }
@@ -21,7 +38,9 @@ rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"
 rustpython-format = { version = "0.4", default-features = false, features = ["num-bigint"] }
 serde = { version = "1.0.219", features = ["derive"] }
 # Exact: canonical float rendering is part of the on-disk identity format.
-serde_json = { version = "=1.0.140", features = ["arbitrary_precision"] }
+# Features are set once here so every crate, tested alone or linked into the
+# binary, serializes JSON the same way.
+serde_json = { version = "=1.0.140", features = ["arbitrary_precision", "preserve_order"] }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 yaml_serde = "0.10"
@@ -38,7 +57,7 @@ ansi-manifest = { path = "crates/manifest" }
 ansi-plugin = { path = "crates/plugin" }
 ansi-mcp = { path = "crates/mcp" }
 ansi-substrate = { path = "crates/substrate" }
-async-trait = "0.1"
+async-trait.workspace = true
 base64 = "0.22"
 blake3.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -47,20 +66,20 @@ clap = { version = "4", features = ["derive", "env", "string"], optional = true 
 clap_complete = { version = "4", optional = true }
 croner = "3"
 fs2 = "0.4"
-nix = { version = "0.30", features = ["fs", "poll", "process", "signal", "socket", "term", "user"] }
+nix = { workspace = true, features = ["fs", "poll", "process", "signal", "socket", "term", "user"] }
 nu-ansi-term = { version = "0.50", optional = true }
 reedline = { version = "0.49", features = ["external_printer"], optional = true }
 oauth2 = { version = "5", default-features = false }
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+reqwest.workspace = true
 rmcp = { version = "3.2.0", default-features = false, features = ["auth", "client", "reqwest", "transport-streamable-http-client-reqwest"] }
 rusqlite.workspace = true
-rustix = { version = "0.38", features = ["fs", "process", "stdio", "termios"] }
+rustix = { workspace = true, features = ["fs", "process", "stdio", "termios"] }
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 shell-words = { version = "1", optional = true }
 signal-hook = { version = "0.3", optional = true }
 tempfile.workspace = true
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 unicode-width = { version = "0.2", optional = true }
 uuid = { version = "1", features = ["v4"] }
@@ -83,7 +102,7 @@ tui = [
 
 [dev-dependencies]
 rs9p.workspace = true
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 vt100 = "0.16.2"
 
 [[bin]]
@@ -91,8 +110,8 @@ name = "ansi"
 path = "src/main.rs"
 required-features = ["tui"]
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true
 
 [profile.release]
 lto = true

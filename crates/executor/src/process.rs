@@ -280,24 +280,20 @@ fn join_output(output: JoinHandle<io::Result<Vec<u8>>>) -> io::Result<Vec<u8>> {
 
 #[cfg(unix)]
 fn kill_process_group(child: &mut Child) -> io::Result<()> {
-    const SIGKILL: i32 = 9;
+    use rustix::process::{Pid, Signal, kill_process_group};
 
-    unsafe extern "C" {
-        fn kill(process: i32, signal: i32) -> i32;
-    }
-
-    let process_group = i32::try_from(child.id())
-        .map_err(|_error| io::Error::other("child process id exceeds i32"))?;
-    // SAFETY: `kill` accepts any i32 process selector; a negative child id
-    // addresses the process group created for this child before it executed.
-    let result = unsafe { kill(-process_group, SIGKILL) };
-    if result == 0 {
+    // The child leads the process group created for it before it executed,
+    // so its id names the group.
+    let group = i32::try_from(child.id())
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| io::Error::other("child process id is not a valid pid"))?;
+    let Err(group_error) = kill_process_group(group, Signal::KILL) else {
         return Ok(());
-    }
-    let group_error = io::Error::last_os_error();
+    };
     match child.kill() {
         Ok(()) => Ok(()),
-        Err(_child_error) => Err(group_error),
+        Err(_child_error) => Err(io::Error::from(group_error)),
     }
 }
 
