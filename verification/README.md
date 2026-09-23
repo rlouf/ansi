@@ -67,12 +67,16 @@ so they hold for every conforming `powf`.
 `verification/tla/Dispatch.tla` models ingest and routing (the unbound
 pending barrier included), direct session messages, claims with opaque
 tokens and exclusive leases, all-or-nothing lock acquisition, session and
-barrier ordering, the fenced attempt start, completion, failure with retry
-or dead-lettering, cancellation intent and finalization, lock suspension
-and resumption around waits, durable waits and continuations, lease
-renewal failure and the host's reaction, projection rebuild, and worker
-crash and lease expiry. Each action is one SQLite `IMMEDIATE` transaction
-or one host actor step, and cites the Rust lines it abstracts.
+barrier ordering, the fenced attempt start (refused while an attempt is
+still running), completion, failure with retry or dead-lettering,
+cancellation intent and finalization, recovery of attempts an expired claim
+left running (cancelled with their item on request, otherwise failed under
+the retry policy), lock suspension and resumption around waits, durable
+waits and continuations, lease renewal failure and the host's reaction,
+projection rebuild, and worker crash and lease expiry. Each action is one
+SQLite `IMMEDIATE` transaction or one host actor step, and cites the Rust
+lines it abstracts; the host's per-refresh recovery and finalization loops
+are weakly fair steps.
 
 | Property | Result |
 |---|---|
@@ -80,20 +84,21 @@ or one host actor step, and cites the Rust lines it abstracts.
 | Fenced commits: a stale claim never starts or finishes an attempt; one current holder per item; lock mutual exclusion; no lock without an owner | holds |
 | Session serial and in order; barriers respected | holds |
 | Dead-lettering justified; cancellation wins its race; terminal items hold no claim or lock; suspended work holds nothing and resumes all-or-nothing | holds |
+| At most one running attempt per item, always the latest; none once it is terminal | holds |
+| At most `max_attempts` attempts | holds |
 | Every item eventually terminal (weak fairness), library use | holds |
-| Every item eventually terminal, as the host drives it | **fails**: defect 1 |
-| At most one running attempt per item; none once it is terminal | **fails**: defect 2 |
-| At most `max_attempts` attempts | **fails**: defect 3 |
+| Every item eventually terminal, as the host drives it, with a lease stall alone or plus one cancellation or crash (`MC_live_host`, `MC_live_host_cancel`, `MC_live_host_crash`) | holds |
 
-Bounds: two workers (one for liveness), two sessions, two lock keys, four
-tokens, three or four queue rows per topology, and a shared budget of one
-or two faults. Thirteen witness predicates confirm the passing invariants
-are not vacuous. The largest default run explores 714,283 distinct states;
-`--deep` explores 8.3M. Wall-clock time is abstracted to expiry and
-due-ness flags; payloads, publications, external effects, lanes, and
-multi-process SQLite access are not modeled. Configurations that reproduce
-a defect are marked `violates:<Property>` in `check.sh`; flip them to
-`pass` when it is fixed.
+Bounds: two workers (one for library liveness), two sessions, two lock
+keys, three or four tokens, three or four queue rows per topology, and a
+shared budget of one or two faults. Fifteen witness predicates, including
+each branch of abandoned-attempt recovery (cancel, retry, dead-letter),
+confirm the invariants are not vacuous. The largest default run explores
+460,873 distinct states, about three minutes in total; `--deep` explores
+3.9M in about six. Wall-clock time is abstracted to expiry and due-ness
+flags; payloads, publications, external effects, lanes, and multi-process
+SQLite access are not modeled. `MC_strict_transitions` still reports the
+two queue edges that bypass `can_transition` by design.
 
 ## Defects found, and their fixes
 
@@ -129,9 +134,11 @@ was requested, otherwise as failed under the agent's retry policy, which
 retries or dead-letters the item. Claiming skips an item while it has a
 running attempt, starting refuses a second one, and cancelling an item
 whose attempt is still running records intent for recovery to finish. The
-host actor calls it on every refresh, after renewal. An attempt a crash
-interrupts now counts against the retry limit. Tests:
-`crates/dispatch/tests/abandoned.rs`.
+host actor calls it on every refresh, after renewal, and then finishes
+any cancellation request left with neither a claim nor an attempt (a claim
+that expired between claim and start), which the model found once given
+one more fault. An attempt a crash interrupts now counts against the retry
+limit. Tests: `crates/dispatch/tests/abandoned.rs`.
 
 **4. Queue item ids collided across events.** Ids join the event and
 agent ids with `_` (`crates/dispatch/src/identity.rs`), so the child of
