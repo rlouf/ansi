@@ -1,3 +1,4 @@
 .tools/
 states/
 *.out
+MC_TTrace_*
