@@ -2,26 +2,37 @@
 //!
 //! Every request the guest writes to its socket reaches `rs9p`'s decoder as
 //! untrusted bytes, so a panic there would take the host's 9P thread down with
-//! it. These harnesses prove, for every frame body up to a bound, that
-//! decoding returns a message or an error and nothing else, and that the
-//! variable-length fields requests carry read back exactly as written.
+//! it. These harnesses prove, for the variable-length fields a request
+//! carries and every input up to a bound, that decoding returns a value or an
+//! error and nothing else, and that those fields read back exactly as written.
 
 use rs9p::Data;
-use rs9p::serialize::{Decodable, Encodable, read_msg};
+use rs9p::serialize::{Decodable, Encodable};
 
-/// Decoding any body of up to 16 bytes never panics or reads out of bounds.
-///
-/// Sixteen bytes cover the type, the tag, and the fixed fields of every
-/// request up to the first variable-length one, whose length prefix is then
-/// arbitrary.
-#[kani::proof]
-#[kani::unwind(18)]
-fn decoding_any_short_body_is_total() {
-    let bytes: [u8; 16] = kani::any();
+fn decodes_totally<T: Decodable>() {
+    let bytes: [u8; 8] = kani::any();
     let length: usize = kani::any();
     kani::assume(length <= bytes.len());
     let mut input = &bytes[..length];
-    let _decoded = read_msg(&mut input);
+    let _decoded = T::decode(&mut input);
+}
+
+/// Decoding a string, a name list, or a write payload from any input of up
+/// to eight bytes returns a value or an error, never a panic, whatever
+/// length prefix the input claims.
+///
+/// These are the only request fields whose size the sender states; every
+/// other field is a fixed-width integer or a bitmask truncated to its known
+/// bits. Decoding whole messages symbolically exhausts the solver, whose
+/// match over every message type is the codec's largest function.
+#[kani::proof]
+#[kani::unwind(10)]
+fn decoding_counted_fields_is_total() {
+    match kani::any::<u8>() % 3 {
+        0 => decodes_totally::<String>(),
+        1 => decodes_totally::<Vec<String>>(),
+        _ => decodes_totally::<Data>(),
+    }
 }
 
 fn any_name() -> String {
