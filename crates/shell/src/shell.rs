@@ -238,6 +238,9 @@ impl PersistentShell {
             .stdout(Stdio::from(pty.slave.try_clone()?))
             .stderr(Stdio::from(pty.slave.try_clone()?))
             .kill_on_drop(true);
+        // SAFETY: the hook runs in the forked child before exec and calls
+        // only setsid and ioctl, both async-signal-safe, and allocates nothing.
+        #[allow(unsafe_code)]
         unsafe {
             command.pre_exec(|| {
                 if nix::libc::setsid() < 0 {
