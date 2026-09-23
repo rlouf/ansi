@@ -49,17 +49,43 @@ impl Dispatch {
     /// An id or idempotency-key duplicate returns the retained event without
     /// creating duplicate work.
     ///
+    /// A queue item id joins its event id and agent id with `_`, so a new id
+    /// that extends a retained one by `_` (or is extended by one) could name
+    /// the same queue item as the other's routed work, and one of them would
+    /// silently never run. Such an id is refused.
+    ///
     /// # Errors
     ///
     /// Returns [`DispatchError::ReservedRuntimeEvent`] for `runtime.*` input,
-    /// or another [`DispatchError`] when append or projection fails.
+    /// [`DispatchError::IngressEventIdOverlaps`] for an overlapping new id, or
+    /// another [`DispatchError`] when append or projection fails.
     pub fn ingest_event(&mut self, event: Event) -> Result<AppendOutcome, DispatchError> {
         if event.event_type.starts_with("runtime.") {
             return Err(DispatchError::ReservedRuntimeEvent {
                 event_type: event.event_type,
             });
         }
-        self.append_trusted_event(event)
+        validate_event_identity(&event)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| database_error("begin ingress append", error))?;
+        if entry_by_field(&transaction, "event_id", &event.id)?.is_none()
+            && let Some(existing_event_id) = overlapping_event_id(&transaction, &event.id)?
+        {
+            return Err(DispatchError::IngressEventIdOverlaps {
+                event_id: event.id,
+                existing_event_id,
+            });
+        }
+        let outcome = append_in_transaction(&transaction, event)?;
+        if outcome.inserted {
+            index_event(&transaction, &outcome.event)?;
+        }
+        transaction
+            .commit()
+            .map_err(|error| database_error("commit ingress append", error))?;
+        Ok(outcome)
     }
 
     /// Returns the final retained entry address, or `None` for an empty journal.
@@ -169,6 +195,32 @@ impl Dispatch {
         let entries = load_entries(&self.connection, false)?;
         verify(&entries, expectation).map_err(DispatchError::Verification)
     }
+}
+
+/// Returns a retained event id that `event_id` extends by `_`, or that
+/// extends `event_id` by `_`.
+fn overlapping_event_id(
+    connection: &Connection,
+    event_id: &str,
+) -> Result<Option<String>, DispatchError> {
+    for (index, _separator) in event_id.match_indices('_') {
+        let prefix = &event_id[..index];
+        if !prefix.is_empty() && entry_by_field(connection, "event_id", prefix)?.is_some() {
+            return Ok(Some(prefix.to_owned()));
+        }
+    }
+    // Every id starting with `event_id_` sorts between it and `event_id``,
+    // the character after `_`.
+    connection
+        .query_row(
+            "SELECT event_id FROM journal_entries
+             WHERE event_id > ?1 AND event_id < ?2
+             ORDER BY event_id LIMIT 1",
+            params![format!("{event_id}_"), format!("{event_id}`")],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|error| database_error("read overlapping event id", error))
 }
 
 pub(super) fn same_logical_event(candidate: &Event, retained: &Event) -> bool {

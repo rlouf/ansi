@@ -162,6 +162,13 @@ impl Dispatch {
                 .map_err(|error| database_error("commit attempt start retry", error))?;
             return Ok(StartedAttempt { attempt, events });
         }
+        // An attempt left running by an expired claim is closed, and counted,
+        // by `recover_next_abandoned_attempt` before another may start.
+        if load_latest_running_attempt(&transaction, &queue_item.id)?.is_some() {
+            return Err(DispatchError::InvalidCoordinationInput {
+                field: "running_attempt",
+            });
+        }
         let Some(attempt_number) = queue_item.attempt_count.checked_add(1) else {
             return Err(DispatchError::InvalidCoordinationInput {
                 field: "attempt_number",
@@ -1043,15 +1050,15 @@ fn completed_queue_event(
     }
 }
 
-struct AttemptFailureFields<'a> {
-    finished_at: &'a str,
-    error: &'a str,
-    error_code: AttemptFailureCode,
-    retry_policy: RetryPolicy,
-    now_ms: i64,
+pub(super) struct AttemptFailureFields<'a> {
+    pub(super) finished_at: &'a str,
+    pub(super) error: &'a str,
+    pub(super) error_code: AttemptFailureCode,
+    pub(super) retry_policy: RetryPolicy,
+    pub(super) now_ms: i64,
 }
 
-fn failed_attempt_event(
+pub(super) fn failed_attempt_event(
     identity: &RuntimeEventIdentity,
     input: &Event,
     attempt: &Attempt,
@@ -1086,7 +1093,7 @@ fn failed_attempt_event(
     }
 }
 
-fn failed_queue_disposition_event(
+pub(super) fn failed_queue_disposition_event(
     identity: &RuntimeEventIdentity,
     input: &Event,
     queue_item: &QueueItem,

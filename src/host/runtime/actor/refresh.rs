@@ -13,9 +13,10 @@ pub(in crate::host::runtime) fn refresh_actor_state(
 ) -> Result<bool, RuntimeError> {
     let renewed_agents = renew_due_agents(dispatch, state)?;
     let renewed_egress = renew_due_egress(dispatch, state)?;
+    let recovered = recover_abandoned_attempts(dispatch, state)?;
     let joined = record_child_results(dispatch, state)?;
     if state.stopping.is_some() {
-        return Ok(joined || renewed_agents || renewed_egress);
+        return Ok(joined || renewed_agents || renewed_egress || recovered);
     }
     let advanced = advance_actor_state(dispatch, &state.routes)?;
     let planned = plan_pending_egress(dispatch, state)?;
@@ -24,6 +25,7 @@ pub(in crate::host::runtime) fn refresh_actor_state(
     Ok(joined
         || renewed_agents
         || renewed_egress
+        || recovered
         || advanced
         || planned
         || claimed_agents
@@ -355,6 +357,30 @@ pub(in crate::host::runtime) fn retry_policy_for_agent(
         .unwrap_or_else(|| defaults.max_attempts());
     let backoff_seconds = retry.backoff_seconds.unwrap_or(5.0);
     RetryPolicy::new(max_attempts, backoff_seconds, 2.0, 300.0).unwrap_or(defaults)
+}
+
+/// Closes every attempt an expired claim left running, so its item can be
+/// retried, dead-lettered, or cancelled instead of blocking its session.
+/// Runs after renewal, so a lease this runtime just lost is closed as the
+/// cancellation renewal requested rather than retried.
+pub(in crate::host::runtime) fn recover_abandoned_attempts(
+    dispatch: &mut Dispatch,
+    state: &ActorState,
+) -> Result<bool, RuntimeError> {
+    let mut recovered = false;
+    loop {
+        let now_ms = current_time_ms()?;
+        let closed = dispatch.recover_next_abandoned_attempt(
+            now_ms,
+            [runtime_identity(now_ms), runtime_identity(now_ms)],
+            &format_timestamp(now_ms)?,
+            |agent| retry_policy_for_agent(agent, &state.revision),
+        )?;
+        if closed.is_none() {
+            return Ok(recovered);
+        }
+        recovered = true;
+    }
 }
 
 pub(in crate::host::runtime) fn renew_due_agents(
