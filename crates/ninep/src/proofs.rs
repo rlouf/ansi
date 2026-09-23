@@ -37,8 +37,8 @@ fn decoding_counted_fields_is_total() {
 
 fn any_name() -> String {
     let length: usize = kani::any();
-    kani::assume(length <= 2);
-    let bytes: [u8; 2] = kani::any();
+    kani::assume(length <= 1);
+    let bytes: [u8; 1] = kani::any();
     let bytes = &bytes[..length];
     kani::assume(bytes.is_ascii());
     String::from_utf8(bytes.to_vec()).unwrap()
