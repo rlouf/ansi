@@ -8,6 +8,7 @@
 (* Rust code it abstracts.  Paths are relative to the repository root;     *)
 (* "coord" = crates/dispatch/src/sqlite/coordination.rs,                   *)
 (* "attempts" = crates/dispatch/src/sqlite/attempts.rs,                    *)
+(* "abandoned" = crates/dispatch/src/sqlite/abandoned.rs,                  *)
 (* "cancel" = crates/dispatch/src/sqlite/cancellation.rs,                  *)
 (* "routing" = crates/dispatch/src/sqlite/routing.rs,                      *)
 (* "sessions" = crates/dispatch/src/sqlite/sessions.rs,                    *)
@@ -44,10 +45,10 @@ CONSTANTS
                     \*        finalize_next_requested_cancellation at any time
                     \* FALSE: only what the host does (recover:161-176)
     HostRenewCancels,\* TRUE: renewal failure triggers cancel_queue_item
-                    \*        (refresh:370-396)
+                    \*        (refresh:396-422)
     AllowUnstartedRelease \* TRUE: a client may release_claim a claim it never
                     \*        started (the host only does this after a failed
-                    \*        start, refresh:115-119)
+                    \*        start, refresh:117-121)
 
 (***************************************************************************)
 (* Topology of one bounded configuration (overridden in MC_*.tla).         *)
@@ -67,7 +68,7 @@ Q == {"pending", "available", "claimed", "completed", "failed", "cancelled",
       "retry_scheduled", "dead_lettered", "unhandled"}
 A == {"running", "completed", "failed", "cancelled"}
 Terminal == {"completed", "cancelled", "dead_lettered", "unhandled"}
-\* claim_candidates' "earlier unfinished" filter (coord:389-391)
+\* claim_candidates' "earlier unfinished" filter (coord:392-396)
 SessionDone == {"completed", "cancelled", "dead_lettered", "unhandled"}
 
 (* QueueItemStatus::can_transition, state.rs:59-93. "none" = Option::None *)
@@ -148,20 +149,20 @@ DbSess(i) == IF st[i] \in {"none", "pending"} \/ Kind[i] = "barrier"
              THEN NoSess ELSE Sess[i]
 LiveTok(t) == \E i \in Items : claim[i].tok = t /\ ~claim[i].exp
 LiveLock(k) == lock[k] # NoTok /\ LiveTok(lock[k])
-\* claim_is_current_in (coord:460-483): item, worker, token, claimed_until > now
+\* claim_is_current_in (coord:465-488): item, worker, token, claimed_until > now
 Current(w) == /\ ws[w] # "idle"
               /\ claim[wItem[w]].tok = wTok[w]
               /\ claim[wItem[w]].w = w
               /\ ~claim[wItem[w]].exp
 RunningIdx(i) == {n \in DOMAIN att[i] : att[i][n].st = "running"}
-\* load_running_attempt_for_claim (attempts:1538-1565)
+\* load_running_attempt_for_claim (attempts:1545-1572)
 ClaimAttempt(w) == {n \in RunningIdx(wItem[w]) : att[wItem[w]][n].tok = wTok[w]}
 UsedToks == {claim[i].tok : i \in Items} \cup {lock[k] : k \in Keys}
             \cup {wTok[w] : w \in Workers}
             \cup UNION {{att[i][n].tok : n \in DOMAIN att[i]} : i \in Items}
 FreeToks == Tokens \ UsedToks
 
-\* Deleting a claim row cascades to its locks (sqlite.rs:144-145, FK ON).
+\* Deleting a claim row cascades to its locks (sqlite.rs:145-146, FK ON).
 DropLocksOf(t) == [k \in Keys |-> IF lock[k] = t THEN NoTok ELSE lock[k]]
 
 Faults == crashes + stalls + cancels + suspends + rebuilds
@@ -198,8 +199,9 @@ Ghosts == <<crashes, stalls, cancels, suspends, rebuilds, lastTok, permFail,
 (* Ingress and routing                                                     *)
 
 (* ingest_event appends a queueable event and index_pending_queue_item     *)
-(* inserts its unbound 'pending' row (journal.rs:56, projection:67-68,     *)
-(* routing:431-463).                                                       *)
+(* inserts its unbound 'pending' row (journal.rs:62-89, projection:67-68, *)
+(* routing:431-463).  The refusal of overlapping event ids is not         *)
+(* modelled: row slots are distinct by construction.                       *)
 Ingest(e) ==
     /\ st[Row[e]] = "none"
     /\ st' = [st EXCEPT ![Row[e]] = "pending"]
@@ -256,7 +258,7 @@ ResolveWait(s) ==
 -----------------------------------------------------------------------------
 (* Coordination                                                            *)
 
-(* reconcile_expired_in_transaction (coord:521-544): expired claimed items *)
+(* reconcile_expired_in_transaction (coord:526-549): expired claimed items *)
 (* go back to 'available' and expired claim rows (and, by cascade, their   *)
 (* locks) are deleted.                                                     *)
 RecClaim == [i \in Items |-> IF claim[i].exp THEN NoClaim ELSE claim[i]]
@@ -272,7 +274,7 @@ Reconcile ==
     /\ UNCHANGED <<cur, nextCur, cancelReq, due, att, wait, ws, wItem, wTok,
                    Ghosts>>
 
-(* claim_candidates (coord:336-424) evaluated on the reconciled state.     *)
+(* claim_candidates (coord:336-429) evaluated on the reconciled state.     *)
 (* The code takes the first eligible row in (input_cursor, id) order for   *)
 (* the requested lane; any eligible row is allowed here, which covers      *)
 (* every lane filter (coord:341-366).                                      *)
@@ -281,6 +283,7 @@ Eligible(i, S, C) ==
     /\ due[i]
     /\ C[i].tok = NoTok
     /\ ~cancelReq[i]
+    /\ RunningIdx(i) = {}          \* no running attempt (coord:378-382)
     /\ ~\E b \in Items : S[b] = "pending" /\ cur[b] < cur[i]
     /\ LET s == IF S[i] \in {"none", "pending"} \/ Kind[i] = "barrier"
                 THEN NoSess ELSE Sess[i]
@@ -292,12 +295,12 @@ Eligible(i, S, C) ==
 
 (* claim_next_queue_item_in_lane (coord:41-109): one transaction that      *)
 (* reconciles, checks the token is unused, picks a candidate whose locks   *)
-(* are all free (coord:426-446), inserts the claim and every lock row.     *)
+(* are all free (coord:431-451), inserts the claim and every lock row.     *)
 Claim(w) ==
     /\ ws[w] = "idle"
     /\ FreeToks # {}
     \* Tokens are opaque and interchangeable, so taking a fixed fresh one
-    \* loses no behaviour (the host uses next_event_id("claim"), refresh:84).
+    \* loses no behaviour (the host uses next_event_id("claim"), refresh:86).
     /\ \E i \in Items :
         LET t == CHOOSE x \in FreeToks : TRUE
             C == RecClaim  S == RecSt  L == RecLock
@@ -323,12 +326,14 @@ GoIdle(w) == /\ ws' = [ws EXCEPT ![w] = "idle"]
 (* start_claimed_attempt (attempts:56-235): under one fencing check it     *)
 (* appends queue_item.claimed and attempt.started (attempt_number =        *)
 (* attempt_count + 1) and tags the attempt with the claim token.  Any      *)
-(* error makes the host call release_claim (refresh:106-120).  It does not *)
-(* consult cancel_requested_event_id.                                      *)
+(* error makes the host call release_claim (refresh:108-122).  It does not *)
+(* consult cancel_requested_event_id.  An item that still has a running   *)
+(* attempt is refused (attempts:163-169): the attempt must first be closed *)
+(* by RecoverAbandoned.                                                    *)
 Start(w) ==
     /\ ws[w] = "claimed"
     /\ LET i == wItem[w] IN
-       IF Current(w) /\ QCan(st[i], "claimed")
+       IF Current(w) /\ QCan(st[i], "claimed") /\ RunningIdx(i) = {}
        THEN /\ st' = [st EXCEPT ![i] = "claimed"]
             /\ att' = [att EXCEPT ![i] = Append(att[i],
                                         [st |-> "running", tok |-> wTok[w]])]
@@ -377,16 +382,16 @@ FenceCheck(w, n) ==
     fenceBad' = (fenceBad \/ lastTok[wItem[w]] # wTok[w]
                           \/ n # Len(att[wItem[w]]))
 
-\* The terminal cancel pair written by live_cancelled_events (cancel:425-482)
+\* The terminal cancel pair written by live_cancelled_events (cancel:431-488)
 CancelLive(w, n) ==
     LET i == wItem[w] IN
     /\ att' = SetAttempt(i, n, "cancelled")
     /\ st' = [st EXCEPT ![i] = "cancelled"]
 
-(* complete_claimed_attempt (attempts:363-502).  A requested or explicit   *)
-(* cancellation wins under the same fence (attempts:411-439).  A Wait      *)
+(* complete_claimed_attempt (attempts:370-509).  A requested or explicit   *)
+(* cancellation wins under the same fence (attempts:418-446).  A Wait      *)
 (* control creates the session's durable wait; the unique active-wait      *)
-(* index (sqlite.rs:170-171) rejects a second one, which the host turns    *)
+(* index (sqlite.rs:168-169) rejects a second one, which the host turns    *)
 (* into a failure, so it is only offered when the session has none.        *)
 Complete(w) ==
     /\ CommitGuard(w)
@@ -410,11 +415,11 @@ Complete(w) ==
     /\ UNCHANGED <<cur, nextCur, cancelReq, due, crashes, stalls, cancels,
                    suspends, rebuilds, lastTok, permFail, pkBad>>
 
-(* fail_claimed_attempt (attempts:248-348) with                            *)
-(* failed_queue_disposition_event (attempts:1089-1188): a retryable        *)
+(* fail_claimed_attempt (attempts:255-355) with                            *)
+(* failed_queue_disposition_event (attempts:1096-1195): a retryable        *)
 (* failure with attempt_number < max_attempts makes the item 'available'  *)
 (* again after a backoff; otherwise it is dead-lettered.  A pending        *)
-(* cancellation request wins (attempts:294-312).                           *)
+(* cancellation request wins (attempts:301-319).                           *)
 Fail(w) ==
     /\ CommitGuard(w)
     /\ LET i == wItem[w]
@@ -463,18 +468,21 @@ Resume(w) ==
 (* renew_claim (coord:204-244) succeeds only while current and then just   *)
 (* moves both deadlines, a no-op in this abstraction.  When it fails the   *)
 (* host aborts the agent and calls cancel_queue_item for its item          *)
-(* (refresh:360-398); the agent stays in active_agents (and is renewed and *)
+(* (refresh:386-423); the agent stays in active_agents (and is renewed and *)
 (* cancelled again every heartbeat) until its thread reports back.         *)
 CancelEffect(i) ==
-    \* cancel_queue_item (cancel:90-219) decides on the *observed* status.
+    \* cancel_queue_item (cancel:92-225) decides on the *observed* status.
     LET o == Observed(i) IN
     IF o \in {"none", "cancelled", "completed", "failed", "dead_lettered",
               "unhandled"}
     THEN UNCHANGED <<st, cancelReq>>
     ELSE /\ cancelReq' = [cancelReq EXCEPT ![i] = TRUE]
-         /\ IF o = "claimed"
-            THEN UNCHANGED st                  \* intent only (cancel:190-200)
-            ELSE st' = [st EXCEPT ![i] = "cancelled"] \* (cancel:201-218)
+         \* intent only while claimed or while an attempt, live or abandoned,
+         \* is still running (cancel:192-206); otherwise cancelled at once
+         \* (cancel:207-224).
+         /\ IF o = "claimed" \/ RunningIdx(i) # {}
+            THEN UNCHANGED st
+            ELSE st' = [st EXCEPT ![i] = "cancelled"]
 
 HostRenewFails(w) ==
     /\ HostRenewCancels
@@ -492,7 +500,7 @@ CancelItem(i) ==
                    crashes, stalls, suspends, rebuilds, lastTok, permFail,
                    fenceBad, pkBad>>
 
-(* finalize_next_requested_cancellation (cancel:230-338): an unclaimed     *)
+(* finalize_next_requested_cancellation (cancel:236-344): an unclaimed     *)
 (* pending/available/retry_scheduled item with a cancellation request is   *)
 (* cancelled together with its latest running attempt.                     *)
 FinalizeEnabled(i) ==
@@ -512,9 +520,76 @@ Finalize(i) ==
     /\ UNCHANGED <<cur, nextCur, cancelReq, due, claim, lock, wait, ws, wItem,
                    wTok, Ghosts>>
 
+(* recover_next_abandoned_attempt (abandoned:52-182), one IMMEDIATE        *)
+(* transaction.  It first reconciles expired claims (abandoned:73), then   *)
+(* picks the oldest item (input_cursor, then attempt_number) that has a    *)
+(* running attempt and no claim row (abandoned:74-91), and closes its      *)
+(* latest running attempt (abandoned:101, attempts:1574-1595).  When that  *)
+(* attempt is the item's latest (attempt_number = attempt_count,           *)
+(* abandoned:116-119) and the item is available or claimed:                *)
+(*  - with a cancellation request, attempt and item are cancelled together *)
+(*    (live_cancelled_events, abandoned:121-133);                          *)
+(*  - otherwise the status is restored to 'claimed' (abandoned:134-144),   *)
+(*    the attempt fails with the retryable AgentExecutionFailed and        *)
+(*    failed_queue_disposition_event applies the retry policy: 'available' *)
+(*    after a backoff while attempt_number < max_attempts, else            *)
+(*    'dead_lettered' (abandoned:145-154, attempts:1096-1195).             *)
+(* Otherwise (terminal item, or an older attempt superseded by a later     *)
+(* one) only the attempt is failed (abandoned:156-161).                    *)
+(* The host calls it in a loop until None on every refresh, after renewal  *)
+(* and before claiming (refresh:16, :366-384); a library client is         *)
+(* documented to do the same, so it is one fair step in both modes.  A     *)
+(* call that finds nothing to recover only reconciles, which is Reconcile. *)
+AbandonedIn(i, C) == RunningIdx(i) # {} /\ C[i].tok = NoTok
+
+NextAbandoned(i) ==
+    /\ AbandonedIn(i, RecClaim)
+    /\ \A j \in Items : AbandonedIn(j, RecClaim) => cur[i] <= cur[j]
+
+LatestRunning(i) == CHOOSE m \in RunningIdx(i) : \A m2 \in RunningIdx(i) : m2 <= m
+
+\* The item's status decides, and its latest attempt is the one running.
+Decides(i) == RecSt[i] \in {"available", "claimed"} /\ LatestRunning(i) = Len(att[i])
+
+RecoverCommon ==
+    /\ claim' = RecClaim /\ lock' = RecLock
+    /\ UNCHANGED <<cur, nextCur, cancelReq, wait, ws, wItem, wTok, crashes,
+                   stalls, cancels, suspends, rebuilds, lastTok, fenceBad,
+                   pkBad>>
+
+RecoverCancel(i) ==
+    /\ NextAbandoned(i) /\ Decides(i) /\ cancelReq[i]
+    /\ att' = SetAttempt(i, LatestRunning(i), "cancelled")
+    /\ st' = [RecSt EXCEPT ![i] = "cancelled"]
+    /\ UNCHANGED <<due, permFail>>
+    /\ RecoverCommon
+
+RecoverFail(i) ==
+    /\ NextAbandoned(i) /\ Decides(i) /\ ~cancelReq[i]
+    /\ LET n == LatestRunning(i) IN
+       /\ att' = SetAttempt(i, n, "failed")
+       /\ permFail' = [permFail EXCEPT ![i] = FALSE]
+       /\ IF n < MaxAttempts
+          THEN /\ st' = [RecSt EXCEPT ![i] = "available"]
+               /\ due' = [due EXCEPT ![i] = FALSE]
+          ELSE /\ st' = [RecSt EXCEPT ![i] = "dead_lettered"]
+               /\ UNCHANGED due
+    /\ RecoverCommon
+
+RecoverClosed(i) ==
+    /\ NextAbandoned(i) /\ ~Decides(i)
+    /\ att' = SetAttempt(i, LatestRunning(i), "failed")
+    /\ st' = RecSt
+    /\ UNCHANGED <<due, permFail>>
+    /\ RecoverCommon
+
+RecoverAbandoned ==
+    \E i \in Items : RecoverCancel(i) \/ RecoverFail(i) \/ RecoverClosed(i)
+
 (* rebuild_projections (projection:26-133): claims and locks are dropped,  *)
 (* replayed 'claimed' items become 'available', attempt ownership is       *)
-(* cleared and running attempts stay running.  In the host this happens    *)
+(* cleared and running attempts stay running (RecoverAbandoned closes      *)
+(* them, or Finalize when cancelled).  In the host this happens            *)
 (* only on restart recovery with interrupted child work, after which the   *)
 (* host finalizes every requested cancellation (recover:140-176).          *)
 Rebuild ==
@@ -527,7 +602,7 @@ Rebuild ==
            T == [i \in Items |-> [n \in DOMAIN att[i] |->
                                   [st |-> att[i][n].st, tok |-> NoTok]]]
            \* host restart recovery: finalize every requested cancellation,
-           \* closing the latest running attempt (cancel:293-304)
+           \* closing the latest running attempt (cancel:299-310)
            fin(i) == cancelReq[i] /\ S[i] \in {"pending", "available",
                                                 "retry_scheduled"}
            R(i) == {n \in DOMAIN T[i] : T[i][n].st = "running"}
@@ -599,16 +674,18 @@ Next ==
     \/ \E s \in Sessions : ResolveWait(s)
     \/ \E w \in Workers : WorkerStep(w)
     \/ Reconcile
+    \/ RecoverAbandoned
     \/ Rebuild
 
 Spec == Init /\ [][Next]_vars
 
-(* Fairness for liveness: the host keeps refreshing (reconcile, route,     *)
-(* claim, start), agents eventually finish, time eventually passes for     *)
-(* orphaned leases and backoffs.  Crashes, stalls, cancels, suspends and   *)
-(* rebuilds are bounded and unfair.                                        *)
+(* Fairness for liveness: the host keeps refreshing (reconcile, recover   *)
+(* abandoned attempts, route, claim, start), agents eventually finish,     *)
+(* time eventually passes for orphaned leases and backoffs.  Crashes,      *)
+(* stalls, cancels, suspends and rebuilds are bounded and unfair.          *)
 Fairness ==
     /\ WF_vars(Reconcile)
+    /\ WF_vars(RecoverAbandoned)
     /\ \A e \in Events : WF_vars(Route(e))
     /\ \A i \in Items : WF_vars(ExpireOrphan(i)) /\ WF_vars(BecomeDue(i))
                         /\ WF_vars(Finalize(i))
@@ -710,15 +787,25 @@ UnusedStates ==
 -----------------------------------------------------------------------------
 (* Transition properties (checked as action properties)                    *)
 
+\* RecoverFail's transaction passes an item through 'claimed': it restores
+\* the status before indexing the failure (abandoned:134-144), so the edge
+\* index_queue_item validates is claimed -> c.  Its signature is a running
+\* attempt of the item failing in the same step.
+QRestored(i, p, c) ==
+    /\ p = "available" /\ QCan(p, "claimed") /\ QCan("claimed", c)
+    /\ \E n \in DOMAIN att[i] : att[i][n].st = "running" /\ att'[i][n].st = "failed"
+
 \* (1) Queue edges are QueueItemStatus::can_transition plus the two
 \* deliberate index_queue_item exemptions.
 QueueTransitions ==
     [][\A i \in Items :
-          st'[i] # st[i] => (QCan(st[i], st'[i]) \/ QExempt(st[i], st'[i]))]_vars
+          st'[i] # st[i] => (\/ QCan(st[i], st'[i]) \/ QExempt(st[i], st'[i])
+                             \/ QRestored(i, st[i], st'[i]))]_vars
 
 \* The same without the exemptions (expected to fail: routing:531-552).
 StrictQueueTransitions ==
-    [][\A i \in Items : st'[i] # st[i] => QCan(st[i], st'[i])]_vars
+    [][\A i \in Items :
+          st'[i] # st[i] => (QCan(st[i], st'[i]) \/ QRestored(i, st[i], st'[i]))]_vars
 
 \* (1)/(4) Attempt edges follow AttemptStatus::can_transition; attempts are
 \* only appended; terminal attempt states are absorbing.
