@@ -1,0 +1,26 @@
+{
+  "name": "ansi-videos",
+  "private": true,
+  "description": "Introductory videos for ansi, rendered with Remotion from real terminal recordings.",
+  "type": "module",
+  "scripts": {
+    "record": "python3 record/record.py",
+    "frames": "node scripts/frames.mjs",
+    "studio": "npm run frames && remotion studio",
+    "render": "npm run frames && remotion render",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@fontsource/inter": "^5.3.0",
+    "@fontsource/jetbrains-mono": "^5.3.0",
+    "@remotion/cli": "4.0.527",
+    "@xterm/headless": "^5.5.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "remotion": "4.0.527"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.0",
+    "typescript": "^5.9.0"
+  }
+}

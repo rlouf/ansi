@@ -13,12 +13,14 @@ on:
       - PLAN.md
       - README.md
       - verification/tla/**
+      - videos/**
   pull_request:
     paths-ignore:
       - ARCHITECTURE.md
       - PLAN.md
       - README.md
       - verification/tla/**
+      - videos/**
   workflow_dispatch:
 
 # A newer push to the same pull request cancels the run it supersedes; runs
