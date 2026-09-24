@@ -199,6 +199,17 @@ impl InteractiveHost {
                 "the runtime stopped; effects may be incomplete and were not replayed".to_owned(),
             ));
         }
+        // A turn that spent its step budget completed its attempt, but not
+        // its work.
+        if !shell
+            && outcome == TurnOutcome::Succeeded
+            && crate::host::projection::reached_model_call_limit(&events)
+        {
+            outcome = TurnOutcome::Failed;
+            emit(InterpreterEvent::Error(
+                crate::host::projection::MODEL_CALL_LIMIT.to_owned(),
+            ));
+        }
         if shell && outcome == TurnOutcome::Succeeded {
             let answer = crate::host::projection::completed_answer(&events).and_then(|answer| {
                 answer.ok_or("The shell turn ended without a retained final answer.")

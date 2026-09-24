@@ -2427,6 +2427,56 @@ print -r -- "$first"
 }
 
 #[test]
+fn an_exhausted_step_budget_fails_the_turn() {
+    for attached in [true, false] {
+        let server = FakeServer::new(vec![tool_call_stream(
+            "call_1",
+            "bash",
+            json!({"command": "true"}),
+        )]);
+        let workspace = Workspace::new(&server);
+        let mut command = if attached {
+            workspace.native_command()
+        } else {
+            let mut command = workspace.command();
+            command.arg("--ephemeral");
+            command
+        };
+        let output = command
+            .args(["--jsonl", "--max-steps", "1", "Complete the work"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "attached: {attached}; stderr: {}",
+            stderr_of(&output)
+        );
+        let mut finished = None;
+        let mut errors = Vec::new();
+        for line in stdout_of(&output).lines() {
+            let event: Value = serde_json::from_str(line).unwrap();
+            match event["event"]["kind"].as_str() {
+                Some("turn_finished") => finished = Some(event["event"].clone()),
+                Some("error") => errors.push(event["event"]["message"].clone()),
+                _other => {}
+            }
+        }
+        let finished = finished.expect("the turn closes");
+        assert_eq!(finished["outcome"], "failed", "attached: {attached}");
+        assert_eq!(finished["steps"], 1, "attached: {attached}");
+        assert_eq!(
+            errors,
+            [json!(
+                "The run reached its model-call limit before finishing."
+            )],
+            "attached: {attached}"
+        );
+        server.finish(1);
+    }
+}
+
+#[test]
 fn shell_filter_accepts_file_evidence_and_an_explicit_empty_artifact() {
     let server = FakeServer::new(vec![assistant_stream("")]);
     let workspace = Workspace::new(&server);

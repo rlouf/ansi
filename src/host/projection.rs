@@ -519,6 +519,15 @@ impl<'a> Projection<'a> {
     }
 }
 
+/// Why a completed run stopped before a final answer, when it reached its
+/// model-call limit: the step budget a turn was given.
+pub(crate) const MODEL_CALL_LIMIT: &str = "The run reached its model-call limit before finishing.";
+
+/// Whether the run's completed attempt stopped at its model-call limit.
+pub(crate) fn reached_model_call_limit(events: &[Event]) -> bool {
+    completed_answer(events) == Err(MODEL_CALL_LIMIT)
+}
+
 /// Publishes only the final text committed by a normally finished model run.
 pub(crate) fn completed_answer(events: &[Event]) -> Result<Option<&str>, &'static str> {
     let mut terminal = None;
@@ -542,9 +551,7 @@ pub(crate) fn completed_answer(events: &[Event]) -> Result<Option<&str>, &'stati
         .ok_or("The completed run has no retained result.")?;
     match result.get("stop_reason").and_then(Value::as_str) {
         Some("finished") => {}
-        Some("max_model_calls") => {
-            return Err("The run reached its model-call limit before finishing.");
-        }
+        Some("max_model_calls") => return Err(MODEL_CALL_LIMIT),
         _reason => return Err("The run stopped before a final answer was completed."),
     }
     let answer = result
