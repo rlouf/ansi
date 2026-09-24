@@ -89,18 +89,51 @@ pub(crate) trait BackgroundObserver: Send {
     fn acknowledge(&mut self);
 }
 
+/// Hands an observation to the editor a line at a time, acknowledging it
+/// once every line is accepted.
+///
+/// reedline 0.49 prints the external lines it has collected, counts one row
+/// for each, and then checks that count against the cursor position it asks
+/// the terminal for. It asks before flushing the lines it queued, so the
+/// terminal answers with the row they started on. Two or more lines in one
+/// batch look like drift, and reedline re-anchors its prompt at the top of
+/// the screen with a screenful of newlines, which pushes the transcript into
+/// scrollback. A batch of one line passes the check, so `send` is given one
+/// line at a time and should accept it only once the editor has taken the
+/// previous one.
 fn publish_observation(
     observer: &mut dyn BackgroundObserver,
     mut send: impl FnMut(String) -> bool,
 ) -> Option<u64> {
     let (lines, next) = observer.poll();
-    let message = lines.join("\n");
-    if message.is_empty() || send(message) {
-        observer.acknowledge();
-        Some(next)
-    } else {
-        None
+    for line in lines.iter().flat_map(|line| line.split('\n')) {
+        if !send(line.to_owned()) {
+            return None;
+        }
     }
+    observer.acknowledge();
+    Some(next)
+}
+
+/// How often the editor collects external lines while observing: it takes
+/// one line per collection, so this bounds how fast a transcript streams.
+const OBSERVED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Sends a line once the editor has taken every earlier one (`pending` is
+/// false), so it prints in a batch of its own. Gives up, sending nothing,
+/// when `stop` is set first.
+fn send_alone(
+    pending: impl Fn() -> bool,
+    stop: &std::sync::atomic::AtomicBool,
+    send: impl FnOnce() -> bool,
+) -> bool {
+    while pending() {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    send()
 }
 
 impl TerminalRepl {
@@ -194,8 +227,12 @@ impl TerminalRepl {
             let turn = std::sync::Arc::clone(&self.observed_turn);
             let thread = std::thread::spawn(move || {
                 while !stopping.load(std::sync::atomic::Ordering::Relaxed) {
-                    if let Some(next) = publish_observation(observer.as_mut(), |message| {
-                        sender.try_send(message).is_ok()
+                    if let Some(next) = publish_observation(observer.as_mut(), |line| {
+                        send_alone(
+                            || !sender.is_empty(),
+                            &stopping,
+                            || sender.try_send(line).is_ok(),
+                        )
                     }) {
                         turn.store(next, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -206,7 +243,11 @@ impl TerminalRepl {
                 stop,
                 thread: Some(thread),
             });
-            self.editor = Some(editor.with_external_printer(printer));
+            self.editor = Some(
+                editor
+                    .with_external_printer(printer)
+                    .with_poll_interval(OBSERVED_POLL_INTERVAL),
+            );
         }
     }
 
@@ -528,5 +569,50 @@ mod observation_tests {
         );
         assert_eq!(observer.accepted, 1);
         assert_eq!(receiver.try_recv().unwrap(), "hello");
+    }
+
+    #[test]
+    fn an_observation_reaches_the_editor_one_line_at_a_time() {
+        struct Observer;
+        impl BackgroundObserver for Observer {
+            fn poll(&mut self) -> (Vec<String>, u64) {
+                (
+                    vec!["  $ true".into(), "    succeeded\n    exit 0".into()],
+                    3,
+                )
+            }
+            fn acknowledge(&mut self) {}
+        }
+        let mut sent = Vec::new();
+        assert_eq!(
+            publish_observation(&mut Observer, |line| {
+                sent.push(line);
+                true
+            }),
+            Some(3)
+        );
+        assert_eq!(sent, ["  $ true", "    succeeded", "    exit 0"]);
+    }
+
+    #[test]
+    fn a_line_waits_for_the_editor_to_take_the_last_one() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let stop = AtomicBool::new(false);
+        let checks = AtomicUsize::new(0);
+        let pending = || checks.fetch_add(1, Ordering::Relaxed) < 2;
+        assert!(send_alone(pending, &stop, || true));
+        assert_eq!(checks.load(Ordering::Relaxed), 3);
+
+        stop.store(true, Ordering::Relaxed);
+        let mut sent = false;
+        assert!(!send_alone(
+            || true,
+            &stop,
+            || {
+                sent = true;
+                true
+            }
+        ));
+        assert!(!sent);
     }
 }
