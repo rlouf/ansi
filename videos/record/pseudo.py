@@ -41,6 +41,11 @@ class Pane:
     def write(self, text):
         self.events.append([round(self.session.clock, 4), "o", text])
 
+    def set_prompt(self, text):
+        """The prompt of whatever shell the pane is now in."""
+        self.prompt_text = text
+        return self
+
     # What a person does.
 
     def prompt(self):
@@ -92,6 +97,28 @@ class Pane:
     def status(self, text, seconds):
         self.write(f"{CLEAR_LINE}{DIM}  {text}{RESET}")
         self.session.wait(seconds)
+
+
+def ls_columns(names, width):
+    """Lays names out as GNU ls does on a terminal: sorted down columns,
+    two spaces apart, in as many columns as fit the width."""
+    names = sorted(names)
+    for columns in range(len(names), 0, -1):
+        rows = -(-len(names) // columns)
+        grid = [names[column * rows:(column + 1) * rows] for column in range(columns)]
+        grid = [column for column in grid if column]
+        widths = [max(len(name) for name in column) for column in grid]
+        if sum(widths) + 2 * (len(grid) - 1) <= width:
+            lines = []
+            for row in range(rows):
+                cells = []
+                for index, column in enumerate(grid):
+                    if row < len(column):
+                        last = index == len(grid) - 1 or row >= len(grid[index + 1])
+                        cells.append(column[row] if last else column[row].ljust(widths[index] + 2))
+                lines.append("".join(cells).rstrip())
+            return "\n".join(lines)
+    return "\n".join(names)
 
 
 class Session:

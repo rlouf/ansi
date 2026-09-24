@@ -1,13 +1,13 @@
 """Video 6, "Let it work while you do something else": spawn a session,
-follow it from another terminal, keep working, queue a follow-up, and wait
-for the answer."""
+attach to it from another terminal, keep working, queue a follow-up, and
+wait for the answer."""
 
 from csvline import REGRESSION, csvline
 
 TITLE = "Let it work while you do something else"
 WORKSPACE = "csvline"
 PANES = [
-    {"width": 64, "height": 18, "title": "following the session"},
+    {"width": 64, "height": 18, "title": "ansi attach tests"},
     {"width": 64, "height": 18, "title": "your shell"},
 ]
 
@@ -31,7 +31,7 @@ MODEL = [
 STEPS = [
     {"pause": 0.8},
     {"mark": "spawn", "pane": 1, "type": "ansi spawn --name tests 'Fix the failing tests'", "hold": 0.8},
-    {"mark": "follow", "pane": 0, "type": "ansi wait tests", "settle": False, "hold": 0.5},
+    {"mark": "follow", "pane": 0, "type": "ansi attach tests", "settle": False, "hold": 0.5},
     {"mark": "free", "pane": 1, "type": "git log --oneline", "hold": 0.5},
     {"pane": 1, "type": "ansi sessions", "hold": 0.5},
     {"until": "ansi sessions | grep -q completed", "timeout": 60},
