@@ -62,7 +62,7 @@ function screen(term, styles, styleIndex) {
 
 async function convert(file) {
   const [header, ...lines] = fs.readFileSync(path.join(input, file), 'utf8').trim().split('\n');
-  const {width, height, title, workspace} = JSON.parse(header);
+  const {width, height, title, workspace, pseudo = false} = JSON.parse(header);
   const term = new Terminal({cols: width, rows: height, allowProposedApi: true, scrollback: 1000});
   const styles = [];
   const styleIndex = new Map();
@@ -88,7 +88,7 @@ async function convert(file) {
     frames.push({t: Math.round(clock * 1000) / 1000, ...shown});
   }
   const name = path.basename(file, '.cast');
-  const result = {name, title, workspace, width, height, duration: clock, marks, styles, frames};
+  const result = {name, title, workspace, pseudo, width, height, duration: clock, marks, styles, frames};
   fs.writeFileSync(path.join(output, `${name}.json`), JSON.stringify(result));
   console.log(`${name}: ${frames.length} screens, ${clock.toFixed(1)}s`);
 }

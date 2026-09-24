@@ -5,7 +5,7 @@ import {Caption} from './components/Caption';
 import {EndCard} from './components/EndCard';
 import {TitleCard} from './components/TitleCard';
 import {Terminal} from './terminal/Terminal';
-import {Recording, loadRecording, timeOfMark, timeOfText} from './terminal/recording';
+import {Recording, loadPanes, timeOfMark, timeOfText} from './terminal/recording';
 import {FPS} from './theme';
 
 /** When a caption appears: at a scenario mark, or when text reaches the screen. */
@@ -14,6 +14,8 @@ export type Cue = ({mark: string} | {text: string}) & {
   detail?: string;
   /** Seconds after the moment; negative to lead it. */
   offset?: number;
+  /** Which pane's screen `text` appears on; the first by default. */
+  pane?: number;
 };
 
 export type EpisodeSpec = {
@@ -26,9 +28,11 @@ export type EpisodeSpec = {
   cues: Cue[];
   next?: string;
   fontSize?: number;
+  /** How a recording with several panes lays them out. */
+  layout?: 'stack' | 'side';
 };
 
-export type EpisodeProps = EpisodeSpec & {loaded?: Recording};
+export type EpisodeProps = EpisodeSpec & {loaded?: Recording[]};
 
 const TITLE = 3 * FPS;
 const LEAD_IN = Math.round(0.7 * FPS);
@@ -36,30 +40,41 @@ const TAIL = 3 * FPS;
 const END = 5 * FPS;
 const LONGEST_CAPTION = 5 * FPS;
 
-const replayLength = (recording: Recording) => Math.ceil(recording.duration * FPS) + LEAD_IN + TAIL;
+const replayLength = (panes: Recording[]) =>
+  Math.ceil(Math.max(...panes.map((pane) => pane.duration)) * FPS) + LEAD_IN + TAIL;
 
 export const calculateEpisodeMetadata: CalculateMetadataFunction<EpisodeProps> = async ({props}) => {
-  const loaded = await loadRecording(props.recording);
+  const loaded = await loadPanes(props.recording);
   return {durationInFrames: TITLE + replayLength(loaded) + END, props: {...props, loaded}};
 };
 
-function cueFrame(recording: Recording, cue: Cue): number {
-  const seconds = 'mark' in cue ? timeOfMark(recording, cue.mark) : timeOfText(recording, cue.text);
+function cueFrame(panes: Recording[], cue: Cue): number {
+  const seconds = 'mark' in cue ? timeOfMark(panes[0], cue.mark) : timeOfText(panes[cue.pane ?? 0], cue.text);
   return LEAD_IN + Math.round((seconds + (cue.offset ?? 0)) * FPS);
 }
 
-const Replay: React.FC<{spec: EpisodeSpec; recording: Recording}> = ({spec, recording}) => {
+const Replay: React.FC<{spec: EpisodeSpec; panes: Recording[]}> = ({spec, panes}) => {
   const frame = useCurrentFrame();
   const {fps, durationInFrames} = useVideoConfig();
   const enter = spring({frame, fps, config: {damping: 200}, durationInFrames: 20});
   const exit = interpolate(frame, [durationInFrames - 12, durationInFrames], [1, 0], {extrapolateLeft: 'clamp'});
   const drift = interpolate(frame, [0, durationInFrames], [1, 1.03]);
-  const starts = spec.cues.map((cue) => cueFrame(recording, cue));
+  const starts = spec.cues.map((cue) => cueFrame(panes, cue));
   return (
     <AbsoluteFill>
       <AbsoluteFill style={{alignItems: 'center', paddingTop: 56, opacity: exit}}>
         <div style={{opacity: enter, transform: `translateY(${(1 - enter) * 40}px) scale(${(0.97 + 0.03 * enter) * drift})`, transformOrigin: '50% 0%'}}>
-          <Terminal recording={recording} from={LEAD_IN} fontSize={spec.fontSize ?? 25} title={`~/${recording.workspace}`} />
+          <div style={{display: 'flex', flexDirection: spec.layout === 'side' ? 'row' : 'column', gap: 24, alignItems: 'center'}}>
+            {panes.map((pane, index) => (
+              <Terminal
+                key={index}
+                recording={pane}
+                from={LEAD_IN}
+                fontSize={spec.fontSize ?? 25}
+                title={panes.length > 1 ? pane.title : `~/${pane.workspace}`}
+              />
+            ))}
+          </div>
         </div>
       </AbsoluteFill>
       {spec.cues.map((cue, index) => {
@@ -84,7 +99,7 @@ export const Episode: React.FC<EpisodeProps> = ({loaded, ...spec}) => {
         <TitleCard episode={spec.episode} title={spec.title} subtitle={spec.subtitle} />
       </Sequence>
       <Sequence from={TITLE} durationInFrames={replay}>
-        <Replay spec={spec} recording={loaded} />
+        <Replay spec={spec} panes={loaded} />
       </Sequence>
       <Sequence from={TITLE + replay} durationInFrames={END}>
         <EndCard next={spec.next} />

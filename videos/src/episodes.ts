@@ -1,7 +1,8 @@
 import {EpisodeSpec} from './Episode';
 
-// One entry per video. Each names a recording made by record/record.py and
-// times its captions to that recording's marks or to text on its screen.
+// One entry per video. Each names a recording made by record/record.py (or
+// written by record/pseudo.py) and times its captions to that recording's
+// marks or to text appearing on its screen.
 export const episodes: EpisodeSpec[] = [
   {
     id: 'E01-AgentIsASession',
@@ -18,5 +19,87 @@ export const episodes: EpisodeSpec[] = [
       {mark: 'diff', offset: 0.3, caption: 'The change is in your working tree.', detail: 'Review it like any other diff.'},
     ],
     next: 'It behaves like a Unix tool',
+  },
+  {
+    id: 'E02-UnixTool',
+    episode: 2,
+    title: 'It behaves like a Unix tool.',
+    subtitle: 'Pipes in. An answer out. Exit codes that mean something.',
+    recording: '02_unix_tool',
+    fontSize: 24,
+    cues: [
+      {mark: 'pipe', offset: 0.3, caption: 'Pipe in the evidence. Redirect the answer.', detail: 'git diff | ansi … > review.md'},
+      {text: 'succeeded ·', caption: 'Progress goes to stderr,', detail: 'so it stays on your screen.'},
+      {mark: 'stdout', offset: 0.3, caption: '…and the answer to stdout.', detail: 'Straight into review.md.'},
+      {mark: 'jsonl', offset: 0.3, caption: '--jsonl streams structured events.', detail: 'One JSON object per line, for your scripts.'},
+      {mark: 'interrupt', offset: 0.3, caption: 'Ctrl-C stops a turn,'},
+      {text: 'exit 130', caption: '…and exits 130, like any other program.'},
+    ],
+    next: 'Every command runs in a VM',
+  },
+  {
+    id: 'E04-OneTool',
+    episode: 4,
+    title: 'One tool: Bash.',
+    subtitle: 'The model uses the computer the way you do.',
+    recording: '04_one_tool',
+    cues: [
+      {mark: 'ask', offset: 0.3, caption: 'It works the way you would.', detail: 'grep, sed, cargo test, git diff.'},
+      {text: 'Searched, read', offset: 0.2, caption: 'Every step is a shell command you can read.'},
+      {mark: 'request', offset: 0.3, caption: 'The request it was sent offers one tool.', detail: 'ansi sessions show --request prints it.'},
+      {text: '- bash(command', offset: 0.3, caption: 'Bash. Nothing else.', detail: 'Services are files it reaches with call /tools/…'},
+    ],
+    next: 'Everything is recorded',
+  },
+  {
+    id: 'E05-EverythingIsRecorded',
+    episode: 5,
+    title: 'Everything is recorded.',
+    subtitle: 'See exactly what happened, down to the prompt that was sent.',
+    recording: '05_recorded',
+    cues: [
+      {mark: 'ask', offset: 0.3, caption: 'Ask something in a named session.'},
+      {mark: 'sessions', offset: 0.3, caption: 'Every session is kept.', detail: 'ansi sessions lists this workspace’s sessions.'},
+      {mark: 'output', offset: 0.3, caption: 'Every command, with the output it captured.'},
+      {mark: 'request', offset: 0.3, caption: 'The exact request, stored by content address.', detail: '--request shows what the model was sent.'},
+      {mark: 'journal', offset: 0.3, caption: 'Under it all, one journal.', detail: 'Every step is an event, in order.'},
+    ],
+    next: 'Let it work while you do something else',
+  },
+  {
+    id: 'E06-Background',
+    episode: 6,
+    title: 'Let it work while you do something else.',
+    subtitle: 'Spawn a session. Keep your terminal.',
+    recording: '06_background',
+    layout: 'side',
+    fontSize: 20,
+    cues: [
+      {mark: 'spawn', offset: 0.3, caption: 'spawn starts a session and returns at once.', detail: 'It prints the session’s ID.'},
+      {mark: 'follow', offset: 0.3, caption: 'Follow it from any terminal.', detail: 'ansi wait shows its progress live.'},
+      {mark: 'free', offset: 0.3, caption: 'Your shell stays yours.'},
+      {text: 'running', pane: 1, caption: 'The session keeps working.'},
+      {mark: 'send', offset: 0.2, caption: 'Queue a follow-up.', detail: 'ansi send tests ‘…’'},
+      {mark: 'wait', offset: 0.3, caption: 'wait prints the answer when the turn ends.'},
+    ],
+    next: 'Take over the shell',
+  },
+  {
+    id: 'E08-AgentsAreFiles',
+    episode: 8,
+    title: 'Agents are Markdown files.',
+    subtitle: 'Declared in your repo. Running with nobody watching.',
+    recording: '08_agents_are_files',
+    layout: 'stack',
+    fontSize: 21,
+    cues: [
+      {mark: 'file', offset: 0.3, caption: 'An agent is a Markdown file in agents/.', detail: 'Its instructions, and when it runs.'},
+      {mark: 'file', offset: 1.8, caption: 'This one runs every minute.', detail: 'Any cron schedule works.'},
+      {mark: 'agents', offset: 0.3, caption: 'ansi agents lists what the workspace declares.'},
+      {mark: 'serve', offset: 0.3, caption: 'ansi serve runs them.', detail: 'Schedules fire and events route, with nobody watching.'},
+      {mark: 'ran', offset: 0.3, caption: 'It ran on its own,', detail: 'as a session like any other.'},
+      {mark: 'map', offset: 0.3, caption: '…and did the work.'},
+    ],
+    next: 'Plugins, with credentials kept on the host',
   },
 ];

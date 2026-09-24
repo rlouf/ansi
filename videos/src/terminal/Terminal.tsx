@@ -44,6 +44,24 @@ type Props = {
   title?: string;
 };
 
+const SimulatedBadge: React.FC = () => (
+  <div
+    style={{
+      position: 'absolute',
+      right: 18,
+      padding: '4px 12px',
+      borderRadius: 999,
+      border: `1px solid ${colors.windowBorder}`,
+      color: colors.muted,
+      fontFamily: fonts.sans,
+      fontSize: 15,
+      letterSpacing: 0.3,
+    }}
+  >
+    simulated session
+  </div>
+);
+
 /**
  * A terminal window that shows the recording's screen for the current
  * frame. Before `from` it shows the first screen; after the end, the last.
@@ -70,6 +88,7 @@ export const Terminal: React.FC<Props> = ({recording, from = 0, fontSize = 24, t
     >
       <div
         style={{
+          position: 'relative',
           height: 48,
           background: colors.titleBar,
           display: 'flex',
@@ -85,6 +104,7 @@ export const Terminal: React.FC<Props> = ({recording, from = 0, fontSize = 24, t
         <div style={{flex: 1, textAlign: 'center', marginRight: 62, color: colors.muted, fontFamily: fonts.sans, fontSize: 18}}>
           {title ?? recording.title}
         </div>
+        {recording.pseudo ? <SimulatedBadge /> : null}
       </div>
       <div style={{position: 'relative', padding: '22px 32px', fontFamily: fonts.mono, fontSize, lineHeight: `${lineHeight}px`}}>
         {screen.rows.map((row, y) => (

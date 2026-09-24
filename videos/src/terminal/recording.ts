@@ -19,6 +19,8 @@ export type Recording = {
   title: string;
   /** The directory the recording ran in, under the demo home. */
   workspace: string;
+  /** Written by hand with record/pseudo.py rather than recorded. */
+  pseudo: boolean;
   width: number;
   height: number;
   duration: number;
@@ -33,6 +35,16 @@ export async function loadRecording(name: string): Promise<Recording> {
     throw new Error(`no frames for ${name}: run \`npm run frames\` after recording it`);
   }
   return response.json();
+}
+
+/** A recording and its other panes, NAME.1, NAME.2 and so on, if it has any. */
+export async function loadPanes(name: string): Promise<Recording[]> {
+  const panes = [await loadRecording(name)];
+  for (let index = 1; ; index++) {
+    const response = await fetch(staticFile(`frames/${name}.${index}.json`));
+    if (!response.ok) return panes;
+    panes.push(await response.json());
+  }
 }
 
 /** The screen showing at `seconds`: the last one drawn at or before it. */
