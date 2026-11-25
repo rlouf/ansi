@@ -6,21 +6,73 @@ fail() {
     exit 1
 }
 
+quote_zsh() {
+    printf "'"
+    printf '%s' "$1" | sed "s/'/'\\\\''/g"
+    printf "'"
+}
+
+print_manual_setup() {
+    installed_bin=$1
+    bin_dir=$2
+
+    printf '%s\n' "Installed ${installed_bin}."
+    case ${SHELL:-} in
+        */fish | fish)
+            printf '%s\n' \
+                "Add ${bin_dir} to your PATH if needed:" \
+                "  fish_add_path \"${bin_dir}\"" \
+                "To enable fish completions, run:" \
+                "  ansi completions fish > ~/.config/fish/completions/ansi.fish"
+            ;;
+        */bash | bash)
+            printf '%s\n' \
+                "Add ${bin_dir} to your PATH if needed:" \
+                "  export PATH=\"${bin_dir}:\$PATH\"" \
+                "To enable bash completions, add to ~/.bashrc:" \
+                "  source <(ansi completions bash)"
+            ;;
+        */zsh | zsh)
+            printf '%s\n' \
+                "Add ${bin_dir} to your PATH if needed:" \
+                "  export PATH=\"${bin_dir}:\$PATH\"" \
+                "To enable zsh completions, add to ~/.zshrc:" \
+                "  source <(ansi completions zsh)"
+            ;;
+        *)
+            printf '%s\n' \
+                "Add ${bin_dir} to your PATH if needed:" \
+                "  export PATH=\"${bin_dir}:\$PATH\"" \
+                "To generate shell completions, run:" \
+                "  ansi completions <shell>"
+            ;;
+    esac
+}
+
 main() {
 mode=release
-case ${1:-} in
-    --source) mode=source; shift ;;
-    '') ;;
-    *) fail 'Usage: install.sh [--source]' ;;
-esac
-[ "$#" -eq 0 ] || fail 'Usage: install.sh [--source]'
+no_shell_init=0
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --source) mode=source ;;
+        --no-shell-init) no_shell_init=1 ;;
+        *) fail 'Usage: install.sh [--source] [--no-shell-init]' ;;
+    esac
+    shift
+done
 
-case ${SHELL:-} in
-    */zsh | zsh) ;;
-    *) fail 'SHELL must name your target zsh. The installer may run under sh; set SHELL=/path/to/zsh to configure zsh explicitly.' ;;
-esac
-target_shell=$(command -v "$SHELL") || fail "Target zsh is not executable: $SHELL"
-[ -x "$target_shell" ] || fail "Target zsh is not executable: $target_shell"
+configure_zsh=0
+target_shell=
+if [ "$no_shell_init" -eq 0 ]; then
+    case ${SHELL:-} in
+        */zsh | zsh)
+            if resolved_shell=$(command -v "$SHELL" 2>/dev/null) && [ -x "$resolved_shell" ]; then
+                target_shell=$resolved_shell
+                configure_zsh=1
+            fi
+            ;;
+    esac
+fi
 
 [ -n "${HOME:-}" ] || fail 'HOME must identify your user directory.'
 caller_directory=$PWD
@@ -34,41 +86,47 @@ if [ "$mode" = source ]; then
 else
     install_root=${ANSI_INSTALL_ROOT:-$HOME/.local}
 fi
-startup_directory=${ZDOTDIR:-$HOME}
 case $install_root in
     /*) ;;
     *) install_root=$caller_directory/$install_root ;;
 esac
-case $startup_directory in
-    /*) ;;
-    *) startup_directory=$caller_directory/$startup_directory ;;
-esac
-[ -d "$startup_directory" ] || fail "Zsh startup directory does not exist: $startup_directory"
-startup_file=$startup_directory/.zshrc
-symlink_count=0
-while [ -L "$startup_file" ]; do
-    symlink_count=$((symlink_count + 1))
-    [ "$symlink_count" -le 40 ] || fail 'Too many symlinks resolving .zshrc.'
-    link_target=$(readlink "$startup_file") || fail "Cannot resolve $startup_file"
-    case $link_target in
-        /*) startup_file=$link_target ;;
-        *) startup_file=$(dirname -- "$startup_file")/$link_target ;;
-    esac
-done
-startup_parent=$(CDPATH='' cd -P -- "$(dirname -- "$startup_file")" && pwd) ||
-    fail 'The .zshrc target directory does not exist.'
-startup_file=$startup_parent/$(basename -- "$startup_file")
-[ ! -e "$startup_file" ] || [ -f "$startup_file" ] || fail ".zshrc is not a regular file: $startup_file"
-[ -w "$startup_parent" ] || fail "Zsh startup directory is not writable: $startup_parent"
 
+startup_directory=
+startup_parent=
+startup_file=
 block_start='# >>> ansi shell integration >>>'
 block_end='# <<< ansi shell integration <<<'
-if [ -f "$startup_file" ]; then
-    awk -v start="$block_start" -v end="$block_end" '
-        $0 == start { if (inside || seen++) exit 1; inside = 1; next }
-        $0 == end { if (!inside) exit 1; inside = 0 }
-        END { if (inside) exit 1 }
-    ' "$startup_file" || fail "The ANSI block in $startup_file is incomplete or duplicated; repair it before installing."
+if [ "$configure_zsh" -eq 1 ]; then
+    startup_directory=${ZDOTDIR:-$HOME}
+    case $startup_directory in
+        /*) ;;
+        *) startup_directory=$caller_directory/$startup_directory ;;
+    esac
+    [ -d "$startup_directory" ] || fail "Zsh startup directory does not exist: $startup_directory"
+    startup_file=$startup_directory/.zshrc
+    symlink_count=0
+    while [ -L "$startup_file" ]; do
+        symlink_count=$((symlink_count + 1))
+        [ "$symlink_count" -le 40 ] || fail 'Too many symlinks resolving .zshrc.'
+        link_target=$(readlink "$startup_file") || fail "Cannot resolve $startup_file"
+        case $link_target in
+            /*) startup_file=$link_target ;;
+            *) startup_file=$(dirname -- "$startup_file")/$link_target ;;
+        esac
+    done
+    startup_parent=$(CDPATH='' cd -P -- "$(dirname -- "$startup_file")" && pwd) ||
+        fail 'The .zshrc target directory does not exist.'
+    startup_file=$startup_parent/$(basename -- "$startup_file")
+    [ ! -e "$startup_file" ] || [ -f "$startup_file" ] || fail ".zshrc is not a regular file: $startup_file"
+    [ -w "$startup_parent" ] || fail "Zsh startup directory is not writable: $startup_parent"
+
+    if [ -f "$startup_file" ]; then
+        awk -v start="$block_start" -v end="$block_end" '
+            $0 == start { if (inside || seen++) exit 1; inside = 1; next }
+            $0 == end { if (!inside) exit 1; inside = 0 }
+            END { if (inside) exit 1 }
+        ' "$startup_file" || fail "The ANSI block in $startup_file is incomplete or duplicated; repair it before installing."
+    fi
 fi
 
 temporary_directory=$(mktemp -d "${TMPDIR:-/tmp}/ansi-install.XXXXXX") || fail 'Cannot create installer temporary files.'
@@ -94,18 +152,21 @@ if [ "$mode" = source ]; then
 
     printf 'Installing ANSI from %s into %s/bin\n' "$source_directory" "$install_root"
     cargo install --locked --path "$source_directory" --bin ansi --root "$install_root" --force ||
-        fail 'Cargo installation failed; zsh startup configuration was not changed.'
+        fail 'Cargo installation of ansi failed; shell startup configuration was not changed.'
     installed_binary=$install_root/bin/ansi
     [ -x "$installed_binary" ] || fail "Cargo did not install an executable at $installed_binary"
+
+    cargo install --locked --path "$source_directory/crates/shell" --bin ansi-shell --root "$install_root" --force ||
+        fail 'Cargo installation of ansi-shell failed; shell startup configuration was not changed.'
+    [ -x "$install_root/bin/ansi-shell" ] || fail "Cargo did not install an executable at $install_root/bin/ansi-shell"
 
     candidate_binary=$installed_binary
 else
     command -v curl >/dev/null 2>&1 || fail 'curl is required.'
     case $(uname -s):$(uname -m) in
         Darwin:arm64|Darwin:aarch64) target=aarch64-apple-darwin ;;
-        Darwin:x86_64) target=x86_64-apple-darwin ;;
         Linux:x86_64) target=x86_64-unknown-linux-gnu ;;
-        *) fail 'Release binaries support macOS (Apple Silicon/Intel) and Linux (x86-64 with glibc). Use --source on other platforms.' ;;
+        *) fail 'Release binaries support Apple Silicon macOS (arm64) and Linux (x86_64 with glibc). Use --source on other supported platforms.' ;;
     esac
     release_base=https://github.com/ansi-ai/ansi/releases
     tag=${ANSI_VERSION:-}
@@ -150,10 +211,16 @@ else
     [ -f "$candidate_binary" ] && [ ! -L "$candidate_binary" ] || fail 'Release does not contain a regular ansi binary.'
     chmod +x "$candidate_binary"
 fi
-"$candidate_binary" completions zsh > "$temporary_directory/completions.zsh" ||
-    fail 'The installed binary could not generate zsh completions; startup configuration was not changed.'
-[ -s "$temporary_directory/completions.zsh" ] || fail 'The installed binary returned an empty zsh completion script.'
-"$target_shell" -f -n "$temporary_directory/completions.zsh" || fail 'The installed zsh completion script has invalid syntax.'
+
+if [ "$configure_zsh" -eq 1 ]; then
+    "$candidate_binary" completions zsh > "$temporary_directory/completions.zsh" ||
+        fail 'The installed binary could not generate zsh completions; startup configuration was not changed.'
+    [ -s "$temporary_directory/completions.zsh" ] || fail 'The installed binary returned an empty zsh completion script.'
+    "$target_shell" -f -n "$temporary_directory/completions.zsh" || fail 'The installed zsh completion script has invalid syntax.'
+else
+    "$candidate_binary" --version >/dev/null ||
+        fail 'The candidate binary failed validation (--version).'
+fi
 
 if [ "$mode" = release ]; then
     mkdir -p "$install_root/bin" || fail 'Cannot create the installation directory.'
@@ -173,50 +240,51 @@ if [ "$mode" = release ]; then
     done
 fi
 
-quote_zsh() {
-    printf "'"
-    printf '%s' "$1" | sed "s/'/'\\\\''/g"
-    printf "'"
-}
-quoted_bin=$(quote_zsh "$install_root/bin")
-quoted_binary=$(quote_zsh "$installed_binary")
-printf '%s\n' \
-    "$block_start" \
-    'case ":$PATH:" in' \
-    "  *:${quoted_bin}:*) ;;" \
-    "  *) export PATH=${quoted_bin}:\"\$PATH\" ;;" \
-    'esac' \
-    "source <(command ${quoted_binary} completions zsh)" \
-    "$block_end" > "$temporary_directory/block.zsh"
+if [ "$configure_zsh" -eq 1 ]; then
+    quoted_bin=$(quote_zsh "$install_root/bin")
+    quoted_binary=$(quote_zsh "$installed_binary")
+    printf '%s\n' \
+        "$block_start" \
+        'case ":$PATH:" in' \
+        "  *:${quoted_bin}:*) ;;" \
+        "  *) export PATH=${quoted_bin}:\"\$PATH\" ;;" \
+        'esac' \
+        "source <(command ${quoted_binary} completions zsh)" \
+        "$block_end" > "$temporary_directory/block.zsh"
 
-startup_temporary=$(mktemp "$startup_parent/.ansi-zshrc.XXXXXX") || fail 'Cannot prepare the zsh startup update.'
-startup_input=/dev/null
-if [ -f "$startup_file" ]; then
-    cp -p "$startup_file" "$startup_temporary" || fail 'Cannot preserve the existing zsh startup file.'
-    startup_input=$startup_file
-fi
-awk -v start="$block_start" -v end="$block_end" '
-    FNR == NR { block[++count] = $0; next }
-    { existing_lines++ }
-    $0 == start {
-        for (i = 1; i <= count; i++) print block[i]
-        replaced = 1; inside = 1; next
-    }
-    $0 == end { inside = 0; next }
-    !inside { print }
-    END {
-        if (!replaced) {
-            if (existing_lines) print ""
+    startup_temporary=$(mktemp "$startup_parent/.ansi-zshrc.XXXXXX") || fail 'Cannot prepare the zsh startup update.'
+    startup_input=/dev/null
+    if [ -f "$startup_file" ]; then
+        cp -p "$startup_file" "$startup_temporary" || fail 'Cannot preserve the existing zsh startup file.'
+        startup_input=$startup_file
+    fi
+    awk -v start="$block_start" -v end="$block_end" '
+        FNR == NR { block[++count] = $0; next }
+        { existing_lines++ }
+        $0 == start {
             for (i = 1; i <= count; i++) print block[i]
+            replaced = 1; inside = 1; next
         }
-    }
-' "$temporary_directory/block.zsh" "$startup_input" > "$startup_temporary" ||
-    fail 'Cannot prepare the zsh startup update.'
-mv -f "$startup_temporary" "$startup_file" || fail 'Cannot install the zsh startup update.'
-startup_temporary=
-"$installed_binary" restart ||
-    fail 'ANSI was installed, but the runtime could not be restarted. Run ansi restart to retry.'
-printf 'Installed %s and configured %s. Open a new zsh to use ANSI.\n' "$installed_binary" "$startup_directory/.zshrc"
+        $0 == end { inside = 0; next }
+        !inside { print }
+        END {
+            if (!replaced) {
+                if (existing_lines) print ""
+                for (i = 1; i <= count; i++) print block[i]
+            }
+        }
+    ' "$temporary_directory/block.zsh" "$startup_input" > "$startup_temporary" ||
+        fail 'Cannot prepare the zsh startup update.'
+    mv -f "$startup_temporary" "$startup_file" || fail 'Cannot install the zsh startup update.'
+    startup_temporary=
+    "$installed_binary" restart ||
+        fail 'ANSI was installed, but the runtime could not be restarted. Run ansi restart to retry.'
+    printf 'Installed %s and configured %s. Open a new zsh to use ANSI.\n' "$installed_binary" "$startup_directory/.zshrc"
+else
+    "$installed_binary" restart ||
+        fail 'ANSI was installed, but the runtime could not be restarted. Run ansi restart to retry.'
+    print_manual_setup "$installed_binary" "$install_root/bin"
+fi
 }
 
 main "$@"
