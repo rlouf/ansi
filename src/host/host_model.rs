@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -15,32 +16,100 @@ use serde_json::{Map, Value, json};
 
 use crate::host::ProjectRevision;
 
+#[cfg(test)]
+mod tests;
+
 const CODEX_API: &str = "codex-responses";
 const CHAT_API: &str = "chat-completions";
+const ANTHROPIC_API: &str = "anthropic-messages";
 const DEFAULT_CODEX_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
+const DEFAULT_ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
+const DEFAULT_CHAT_URL: &str = "http://127.0.0.1:8080/v1/chat/completions";
+const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
+const ANTHROPIC_API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 const PROJECT_CONFIG_FILE: &str = "ansi.toml";
 const VERIFY_FIRST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(10);
 const VERIFY_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const VERIFY_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Carries one host-resolved model request selection.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub(crate) struct ModelSelection {
     pub name: String,
     pub url: String,
     pub api: String,
     pub thinking: Option<String>,
+    pub bearer_token: Option<String>,
     pub headers: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+impl fmt::Debug for ModelSelection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ModelSelection")
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("api", &self.api)
+            .field("thinking", &self.thinking)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("headers", &RedactedHeaders(&self.headers))
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, Eq, PartialEq)]
 struct ModelProfile {
     name: Option<String>,
     model: Option<String>,
     url: Option<String>,
     thinking: Option<String>,
     api: Option<String>,
+    api_key: Option<String>,
+    api_key_env: Option<String>,
+    headers: BTreeMap<String, String>,
     default: bool,
+}
+
+impl fmt::Debug for ModelProfile {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ModelProfile")
+            .field("name", &self.name)
+            .field("model", &self.model)
+            .field("url", &self.url)
+            .field("thinking", &self.thinking)
+            .field("api", &self.api)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_key_env", &self.api_key_env)
+            .field("headers", &RedactedHeaders(&self.headers))
+            .field("default", &self.default)
+            .finish()
+    }
+}
+
+struct RedactedHeaders<'a>(&'a BTreeMap<String, String>);
+
+impl fmt::Debug for RedactedHeaders<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut map = formatter.debug_map();
+        for (name, value) in self.0 {
+            if is_sensitive_header(name) {
+                map.entry(name, &"[REDACTED]");
+            } else {
+                map.entry(name, value);
+            }
+        }
+        map.finish()
+    }
+}
+
+fn is_sensitive_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("x-api-key")
+        || name.eq_ignore_ascii_case("api-key")
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,10 +141,7 @@ pub(crate) fn resolve(
         Some(profile) => named_profile(profile.profile(), project_root)?,
         None => default_profile(project_root)?,
     };
-    let mut selected = selection_from_profile(&resolved.profile)?;
-    if selected.api == CODEX_API {
-        selected.headers = codex_headers(session)?;
-    }
+    let selected = resolve_profile_selection(&resolved.profile, session, |name| env::var(name))?;
     Ok(ResolvedModel {
         selection: selected,
         source: resolved.source,
@@ -85,7 +151,7 @@ pub(crate) fn resolve(
 /// Resolves the model an agent uses without preparing credentials.
 ///
 /// The REPL header names the model before any request is made, and a
-/// missing Codex login must not hide it.
+/// missing Codex login or unset API key env var must not hide it.
 pub(crate) fn selection(
     agent: Option<&ModelSpec>,
     project_root: &Path,
@@ -147,22 +213,24 @@ fn selection_key(selection: &ModelSelection) -> String {
 }
 
 async fn verify(selection: &ModelSelection) -> Result<(), String> {
-    let endpoint = selection.headers.iter().fold(
-        ModelHttpEndpoint::new(&selection.url),
-        |endpoint, (name, value)| endpoint.with_header(name.clone(), value.clone()),
-    );
-    let (chat_completions, responses) = match selection.api.as_str() {
-        CHAT_API => (Some(endpoint), None),
-        CODEX_API => (None, Some(endpoint)),
+    let mut endpoint = ModelHttpEndpoint::new(&selection.url);
+    if let Some(token) = &selection.bearer_token {
+        endpoint = endpoint.with_bearer_token(token.clone());
+    }
+    for (name, value) in &selection.headers {
+        endpoint = endpoint.with_header(name.clone(), value.clone());
+    }
+    let config = match selection.api.as_str() {
+        CHAT_API => HttpModelGatewayConfig::new(Some(endpoint), None),
+        CODEX_API => HttpModelGatewayConfig::new(None, Some(endpoint)),
+        ANTHROPIC_API => HttpModelGatewayConfig::new(None, None).with_anthropic(endpoint),
         _ => return Err(format!("model {:?} has an unsupported API", selection.name)),
-    };
-    let config = HttpModelGatewayConfig::new(chat_completions, responses).with_timeouts(
-        ModelTransportTimeouts::new(
-            VERIFY_FIRST_OUTPUT_TIMEOUT,
-            VERIFY_IDLE_TIMEOUT,
-            VERIFY_TOTAL_TIMEOUT,
-        ),
-    );
+    }
+    .with_timeouts(ModelTransportTimeouts::new(
+        VERIFY_FIRST_OUTPUT_TIMEOUT,
+        VERIFY_IDLE_TIMEOUT,
+        VERIFY_TOTAL_TIMEOUT,
+    ));
     let mut gateway = HttpModelGateway::new(config)
         .map_err(|error| format!("cannot prepare model {:?}: {error}", selection.name))?;
     let input = ModelInput {
@@ -315,11 +383,104 @@ fn model_config_path() -> Result<PathBuf, String> {
     Ok(Path::new(&home).join(".ansi/models.toml"))
 }
 
+fn resolve_profile_selection(
+    profile: &ModelProfile,
+    session: &str,
+    env_lookup: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<ModelSelection, String> {
+    let profile_name = required_profile_field(profile.name.as_deref(), "name")?;
+    let mut selected = selection_from_profile(profile)?;
+    match selected.api.as_str() {
+        CODEX_API => {
+            let mut headers = codex_headers(session)?;
+            for (name, value) in &profile.headers {
+                headers.insert(name.clone(), value.clone());
+            }
+            selected.headers = headers;
+        }
+        CHAT_API => {
+            selected.bearer_token = resolve_explicit_api_key(profile, profile_name, &env_lookup)?;
+        }
+        ANTHROPIC_API => {
+            if !has_header_ignore_ascii_case(&selected.headers, "anthropic-version") {
+                selected.headers.insert(
+                    "anthropic-version".to_owned(),
+                    DEFAULT_ANTHROPIC_VERSION.to_owned(),
+                );
+            }
+            let api_key = match resolve_explicit_api_key(profile, profile_name, &env_lookup)? {
+                Some(key) => Some(key),
+                None if has_header_ignore_ascii_case(&selected.headers, "x-api-key") => None,
+                None => match env_lookup(ANTHROPIC_API_KEY_ENV) {
+                    Ok(value) if !value.trim().is_empty() => Some(value),
+                    Ok(_) => {
+                        return Err(format!(
+                            "model profile {profile_name:?} requires environment variable {ANTHROPIC_API_KEY_ENV}, which is empty"
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(format!(
+                            "model profile {profile_name:?} requires environment variable {ANTHROPIC_API_KEY_ENV}, which is not set"
+                        ));
+                    }
+                },
+            };
+            if let Some(key) = api_key {
+                remove_header_ignore_ascii_case(&mut selected.headers, "x-api-key");
+                selected.headers.insert("x-api-key".to_owned(), key);
+            }
+            selected.bearer_token = None;
+        }
+        _ => {}
+    }
+    Ok(selected)
+}
+
+fn resolve_explicit_api_key(
+    profile: &ModelProfile,
+    profile_name: &str,
+    env_lookup: &impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<Option<String>, String> {
+    if let Some(env_name) = profile.api_key_env.as_deref() {
+        return match env_lookup(env_name) {
+            Ok(value) if !value.trim().is_empty() => Ok(Some(value)),
+            Ok(_) => Err(format!(
+                "model profile {profile_name:?} requires environment variable {env_name}, which is empty"
+            )),
+            Err(_) => Err(format!(
+                "model profile {profile_name:?} requires environment variable {env_name}, which is not set"
+            )),
+        };
+    }
+    if let Some(key) = profile.api_key.as_deref() {
+        return Ok(Some(key.to_owned()));
+    }
+    Ok(None)
+}
+
+fn has_header_ignore_ascii_case(headers: &BTreeMap<String, String>, target: &str) -> bool {
+    headers
+        .keys()
+        .any(|existing| existing.eq_ignore_ascii_case(target))
+}
+
+fn remove_header_ignore_ascii_case(headers: &mut BTreeMap<String, String>, target: &str) {
+    let keys: Vec<String> = headers
+        .keys()
+        .filter(|existing| existing.eq_ignore_ascii_case(target))
+        .cloned()
+        .collect();
+    for key in keys {
+        headers.remove(&key);
+    }
+}
+
 fn selection_from_profile(profile: &ModelProfile) -> Result<ModelSelection, String> {
     let name = required_profile_field(profile.name.as_deref(), "name")?;
     let model = required_profile_field(profile.model.as_deref(), "model")?;
+    validate_auth_fields(profile, name)?;
     let api = profile.api.as_deref().unwrap_or(CHAT_API);
-    if api != CHAT_API && api != CODEX_API {
+    if api != CHAT_API && api != CODEX_API && api != ANTHROPIC_API {
         return Err(format!(
             "model profile {name:?} has unsupported API {api:?}"
         ));
@@ -328,15 +489,36 @@ fn selection_from_profile(profile: &ModelProfile) -> Result<ModelSelection, Stri
         Some(url) if !url.trim().is_empty() => url.to_owned(),
         Some(_) => return Err(format!("model profile {name:?} has an empty URL")),
         None if api == CODEX_API => DEFAULT_CODEX_URL.to_owned(),
-        None => "http://127.0.0.1:8080/v1/chat/completions".to_owned(),
+        None if api == ANTHROPIC_API => DEFAULT_ANTHROPIC_URL.to_owned(),
+        None => DEFAULT_CHAT_URL.to_owned(),
     };
     Ok(ModelSelection {
         name: model.to_owned(),
         url,
         api: api.to_owned(),
         thinking: profile.thinking.clone(),
-        headers: BTreeMap::new(),
+        bearer_token: None,
+        headers: profile.headers.clone(),
     })
+}
+
+fn validate_auth_fields(profile: &ModelProfile, name: &str) -> Result<(), String> {
+    if profile.api_key.is_some() && profile.api_key_env.is_some() {
+        return Err(format!(
+            "model profile {name:?} cannot set both api_key and api_key_env"
+        ));
+    }
+    if let Some(key) = profile.api_key.as_deref()
+        && key.trim().is_empty()
+    {
+        return Err(format!("model profile {name:?} has an empty api_key"));
+    }
+    if let Some(env_name) = profile.api_key_env.as_deref()
+        && env_name.trim().is_empty()
+    {
+        return Err(format!("model profile {name:?} has an empty api_key_env"));
+    }
+    Ok(())
 }
 
 fn required_profile_field<'a>(value: Option<&'a str>, field: &str) -> Result<&'a str, String> {
@@ -350,52 +532,108 @@ pub(crate) fn codex_headers(session: &str) -> Result<BTreeMap<String, String>, S
     Ok(ansi_agent::codex_request_headers(&credentials, session))
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Section {
+    Other,
+    Model,
+    ModelHeaders,
+}
+
 fn parse_profiles(source: &str) -> Result<Vec<ModelProfile>, String> {
     let mut profiles = Vec::new();
-    let mut current = None;
+    let mut current: Option<ModelProfile> = None;
+    let mut section = Section::Other;
     for (index, source_line) in source.lines().enumerate() {
+        let line_number = index + 1;
         let line = strip_comment(source_line).trim();
         if line.is_empty() {
             continue;
         }
-        if line == "[[models]]" {
-            if let Some(profile) = current.take() {
-                profiles.push(profile);
+        if let Some(header) = parse_section_header(line) {
+            match header {
+                SectionHeader::Models => {
+                    if let Some(profile) = current.take() {
+                        profiles.push(profile);
+                    }
+                    current = Some(ModelProfile::default());
+                    section = Section::Model;
+                }
+                SectionHeader::ModelHeaders => {
+                    if !matches!(section, Section::Model | Section::ModelHeaders)
+                        || current.is_none()
+                    {
+                        return Err(format!(
+                            "line {line_number}: [models.headers] must appear inside a [[models]] section"
+                        ));
+                    }
+                    section = Section::ModelHeaders;
+                }
+                SectionHeader::Other => {
+                    if let Some(profile) = current.take() {
+                        profiles.push(profile);
+                    }
+                    section = Section::Other;
+                }
             }
-            current = Some(ModelProfile::default());
             continue;
         }
-        let Some(profile) = current.as_mut() else {
-            continue;
-        };
-        let Some((key, raw_value)) = line.split_once('=') else {
-            return Err(format!("models[{}] has an invalid field", index + 1));
-        };
-        let key = key.trim();
-        let value = parse_value(raw_value.trim())?;
-        match key {
-            "name" => profile.name = Some(value),
-            "model" => profile.model = Some(value),
-            "url" => profile.url = Some(value),
-            "thinking" => profile.thinking = Some(value),
-            "api" => profile.api = Some(value),
-            "default" => {
-                profile.default = match value.as_str() {
-                    "true" => true,
-                    "false" => false,
-                    _ => {
+        match section {
+            Section::Other => {}
+            Section::Model => {
+                let Some(profile) = current.as_mut() else {
+                    continue;
+                };
+                let (key, raw_value) = split_key_value(line, line_number)?;
+                let value = parse_value(raw_value)
+                    .map_err(|error| format!("line {line_number}: {error}"))?;
+                match key {
+                    "name" => profile.name = Some(value),
+                    "model" => profile.model = Some(value),
+                    "url" => profile.url = Some(value),
+                    "thinking" => profile.thinking = Some(value),
+                    "api" => profile.api = Some(value),
+                    "api_key" => profile.api_key = Some(value),
+                    "api_key_env" => profile.api_key_env = Some(value),
+                    "default" => {
+                        profile.default = match value.as_str() {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(format!(
+                                    "line {line_number}: models.default must be true or false"
+                                ));
+                            }
+                        }
+                    }
+                    unknown => {
                         return Err(format!(
-                            "models[{}].default must be true or false",
-                            index + 1
+                            "line {line_number}: unknown key {unknown:?} in [[models]]"
                         ));
                     }
                 }
             }
-            _ => {}
+            Section::ModelHeaders => {
+                let Some(profile) = current.as_mut() else {
+                    continue;
+                };
+                let (raw_key, raw_value) = split_key_value(line, line_number)?;
+                let key = parse_header_key(raw_key, line_number)?;
+                let value = parse_value(raw_value)
+                    .map_err(|error| format!("line {line_number}: {error}"))?;
+                profile.headers.insert(key, value);
+            }
         }
     }
     if let Some(profile) = current {
         profiles.push(profile);
+    }
+    for (idx, profile) in profiles.iter().enumerate() {
+        let label = profile.name.as_deref().unwrap_or("");
+        if label.is_empty() {
+            validate_auth_fields(profile, &format!("models[{}]", idx + 1))?;
+        } else {
+            validate_auth_fields(profile, label)?;
+        }
     }
     let defaults = profiles.iter().filter(|profile| profile.default).count();
     if defaults > 1 {
@@ -404,10 +642,79 @@ fn parse_profiles(source: &str) -> Result<Vec<ModelProfile>, String> {
     Ok(profiles)
 }
 
+enum SectionHeader {
+    Models,
+    ModelHeaders,
+    Other,
+}
+
+fn parse_section_header(line: &str) -> Option<SectionHeader> {
+    if let Some(inner) = line.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
+        return Some(if inner.trim() == "models" {
+            SectionHeader::Models
+        } else {
+            SectionHeader::Other
+        });
+    }
+    if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return Some(if inner.trim() == "models.headers" {
+            SectionHeader::ModelHeaders
+        } else {
+            SectionHeader::Other
+        });
+    }
+    None
+}
+
+fn split_key_value(line: &str, line_number: usize) -> Result<(&str, &str), String> {
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, character) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, character) {
+            (Some('"'), '\\') => escaped = true,
+            (None, '\'' | '"') => quote = Some(character),
+            (Some(current), character) if current == character => quote = None,
+            (None, '=') => return Ok((line[..index].trim(), line[index + 1..].trim())),
+            _ => {}
+        }
+    }
+    Err(format!("line {line_number}: invalid field in [[models]]"))
+}
+
+fn parse_header_key(key: &str, line_number: usize) -> Result<String, String> {
+    if key.is_empty() {
+        return Err(format!(
+            "line {line_number}: empty header name in [models.headers]"
+        ));
+    }
+    if (key.starts_with('"') && key.ends_with('"'))
+        || (key.starts_with('\'') && key.ends_with('\''))
+    {
+        let parsed = parse_value(key).map_err(|error| format!("line {line_number}: {error}"))?;
+        if parsed.trim().is_empty() {
+            return Err(format!(
+                "line {line_number}: empty header name in [models.headers]"
+            ));
+        }
+        return Ok(parsed);
+    }
+    Ok(key.to_owned())
+}
+
 fn strip_comment(line: &str) -> &str {
     let mut quote = None;
+    let mut escaped = false;
     for (index, character) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
         match (quote, character) {
+            (Some('"'), '\\') => escaped = true,
             (None, '\'' | '"') => quote = Some(character),
             (Some(current), character) if current == character => quote = None,
             (None, '#') => return &line[..index],
@@ -429,62 +736,4 @@ fn parse_value(value: &str) -> Result<String, String> {
         return Err("a model profile value is empty".to_owned());
     }
     Ok(value.to_owned())
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::{ProfileSource, parse_profiles, select_profile, selection_from_profile};
-
-    #[test]
-    fn parses_the_python_model_profile_shape() {
-        let profiles = parse_profiles(
-            "[[models]]\nname = \"local\"\nmodel = \"qwen\"\nurl = \"http://127.0.0.1/v1/chat/completions\"\ndefault = true\n",
-        )
-        .expect("profiles");
-        let selection =
-            selection_from_profile(profiles.first().expect("profile")).expect("selection");
-        assert_eq!(selection.name, "qwen");
-        assert_eq!(selection.api, "chat-completions");
-    }
-
-    #[test]
-    fn selects_the_project_profile_before_the_local_profile() {
-        let project = parse_profiles(
-            "[[models]]\nname = \"fast\"\nmodel = \"project-model\"\nurl = \"http://project/v1/chat/completions\"\n",
-        )
-        .expect("project profiles");
-        let local = parse_profiles(
-            "[[models]]\nname = \"fast\"\nmodel = \"local-model\"\nurl = \"http://local/v1/chat/completions\"\n",
-        )
-        .expect("local profiles");
-        let resolved = select_profile(
-            Some("fast"),
-            project,
-            local,
-            Path::new("/project/ansi.toml"),
-            Path::new("/home/.ansi/models.toml"),
-        )
-        .expect("profile");
-        assert_eq!(resolved.source, ProfileSource::Project);
-        assert_eq!(resolved.profile.model.as_deref(), Some("project-model"));
-    }
-
-    #[test]
-    fn selects_the_local_profile_after_a_project_miss() {
-        let local = parse_profiles(
-            "[[models]]\nname = \"fast-local\"\nmodel = \"qwen\"\nurl = \"http://127.0.0.1/v1/chat/completions\"\n",
-        )
-        .expect("profiles");
-        let resolved = select_profile(
-            Some("fast-local"),
-            Vec::new(),
-            local,
-            Path::new("/project/ansi.toml"),
-            Path::new("/home/.ansi/models.toml"),
-        )
-        .expect("profile");
-        assert_eq!(resolved.source, ProfileSource::Local);
-    }
 }

@@ -414,12 +414,18 @@ fn model_gateway(
     model: &host_model::ModelSelection,
 ) -> Result<RuntimeModelGateway, AgentExecutionError> {
     let mut endpoint = ansi_agent::ModelHttpEndpoint::new(&model.url);
+    if let Some(token) = &model.bearer_token {
+        endpoint = endpoint.with_bearer_token(token);
+    }
     for (name, value) in &model.headers {
         endpoint = endpoint.with_header(name, value);
     }
     let gateway_config = match model.api.as_str() {
         "chat-completions" => ansi_agent::HttpModelGatewayConfig::new(Some(endpoint), None),
         "codex-responses" => ansi_agent::HttpModelGatewayConfig::new(None, Some(endpoint)),
+        "anthropic-messages" => {
+            ansi_agent::HttpModelGatewayConfig::new(None, None).with_anthropic(endpoint)
+        }
         api => {
             return Err(execution_failed(format!(
                 "agent {:?} has unsupported model API {api:?}",

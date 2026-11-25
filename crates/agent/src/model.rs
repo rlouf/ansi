@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 use crate::capability::CapabilityId;
 use crate::error::AgentError;
 
+mod anthropic;
 mod chat_completions;
 mod http;
 mod responses;

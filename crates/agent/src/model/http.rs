@@ -9,6 +9,7 @@ use futures_util::StreamExt;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value};
 
+use super::anthropic::{AnthropicStreamDecoder, anthropic_request};
 use super::chat_completions::{ChatStreamDecoder, chat_completions_request};
 use super::responses::{ResponsesStreamDecoder, responses_request};
 use super::{
@@ -19,6 +20,7 @@ use crate::error::AgentError;
 
 const CHAT_COMPLETIONS_API: &str = "chat-completions";
 const RESPONSES_API: &str = "codex-responses";
+const ANTHROPIC_API: &str = "anthropic-messages";
 const DEFAULT_MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
 const ABORT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -99,6 +101,7 @@ impl Default for ModelTransportTimeouts {
 pub struct HttpModelGatewayConfig {
     chat_completions: Option<ModelHttpEndpoint>,
     responses: Option<ModelHttpEndpoint>,
+    anthropic: Option<ModelHttpEndpoint>,
     timeouts: ModelTransportTimeouts,
     max_sse_event_bytes: usize,
 }
@@ -112,9 +115,16 @@ impl HttpModelGatewayConfig {
         HttpModelGatewayConfig {
             chat_completions,
             responses,
+            anthropic: None,
             timeouts: ModelTransportTimeouts::default(),
             max_sse_event_bytes: DEFAULT_MAX_SSE_EVENT_BYTES,
         }
+    }
+
+    /// Configures the endpoint for Anthropic Messages requests.
+    pub fn with_anthropic(mut self, endpoint: ModelHttpEndpoint) -> Self {
+        self.anthropic = Some(endpoint);
+        self
     }
 
     /// Replaces all three timeout bounds.
@@ -146,6 +156,7 @@ impl HttpModelGateway {
     pub fn new(config: HttpModelGatewayConfig) -> Result<Self, AgentError> {
         validate_endpoint(config.chat_completions.as_ref())?;
         validate_endpoint(config.responses.as_ref())?;
+        validate_endpoint(config.anthropic.as_ref())?;
         let client = reqwest::Client::builder()
             .connect_timeout(config.timeouts.first_output)
             .build()
@@ -172,6 +183,7 @@ impl ModelGateway for HttpModelGateway {
             let body = match protocol {
                 Protocol::ChatCompletions => chat_completions_request(&input)?,
                 Protocol::Responses => responses_request(&input)?,
+                Protocol::Anthropic => anthropic_request(&input)?,
             };
             let future = self.stream(protocol, endpoint, body, observer, abort);
             match tokio::time::timeout(self.config.timeouts.total, future).await {
@@ -269,6 +281,7 @@ impl HttpModelGateway {
         let endpoint = match protocol {
             Protocol::ChatCompletions => self.config.chat_completions.as_ref(),
             Protocol::Responses => self.config.responses.as_ref(),
+            Protocol::Anthropic => self.config.anthropic.as_ref(),
         };
         let Some(endpoint) = endpoint else {
             return Err(AgentError::model(format!(
@@ -288,6 +301,7 @@ impl HttpModelGateway {
 enum Protocol {
     ChatCompletions,
     Responses,
+    Anthropic,
 }
 
 impl Protocol {
@@ -295,6 +309,7 @@ impl Protocol {
         match value.unwrap_or(CHAT_COMPLETIONS_API) {
             CHAT_COMPLETIONS_API => Ok(Protocol::ChatCompletions),
             RESPONSES_API => Ok(Protocol::Responses),
+            ANTHROPIC_API => Ok(Protocol::Anthropic),
             value => Err(AgentError::model(format!(
                 "model request failed: unsupported model API {value}"
             ))),
@@ -305,6 +320,7 @@ impl Protocol {
         match self {
             Protocol::ChatCompletions => CHAT_COMPLETIONS_API,
             Protocol::Responses => RESPONSES_API,
+            Protocol::Anthropic => ANTHROPIC_API,
         }
     }
 }
@@ -312,6 +328,7 @@ impl Protocol {
 enum ProtocolDecoder {
     ChatCompletions(ChatStreamDecoder),
     Responses(ResponsesStreamDecoder),
+    Anthropic(AnthropicStreamDecoder),
 }
 
 impl ProtocolDecoder {
@@ -321,6 +338,7 @@ impl ProtocolDecoder {
                 ProtocolDecoder::ChatCompletions(ChatStreamDecoder::default())
             }
             Protocol::Responses => ProtocolDecoder::Responses(ResponsesStreamDecoder::default()),
+            Protocol::Anthropic => ProtocolDecoder::Anthropic(AnthropicStreamDecoder::default()),
         }
     }
 
@@ -328,6 +346,7 @@ impl ProtocolDecoder {
         match self {
             ProtocolDecoder::ChatCompletions(decoder) => decoder.push_frame(frame),
             ProtocolDecoder::Responses(decoder) => decoder.push_frame(frame),
+            ProtocolDecoder::Anthropic(decoder) => decoder.push_frame(frame),
         }
     }
 
@@ -335,6 +354,7 @@ impl ProtocolDecoder {
         match self {
             ProtocolDecoder::ChatCompletions(decoder) => decoder.finish(),
             ProtocolDecoder::Responses(decoder) => decoder.finish(),
+            ProtocolDecoder::Anthropic(decoder) => decoder.finish(),
         }
     }
 }
@@ -468,8 +488,10 @@ fn model_output(decoded: DecodedModelStream) -> Result<ModelOutput, AgentError> 
         ));
     };
     let mut telemetry = Map::new();
-    if let Some(usage) = decoded.response.get("usage") {
-        telemetry.insert("usage".to_owned(), usage.clone());
+    for key in ["usage", "stop_reason", "model", "id"] {
+        if let Some(value) = decoded.response.get(key) {
+            telemetry.insert(key.to_owned(), value.clone());
+        }
     }
     let mut streamed_content = false;
     for observation in decoded.observations {
