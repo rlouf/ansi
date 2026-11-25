@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use ansi_agent::{
     AbortSignal, AgentObserver, HttpModelGateway, HttpModelGatewayConfig, ModelGateway,
-    ModelHttpEndpoint, ModelInput, ModelRequest, ModelTransportTimeouts, Observation,
+    ModelHttpEndpoint, ModelInput, ModelRequest, ModelRetryPolicy, ModelTransportTimeouts,
+    Observation,
 };
 use ansi_manifest::ModelSpec;
 use serde_json::{Map, Value, json};
@@ -230,7 +231,8 @@ async fn verify(selection: &ModelSelection) -> Result<(), String> {
         VERIFY_FIRST_OUTPUT_TIMEOUT,
         VERIFY_IDLE_TIMEOUT,
         VERIFY_TOTAL_TIMEOUT,
-    ));
+    ))
+    .with_retry_policy(ModelRetryPolicy::none());
     let mut gateway = HttpModelGateway::new(config)
         .map_err(|error| format!("cannot prepare model {:?}: {error}", selection.name))?;
     let input = ModelInput {
