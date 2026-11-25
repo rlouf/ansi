@@ -29,8 +29,6 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
     steps:
@@ -46,7 +44,7 @@ jobs:
       - name: Build
         run: cargo +stable build --release --locked --target ${{ matrix.target }}
       - name: Build VM companions
-        if: matrix.target == 'aarch64-apple-darwin'
+        if: runner.os == 'macOS'
         run: |
           brew install zig
           cargo +stable install --locked cargo-zigbuild
@@ -72,11 +70,7 @@ jobs:
           version="${RELEASE_TAG#v}"
           name="ansi-${version}-${{ matrix.target }}"
           mkdir -p dist
-          files=(ansi)
-          if [[ '${{ matrix.target }}' == aarch64-apple-darwin || '${{ runner.os }}' == Linux ]]; then
-            files+=(ansi-shell ansi-shell-guest)
-          fi
-          tar -C "target/${{ matrix.target }}/release" -czf "dist/${name}.tar.gz" "${files[@]}"
+          tar -C "target/${{ matrix.target }}/release" -czf "dist/${name}.tar.gz" ansi ansi-shell ansi-shell-guest
           (cd dist && shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256")
       - name: Upload
         uses: actions/upload-artifact@v4
