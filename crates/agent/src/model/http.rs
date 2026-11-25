@@ -1,13 +1,18 @@
 //! Drives one configured model endpoint over bounded streaming HTTP.
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc2822;
 
 use super::anthropic::{AnthropicStreamDecoder, anthropic_request};
 use super::chat_completions::{ChatStreamDecoder, chat_completions_request};
@@ -23,6 +28,9 @@ const RESPONSES_API: &str = "codex-responses";
 const ANTHROPIC_API: &str = "anthropic-messages";
 const DEFAULT_MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
 const ABORT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const DEFAULT_MAX_RETRIES: usize = 3;
+const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Supplies one model endpoint and its caller-provided authentication data.
 #[derive(Clone)]
@@ -96,6 +104,51 @@ impl Default for ModelTransportTimeouts {
     }
 }
 
+/// Configures bounded retry and backoff for transient model HTTP failures.
+///
+/// Retries apply only before any response bytes are streamed to the observer:
+/// rate limits (`429`), request timeouts (`408`), server/overload statuses
+/// (`500`, `502`, `503`, `504`, `529`), and pre-response transport errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelRetryPolicy {
+    /// Maximum number of retries after the initial attempt fails.
+    pub max_retries: usize,
+    /// Base backoff delay before the first retry; doubles on each attempt.
+    pub initial_backoff: Duration,
+    /// Upper bound on any single retry delay, including `Retry-After`.
+    pub max_backoff: Duration,
+}
+
+impl ModelRetryPolicy {
+    /// Creates an explicit transient retry policy.
+    pub fn new(max_retries: usize, initial_backoff: Duration, max_backoff: Duration) -> Self {
+        ModelRetryPolicy {
+            max_retries,
+            initial_backoff,
+            max_backoff,
+        }
+    }
+
+    /// Disables automatic retries.
+    pub fn none() -> Self {
+        ModelRetryPolicy {
+            max_retries: 0,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+        }
+    }
+}
+
+impl Default for ModelRetryPolicy {
+    fn default() -> Self {
+        ModelRetryPolicy {
+            max_retries: DEFAULT_MAX_RETRIES,
+            initial_backoff: DEFAULT_INITIAL_BACKOFF,
+            max_backoff: DEFAULT_MAX_BACKOFF,
+        }
+    }
+}
+
 /// Configures the concrete streamed HTTP gateway.
 #[derive(Clone)]
 pub struct HttpModelGatewayConfig {
@@ -103,6 +156,7 @@ pub struct HttpModelGatewayConfig {
     responses: Option<ModelHttpEndpoint>,
     anthropic: Option<ModelHttpEndpoint>,
     timeouts: ModelTransportTimeouts,
+    retry: ModelRetryPolicy,
     max_sse_event_bytes: usize,
 }
 
@@ -117,6 +171,7 @@ impl HttpModelGatewayConfig {
             responses,
             anthropic: None,
             timeouts: ModelTransportTimeouts::default(),
+            retry: ModelRetryPolicy::default(),
             max_sse_event_bytes: DEFAULT_MAX_SSE_EVENT_BYTES,
         }
     }
@@ -130,6 +185,12 @@ impl HttpModelGatewayConfig {
     /// Replaces all three timeout bounds.
     pub fn with_timeouts(mut self, timeouts: ModelTransportTimeouts) -> Self {
         self.timeouts = timeouts;
+        self
+    }
+
+    /// Replaces the transient retry policy.
+    pub fn with_retry_policy(mut self, retry: ModelRetryPolicy) -> Self {
+        self.retry = retry;
         self
     }
 
@@ -180,12 +241,13 @@ impl ModelGateway for HttpModelGateway {
             let protocol = Protocol::parse(request.api.as_deref())?;
             let endpoint = self.endpoint(protocol, request.url.as_deref())?;
             let input = resolved_input(input, request);
-            let body = match protocol {
+            let mut body = match protocol {
                 Protocol::ChatCompletions => chat_completions_request(&input)?,
                 Protocol::Responses => responses_request(&input)?,
                 Protocol::Anthropic => anthropic_request(&input)?,
             };
-            let future = self.stream(protocol, endpoint, body, observer, abort);
+            body.insert("stream".to_owned(), Value::Bool(true));
+            let future = self.stream_with_retries(protocol, endpoint, body, observer, abort);
             match tokio::time::timeout(self.config.timeouts.total, future).await {
                 Ok(result) => result,
                 Err(_) => Err(AgentError::model("model request exceeded total timeout")),
@@ -194,30 +256,101 @@ impl ModelGateway for HttpModelGateway {
     }
 }
 
+enum StreamAttemptError {
+    Fatal(AgentError),
+    Retryable {
+        error: AgentError,
+        retry_after: Option<Duration>,
+        summary: String,
+    },
+}
+
 impl HttpModelGateway {
-    async fn stream(
+    async fn stream_with_retries(
         &self,
         protocol: Protocol,
         endpoint: ModelHttpEndpoint,
-        mut body: Map<String, Value>,
+        body: Map<String, Value>,
         observer: &mut dyn AgentObserver,
         abort: &dyn AbortSignal,
     ) -> Result<ModelOutput, AgentError> {
-        body.insert("stream".to_owned(), Value::Bool(true));
         let headers = endpoint_headers(&endpoint)?;
-        let request = self.client.post(&endpoint.url).headers(headers).json(&body);
+        let max_attempts = self.config.retry.max_retries.saturating_add(1);
+        for attempt in 0..max_attempts {
+            if let Some(reason) = abort.reason() {
+                return Err(abort_error(reason));
+            }
+            match self
+                .stream_once(protocol, &endpoint.url, &headers, &body, observer, abort)
+                .await
+            {
+                Ok(output) => return Ok(output),
+                Err(StreamAttemptError::Fatal(error)) => return Err(error),
+                Err(StreamAttemptError::Retryable {
+                    error,
+                    retry_after,
+                    summary,
+                }) => {
+                    if attempt + 1 >= max_attempts {
+                        return Err(error);
+                    }
+                    let delay = compute_backoff(self.config.retry, attempt, retry_after);
+                    observer.observe(Observation::Status {
+                        status: "retrying".to_owned(),
+                        text: format!(
+                            "{summary}; retrying in {} (attempt {}/{max_attempts})",
+                            format_delay(delay),
+                            attempt + 2
+                        ),
+                    });
+                    sleep_abortable(delay, abort).await?;
+                }
+            }
+        }
+        Err(AgentError::model("model request failed: retries exhausted"))
+    }
+
+    async fn stream_once(
+        &self,
+        protocol: Protocol,
+        url: &str,
+        headers: &HeaderMap,
+        body: &Map<String, Value>,
+        observer: &mut dyn AgentObserver,
+        abort: &dyn AbortSignal,
+    ) -> Result<ModelOutput, StreamAttemptError> {
+        let request = self.client.post(url).headers(headers.clone()).json(body);
         let first_output_started = tokio::time::Instant::now();
         let response = wait_for(request.send(), self.config.timeouts.first_output, abort)
             .await
-            .map_err(|failure| failure.into_error(WaitPhase::FirstOutput))?
-            .map_err(|error| AgentError::model(format!("model request failed: {error}")))?;
+            .map_err(|failure| {
+                StreamAttemptError::Fatal(failure.into_error(WaitPhase::FirstOutput))
+            })?
+            .map_err(|error| {
+                let agent_error = AgentError::model(format!("model request failed: {error}"));
+                if is_retryable_transport_error(&error) {
+                    StreamAttemptError::Retryable {
+                        error: agent_error,
+                        retry_after: None,
+                        summary: format!("Model transport error ({error})"),
+                    }
+                } else {
+                    StreamAttemptError::Fatal(agent_error)
+                }
+            })?;
         let status = response.status();
         if status.is_client_error() || status.is_server_error() || status.is_redirection() {
-            let url = response.url().to_string();
+            let status_code = status.as_u16();
+            let retry_after = parse_retry_after(response.headers());
+            let response_url = response.url().to_string();
             let body = wait_for(response.bytes(), self.config.timeouts.idle, abort)
                 .await
-                .map_err(|failure| failure.into_error(WaitPhase::Idle))?
-                .map_err(|error| AgentError::model(format!("model request failed: {error}")))?;
+                .map_err(|failure| StreamAttemptError::Fatal(failure.into_error(WaitPhase::Idle)))?
+                .map_err(|error| {
+                    StreamAttemptError::Fatal(AgentError::model(format!(
+                        "model request failed: {error}"
+                    )))
+                })?;
             let body = if body.len() > 2048 {
                 &body[..2048]
             } else {
@@ -225,11 +358,16 @@ impl HttpModelGateway {
             };
             let body = serde_json::from_slice::<Value>(body)
                 .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(body).trim().to_owned()));
-            return Err(AgentError::model(super::http_error_detail(
-                status.as_u16(),
-                &url,
-                &body,
-            )));
+            let error =
+                AgentError::model(super::http_error_detail(status_code, &response_url, &body));
+            if is_retryable_status(status_code) {
+                return Err(StreamAttemptError::Retryable {
+                    error,
+                    retry_after,
+                    summary: format!("Provider returned HTTP {status_code}"),
+                });
+            }
+            return Err(StreamAttemptError::Fatal(error));
         }
         let mut stream = response.bytes_stream();
         let mut sse = SseByteDecoder::new(self.config.max_sse_event_bytes);
@@ -246,31 +384,42 @@ impl HttpModelGateway {
                     .checked_sub(first_output_started.elapsed())
                     .filter(|timeout| !timeout.is_zero())
                     .ok_or_else(|| {
-                        AgentError::model("model request timed out before first output")
+                        StreamAttemptError::Fatal(AgentError::model(
+                            "model request timed out before first output",
+                        ))
                     })?;
                 (timeout, WaitPhase::FirstOutput)
             };
             let next = wait_for(stream.next(), timeout, abort)
                 .await
-                .map_err(|failure| failure.into_error(phase))?;
+                .map_err(|failure| StreamAttemptError::Fatal(failure.into_error(phase)))?;
             let Some(next) = next else {
                 break;
             };
             received_output = true;
-            let bytes =
-                next.map_err(|error| AgentError::model(format!("model request failed: {error}")))?;
-            for frame in sse.push(&bytes)? {
-                forward_observations(decoder.push_frame(&frame)?, observer);
+            let bytes = next.map_err(|error| {
+                StreamAttemptError::Fatal(AgentError::model(format!(
+                    "model request failed: {error}"
+                )))
+            })?;
+            for frame in sse.push(&bytes).map_err(StreamAttemptError::Fatal)? {
+                let observations = decoder
+                    .push_frame(&frame)
+                    .map_err(StreamAttemptError::Fatal)?;
+                forward_observations(observations, observer);
             }
         }
-        for frame in sse.finish()? {
-            forward_observations(decoder.push_frame(&frame)?, observer);
+        for frame in sse.finish().map_err(StreamAttemptError::Fatal)? {
+            let observations = decoder
+                .push_frame(&frame)
+                .map_err(StreamAttemptError::Fatal)?;
+            forward_observations(observations, observer);
         }
         if let Some(reason) = abort.reason() {
-            return Err(abort_error(reason));
+            return Err(StreamAttemptError::Fatal(abort_error(reason)));
         }
-        let decoded = decoder.finish()?;
-        model_output(decoded)
+        let decoded = decoder.finish().map_err(StreamAttemptError::Fatal)?;
+        model_output(decoded).map_err(StreamAttemptError::Fatal)
     }
 
     fn endpoint(
@@ -294,6 +443,111 @@ impl HttpModelGateway {
             endpoint.url = selected_url.to_owned();
         }
         Ok(endpoint)
+    }
+}
+
+fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529)
+}
+
+fn is_retryable_transport_error(error: &reqwest::Error) -> bool {
+    error.is_connect() || error.is_timeout() || error.is_request()
+}
+
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    if let Some(ms) = headers
+        .get("retry-after-ms")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .and_then(parse_nonnegative_number)
+    {
+        return Some(Duration::from_secs_f64(ms / 1000.0));
+    }
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)?;
+    if let Some(seconds) = parse_nonnegative_number(raw) {
+        return Some(Duration::from_secs_f64(seconds));
+    }
+    let target = OffsetDateTime::parse(raw, &Rfc2822).ok()?;
+    let delta = target - OffsetDateTime::now_utc();
+    if delta.is_negative() {
+        Some(Duration::ZERO)
+    } else {
+        delta.try_into().ok()
+    }
+}
+
+fn parse_nonnegative_number(raw: &str) -> Option<f64> {
+    let parsed = raw.parse::<f64>().ok()?;
+    if parsed.is_finite() && parsed >= 0.0 {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+fn compute_backoff(
+    policy: ModelRetryPolicy,
+    attempt: usize,
+    retry_after: Option<Duration>,
+) -> Duration {
+    if let Some(server_delay) = retry_after {
+        return server_delay.min(policy.max_backoff);
+    }
+    let factor = 1_u32
+        .checked_shl(attempt.min(20) as u32)
+        .unwrap_or(u32::MAX);
+    let base = policy
+        .initial_backoff
+        .saturating_mul(factor)
+        .min(policy.max_backoff);
+    if base.is_zero() {
+        return Duration::ZERO;
+    }
+    let jitter_budget_ms = (base.as_millis() / 4) as u64;
+    if jitter_budget_ms == 0 {
+        return base;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let mixed = nanos.wrapping_add((attempt as u64).wrapping_mul(0x9e37_79b9));
+    let jitter_ms = mixed % (jitter_budget_ms + 1);
+    base.saturating_add(Duration::from_millis(jitter_ms))
+        .min(policy.max_backoff)
+}
+
+fn format_delay(delay: Duration) -> String {
+    let millis = delay.as_millis();
+    if millis >= 1000 && millis.is_multiple_of(1000) {
+        format!("{}s", millis / 1000)
+    } else if millis >= 1000 {
+        format!("{:.1}s", delay.as_secs_f64())
+    } else {
+        format!("{millis}ms")
+    }
+}
+
+async fn sleep_abortable(delay: Duration, abort: &dyn AbortSignal) -> Result<(), AgentError> {
+    if let Some(reason) = abort.reason() {
+        return Err(abort_error(reason));
+    }
+    if delay.is_zero() {
+        return Ok(());
+    }
+    let sleep = tokio::time::sleep(delay);
+    let mut sleep = Box::pin(sleep);
+    loop {
+        if let Some(reason) = abort.reason() {
+            return Err(abort_error(reason));
+        }
+        tokio::select! {
+            () = &mut sleep => return Ok(()),
+            () = tokio::time::sleep(ABORT_POLL_INTERVAL) => {}
+        }
     }
 }
 
