@@ -9,6 +9,7 @@ use clap_complete::Shell;
 use super::CliError;
 use super::acp::AcpArgs;
 use super::inspect::{EventsArgs, JournalArgs, SessionsArgs};
+use super::ops::{AgentsArgs, BlameArgs};
 use super::serve::ServeArgs;
 
 #[derive(Debug, Parser)]
@@ -105,10 +106,14 @@ pub(super) enum Command {
         after_long_help = "Examples:\n  ansi sessions list\n  ansi sessions show SESSION\n  ansi sessions show SESSION --last\n  ansi sessions show SESSION --turn 2 --request"
     )]
     Sessions(SessionsArgs),
-    #[command(about = "List the agents declared in this workspace")]
-    Agents(JsonArgs),
-    #[command(about = "List journal events, newest last")]
+    #[command(about = "List declared agents or render their event choreography graph")]
+    Agents(AgentsArgs),
+    #[command(about = "List, emit, tail, trace, or requeue journal events")]
     Events(EventsArgs),
+    #[command(about = "Trace which agent delivery, event, and session modified a file")]
+    Blame(BlameArgs),
+    #[command(about = "Check workspace config, agents, adapters, journal, and deliveries")]
+    Doctor(JsonArgs),
     #[command(
         about = "Export or import the hash-chained journal as JSONL",
         after_long_help = "Examples:\n  ansi journal export > backup.jsonl\n  ansi journal export --output backup.jsonl\n  ansi --session-store new.sqlite journal import backup.jsonl\n  ansi --session-store new.sqlite journal import < backup.jsonl"

@@ -95,9 +95,11 @@ pub(super) struct ShowArgs {
     pub(super) json: bool,
 }
 
-/// `ansi events`: list journal events.
+/// `ansi events`: list, emit, tail, trace, or requeue journal events.
 #[derive(Debug, Args)]
 pub(super) struct EventsArgs {
+    #[command(subcommand)]
+    pub(super) command: Option<super::ops::EventsCommand>,
     #[arg(
         long = "type",
         value_name = "TYPE",
@@ -370,7 +372,11 @@ fn show_session(
     Ok(0)
 }
 
-pub(super) fn run_agents(shared: SharedArgs, format: OutputFormat) -> Result<u8, CliError> {
+pub(super) fn run_agents(args: super::ops::AgentsArgs, shared: SharedArgs) -> Result<u8, CliError> {
+    if let Some(super::ops::AgentsCommand::Graph(graph)) = args.command {
+        return super::ops::run_agents_graph(graph, shared);
+    }
+    let format = OutputFormat::from_json_flag(args.json);
     let workspace = shared.workspace()?;
     let project = Project::open(&workspace).map_err(session_backend_error)?;
     let revision = project.revision().map_err(session_backend_error)?;
@@ -393,6 +399,9 @@ pub(super) fn run_agents(shared: SharedArgs, format: OutputFormat) -> Result<u8,
 }
 
 pub(super) fn run_events(args: EventsArgs, shared: SharedArgs) -> Result<u8, CliError> {
+    if let Some(command) = args.command {
+        return super::ops::run_events_subcommand(command, shared);
+    }
     let database = shared.database()?;
     let dispatch = open_dispatch(&database)?;
     let events = dispatch

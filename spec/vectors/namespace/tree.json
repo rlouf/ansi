@@ -46,6 +46,14 @@
       "file"
     ],
     [
+      "journal/requeue",
+      "control"
+    ],
+    [
+      "journal/stream",
+      "file"
+    ],
+    [
       "now",
       "file"
     ],

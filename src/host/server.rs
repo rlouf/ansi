@@ -321,6 +321,42 @@ impl ApplicationState {
         Ok(serde_json::to_value(result)?)
     }
 
+    /// Re-enqueues a terminal failed, cancelled, or dead-lettered queue item
+    /// through the runtime actor so workers immediately claim it again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the id is invalid, the item cannot be
+    /// requeued, or the runtime actor stops.
+    pub(crate) fn requeue_queue_item(
+        &self,
+        params: Map<String, Value>,
+    ) -> Result<Value, RuntimeError> {
+        let queue_item_id = params
+            .get("queue_item_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| RuntimeError::new("requeue requires a non-empty queue_item_id"))?;
+        let queue_item_id: ansi_dispatch::QueueItemId = queue_item_id.parse()?;
+        let force = params
+            .get("force")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis()
+            .try_into()
+            .map_err(|_error| RuntimeError::new("current time overflows i64 milliseconds"))?;
+        let identity = ansi_dispatch::RuntimeEventIdentity::new(
+            format!("runtime_{}", uuid::Uuid::new_v4()),
+            now_ms,
+        )?;
+        let event = self.runtime.mutate(move |dispatch| {
+            dispatch.requeue_queue_item(&queue_item_id, identity, force)
+        })??;
+        Ok(serde_json::to_value(event)?)
+    }
+
     /// Runs one read on the reader pool, beside the actor.
     ///
     /// # Errors

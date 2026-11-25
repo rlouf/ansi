@@ -564,6 +564,11 @@ impl Runtime {
         self.progress.subscribe()
     }
 
+    /// Returns the wake handle signaled whenever durable journal events commit.
+    pub(crate) fn readers_wake(&self) -> ansi_ninep::Wake {
+        self.wake.readers()
+    }
+
     /// What a session's `events` and `progress` files are served from.
     fn streams(&self) -> crate::host::agents::Streams {
         crate::host::agents::Streams {

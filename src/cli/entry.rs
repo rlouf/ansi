@@ -12,6 +12,7 @@ use super::acp::run_acp;
 use super::args::{Cli, CliSessionArgs, Command, SharedArgs};
 use super::delegation::{delegates, run_cancel, run_delegation};
 use super::inspect::{run_agents, run_events, run_journal, run_queue, run_sessions};
+use super::ops::{run_blame, run_doctor};
 use super::output::EventEncoding;
 use super::plugins::run_plugins;
 use super::serve::{run_restart, run_serve, run_status, run_stop};
@@ -71,6 +72,8 @@ pub fn run_coding_cli() -> ExitCode {
             | Command::Sessions(_)
             | Command::Agents(_)
             | Command::Events(_)
+            | Command::Blame(_)
+            | Command::Doctor(_)
             | Command::Journal(_)
             | Command::Queue(_)
             | Command::Plugins(_),
@@ -233,8 +236,10 @@ fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
             reject_shared_options(&shared, "plugins")?;
             run_plugins(args)
         }
-        Command::Agents(args) => run_agents(shared, OutputFormat::from_json_flag(args.json)),
+        Command::Agents(args) => run_agents(args, shared),
         Command::Events(args) => run_events(args, shared),
+        Command::Blame(args) => run_blame(args, shared),
+        Command::Doctor(args) => run_doctor(shared, OutputFormat::from_json_flag(args.json)),
         Command::Journal(args) => run_journal(args, shared),
         Command::Queue(args) => run_queue(shared, OutputFormat::from_json_flag(args.json)),
     }
