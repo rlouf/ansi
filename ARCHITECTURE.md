@@ -108,7 +108,11 @@ child's shell holds (`executors.rs`), the questions a child asks and the
 answers it gets (`questions.rs`), what a restarted runtime does with the
 children the previous one left behind (`recover.rs`), and joining finished
 children back into their parents (`results.rs`). Outbound effects live in
-`runtime/egress.rs`; operations a model invokes through its mounted
+`runtime/egress.rs`, backed by the **adapter** crate (`crates/adapter`)
+speaking `spec/adapter-v0.md` (stdio NDJSON with an optional shared
+`[webhooks]` HTTP router configured in `ansi.toml`, parsed by
+`host/project_config.rs`) so integrations in any language bridge ingress
+and leased egress without entering the VM; operations a model invokes through its mounted
 filesystem take the same claim-and-attempt lane as everything else in
 `runtime/exec.rs`.
 

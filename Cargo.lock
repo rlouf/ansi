@@ -38,6 +38,7 @@ dependencies = [
 name = "ansi"
 version = "0.1.0"
 dependencies = [
+ "ansi-adapter",
  "ansi-agent",
  "ansi-dispatch",
  "ansi-executor",
@@ -78,6 +79,21 @@ dependencies = [
  "uuid",
  "vt100",
  "yaml_serde",
+]
+
+[[package]]
+name = "ansi-adapter"
+version = "0.1.0"
+dependencies = [
+ "ansi-journal",
+ "ansi-manifest",
+ "ansi-substrate",
+ "base64 0.22.1",
+ "jsonschema",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

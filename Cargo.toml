@@ -48,6 +48,7 @@ yaml_serde = "0.10"
 
 [dependencies]
 crossterm = { version = "0.29", optional = true }
+ansi-adapter = { path = "crates/adapter" }
 ansi-agent = { path = "crates/agent" }
 ansi-executor = { path = "crates/executor" }
 ansi-ninep = { path = "crates/ninep" }

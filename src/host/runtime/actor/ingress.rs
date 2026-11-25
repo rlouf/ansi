@@ -11,9 +11,6 @@ pub(in crate::host::runtime) fn reload_actor(
     let routes = revision.routes()?;
     let scheduler = Scheduler::from_agents(revision.agents())?;
     state.project.archive.record(&revision)?;
-    if let Some(egress) = state.egress.services.as_mut() {
-        egress.targets = egress_targets(&revision)?;
-    }
     state.project.revision = revision;
     state.project.routes = routes;
     state.project.scheduler = scheduler;

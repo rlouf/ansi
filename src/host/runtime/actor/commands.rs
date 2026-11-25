@@ -70,6 +70,7 @@ pub(super) fn handle_command(
     command: RuntimeCommand,
     dispatch: &mut Dispatch,
     state: &mut ActorState,
+    sender: &mpsc::Sender<RuntimeCommand>,
     wake: &RuntimeWake,
     progress: &ProgressSink,
     batch: &mut Batch,
@@ -90,7 +91,7 @@ pub(super) fn handle_command(
             batch.changed();
             batch.reply_after_refresh(reply, result);
         }
-        RuntimeCommand::ServeProject { reply } => serve_project(state, batch, reply),
+        RuntimeCommand::ServeProject { reply } => serve_project(state, sender, batch, reply),
         RuntimeCommand::Ingest { draft, reply } => {
             let result = ingest_and_route(dispatch, &state.project.routes, draft);
             if result.is_ok() {
@@ -114,6 +115,15 @@ pub(super) fn handle_command(
                 batch.changed();
             }
             batch.reply_when_refreshed(reply, result);
+        }
+        #[cfg(test)]
+        RuntimeCommand::WebhookAddr { reply } => {
+            let addr = state
+                .egress
+                .services
+                .as_ref()
+                .and_then(EgressServices::webhook_addr);
+            let _sent = reply.send(Ok(addr));
         }
         RuntimeCommand::Shutdown { reply } => begin_shutdown(state, reply),
         RuntimeCommand::RecordAgentDraft {
@@ -174,13 +184,19 @@ pub(super) fn handle_command(
 /// runtime serving only interactive turns leaves idle.
 fn serve_project(
     state: &mut ActorState,
+    sender: &mpsc::Sender<RuntimeCommand>,
     batch: &mut Batch,
     reply: mpsc::Sender<Result<(), RuntimeError>>,
 ) {
-    let prepared = built_in_egress_services(&state.project.revision).map(|egress| {
-        state.egress.services = Some(egress);
+    let prepared = if state.egress.services.is_some() {
         state.lanes.background = AGENT_CAPACITY;
-    });
+        Ok(())
+    } else {
+        built_in_egress_services(&state.project.revision, sender.clone()).map(|egress| {
+            state.egress.services = Some(egress);
+            state.lanes.background = AGENT_CAPACITY;
+        })
+    };
     batch.changed();
     batch.reply_when_refreshed(reply, prepared);
 }

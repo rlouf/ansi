@@ -27,6 +27,7 @@ pub mod mcp;
 pub mod observation;
 pub mod owned_runtime;
 pub mod plugins;
+pub(crate) mod project_config;
 pub mod project_revision;
 pub mod projection;
 mod root;
@@ -55,6 +56,7 @@ pub use journal_read::JournalRead;
 pub use local_server::LocalServer;
 pub use mcp::{McpError, McpPluginClient};
 pub use owned_runtime::{OwnedRuntime, OwnedRuntimeStart, OwnershipError};
+pub use project_config::{ProjectConfig, WorkspaceConfig};
 pub use project_revision::{
     ActiveAgent, ActiveProjectStatus, ExecutorProfile, ExecutorReuse, Project, ProjectError,
     ProjectRevision, ProjectRevisionStore,
