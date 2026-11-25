@@ -391,9 +391,44 @@ ansi journal export [--output PATH]      # export a lossless, hash-chain-verifie
 ansi journal import [PATH]               # import a journal-v0 archive across database base epochs
 ansi queue                               # queue items and their status
 ansi serve                               # run the workspace's agents: schedules fire, events route
+ansi acp                                 # serve ACP v1 over stdio for Zed, Toad, JetBrains, Neovim
 ansi status                              # is a runtime serving this database?
 ansi stop
 ```
+
+### Editor and TUI clients (ACP)
+
+`ansi acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com)
+(ACP v1, newline-delimited JSON-RPC 2.0 over stdio), so external editors and
+terminal UIs can drive ANSI sessions without maintaining a custom UI. Sessions
+created or resumed over ACP use the same durable runtime and VM as the CLI, so
+they appear in `ansi sessions list` and can be inspected or shell-attached with
+`ansi attach --shell SESSION`.
+
+In **Zed** (`settings.json`):
+
+```json
+{
+  "agent_servers": {
+    "ansi": {
+      "command": "ansi",
+      "args": ["acp"]
+    }
+  }
+}
+```
+
+With **[Toad](https://github.com/batrachianai/toad)** (standalone terminal ACP UI):
+
+```sh
+toad acp "ansi acp"
+```
+
+Supported ACP methods include `initialize`, `authenticate`, `session/new`,
+`session/load` (with durable history replay), `session/list`, `session/prompt`
+(streaming `agent_thought_chunk`, `agent_message_chunk`, `tool_call`, and
+`tool_call_update` notifications), and `session/cancel`. Pass `--agent`,
+`--model`, `--max-steps`, or `--ephemeral` to configure new ACP sessions.
 
 `ansi journal export [--output PATH]` and `ansi journal import [PATH]` provide
 lossless, hash-chain-verified `journal-v0` backup and migration across database

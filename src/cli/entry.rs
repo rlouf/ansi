@@ -8,6 +8,7 @@ use clap::parser::ValueSource;
 use clap::{ArgMatches, Args as _, CommandFactory, FromArgMatches};
 use clap_complete::Shell;
 
+use super::acp::run_acp;
 use super::args::{Cli, CliSessionArgs, Command, SharedArgs};
 use super::delegation::{delegates, run_cancel, run_delegation};
 use super::inspect::{run_agents, run_events, run_journal, run_queue, run_sessions};
@@ -57,7 +58,7 @@ pub fn run_coding_cli() -> ExitCode {
                 && !delegates(&cli.session)
                 && env::var_os("ANSI_AGENT_EXECUTION").is_none()
         }
-        Some(Command::Spawn(_) | Command::Serve(_) | Command::Restart) => true,
+        Some(Command::Acp(_) | Command::Spawn(_) | Command::Serve(_) | Command::Restart) => true,
         Some(
             Command::History(_)
             | Command::Attach(_)
@@ -222,6 +223,7 @@ fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
             render_completion_guidance(args.shell);
             Ok(0)
         }
+        Command::Acp(args) => run_acp(args, shared),
         Command::Serve(args) => run_serve(args, shared),
         Command::Status(args) => run_status(shared, OutputFormat::from_json_flag(args.json)),
         Command::Stop => run_stop(shared),

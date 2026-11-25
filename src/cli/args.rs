@@ -7,6 +7,7 @@ use clap::{Args, Parser, Subcommand};
 use clap_complete::Shell;
 
 use super::CliError;
+use super::acp::AcpArgs;
 use super::inspect::{EventsArgs, JournalArgs, SessionsArgs};
 use super::serve::ServeArgs;
 
@@ -81,6 +82,11 @@ pub(super) enum Command {
         after_long_help = "Examples:\n  ansi completions bash > ~/.local/share/bash-completion/completions/ansi\n  ansi completions fish > ~/.config/fish/completions/ansi.fish\n  ansi completions zsh > ~/.zfunc/_ansi\n  ansi completions powershell > ansi.ps1\n\nBash scripts may also be loaded for the current shell with:\n  source <(ansi completions bash)"
     )]
     Completions(CompletionArgs),
+    #[command(
+        about = "Run an Agent Client Protocol (ACP v1) server on stdio",
+        long_about = "Speak the Agent Client Protocol (ACP v1) as newline-delimited JSON-RPC 2.0 over stdin and stdout so external editors and terminal UIs (such as Zed, Toad, JetBrains, and Neovim) can drive ANSI sessions backed by the durable runtime."
+    )]
+    Acp(AcpArgs),
     #[command(
         about = "Run the runtime for this workspace's agents in the foreground",
         long_about = "Start the runtime over the shared database with the workspace's declared agents. Schedules fire, declared events route, and REPLs on this machine attach to it. Stop it with Ctrl-C or `ansi stop`."
