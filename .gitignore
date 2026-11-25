@@ -12,3 +12,6 @@
 
 /target
 /target-*
+
+/apps/macos/.build
+/apps/macos/.swiftpm
