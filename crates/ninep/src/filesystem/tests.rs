@@ -21,3 +21,17 @@ fn actors_have_distinct_identity_and_stable_partial_reads() {
     assert!(tree.add_actor("../escape", "bad").is_err());
     assert!(tree.walk(help, "..").is_err());
 }
+
+#[test]
+fn executable_entries_report_read_execute_mode_and_exact_size() {
+    let mut tree = Tree::new();
+    tree.add_actor("a", "help\n").unwrap();
+    let script: Arc<[u8]> = Arc::from(b"#!/bin/sh\necho hi\n".as_slice());
+    tree.mount("a", "run", Entry::Executable(Arc::clone(&script)))
+        .unwrap();
+    let actor = tree.walk(0, "a").unwrap();
+    let node = tree.walk(actor, "run").unwrap();
+    let stat = tree.stat(node);
+    assert_eq!(stat.mode, 0o100555);
+    assert_eq!(stat.size, script.len() as u64);
+}

@@ -7,6 +7,7 @@ pub struct ReadmeDoctests;
 mod capability;
 mod control;
 mod error;
+mod hooks;
 mod invocation;
 mod model;
 mod prompt;
@@ -24,6 +25,10 @@ pub use capability::{
 };
 pub use control::AgentProposal;
 pub use error::{AgentError, AgentErrorKind, AgentRunAborted, AgentRunError};
+pub use hooks::{
+    CommandHooks, NoopCommandHooks, NoopPreFinishCheck, PRE_FINISH_REJECTED_EVENT,
+    PreCommandDecision, PreFinishCheck, PreFinishDecision,
+};
 pub use invocation::{AgentInvocation, PromptEnvironment, RuntimeControls};
 pub use model::{
     AbortReason, AbortSignal, AgentObserver, Clock, CodexCredentials, HttpModelGateway,

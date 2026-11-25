@@ -58,6 +58,7 @@ enum Content {
         children: BTreeMap<String, usize>,
     },
     View(Arc<dyn View>),
+    Executable(Arc<[u8]>),
     Stream(Arc<dyn Stream>),
     Writable(Arc<dyn Control>),
 }
@@ -69,6 +70,7 @@ fn content_of(entry: Entry) -> Content {
             children: BTreeMap::new(),
         },
         Entry::View(view) => Content::View(view),
+        Entry::Executable(bytes) => Content::Executable(bytes),
         Entry::Stream(stream) => Content::Stream(stream),
         Entry::Control(control) => Content::Writable(control),
     }
@@ -171,6 +173,7 @@ impl ActorFilesystem {
             | Content::Status(_)
             | Content::Result(_)
             | Content::View(_)
+            | Content::Executable(_)
             | Content::Stream(_) => false,
         };
         if flags & 3 == 3 || flags & 0o2000 != 0 {
@@ -226,6 +229,7 @@ impl ActorFilesystem {
                 return Err(Error::No(rs9p::errno::EISDIR));
             }
             Content::File(bytes) => Arc::new(bytes),
+            Content::Executable(bytes) => Arc::new(bytes.to_vec()),
             Content::View(view) => match snapshot {
                 Some(bytes) => bytes,
                 // The host computes the document, and may read a database
@@ -329,6 +333,7 @@ impl ActorFilesystem {
             | Content::Status(_)
             | Content::Result(_)
             | Content::View(_)
+            | Content::Executable(_)
             | Content::Stream(_) => Err(Error::No(rs9p::errno::EROFS)),
         }
     }
@@ -434,6 +439,7 @@ impl ActorFilesystem {
             | Content::Status(_)
             | Content::Result(_)
             | Content::View(_)
+            | Content::Executable(_)
             | Content::Stream(_) => return Err(Error::No(rs9p::errno::EROFS)),
         }
         Ok(FCall::RWrite {
@@ -498,6 +504,7 @@ impl ActorFilesystem {
                 | Content::Result(_)
                 | Content::Control(_)
                 | Content::View(_)
+                | Content::Executable(_)
                 | Content::Stream(_)
                 | Content::Writable(_) => 8,
             };

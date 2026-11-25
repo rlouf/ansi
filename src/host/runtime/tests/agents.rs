@@ -67,6 +67,7 @@ fn a_plugin_store_that_cannot_be_read_fails_the_run() {
         },
         timeline: Vec::new(),
         agent: revision.agent("worker").expect("worker").clone(),
+        agent_assets: Default::default(),
         event: Event {
             id: "event-1".to_owned(),
             event_type: "example.created".to_owned(),
@@ -115,6 +116,7 @@ fn missing_vm_controller_never_executes_on_the_host() {
         run: "vm-only-run".to_owned(),
         sink: None,
         workspace: temporary.path().to_path_buf(),
+        path_prelude: None,
     };
     let result = ansi_agent::CommandRunner::run_shell(
         &mut runner,
@@ -221,6 +223,7 @@ fn check_native_model_tools(event_type: &str, expected_tools: &[&'static str]) {
         },
         timeline: Vec::new(),
         agent: revision.agent("worker").expect("worker").clone(),
+        agent_assets: Default::default(),
         event: Event {
             id: "event-1".to_owned(),
             event_type: event_type.to_owned(),

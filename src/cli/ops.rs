@@ -801,6 +801,7 @@ pub(super) fn run_doctor(shared: SharedArgs, format: OutputFormat) -> Result<u8,
                         revision.revision_id()
                     ),
                 );
+                doctor_agent_assets(revision.all_agent_assets(), &mut push);
             }
             Err(error) => {
                 push("agents", "error", error.to_string());
@@ -816,12 +817,13 @@ pub(super) fn run_doctor(shared: SharedArgs, format: OutputFormat) -> Result<u8,
 
     // 2b. Optional user-global agents (~/.ansi/agents).
     match ProjectRevision::load_global_agents() {
-        Ok(global) if !global.is_empty() => {
+        Ok(global) if !global.agents.is_empty() => {
             push(
                 "global-agents",
                 "ok",
-                format!("{} global agent(s) in ~/.ansi/agents", global.len()),
+                format!("{} global agent(s) in ~/.ansi/agents", global.agents.len()),
             );
+            doctor_agent_assets(&global.assets, &mut push);
         }
         Ok(_) => {}
         Err(error) => {
@@ -944,4 +946,47 @@ pub(super) fn run_doctor(shared: SharedArgs, format: OutputFormat) -> Result<u8,
         }
     }
     Ok(u8::from(has_error))
+}
+
+fn doctor_agent_assets(
+    assets_by_slug: &BTreeMap<String, crate::host::project_revision::AgentAssets>,
+    push: &mut impl FnMut(&str, &str, String),
+) {
+    for (slug, assets) in assets_by_slug {
+        let mut missing_headers = Vec::new();
+        for asset in assets
+            .pre_command
+            .iter()
+            .chain(assets.post_command.iter())
+            .chain(assets.pre_finish.iter())
+            .chain(assets.bin.values())
+        {
+            if !crate::host::project_revision::assets::hook_has_valid_header(&asset.path) {
+                missing_headers.push(asset.path.display().to_string());
+            }
+        }
+        let hook_count =
+            assets.pre_command.len() + assets.post_command.len() + assets.pre_finish.len();
+        let check_name = format!("agent-assets:{slug}");
+        if missing_headers.is_empty() {
+            push(
+                &check_name,
+                "ok",
+                format!(
+                    "{} bin(s), {hook_count} hook(s), {} private skill root(s)",
+                    assets.bin.len(),
+                    assets.skill_roots.len()
+                ),
+            );
+        } else {
+            push(
+                &check_name,
+                "warn",
+                format!(
+                    "executable(s) missing #! shebang or binary header: {}",
+                    missing_headers.join(", ")
+                ),
+            );
+        }
+    }
 }

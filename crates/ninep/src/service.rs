@@ -131,6 +131,8 @@ pub enum Entry {
     Directory(Arc<dyn Listing>),
     /// A read-only file computed on open.
     View(Arc<dyn View>),
+    /// A read-only executable file (`0o555`) with fixed bytes.
+    Executable(Arc<[u8]>),
     /// A growing file whose reads may wait at its end.
     Stream(Arc<dyn Stream>),
     /// A file that acts on complete written lines.

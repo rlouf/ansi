@@ -41,7 +41,7 @@ mod invocation;
 pub use invocation::{ExternalExecution, InvocationContext};
 mod sessions;
 mod turn;
-use crate::host::skills::{SkillCatalog, discover_skills};
+use crate::host::skills::{SkillCatalog, discover_skills_with_private_roots};
 #[cfg(test)]
 mod tests;
 
@@ -273,17 +273,26 @@ impl InteractiveHost {
                     Ok((revision, spec))
                 }
                 InteractiveAgent::BuiltIn { instructions } => {
-                    let spec = if instructions.is_none()
+                    let (spec, assets) = if instructions.is_none()
                         && let Some(default_agent) = ProjectRevision::load_default_global_agent()?
                     {
-                        agent_with_step_budget(default_agent, step_budget)?
+                        let spec = agent_with_step_budget(default_agent.spec, step_budget)?;
+                        (spec, default_agent.assets)
                     } else {
-                        built_in_agent(instructions.as_deref(), step_budget)?
+                        (
+                            built_in_agent(instructions.as_deref(), step_budget)?,
+                            Default::default(),
+                        )
                     };
                     let spec = agent_with_model(spec, model.as_ref())?;
                     let mut agents = BTreeMap::new();
                     agents.insert(spec.slug.clone(), spec.clone());
-                    let revision = ProjectRevision::from_agents(workspace, agents)?;
+                    let mut agent_assets = BTreeMap::new();
+                    if !assets.is_empty() {
+                        agent_assets.insert(spec.slug.clone(), assets);
+                    }
+                    let revision =
+                        ProjectRevision::from_agents_with_assets(workspace, agents, agent_assets)?;
                     Ok((revision, spec))
                 }
                 InteractiveAgent::Declared(slug) => {
@@ -298,7 +307,8 @@ impl InteractiveHost {
                     let mut agents = loaded.agents;
                     let spec = agent_with_model(loaded.selected, model.as_ref())?;
                     agents.insert(slug, spec.clone());
-                    let revision = ProjectRevision::from_agents(workspace, agents)?;
+                    let revision =
+                        ProjectRevision::from_agents_with_assets(workspace, agents, loaded.assets)?;
                     Ok((revision, spec))
                 }
             }
@@ -365,11 +375,15 @@ impl InteractiveHost {
                 },
             )
         } else {
-            let skills = discover_skills(&workspace);
             let (revision, agent) = match compiled {
                 Some(compiled) => compiled,
                 None => compile_once(&workspace)?,
             };
+            let private_roots = revision
+                .agent_assets(&agent.slug)
+                .map(|assets| assets.skill_roots.as_slice())
+                .unwrap_or(&[]);
+            let skills = discover_skills_with_private_roots(&workspace, private_roots);
             backend.record_revision(&revision)?;
             (revision, agent, skills)
         };

@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 
 use crate::capability::{Capability, CapabilityExecutor, DraftRecorder, IdSource};
 use crate::error::{AgentError, AgentRunAborted, AgentRunError};
+use crate::hooks::{PRE_FINISH_REJECTED_EVENT, PreFinishCheck, PreFinishDecision};
 use crate::invocation::AgentInvocation;
 use crate::model::{AbortReason, AbortSignal, AgentObserver, Clock, ModelGateway, ModelRequest};
 use crate::prompt::{PromptBuild, PromptInput, build_prompt};
@@ -39,6 +40,7 @@ pub struct AgentRunner<'a> {
     id_source: &'a mut dyn IdSource,
     abort: &'a dyn AbortSignal,
     clock: &'a dyn Clock,
+    pre_finish: Option<(&'a mut dyn PreFinishCheck, usize)>,
 }
 
 impl<'a> AgentRunner<'a> {
@@ -63,7 +65,19 @@ impl<'a> AgentRunner<'a> {
             id_source,
             abort,
             clock,
+            pre_finish: None,
         }
+    }
+
+    /// Attaches an optional pre-finish gate evaluated before accepting a
+    /// tool-less final answer, bounded to at most `max_retries` rejections.
+    pub fn with_pre_finish_check(
+        mut self,
+        check: &'a mut dyn PreFinishCheck,
+        max_retries: usize,
+    ) -> Self {
+        self.pre_finish = Some((check, max_retries));
+        self
     }
 
     /// Executes one resolved invocation.
@@ -295,12 +309,57 @@ impl<'a> AgentRunner<'a> {
         state.model_calls += 1;
         let tool_calls = assistant_tool_calls(&output.message);
         if tool_calls.is_empty() {
-            result.final_answer = output
+            let proposed_answer = output
                 .message
                 .get("content")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
+            if let Some((check, max_retries)) = self.pre_finish.as_mut()
+                && state.pre_finish_rejections < *max_retries
+            {
+                let max_retries = *max_retries;
+                let decision = check.check(&proposed_answer, &active_abort)?;
+                if let Some(reason) = active_abort.reason() {
+                    return Ok(RunLoopControl::Abort {
+                        reason,
+                        caused_by: Some(event_id),
+                    });
+                }
+                if let PreFinishDecision::Reject { feedback } = decision {
+                    state.pre_finish_rejections += 1;
+                    let attempt = state.pre_finish_rejections;
+                    let rejection_id = next_event_id(self.id_source)?;
+                    let content = if feedback.trim().is_empty() {
+                        format!(
+                            "Pre-finish hook rejected the proposed answer (attempt {attempt} of {max_retries}). Address the verification failure before finishing."
+                        )
+                    } else {
+                        format!(
+                            "Pre-finish hook rejected the proposed answer (attempt {attempt} of {max_retries}):\n{feedback}"
+                        )
+                    };
+                    let draft = draft_with_invocation_context(
+                        invocation,
+                        PRE_FINISH_REJECTED_EVENT.to_owned(),
+                        invocation.event_source.clone(),
+                        object(json!({
+                            "_timeline_type": "user_message",
+                            "role": "user",
+                            "content": content,
+                            "feedback": feedback,
+                            "attempt": attempt,
+                            "max_retries": max_retries,
+                        })),
+                        Some(format!("{PRE_FINISH_REJECTED_EVENT}:{rejection_id}")),
+                        Some(event_id),
+                    );
+                    let recorded_id = self.record_durable_draft(result, &rejection_id, draft)?;
+                    state.next_model_caused_by = Some(recorded_id);
+                    return Ok(RunLoopControl::Continue);
+                }
+            }
+            result.final_answer = proposed_answer;
             result.answer_streamed = output.streamed_content;
             result.stop_reason = Some(RunStopReason::Finished);
             result.steps.push(StepName::FinishRun);
@@ -380,6 +439,7 @@ struct RunState {
     pending_tool_parent_id: Option<String>,
     next_model_caused_by: Option<String>,
     model_calls: usize,
+    pre_finish_rejections: usize,
     next_tool_position: usize,
     projection: TraceProjection,
 }

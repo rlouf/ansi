@@ -15,6 +15,15 @@ pub(crate) struct Environment {
     namespace: Arc<Namespace>,
 }
 impl Environment {
+    /// Mounts or updates the session's optional read-only `/agent/bin` executables.
+    pub(crate) fn configure_bins(
+        &self,
+        id: &str,
+        entries: std::collections::BTreeMap<String, Arc<[u8]>>,
+    ) -> io::Result<()> {
+        self.namespace.configure_bins(id, entries)
+    }
+
     /// Publishes the prepared context inside the named session's namespace.
     pub(crate) fn publish_context(
         &self,

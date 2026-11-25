@@ -17,7 +17,9 @@ use serde_json::{Map, Value};
 
 pub use ansi_worktree::ChildWorkspace;
 mod agents;
+pub(crate) mod assets;
 mod executors;
+pub use assets::{AgentAssets, AssetRef};
 pub use executors::{ExecutorProfile, ExecutorReuse};
 use executors::{default_executor_profiles, load_executor_profiles};
 #[cfg(test)]
@@ -189,6 +191,8 @@ pub struct ProjectRevision {
     executor_profiles: BTreeMap<String, ExecutorProfile>,
     #[serde(default, skip_serializing_if = "event_registry_is_empty")]
     event_schemas: EventRegistry,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    agent_assets: BTreeMap<String, AgentAssets>,
 }
 
 fn event_registry_is_empty(registry: &EventRegistry) -> bool {
@@ -198,16 +202,14 @@ fn event_registry_is_empty(registry: &EventRegistry) -> bool {
 impl ProjectRevision {
     /// Loads direct Markdown agent declarations from one project root.
     pub(crate) fn load(project_root: &Path) -> Result<Self, ProjectError> {
-        let agents = Self::load_agents(project_root)?;
-        Self::from_agents(project_root, agents)
+        let bundle = Self::load_agent_bundle(project_root)?;
+        Self::from_agents_with_assets(project_root, bundle.agents, bundle.assets)
     }
 
-    /// Loads the agents declared under `<project_root>/agents`, supporting
-    /// both `<slug>.md` files and `<slug>/AGENT.md` directories and resolving
-    /// `extends:` chains against workspace agents and `~/.ansi/agents/`.
-    pub(crate) fn load_agents(
+    /// Loads workspace agents and their directory assets, resolving `extends:`.
+    pub(crate) fn load_agent_bundle(
         project_root: &Path,
-    ) -> Result<BTreeMap<String, AgentSpec>, ProjectError> {
+    ) -> Result<agents::LoadedAgentBundle, ProjectError> {
         agents::load_workspace_agents(project_root)
     }
 
@@ -221,16 +223,16 @@ impl ProjectRevision {
     }
 
     /// Loads the optional user-global `~/.ansi/agents/default` agent when present.
-    pub(crate) fn load_default_global_agent() -> Result<Option<AgentSpec>, ProjectError> {
+    pub(crate) fn load_default_global_agent() -> Result<Option<agents::LoadedAgent>, ProjectError> {
         agents::load_default_global_agent()
     }
 
     /// Loads and validates optional user-global agents under `~/.ansi/agents/`.
     #[cfg(feature = "tui")]
-    pub(crate) fn load_global_agents() -> Result<BTreeMap<String, AgentSpec>, ProjectError> {
+    pub(crate) fn load_global_agents() -> Result<agents::LoadedAgentBundle, ProjectError> {
         let raw_global = agents::load_global_agents()?;
         if raw_global.is_empty() {
-            return Ok(raw_global);
+            return Ok(agents::LoadedAgentBundle::default());
         }
         agents::resolve_extends_map(&raw_global, &raw_global)
     }
@@ -315,6 +317,18 @@ impl ProjectRevision {
         &self.event_schemas
     }
 
+    /// Returns directory-backed assets (`bin/`, `hooks/`, private `skills/`)
+    /// pinned for one agent, when present.
+    pub fn agent_assets(&self, slug: &str) -> Option<&AgentAssets> {
+        self.agent_assets.get(slug)
+    }
+
+    /// Returns all pinned agent directory assets keyed by agent slug.
+    #[cfg(feature = "tui")]
+    pub(crate) fn all_agent_assets(&self) -> &BTreeMap<String, AgentAssets> {
+        &self.agent_assets
+    }
+
     /// Returns the public active-revision view.
     pub fn status(&self) -> ActiveProjectStatus {
         ActiveProjectStatus {
@@ -356,13 +370,26 @@ impl ProjectRevision {
         project_root: &Path,
         agents: BTreeMap<String, AgentSpec>,
     ) -> Result<Self, ProjectError> {
+        Self::from_agents_with_assets(project_root, agents, BTreeMap::new())
+    }
+
+    pub(crate) fn from_agents_with_assets(
+        project_root: &Path,
+        agents: BTreeMap<String, AgentSpec>,
+        agent_assets: BTreeMap<String, AgentAssets>,
+    ) -> Result<Self, ProjectError> {
         let project_root = fs::canonicalize(project_root).map_err(|error| {
             ProjectError::new(format!(
                 "cannot resolve project root '{}': {error}",
                 project_root.display()
             ))
         })?;
-        let unknown = crate::host::skills::unknown_skills(&project_root, &agents);
+        let agent_assets: BTreeMap<String, AgentAssets> = agent_assets
+            .into_iter()
+            .filter(|(slug, assets)| agents.contains_key(slug) && !assets.is_empty())
+            .collect();
+        let unknown =
+            crate::host::skills::unknown_skills_with_assets(&project_root, &agents, &agent_assets);
         if !unknown.is_empty() {
             return Err(ProjectError::new(unknown.join("; ")));
         }
@@ -376,6 +403,7 @@ impl ProjectRevision {
             agents,
             executor_profiles,
             event_schemas,
+            agent_assets,
         };
         revision.validate_provider_references(&revision.project_root)?;
         revision.revision_id = revision.expected_id()?;
@@ -453,6 +481,16 @@ impl ProjectRevision {
                 "event_schemas".to_owned(),
                 serde_json::to_value(&self.event_schemas).map_err(|error| {
                     ProjectError::new(format!("cannot encode event schemas: {error}"))
+                })?,
+            );
+        }
+        if !self.agent_assets.is_empty()
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert(
+                "agent_assets".to_owned(),
+                serde_json::to_value(&self.agent_assets).map_err(|error| {
+                    ProjectError::new(format!("cannot encode agent assets: {error}"))
                 })?,
             );
         }

@@ -139,17 +139,21 @@ A claim becomes a run in `runtime/agent_execution.rs`. The actor spawns a
 worker thread carrying the task: the pinned project revision
 (`host/project_revision.rs`, compiled by the **manifest** crate from the
 project's `agents/<slug>.md` files or `agents/<slug>/AGENT.md` directories,
-with optional `~/.ansi/agents/` fallback and `extends:` inheritance), the
-session's prior turns projected into a
+with optional `~/.ansi/agents/` fallback, `extends:` inheritance, and
+content-addressed directory assets in `bin/`, `hooks/`, and private `skills/`),
+the session's prior turns projected into a
 timeline (`host/timeline.rs`), and an event sink through which everything
 the run does is sent back to the actor to be journaled.
 
 The run itself is the **agent** crate (`crates/agent`). It knows how to
-build a prompt, call a model, read tool calls, and loop. It depends on the
+build a prompt, call a model, read tool calls, evaluate optional pure
+lifecycle hooks (`CommandHooks` and `PreFinishCheck`), and loop. It depends on the
 executor, journal, and substrate crates and on nothing else of ansi's; the
 model gateway, the command runner, the observer, and the draft recorder are
 injected, so it never sees the database or a socket. The model lives on the
-host, reached through a gateway that records each call. Commands run in a
+host, reached through a gateway that records each call. Commands and optional
+agent hooks (`pre-command`, `post-command`, `pre-finish`, in
+`runtime/agent_execution/hooks.rs`) run in a
 shell provided by the **executor** crate (`crates/executor`) inside a Linux
 VM managed by the **shell** crate (`crates/shell`), one VM shared by the
 runtime with a persistent Bash per session; the host names the VM's
@@ -164,7 +168,9 @@ compile against, and so does the tests' stand-in,
 Into that VM the host serves a small filesystem over 9P (`crates/ninep`),
 composed per session by `host/environment` from the services in
 `host/services` and the mounted operations in `host/filesystem`: help, the
-session's own view, skills, mounted tools including MCP servers
+session's own view, skills, optional read-only `/agent/bin` executables
+(`host/services/bins.rs`, mounted only when an agent or permitted skill
+supplies `bin/` helpers), mounted tools including MCP servers
 (`host/mcp`) and installed plugins (`crates/plugin`, `host/plugins`),
 `/events/` (`host/services/events.rs`) for inspecting the triggering event and
 staging downstream events, waits, and cancellations atomically with workspace

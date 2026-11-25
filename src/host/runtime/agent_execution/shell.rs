@@ -12,6 +12,7 @@ pub(in crate::host::runtime) struct VmShellRunner {
     pub(in crate::host::runtime) run: String,
     pub(in crate::host::runtime) sink: Option<AgentEventSink>,
     pub(in crate::host::runtime) workspace: PathBuf,
+    pub(in crate::host::runtime) path_prelude: Option<String>,
 }
 
 impl ansi_agent::CommandRunner for VmShellRunner {
@@ -50,10 +51,18 @@ impl ansi_agent::CommandRunner for VmShellRunner {
             record.outcome = "running".to_owned();
             record_shell_command(self.sink.as_ref(), &self.run, &record, None)
         };
+        let effective_command;
+        let command_to_run = match &self.path_prelude {
+            Some(prelude) => {
+                effective_command = format!("{prelude}{command}");
+                effective_command.as_str()
+            }
+            None => command,
+        };
         let output = self.environment.run(
             &self.session,
             &self.workspace,
-            command,
+            command_to_run,
             timeout,
             abort,
             &mut started,

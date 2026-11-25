@@ -367,6 +367,7 @@ impl Tree {
             | Content::Result(_)
             | Content::Control(_)
             | Content::View(_)
+            | Content::Executable(_)
             | Content::Stream(_)
             | Content::Writable(_) => QIdType::FILE,
         };
@@ -381,6 +382,7 @@ impl Tree {
         let (mode, nlink, size) = match &self.nodes[id].content {
             Content::Directory(_) | Content::Listing { .. } => (0o040555, 2, 0),
             Content::File(bytes) => (0o100444, 1, bytes.len() as u64),
+            Content::Executable(bytes) => (0o100555, 1, bytes.len() as u64),
             Content::Call { .. } | Content::Control(_) | Content::Writable(_) => (0o100666, 1, 0),
             Content::Input(call) => (0o100444, 1, call.input().len() as u64),
             Content::Help(_)

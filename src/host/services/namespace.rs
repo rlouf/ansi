@@ -50,9 +50,39 @@ pub(in crate::host) struct Actor {
     mcp_services: BTreeSet<(String, String)>,
     context: Arc<super::context::ContextView>,
     events: Arc<super::events::EventsView>,
+    bins: Option<Arc<super::bins::BinDirectory>>,
 }
 
 impl Namespace {
+    /// Mounts or updates a session's optional read-only `/agent/bin` directory.
+    ///
+    /// Leaves the actor untouched when `entries` is empty and no `bin` mount
+    /// exists yet, keeping default sessions aligned with `spec/namespace-v0.md`.
+    pub(in crate::host) fn configure_bins(
+        &self,
+        id: &str,
+        entries: BTreeMap<String, Arc<[u8]>>,
+    ) -> io::Result<()> {
+        let mut actors = self.actors.lock().map_err(poison)?;
+        if entries.is_empty() {
+            if let Some(dir) = actors.get(id).and_then(|actor| actor.bins.as_ref()) {
+                dir.replace(BTreeMap::new())?;
+            }
+            return Ok(());
+        }
+        let actor = self.actor(&mut actors, id)?;
+        if let Some(dir) = &actor.bins {
+            return dir.replace(entries);
+        }
+        let dir = Arc::new(super::bins::BinDirectory::new(entries));
+        self.server.mount(
+            &actor.binding,
+            "bin",
+            ansi_ninep::Entry::Directory(dir.clone()),
+        )?;
+        actor.bins = Some(dir);
+        Ok(())
+    }
     /// Installs the triggering event and publishable schemas for a session's
     /// active run and resets its staged proposals.
     pub(in crate::host) fn begin_events(
@@ -254,6 +284,7 @@ impl Namespace {
                     mcp_services: BTreeSet::new(),
                     context,
                     events,
+                    bins: None,
                 },
             );
         }

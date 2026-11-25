@@ -1223,6 +1223,172 @@ fn global_default_agent_runs_by_default_and_raw_bypasses_it() {
 }
 
 #[test]
+fn directory_agent_bins_private_skills_and_hooks_run_end_to_end() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = FakeServer::new(vec![
+        tool_call_stream("call_1", "bash", json!({"command": "echo FORBIDDEN_CMD"})),
+        tool_call_stream(
+            "call_2",
+            "bash",
+            json!({"command": "greet-tool && skill-tool && echo NOISY_RAW"}),
+        ),
+        assistant_stream("Premature answer."),
+        tool_call_stream("call_3", "bash", json!({"command": "touch verified.txt"})),
+        assistant_stream("Verified final answer."),
+    ]);
+    let workspace = Workspace::new(&server);
+    let agent_dir = workspace.path().join("agents/helper");
+    fs::create_dir_all(agent_dir.join("bin")).unwrap();
+    fs::create_dir_all(agent_dir.join("hooks")).unwrap();
+    fs::create_dir_all(agent_dir.join("skills/local-playbook/bin")).unwrap();
+
+    fs::write(
+        agent_dir.join("AGENT.md"),
+        "---\nname: Helper\ndescription: Tests bin, private skills, and hooks.\nlimits:\n  hook_retries: 2\n---\nUse local helpers.\n",
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("skills/local-playbook/SKILL.md"),
+        "---\nname: local-playbook\ndescription: Agent-private playbook.\n---\nRun skill-tool.\n",
+    )
+    .unwrap();
+
+    let write_exec = |path: std::path::PathBuf, body: &str| {
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_exec(
+        agent_dir.join("bin/greet-tool"),
+        "#!/bin/sh\necho GREET_FROM_AGENT_BIN\n",
+    );
+    write_exec(
+        agent_dir.join("skills/local-playbook/bin/skill-tool"),
+        "#!/bin/sh\necho GREET_FROM_SKILL_BIN\n",
+    );
+    write_exec(
+        agent_dir.join("hooks/pre-command"),
+        "#!/bin/sh\ncase \"$ANSI_COMMAND\" in *FORBIDDEN_CMD*) echo 'BLOCKED_BY_PRE_HOOK' >&2; exit 1;; esac\nexit 0\n",
+    );
+    write_exec(
+        agent_dir.join("hooks/post-command"),
+        "#!/bin/sh\nsed 's/NOISY_RAW/FILTERED_BY_POST_HOOK/g'\n",
+    );
+    write_exec(
+        agent_dir.join("hooks/pre-finish"),
+        "#!/bin/sh\nif [ ! -f verified.txt ]; then echo 'MISSING_VERIFIED_FILE' >&2; exit 1; fi\nexit 0\n",
+    );
+
+    // Check `ansi doctor --json` surfaces the directory assets cleanly.
+    let doctor = workspace
+        .command()
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(doctor.status.success(), "stderr: {}", stderr_of(&doctor));
+    let doctor_json: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert!(
+        doctor_json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "agent-assets:helper" && c["status"] == "ok"),
+        "{doctor_json}"
+    );
+
+    let output = workspace
+        .command()
+        .args(["--ephemeral", "--agent", "helper", "do the task"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "stderr: {}", stderr_of(&output));
+    assert_eq!(stdout_of(&output), "Verified final answer.\n");
+
+    let requests = server.finish(5);
+    let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("local-playbook"), "{system}");
+
+    // Request 1 should carry the pre-command block error.
+    let req1_json = serde_json::to_string(&requests[1]["messages"]).unwrap();
+    assert!(req1_json.contains("BLOCKED_BY_PRE_HOOK"), "{req1_json}");
+
+    // Request 2 should carry output from both bin/ scripts AND post-command filtering.
+    let tool_msg = requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["tool_call_id"] == "call_2")
+        .expect("call_2 tool result");
+    let tool_payload: Value = serde_json::from_str(tool_msg["content"].as_str().unwrap()).unwrap();
+    let tool_text = tool_payload["content"][0]["text"].as_str().unwrap();
+    let stdout_section = tool_text.split_once("stdout:\n").expect("stdout section").1;
+    assert!(
+        stdout_section.contains("GREET_FROM_AGENT_BIN"),
+        "{stdout_section}"
+    );
+    assert!(
+        stdout_section.contains("GREET_FROM_SKILL_BIN"),
+        "{stdout_section}"
+    );
+    assert!(
+        stdout_section.contains("FILTERED_BY_POST_HOOK"),
+        "{stdout_section}"
+    );
+    assert!(!stdout_section.contains("NOISY_RAW"), "{stdout_section}");
+
+    // Request 3 should carry the pre-finish rejection feedback.
+    let req3_json = serde_json::to_string(&requests[3]["messages"]).unwrap();
+    assert!(req3_json.contains("MISSING_VERIFIED_FILE"), "{req3_json}");
+
+    assert!(workspace.path().join("verified.txt").exists());
+}
+
+#[test]
+fn pre_finish_hook_verifies_staged_writes_workspace_before_landing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = FakeServer::new(vec![
+        assistant_stream("Done too early."),
+        tool_call_stream(
+            "call_1",
+            "bash",
+            json!({"command": "printf 'OK_STAGE\\n' > report.md"}),
+        ),
+        assistant_stream("Report written and verified."),
+    ]);
+    let workspace = Workspace::new(&server);
+    let agent_dir = workspace.path().join("agents/reporter");
+    fs::create_dir_all(agent_dir.join("hooks")).unwrap();
+    fs::write(
+        agent_dir.join("AGENT.md"),
+        "---\nname: Reporter\ndescription: Writes a report with pre-finish verification.\nwrites: report.md\nlanding: apply\n---\nWrite report.md.\n",
+    )
+    .unwrap();
+    let hook = agent_dir.join("hooks/pre-finish");
+    fs::write(
+        &hook,
+        "#!/bin/sh\ngrep -q 'OK_STAGE' report.md 2>/dev/null || { echo 'REPORT_NOT_READY' >&2; exit 1; }\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = workspace
+        .command()
+        .args(["--ephemeral", "--agent", "reporter", "generate report"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "stderr: {}", stderr_of(&output));
+    assert_eq!(stdout_of(&output), "Report written and verified.\n");
+    let requests = server.finish(3);
+    let req1_json = serde_json::to_string(&requests[1]["messages"]).unwrap();
+    assert!(req1_json.contains("REPORT_NOT_READY"), "{req1_json}");
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("report.md")).unwrap(),
+        "OK_STAGE\n"
+    );
+}
+
+#[test]
 fn explicit_model_profile_overrides_default_locally_and_through_the_daemon() {
     for shell in [false, true] {
         let server = FakeServer::new(vec![assistant_stream("Selected.")]);

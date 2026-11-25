@@ -5,14 +5,16 @@
 mod web;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use ansi_executor::{BashLimits, CommandRunner, ShellContext, SystemCommandRunner};
+use ansi_executor::{BashLimits, CommandOutput, CommandRunner, ShellContext, SystemCommandRunner};
 use serde_json::{Map, Value, json};
 
 use crate::{
     AbortSignal, AgentError, Capability, CapabilityExecutor, CapabilityFuture,
-    CapabilityInvocation, DeliverySemantics,
+    CapabilityInvocation, CommandHooks, DeliverySemantics, NoopCommandHooks, PreCommandDecision,
 };
 
 pub use ansi_executor::{bounded_output, error_result};
@@ -57,18 +59,19 @@ pub fn bash_capability() -> Capability {
 /// let executor = ansi_agent::ShellExecutor::default();
 /// drop(executor);
 /// ```
-pub struct ShellExecutor<C = SystemCommandRunner> {
+pub struct ShellExecutor<C = SystemCommandRunner, H = NoopCommandHooks> {
     commands: C,
     limits: BashLimits,
+    hooks: H,
 }
 
-impl Default for ShellExecutor<SystemCommandRunner> {
+impl Default for ShellExecutor<SystemCommandRunner, NoopCommandHooks> {
     fn default() -> Self {
         ShellExecutor::new(SystemCommandRunner)
     }
 }
 
-impl<C> ShellExecutor<C> {
+impl<C> ShellExecutor<C, NoopCommandHooks> {
     /// Creates an executor over one explicit shell boundary, such as a
     /// runner that adds an environment and records each command.
     ///
@@ -82,19 +85,32 @@ impl<C> ShellExecutor<C> {
         ShellExecutor {
             commands,
             limits: BashLimits::default(),
+            hooks: NoopCommandHooks,
         }
     }
+}
 
+impl<C, H> ShellExecutor<C, H> {
     /// Configures per-agent Bash execution and output capture limits.
     pub fn with_limits(mut self, limits: BashLimits) -> Self {
         self.limits = limits;
         self
     }
+
+    /// Attaches lifecycle hooks around shell command execution.
+    pub fn with_hooks<H2: CommandHooks>(self, hooks: H2) -> ShellExecutor<C, H2> {
+        ShellExecutor {
+            commands: self.commands,
+            limits: self.limits,
+            hooks,
+        }
+    }
 }
 
-impl<C> CapabilityExecutor for ShellExecutor<C>
+impl<C, H> CapabilityExecutor for ShellExecutor<C, H>
 where
     C: CommandRunner,
+    H: CommandHooks,
 {
     fn execute<'a>(
         &'a mut self,
@@ -105,9 +121,10 @@ where
     }
 }
 
-impl<C> ShellExecutor<C>
+impl<C, H> ShellExecutor<C, H>
 where
     C: CommandRunner,
+    H: CommandHooks,
 {
     fn execute_now(
         &mut self,
@@ -126,20 +143,59 @@ where
             .as_deref()
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
+        if let Some(command) = invocation.params.get("command").and_then(Value::as_str)
+            && !command.trim().is_empty()
+            && let PreCommandDecision::Block { reason } =
+                self.hooks.pre_command(command, &base_directory, abort)?
+        {
+            return Ok(error_result("pre-command-blocked", reason));
+        }
         let context = ShellContext {
             event_id: invocation.event_id.clone(),
             environment: BTreeMap::new(),
             explicit_timeout: invocation.params.contains_key("timeout"),
         };
+        let mut runner = HookedCommandRunner {
+            commands: &mut self.commands,
+            hooks: &mut self.hooks,
+        };
         ansi_executor::bash_with_limits(
             &invocation.params,
             &base_directory,
             &context,
-            &mut self.commands,
+            &mut runner,
             abort,
             &self.limits,
         )
         .map_err(|error| AgentError::tool(error.to_string()))
+    }
+}
+
+struct HookedCommandRunner<'a, C, H> {
+    commands: &'a mut C,
+    hooks: &'a mut H,
+}
+
+impl<C, H> CommandRunner for HookedCommandRunner<'_, C, H>
+where
+    C: CommandRunner,
+    H: CommandHooks,
+{
+    fn run_shell(
+        &mut self,
+        command: &str,
+        base_directory: &Path,
+        context: &ShellContext,
+        timeout: Duration,
+        abort: &dyn AbortSignal,
+    ) -> io::Result<CommandOutput> {
+        let mut output =
+            self.commands
+                .run_shell(command, base_directory, context, timeout, abort)?;
+        self.hooks
+            .post_command(command, base_directory, &mut output, abort)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        Ok(output)
     }
 }
 

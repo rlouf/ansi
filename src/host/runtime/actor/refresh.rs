@@ -281,12 +281,17 @@ pub(in crate::host::runtime) fn build_agent_task(
         crate::host::project_config::ProjectConfig::load(revision.project_root())
             .map(|config| config.workspace)
             .unwrap_or_default();
+    let agent_assets = revision
+        .agent_assets(&agent.slug)
+        .cloned()
+        .unwrap_or_default();
     Ok(AgentTask {
         queue_item_id: claim.queue_item_id().as_str().to_owned(),
         project_root: revision.project_root().to_path_buf(),
         invocation,
         timeline,
         agent,
+        agent_assets,
         event,
         session_id,
         run_id,

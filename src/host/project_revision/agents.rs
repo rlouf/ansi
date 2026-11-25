@@ -9,19 +9,35 @@ use std::path::{Path, PathBuf};
 use ansi_manifest::{AgentSpec, load_agent, merge_agent_specs};
 
 use super::ProjectError;
+use super::assets::{AgentAssets, load_directory_assets, merge_agent_assets};
 
 const DEFAULT_AGENT_SLUG: &str = "default";
+
+/// One loaded agent declaration alongside its directory assets (if any).
+#[derive(Clone, Debug)]
+pub(crate) struct LoadedAgent {
+    pub spec: AgentSpec,
+    pub assets: AgentAssets,
+}
+
+/// Resolved agent declarations and their non-empty directory assets.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LoadedAgentBundle {
+    pub agents: BTreeMap<String, AgentSpec>,
+    pub assets: BTreeMap<String, AgentAssets>,
+}
 
 /// Returns the user-global agents directory (`~/.ansi/agents`) when `HOME` is set.
 pub(crate) fn global_agents_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".ansi").join("agents"))
 }
 
-/// Loads all raw (unresolved) agent declarations from one `agents/` directory,
-/// accepting both `<slug>.md` files and `<slug>/AGENT.md` directories.
+/// Loads all raw (unresolved) agent declarations and directory assets from one
+/// `agents/` directory, accepting both `<slug>.md` files and `<slug>/AGENT.md`
+/// directories.
 pub(super) fn read_agents_dir(
     agents_directory: &Path,
-) -> Result<BTreeMap<String, AgentSpec>, ProjectError> {
+) -> Result<BTreeMap<String, LoadedAgent>, ProjectError> {
     let directory_metadata = fs::symlink_metadata(agents_directory).map_err(|error| {
         ProjectError::new(format!(
             "cannot inspect agents directory '{}': {error}",
@@ -63,7 +79,7 @@ pub(super) fn read_agents_dir(
             )));
         }
         if file_type.is_file() && path.extension().is_some_and(|extension| extension == "md") {
-            paths.push(path);
+            paths.push((path, false));
         } else if file_type.is_dir() {
             let manifest = path.join("AGENT.md");
             match fs::symlink_metadata(&manifest) {
@@ -74,7 +90,7 @@ pub(super) fn read_agents_dir(
                     )));
                 }
                 Ok(meta) if meta.file_type().is_file() => {
-                    paths.push(path);
+                    paths.push((path, true));
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -87,10 +103,10 @@ pub(super) fn read_agents_dir(
             }
         }
     }
-    paths.sort();
+    paths.sort_by(|left, right| left.0.cmp(&right.0));
 
     let mut agents = BTreeMap::new();
-    for path in paths {
+    for (path, is_dir) in paths {
         let agent = load_agent(&path).map_err(|error| {
             ProjectError::new(format!("cannot load agent '{}': {error}", path.display()))
         })?;
@@ -100,8 +116,22 @@ pub(super) fn read_agents_dir(
                 path.display()
             )));
         }
+        let assets = if is_dir {
+            load_directory_assets(&path)?
+        } else {
+            AgentAssets::default()
+        };
         let slug = agent.slug.clone();
-        if agents.insert(slug.clone(), agent).is_some() {
+        if agents
+            .insert(
+                slug.clone(),
+                LoadedAgent {
+                    spec: agent,
+                    assets,
+                },
+            )
+            .is_some()
+        {
             return Err(ProjectError::new(format!(
                 "agents directory defines duplicate slug {slug:?}"
             )));
@@ -111,7 +141,7 @@ pub(super) fn read_agents_dir(
 }
 
 /// Loads optional global agents from `~/.ansi/agents` when the directory exists.
-pub(crate) fn load_global_agents() -> Result<BTreeMap<String, AgentSpec>, ProjectError> {
+pub(crate) fn load_global_agents() -> Result<BTreeMap<String, LoadedAgent>, ProjectError> {
     let Some(dir) = global_agents_dir() else {
         return Ok(BTreeMap::new());
     };
@@ -121,7 +151,7 @@ pub(crate) fn load_global_agents() -> Result<BTreeMap<String, AgentSpec>, Projec
 /// Loads agents from `dir` when it exists, or returns an empty map when absent.
 pub(super) fn load_optional_agents_dir(
     dir: &Path,
-) -> Result<BTreeMap<String, AgentSpec>, ProjectError> {
+) -> Result<BTreeMap<String, LoadedAgent>, ProjectError> {
     match fs::symlink_metadata(dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(error) => Err(ProjectError::new(format!(
@@ -136,7 +166,7 @@ pub(super) fn load_optional_agents_dir(
 /// workspace agents first, then optional `~/.ansi/agents/`.
 pub(super) fn load_workspace_agents(
     project_root: &Path,
-) -> Result<BTreeMap<String, AgentSpec>, ProjectError> {
+) -> Result<LoadedAgentBundle, ProjectError> {
     let agents_directory = project_root.join("agents");
     let raw_workspace = read_agents_dir(&agents_directory)?;
     if raw_workspace.is_empty() {
@@ -147,7 +177,7 @@ pub(super) fn load_workspace_agents(
     }
     let raw_global = load_global_agents()?;
     let resolved = resolve_extends_map(&raw_workspace, &raw_global)?;
-    if !resolved.values().any(|agent| agent.enabled) {
+    if !resolved.agents.values().any(|agent| agent.enabled) {
         return Err(ProjectError::new(format!(
             "agents directory has no enabled agents: {}",
             agents_directory.display()
@@ -160,6 +190,8 @@ pub(super) fn load_workspace_agents(
 pub(crate) struct LoadedAgentSelection {
     /// All resolved agents in scope (workspace plus any requested global agent).
     pub agents: BTreeMap<String, AgentSpec>,
+    /// Directory assets for agents in scope.
+    pub assets: BTreeMap<String, AgentAssets>,
     /// The selected agent specification.
     pub selected: AgentSpec,
 }
@@ -183,16 +215,17 @@ pub(super) fn load_agents_including_global(
         targets.insert(slug.to_owned(), global.clone());
     }
     let resolved = resolve_extends_map(&targets, &raw_global)?;
-    let selected = resolved.get(slug).cloned();
+    let selected = resolved.agents.get(slug).cloned();
     Ok(selected.map(|spec| LoadedAgentSelection {
-        agents: resolved,
+        agents: resolved.agents,
+        assets: resolved.assets,
         selected: spec,
     }))
 }
 
 /// Loads the user-owned `~/.ansi/agents/default` agent when present, resolving
 /// any `extends:` chain within `~/.ansi/agents/`.
-pub(super) fn load_default_global_agent() -> Result<Option<AgentSpec>, ProjectError> {
+pub(super) fn load_default_global_agent() -> Result<Option<LoadedAgent>, ProjectError> {
     let raw_global = load_global_agents()?;
     if !raw_global.contains_key(DEFAULT_AGENT_SLUG) {
         return Ok(None);
@@ -212,26 +245,30 @@ pub(super) fn load_default_global_agent() -> Result<Option<AgentSpec>, ProjectEr
 /// Resolves `extends:` chains for every agent in `targets`, searching `targets`
 /// first and falling back to `globals`.
 pub(super) fn resolve_extends_map(
-    targets: &BTreeMap<String, AgentSpec>,
-    globals: &BTreeMap<String, AgentSpec>,
-) -> Result<BTreeMap<String, AgentSpec>, ProjectError> {
+    targets: &BTreeMap<String, LoadedAgent>,
+    globals: &BTreeMap<String, LoadedAgent>,
+) -> Result<LoadedAgentBundle, ProjectError> {
     let mut cache = BTreeMap::new();
-    let mut resolved = BTreeMap::new();
+    let mut agents = BTreeMap::new();
+    let mut assets = BTreeMap::new();
     for slug in targets.keys() {
         let mut visiting = BTreeSet::new();
-        let spec = resolve_one(slug, targets, globals, &mut cache, &mut visiting)?;
-        resolved.insert(slug.clone(), spec);
+        let loaded = resolve_one(slug, targets, globals, &mut cache, &mut visiting)?;
+        if !loaded.assets.is_empty() {
+            assets.insert(slug.clone(), loaded.assets);
+        }
+        agents.insert(slug.clone(), loaded.spec);
     }
-    Ok(resolved)
+    Ok(LoadedAgentBundle { agents, assets })
 }
 
 fn resolve_one(
     slug: &str,
-    workspace: &BTreeMap<String, AgentSpec>,
-    globals: &BTreeMap<String, AgentSpec>,
-    cache: &mut BTreeMap<String, AgentSpec>,
+    workspace: &BTreeMap<String, LoadedAgent>,
+    globals: &BTreeMap<String, LoadedAgent>,
+    cache: &mut BTreeMap<String, LoadedAgent>,
     visiting: &mut BTreeSet<String>,
-) -> Result<AgentSpec, ProjectError> {
+) -> Result<LoadedAgent, ProjectError> {
     if let Some(cached) = cache.get(slug) {
         return Ok(cached.clone());
     }
@@ -244,15 +281,17 @@ fn resolve_one(
             "cyclic agent extends chain involving {slug:?}"
         )));
     }
-    let resolved = match raw.extends.as_deref() {
+    let resolved = match raw.spec.extends.as_deref() {
         None => raw.clone(),
         Some(parent_slug) => {
             let parent = resolve_one(parent_slug, workspace, globals, cache, visiting)?;
-            merge_agent_specs(&parent, raw).map_err(|error| {
+            let spec = merge_agent_specs(&parent.spec, &raw.spec).map_err(|error| {
                 ProjectError::new(format!(
                     "cannot resolve extends {parent_slug:?} for agent {slug:?}: {error}"
                 ))
-            })?
+            })?;
+            let assets = merge_agent_assets(&parent.assets, &raw.assets);
+            LoadedAgent { spec, assets }
         }
     };
     visiting.remove(slug);

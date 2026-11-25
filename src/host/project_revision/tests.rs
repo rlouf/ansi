@@ -290,3 +290,86 @@ fn loads_directory_agents_resolves_extends_and_rejects_cycles_and_duplicates() {
     let cycle_err = ProjectRevision::load(temporary.path()).unwrap_err();
     assert!(cycle_err.to_string().contains("cyclic"));
 }
+
+#[test]
+fn loads_merges_and_hashes_directory_assets_and_rejects_non_executable_hooks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temporary = TempDir::new().expect("temporary directory");
+    let agents = temporary.path().join("agents");
+    let parent_dir = agents.join("base");
+    let child_dir = agents.join("coder");
+    fs::create_dir_all(parent_dir.join("bin")).unwrap();
+    fs::create_dir_all(parent_dir.join("hooks")).unwrap();
+    fs::create_dir_all(parent_dir.join("skills/shared-trick")).unwrap();
+    fs::create_dir_all(child_dir.join("bin")).unwrap();
+    fs::create_dir_all(child_dir.join("hooks")).unwrap();
+    fs::create_dir_all(child_dir.join("skills/shared-trick")).unwrap();
+
+    fs::write(parent_dir.join("AGENT.md"), "---\n---\nParent.\n").unwrap();
+    fs::write(
+        child_dir.join("AGENT.md"),
+        "---\nextends: base\nskills: [shared-trick]\n---\nChild.\n",
+    )
+    .unwrap();
+
+    let make_exec = |path: &std::path::Path, body: &str| {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    make_exec(&parent_dir.join("bin/common"), "#!/bin/sh\necho parent\n");
+    make_exec(&parent_dir.join("bin/from-parent"), "#!/bin/sh\necho p\n");
+    make_exec(&child_dir.join("bin/common"), "#!/bin/sh\necho child\n");
+    make_exec(&parent_dir.join("hooks/pre-finish"), "#!/bin/sh\nexit 0\n");
+    make_exec(&child_dir.join("hooks/pre-finish"), "#!/bin/sh\nexit 0\n");
+    fs::write(
+        parent_dir.join("skills/shared-trick/SKILL.md"),
+        "---\nname: shared-trick\ndescription: parent version\n---\nParent skill.\n",
+    )
+    .unwrap();
+    fs::write(
+        child_dir.join("skills/shared-trick/SKILL.md"),
+        "---\nname: shared-trick\ndescription: child version\n---\nChild skill.\n",
+    )
+    .unwrap();
+
+    let first = ProjectRevision::load(temporary.path()).expect("loads directory assets");
+    let assets = first.agent_assets("coder").expect("coder assets");
+    assert_eq!(assets.bin.len(), 2);
+    assert!(assets.bin["common"].path.ends_with("coder/bin/common"));
+    assert!(
+        assets.bin["from-parent"]
+            .path
+            .ends_with("base/bin/from-parent")
+    );
+    assert_eq!(assets.pre_finish.len(), 2);
+    assert!(assets.pre_finish[0].path.ends_with("base/hooks/pre-finish"));
+    assert!(
+        assets.pre_finish[1]
+            .path
+            .ends_with("coder/hooks/pre-finish")
+    );
+    assert_eq!(assets.skill_roots.len(), 2);
+    assert!(assets.skill_roots[0].ends_with("coder/skills"));
+
+    // Editing a bin script must change the content-addressed revision_id.
+    make_exec(&child_dir.join("bin/common"), "#!/bin/sh\necho child-v2\n");
+    let second = ProjectRevision::load(temporary.path()).expect("reloads updated assets");
+    assert_ne!(first.revision_id(), second.revision_id());
+
+    // Round-trip through JSON archive preserves assets and passes validation.
+    let archive = temporary.path().join("revision.json");
+    second.write(&archive).unwrap();
+    assert_eq!(ProjectRevision::read(&archive).unwrap(), Some(second));
+
+    // Non-executable hook must be rejected loudly at load time.
+    fs::set_permissions(
+        child_dir.join("hooks/pre-finish"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let error = ProjectRevision::load(temporary.path())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not executable"), "{error}");
+}

@@ -390,6 +390,7 @@ fn delegated_children_never_prepare_a_landing_stage() {
         },
         timeline: Vec::new(),
         agent: revision.agent("writer").unwrap().clone(),
+        agent_assets: Default::default(),
         event: Event {
             id: "evt_child".to_owned(),
             event_type: "session.message.requested".to_owned(),
