@@ -26,7 +26,12 @@ pub fn chat_completions_request(input: &ModelInput) -> Result<Map<String, Value>
     body.insert("model".to_owned(), Value::String(model.clone()));
     let mut messages = Vec::new();
     for message in &input.messages {
-        messages.push(Value::Object(message.clone()));
+        let filtered: Map<String, Value> = message
+            .iter()
+            .filter(|(key, _)| !key.starts_with('_'))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        messages.push(Value::Object(filtered));
     }
     body.insert("messages".to_owned(), Value::Array(messages));
     body.insert("temperature".to_owned(), json!(0.2));
@@ -382,6 +387,9 @@ fn status_reason(status: u16) -> &'static str {
     }
     if status == 504 {
         return "Gateway Timeout";
+    }
+    if status == 529 {
+        return "Overloaded";
     }
     "Unknown Status"
 }

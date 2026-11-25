@@ -25,7 +25,8 @@ pub(crate) use chat_completions::http_error_detail;
 #[cfg(test)]
 pub(crate) use chat_completions::{chat_completions_request, decode_chat_completions_stream};
 pub use http::{
-    HttpModelGateway, HttpModelGatewayConfig, ModelHttpEndpoint, ModelTransportTimeouts,
+    HttpModelGateway, HttpModelGatewayConfig, ModelHttpEndpoint, ModelRetryPolicy,
+    ModelTransportTimeouts,
 };
 pub use responses::{CodexCredentials, codex_request_headers};
 #[cfg(test)]

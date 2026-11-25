@@ -96,6 +96,14 @@ fn project_message(
     }
     if !role.is_empty() {
         let content = event_text(event, "content");
+        let anthropic_thinking = (role == "assistant")
+            .then(|| {
+                event
+                    .get("_anthropic_thinking")
+                    .and_then(Value::as_array)
+                    .filter(|blocks| !blocks.is_empty())
+            })
+            .flatten();
         if role == "assistant"
             && let Some(tool_calls) = event.get("tool_calls").and_then(Value::as_array)
         {
@@ -104,19 +112,33 @@ fn project_message(
             } else {
                 Value::String(content.to_owned())
             };
-            return Ok(Some(object(json!({
+            let mut message = object(json!({
                 "role": "assistant",
                 "content": content,
                 "tool_calls": repair_tool_calls(tool_calls),
-            }))));
+            }));
+            if let Some(thinking_blocks) = anthropic_thinking {
+                message.insert(
+                    "_anthropic_thinking".to_owned(),
+                    Value::Array(thinking_blocks.clone()),
+                );
+            }
+            return Ok(Some(message));
         }
-        if content.is_empty() {
+        if content.is_empty() && anthropic_thinking.is_none() {
             return Ok(None);
         }
-        return Ok(Some(object(json!({
+        let mut message = object(json!({
             "role": role,
             "content": content,
-        }))));
+        }));
+        if let Some(thinking_blocks) = anthropic_thinking {
+            message.insert(
+                "_anthropic_thinking".to_owned(),
+                Value::Array(thinking_blocks.clone()),
+            );
+        }
+        return Ok(Some(message));
     }
     if event_type == "tool_call" {
         let call_id = nonempty_event_text(event, "id")

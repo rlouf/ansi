@@ -53,6 +53,14 @@ pub(super) fn model_payload(
     {
         payload.insert("reasoning".to_owned(), Value::String(reasoning.to_owned()));
     }
+    if let Some(thinking_blocks) = message.get("_anthropic_thinking").and_then(Value::as_array)
+        && !thinking_blocks.is_empty()
+    {
+        payload.insert(
+            "_anthropic_thinking".to_owned(),
+            Value::Array(thinking_blocks.clone()),
+        );
+    }
     if let Some(content) = message.get("content").and_then(Value::as_str)
         && !content.is_empty()
     {
@@ -150,6 +158,9 @@ pub(super) fn record_model_trace(
     }
     if let Some(reasoning) = payload.get("reasoning") {
         message.insert("reasoning_content".to_owned(), reasoning.clone());
+    }
+    if let Some(thinking_blocks) = payload.get("_anthropic_thinking") {
+        message.insert("_anthropic_thinking".to_owned(), thinking_blocks.clone());
     }
     if let Some(tool_calls) = payload.get("tool_calls") {
         message.insert("tool_calls".to_owned(), tool_calls.clone());

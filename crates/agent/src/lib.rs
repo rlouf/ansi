@@ -26,7 +26,8 @@ pub use invocation::{AgentInvocation, PromptEnvironment, RuntimeControls};
 pub use model::{
     AbortReason, AbortSignal, AgentObserver, Clock, CodexCredentials, HttpModelGateway,
     HttpModelGatewayConfig, ModelGateway, ModelHttpEndpoint, ModelInput, ModelOutput, ModelRequest,
-    ModelStreamTimeout, ModelTransportTimeouts, Observation, codex_request_headers,
+    ModelRetryPolicy, ModelStreamTimeout, ModelTransportTimeouts, Observation,
+    codex_request_headers,
 };
 pub use prompt::TIMELINE_TAIL_LIMIT;
 pub use prompt::{PromptBuild, PromptComponent, PromptInput, PromptTransform, build_prompt};
