@@ -31,7 +31,6 @@ use crate::ui::terminal::{stderr_is_terminal, zsh};
 ///     ansi::run_coding_cli()
 /// }
 /// ```
-#[must_use]
 pub fn run_coding_cli() -> ExitCode {
     let arguments = env::args_os().collect::<Vec<_>>();
     if let Some(program) = helper_program(&arguments) {
