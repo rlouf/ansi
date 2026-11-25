@@ -279,6 +279,7 @@ impl<W: Write> HumanTurnPresenter<W> {
                 digest.activities.clear();
                 self.renderer.render(output)
             }
+            InterpreterEvent::ReasoningDelta(_) => Ok(()),
             InterpreterEvent::ShellCommand(command) => {
                 self.command_expanded = false;
                 digest.activities.start_command(command.clone());

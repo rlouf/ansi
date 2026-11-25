@@ -127,6 +127,9 @@ impl ActivityTracker {
 pub(super) fn progress_events(observation: Observation) -> Vec<InterpreterEvent> {
     match observation {
         Observation::TextDelta { text } => vec![InterpreterEvent::AssistantDelta(text)],
+        Observation::ReasoningDelta { text } if !text.is_empty() => {
+            vec![InterpreterEvent::ReasoningDelta(text)]
+        }
         Observation::ReasoningDelta { text: _ } => Vec::new(),
         Observation::Status { status: _, text } => vec![InterpreterEvent::Status(text)],
         Observation::ToolCallStarted {
