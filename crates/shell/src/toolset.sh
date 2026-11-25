@@ -29,7 +29,7 @@ install_command() {
 }
 
 for name in bash env cat ls cp mv rm mkdir rmdir touch chmod ln readlink realpath \
-    dirname basename pwd stat wc head tail cut sort uniq tr tee printf date sleep \
+    dirname basename pwd stat wc nl head tail cut sort uniq tr tee printf date sleep \
     mktemp mkfifo timeout id stty find xargs grep sed awk diff cmp od base64 \
     sha256sum sha512sum tar gzip xz unzip jq rg; do
     install_command "$name" "$(type -P "$name")"

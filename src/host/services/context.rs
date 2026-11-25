@@ -50,7 +50,14 @@ Control commands (write to /context/ctl):\n\
   {\"op\":\"unpin\",\"object_id\":\"b3:...\"}\n\
       Remove an agent-authored pin (harness pins cannot be unpinned).\n\
       Reply: {\"ok\":true,\"op\":\"unpin\",\"object_id\":\"b3:...\"}\n\n\
-Shell helper: run `context --help` for `context status|pins|show|compact|restore|pin|unpin`.\n";
+Shell helper (`context --help` for full examples):\n\
+  context status\n\
+  context pins\n\
+  context show <object_id>\n\
+  context pin <object_id> [--reason TEXT]\n\
+  context unpin <object_id>\n\
+  context compact <object_id>... --summary TEXT|-\n\
+  context restore <object_id>\n";
 
 /// Connects `/context/ctl` mutations to the runtime actor's mailbox and
 /// `/context/objects/` lookups to the read-only journal reader pool.
