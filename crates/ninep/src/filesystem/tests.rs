@@ -35,3 +35,55 @@ fn executable_entries_report_read_execute_mode_and_exact_size() {
     assert_eq!(stat.mode, 0o100555);
     assert_eq!(stat.size, script.len() as u64);
 }
+
+#[tokio::test]
+async fn writable_control_anchors_reply_reads_at_first_nonzero_offset() {
+    struct EchoShort;
+    impl Control for EchoShort {
+        fn write(&self, _line: &[u8]) -> io::Result<Vec<u8>> {
+            Ok(b"{\"ok\":true}\n".to_vec())
+        }
+    }
+
+    let mut tree = Tree::new();
+    tree.add_actor("a", "help\n").unwrap();
+    tree.mount("a", "ctl", Entry::Control(Arc::new(EchoShort)))
+        .unwrap();
+    let actor = tree.walk(0, "a").unwrap();
+    let node = tree.walk(actor, "ctl").unwrap();
+
+    let fs = ActorFilesystem {
+        tree: Arc::new(Mutex::new(tree)),
+        admissions: Arc::new(tokio::sync::Semaphore::new(4)),
+        resolver: None,
+    };
+    let fid = Arc::new(Handle::default());
+    fid.state.lock().unwrap().node = node;
+    fs.rlopen(&fid, 2).await.unwrap();
+
+    // Write a request much longer than the 12-byte reply (simulating Linux v9fs
+    // advancing the fd offset to `request.len()` before reading back on `exec 3<>`).
+    let request = format!(
+        "{{\"op\":\"compact\",\"summary\":\"{}\"}}\n",
+        "x".repeat(200)
+    );
+    fs.rwrite(Arc::clone(&fid), Data(request.as_bytes().to_vec()))
+        .await
+        .unwrap();
+
+    let base_offset = request.len() as u64;
+    let first = match fs.rread(&fid, base_offset, 6).await.unwrap() {
+        FCall::RRead { data } => data.0,
+        other => panic!("unexpected FCall: {other:?}"),
+    };
+    let second = match fs.rread(&fid, base_offset + 6, 64).await.unwrap() {
+        FCall::RRead { data } => data.0,
+        other => panic!("unexpected FCall: {other:?}"),
+    };
+    let eof = match fs.rread(&fid, base_offset + 12, 64).await.unwrap() {
+        FCall::RRead { data } => data.0,
+        other => panic!("unexpected FCall: {other:?}"),
+    };
+    assert_eq!([first, second].concat(), b"{\"ok\":true}\n");
+    assert!(eof.is_empty());
+}

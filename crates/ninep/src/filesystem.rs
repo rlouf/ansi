@@ -252,14 +252,23 @@ impl ActorFilesystem {
                 return follow(&reader, offset, count).await;
             }
             Content::Writable(_) => {
-                let state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.reply.is_none() {
+                    return Ok(FCall::RRead {
+                        data: Data(Vec::new()),
+                    });
+                }
+                // Linux v9fs advances the open handle's file offset by the
+                // written request length before reading the reply on `exec 3<>`.
+                // Anchor reply reads to the first read offset, matching `Call`.
+                let base = *state.read_base.get_or_insert(offset);
                 let Some(reply) = &state.reply else {
                     return Ok(FCall::RRead {
                         data: Data(Vec::new()),
                     });
                 };
                 return Ok(FCall::RRead {
-                    data: slice(reply, offset, count),
+                    data: slice(reply, offset.saturating_sub(base), count),
                 });
             }
             Content::Help(service) => {
