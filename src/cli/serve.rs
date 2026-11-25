@@ -344,6 +344,7 @@ async fn serve(
         Err(OwnershipError::LeaseHeld) => return join_running_runtime(&paths, mode).await,
         Err(error) => return Err(session_backend_error(error)),
     };
+    let mut host_shutdown = owned.server().host_shutdown();
     if mode == RuntimeOwnerMode::Foreground {
         warn_about_models(owned.state()).await?;
     }
@@ -352,7 +353,6 @@ async fn serve(
         std::process::id()
     );
     io::stdout().flush()?;
-    let mut host_shutdown = owned.server().host_shutdown();
     let wait = wait_for_shutdown(owned.server(), &mut host_shutdown).await;
     let stopped = owned.stop().await;
     wait.map_err(session_backend_error)?;
@@ -411,6 +411,9 @@ async fn wait_for_shutdown(
     let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .map_err(|error| error.to_string())?;
     let mut listener_check = tokio::time::interval(LISTENER_CHECK_INTERVAL);
+    if *host_shutdown.borrow() {
+        return Ok(());
+    }
     loop {
         tokio::select! {
             changed = host_shutdown.changed() => {
