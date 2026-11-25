@@ -43,6 +43,10 @@ pub(super) enum RuntimeCommand {
         now_ms: i64,
         reply: mpsc::Sender<Result<usize, RuntimeError>>,
     },
+    #[cfg(test)]
+    WebhookAddr {
+        reply: mpsc::Sender<Result<Option<std::net::SocketAddr>, RuntimeError>>,
+    },
     Shutdown {
         reply: mpsc::Sender<Result<(), RuntimeError>>,
     },
@@ -392,6 +396,7 @@ pub(super) fn run_actor(config: ActorConfig) {
                         command,
                         &mut dispatch,
                         &mut state,
+                        &sender,
                         &wake,
                         &progress,
                         &mut batch,
@@ -415,7 +420,12 @@ pub(super) fn run_actor(config: ActorConfig) {
                 batch.refresh = true;
                 batch.wake |= scheduled || renewed;
             }
-            Received::Closed => return,
+            Received::Closed => {
+                if let Some(services) = state.egress.services.take() {
+                    services.shutdown();
+                }
+                return;
+            }
         }
         let refreshed = if batch.refresh {
             refresh_actor_state(&mut dispatch, &mut state, &sender, agent_runner.as_ref())
@@ -440,6 +450,9 @@ pub(super) fn run_actor(config: ActorConfig) {
             && state.egress.active.is_empty()
             && state.executors.is_empty()
         {
+            if let Some(services) = state.egress.services.take() {
+                services.shutdown();
+            }
             if let Some(reply) = state.stopping.take() {
                 let _sent = reply.send(Ok(()));
             }

@@ -156,3 +156,169 @@ fn egress_status_reports_active_and_ready_deliveries() {
     }
     runtime.shutdown().expect("runtime shutdown");
 }
+
+#[test]
+fn configured_adapter_bridges_http_webhook_ingress_and_inferred_egress_end_to_end() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let temporary = TempDir::new().expect("temporary directory");
+    let agents = temporary.path().join("agents");
+    fs::create_dir(&agents).expect("agents directory");
+    let delivered_file = temporary.path().join("delivered.json");
+
+    // Agent uses the simplified syntax: plain strings, no `connector:` field.
+    fs::write(
+        agents.join("responder.md"),
+        "---\naccepts: hook.received\npublishes: hook.reply\n---\nReply to hooks.\n",
+    )
+    .expect("agent source");
+
+    let adapter_script = temporary.path().join("adapter.py");
+    fs::write(
+        &adapter_script,
+        format!(
+            r#"
+import base64, json, sys
+
+DELIVERED = {delivered:?}
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+if "--describe" in sys.argv:
+    send({{
+        "id": "hook",
+        "protocol_versions": [0],
+        "http": True,
+        "events": {{
+            "hook.received": None,
+            "hook.reply": None,
+        }},
+        "operations": [
+            {{"name": "hook.reply", "semantics": "idempotent_with_key"}}
+        ],
+    }})
+    sys.exit(0)
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    op = msg.get("op")
+    if op == "shutdown":
+        sys.exit(0)
+    if op == "http":
+        body = json.loads(base64.b64decode(msg["body_b64"]).decode("utf-8"))
+        send({{
+            "op": "publish",
+            "req": "pub-" + msg["req"],
+            "event_type": "hook.received",
+            "idempotency_key": "hook:" + body["id"],
+            "payload": body,
+        }})
+        ack = json.loads(sys.stdin.readline())
+        send({{
+            "op": "http_response",
+            "req": msg["req"],
+            "status": 202 if ack["op"] == "ack" else 400,
+            "body": json.dumps(ack),
+        }})
+    elif op == "deliver":
+        with open(DELIVERED, "w") as handle:
+            json.dump(msg, handle)
+        send({{
+            "op": "result",
+            "effect_key": msg["effect_key"],
+            "status": "completed",
+            "result": {{"delivered": True}},
+        }})
+"#,
+            delivered = delivered_file.to_str().expect("utf8 path")
+        ),
+    )
+    .expect("adapter script");
+
+    fs::write(
+        temporary.path().join("ansi.toml"),
+        format!(
+            "[webhooks]\nbind = \"127.0.0.1:0\"\n\n[[adapters]]\nid = \"hook\"\ncommand = [\"python3\", {:?}]\n",
+            adapter_script.to_str().expect("utf8 script path")
+        ),
+    )
+    .expect("ansi.toml");
+
+    let revision = ProjectRevision::load(temporary.path()).expect("project revision");
+    let runtime = Runtime::start_with_test_agent_and_built_in_egress(
+        temporary.path().join("ansi.sqlite"),
+        revision,
+        Arc::new(|task, _cancellation| {
+            let text = task.event.payload["text"].as_str().unwrap_or_default();
+            AgentExecution::Completed(AttemptCompletion::new(
+                "2026-11-25T00:00:00Z",
+                ansi_dispatch::AttemptCompletionDisposition::Succeeded,
+                Map::new(),
+                vec![ansi_dispatch::AttemptControl::publish(
+                    "reply-1",
+                    "hook.reply",
+                    serde_json::json!({"reply": format!("echo:{text}")})
+                        .as_object()
+                        .expect("reply payload")
+                        .clone(),
+                    None,
+                    0,
+                )],
+            ))
+        }),
+    )
+    .expect("runtime with built-in adapters");
+
+    let addr = runtime
+        .webhook_addr()
+        .expect("query webhook addr")
+        .expect("webhook listener bound");
+    let body = r#"{"id":"m-1","text":"ping"}"#;
+    let mut stream = TcpStream::connect(addr).expect("connect webhook");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    let req = format!(
+        "POST /adapters/hook/events HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).expect("write request");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("read response");
+    assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !delivered_file.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "egress delivery never reached adapter; status: {:?}",
+            runtime.status().expect("status")
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let delivered: Value =
+        serde_json::from_slice(&fs::read(&delivered_file).expect("read delivered")).expect("json");
+    assert_eq!(delivered["operation"], "hook.reply");
+    assert_eq!(delivered["payload"]["reply"], "echo:ping");
+    assert_eq!(delivered["semantics"], "idempotent_with_key");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = runtime.status().expect("status");
+        if status.pending_egress == 0 && status.active_egress == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "egress did not settle"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+    runtime.shutdown().expect("runtime shutdown");
+}

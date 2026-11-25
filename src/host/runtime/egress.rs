@@ -94,29 +94,135 @@ pub(super) type EgressRunner =
 pub(super) struct EgressServices {
     pub(super) runner: Arc<EgressRunner>,
     pub(super) targets: BTreeMap<String, EgressTarget>,
+    pub(super) adapters: Option<Arc<ansi_adapter::AdapterSupervisor>>,
+}
+
+impl EgressServices {
+    pub(super) fn shutdown(&self) {
+        if let Some(adapters) = &self.adapters {
+            adapters.shutdown();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn webhook_addr(&self) -> Option<std::net::SocketAddr> {
+        self.adapters
+            .as_ref()
+            .and_then(|adapters| adapters.webhook_addr())
+    }
+}
+
+struct RuntimeIngressSink {
+    sender: mpsc::Sender<RuntimeCommand>,
+}
+
+impl ansi_adapter::IngressSink for RuntimeIngressSink {
+    fn ingest(
+        &self,
+        draft: ansi_journal::DraftEvent,
+    ) -> Result<ansi_adapter::IngressReceipt, String> {
+        let (reply, receiver) = mpsc::channel();
+        self.sender
+            .send(RuntimeCommand::Ingest { draft, reply })
+            .map_err(|_| "runtime actor stopped".to_owned())?;
+        let result = receiver
+            .recv()
+            .map_err(|_| "runtime actor stopped during ingress".to_owned())?
+            .map_err(|error| error.to_string())?;
+        Ok(ansi_adapter::IngressReceipt {
+            event_id: result.event_id,
+            inserted: result.inserted,
+        })
+    }
+}
+
+fn map_delivery_semantics(semantics: ansi_manifest::DeliverySemantics) -> EffectDeliverySemantics {
+    match semantics {
+        ansi_manifest::DeliverySemantics::IdempotentWithKey => {
+            EffectDeliverySemantics::IdempotentWithKey
+        }
+        ansi_manifest::DeliverySemantics::ConnectorDeduplicated => {
+            EffectDeliverySemantics::ConnectorDeduplicated
+        }
+        ansi_manifest::DeliverySemantics::AtLeastOnce => EffectDeliverySemantics::AtLeastOnce,
+        ansi_manifest::DeliverySemantics::UnsafeToRetry => EffectDeliverySemantics::UnsafeToRetry,
+    }
+}
+
+fn unmap_delivery_semantics(
+    semantics: EffectDeliverySemantics,
+) -> ansi_manifest::DeliverySemantics {
+    match semantics {
+        EffectDeliverySemantics::IdempotentWithKey => {
+            ansi_manifest::DeliverySemantics::IdempotentWithKey
+        }
+        EffectDeliverySemantics::ConnectorDeduplicated => {
+            ansi_manifest::DeliverySemantics::ConnectorDeduplicated
+        }
+        EffectDeliverySemantics::AtLeastOnce => ansi_manifest::DeliverySemantics::AtLeastOnce,
+        EffectDeliverySemantics::UnsafeToRetry => ansi_manifest::DeliverySemantics::UnsafeToRetry,
+    }
 }
 
 pub(super) fn built_in_egress_services(
     revision: &ProjectRevision,
+    sender: mpsc::Sender<RuntimeCommand>,
 ) -> Result<EgressServices, RuntimeError> {
-    let runner = Arc::new(|task: EgressTask, _cancellation: CancellationToken| {
-        EgressExecution::Failed(format!(
-            "no connector provider is installed for {:?}",
-            task.connector_id
-        ))
+    let config =
+        crate::host::ProjectConfig::load(revision.project_root()).map_err(RuntimeError::new)?;
+    if config.adapters.is_empty() && config.webhooks.is_none() {
+        let runner = Arc::new(|task: EgressTask, _cancellation: CancellationToken| {
+            EgressExecution::Failed(format!(
+                "no adapter is installed for {:?}",
+                task.connector_id
+            ))
+        });
+        return Ok(EgressServices {
+            runner,
+            targets: BTreeMap::new(),
+            adapters: None,
+        });
+    }
+
+    let supervisor = Arc::new(ansi_adapter::AdapterSupervisor::start(
+        config.adapters,
+        config.webhooks,
+        Arc::new(RuntimeIngressSink { sender }),
+    )?);
+    let mut targets = BTreeMap::new();
+    for spec in supervisor.specs().values() {
+        for operation in spec.operations.values() {
+            let target = EgressTarget::new(
+                spec.id.clone(),
+                operation.name.clone(),
+                map_delivery_semantics(operation.semantics),
+            )?;
+            targets.insert(operation.name.clone(), target);
+        }
+    }
+    let runner_supervisor = Arc::clone(&supervisor);
+    let runner: Arc<EgressRunner> = Arc::new(move |task: EgressTask, cancellation| {
+        let request = ansi_adapter::DeliveryRequest {
+            effect_key: task.effect_key,
+            adapter_id: task.connector_id,
+            operation: task.operation,
+            idempotency_key: task.idempotency_key,
+            payload: task.payload,
+            options: task.options,
+            semantics: unmap_delivery_semantics(task.semantics),
+        };
+        match runner_supervisor.deliver(request, || {
+            ansi_agent::AbortSignal::reason(&cancellation).is_some()
+        }) {
+            Ok(result) => EgressExecution::Completed(result),
+            Err(error) => EgressExecution::Failed(error),
+        }
     });
     Ok(EgressServices {
         runner,
-        targets: egress_targets(revision)?,
+        targets,
+        adapters: Some(supervisor),
     })
-}
-
-pub(super) fn egress_targets(
-    _revision: &ProjectRevision,
-) -> Result<BTreeMap<String, EgressTarget>, RuntimeError> {
-    // Adapter ownership is inferred from installed adapters' ConnectorSpecs
-    // (wired in Phase 2); agent manifests no longer name connectors directly.
-    Ok(BTreeMap::new())
 }
 
 /// The actor's outbound deliveries: the services that carry them, absent
@@ -163,20 +269,23 @@ pub(super) fn plan_pending_egress(
                 "the egress agent is absent from revision {revision_id}: {agent_slug}"
             )));
         };
-        let Some(binding) = agent
+        if !agent.publishes.contains(&event.event_type) {
+            continue;
+        }
+        let Some(connector) = services.targets.get(&event.event_type) else {
+            continue;
+        };
+        let binding = agent
             .egress
             .iter()
-            .find(|binding| binding.event == event.event_type)
-        else {
-            continue;
-        };
-        let Some(connector) = services.targets.get(&binding.event) else {
-            continue;
-        };
-        let idempotency_key = match &binding.idempotency_key {
+            .find(|binding| binding.event == event.event_type);
+        let idempotency_key = match binding.and_then(|binding| binding.idempotency_key.as_deref()) {
             Some(template) => ansi_dispatch::render_event_template(template, &event)?,
             None => format!("{}:{}", connector.connector_id(), event.id),
         };
+        let options = binding
+            .map(|binding| binding.options.clone())
+            .unwrap_or_default();
         let mut params = Map::new();
         params.insert(
             "connector_id".to_owned(),
@@ -191,7 +300,7 @@ pub(super) fn plan_pending_egress(
             Value::String(event.event_type.clone()),
         );
         params.insert("payload".to_owned(), Value::Object(event.payload.clone()));
-        params.insert("options".to_owned(), Value::Object(binding.options.clone()));
+        params.insert("options".to_owned(), Value::Object(options));
         params.insert("idempotency_key".to_owned(), Value::String(idempotency_key));
         params.insert(
             "project_revision".to_owned(),

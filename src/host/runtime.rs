@@ -48,8 +48,7 @@ mod egress;
 pub(crate) mod exec;
 use egress::{
     EGRESS_CAPACITY, EgressExecution, EgressLane, EgressServices, built_in_egress_services,
-    commit_egress_execution, egress_targets, fill_egress_lane, plan_pending_egress,
-    renew_due_egress,
+    commit_egress_execution, fill_egress_lane, plan_pending_egress, renew_due_egress,
 };
 #[cfg(test)]
 use egress::{EgressRunner, EgressTarget};
@@ -163,6 +162,7 @@ macro_rules! runtime_error_from {
 }
 
 runtime_error_from!(
+    ansi_adapter::AdapterError,
     ansi_dispatch::DispatchError,
     ansi_dispatch::RetryPolicyError,
     ansi_dispatch::RuntimeIdParseError,
@@ -277,6 +277,13 @@ impl ProgressSink {
     }
 }
 
+enum EgressSetup {
+    None,
+    BuiltIn,
+    #[cfg(test)]
+    Custom(EgressServices),
+}
+
 /// Owns Dispatch, agent lanes, and connector delivery lanes.
 pub struct Runtime {
     sender: mpsc::Sender<RuntimeCommand>,
@@ -307,12 +314,11 @@ impl Runtime {
         revision: ProjectRevision,
     ) -> Result<Self, RuntimeError> {
         let (agent_runner, environment) = built_in_agent_runner(database_path.as_ref())?;
-        let egress = built_in_egress_services(&revision)?;
         let runtime = Self::start_inner(
             database_path.as_ref(),
             revision,
             Some(agent_runner),
-            Some(egress),
+            EgressSetup::BuiltIn,
             Lanes::server(),
         )?;
         runtime.mount_agents(&environment, database_path.as_ref())?;
@@ -335,7 +341,7 @@ impl Runtime {
             database_path.as_ref(),
             revision,
             Some(agent_runner),
-            None,
+            EgressSetup::None,
             Lanes::interactive_only(),
         )?;
         runtime.mount_agents(&environment, database_path.as_ref())?;
@@ -383,7 +389,7 @@ impl Runtime {
         database_path: &Path,
         revision: ProjectRevision,
         agent_runner: Option<Arc<AgentRunner>>,
-        egress: Option<EgressServices>,
+        egress_setup: EgressSetup,
         lanes: Lanes,
     ) -> Result<Self, RuntimeError> {
         let lanes = lanes.configured()?;
@@ -402,6 +408,12 @@ impl Runtime {
             .map_err(|error| RuntimeError::new(format!("plugin service: {error}")))?;
         let plugins = Arc::new(LazyPluginService::new(plugins));
         let (sender, receiver) = mpsc::channel();
+        let egress = match egress_setup {
+            EgressSetup::None => None,
+            EgressSetup::BuiltIn => Some(built_in_egress_services(&revision, sender.clone())?),
+            #[cfg(test)]
+            EgressSetup::Custom(services) => Some(services),
+        };
         // One signal wakes every read parked at the end of a session file,
         // whether a commit or an observation is what arrived.
         let readers = ansi_ninep::Wake::new();
@@ -455,7 +467,7 @@ impl Runtime {
             database_path.as_ref(),
             revision,
             None,
-            None,
+            EgressSetup::None,
             Lanes::server(),
         )
     }
@@ -480,7 +492,7 @@ impl Runtime {
             database_path.as_ref(),
             revision,
             Some(agent_runner),
-            None,
+            EgressSetup::None,
             lanes,
         )
     }
@@ -495,7 +507,7 @@ impl Runtime {
             database_path.as_ref(),
             revision,
             Some(agent_runner),
-            None,
+            EgressSetup::None,
             Lanes::interactive_only(),
         )
     }
@@ -512,12 +524,33 @@ impl Runtime {
             database_path.as_ref(),
             revision,
             Some(agent_runner),
-            Some(EgressServices {
+            EgressSetup::Custom(EgressServices {
                 runner: egress_runner,
                 targets,
+                adapters: None,
             }),
             Lanes::server(),
         )
+    }
+
+    #[cfg(test)]
+    fn start_with_test_agent_and_built_in_egress(
+        database_path: impl AsRef<Path>,
+        revision: ProjectRevision,
+        agent_runner: Arc<AgentRunner>,
+    ) -> Result<Self, RuntimeError> {
+        Self::start_inner(
+            database_path.as_ref(),
+            revision,
+            Some(agent_runner),
+            EgressSetup::BuiltIn,
+            Lanes::server(),
+        )
+    }
+
+    #[cfg(test)]
+    fn webhook_addr(&self) -> Result<Option<std::net::SocketAddr>, RuntimeError> {
+        self.request(|reply| RuntimeCommand::WebhookAddr { reply })
     }
 
     /// Returns a receiver for every post-commit work notification.
