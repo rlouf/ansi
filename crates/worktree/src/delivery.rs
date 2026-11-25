@@ -531,6 +531,57 @@ pub fn recover_landing(
     Ok(None)
 }
 
+/// Searches `target_branch` for a commit carrying the `Ansi-Delivery: <delivery_id>`
+/// trailer, returning its commit hash if a prior landing already succeeded
+/// before a crash.
+///
+/// # Errors
+///
+/// Returns [`WorktreeError`] when Git cannot inspect `repository` or
+/// `target_branch`.
+pub fn find_delivery_commit(
+    repository: &Path,
+    target_branch: &str,
+    delivery_id: &str,
+) -> Result<Option<String>, WorktreeError> {
+    if delivery_id.is_empty() {
+        return Ok(None);
+    }
+    let target_ref = format!("refs/heads/{target_branch}");
+    let target = if git::run_raw(repository, &["rev-parse", "--verify", &target_ref], None)?
+        .status
+        .success()
+    {
+        target_ref
+    } else if git::run_raw(repository, &["rev-parse", "--verify", target_branch], None)?
+        .status
+        .success()
+    {
+        target_branch.to_owned()
+    } else {
+        return Ok(None);
+    };
+    let needle = format!("{DELIVERY_TRAILER_KEY}: {delivery_id}");
+    let found = git::run(
+        repository,
+        &[
+            "log",
+            &target,
+            "--fixed-strings",
+            "--grep",
+            &needle,
+            "--format=%H",
+            "-n",
+            "1",
+        ],
+        None,
+    )?;
+    if !found.is_empty() {
+        return Ok(Some(found));
+    }
+    Ok(None)
+}
+
 fn format_commit_message(message: &str, delivery_id: Option<&str>) -> String {
     let trimmed = message.trim_end();
     match delivery_id.filter(|id| !id.is_empty()) {

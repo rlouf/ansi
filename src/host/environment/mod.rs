@@ -25,6 +25,30 @@ impl Environment {
         self.namespace.publish_context(id, prompt, invocation)
     }
 
+    /// Configures the triggering event and publishable schemas for the session's
+    /// `/events/` directory and clears prior staged proposals.
+    pub(crate) fn begin_events(
+        &self,
+        id: &str,
+        config: super::services::events::EventRunConfig,
+    ) -> io::Result<()> {
+        self.namespace.begin_events(id, config)
+    }
+
+    /// Drains staged `/events/` controls for atomic commit after turn and
+    /// workspace landing succeed.
+    pub(crate) fn take_staged_events(
+        &self,
+        id: &str,
+    ) -> io::Result<Vec<ansi_dispatch::AttemptControl>> {
+        self.namespace.take_staged_events(id)
+    }
+
+    /// Drops staged `/events/` controls when a turn fails, cancels, or conflicts.
+    pub(crate) fn clear_events(&self, id: &str) -> io::Result<()> {
+        self.namespace.clear_events(id)
+    }
+
     pub(crate) fn from_environment(database: &Path) -> io::Result<Arc<Self>> {
         if super::shell_backend::controller_executable().is_none() {
             return Err(io::Error::other(

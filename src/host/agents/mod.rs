@@ -320,7 +320,7 @@ impl Control for New {
         let named = |field: &str| record.get(field).and_then(Value::as_str);
         let (revision_id, agent, cwd) = match (named("revision_id"), named("agent"), named("cwd")) {
             (Some(revision), Some(agent), Some(cwd)) => {
-                (revision.to_owned(), agent.to_owned(), cwd.to_owned())
+                (revision.to_owned(), agent.to_owned(), Some(cwd.to_owned()))
             }
             _inherited => self
                 .0
@@ -332,7 +332,7 @@ impl Control for New {
             key,
             revision_id,
             agent,
-            cwd: Some(PathBuf::from(cwd)),
+            cwd: cwd.map(PathBuf::from),
             stdin: named("stdin").map(str::to_owned),
             history_notice: named("history_notice").map(PathBuf::from),
             strict_filter: record
@@ -364,8 +364,13 @@ impl Control for New {
 }
 
 /// The revision, agent, and working directory a child inherits: those of
-/// the session's latest turn.
-fn parent_context(dispatch: &Dispatch, session: &str) -> io::Result<(String, String, String)> {
+/// the session's latest turn. Event-driven daemon sessions may have no
+/// `payload.context.cwd`, in which case the runtime falls back to the agent's
+/// base directory in the pinned revision.
+fn parent_context(
+    dispatch: &Dispatch,
+    session: &str,
+) -> io::Result<(String, String, Option<String>)> {
     let projection = Projection::new(dispatch);
     let turns = projection.turns(session).map_err(io::Error::other)?;
     let turn = turns
@@ -385,7 +390,6 @@ fn parent_context(dispatch: &Dispatch, session: &str) -> io::Result<(String, Str
         .get("context")
         .and_then(|context| context.get("cwd"))
         .and_then(Value::as_str)
-        .ok_or_else(|| io::Error::other("the session's request names no working directory"))?
-        .to_owned();
+        .map(str::to_owned);
     Ok((revision, agent, cwd))
 }

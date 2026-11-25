@@ -5381,7 +5381,7 @@ fn read_only_inspection_never_creates_or_repairs_a_store() {
         .unwrap();
     assert_eq!(epoch, 0);
     connection
-        .execute("UPDATE dispatch_schema SET projection_epoch = 8", [])
+        .execute("UPDATE dispatch_schema SET projection_epoch = 9", [])
         .unwrap();
     let mut dispatch = ansi_dispatch::Dispatch::open_read_only(&path).unwrap();
     assert!(dispatch.head().unwrap().is_none());

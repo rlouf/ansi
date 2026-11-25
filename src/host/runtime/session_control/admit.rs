@@ -149,16 +149,25 @@ pub(super) fn admit_child(
         .load(revision_id)?
         .ok_or_else(|| RuntimeError::new("the requested project revision is not retained"))?;
     let agent = admission.agent.as_str();
-    if revision.agent(agent).is_none() {
+    let Some(agent_spec) = revision.agent(agent) else {
         return Err(RuntimeError::new(
             "the agent is absent from the selected revision",
         ));
-    }
-    let cwd = admission
+    };
+    let inherited_cwd;
+    let cwd = match admission
         .cwd
         .as_deref()
         .filter(|cwd| !cwd.as_os_str().is_empty())
-        .ok_or_else(|| RuntimeError::new("job request requires cwd"))?;
+    {
+        Some(cwd) => cwd,
+        None if matches!(origin, AdmissionOrigin::Namespace) => {
+            inherited_cwd =
+                crate::host::runtime::agent_base_directory(agent_spec, revision.project_root());
+            &inherited_cwd
+        }
+        None => return Err(RuntimeError::new("job request requires cwd")),
+    };
     if !cwd.is_absolute() {
         return Err(RuntimeError::new("the invoking directory must be absolute"));
     }

@@ -163,7 +163,11 @@ Into that VM the host serves a small filesystem over 9P (`crates/ninep`),
 composed per session by `host/environment` from the services in
 `host/services` and the mounted operations in `host/filesystem`: help, the
 session's own view, skills, mounted tools including MCP servers
-(`host/mcp`) and installed plugins (`crates/plugin`, `host/plugins`), and
+(`host/mcp`) and installed plugins (`crates/plugin`, `host/plugins`),
+`/events/` (`host/services/events.rs`) for inspecting the triggering event and
+staging downstream events, waits, and cancellations atomically with workspace
+landing (`runtime/agent_execution/workspace.rs`, backed by `runtime.delivery.*`
+facts and startup crash recovery in `crates/dispatch`), and
 the session's children (`host/agents`). The model reads a file to learn
 and writes a file to act. `/agents` lists its children; a JSON line written
 to `/agents/new` admits one, with the same tree limits and lineage the CLI

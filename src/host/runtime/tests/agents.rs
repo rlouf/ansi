@@ -83,6 +83,8 @@ fn a_plugin_store_that_cannot_be_read_fails_the_run() {
         session_id: "agent/worker/event-1".to_owned(),
         run_id: "run-1".to_owned(),
         retry_policy: RetryPolicy::default(),
+        event_schemas: BTreeMap::new(),
+        workspace_config: crate::host::project_config::WorkspaceConfig::default(),
         event_sink: Some(AgentEventSink { sender }),
         plugins: Some(Arc::new(LazyPluginService::new(ServiceConfig {
             plugins_dir: Some(plugins_dir),
@@ -128,7 +130,7 @@ fn missing_vm_controller_never_executes_on_the_host() {
 
 #[test]
 fn native_executor_completes_a_direct_model_agent() {
-    check_native_model_tools("example.created", &["bash", "wait_for", "cancel"]);
+    check_native_model_tools("example.created", &["bash"]);
 }
 
 #[test]
@@ -238,6 +240,8 @@ fn check_native_model_tools(event_type: &str, expected_tools: &[&'static str]) {
         session_id: "agent/worker/event-1".to_owned(),
         run_id: "run-1".to_owned(),
         retry_policy: RetryPolicy::default(),
+        event_schemas: BTreeMap::new(),
+        workspace_config: crate::host::project_config::WorkspaceConfig::default(),
         event_sink: None,
         plugins: None,
     };

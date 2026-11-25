@@ -59,6 +59,7 @@ dependencies = [
  "croner",
  "crossterm",
  "fs2",
+ "jsonschema",
  "nix",
  "nu-ansi-term",
  "oauth2",
