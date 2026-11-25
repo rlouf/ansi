@@ -15,7 +15,7 @@ use super::{Dispatch, DispatchError, database_error};
 pub(super) const BASE_EPOCH: i64 = 2;
 /// The layout of the projection tables. They hold nothing the journal does
 /// not, so an older projection epoch is dropped and rebuilt from the journal.
-pub(super) const PROJECTION_EPOCH: i64 = 8;
+pub(super) const PROJECTION_EPOCH: i64 = 9;
 pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) const CREATE_SCHEMA: &str = "
@@ -215,6 +215,33 @@ pub(super) const CREATE_PROJECTIONS: &str = "
         FOREIGN KEY (effect_key) REFERENCES effects(effect_key)
             ON DELETE CASCADE
     ) STRICT;
+    CREATE TABLE deliveries (
+        delivery_id TEXT PRIMARY KEY CHECK (length(delivery_id) > 0),
+        queue_item_id TEXT NOT NULL CHECK (length(queue_item_id) > 0),
+        event_id TEXT NOT NULL CHECK (length(event_id) > 0),
+        target_agent TEXT NOT NULL CHECK (length(target_agent) > 0),
+        session_id TEXT,
+        run_id TEXT,
+        stage_id TEXT NOT NULL CHECK (length(stage_id) > 0),
+        stage_path TEXT NOT NULL CHECK (length(stage_path) > 0),
+        base_path TEXT NOT NULL CHECK (length(base_path) > 0),
+        landing_policy TEXT NOT NULL CHECK (length(landing_policy) > 0),
+        status TEXT NOT NULL CHECK (status IN (
+            'prepared', 'merged', 'conflicted', 'aborted'
+        )),
+        commit_sha TEXT,
+        branch TEXT,
+        files_json TEXT NOT NULL DEFAULT '[]',
+        conflict_paths_json TEXT NOT NULL DEFAULT '[]',
+        error TEXT,
+        prepared_event_id TEXT NOT NULL UNIQUE CHECK (length(prepared_event_id) > 0),
+        terminal_event_id TEXT,
+        updated_at INTEGER NOT NULL,
+        FOREIGN KEY (prepared_event_id) REFERENCES journal_entries(event_id),
+        FOREIGN KEY (terminal_event_id) REFERENCES journal_entries(event_id)
+    ) STRICT;
+    CREATE INDEX deliveries_status_order
+        ON deliveries(status, updated_at, delivery_id);
 ";
 
 pub(super) const CREATE_TRACE_SCHEMA: &str = "
@@ -232,6 +259,7 @@ pub(super) const CREATE_TRACE_SCHEMA: &str = "
 ";
 
 pub(super) const DROP_PROJECTIONS: &str = "
+    DROP TABLE IF EXISTS deliveries;
     DROP TABLE IF EXISTS recurring_schedules;
     DROP TABLE IF EXISTS effect_claims;
     DROP TABLE IF EXISTS effects;
@@ -365,6 +393,7 @@ fn initialize_schema(connection: &mut Connection) -> Result<(), DispatchError> {
         "deferred_publications",
         "effects",
         "effect_claims",
+        "deliveries",
     ] {
         if !has_table(&tables, expected) {
             projections_present = false;

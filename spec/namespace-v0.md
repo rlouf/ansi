@@ -85,6 +85,7 @@ session's VM sees at `/`.
 | `self` | file | this namespace's actor name, `p-` and a UUID: the name that reaches it on the private socket |
 | `context/current.json` | file | the last model call prepared for this session: messages, tools, addressed prompt components, history selection; `not_prepared` before the first |
 | `context/pins.json` | file | which components of that call the harness requires, with creator, scope, authority, and reason |
+| `events/` | directory | triggering event, publishable schemas, and staged event/wait/cancel proposals (§4.4) |
 | `skills/help` | file | the skills the session's agent may use |
 | `tools/help` | file | the tool services mounted for the session |
 | `tools/{group}/{name}/` | directory | one tool service (§4.3), mounted while the session's agent may use it |
@@ -130,6 +131,28 @@ is computed from the journal when it is opened.
 | `{invocation}/ctl` | control | controls the invocation |
 
 Closing a handle never cancels accepted work.
+
+### 4.4 The events directory
+
+Every session's namespace serves `events/` so the model can inspect the event
+that triggered the turn and stage downstream events, waits, or cancellations
+through Bash without separate model-side control tools.
+
+| Path | Kind | Meaning |
+|---|---|---|
+| `help` | file | how to inspect the trigger and stage proposals |
+| `trigger.json` | file | the triggering event for the active turn, or `{"status":"none"}` before a turn runs |
+| `schemas/` | directory | one `{event_type}.json` file per event type the active agent may publish (its opt-in JSON Schema or `{}`) |
+| `publish` | control | `{"type":EVENT,"payload":{…},"at"?:RFC3339}` stages an event publication, validated against `publishes` and any opt-in schema |
+| `wait` | control | `{"type":EVENT,"fields"?:{…},"deadline"?:RFC3339}` stages a wait for a matching durable event |
+| `cancel` | control | `{"handle":HANDLE,"reason"?:…}` stages cancellation of an existing wait or deferred publication |
+| `pending` | file | the proposals currently staged for this turn, one document per line |
+
+Staged proposals are NOT durable until the turn completes and any declared
+workspace landing succeeds, at which point Dispatch commits them atomically.
+On turn failure, cancellation, write-scope violation, or landing conflict,
+staged proposals are dropped. Delegated child sessions are refused writes to
+`publish` and `wait`.
 
 ## 5. Conformance
 

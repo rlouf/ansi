@@ -69,6 +69,7 @@ clap = { version = "4", features = ["derive", "env", "string"], optional = true 
 clap_complete = { version = "4", optional = true }
 croner = "3"
 fs2 = "0.4"
+jsonschema.workspace = true
 nix = { workspace = true, features = ["fs", "poll", "process", "signal", "socket", "term", "user"] }
 nu-ansi-term = { version = "0.50", optional = true }
 reedline = { version = "0.49", features = ["external_printer"], optional = true }

@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-pub(in crate::host) const HELP: &str = "ANSI environment\n\n/workspace is your project in the VM and /tmp is private scratch space. Read /context/current.json for the last prepared model context and /context/pins.json for its harness-required components. Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /tools/help and tool help/schema files. Use call SERVICE JSON for tools. Read /agents/help to create and steer child sessions through files. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
+pub(in crate::host) const HELP: &str = "ANSI environment\n\n/workspace is your project in the VM and /tmp is private scratch space. Read /context/current.json for the last prepared model context and /context/pins.json for its harness-required components. Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /tools/help and tool help/schema files. Use call SERVICE JSON for tools. Read /events/help to inspect the triggering event and stage downstream events, waits, or cancellations. Read /agents/help to create and steer child sessions through files. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
 
 /// The version of the namespace's layout, `spec/namespace-v0.md`: what a
 /// client finds at the root and in a session, and what each file means. It
@@ -49,9 +49,51 @@ pub(in crate::host) struct Actor {
     pub(in crate::host) services: BTreeMap<(String, String), Arc<JournaledService>>,
     mcp_services: BTreeSet<(String, String)>,
     context: Arc<super::context::ContextView>,
+    events: Arc<super::events::EventsView>,
 }
 
 impl Namespace {
+    /// Installs the triggering event and publishable schemas for a session's
+    /// active run and resets its staged proposals.
+    pub(in crate::host) fn begin_events(
+        &self,
+        id: &str,
+        config: super::events::EventRunConfig,
+    ) -> io::Result<()> {
+        let events = {
+            let mut actors = self.actors.lock().map_err(poison)?;
+            Arc::clone(&self.actor(&mut actors, id)?.events)
+        };
+        events.begin_run(config)
+    }
+
+    /// Drains staged `/events/` controls for atomic commit on turn completion.
+    pub(in crate::host) fn take_staged_events(
+        &self,
+        id: &str,
+    ) -> io::Result<Vec<ansi_dispatch::AttemptControl>> {
+        let events = {
+            let actors = self.actors.lock().map_err(poison)?;
+            actors.get(id).map(|actor| Arc::clone(&actor.events))
+        };
+        match events {
+            Some(events) => events.take_staged(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Drops staged `/events/` controls when a turn fails, cancels, or conflicts.
+    pub(in crate::host) fn clear_events(&self, id: &str) -> io::Result<()> {
+        let events = {
+            let actors = self.actors.lock().map_err(poison)?;
+            actors.get(id).map(|actor| Arc::clone(&actor.events))
+        };
+        match events {
+            Some(events) => events.clear_staged(),
+            None => Ok(()),
+        }
+    }
+
     /// Updates a session's context without exposing it through other sessions.
     pub(in crate::host) fn publish_context(
         &self,
@@ -185,6 +227,12 @@ impl Namespace {
                 "context",
                 ansi_ninep::Entry::Directory(context.clone()),
             )?;
+            let events = Arc::new(super::events::EventsView::default());
+            self.server.mount(
+                &binding,
+                "events",
+                ansi_ninep::Entry::Directory(events.clone()),
+            )?;
             self.server
                 .mount(&binding, "now", ansi_ninep::Entry::View(Arc::new(Now)))?;
             self.server.mount(
@@ -205,6 +253,7 @@ impl Namespace {
                     services: BTreeMap::new(),
                     mcp_services: BTreeSet::new(),
                     context,
+                    events,
                 },
             );
         }

@@ -5,6 +5,7 @@ mod attempts;
 mod cancellation;
 mod coordination;
 pub use coordination::QueueLane;
+mod deliveries;
 mod effects;
 mod error;
 pub use error::DispatchError;

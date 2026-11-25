@@ -268,6 +268,19 @@ pub(in crate::host::runtime) fn build_agent_task(
     .unwrap_or_else(|| InvocationContext::Standalone {
         cwd: agent_base_directory(&agent, revision.project_root()),
     });
+    let mut event_schemas = BTreeMap::new();
+    for event_type in &agent.publishes {
+        let schema = revision
+            .event_schemas()
+            .schema(event_type)
+            .flatten()
+            .cloned();
+        event_schemas.insert(event_type.clone(), schema);
+    }
+    let workspace_config =
+        crate::host::project_config::ProjectConfig::load(revision.project_root())
+            .map(|config| config.workspace)
+            .unwrap_or_default();
     Ok(AgentTask {
         queue_item_id: claim.queue_item_id().as_str().to_owned(),
         project_root: revision.project_root().to_path_buf(),
@@ -278,6 +291,8 @@ pub(in crate::host::runtime) fn build_agent_task(
         session_id,
         run_id,
         retry_policy,
+        event_schemas,
+        workspace_config,
         event_sink: None,
         plugins: None,
     })
@@ -303,7 +318,18 @@ pub(in crate::host::runtime) fn commit_agent_execution(
             Ok(!events.is_empty() || routed > 0)
         }
         AgentExecution::Failed(error) => {
-            fail_claimed_agent_with_code(dispatch, claim, retry_policy, error.detail, error.code)
+            let effective_policy = if error.non_retryable {
+                RetryPolicy::new(1, 0.0, 1.0, 0.0).unwrap_or(retry_policy)
+            } else {
+                retry_policy
+            };
+            fail_claimed_agent_with_code(
+                dispatch,
+                claim,
+                effective_policy,
+                error.detail,
+                error.code,
+            )
         }
     }
 }

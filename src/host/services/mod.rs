@@ -1,6 +1,7 @@
 //! Owns admission, execution, cancellation, and retention for mounted operations.
 
 pub(in crate::host) mod context;
+pub(in crate::host) mod events;
 pub mod mcp;
 pub(in crate::host) mod namespace;
 mod tests;

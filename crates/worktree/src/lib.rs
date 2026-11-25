@@ -23,7 +23,7 @@ use std::path::PathBuf;
 pub use child::ChildWorkspace;
 pub use delivery::{
     DELIVERY_TRAILER_KEY, IsolatedWorktree, LandingOutcome, LandingPolicy, PreparedDelivery,
-    recover_landing,
+    find_delivery_commit, recover_landing,
 };
 pub use scope::WriteScope;
 pub use staged::{

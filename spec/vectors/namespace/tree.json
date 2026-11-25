@@ -276,6 +276,38 @@
       "file"
     ],
     [
+      "events",
+      "directory"
+    ],
+    [
+      "events/cancel",
+      "control"
+    ],
+    [
+      "events/help",
+      "file"
+    ],
+    [
+      "events/pending",
+      "file"
+    ],
+    [
+      "events/publish",
+      "control"
+    ],
+    [
+      "events/schemas",
+      "directory"
+    ],
+    [
+      "events/trigger.json",
+      "file"
+    ],
+    [
+      "events/wait",
+      "control"
+    ],
+    [
       "help",
       "file"
     ],

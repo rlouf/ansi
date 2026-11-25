@@ -258,3 +258,222 @@ fn unfinished_admission_recovers_as_unknown_without_executing() {
     assert_eq!(event.payload["state"], "unknown");
     assert_eq!(echo.0.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn events_namespace_validates_stages_and_enforces_delegated_child_guardrails() {
+    use ansi_dispatch::{AttemptControl, QueueItemId};
+    use ansi_ninep::Client;
+    use serde_json::Map;
+
+    let directory = tempfile::tempdir().unwrap();
+    let namespace = super::namespace::Namespace::shared(&directory.path().join("db")).unwrap();
+    let actor = namespace.binding("session-events").unwrap();
+    let mut client = Client::attach(namespace.server.socket(), "").unwrap();
+
+    // Before a run begins, trigger.json reports none and publish is refused.
+    let trigger: Value = serde_json::from_slice(
+        &client
+            .read(&format!("{actor}/events/trigger.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(trigger["status"], "none");
+    assert!(
+        client
+            .call(
+                &format!("{actor}/events/publish"),
+                b"{\"type\":\"docs.updated\",\"payload\":{}}\n",
+            )
+            .is_err()
+    );
+
+    let mut publishable = BTreeMap::new();
+    let schema = json!({
+        "type": "object",
+        "required": ["file"],
+        "properties": {"file": {"type": "string"}},
+        "additionalProperties": false
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    publishable.insert("docs.updated".to_owned(), Some(schema));
+    publishable.insert("docs.ping".to_owned(), None);
+
+    let trigger_event = Event {
+        id: "evt_trigger".to_owned(),
+        event_type: "git.push".to_owned(),
+        source: "adapter:github".to_owned(),
+        payload: json!({"ref": "refs/heads/main"})
+            .as_object()
+            .unwrap()
+            .clone(),
+        idempotency_key: None,
+        caused_by: None,
+        session_id: Some("session-events".to_owned()),
+        run_id: Some("run-1".to_owned()),
+        turn_id: None,
+        timestamp_ms: 42,
+        cursor: Some(1),
+    };
+    namespace
+        .begin_events(
+            "session-events",
+            super::events::EventRunConfig {
+                queue_item_id: "qi_evt_trigger_docs".parse::<QueueItemId>().unwrap(),
+                agent_slug: "docs".to_owned(),
+                session_id: "session-events".to_owned(),
+                trigger: trigger_event,
+                publishable: publishable.clone(),
+                allow_publish: true,
+            },
+        )
+        .unwrap();
+
+    let trigger: Value = serde_json::from_slice(
+        &client
+            .read(&format!("{actor}/events/trigger.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(trigger["id"], "evt_trigger");
+    assert_eq!(trigger["type"], "git.push");
+    assert_eq!(trigger["payload"]["ref"], "refs/heads/main");
+
+    let schemas = client.list(&format!("{actor}/events/schemas")).unwrap();
+    assert_eq!(schemas, vec!["docs.ping.json", "docs.updated.json"]);
+    let loaded_schema: Value = serde_json::from_slice(
+        &client
+            .read(&format!("{actor}/events/schemas/docs.updated.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(loaded_schema["required"], json!(["file"]));
+    let untyped_schema: Value = serde_json::from_slice(
+        &client
+            .read(&format!("{actor}/events/schemas/docs.ping.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(untyped_schema, json!({}));
+
+    // Undeclared event type and schema-invalid payload are refused.
+    assert!(
+        client
+            .call(
+                &format!("{actor}/events/publish"),
+                b"{\"type\":\"other.event\",\"payload\":{}}\n",
+            )
+            .is_err()
+    );
+    assert!(
+        client
+            .call(
+                &format!("{actor}/events/publish"),
+                b"{\"type\":\"docs.updated\",\"payload\":{\"wrong\":1}}\n",
+            )
+            .is_err()
+    );
+
+    // Valid publish, wait, and cancel stage in monotonic order.
+    let reply: Value = serde_json::from_slice(
+        &client
+            .call(
+                &format!("{actor}/events/publish"),
+                b"{\"type\":\"docs.updated\",\"payload\":{\"file\":\"README.md\"}}\n",
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reply["staged"], true);
+    assert_eq!(reply["position"], 0);
+    let wait_reply: Value = serde_json::from_slice(
+        &client
+            .call(
+                &format!("{actor}/events/wait"),
+                b"{\"type\":\"docs.ack\",\"fields\":{\"file\":\"README.md\"}}\n",
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(wait_reply["position"], 1);
+    let cancel_reply: Value = serde_json::from_slice(
+        &client
+            .call(
+                &format!("{actor}/events/cancel"),
+                b"{\"handle\":\"wait_old\",\"reason\":\"superseded\"}\n",
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cancel_reply["position"], 2);
+
+    let pending =
+        String::from_utf8(client.read(&format!("{actor}/events/pending")).unwrap()).unwrap();
+    assert_eq!(pending.lines().count(), 3);
+
+    let staged = namespace.take_staged_events("session-events").unwrap();
+    assert_eq!(staged.len(), 3);
+    assert!(matches!(
+        &staged[0],
+        AttemptControl::Publish { event_type, position: 0, .. } if event_type == "docs.updated"
+    ));
+    assert!(matches!(
+        &staged[1],
+        AttemptControl::Wait { event_type, position: 1, .. } if event_type == "docs.ack"
+    ));
+    assert!(matches!(
+        &staged[2],
+        AttemptControl::Cancel { handle, position: 2, .. } if handle == "wait_old"
+    ));
+
+    // Delegated child guardrail refuses /events/publish and /events/wait.
+    namespace
+        .begin_events(
+            "session-events",
+            super::events::EventRunConfig {
+                queue_item_id: "qi_child_1_docs".parse::<QueueItemId>().unwrap(),
+                agent_slug: "docs".to_owned(),
+                session_id: "session-events".to_owned(),
+                trigger: Event {
+                    id: "evt_child".to_owned(),
+                    event_type: "session.message.requested".to_owned(),
+                    source: "ansi".to_owned(),
+                    payload: Map::new(),
+                    idempotency_key: None,
+                    caused_by: None,
+                    session_id: Some("session-events".to_owned()),
+                    run_id: None,
+                    turn_id: None,
+                    timestamp_ms: 43,
+                    cursor: Some(2),
+                },
+                publishable,
+                allow_publish: false,
+            },
+        )
+        .unwrap();
+    assert!(
+        client
+            .call(
+                &format!("{actor}/events/publish"),
+                b"{\"type\":\"docs.updated\",\"payload\":{\"file\":\"README.md\"}}\n",
+            )
+            .is_err()
+    );
+    assert!(
+        client
+            .call(
+                &format!("{actor}/events/wait"),
+                b"{\"type\":\"docs.ack\"}\n",
+            )
+            .is_err()
+    );
+    namespace.clear_events("session-events").unwrap();
+    assert!(
+        namespace
+            .take_staged_events("session-events")
+            .unwrap()
+            .is_empty()
+    );
+}
