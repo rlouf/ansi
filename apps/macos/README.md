@@ -8,6 +8,24 @@ A calm, zero-FFI native Swift macOS app for supervising `ansi` background agents
 - **Live updates with zero polling:** Parks a dedicated 9P reader on `journal/stream` and refreshes read-only snapshots (`status`, `sessions/index`, `sessions/{id}/status`) whenever durable events commit.
 - **Borderless BeOS chrome:** Uses a transparent resizable `NSWindow` (`BeOSWindow`) so the signature cadmium-yellow folder tabs protrude above the window rectangle and act as the drag handle, paired with a quiet menu bar status item (`■ ANSI N`).
 
+## Install to `/Applications`
+
+Build a signed `Ansi.app` bundle (with a generated Modern BeOS R5 `AppIcon.icns`) and install it into `/Applications`:
+
+```sh
+cd apps/macos
+./scripts/bundle.sh --install
+open -a Ansi
+```
+
+To also package a drag-to-install disk image (`dist/Ansi.dmg`):
+
+```sh
+./scripts/bundle.sh --dmg
+```
+
+Set `ANSI_CODESIGN_IDENTITY="Developer ID Application: ..."` to sign with hardened runtime + timestamp for distribution/notarization.
+
 ## Run & Test
 
 ```sh
