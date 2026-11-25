@@ -15,6 +15,7 @@ mod delivery;
 mod git;
 mod glob;
 mod scope;
+mod staged;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -25,6 +26,10 @@ pub use delivery::{
     recover_landing,
 };
 pub use scope::WriteScope;
+pub use staged::{
+    ApplyConflictPolicy, Changeset, CommitReport, OnConflict, StageLandingOutcome,
+    StageLandingPolicy, StageMeta, StagedWorkspace, touched_paths,
+};
 
 /// Classifies failures returned by worktree preparation, scoping, and landing.
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -192,8 +192,11 @@ pub enum WritesSpec {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum LandingPolicySpec {
-    /// Keep the isolated worktree and branch for human review or a downstream agent.
+    /// Keep the isolated stage/worktree for human review or a downstream agent.
     Worktree,
+    /// Land directly into the live workspace via `stagefs` three-way merge
+    /// (works on both Git and non-Git workspaces).
+    Apply,
     /// Squash and cherry-pick onto the target branch (optionally pushing).
     Commit {
         /// Overrides the project's default target branch when present.

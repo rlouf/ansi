@@ -222,9 +222,12 @@ pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String
                 match key {
                     "landing" => {
                         let value = parse_string(raw_value, line_number)?;
-                        if !matches!(value.as_str(), "worktree" | "commit" | "branch") {
+                        if !matches!(
+                            value.as_str(),
+                            "staged" | "worktree" | "apply" | "commit" | "branch"
+                        ) {
                             return Err(format!(
-                                "line {line_number}: workspace.landing must be 'worktree', 'commit', or 'branch'"
+                                "line {line_number}: workspace.landing must be 'staged', 'worktree', 'apply', 'commit', or 'branch'"
                             ));
                         }
                         workspace.landing = value;

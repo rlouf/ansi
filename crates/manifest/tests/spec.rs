@@ -1739,3 +1739,12 @@ fn execution_verification_preserves_project_validation_and_error_precedence() {
         }
     }
 }
+
+#[test]
+fn landing_policy_accepts_staged_and_apply_variants() {
+    let staged = parse_agent("worker", b"---\nlanding: staged\n---\nWork.\n").unwrap();
+    assert_eq!(staged.landing, Some(LandingPolicySpec::Worktree));
+
+    let apply = parse_agent("worker", b"---\nlanding: apply\n---\nWork.\n").unwrap();
+    assert_eq!(apply.landing, Some(LandingPolicySpec::Apply));
+}
