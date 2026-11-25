@@ -40,8 +40,8 @@ pub(crate) fn controller_executable() -> Option<PathBuf> {
 
 pub(crate) struct ShellBackend {
     executable: PathBuf,
-    root: PathBuf,
-    state: Mutex<Option<SharedVm>>,
+    root: Option<PathBuf>,
+    vms: Mutex<BTreeMap<PathBuf, SharedVm>>,
     socket: PathBuf,
 }
 
@@ -106,13 +106,29 @@ impl Session {
     }
 }
 
+fn default_share_root(directory: &Path) -> PathBuf {
+    let Some(parent) = directory.parent() else {
+        return PathBuf::from("/");
+    };
+    if parent.file_name() == Some(std::ffi::OsStr::new(".ansi-sessions"))
+        && let Some(grandparent) = parent.parent()
+    {
+        return grandparent.to_path_buf();
+    }
+    parent.to_path_buf()
+}
+
 impl ShellBackend {
     #[cfg(test)]
     pub(super) fn for_test(executable: PathBuf, socket: PathBuf) -> Self {
+        Self::with_root(executable, socket, Some(PathBuf::from("/")))
+    }
+
+    fn with_root(executable: PathBuf, socket: PathBuf, root: Option<PathBuf>) -> Self {
         Self {
             executable,
-            root: PathBuf::from("/"),
-            state: Mutex::new(None),
+            root,
+            vms: Mutex::new(BTreeMap::new()),
             socket,
         }
     }
@@ -127,20 +143,53 @@ impl ShellBackend {
             ));
         }
         let executable = executable.canonicalize()?;
-        let root = std::env::var_os("ANSI_SHELL_WORKSPACE_ROOT").unwrap_or_else(|| "/".into());
-        let root = PathBuf::from(root).canonicalize()?;
-        if !root.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "ANSI_SHELL_WORKSPACE_ROOT must be a directory",
-            ));
+        let root = match std::env::var_os("ANSI_SHELL_WORKSPACE_ROOT") {
+            Some(value) => {
+                let root = PathBuf::from(value).canonicalize()?;
+                if !root.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "ANSI_SHELL_WORKSPACE_ROOT must be a directory",
+                    ));
+                }
+                Some(root)
+            }
+            None => None,
+        };
+        Ok(Some(Arc::new(Self::with_root(executable, socket, root))))
+    }
+
+    fn resolve_workspace(&self, directory: &Path) -> io::Result<(PathBuf, String)> {
+        let directory = directory.canonicalize()?;
+        let root = self
+            .root
+            .clone()
+            .unwrap_or_else(|| default_share_root(&directory));
+        let name = directory
+            .strip_prefix(&root)
+            .ok()
+            .and_then(Path::to_str)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "shell workspace must be beneath the shared host root",
+                )
+            })?;
+        Ok((root, name.to_owned()))
+    }
+
+    fn attached_session(&self, binding: &str) -> io::Result<(Arc<Controller>, Arc<Binding>)> {
+        let vms = self.vms.lock().map_err(poison)?;
+        if vms.is_empty() {
+            return Err(io::Error::other("VM is not running"));
         }
-        Ok(Some(Arc::new(Self {
-            executable,
-            root,
-            state: Mutex::new(None),
-            socket,
-        })))
+        for vm in vms.values() {
+            if let Some(session) = vm.sessions.get(binding) {
+                return Ok((Arc::clone(&vm.controller), Arc::clone(session)));
+            }
+        }
+        Err(io::Error::other("session has no running Bash"))
     }
 
     #[cfg(test)]
@@ -151,46 +200,43 @@ impl ShellBackend {
     }
 
     fn session(&self, id: &str, directory: &Path) -> io::Result<(Arc<Controller>, Arc<Binding>)> {
-        let directory = directory.canonicalize()?;
-        let name = directory
-            .strip_prefix(&self.root)
-            .ok()
-            .and_then(Path::to_str)
-            .filter(|name| !name.is_empty())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "shell workspace must be beneath the shared host root",
-                )
-            })?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        if state.is_none() {
+        let (share_root, name) = self.resolve_workspace(directory)?;
+        let mut vms = self.vms.lock().map_err(poison)?;
+        for (existing_root, vm) in vms.iter() {
+            if let Some(session) = vm.sessions.get(id) {
+                if existing_root != &share_root {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "a persistent shell session cannot change its mounted workspace",
+                    ));
+                }
+                return Ok((Arc::clone(&vm.controller), Arc::clone(session)));
+            }
+        }
+        if !vms.contains_key(&share_root) {
             let controller = Arc::new(Controller::start(
                 &self.executable,
-                &self.root,
+                &share_root,
                 &self.socket,
             )?);
-            *state = Some(SharedVm {
-                controller,
-                sessions: BTreeMap::new(),
-            });
+            vms.insert(
+                share_root.clone(),
+                SharedVm {
+                    controller,
+                    sessions: BTreeMap::new(),
+                },
+            );
         }
-        let Some(state) = state.as_mut() else {
+        let Some(vm) = vms.get_mut(&share_root) else {
             unreachable!()
         };
-        if let Some(session) = state.sessions.get(id) {
-            return Ok((Arc::clone(&state.controller), Arc::clone(session)));
-        }
         let actor = id.to_owned();
         let session = Arc::new(Binding {
             ownership: ownership::Ownership::new(),
-            process: Mutex::new(Session::new(actor, name.to_owned())),
+            process: Mutex::new(Session::new(actor, name)),
         });
-        state.sessions.insert(id.to_owned(), Arc::clone(&session));
-        Ok((Arc::clone(&state.controller), session))
+        vm.sessions.insert(id.to_owned(), Arc::clone(&session));
+        Ok((Arc::clone(&vm.controller), session))
     }
 
     #[cfg(test)]
@@ -236,13 +282,8 @@ impl ShellBackend {
                 break (session, generation);
             }
         };
-        if directory
-            .canonicalize()?
-            .strip_prefix(&self.root)
-            .ok()
-            .and_then(Path::to_str)
-            != Some(session.workspace.as_str())
-        {
+        let (_share_root, workspace_name) = self.resolve_workspace(directory)?;
+        if workspace_name != session.workspace {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a persistent shell session cannot change its mounted workspace",
@@ -365,6 +406,46 @@ fn poison(error: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_mock_controller(path: &Path) {
+        std::fs::write(
+            path,
+            r#"#!/usr/bin/env python3
+import json, os, sys
+for line in sys.stdin:
+    frame = json.loads(line)
+    kind = frame["type"]
+    if kind == "hello":
+        out = {"type": "ready", "version": 1}
+    elif kind == "open":
+        out = {"type": "opened", "id": frame["id"], "session": frame["session"]}
+    elif kind == "exec":
+        out = {
+            "type": "result",
+            "id": frame["id"],
+            "session": frame["session"],
+            "exit_code": 0,
+            "output": os.getcwd(),
+        }
+    elif kind == "shutdown":
+        print(json.dumps({"type": "shutdown_complete"}), flush=True)
+        break
+    else:
+        raise RuntimeError(f"unexpected frame: {frame}")
+    print(json.dumps(out), flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    struct Active;
+    impl AbortSignal for Active {
+        fn reason(&self) -> Option<ansi_executor::AbortReason> {
+            None
+        }
+    }
 
     #[test]
     fn replacement_preserves_binding_but_retires_process_identity() {
@@ -379,5 +460,115 @@ mod tests {
         assert!(!session.opened);
         assert!(!session.attached);
         assert!(session.reset);
+    }
+
+    #[test]
+    fn default_root_scopes_to_parent_shares_siblings_and_delegates() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let controller = root.join("controller");
+        write_mock_controller(&controller);
+        let projects = root.join("projects");
+        let alpha = projects.join("alpha");
+        let beta = projects.join("beta");
+        let child = projects.join(".ansi-sessions/session-1");
+        let other = root.join("other/gamma");
+        for dir in [&alpha, &beta, &child, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let backend = ShellBackend::with_root(controller, root.join("unused.sock"), None);
+        let out_alpha = backend
+            .run(
+                "s-alpha",
+                &alpha,
+                "pwd",
+                Duration::from_secs(5),
+                &Active,
+                &mut || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(PathBuf::from(out_alpha.stdout), projects);
+        assert!(backend.shares_controller(("s-alpha", &alpha), ("s-beta", &beta)));
+        assert!(backend.shares_controller(("s-alpha", &alpha), ("s-child", &child)));
+        assert!(!backend.shares_controller(("s-alpha", &alpha), ("s-other", &other)));
+
+        let out_other = backend
+            .run(
+                "s-other",
+                &other,
+                "pwd",
+                Duration::from_secs(5),
+                &Active,
+                &mut || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(PathBuf::from(out_other.stdout), root.join("other"));
+
+        let (alpha_ctrl, _) = backend.attached_session("s-alpha").unwrap();
+        let (other_ctrl, _) = backend.attached_session("s-other").unwrap();
+        assert!(!Arc::ptr_eq(&alpha_ctrl, &other_ctrl));
+
+        let (_, child_binding) = backend.session("s-child", &child).unwrap();
+        assert_eq!(
+            child_binding.process.lock().unwrap().workspace,
+            ".ansi-sessions/session-1"
+        );
+
+        let switch_error = backend
+            .run(
+                "s-alpha",
+                &other,
+                "pwd",
+                Duration::from_secs(5),
+                &Active,
+                &mut || Ok(()),
+            )
+            .err()
+            .expect("switching workspace root must fail");
+        assert_eq!(switch_error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn explicit_workspace_root_shares_one_vm_and_rejects_outside_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let controller = root.join("controller");
+        write_mock_controller(&controller);
+        let allowed = root.join("allowed");
+        let nested = allowed.join("team/app");
+        let sibling = allowed.join("tools");
+        let outside = root.join("outside");
+        for dir in [&nested, &sibling, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let backend =
+            ShellBackend::with_root(controller, root.join("unused.sock"), Some(allowed.clone()));
+        let output = backend
+            .run(
+                "s-nested",
+                &nested,
+                "pwd",
+                Duration::from_secs(5),
+                &Active,
+                &mut || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(PathBuf::from(output.stdout), allowed);
+        assert!(backend.shares_controller(("s-nested", &nested), ("s-sibling", &sibling)));
+
+        let error = backend
+            .run(
+                "s-outside",
+                &outside,
+                "pwd",
+                Duration::from_secs(5),
+                &Active,
+                &mut || Ok(()),
+            )
+            .err()
+            .expect("workspace outside explicit root must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 }

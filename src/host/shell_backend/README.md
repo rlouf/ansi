@@ -6,10 +6,11 @@ On an Apple Silicon Mac or Linux host with KVM, run from any project directory:
 ansi 'Read /help, then inspect this project'
 ```
 
-No environment variables or workspace rearrangement are needed. ANSI installs
-vfkit through Homebrew if needed, downloads and verifies a Debian image, and
+No environment variables or workspace rearrangement are needed. On macOS, ANSI
+resolves `vfkit` from `ANSI_VFKIT`, `PATH`, or `/opt/homebrew/bin/vfkit` (installing
+it through Homebrew if needed), downloads and verifies a Debian image, and
 prepares it once under `~/Library/Caches/ansi/vm-v1`. Homebrew must already be
-installed. Source builds also automatically build the controller and Linux
+installed when `vfkit` or build dependencies are missing. Source builds also automatically build the controller and Linux
 executor, installing Zig and cargo-zigbuild if needed. Release archives include
 both companions beside ANSI. Setup prints progress and retries safely after a
 failure; concurrent launches serialize image preparation through a file lock.
@@ -27,12 +28,11 @@ Use Ctrl-C to interrupt a running turn, Ctrl-D or `/quit` to exit. Both the
 conversation and persistent Bash session survive between turns. Pipes and
 `--jsonl` remain one-shot.
 
-The prepared image includes `jq`, `rg` (ripgrep), `fd`, and `ast-grep` (also
-available as `sg`). Debian supplies the first three; ast-grep 0.45.3 comes from
-its pinned official ARM64 release with SHA-256 verification. Existing default
-images are upgraded once into `debian-13.tools-v1.raw`, leaving the previous
-image intact. Explicit `MINIMAL_VM_IMAGE` overrides remain caller-managed.
-Restart the VM runtime after upgrading to use the new image.
+The prepared image includes `git`, `jq`, `rg` (ripgrep), `fd`, and `ast-grep`
+(also available as `sg`). Debian supplies the first four; ast-grep 0.45.3 comes
+from its pinned official release with SHA-256 verification. Explicit
+`MINIMAL_VM_IMAGE` overrides remain caller-managed. Older cached images without
+`git` continue to work; remove the cached image to re-prepare with `git`.
 
 The model stays on the host. Its Bash calls run in a persistent guest session,
 initially at `/`. `/help`, `/self`, `/skills`, `/tools`, and `/agents` are
@@ -41,18 +41,23 @@ search for Codex Responses models, installed plugins, and the session's
 `agents/` directory for delegation. Host CLI commands, plugin shims, and direct network access are not
 available in the guest.
 
-One controller and one VM are shared across agent sessions in that runtime.
-Different sessions can execute concurrently, while each has its own Bash state
-and selected workspace. VM startup is lazy, on the first Bash call. The current
-runner accepts at most 16 sessions; several may share one workspace.
+One controller and one VM are shared across agent sessions that share a host
+mount root. By default, when `ANSI_SHELL_WORKSPACE_ROOT` is unset, each
+workspace's share root is its parent directory (or the grandparent when the
+workspace is a delegated worktree under `.ansi-sessions/`), so sibling projects
+and delegated worktrees reuse one VM without exposing `/` or unrelated host
+directories. Different sessions can execute concurrently, while each has its
+own Bash state and selected workspace. VM startup is lazy, on the first Bash
+call. The current runner accepts at most 16 sessions per VM; several may share
+one workspace.
 
-The trusted guest executor receives the host root through VirtioFS on macOS or
-9P over virtio on Linux so it can
-select arbitrary canonical project paths without restarting the VM. Each Bash
-sandbox sees only its selected project at `/workspace`; the executor's host tree
-is hidden. The guest runs as the invoking host user's UID. Relative selectors
-reject traversal, and resolved workspaces must remain beneath the executor's root.
-The guest executor is trusted; its mount is broader than an individual Bash namespace.
+The trusted guest executor receives that shared host root through VirtioFS on
+macOS or 9P over virtio on Linux so it can select sibling projects and
+delegated worktrees without restarting the VM. Each Bash sandbox sees only its
+selected project at `/workspace`; the executor's host tree is hidden. The guest
+runs as the invoking host user's UID. Relative selectors reject traversal, and
+resolved workspaces must remain beneath the executor's root. The guest executor
+is trusted; its mount is broader than an individual Bash namespace.
 
 Timeout or interruption terminates the affected Bash session. Other sessions
 continue. The next call reopens a fresh shell and reports that previous state
@@ -60,9 +65,12 @@ was lost. Controller disconnection fails pending calls without replaying them.
 Host restart also loses Bash state; journaled conversations and results remain.
 The initial backend retains idle sessions until host shutdown.
 
-For advanced use, `ANSI_SHELL_CONTROLLER`, `MINIMAL_VM_EXECUTOR`, and
-`MINIMAL_VM_IMAGE` override discovery. `ANSI_SHELL_WORKSPACE_ROOT` restricts the
-shared host tree instead of using `/`. These variables also allow an explicitly
+For advanced use, `ANSI_SHELL_CONTROLLER`, `MINIMAL_VM_EXECUTOR`,
+`MINIMAL_VM_IMAGE`, and `ANSI_VFKIT` (macOS) override discovery.
+`ANSI_SHELL_WORKSPACE_ROOT` sets a single explicit shared host root instead of
+deriving it from each workspace's parent directory. `ANSI_VM_CPUS` (`1`–`64`,
+default `1`) and `ANSI_VM_MEMORY_MIB` (`256`–`65536`, default `1024`) configure
+the VM's vCPU count and memory. These variables also allow an explicitly
 configured `ansi serve` process to use the backend. Backend selection is
 host-wide and read at startup.
 

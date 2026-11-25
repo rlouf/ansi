@@ -46,8 +46,12 @@ shared VM. The launcher copies the prepared disk using reflinks when supported,
 falling back to a sparse copy.
 
 `ANSI_SHELL_CONTROLLER`, `MINIMAL_VM_EXECUTOR`, `MINIMAL_VM_IMAGE`, and
-`ANSI_SHELL_WORKSPACE_ROOT` retain their existing meanings. Custom images must
-include the generic kernel's 9P modules, Bubblewrap, and `socat`.
+`ANSI_SHELL_WORKSPACE_ROOT` retain their existing meanings; when
+`ANSI_SHELL_WORKSPACE_ROOT` is unset, each VM mounts the workspace's parent
+directory instead of `/`. `ANSI_VM_CPUS` (`1`–`64`, default `1`) and
+`ANSI_VM_MEMORY_MIB` (`256`–`65536`, default `1024`) configure the VM's vCPU
+count and memory. Custom images must include the generic kernel's 9P modules,
+Bubblewrap, and `socat` (and `git` if agent sessions should have `git`).
 
 The existing opt-in integration test exercises the complete host/guest path:
 

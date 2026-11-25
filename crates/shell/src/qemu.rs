@@ -1,8 +1,8 @@
 //! Launches the Linux guest with KVM and private virtio-serial channels.
 
+use crate::vm::VmResources;
 #[cfg(target_os = "linux")]
 use crate::vm::{PreparationPaths, SessionPaths, VmInputs};
-use crate::vm::{VM_CPUS, VM_MEMORY_MIB};
 use std::{ffi::OsString, io, path::Path};
 #[cfg(target_os = "linux")]
 use std::{fs, process::Stdio};
@@ -27,6 +27,7 @@ fn base_arguments(
     root: &Path,
     disk: &Path,
     network: bool,
+    resources: VmResources,
 ) -> io::Result<Vec<OsString>> {
     let machine = match architecture {
         "x86_64" => "q35",
@@ -46,9 +47,9 @@ fn base_arguments(
         "-cpu".into(),
         "host".into(),
         "-smp".into(),
-        VM_CPUS.into(),
+        resources.cpus.to_string().into(),
         "-m".into(),
-        VM_MEMORY_MIB.into(),
+        resources.memory_mib.to_string().into(),
         "-display".into(),
         "none".into(),
         "-monitor".into(),
@@ -168,7 +169,13 @@ pub(crate) async fn session_command(
     paths: &SessionPaths,
 ) -> io::Result<Command> {
     seed(&paths.root, &paths.user_data, &paths.meta_data).await?;
-    let mut arguments = base_arguments(std::env::consts::ARCH, &paths.root, &paths.disk, false)?;
+    let mut arguments = base_arguments(
+        std::env::consts::ARCH,
+        &paths.root,
+        &paths.disk,
+        false,
+        inputs.resources,
+    )?;
     share(&mut arguments, "workspace", &inputs.workspace, false)?;
     share(&mut arguments, "runtime", &paths.runtime, true)?;
     arguments.extend(["-device".into(), "virtio-serial-pci".into()]);
@@ -179,8 +186,15 @@ pub(crate) async fn session_command(
 
 #[cfg(target_os = "linux")]
 pub(crate) async fn preparation_command(paths: &PreparationPaths) -> io::Result<Command> {
+    let resources = VmResources::from_environment()?;
     seed(&paths.root, &paths.user_data, &paths.meta_data).await?;
-    let mut arguments = base_arguments(std::env::consts::ARCH, &paths.root, &paths.disk, true)?;
+    let mut arguments = base_arguments(
+        std::env::consts::ARCH,
+        &paths.root,
+        &paths.disk,
+        true,
+        resources,
+    )?;
     share(&mut arguments, "preparation", &paths.completion, false)?;
     command(arguments)
 }
@@ -196,6 +210,7 @@ mod tests {
             Path::new("/private vm"),
             Path::new("/private vm/root.raw"),
             false,
+            VmResources::default(),
         )
         .unwrap();
         share(&mut args, "runtime", Path::new("/private vm/runtime"), true).unwrap();
@@ -206,6 +221,8 @@ mod tests {
         )
         .unwrap();
         channel(&mut args, "ansi-9p", Path::new("/private vm/9p.sock")).unwrap();
+        assert!(args.windows(2).any(|pair| pair == ["-smp", "1"]));
+        assert!(args.windows(2).any(|pair| pair == ["-m", "1024"]));
         assert!(args.windows(2).any(|pair| pair == ["-nic", "none"]));
         assert!(args.windows(2).any(|pair| pair == ["-accel", "kvm"]));
         assert!(
@@ -224,8 +241,14 @@ mod tests {
 
     #[test]
     fn preparation_uses_network_and_native_machine_only() {
-        let args =
-            base_arguments("aarch64", Path::new("/vm"), Path::new("/vm/root.raw"), true).unwrap();
+        let args = base_arguments(
+            "aarch64",
+            Path::new("/vm"),
+            Path::new("/vm/root.raw"),
+            true,
+            VmResources::default(),
+        )
+        .unwrap();
         assert!(args.windows(2).any(|pair| pair == ["-machine", "virt"]));
         assert!(args.contains(&"user,model=virtio-net-pci".into()));
         assert!(!args.contains(&"-chardev".into()));
@@ -234,10 +257,28 @@ mod tests {
                 "riscv64",
                 Path::new("/vm"),
                 Path::new("/vm/root.raw"),
-                false
+                false,
+                VmResources::default(),
             )
             .is_err()
         );
         assert!(option_path("file=", Path::new("/vm,unsafe")).is_err());
+    }
+
+    #[test]
+    fn base_arguments_apply_custom_vm_resources() {
+        let args = base_arguments(
+            "x86_64",
+            Path::new("/vm"),
+            Path::new("/vm/root.raw"),
+            false,
+            VmResources {
+                cpus: 4,
+                memory_mib: 4096,
+            },
+        )
+        .unwrap();
+        assert!(args.windows(2).any(|pair| pair == ["-smp", "4"]));
+        assert!(args.windows(2).any(|pair| pair == ["-m", "4096"]));
     }
 }
