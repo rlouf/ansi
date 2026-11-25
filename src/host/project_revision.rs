@@ -10,13 +10,12 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ansi_dispatch::{EventPattern, Route, SessionRule};
-use ansi_manifest::{AgentSpec, load_agent, parse_agent};
+use ansi_manifest::{AgentSpec, EventRegistry, load_agent, parse_agent};
 use ansi_substrate::{canonical_json, hash_bytes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-mod child_workspace;
-pub use child_workspace::ChildWorkspace;
+pub use ansi_worktree::ChildWorkspace;
 mod executors;
 pub use executors::{ExecutorProfile, ExecutorReuse};
 use executors::{default_executor_profiles, load_executor_profiles};
@@ -63,7 +62,11 @@ macro_rules! projecterror_from {
     )*};
 }
 
-projecterror_from!(std::io::Error, std::path::StripPrefixError);
+projecterror_from!(
+    std::io::Error,
+    std::path::StripPrefixError,
+    ansi_worktree::WorktreeError
+);
 
 /// Locates the editable source directory for one project.
 #[derive(Clone, Debug)]
@@ -183,6 +186,12 @@ pub struct ProjectRevision {
     agents: BTreeMap<String, AgentSpec>,
     #[serde(default = "default_executor_profiles")]
     executor_profiles: BTreeMap<String, ExecutorProfile>,
+    #[serde(default, skip_serializing_if = "event_registry_is_empty")]
+    event_schemas: EventRegistry,
+}
+
+fn event_registry_is_empty(registry: &EventRegistry) -> bool {
+    registry.iter().next().is_none()
 }
 
 impl ProjectRevision {
@@ -351,6 +360,11 @@ impl ProjectRevision {
         &self.executor_profiles
     }
 
+    /// Returns opt-in event schemas loaded from `<project_root>/events/*.json`.
+    pub fn event_schemas(&self) -> &EventRegistry {
+        &self.event_schemas
+    }
+
     /// Returns the public active-revision view.
     pub fn status(&self) -> ActiveProjectStatus {
         ActiveProjectStatus {
@@ -403,6 +417,7 @@ impl ProjectRevision {
             return Err(ProjectError::new(unknown.join("; ")));
         }
         let executor_profiles = load_executor_profiles(&project_root)?;
+        let event_schemas = load_event_schemas(&project_root)?;
         let mut revision = Self {
             schema: ACTIVE_PROJECT_SCHEMA.to_owned(),
             version: ACTIVE_PROJECT_VERSION,
@@ -410,6 +425,7 @@ impl ProjectRevision {
             revision_id: String::new(),
             agents,
             executor_profiles,
+            event_schemas,
         };
         revision.validate_provider_references(&revision.project_root)?;
         revision.revision_id = revision.expected_id()?;
@@ -473,13 +489,23 @@ impl ProjectRevision {
     }
 
     fn expected_id(&self) -> Result<String, ProjectError> {
-        let value = serde_json::json!({
+        let mut value = serde_json::json!({
             "schema": self.schema,
             "version": self.version,
             "project_root": self.project_root,
             "agents": self.agents,
             "executor_profiles": self.executor_profiles,
         });
+        if !event_registry_is_empty(&self.event_schemas)
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert(
+                "event_schemas".to_owned(),
+                serde_json::to_value(&self.event_schemas).map_err(|error| {
+                    ProjectError::new(format!("cannot encode event schemas: {error}"))
+                })?,
+            );
+        }
         let bytes = canonical_json(&value).map_err(|error| {
             ProjectError::new(format!("cannot calculate project revision id: {error}"))
         })?;
@@ -517,36 +543,77 @@ impl ProjectRevision {
                     },
                 )?;
             }
-            for binding in &agent.ingress {
-                let Some(connector) = &binding.connector else {
-                    continue;
-                };
-                if binding.idempotency_key.is_none() {
-                    return Err(ProjectError::new(format!(
-                        "active project '{}' has agent {:?} with connector ingress that lacks an idempotency key",
-                        path.display(),
-                        agent.slug
-                    )));
-                }
-                return Err(ProjectError::new(format!(
-                    "active project '{}' has agent {:?} with connector {connector:?}, but no connector provider is installed",
-                    path.display(),
-                    agent.slug
-                )));
-            }
-            for binding in &agent.egress {
-                let Some(connector) = &binding.connector else {
-                    continue;
-                };
-                return Err(ProjectError::new(format!(
-                    "active project '{}' has agent {:?} with connector {connector:?}, but no connector provider is installed",
-                    path.display(),
-                    agent.slug
-                )));
-            }
         }
         Ok(())
     }
+}
+
+/// Loads opt-in JSON Schema files from `<project_root>/events/*.json`.
+///
+/// An absent `events/` directory is normal: event schemas are optional until a
+/// project adds them for payload validation.
+fn load_event_schemas(project_root: &Path) -> Result<EventRegistry, ProjectError> {
+    let mut registry = EventRegistry::new();
+    let directory = project_root.join("events");
+    let metadata = match fs::symlink_metadata(&directory) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(registry),
+        Err(error) => {
+            return Err(ProjectError::new(format!(
+                "cannot inspect events directory '{}': {error}",
+                directory.display()
+            )));
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(ProjectError::new(format!(
+            "events path is not a directory: {}",
+            directory.display()
+        )));
+    }
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(&directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            return Err(ProjectError::new(format!(
+                "event schema entry is a symbolic link: {}",
+                path.display()
+            )));
+        }
+        if file_type.is_file() && path.extension().is_some_and(|ext| ext == "json") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    for path in paths {
+        let Some(event_type) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            return Err(ProjectError::new(format!(
+                "event schema filename must be UTF-8: {}",
+                path.display()
+            )));
+        };
+        let bytes = fs::read(&path)?;
+        let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
+            ProjectError::new(format!(
+                "event schema '{}' is invalid JSON: {error}",
+                path.display()
+            ))
+        })?;
+        let Some(schema) = value.as_object() else {
+            return Err(ProjectError::new(format!(
+                "event schema '{}' must be a JSON object",
+                path.display()
+            )));
+        };
+        registry
+            .register(event_type, Some(schema.clone()))
+            .map_err(|error| {
+                ProjectError::new(format!("event schema '{}': {error}", path.display()))
+            })?;
+    }
+    Ok(registry)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ProjectError> {

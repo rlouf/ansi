@@ -74,7 +74,7 @@ impl SpecErrorKind {
 /// ```
 /// let error = ansi_manifest::parse_agent(
 ///     "worker",
-///     b"---\ndescription: Missing a name.\n---\n",
+///     b"---\nname: ''\n---\n",
 /// )
 /// .unwrap_err();
 /// assert_eq!(error.field(), Some("name"));
@@ -265,15 +265,20 @@ impl ManifestErrorKind {
 /// # Examples
 ///
 /// ```
-/// let error = ansi_manifest::derive_returns_schema(
-///     &ansi_manifest::parse_agent(
-///         "worker",
-///         b"---\nname: Worker\ndescription: Works.\nreturns: [missing]\n---\n",
-///     )?,
-///     &ansi_manifest::EventRegistry::new(),
+/// let spec = ansi_manifest::parse_agent(
+///     "worker",
+///     b"---\naccepts: missing\n---\n",
+/// )?;
+/// let events = ansi_manifest::EventRegistry::new();
+/// let error = ansi_manifest::validate_agent(
+///     &spec,
+///     &ansi_manifest::AgentValidationContext {
+///         events: Some(&events),
+///         ..Default::default()
+///     },
 /// )
 /// .unwrap_err();
-/// assert_eq!(error.subject(), Some("missing"));
+/// assert_eq!(error.subject(), Some("worker"));
 /// # Ok::<(), ansi_manifest::AgentSpecError>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -324,14 +329,18 @@ impl ManifestError {
     /// ```
     /// let spec = ansi_manifest::parse_agent(
     ///     "worker",
-    ///     b"---\nname: Worker\ndescription: Works.\nreturns: [missing]\n---\n",
+    ///     b"---\naccepts: missing\n---\n",
     /// )?;
-    /// let error = ansi_manifest::derive_returns_schema(
+    /// let events = ansi_manifest::EventRegistry::new();
+    /// let error = ansi_manifest::validate_agent(
     ///     &spec,
-    ///     &ansi_manifest::EventRegistry::new(),
+    ///     &ansi_manifest::AgentValidationContext {
+    ///         events: Some(&events),
+    ///         ..Default::default()
+    ///     },
     /// )
     /// .unwrap_err();
-    /// assert_eq!(error.subject(), Some("missing"));
+    /// assert_eq!(error.subject(), Some("worker"));
     /// # Ok::<(), ansi_manifest::AgentSpecError>(())
     /// ```
     pub fn subject(&self) -> Option<&str> {
@@ -345,14 +354,18 @@ impl ManifestError {
     /// ```
     /// let spec = ansi_manifest::parse_agent(
     ///     "worker",
-    ///     b"---\nname: Worker\ndescription: Works.\nreturns: [missing]\n---\n",
+    ///     b"---\naccepts: missing\n---\n",
     /// )?;
-    /// let error = ansi_manifest::derive_returns_schema(
+    /// let events = ansi_manifest::EventRegistry::new();
+    /// let error = ansi_manifest::validate_agent(
     ///     &spec,
-    ///     &ansi_manifest::EventRegistry::new(),
+    ///     &ansi_manifest::AgentValidationContext {
+    ///         events: Some(&events),
+    ///         ..Default::default()
+    ///     },
     /// )
     /// .unwrap_err();
-    /// assert_eq!(error.field(), Some("returns"));
+    /// assert_eq!(error.field(), Some("accepts"));
     /// # Ok::<(), ansi_manifest::AgentSpecError>(())
     /// ```
     pub fn field(&self) -> Option<&str> {
@@ -366,11 +379,15 @@ impl ManifestError {
     /// ```
     /// let spec = ansi_manifest::parse_agent(
     ///     "worker",
-    ///     b"---\nname: Worker\ndescription: Works.\nreturns: [missing]\n---\n",
+    ///     b"---\naccepts: missing\n---\n",
     /// )?;
-    /// let error = ansi_manifest::derive_returns_schema(
+    /// let events = ansi_manifest::EventRegistry::new();
+    /// let error = ansi_manifest::validate_agent(
     ///     &spec,
-    ///     &ansi_manifest::EventRegistry::new(),
+    ///     &ansi_manifest::AgentValidationContext {
+    ///         events: Some(&events),
+    ///         ..Default::default()
+    ///     },
     /// )
     /// .unwrap_err();
     /// assert!(error.detail().contains("unknown event"));

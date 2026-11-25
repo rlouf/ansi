@@ -305,9 +305,6 @@ pub fn execution_manifest(
     for event_type in &agent.publishes {
         relevant_event_types.insert(event_type.clone());
     }
-    for event_type in &agent.returns {
-        relevant_event_types.insert(event_type.clone());
-    }
     let mut events = EventRegistry::new();
     for event_type in &relevant_event_types {
         let Some(schema) = project.events.schema(event_type) else {
