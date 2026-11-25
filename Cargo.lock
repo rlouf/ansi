@@ -47,6 +47,7 @@ dependencies = [
  "ansi-plugin",
  "ansi-shell-protocol",
  "ansi-substrate",
+ "ansi-worktree",
  "async-trait",
  "base64 0.22.1",
  "blake3",
@@ -193,6 +194,15 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "ryu",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "ansi-worktree"
+version = "0.1.0"
+dependencies = [
  "serde",
  "serde_json",
  "tempfile",

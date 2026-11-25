@@ -190,6 +190,14 @@ pub fn compile_project(input: AgentProjectInput) -> Result<AgentProject, Manifes
         if !agent.schedules.is_empty() {
             events.register_scheduled(&agent.slug)?;
         }
+        // Opt-in event schemas: any event referenced by an agent is valid
+        // without pre-registration; local `events/` or adapter schemas enrich it
+        // when supplied.
+        for event_type in agent.accepts.iter().chain(&agent.publishes) {
+            if !events.knows(event_type) {
+                events.register(event_type, None)?;
+            }
+        }
     }
 
     for agent in agents_by_slug.values_mut() {
@@ -350,11 +358,11 @@ fn validate_capability(
 }
 
 fn validate_agent_declaration(spec: &AgentSpec) -> Result<(), ManifestError> {
-    if !valid_agent_slug(&spec.slug) || spec.name.is_empty() || spec.description.is_empty() {
+    if !valid_agent_slug(&spec.slug) || spec.name.is_empty() {
         return Err(invalid_agent(
             spec,
             None,
-            "agent requires a valid slug, name, and description",
+            "agent requires a valid slug and non-empty name",
         ));
     }
     if spec.session != "shared" && spec.session != "per-event" && !spec.session.contains('{') {
@@ -383,7 +391,6 @@ fn validate_agent_declaration(spec: &AgentSpec) -> Result<(), ManifestError> {
     let lists = [
         ("accepts", spec.accepts.as_slice()),
         ("publishes", spec.publishes.as_slice()),
-        ("returns", spec.returns.as_slice()),
         ("skills", spec.skills.as_slice()),
         ("locks", spec.locks.as_slice()),
     ];
@@ -467,6 +474,22 @@ fn validate_agent_declaration(spec: &AgentSpec) -> Result<(), ManifestError> {
                 "egress binding values must be non-empty",
             ));
         }
+    }
+    if let Some(crate::spec::WritesSpec::Paths(patterns)) = &spec.writes {
+        for pattern in patterns {
+            if let Err(error) = crate::parse::validate_write_pattern(pattern) {
+                return Err(invalid_agent(spec, Some("writes"), error.to_string()));
+            }
+        }
+    }
+    if let Some(crate::spec::LandingPolicySpec::Branch { branch, .. }) = &spec.landing
+        && branch.trim().is_empty()
+    {
+        return Err(invalid_agent(
+            spec,
+            Some("landing"),
+            "landing branch must be non-empty",
+        ));
     }
     Ok(())
 }
@@ -612,7 +635,6 @@ fn validate_event_references(
     let references = [
         ("accepts", spec.accepts.as_slice()),
         ("publishes", spec.publishes.as_slice()),
-        ("returns", spec.returns.as_slice()),
     ];
     for (field, event_types) in references {
         for event_type in event_types {

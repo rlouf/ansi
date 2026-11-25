@@ -14,10 +14,11 @@ mod fields;
 mod prompt;
 mod skill;
 
+pub(crate) use fields::validate_write_pattern;
 use fields::{
-    invalid_field, reject_unknown_fields, take_accepts, take_base_dir, take_bool, take_executor,
-    take_locks, take_model, take_plugins, take_publishes, take_required_string, take_retry,
-    take_schedules, take_session, take_string_list,
+    invalid_field, reject_unknown_fields, take_accepts, take_base_dir, take_bool, take_description,
+    take_executor, take_landing, take_locks, take_model, take_name, take_plugins, take_publishes,
+    take_retry, take_schedules, take_session, take_string_list, take_writes,
 };
 pub use prompt::{render_prompt, validate_prompt};
 pub use skill::{SkillResource, SkillSpec, parse_skill};
@@ -82,15 +83,14 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
     let mut frontmatter = parse_frontmatter(frontmatter)?;
 
     let skills_inherit = !frontmatter.contains_key("skills");
-    let name = take_required_string(&mut frontmatter, "name")?;
-    let description = take_required_string(&mut frontmatter, "description")?;
+    let name = take_name(&mut frontmatter, &slug)?;
+    let description = take_description(&mut frontmatter)?;
     let enabled = take_bool(&mut frontmatter, "enabled", true)?;
     let session = take_session(&mut frontmatter)?;
     let model = take_model(&mut frontmatter)?;
     let executor = take_executor(&mut frontmatter)?;
     let (mut accepts, ingress) = take_accepts(&mut frontmatter)?;
     let (publishes, egress) = take_publishes(&mut frontmatter)?;
-    let returns = take_string_list(&mut frontmatter, "returns")?;
     let skills = take_string_list(&mut frontmatter, "skills")?;
     let schedules = take_schedules(&mut frontmatter)?;
     let retry = take_retry(&mut frontmatter)?;
@@ -99,6 +99,8 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
     let plugins = take_plugins(&mut frontmatter)?;
     let jobs = take_jobs(&mut frontmatter)?;
     let max_model_calls = take_positive_integer(&mut frontmatter, "max_model_calls")?;
+    let writes = take_writes(&mut frontmatter)?;
+    let landing = take_landing(&mut frontmatter)?;
 
     if !schedules.is_empty() {
         let scheduled = scheduled_event_type(&slug);
@@ -120,7 +122,6 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
         executor,
         accepts,
         publishes,
-        returns,
         skills,
         skills_inherit,
         schedules,
@@ -132,6 +133,8 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
         plugins,
         jobs,
         max_model_calls,
+        writes,
+        landing,
         extensions: frontmatter,
     })
 }

@@ -112,33 +112,11 @@ pub(super) fn built_in_egress_services(
 }
 
 pub(super) fn egress_targets(
-    revision: &ProjectRevision,
+    _revision: &ProjectRevision,
 ) -> Result<BTreeMap<String, EgressTarget>, RuntimeError> {
-    let mut targets = BTreeMap::new();
-    for agent in revision.active_agents() {
-        let Some(spec) = revision.agent(&agent.slug) else {
-            continue;
-        };
-        for binding in &spec.egress {
-            let Some(connector_id) = &binding.connector else {
-                continue;
-            };
-            let target = EgressTarget::new(
-                connector_id.clone(),
-                binding.event.clone(),
-                EffectDeliverySemantics::IdempotentWithKey,
-            )?;
-            if let Some(previous) = targets.insert(binding.event.clone(), target.clone())
-                && previous != target
-            {
-                return Err(RuntimeError::new(format!(
-                    "published event {:?} selects multiple connectors",
-                    binding.event
-                )));
-            }
-        }
-    }
-    Ok(targets)
+    // Adapter ownership is inferred from installed adapters' ConnectorSpecs
+    // (wired in Phase 2); agent manifests no longer name connectors directly.
+    Ok(BTreeMap::new())
 }
 
 /// The actor's outbound deliveries: the services that carry them, absent

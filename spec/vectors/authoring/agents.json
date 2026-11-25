@@ -23,7 +23,6 @@
           },
           "accepts": [],
           "publishes": [],
-          "returns": [],
           "skills": [],
           "skills_inherit": true,
           "schedules": [],
@@ -38,14 +37,14 @@
       {
         "name": "complete declaration",
         "path": "agents/slack-qa.md",
-        "source_utf8": "---\nname: Slack Q&A\ndescription: Answers workspace questions.\nenabled: true\nsession: shared\nmodel: qwen3.6\nexecutor:\n  provider: modal\n  config:\n    retries: 3\n    timeout: 1.5\n    enabled: true\n    regions: [eu-west, us-east]\n    fallback: null\naccepts:\n  - event: slack.message.received\n    filter:\n      channel_ids: [C123]\n    idempotency_key: \"slack:{team_id}:{message_ts}\"\npublishes:\n  - event: slack.message.post\n    with:\n      channel_ids: [C123]\n    idempotency_key: \"post:{message_id}\"\nreturns:\n  - support.completed\nskills:\n  - code-review\nschedules:\n  - cron: \"0 18 * * 0\"\n    timezone: Europe/Paris\n    catchup: latest\nretry:\n  max_attempts: 3\n  backoff_seconds: 1.5\nbase_dir: /srv/ansi\nwrites:\n  paths: [docs/**.md]\n---\nUser asked: {{ event.payload.text }}\n",
+        "source_utf8": "---\nname: Slack Q&A\ndescription: Answers workspace questions.\nenabled: true\nsession: shared\nmodel: qwen3.6\nexecutor:\n  provider: modal\n  config:\n    retries: 3\n    timeout: 1.5\n    enabled: true\n    regions: [eu-west, us-east]\n    fallback: null\naccepts:\n  - event: slack.message.received\n    filter:\n      channel_ids: [C123]\n    idempotency_key: \"slack:{team_id}:{message_ts}\"\npublishes:\n  - event: slack.message.post\n    with:\n      channel_ids: [C123]\n    idempotency_key: \"post:{message_id}\"\nskills:\n  - code-review\nschedules:\n  - cron: \"0 18 * * 0\"\n    timezone: Europe/Paris\n    catchup: latest\nretry:\n  max_attempts: 3\n  backoff_seconds: 1.5\nbase_dir: /srv/ansi\nwrites:\n  paths: [docs/**.md]\n---\nUser asked: {{ event.payload.text }}\n",
         "expected": {
           "accepts": [
             "slack.message.received",
             "agent.slack-qa.scheduled"
           ],
           "base_dir": "/srv/ansi",
-          "content_address": "b3:5ae4ea5eb5478d2bad638ab763bcb3feadd22f1a7ca1a6a76c6889fc929294ec",
+          "content_address": "b3:e02c58ef58a7f5f6ef27b378a2bf75824f901c8ab522eaeac0bcefd7824acf97",
           "description": "Answers workspace questions.",
           "egress": [
             {
@@ -72,13 +71,7 @@
             },
             "provider": "modal"
           },
-          "extensions": {
-            "writes": {
-              "paths": [
-                "docs/**.md"
-              ]
-            }
-          },
+          "extensions": {},
           "ingress": [
             {
               "event": "slack.message.received",
@@ -101,9 +94,6 @@
             "backoff_seconds": 1.5,
             "max_attempts": 3
           },
-          "returns": [
-            "support.completed"
-          ],
           "schedules": [
             {
               "catchup": "latest",
@@ -117,17 +107,22 @@
           ],
           "skills_inherit": false,
           "slug": "slack-qa",
-          "source": "---\nname: Slack Q&A\ndescription: Answers workspace questions.\nenabled: true\nsession: shared\nmodel: qwen3.6\nexecutor:\n  provider: modal\n  config:\n    retries: 3\n    timeout: 1.5\n    enabled: true\n    regions: [eu-west, us-east]\n    fallback: null\naccepts:\n  - event: slack.message.received\n    filter:\n      channel_ids: [C123]\n    idempotency_key: \"slack:{team_id}:{message_ts}\"\npublishes:\n  - event: slack.message.post\n    with:\n      channel_ids: [C123]\n    idempotency_key: \"post:{message_id}\"\nreturns:\n  - support.completed\nskills:\n  - code-review\nschedules:\n  - cron: \"0 18 * * 0\"\n    timezone: Europe/Paris\n    catchup: latest\nretry:\n  max_attempts: 3\n  backoff_seconds: 1.5\nbase_dir: /srv/ansi\nwrites:\n  paths: [docs/**.md]\n---\nUser asked: {{ event.payload.text }}\n"
+          "source": "---\nname: Slack Q&A\ndescription: Answers workspace questions.\nenabled: true\nsession: shared\nmodel: qwen3.6\nexecutor:\n  provider: modal\n  config:\n    retries: 3\n    timeout: 1.5\n    enabled: true\n    regions: [eu-west, us-east]\n    fallback: null\naccepts:\n  - event: slack.message.received\n    filter:\n      channel_ids: [C123]\n    idempotency_key: \"slack:{team_id}:{message_ts}\"\npublishes:\n  - event: slack.message.post\n    with:\n      channel_ids: [C123]\n    idempotency_key: \"post:{message_id}\"\nskills:\n  - code-review\nschedules:\n  - cron: \"0 18 * * 0\"\n    timezone: Europe/Paris\n    catchup: latest\nretry:\n  max_attempts: 3\n  backoff_seconds: 1.5\nbase_dir: /srv/ansi\nwrites:\n  paths: [docs/**.md]\n---\nUser asked: {{ event.payload.text }}\n",
+          "writes": {
+            "paths": [
+              "docs/**.md"
+            ]
+          }
         }
       },
       {
         "name": "explicit empty capabilities",
         "path": "agents/empty.md",
-        "source_utf8": "---\nname: Empty\ndescription: Selects no capabilities.\nskills: null\naccepts: null\npublishes: []\nreturns: null\n---\n",
+        "source_utf8": "---\nname: Empty\ndescription: Selects no capabilities.\nskills: null\naccepts: null\npublishes: []\n---\n",
         "expected": {
           "accepts": [],
           "base_dir": null,
-          "content_address": "b3:a5879e99602f0863ff4aeafffad2f3862d7bbaf639c2af6602618864436f052c",
+          "content_address": "b3:a69dbc255732131ca1152fc867589976a11d3588bfaf1853ae601cb3d84c1433",
           "description": "Selects no capabilities.",
           "egress": [],
           "enabled": true,
@@ -143,13 +138,12 @@
           "name": "Empty",
           "publishes": [],
           "retry": null,
-          "returns": [],
           "schedules": [],
           "session": "per-event",
           "skills": [],
           "skills_inherit": false,
           "slug": "empty",
-          "source": "---\nname: Empty\ndescription: Selects no capabilities.\nskills: null\naccepts: null\npublishes: []\nreturns: null\n---\n"
+          "source": "---\nname: Empty\ndescription: Selects no capabilities.\nskills: null\naccepts: null\npublishes: []\n---\n"
         }
       },
       {
@@ -172,7 +166,6 @@
           },
           "accepts": [],
           "publishes": [],
-          "returns": [],
           "skills": [],
           "skills_inherit": true,
           "schedules": [],
@@ -204,7 +197,6 @@
           },
           "accepts": [],
           "publishes": [],
-          "returns": [],
           "skills": [],
           "skills_inherit": true,
           "schedules": [],
@@ -236,7 +228,6 @@
           },
           "accepts": [],
           "publishes": [],
-          "returns": [],
           "skills": [],
           "skills_inherit": true,
           "schedules": [],
@@ -268,7 +259,6 @@
           },
           "accepts": [],
           "publishes": [],
-          "returns": [],
           "skills": [],
           "skills_inherit": true,
           "schedules": [],
@@ -304,7 +294,6 @@
           },
           "accepts": [],
           "publishes": [],
-          "returns": [],
           "skills": [],
           "skills_inherit": true,
           "schedules": [],
@@ -356,7 +345,6 @@
             "agent.digest.scheduled"
           ],
           "publishes": [],
-          "returns": [],
           "skills": [],
           "skills_inherit": true,
           "schedules": [
@@ -399,7 +387,6 @@
           },
           "accepts": [],
           "publishes": [],
-          "returns": [],
           "skills": [],
           "skills_inherit": true,
           "schedules": [],
@@ -442,9 +429,9 @@
         "source_utf8": "---\nname: Worker\ndescription: Works.\n---\n"
       },
       {
-        "name": "missing required field",
+        "name": "empty name",
         "path": "agents/worker.md",
-        "source_utf8": "---\ndescription: Works.\n---\n"
+        "source_utf8": "---\nname: ''\ndescription: Works.\n---\n"
       },
       {
         "name": "boolean-like word is a string",
@@ -573,113 +560,6 @@
       "error": "invalid_schema"
     }
   ],
-  "returned_schemas": [
-    {
-      "name": "no returned events",
-      "returns": [],
-      "events": {},
-      "expected": null
-    },
-    {
-      "name": "schema-less returned event",
-      "returns": [
-        "work.completed"
-      ],
-      "events": {
-        "work.completed": null
-      },
-      "expected": {
-        "type": "object",
-        "oneOf": [
-          {
-            "type": "object",
-            "required": [
-              "type",
-              "payload"
-            ],
-            "properties": {
-              "type": {
-                "const": "work.completed"
-              },
-              "payload": {}
-            },
-            "additionalProperties": false
-          }
-        ]
-      }
-    },
-    {
-      "name": "recursive local definitions are isolated",
-      "returns": [
-        "work.completed"
-      ],
-      "events": {
-        "work.completed": {
-          "type": "object",
-          "properties": {
-            "item": {
-              "$ref": "#/$defs/Item"
-            }
-          },
-          "$defs": {
-            "Item": {
-              "type": "object",
-              "properties": {
-                "next": {
-                  "$ref": "#/$defs/Item"
-                }
-              }
-            }
-          }
-        }
-      },
-      "expected": {
-        "type": "object",
-        "oneOf": [
-          {
-            "type": "object",
-            "required": [
-              "type",
-              "payload"
-            ],
-            "properties": {
-              "type": {
-                "const": "work.completed"
-              },
-              "payload": {
-                "type": "object",
-                "properties": {
-                  "item": {
-                    "$ref": "#/$defs/event_0_Item"
-                  }
-                }
-              }
-            },
-            "additionalProperties": false
-          }
-        ],
-        "$defs": {
-          "event_0_Item": {
-            "type": "object",
-            "properties": {
-              "next": {
-                "$ref": "#/$defs/event_0_Item"
-              }
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "unknown returned event",
-      "language_neutral_contract": true,
-      "returns": [
-        "missing.event"
-      ],
-      "events": {},
-      "error": "unknown_event"
-    }
-  ],
   "prompts": [
     {
       "name": "Unicode without autoescaping",
@@ -797,10 +677,6 @@
   ],
   "semantic_diagnostics": [
     {
-      "fixture": "unknown_event",
-      "error": "unknown_event"
-    },
-    {
       "fixture": "unknown_skill",
       "error": "unknown_skill"
     },
@@ -820,8 +696,8 @@
   "projects": {
     "language_neutral_contract": true,
     "fixture": "portable_project",
-    "expected_project_id": "project:b3:7a44c48660a9eb9adb50055838e35bf68feb11418d94d94a2a6f4c722e20b330",
-    "expected_worker_execution_id": "execution_manifest:b3:5fdf8b7f6aff8a7d3bf2803240a16a923567ae316272a7c0f90d65764e6a5cb2",
+    "expected_project_id": "project:b3:a45e923da2cf6be22011182def7a1941095691482636838753e5cd3ec8c51709",
+    "expected_worker_execution_id": "execution_manifest:b3:71c117993d4c38e053d507a0ae16ef93176cc4024f433974781cf9d6ce68a9f3",
     "excluded_fields": [
       "command",
       "callable",

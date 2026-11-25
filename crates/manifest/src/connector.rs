@@ -59,8 +59,11 @@ pub struct ConnectorOperation {
 pub struct ConnectorSpec {
     /// Identifies the connector independently of its launch command.
     pub id: String,
-    /// Lists the supported IPC protocol versions in sorted order.
+    /// Lists the supported adapter protocol versions in sorted order.
     pub protocol_versions: Vec<u64>,
+    /// Declares whether the adapter accepts forwarded HTTP webhook requests.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub http: bool,
     /// Declares every event the connector owns.
     pub events: EventRegistry,
     /// Maps ingress events to authored filter schemas.
@@ -134,6 +137,7 @@ pub fn parse_connector(
     let fields = [
         "id",
         "protocol_versions",
+        "http",
         "events",
         "filters",
         "operations",
@@ -181,9 +185,16 @@ pub fn parse_connector(
     if !protocol_versions.contains(&0) {
         return Err(connector_error(
             Some(&id),
-            "connector does not support IPC protocol 0",
+            "connector does not support adapter protocol 0",
         ));
     }
+    let http = match value.get("http") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(enabled)) => *enabled,
+        Some(_) => {
+            return Err(connector_error(Some(&id), "http must be a boolean"));
+        }
+    };
 
     let Some(events) = value.get("events").and_then(Value::as_object) else {
         return Err(connector_error(
@@ -310,6 +321,7 @@ pub fn parse_connector(
     Ok(ConnectorSpec {
         id,
         protocol_versions,
+        http,
         events: event_registry,
         filters,
         operations,
@@ -391,7 +403,7 @@ pub(crate) fn validate_connector_spec(connector: &ConnectorSpec) -> Result<(), M
     if connector.protocol_versions.is_empty() || !connector.protocol_versions.contains(&0) {
         return Err(connector_error(
             Some(&connector.id),
-            "connector must support IPC protocol 0",
+            "connector must support adapter protocol 0",
         ));
     }
     let mut versions = BTreeSet::new();

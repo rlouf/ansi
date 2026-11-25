@@ -212,3 +212,39 @@ fn routes_preserve_agent_session_locks_and_revision() {
         Some(revision.revision_id())
     );
 }
+
+#[test]
+fn opt_in_event_schemas_load_from_events_directory_and_affect_revision_id() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let agents = temporary.path().join("agents");
+    fs::create_dir(&agents).expect("agents directory");
+    fs::write(
+        agents.join("worker.md"),
+        "---\naccepts: docs.requested\npublishes: docs.updated\nwrites: docs/*.md\n---\nWork.\n",
+    )
+    .expect("agent source");
+
+    // Absent `events/` directory is valid.
+    let without_schemas = ProjectRevision::load(temporary.path()).expect("loads without events/");
+    assert!(without_schemas.event_schemas().iter().next().is_none());
+
+    // Adding an opt-in schema validates it and changes the revision ID.
+    let events = temporary.path().join("events");
+    fs::create_dir(&events).expect("events directory");
+    fs::write(
+        events.join("docs.updated.json"),
+        r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#,
+    )
+    .expect("event schema");
+    let with_schemas = ProjectRevision::load(temporary.path()).expect("loads with events/");
+    assert!(with_schemas.event_schemas().knows("docs.updated"));
+    assert_ne!(without_schemas.revision_id(), with_schemas.revision_id());
+
+    // Malformed Draft 2020-12 schema is rejected.
+    fs::write(
+        events.join("docs.broken.json"),
+        r#"{"type":"definitely-not-a-json-type"}"#,
+    )
+    .expect("invalid schema");
+    assert!(ProjectRevision::load(temporary.path()).is_err());
+}

@@ -4,9 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ansi_manifest::{
-    AgentSpec, EgressBinding, EventRegistry, ExecutorSpec, IngressBinding, ManifestErrorKind,
-    ModelSpec, RetrySpec, ScheduleEntry, SkillResource, SkillSpec, SpecErrorKind,
-    agent_accepts_event, derive_returns_schema, load_agent, parse_agent, parse_skill,
+    AgentSpec, EgressBinding, EventRegistry, ExecutorSpec, IngressBinding, LandingPolicySpec,
+    ManifestErrorKind, ModelSpec, RetrySpec, ScheduleEntry, SkillResource, SkillSpec,
+    SpecErrorKind, WritesSpec, agent_accepts_event, load_agent, parse_agent, parse_skill,
     render_prompt, scheduled_event_type, validate_prompt,
 };
 use serde_json::{Map, Value, json};
@@ -27,17 +27,13 @@ executor:
     fallback: null
 accepts:
   - event: slack.message.received
-    connector: slack
     filter:
       channel_ids: [C123]
     idempotency_key: slack:{team_id}:{message_ts}
 publishes:
   - event: slack.message.post
-    connector: slack
     with:
       channel_ids: [C123]
-returns:
-  - support.completed
 skills:
   - code-review
 schedules:
@@ -50,6 +46,11 @@ retry:
 base_dir: /srv/ansi
 writes:
   paths: [docs/**.md]
+landing:
+  mode: branch
+  branch: docs-updates
+custom_ext:
+  flag: true
 ---
 User asked: {{ event.payload.text }}
 "#;
@@ -84,7 +85,6 @@ fn complete_agent_matches_python_declaration_behavior() {
         executor,
         accepts,
         publishes,
-        returns,
         skills,
         skills_inherit,
         schedules,
@@ -96,6 +96,8 @@ fn complete_agent_matches_python_declaration_behavior() {
         plugins,
         jobs,
         max_model_calls,
+        writes,
+        landing,
         extensions,
     } = spec;
     assert!(plugins.is_empty());
@@ -132,7 +134,6 @@ fn complete_agent_matches_python_declaration_behavior() {
         ]
     );
     assert_eq!(publishes, vec!["slack.message.post"]);
-    assert_eq!(returns, vec!["support.completed"]);
     assert_eq!(skills, vec!["code-review"]);
     assert!(!skills_inherit);
     assert_eq!(
@@ -155,7 +156,6 @@ fn complete_agent_matches_python_declaration_behavior() {
         ingress,
         vec![IngressBinding {
             event: "slack.message.received".to_owned(),
-            connector: Some("slack".to_owned()),
             filter: object(json!({"channel_ids": ["C123"]})),
             idempotency_key: Some("slack:{team_id}:{message_ts}".to_owned()),
         }]
@@ -164,16 +164,24 @@ fn complete_agent_matches_python_declaration_behavior() {
         egress,
         vec![EgressBinding {
             event: "slack.message.post".to_owned(),
-            connector: Some("slack".to_owned()),
             options: object(json!({"channel_ids": ["C123"]})),
             idempotency_key: None,
         }]
     );
     assert!(locks.is_empty());
     assert_eq!(
-        extensions,
-        object(json!({"writes": {"paths": ["docs/**.md"]}}))
+        writes,
+        Some(WritesSpec::Paths(vec!["docs/**.md".to_owned()]))
     );
+    assert_eq!(
+        landing,
+        Some(LandingPolicySpec::Branch {
+            branch: "docs-updates".to_owned(),
+            commit_message: None,
+            push: false,
+        })
+    );
+    assert_eq!(extensions, object(json!({"custom_ext": {"flag": true}})));
 }
 
 #[test]
@@ -315,40 +323,6 @@ fn shared_authoring_vectors_match_parser() {
         }
         let actual = Value::Array(actual);
         assert_eq!(actual, vector["expected"], "{}", vector["name"]);
-    }
-
-    for vector in vectors["returned_schemas"].as_array().unwrap() {
-        let mut spec = parse_agent(
-            "worker",
-            b"---\nname: Worker\ndescription: Works.\n---\nWork.\n",
-        )
-        .unwrap();
-        let mut returns = Vec::new();
-        for value in vector["returns"].as_array().unwrap() {
-            returns.push(value.as_str().unwrap().to_owned());
-        }
-        spec.returns = returns;
-        let mut events = EventRegistry::new();
-        for (event_type, schema) in vector["events"].as_object().unwrap() {
-            let schema = schema.as_object().cloned();
-            events.register(event_type, schema).unwrap();
-        }
-        let result = derive_returns_schema(&spec, &events);
-        if let Some(reason) = vector.get("error").and_then(Value::as_str) {
-            assert_eq!(
-                result.unwrap_err().kind().reason(),
-                reason,
-                "{}",
-                vector["name"]
-            );
-            continue;
-        }
-        assert_eq!(
-            result.unwrap().unwrap_or(Value::Null),
-            vector["expected"],
-            "{}",
-            vector["name"]
-        );
     }
 
     for vector in vectors["prompts"].as_array().unwrap() {
@@ -577,9 +551,9 @@ fn malformed_source_reports_stable_error_kinds() {
             None,
         ),
         (
-            "missing",
-            b"---\ndescription: Missing name.\n---\n",
-            SpecErrorKind::MissingRequiredField,
+            "worker",
+            b"---\nname: ''\ndescription: Empty name.\n---\n",
+            SpecErrorKind::InvalidField,
             Some("name"),
         ),
         (
@@ -662,8 +636,8 @@ fn frontmatter_shape_failures_keep_distinct_diagnostics() {
             None,
         ),
         (
-            b"---\nname: Worker\n---\n",
-            SpecErrorKind::MissingRequiredField,
+            b"---\nname: Worker\ndescription: 123\n---\n",
+            SpecErrorKind::InvalidField,
             Some("description"),
         ),
         (
@@ -690,9 +664,16 @@ fn every_core_declaration_rejects_the_wrong_shape() {
     let cases: &[(&str, &str)] = &[
         ("session: later\n", "session"),
         ("enabled: yes\n", "enabled"),
-        ("accepts: work.requested\n", "accepts"),
+        ("accepts: 123\n", "accepts"),
+        (
+            "accepts:\n  - event: slack.mention\n    connector: slack\n",
+            "accepts",
+        ),
         ("publishes: [1]\n", "publishes"),
-        ("returns: [work.completed, 1]\n", "returns"),
+        (
+            "publishes:\n  - event: slack.reply\n    connector: slack\n",
+            "publishes",
+        ),
         ("skills: code-review\n", "skills"),
         ("model:\n  name: qwen\n", "model"),
         ("executor: {}\n", "executor"),
@@ -713,8 +694,8 @@ fn every_core_declaration_rejects_the_wrong_shape() {
             "publishes:\n  - event: work.completed\n    idempotency_key: 1\n",
             "publishes",
         ),
-        ("schedules: hourly\n", "schedules"),
-        ("schedules: [hourly]\n", "schedules"),
+        ("schedules: 123\n", "schedules"),
+        ("schedules: ['']\n", "schedules"),
         ("schedules:\n  - timezone: UTC\n", "schedules"),
         (
             "schedules:\n  - cron: '* * * * *'\n    timezone: 1\n",
@@ -724,6 +705,14 @@ fn every_core_declaration_rejects_the_wrong_shape() {
             "schedules:\n  - cron: '* * * * *'\n    catchup: all\n",
             "schedules",
         ),
+        ("writes: /etc/passwd\n", "writes"),
+        ("writes: ../escape.md\n", "writes"),
+        (
+            "writes:\n  paths: [docs/*.md]\n  git: {mode: commit}\n",
+            "writes",
+        ),
+        ("landing: invalid\n", "landing"),
+        ("landing:\n  mode: branch\n", "landing"),
         ("retry: always\n", "retry"),
         ("retry:\n  max_attempts: true\n", "retry"),
         ("retry:\n  backoff_seconds: -1\n", "retry"),
@@ -962,78 +951,82 @@ fn event_registry_iteration_is_sorted_and_scheduled_events_describe_occurrences(
 }
 
 #[test]
-fn returned_schema_hoists_and_rewrites_branch_local_definitions() {
+fn simplified_authoring_defaults_and_shorthands_work() {
     let spec = parse_agent(
-        "worker",
-        b"---\nname: Worker\ndescription: Works.\nreturns: [work.completed, audit.recorded]\n---\n",
+        "docs-updater",
+        b"---\naccepts: github.push\npublishes: docs.updated\nschedules: '0 9 * * 1'\nwrites: docs/*.md\nlanding: commit\n---\nRefresh docs.\n",
     )
     .unwrap();
-    let mut events = EventRegistry::new();
-    events
-        .register(
-            "work.completed",
-            Some(object(json!({
-                "type": "object",
-                "$defs": {
-                    "result": {
-                        "type": "object",
-                        "properties": {"value": {"$ref": "#/$defs/value"}},
-                    },
-                    "value": {"type": "string"},
-                },
-                "properties": {"result": {"$ref": "#/$defs/result"}},
-            }))),
-        )
-        .unwrap();
-    events
-        .register(
-            "audit.recorded",
-            Some(object(json!({
-                "$defs": {"result": {"type": "integer"}},
-                "$ref": "#/$defs/result",
-            }))),
-        )
-        .unwrap();
 
-    let schema = derive_returns_schema(&spec, &events).unwrap().unwrap();
+    assert_eq!(spec.slug, "docs-updater");
+    assert_eq!(spec.name, "docs-updater");
+    assert_eq!(spec.description, "");
+    assert_eq!(spec.session, "per-event");
+    assert_eq!(
+        spec.accepts,
+        vec![
+            "github.push".to_owned(),
+            "agent.docs-updater.scheduled".to_owned(),
+        ]
+    );
+    assert_eq!(spec.publishes, vec!["docs.updated".to_owned()]);
+    assert_eq!(
+        spec.schedules,
+        vec![ScheduleEntry {
+            cron: "0 9 * * 1".to_owned(),
+            timezone: None,
+            catchup: None,
+        }]
+    );
+    assert_eq!(
+        spec.writes,
+        Some(WritesSpec::Paths(vec!["docs/*.md".to_owned()]))
+    );
+    assert_eq!(
+        spec.landing,
+        Some(LandingPolicySpec::Commit {
+            target_branch: None,
+            commit_message: None,
+            push: false,
+        })
+    );
+    assert!(spec.extensions.is_empty());
 
-    assert_eq!(schema["type"], "object");
-    assert_eq!(
-        schema["oneOf"][0]["properties"]["type"]["const"],
-        "work.completed"
-    );
-    assert_eq!(
-        schema["oneOf"][0]["properties"]["payload"]["properties"]["result"]["$ref"],
-        "#/$defs/event_0_result"
-    );
-    assert_eq!(
-        schema["$defs"]["event_0_result"]["properties"]["value"]["$ref"],
-        "#/$defs/event_0_value"
-    );
-    assert_eq!(
-        schema["oneOf"][1]["properties"]["payload"]["$ref"],
-        "#/$defs/event_1_result"
-    );
-    assert_eq!(schema["$defs"]["event_1_result"]["type"], "integer");
+    let readonly = parse_agent(
+        "auditor",
+        b"---\nwrites: none\nlanding: worktree\n---\nAudit only.\n",
+    )
+    .unwrap();
+    assert_eq!(readonly.writes, Some(WritesSpec::None));
+    assert_eq!(readonly.landing, Some(LandingPolicySpec::Worktree));
 }
 
 #[test]
-fn returned_schema_handles_none_and_rejects_unknown_events() {
-    let without_returns =
-        parse_agent("worker", b"---\nname: Worker\ndescription: Works.\n---\n").unwrap();
-    assert_eq!(
-        derive_returns_schema(&without_returns, &EventRegistry::new()).unwrap(),
-        None
-    );
-
-    let unknown = parse_agent(
-        "worker",
-        b"---\nname: Worker\ndescription: Works.\nreturns: [missing.event]\n---\n",
+fn connector_http_capability_is_parsed_and_optional() {
+    let fingerprint =
+        ansi_manifest::ImplementationFingerprint::new(ansi_substrate::hash_bytes(b"github"));
+    let webhook = ansi_manifest::parse_connector(
+        &json!({
+            "id": "github",
+            "protocol_versions": [0],
+            "http": true,
+            "events": {"github.push": null}
+        }),
+        fingerprint.clone(),
     )
     .unwrap();
-    let error = derive_returns_schema(&unknown, &EventRegistry::new()).unwrap_err();
-    assert_eq!(error.kind(), ManifestErrorKind::UnknownEvent);
-    assert_eq!(error.subject(), Some("missing.event"));
+    assert!(webhook.http);
+
+    let polling = ansi_manifest::parse_connector(
+        &json!({
+            "id": "telegram",
+            "protocol_versions": [0],
+            "events": {"telegram.message": null}
+        }),
+        fingerprint,
+    )
+    .unwrap();
+    assert!(!polling.http);
 }
 
 #[test]
@@ -1196,7 +1189,6 @@ fn compiler_input(agents: Vec<ansi_manifest::AgentSpec>) -> ansi_manifest::Agent
 
 fn semantic_fixture_error(fixture: &str) -> ansi_manifest::ManifestError {
     let agent = match fixture {
-        "unknown_event" => compiler_agent("worker", "accepts: [missing.event]\n"),
         "unknown_skill" => compiler_agent("worker", "skills: [missing]\n"),
         "unknown_executor_provider" => compiler_agent("worker", "executor:\n  provider: missing\n"),
         "unknown_extension" => compiler_agent("worker", "future_section: true\n"),
@@ -1340,12 +1332,13 @@ fn project_compilation_preserves_relative_base_directories_in_manifests() {
 }
 
 #[test]
-fn project_compilation_rejects_unknown_reserved_and_cross_owner_references() {
+fn project_compilation_infers_unregistered_events_and_rejects_other_unknowns() {
+    let inferred = compiler_agent("worker", "accepts: work.requested\npublishes: work.done\n");
+    let project = ansi_manifest::compile_project(compiler_input(vec![inferred])).unwrap();
+    assert_eq!(project.events.schema("work.requested"), Some(None));
+    assert_eq!(project.events.schema("work.done"), Some(None));
+
     let cases = [
-        (
-            compiler_agent("worker", "accepts: [missing.event]\n"),
-            ManifestErrorKind::UnknownEvent,
-        ),
         (
             compiler_agent("worker", "skills: [missing]\n"),
             ManifestErrorKind::UnknownSkill,
@@ -1453,7 +1446,7 @@ fn project_compilation_validates_connector_bindings() {
 fn manifest_project_input(reverse: bool) -> ansi_manifest::AgentProjectInput {
     let worker = compiler_agent(
         "worker",
-        "accepts: [work.requested]\nreturns: [work.completed]\nskills: [review]\n",
+        "accepts: [work.requested]\npublishes: [work.completed]\nskills: [review]\n",
     );
     let idle = compiler_agent("idle", "skills: []\n");
     let mut input = compiler_input(if reverse {

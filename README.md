@@ -286,11 +286,15 @@ schedules:
 Refresh MAP.md so it describes every top-level directory.
 ```
 
-Frontmatter accepts `name`, `description`, `enabled`, `session`, `model`,
-`executor`, `accepts`, `publishes`, `returns`, `skills`, `schedules`, `retry`,
-`base_dir`, `locks`, `plugins`, `jobs`, and `max_model_calls`. Any other key
-is an error when the workspace loads. There is no `tools` key: every agent has
-the same Bash tool, and service access follows the agent's grants.
+Frontmatter accepts `name` (defaults to filename slug), `description`,
+`enabled`, `session` (defaults to `per-event`), `model`, `executor`,
+`accepts`, `publishes`, `skills`, `schedules`, `retry`, `base_dir`, `locks`,
+`plugins`, `jobs`, `max_model_calls`, `writes`, and `landing`. `accepts`,
+`publishes`, `schedules`, and `writes` accept a single string or list
+shorthand. Optional payload JSON Schemas live under `events/<event_type>.json`.
+Any other key is an error when the workspace loads. There is no `tools` key:
+every agent has the same Bash tool, and service access follows the agent's
+grants.
 
 `ansi --agent map` opens a session as that agent, with its instructions.
 `--instructions FILE` replaces the built-in agent's instructions for one

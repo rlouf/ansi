@@ -168,6 +168,7 @@ runtime_error_from!(
     ansi_dispatch::RuntimeIdParseError,
     ansi_dispatch::SessionError,
     ansi_substrate::CanonicalJsonError,
+    ansi_worktree::WorktreeError,
     crate::host::plugins::PluginStoreError,
     crate::host::plugins::ServiceError,
     crate::host::project_revision::ProjectError,

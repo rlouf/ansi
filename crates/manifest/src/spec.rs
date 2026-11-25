@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 
 pub use crate::connector::{ConnectorOperation, ConnectorSpec, parse_connector};
 use crate::error::{ManifestError, ManifestErrorKind};
-pub use crate::event::{EventRegistry, derive_returns_schema, scheduled_event_type};
+pub use crate::event::{EventRegistry, scheduled_event_type};
 pub use crate::manifest::{
     EXECUTION_MANIFEST_SCHEMA, EXECUTION_MANIFEST_VERSION, ExecutionManifest, ExecutionManifestId,
     PROJECT_MANIFEST_SCHEMA, PROJECT_MANIFEST_VERSION, ProjectManifest, ProjectRevisionId,
@@ -141,6 +141,84 @@ pub struct JobsSpec {
     pub max_executing: Option<u64>,
 }
 
+/// Declares the repository-relative path scope an isolated agent may modify.
+///
+/// This is strictly a path-scope constraint; how accepted changes land in Git
+/// is governed separately by [`LandingPolicySpec`].
+///
+/// # Examples
+///
+/// ```
+/// let spec = ansi_manifest::parse_agent(
+///     "docs",
+///     b"---\nwrites: docs/*.md\n---\nUpdate docs.\n",
+/// )?;
+/// assert_eq!(
+///     spec.writes,
+///     Some(ansi_manifest::WritesSpec::Paths(vec!["docs/*.md".to_owned()]))
+/// );
+/// # Ok::<(), ansi_manifest::AgentSpecError>(())
+/// ```
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WritesSpec {
+    /// Forbids all workspace modifications (`writes: none`).
+    None,
+    /// Permits modifications only to paths matching these repository-relative globs.
+    Paths(Vec<String>),
+}
+
+/// Declares an optional per-agent override for how an isolated worktree lands.
+///
+/// When omitted, the project's workspace landing policy applies.
+///
+/// # Examples
+///
+/// ```
+/// let spec = ansi_manifest::parse_agent(
+///     "reports",
+///     b"---\nwrites: reports/*.md\nlanding:\n  mode: branch\n  branch: reports/weekly\n---\nWrite report.\n",
+/// )?;
+/// assert_eq!(
+///     spec.landing,
+///     Some(ansi_manifest::LandingPolicySpec::Branch {
+///         branch: "reports/weekly".to_owned(),
+///         commit_message: None,
+///         push: false,
+///     })
+/// );
+/// # Ok::<(), ansi_manifest::AgentSpecError>(())
+/// ```
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum LandingPolicySpec {
+    /// Keep the isolated worktree and branch for human review or a downstream agent.
+    Worktree,
+    /// Squash and cherry-pick onto the target branch (optionally pushing).
+    Commit {
+        /// Overrides the project's default target branch when present.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_branch: Option<String>,
+        /// Optional commit message template.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit_message: Option<String>,
+        /// Whether to push the target branch to `origin` after cherry-picking.
+        #[serde(default)]
+        push: bool,
+    },
+    /// Squash and publish to a named branch (optionally pushing).
+    Branch {
+        /// Named branch to create or update.
+        branch: String,
+        /// Optional commit message template.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit_message: Option<String>,
+        /// Whether to push `branch` to `origin`.
+        #[serde(default)]
+        push: bool,
+    },
+}
+
 /// Selects a named model profile for an authored agent.
 ///
 /// # Examples
@@ -216,12 +294,14 @@ impl Default for ExecutorSpec {
 
 /// Declares how an external event enters an agent.
 ///
+/// Adapter ownership is inferred from the event type; bindings carry only
+/// optional filter values and an optional idempotency key template.
+///
 /// # Examples
 ///
 /// ```
 /// let binding = ansi_manifest::IngressBinding {
 ///     event: "message.received".to_owned(),
-///     connector: Some("slack".to_owned()),
 ///     filter: serde_json::Map::new(),
 ///     idempotency_key: Some("message:{id}".to_owned()),
 /// };
@@ -232,10 +312,7 @@ impl Default for ExecutorSpec {
 pub struct IngressBinding {
     /// Names the accepted event.
     pub event: String,
-    /// Selects the connector that supplies this external event.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub connector: Option<String>,
-    /// Carries connector-specific filter values.
+    /// Carries adapter-specific filter values.
     pub filter: Map<String, Value>,
     /// Defines the stable external idempotency identity.
     pub idempotency_key: Option<String>,
@@ -243,12 +320,14 @@ pub struct IngressBinding {
 
 /// Declares how an agent publishes an external event.
 ///
+/// Adapter ownership is inferred from the event type; bindings carry only
+/// optional delivery options and an optional idempotency key template.
+///
 /// # Examples
 ///
 /// ```
 /// let binding = ansi_manifest::EgressBinding {
 ///     event: "message.send".to_owned(),
-///     connector: Some("slack".to_owned()),
 ///     options: serde_json::Map::new(),
 ///     idempotency_key: None,
 /// };
@@ -259,10 +338,7 @@ pub struct IngressBinding {
 pub struct EgressBinding {
     /// Names the published event.
     pub event: String,
-    /// Selects the connector that receives this external event.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub connector: Option<String>,
-    /// Carries connector-specific delivery options.
+    /// Carries adapter-specific delivery options.
     pub options: Map<String, Value>,
     /// Defines a caller-authored idempotency identity when present.
     pub idempotency_key: Option<String>,
@@ -278,9 +354,10 @@ pub struct EgressBinding {
 /// ```
 /// let spec = ansi_manifest::parse_agent(
 ///     "worker",
-///     b"---\nname: Worker\ndescription: Does work.\n---\nWork.\n",
+///     b"---\ndescription: Does work.\n---\nWork.\n",
 /// )?;
 /// assert_eq!(spec.slug, "worker");
+/// assert_eq!(spec.name, "worker");
 /// # Ok::<(), ansi_manifest::AgentSpecError>(())
 /// ```
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -288,9 +365,9 @@ pub struct EgressBinding {
 pub struct AgentSpec {
     /// Carries the validated lowercase agent identifier.
     pub slug: String,
-    /// Carries the authored display name.
+    /// Carries the authored display name, defaulting to `slug`.
     pub name: String,
-    /// Carries the authored description.
+    /// Carries the authored summary (empty when omitted).
     pub description: String,
     /// Preserves the Markdown body after frontmatter.
     pub instructions: String,
@@ -310,8 +387,6 @@ pub struct AgentSpec {
     pub accepts: Vec<String>,
     /// Lists event types the agent may publish.
     pub publishes: Vec<String>,
-    /// Lists event types the agent may return.
-    pub returns: Vec<String>,
     /// Lists explicitly selected skills.
     pub skills: Vec<String>,
     /// Records whether skills were omitted and should be inherited.
@@ -339,6 +414,12 @@ pub struct AgentSpec {
     /// Bounds model calls per invocation when authored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_model_calls: Option<u64>,
+    /// Restricts which workspace paths an isolated agent may modify when authored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writes: Option<WritesSpec>,
+    /// Overrides the project's workspace landing policy when authored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing: Option<LandingPolicySpec>,
     /// Preserves non-core frontmatter for later validation.
     pub extensions: Map<String, Value>,
 }
@@ -454,7 +535,7 @@ pub struct ModelSelectionSpec {
 /// ```
 /// let spec = ansi_manifest::parse_agent(
 ///     "worker",
-///     b"---\nname: Worker\ndescription: Does work.\naccepts: [work.requested]\n---\n",
+///     b"---\naccepts: work.requested\n---\n",
 /// )?;
 /// assert!(ansi_manifest::agent_accepts_event(&spec, "work.requested"));
 /// # Ok::<(), ansi_manifest::AgentSpecError>(())

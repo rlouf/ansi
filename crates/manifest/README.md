@@ -6,12 +6,13 @@ deterministic for every runtime host.
 
 ## Contents
 
-- Agent, model, executor, retry, schedule, job-limit, and plugin-grant
-  declarations.
-- Ingress and egress connector binding syntax. No host in this repository
-  installs a connector provider, so a binding that names a connector is
-  parsed here and rejected when the workspace loads.
-- Draft 2020-12 event schemas and returned-event schema derivation.
+- Agent, model, executor, retry, schedule, job-limit, plugin-grant,
+  write-scope (`writes`), and landing-policy (`landing`) declarations.
+- Ingress and egress binding syntax with adapter ownership inferred from the
+  event type (single-string, object, or list shorthand).
+- Opt-in Draft 2020-12 event schemas (events referenced by agents are valid
+  without pre-registration; local `events/` or adapter schemas add payload
+  validation).
 - Jinja-compatible prompt validation and rendering against `event`.
 - Flat skill resources and pure `SKILL.md` declaration parsing.
 - Language-neutral connector descriptions with stable implementation

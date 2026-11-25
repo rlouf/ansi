@@ -57,6 +57,7 @@ ansi-manifest = { path = "crates/manifest" }
 ansi-plugin = { path = "crates/plugin" }
 ansi-shell-protocol = { path = "crates/shell-protocol" }
 ansi-substrate = { path = "crates/substrate" }
+ansi-worktree = { path = "crates/worktree" }
 async-trait.workspace = true
 base64 = "0.22"
 blake3.workspace = true

@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::{ManifestError, ManifestErrorKind};
-use crate::spec::AgentSpec;
 
 /// Holds the validated event vocabulary for one authored project.
 ///
@@ -166,95 +165,6 @@ impl EventRegistry {
     }
 }
 
-/// Derives the structured result schema for one authored agent.
-///
-/// Each returned event becomes one discriminated `type` and `payload` branch.
-/// Branch-local definitions are renamed and hoisted so independently authored
-/// schemas cannot collide.
-///
-/// # Errors
-///
-/// Returns [`ManifestError`] when a returned event is not in `events`.
-///
-/// [`ManifestError`]: crate::ManifestError
-///
-/// # Examples
-///
-/// ```
-/// let spec = ansi_manifest::parse_agent(
-///     "worker",
-///     b"---\nname: Worker\ndescription: Works.\nreturns: [work.completed]\n---\n",
-/// )?;
-/// let mut events = ansi_manifest::EventRegistry::new();
-/// events.register("work.completed", None)?;
-/// let schema = ansi_manifest::derive_returns_schema(&spec, &events)?.unwrap();
-/// assert_eq!(schema["oneOf"][0]["properties"]["type"]["const"], "work.completed");
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
-pub fn derive_returns_schema(
-    spec: &AgentSpec,
-    events: &EventRegistry,
-) -> Result<Option<Value>, ManifestError> {
-    if spec.returns.is_empty() {
-        return Ok(None);
-    }
-    let mut branches = Vec::new();
-    let mut definitions = Map::new();
-    for (branch_index, event_type) in spec.returns.iter().enumerate() {
-        let Some(schema) = events.schema(event_type) else {
-            return Err(ManifestError::new(
-                ManifestErrorKind::UnknownEvent,
-                Some(event_type),
-                Some("returns"),
-                format!(
-                    "agent {:?} references unknown event {event_type:?}",
-                    spec.slug
-                ),
-            ));
-        };
-        let schema = match schema {
-            Some(schema) => schema.clone(),
-            None => Map::new(),
-        };
-        let (payload, local_definitions) = hoist_local_definitions(schema, branch_index);
-        for (name, definition) in local_definitions {
-            definitions.insert(name, definition);
-        }
-        branches.push(Value::Object(Map::from_iter([
-            ("type".to_owned(), Value::String("object".to_owned())),
-            (
-                "required".to_owned(),
-                Value::Array(vec![
-                    Value::String("type".to_owned()),
-                    Value::String("payload".to_owned()),
-                ]),
-            ),
-            (
-                "properties".to_owned(),
-                Value::Object(Map::from_iter([
-                    (
-                        "type".to_owned(),
-                        Value::Object(Map::from_iter([(
-                            "const".to_owned(),
-                            Value::String(event_type.clone()),
-                        )])),
-                    ),
-                    ("payload".to_owned(), Value::Object(payload)),
-                ])),
-            ),
-            ("additionalProperties".to_owned(), Value::Bool(false)),
-        ])));
-    }
-    let mut schema = Map::from_iter([
-        ("type".to_owned(), Value::String("object".to_owned())),
-        ("oneOf".to_owned(), Value::Array(branches)),
-    ]);
-    if !definitions.is_empty() {
-        schema.insert("$defs".to_owned(), Value::Object(definitions));
-    }
-    Ok(Some(Value::Object(schema)))
-}
-
 pub(crate) fn validate_schema(
     event_type: &str,
     schema: &Map<String, Value>,
@@ -302,57 +212,6 @@ fn scheduled_payload_schema() -> Map<String, Value> {
         ),
         ("additionalProperties".to_owned(), Value::Bool(false)),
     ])
-}
-
-fn hoist_local_definitions(
-    mut schema: Map<String, Value>,
-    branch_index: usize,
-) -> (Map<String, Value>, Map<String, Value>) {
-    let definitions = schema.remove("$defs");
-    let Some(Value::Object(definitions)) = definitions else {
-        return (schema, Map::new());
-    };
-    let mut renamed = BTreeMap::new();
-    for name in definitions.keys() {
-        renamed.insert(name.clone(), format!("event_{branch_index}_{name}"));
-    }
-    let mut payload = Value::Object(schema);
-    rewrite_local_references(&mut payload, &renamed);
-    let Value::Object(payload) = payload else {
-        unreachable!("payload is constructed as an object");
-    };
-    let mut hoisted = Map::new();
-    for (name, mut definition) in definitions {
-        rewrite_local_references(&mut definition, &renamed);
-        let renamed_name = renamed
-            .get(&name)
-            .expect("every local definition has a renamed identity")
-            .clone();
-        hoisted.insert(renamed_name, definition);
-    }
-    (payload, hoisted)
-}
-
-fn rewrite_local_references(value: &mut Value, renamed: &BTreeMap<String, String>) {
-    match value {
-        Value::Object(values) => {
-            if let Some(Value::String(reference)) = values.get_mut("$ref")
-                && let Some(name) = reference.strip_prefix("#/$defs/")
-                && let Some(name) = renamed.get(name)
-            {
-                *reference = format!("#/$defs/{name}");
-            }
-            for value in values.values_mut() {
-                rewrite_local_references(value, renamed);
-            }
-        }
-        Value::Array(values) => {
-            for value in values {
-                rewrite_local_references(value, renamed);
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
-    }
 }
 
 /// Returns the synthetic event type used by an agent schedule.
