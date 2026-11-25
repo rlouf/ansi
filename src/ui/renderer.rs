@@ -225,6 +225,7 @@ impl<W: Write> ReplRenderer<W> {
         let durable = match output {
             InterpreterEvent::TurnStarted { turn: _, input: _ }
             | InterpreterEvent::ActionFinished(_)
+            | InterpreterEvent::ReasoningDelta(_)
             | InterpreterEvent::TurnFinished {
                 turn: _,
                 outcome: _,

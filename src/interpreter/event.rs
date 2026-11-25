@@ -203,6 +203,8 @@ pub enum InterpreterEvent {
     AssistantText(String),
     /// Appends a streamed fragment of an assistant message.
     AssistantDelta(String),
+    /// Appends a streamed fragment of the model's internal reasoning.
+    ReasoningDelta(String),
     /// Renders a shell command without executing it.
     ShellCommand(String),
     /// Renders the action the agent started.

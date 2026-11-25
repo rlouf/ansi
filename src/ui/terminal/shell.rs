@@ -251,6 +251,7 @@ fn route(event: &InterpreterEvent) -> Route<'_> {
         | InterpreterEvent::Inspection(_) => Route::ActionResetsAnswer,
         InterpreterEvent::TurnStarted { turn: _, input: _ }
         | InterpreterEvent::ActionFinished(_)
+        | InterpreterEvent::ReasoningDelta(_)
         | InterpreterEvent::TurnFinished {
             turn: _,
             outcome: _,

@@ -30,6 +30,7 @@ pub fn runtime_event_value(event: &InterpreterEvent) -> Value {
         }),
         InterpreterEvent::AssistantText(text) => json!({"kind": "assistant_text", "text": text}),
         InterpreterEvent::AssistantDelta(text) => json!({"kind": "assistant_delta", "text": text}),
+        InterpreterEvent::ReasoningDelta(text) => json!({"kind": "reasoning_delta", "text": text}),
         InterpreterEvent::ShellCommand(command) => {
             json!({"kind": "shell_command", "command": command})
         }
