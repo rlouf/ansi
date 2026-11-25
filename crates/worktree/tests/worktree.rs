@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ansi_worktree::{
-    ChildWorkspace, IsolatedWorktree, LandingOutcome, LandingPolicy, PreparedDelivery,
-    WorktreeErrorKind, WriteScope, recover_landing,
+    ApplyConflictPolicy, ChildWorkspace, IsolatedWorktree, LandingOutcome, LandingPolicy,
+    PreparedDelivery, StageLandingOutcome, StageLandingPolicy, StagedWorkspace, WorktreeErrorKind,
+    WriteScope, recover_landing,
 };
 use tempfile::tempdir;
 
@@ -366,5 +367,140 @@ fn non_checked_out_target_branch_lands_without_disturbing_head() {
     assert_eq!(
         fs::read_to_string(repo.join("src/lib.rs")).unwrap(),
         "uncommitted feature edit\n"
+    );
+}
+
+#[test]
+fn staged_workspace_works_on_non_git_directories_with_three_way_merge_and_scope() {
+    let dir = tempdir().unwrap();
+    let notes = dir.path().join("vault");
+    fs::create_dir_all(notes.join("docs")).unwrap();
+    fs::write(
+        notes.join("docs/plan.md"),
+        "line 1\nline 2\nline 3\nline 4\nline 5\n",
+    )
+    .unwrap();
+    fs::write(notes.join("secret.txt"), "do not touch\n").unwrap();
+
+    // Two concurrent stages on a NON-git directory.
+    let stage_a = StagedWorkspace::begin(&notes, vec![]).unwrap();
+    let stage_b = StagedWorkspace::begin(&notes, vec![]).unwrap();
+
+    // Stage A edits top of docs/plan.md and lands via Apply (ThreeWay).
+    fs::write(
+        stage_a.path().join("docs/plan.md"),
+        "LINE 1 (A)\nline 2\nline 3\nline 4\nline 5\n",
+    )
+    .unwrap();
+    let scope = WriteScope::paths(["docs/*.md"]).unwrap();
+    let out_a = stage_a
+        .land(
+            &scope,
+            &StageLandingPolicy::Apply {
+                on_conflict: ApplyConflictPolicy::ThreeWay,
+            },
+        )
+        .unwrap();
+    assert!(matches!(out_a, StageLandingOutcome::Applied { .. }));
+
+    // Stage B edits bottom of docs/plan.md AND tries to touch secret.txt -> scope rejects!
+    fs::write(
+        stage_b.path().join("docs/plan.md"),
+        "line 1\nline 2\nline 3\nline 4\nLINE 5 (B)\n",
+    )
+    .unwrap();
+    fs::write(stage_b.path().join("secret.txt"), "oops\n").unwrap();
+    let err = stage_b.validate_scope(&scope).unwrap_err();
+    assert_eq!(
+        err.kind(),
+        &WorktreeErrorKind::OutOfScope {
+            paths: vec!["secret.txt".to_owned()]
+        }
+    );
+
+    // Fix out-of-scope edit, then three-way merge lands cleanly over Stage A!
+    fs::write(stage_b.path().join("secret.txt"), "do not touch\n").unwrap();
+    let out_b = stage_b
+        .land(
+            &scope,
+            &StageLandingPolicy::Apply {
+                on_conflict: ApplyConflictPolicy::ThreeWay,
+            },
+        )
+        .unwrap();
+    let StageLandingOutcome::Applied { report, files, .. } = out_b else {
+        panic!("expected Applied");
+    };
+    assert_eq!(report.merged, 1);
+    assert_eq!(files, vec!["docs/plan.md"]);
+    assert_eq!(
+        fs::read_to_string(notes.join("docs/plan.md")).unwrap(),
+        "LINE 1 (A)\nline 2\nline 3\nline 4\nLINE 5 (B)\n"
+    );
+}
+
+#[test]
+fn staged_workspace_supports_preview_staleness_and_git_commit_export() {
+    let dir = tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    let scope = WriteScope::paths(["docs/*.md"]).unwrap();
+
+    // 1. merge_preview + commit_previewed refuses stale previews.
+    let stage = StagedWorkspace::begin(&repo, vec![]).unwrap();
+    fs::write(stage.path().join("docs/preview.md"), "verified\n").unwrap();
+    let (_report, merged) = stage.merge_preview(ApplyConflictPolicy::ThreeWay).unwrap();
+    assert_eq!(
+        fs::read_to_string(merged.join("docs/preview.md")).unwrap(),
+        "verified\n"
+    );
+    // Simulate another writer landing onto base -> preview becomes stale!
+    fs::write(repo.join("docs/other.md"), "concurrent\n").unwrap();
+    let stale_err = stage.commit_previewed().unwrap_err();
+    assert_eq!(stale_err.kind(), &WorktreeErrorKind::Precondition);
+
+    // 2. GitCommit exports a stagefs pack and lands a clean commit onto main.
+    let git_stage = StagedWorkspace::begin(&repo, vec![]).unwrap();
+    // Host `.git` is isolated (not copied into work/).
+    assert!(!git_stage.path().join(".git").exists());
+    fs::write(git_stage.path().join("docs/from-stage.md"), "via stagefs\n").unwrap();
+    let outcome = git_stage
+        .land(
+            &scope,
+            &StageLandingPolicy::GitCommit {
+                target_branch: "main".to_owned(),
+                commit_message: "land staged doc".to_owned(),
+                delivery_id: Some("stage-deliv-1".to_owned()),
+                push: false,
+            },
+        )
+        .unwrap();
+    let StageLandingOutcome::Git {
+        git:
+            LandingOutcome::Committed {
+                base_commit_hash,
+                source_commit_hash,
+                landed_commit_hash,
+                ..
+            },
+        ..
+    } = outcome
+    else {
+        panic!("expected Git Committed outcome");
+    };
+    assert_eq!(git(&repo, &["rev-parse", "main"]), landed_commit_hash);
+    assert_eq!(
+        fs::read_to_string(repo.join("docs/from-stage.md")).unwrap(),
+        "via stagefs\n"
+    );
+    assert_eq!(
+        recover_landing(
+            &repo,
+            "main",
+            &base_commit_hash,
+            &source_commit_hash,
+            Some("stage-deliv-1"),
+        )
+        .unwrap(),
+        Some(landed_commit_hash)
     );
 }

@@ -563,7 +563,8 @@ pub(super) fn take_landing(
     match value {
         Value::Null => Ok(None),
         Value::String(mode) => match mode.as_str() {
-            "worktree" => Ok(Some(LandingPolicySpec::Worktree)),
+            "worktree" | "staged" => Ok(Some(LandingPolicySpec::Worktree)),
+            "apply" => Ok(Some(LandingPolicySpec::Apply)),
             "commit" => Ok(Some(LandingPolicySpec::Commit {
                 target_branch: None,
                 commit_message: None,
@@ -571,15 +572,19 @@ pub(super) fn take_landing(
             })),
             _ => Err(invalid_field(
                 "landing",
-                "expected 'worktree', 'commit', or a landing object",
+                "expected 'staged', 'worktree', 'apply', 'commit', or a landing object",
             )),
         },
         Value::Object(mut object) => {
             let mode = take_nested_required_string(&mut object, "mode", "landing")?;
             match mode.as_str() {
-                "worktree" => {
+                "worktree" | "staged" => {
                     reject_unknown_fields(&object, &[], "landing")?;
                     Ok(Some(LandingPolicySpec::Worktree))
+                }
+                "apply" => {
+                    reject_unknown_fields(&object, &[], "landing")?;
+                    Ok(Some(LandingPolicySpec::Apply))
                 }
                 "commit" => {
                     reject_unknown_fields(

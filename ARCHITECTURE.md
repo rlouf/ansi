@@ -89,9 +89,11 @@ gone if the reader falls behind, which is what transient means.
 ## The runtime
 
 The **runtime** (`host/runtime.rs`) is a handle to one actor thread and a
-few worker threads. Isolated Git worktrees, write-scope glob validation,
-and landing policies live in the **worktree** crate (`crates/worktree`),
-shared by delegated child snapshots and event-driven daemon runs. The actor
+few worker threads. Copy-on-write staged workspaces (backed by vendored
+`vendor/stagefs`, with 3-way merge and WAL recovery so workspaces need not be
+Git repositories), Git worktree export, write-scope glob validation, and
+landing policies live in the **worktree** crate (`crates/worktree`), shared by
+delegated child snapshots and event-driven daemon runs. The actor
 (`runtime/actor.rs`) owns the writing
 database connection and a mailbox. Every command that changes durable
 state passes through that mailbox in order, and the actor drains the

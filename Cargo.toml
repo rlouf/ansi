@@ -7,7 +7,7 @@ license.workspace = true
 
 [workspace]
 members = ["crates/*"]
-exclude = ["vendor/rs9p"]
+exclude = ["vendor/rs9p", "vendor/stagefs"]
 resolver = "2"
 
 [workspace.package]
@@ -23,6 +23,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace.dependencies]
 rs9p = { path = "vendor/rs9p" }
+stagefs = { path = "vendor/stagefs" }
 async-trait = "0.1"
 futures-util = "0.3"
 nix = "0.31"

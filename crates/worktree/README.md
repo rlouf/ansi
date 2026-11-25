@@ -4,17 +4,20 @@
 **write-scope enforcement** (`WriteScope`) from **how completed work lands**
 (`LandingPolicy`).
 
-It owns two closely related surfaces:
+It owns three closely related surfaces:
 
+- [`StagedWorkspace`] (backed by vendored `stagefs`) — CoW-clones any workspace
+  (Git or non-Git) into isolated `orig/` + `work/` trees, computes BLAKE3
+  content-addressed [`Changeset`]s, enforces [`WriteScope`], supports
+  `assert_read` premises and `merge_preview` → `commit_previewed` verification,
+  and lands via WAL-backed three-way merge (`Apply`), retained review
+  (`Staged`), or exported Git commits/branches (`GitCommit` / `GitBranch`).
 - [`ChildWorkspace`] — snapshots the invoking tree (including dirty edits and
   non-ignored untracked files without mutating the parent index) for delegated
   child sessions whose branches stay retained for review.
-- [`IsolatedWorktree`] — prepares a clean worktree from a target branch, checks
-  every changed or untracked path against a [`WriteScope`], squashes edits into
-  one commit with an `Ansi-Delivery` recovery trailer, lands the result under a
-  [`LandingPolicy`] (`KeepWorktree`, `Commit`, or `Branch`), preserves the
-  worktree on merge conflict, and detects already-landed commits after a crash
-  via [`recover_landing`].
+- [`IsolatedWorktree`] — low-level Git worktree squash, cherry-pick, branch
+  push, conflict preservation, and post-crash [`recover_landing`] used by
+  Git-based landing policies.
 
 Nothing in this crate touches SQLite, 9P, models, or the runtime actor.
 
