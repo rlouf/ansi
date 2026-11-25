@@ -51,7 +51,7 @@ see.
 The **server** (`host/server.rs`) owns one runtime for one state directory,
 binds that socket, and mounts the root (`host/root.rs`): `status` and
 `ctl`; `journal/` with one event, one object, and one queue item per path,
-every attempt, `publish`, and `query`, the one file that takes a question,
+every attempt, `publish`, `requeue`, `stream`, and `query`, the one file that takes a question,
 because a filtered read of events is the one thing a directory cannot
 answer; `sessions/`, every session as the directory `/agents/self` shows
 it, with `index`, one line per session for a picker or a resume to read

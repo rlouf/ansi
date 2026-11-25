@@ -9,7 +9,7 @@ mod load;
 use std::collections::HashSet;
 
 use ansi_journal::Event;
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{Map, Value};
 
 pub(super) use self::index::{
@@ -18,8 +18,8 @@ pub(super) use self::index::{
 use self::load::queue_status_and_target;
 pub(super) use self::load::{load_queue_item, load_queue_items, load_session_queue_items};
 use super::journal::{
-    append_lifecycle_candidate, entry_by_field, same_lifecycle_intention, same_logical_event,
-    validate_event_identity,
+    append_lifecycle_candidate, append_runtime_event, entry_by_field, same_lifecycle_intention,
+    same_logical_event, validate_event_identity,
 };
 use super::projection::index_event;
 use super::{Dispatch, DispatchError, database_error};
@@ -176,6 +176,107 @@ impl Dispatch {
             event_ids.push(event_id);
         }
         Ok(event_ids)
+    }
+
+    /// Re-enqueues a terminal failed, cancelled, or dead-lettered queue item
+    /// by appending a `runtime.queue_item.available` fact marked `requeued`.
+    ///
+    /// Refuses items with a `started` or `ambiguous` `unsafe_to_retry` effect
+    /// unless `force` is `true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when the queue item is missing, not in a
+    /// requeueable status, blocked by an unsafe effect without `force`, or
+    /// persistence fails.
+    pub fn requeue_queue_item(
+        &mut self,
+        queue_item_id: &QueueItemId,
+        identity: RuntimeEventIdentity,
+        force: bool,
+    ) -> Result<Event, DispatchError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| database_error("begin requeue", error))?;
+        let Some(queue_item) = load_queue_item(&transaction, queue_item_id.as_str())? else {
+            return Err(DispatchError::InvalidCoordinationInput {
+                field: "queue_item_id",
+            });
+        };
+        if !matches!(
+            queue_item.status,
+            QueueItemStatus::DeadLettered | QueueItemStatus::Failed | QueueItemStatus::Cancelled
+        ) {
+            return Err(DispatchError::InvalidCoordinationInput { field: "status" });
+        }
+        if !force {
+            let has_unsafe_blocker = transaction
+                .query_row(
+                    "SELECT 1 FROM effects
+                     WHERE queue_item_id = ?1
+                       AND semantics = 'unsafe_to_retry'
+                       AND status IN ('started', 'ambiguous')
+                     LIMIT 1",
+                    [queue_item.id.as_str()],
+                    |_row| Ok(()),
+                )
+                .optional()
+                .map_err(|database| {
+                    database_error("check unsafe effect before requeue", database)
+                })?;
+            if has_unsafe_blocker.is_some() {
+                return Err(DispatchError::InvalidCoordinationInput {
+                    field: "unsafe_effect",
+                });
+            }
+        }
+        let input = entry_by_field(&transaction, "event_id", &queue_item.event_id)?
+            .ok_or(DispatchError::CorruptProjection {
+                table: "queue_items",
+                field: "event_id",
+            })?
+            .event;
+        let mut payload = queue_item_payload(&queue_item, QueueItemStatus::Available);
+        payload.insert("requeued".to_owned(), Value::Bool(true));
+        if !queue_item.lock_keys.is_empty() {
+            payload.insert(
+                "lock_keys".to_owned(),
+                Value::Array(
+                    queue_item
+                        .lock_keys
+                        .iter()
+                        .map(|key| Value::String(key.clone()))
+                        .collect(),
+                ),
+            );
+        }
+        let event = Event {
+            id: identity.id().to_owned(),
+            event_type: "runtime.queue_item.available".to_owned(),
+            source: "ansi".to_owned(),
+            payload,
+            idempotency_key: Some(format!(
+                "queue_item:{}:requeue:{}",
+                queue_item.id,
+                identity.id()
+            )),
+            caused_by: Some(queue_item.event_id.clone()),
+            session_id: queue_item
+                .session_id
+                .as_ref()
+                .map(ToString::to_string)
+                .or(input.session_id),
+            run_id: input.run_id,
+            turn_id: input.turn_id,
+            timestamp_ms: identity.timestamp_ms(),
+            cursor: None,
+        };
+        let retained = append_runtime_event(&transaction, event)?.event;
+        transaction
+            .commit()
+            .map_err(|error| database_error("commit requeue", error))?;
+        Ok(retained)
     }
 }
 

@@ -56,6 +56,8 @@ socket.
 | `ctl` | control | `{"op":"serve"}` loads the workspace's agents and serves them; `{"op":"reload"}` loads them for future ingress; `{"op":"shutdown"}` stops the host after replying |
 | `journal/publish` | control | one fact from outside the runtime per line, routed by the project's rules; answered with the retained event's identity. A fact about a session is refused here; its `ctl` takes it |
 | `journal/query` | control | an event filter as one line; answered with the matching events, one per line, in cursor order |
+| `journal/requeue` | control | `{"queue_item_id":ID,"force"?:BOOL}` re-enqueues a terminal failed, cancelled, or dead-lettered queue item |
+| `journal/stream` | stream | every durable journal event in cursor order, one per line; the first read's offset is the cursor to start after, and reads past the end wait for new commits |
 | `journal/events/{event}` | file | one event, as `journal-v0` defines it. The directory is not listable: a client asks for the id it holds |
 | `journal/objects/{object}` | file | one content-addressed object. Not listable |
 | `journal/queue/{queue_item}/item.json` | file | a queue item |

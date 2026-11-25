@@ -9,6 +9,7 @@ mod delegation;
 mod entry;
 mod inspect;
 mod observer;
+mod ops;
 mod output;
 mod paths;
 mod plugins;

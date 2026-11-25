@@ -187,6 +187,51 @@ impl Dispatch {
         Ok(chain)
     }
 
+    /// Returns the oldest reachable causal root event for `event_id`, or `None`
+    /// when `event_id` does not exist in the journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when a retained entry cannot be read.
+    pub fn causal_root(&self, event_id: &str) -> Result<Option<Event>, DispatchError> {
+        Ok(self.causal_chain(event_id)?.into_iter().next())
+    }
+
+    /// Returns every reachable causal descendant of `event_id` in cursor order.
+    ///
+    /// Traversal is cycle-safe; `event_id` itself is not included in the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when retained entries cannot be read.
+    pub fn causal_descendants(
+        &self,
+        event_id: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<Event>, DispatchError> {
+        if self.get_event(event_id)?.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut visited = HashSet::new();
+        visited.insert(event_id.to_owned());
+        let mut frontier = std::collections::VecDeque::new();
+        frontier.push_back(event_id.to_owned());
+        let mut descendants = Vec::new();
+        while let Some(parent_id) = frontier.pop_front() {
+            for child in self.children(&parent_id, None)? {
+                if visited.insert(child.id.clone()) {
+                    frontier.push_back(child.id.clone());
+                    descendants.push(child);
+                }
+            }
+        }
+        descendants.sort_by_key(|event| event.cursor.unwrap_or(u64::MAX));
+        if let Some(limit) = limit {
+            descendants.truncate(limit);
+        }
+        Ok(descendants)
+    }
+
     /// Reconstructs and verifies every retained journal-v0 proof value.
     ///
     /// # Errors

@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use ansi_dispatch::{Dispatch, DispatchError, QueueItemId};
 use ansi_journal::EventFilter;
-use ansi_ninep::{Control, Entry, Listing, View};
+use ansi_ninep::{Control, Entry, Listing, Reader, Stream, View, Wake};
 use serde_json::{Value, json};
 
 use super::agents::Directories;
@@ -70,6 +70,14 @@ pub(crate) fn entries(
                 (
                     "query".to_owned(),
                     Entry::Control(Arc::new(Query(Arc::clone(state)))),
+                ),
+                (
+                    "requeue".to_owned(),
+                    Entry::Control(Arc::new(Requeue(Arc::clone(state)))),
+                ),
+                (
+                    "stream".to_owned(),
+                    Entry::Stream(Arc::new(JournalStream(Arc::clone(state)))),
                 ),
                 (
                     "events".to_owned(),
@@ -248,6 +256,91 @@ impl Control for Query {
         lines(read(&self.0, move |dispatch| {
             dispatch.list_events(&filter)
         })?)
+    }
+}
+
+/// `journal/requeue`: re-enqueues a terminal failed, cancelled, or
+/// dead-lettered queue item through the runtime actor.
+struct Requeue(Arc<ApplicationState>);
+
+impl Control for Requeue {
+    fn write(&self, line_bytes: &[u8]) -> io::Result<Vec<u8>> {
+        let result = self
+            .0
+            .requeue_queue_item(record(line_bytes)?)
+            .map_err(io::Error::other)?;
+        Ok(line(&result))
+    }
+}
+
+/// `journal/stream`: every durable journal event in cursor order as a growing
+/// JSONL stream. The offset of the first read is the cursor to start after.
+struct JournalStream(Arc<ApplicationState>);
+
+impl Stream for JournalStream {
+    fn open(&self) -> io::Result<Box<dyn Reader>> {
+        Ok(Box::new(JournalStreamReader {
+            state: Arc::clone(&self.0),
+            base: None,
+            served: 0,
+            next_cursor: 0,
+            buffered: Vec::new(),
+        }))
+    }
+}
+
+struct JournalStreamReader {
+    state: Arc<ApplicationState>,
+    base: Option<u64>,
+    served: u64,
+    next_cursor: u64,
+    buffered: Vec<u8>,
+}
+
+impl Reader for JournalStreamReader {
+    fn read(&mut self, offset: u64, count: u32) -> io::Result<Option<Vec<u8>>> {
+        let base = match self.base {
+            Some(base) => base,
+            None => {
+                self.base = Some(offset);
+                self.next_cursor = offset;
+                offset
+            }
+        };
+        if offset.checked_sub(base) != Some(self.served) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "journal/stream must be read sequentially from the first offset",
+            ));
+        }
+        if self.buffered.is_empty() {
+            let after = self.next_cursor;
+            let events = read(&self.state, move |dispatch| {
+                dispatch.list_events(&EventFilter {
+                    after_cursor: Some(after),
+                    limit: Some(128),
+                    ..EventFilter::default()
+                })
+            })?;
+            if events.is_empty() {
+                return Ok(None);
+            }
+            for event in &events {
+                if let Some(cursor) = event.cursor {
+                    self.next_cursor = self.next_cursor.max(cursor);
+                }
+                serde_json::to_writer(&mut self.buffered, event).map_err(io::Error::other)?;
+                self.buffered.push(b'\n');
+            }
+        }
+        let taken = (count as usize).min(self.buffered.len());
+        let bytes: Vec<u8> = self.buffered.drain(..taken).collect();
+        self.served += bytes.len() as u64;
+        Ok(Some(bytes))
+    }
+
+    fn wake(&self) -> Wake {
+        self.state.runtime().readers_wake()
     }
 }
 

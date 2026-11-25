@@ -185,7 +185,17 @@ pub(in crate::sqlite) fn index_queue_item(
             .optional()
             .map_err(|database| database_error("check pending cancellation", database))?
             .is_some();
-    if !closes_unbound_barrier && !cancels_pending_item {
+    let requeues_terminal_item = event.payload.get("requeued") == Some(&Value::Bool(true))
+        && status == QueueItemStatus::Available
+        && matches!(
+            previous_status,
+            Some(
+                QueueItemStatus::DeadLettered
+                    | QueueItemStatus::Failed
+                    | QueueItemStatus::Cancelled
+            )
+        );
+    if !closes_unbound_barrier && !cancels_pending_item && !requeues_terminal_item {
         QueueItemStatus::validate_transition(previous_status, status)?;
     }
 
@@ -248,6 +258,18 @@ pub(in crate::sqlite) fn index_queue_item(
             ],
         )
         .map_err(|error| database_error("project queue lifecycle", error))?;
+    if requeues_terminal_item {
+        connection
+            .execute(
+                "UPDATE queue_items
+                 SET cancel_requested_event_id = NULL,
+                     cancel_requested_at = NULL,
+                     cancel_reason = NULL
+                 WHERE queue_item_id = ?1",
+                params![queue_item_id.as_str()],
+            )
+            .map_err(|error| database_error("clear requeued cancellation state", error))?;
+    }
     Ok(())
 }
 
