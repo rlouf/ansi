@@ -53,8 +53,8 @@ fn every_tree(depth: usize) -> Vec<Tree> {
         let mut next = Vec::new();
         for inserts in &layer {
             let tree = build(inserts);
-            for parent in 0..tree.nodes.len() {
-                if !matches!(tree.nodes[parent].content, Content::Directory(_)) {
+            for (parent, node) in tree.nodes.iter().enumerate() {
+                if !matches!(node.content, Content::Directory(_)) {
                     continue;
                 }
                 for name in NAMES {
