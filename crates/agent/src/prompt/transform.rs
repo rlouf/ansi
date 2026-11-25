@@ -54,7 +54,7 @@ fn should_structurally_trim(component: &PromptComponent, max_content_chars: usiz
         return false;
     }
     let name = event_text(&component.data, "source_tool_name");
-    if name != "read" && name != "grep" {
+    if name != "read" && name != "grep" && name != "bash" {
         return false;
     }
     component_message_content(component).chars().count() > max_content_chars

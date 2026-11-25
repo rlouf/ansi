@@ -132,17 +132,22 @@ pub(crate) struct ResolvedModel {
     source: ProfileSource,
 }
 
-/// Resolves an agent model profile or the host default profile.
+/// Resolves an agent model profile or the host default profile, applying any
+/// per-agent `thinking` override declared on [`ModelSpec`].
 pub(crate) fn resolve(
     agent: Option<&ModelSpec>,
     project_root: &Path,
     session: &str,
 ) -> Result<ResolvedModel, String> {
-    let resolved = match agent {
-        Some(profile) => named_profile(profile.profile(), project_root)?,
+    let resolved = match agent.and_then(ModelSpec::profile) {
+        Some(profile) => named_profile(profile, project_root)?,
         None => default_profile(project_root)?,
     };
-    let selected = resolve_profile_selection(&resolved.profile, session, |name| env::var(name))?;
+    let mut selected =
+        resolve_profile_selection(&resolved.profile, session, |name| env::var(name))?;
+    if let Some(thinking) = agent.and_then(|spec| spec.thinking.as_deref()) {
+        selected.thinking = Some(thinking.to_owned());
+    }
     Ok(ResolvedModel {
         selection: selected,
         source: resolved.source,
@@ -157,16 +162,23 @@ pub(crate) fn selection(
     agent: Option<&ModelSpec>,
     project_root: &Path,
 ) -> Result<ModelSelection, String> {
-    let resolved = match agent {
-        Some(profile) => named_profile(profile.profile(), project_root)?,
+    let resolved = match agent.and_then(ModelSpec::profile) {
+        Some(profile) => named_profile(profile, project_root)?,
         None => default_profile(project_root)?,
     };
-    selection_from_profile(&resolved.profile)
+    let mut selected = selection_from_profile(&resolved.profile)?;
+    if let Some(thinking) = agent.and_then(|spec| spec.thinking.as_deref()) {
+        selected.thinking = Some(thinking.to_owned());
+    }
+    Ok(selected)
 }
 
 /// Validates one explicit native model profile without contacting its endpoint.
 pub(crate) fn validate_profile(profile: &ModelSpec, project_root: &Path) -> Result<(), String> {
-    let resolved = named_profile(profile.profile(), project_root)?;
+    let Some(name) = profile.profile() else {
+        return Ok(());
+    };
+    let resolved = named_profile(name, project_root)?;
     let _selection = selection_from_profile(&resolved.profile)?;
     Ok(())
 }
@@ -184,15 +196,13 @@ pub(crate) async fn check_project(revision: &ProjectRevision) -> Result<Vec<Stri
         selections
             .entry(selection_key(&selection))
             .or_insert(selection);
-        if agent.model.is_some() && resolved.source == ProfileSource::Local {
+        if let Some(profile_name) = agent.model.as_ref().and_then(ModelSpec::profile)
+            && resolved.source == ProfileSource::Local
+        {
             warnings.insert(format!(
                 "agent {:?} uses local model profile {:?}; add it to {}",
                 agent.slug,
-                agent
-                    .model
-                    .as_ref()
-                    .map(ModelSpec::profile)
-                    .unwrap_or_default(),
+                profile_name,
                 project_config_path(revision.project_root()).display(),
             ));
         }
@@ -243,6 +253,7 @@ async fn verify(selection: &ModelSelection) -> Result<(), String> {
         selected_model: Some(selection.name.clone()),
         session_id: Some("ansi-check".to_owned()),
         thinking: selection.thinking.clone(),
+        temperature: None,
     };
     let request = ModelRequest {
         api: Some(selection.api.clone()),

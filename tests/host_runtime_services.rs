@@ -382,6 +382,8 @@ fn invocation_inputs(project_directory: PathBuf) -> InvocationInputs {
         model_session_id: Some("model-session-1".to_owned()),
         max_model_calls: 7,
         max_tokens: 512,
+        temperature: None,
+        timeline_tail_limit: None,
         tool_choice: json!({"type": "function", "function": {"name": "deliver"}}),
         source_queue_item_id: Some("queue-item-1".to_owned()),
         effect_scope: Some("attempt-1".to_owned()),
@@ -826,6 +828,8 @@ fn prepared_agent_preserves_the_verified_authored_projection() {
         model_url,
         model_api,
         thinking,
+        temperature,
+        timeline_tail_limit,
         model_session_id,
         max_tokens,
         tool_choice,
@@ -862,6 +866,8 @@ fn prepared_agent_preserves_the_verified_authored_projection() {
     assert_eq!(allowed_ids, ["ansi.bash"]);
     assert_eq!(runtime_controls, ansi_agent::RuntimeControls::Enabled);
     assert_eq!(max_model_calls, 7);
+    assert_eq!(temperature, None);
+    assert_eq!(timeline_tail_limit, None);
     assert_eq!(model_name.as_deref(), Some("project-model"));
     assert_eq!(
         model_url.as_deref(),

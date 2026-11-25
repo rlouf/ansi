@@ -373,7 +373,8 @@ fn validate_agent_declaration(spec: &AgentSpec) -> Result<(), ManifestError> {
         ));
     }
     if let Some(model) = &spec.model
-        && model.profile().trim().is_empty()
+        && let Some(profile) = model.profile()
+        && profile.trim().is_empty()
     {
         return Err(invalid_agent(
             spec,

@@ -64,10 +64,19 @@ pub fn anthropic_request(input: &ModelInput) -> Result<Map<String, Value>, Agent
         );
     }
     if let Some(budget) = thinking_budget {
+        if let Some(temperature) = input.temperature
+            && (temperature - 1.0).abs() > f64::EPSILON
+        {
+            return Err(AgentError::model(
+                "model request failed: anthropic-messages requires temperature 1.0 (or omitted) when thinking is enabled",
+            ));
+        }
         body.insert(
             "thinking".to_owned(),
             json!({"type": "enabled", "budget_tokens": budget}),
         );
+    } else if let Some(temperature) = input.temperature {
+        body.insert("temperature".to_owned(), json!(temperature));
     }
     if !input.tools.is_empty() {
         let mut tools: Vec<Value> = input.tools.iter().map(translate_tool).collect();

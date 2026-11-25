@@ -10,27 +10,32 @@ use yaml_serde::Value as YamlValue;
 use crate::error::{AgentSpecError, SpecErrorKind};
 use crate::spec::{AgentSpec, JobsSpec, scheduled_event_type};
 
+mod agent_config;
 mod fields;
+mod merge;
 mod prompt;
 mod skill;
 
+use agent_config::{take_context, take_extends, take_limits, take_model};
 pub(crate) use fields::validate_write_pattern;
 use fields::{
     invalid_field, reject_unknown_fields, take_accepts, take_base_dir, take_bool, take_description,
-    take_executor, take_landing, take_locks, take_model, take_name, take_plugins, take_publishes,
-    take_retry, take_schedules, take_session, take_string_list, take_writes,
+    take_executor, take_landing, take_locks, take_name, take_plugins, take_publishes, take_retry,
+    take_schedules, take_session, take_string_list, take_writes,
 };
+pub use merge::merge_agent_specs;
 pub use prompt::{render_prompt, validate_prompt};
 pub use skill::{SkillResource, SkillSpec, parse_skill};
 
-/// Loads one authored agent from a Markdown file.
+/// Loads one authored agent from a Markdown file (`agents/<slug>.md`) or an
+/// agent directory (`agents/<slug>` containing `AGENT.md`, or `agents/<slug>/AGENT.md`).
 ///
-/// The filename stem supplies the agent slug. The file is read exactly once,
-/// and failures retain the supplied path for diagnostics.
+/// The file stem or directory name supplies the agent slug. The source file is
+/// read once, and failures retain the supplied path for diagnostics.
 ///
 /// # Errors
 ///
-/// Returns [`AgentSpecError`] when the path cannot be read, its filename does not
+/// Returns [`AgentSpecError`] when the path cannot be read, its name does not
 /// produce a valid slug, or its contents are invalid.
 ///
 /// [`AgentSpecError`]: crate::AgentSpecError
@@ -45,11 +50,11 @@ pub use skill::{SkillResource, SkillSpec, parse_skill};
 /// # Ok::<(), ansi_manifest::AgentSpecError>(())
 /// ```
 pub fn load_agent(path: &Path) -> Result<AgentSpec, AgentSpecError> {
-    let source = fs::read(path).map_err(|error| {
-        AgentSpecError::new(SpecErrorKind::Io, None, error.to_string()).with_path(path)
+    let (file_path, slug) = resolve_agent_path(path)?;
+    let source = fs::read(&file_path).map_err(|error| {
+        AgentSpecError::new(SpecErrorKind::Io, None, error.to_string()).with_path(&file_path)
     })?;
-    let slug = slug_from_path(path).map_err(|error| error.with_path(path))?;
-    parse_agent(slug, &source).map_err(|error| error.with_path(path))
+    parse_agent(&slug, &source).map_err(|error| error.with_path(&file_path))
 }
 
 /// Parses one authored agent from exact UTF-8 Markdown bytes.
@@ -83,6 +88,7 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
     let mut frontmatter = parse_frontmatter(frontmatter)?;
 
     let skills_inherit = !frontmatter.contains_key("skills");
+    let extends = take_extends(&mut frontmatter, &slug)?;
     let name = take_name(&mut frontmatter, &slug)?;
     let description = take_description(&mut frontmatter)?;
     let enabled = take_bool(&mut frontmatter, "enabled", true)?;
@@ -101,6 +107,15 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
     let max_model_calls = take_positive_integer(&mut frontmatter, "max_model_calls")?;
     let writes = take_writes(&mut frontmatter)?;
     let landing = take_landing(&mut frontmatter)?;
+    let context = take_context(&mut frontmatter)?;
+    let limits = take_limits(&mut frontmatter)?;
+
+    if max_model_calls.is_some() && limits.as_ref().and_then(|l| l.steps).is_some() {
+        return Err(invalid_field(
+            "limits",
+            "cannot specify both limits.steps and max_model_calls",
+        ));
+    }
 
     if !schedules.is_empty() {
         let scheduled = scheduled_event_type(&slug);
@@ -135,6 +150,9 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
         max_model_calls,
         writes,
         landing,
+        extends,
+        context,
+        limits,
         extensions: frontmatter,
     })
 }
@@ -306,6 +324,46 @@ fn yaml_number_to_json(value: &yaml_serde::Number) -> Result<Value, &'static str
         return Err("number is outside the JSON numeric domain");
     };
     Ok(Value::Number(value))
+}
+
+fn resolve_agent_path(path: &Path) -> Result<(std::path::PathBuf, String), AgentSpecError> {
+    if let Ok(metadata) = fs::symlink_metadata(path)
+        && metadata.file_type().is_dir()
+    {
+        let slug = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                AgentSpecError::new(
+                    SpecErrorKind::InvalidSlug,
+                    None,
+                    "the agent directory must have a UTF-8 name",
+                )
+                .with_path(path)
+            })?
+            .to_owned();
+        return Ok((path.join("AGENT.md"), slug));
+    }
+    if path.file_name().and_then(|name| name.to_str()) == Some("AGENT.md") {
+        let slug = path
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                AgentSpecError::new(
+                    SpecErrorKind::InvalidSlug,
+                    None,
+                    "AGENT.md must live inside a named agent directory",
+                )
+                .with_path(path)
+            })?
+            .to_owned();
+        return Ok((path.to_path_buf(), slug));
+    }
+    let slug = slug_from_path(path)
+        .map_err(|error| error.with_path(path))?
+        .to_owned();
+    Ok((path.to_path_buf(), slug))
 }
 
 fn slug_from_path(path: &Path) -> Result<&str, AgentSpecError> {

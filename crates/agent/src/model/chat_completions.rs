@@ -34,7 +34,10 @@ pub fn chat_completions_request(input: &ModelInput) -> Result<Map<String, Value>
         messages.push(Value::Object(filtered));
     }
     body.insert("messages".to_owned(), Value::Array(messages));
-    body.insert("temperature".to_owned(), json!(0.2));
+    body.insert(
+        "temperature".to_owned(),
+        json!(input.temperature.unwrap_or(0.2)),
+    );
     body.insert("max_tokens".to_owned(), json!(input.max_tokens));
     body.insert("stream_options".to_owned(), json!({"include_usage": true}));
     if input.thinking.as_deref() == Some("none") {

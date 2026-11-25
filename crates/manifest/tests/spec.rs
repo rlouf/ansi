@@ -98,11 +98,17 @@ fn complete_agent_matches_python_declaration_behavior() {
         max_model_calls,
         writes,
         landing,
+        extends,
+        context,
+        limits,
         extensions,
     } = spec;
     assert!(plugins.is_empty());
     assert_eq!(jobs, None);
     assert_eq!(max_model_calls, None);
+    assert_eq!(extends, None);
+    assert_eq!(context, None);
+    assert_eq!(limits, None);
 
     assert_eq!(slug, "slack-qa");
     assert_eq!(name, "Slack Q&A");

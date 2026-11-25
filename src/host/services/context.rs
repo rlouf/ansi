@@ -60,10 +60,10 @@ impl ContextView {
         for event in &invocation.timeline {
             history.push(json!({"id": event.get("id"), "type": event.get("type")}));
         }
-        let mut start = invocation
-            .timeline
-            .len()
-            .saturating_sub(TIMELINE_TAIL_LIMIT);
+        let tail_limit = invocation
+            .timeline_tail_limit
+            .unwrap_or(TIMELINE_TAIL_LIMIT);
+        let mut start = invocation.timeline.len().saturating_sub(tail_limit);
         while start < invocation.timeline.len()
             && invocation.timeline[start]
                 .get("type")
@@ -88,7 +88,7 @@ impl ContextView {
             serde_json::to_value(&prompt.components).map_err(io::Error::other)?;
         current["history"] = json!({
             "input_events": history,
-            "tail_limit": TIMELINE_TAIL_LIMIT,
+            "tail_limit": tail_limit,
             "selected_start_index": start,
             "excluded_prefix_events": &history[..start],
             "projection": "Selected events are projected to messages; unmatched tool exchanges and non-message events may be omitted. Component event_index values are relative to the selected history or the current run, as indicated by historical.",

@@ -410,7 +410,8 @@ impl AgentExecutor {
             sink: task.event_sink.clone(),
             workspace: effective_workspace,
         };
-        let mut executor = ansi_agent::ShellExecutor::new(commands);
+        let bash_limits = agent_bash_limits(&task.agent);
+        let mut executor = ansi_agent::ShellExecutor::new(commands).with_limits(bash_limits);
         let mut observer = RuntimeAgentObserver::new(task, Arc::clone(&self.environment));
         let mut recorder = RuntimeDraftRecorder::new(task.event_sink.clone());
         let mut ids = UuidIdSource::new("agent");
@@ -703,6 +704,20 @@ fn agent_invocation(
         working_directory: Some("/".to_owned()),
         runtime_controls: ansi_agent::RuntimeControls::Disabled,
     };
+    let max_model_calls = task
+        .agent
+        .effective_max_model_calls()
+        .and_then(|calls| usize::try_from(calls).ok())
+        .unwrap_or(25);
+    let max_tokens = task
+        .agent
+        .model
+        .as_ref()
+        .and_then(|spec| spec.max_tokens)
+        .unwrap_or(8_192);
+    let temperature = task.agent.model.as_ref().and_then(|spec| spec.temperature);
+    let timeline_tail_limit = task.agent.context.as_ref().and_then(|ctx| ctx.keep_turns);
+    let prompt_transform = agent_prompt_transform(&task.agent);
     let invocation = profile.invocation(crate::host::runtime_services::InvocationInputs {
         objective,
         timeline,
@@ -711,13 +726,11 @@ fn agent_invocation(
         home_directory: None,
         base_directory_override: Some(PathBuf::from(base_directory)),
         calendar_date: Utc::now().date_naive().to_string(),
-        max_model_calls: task
-            .agent
-            .max_model_calls
-            .and_then(|calls| usize::try_from(calls).ok())
-            .unwrap_or(25),
+        max_model_calls,
         model_session_id: Some(task.session_id.clone()),
-        max_tokens: 8_192,
+        max_tokens,
+        temperature,
+        timeline_tail_limit,
         tool_choice: Value::String("auto".to_owned()),
         effect_scope: Some(task.queue_item_id.clone()),
         source_queue_item_id: Some(task.queue_item_id.clone()),
@@ -727,11 +740,44 @@ fn agent_invocation(
         session_id: Some(task.session_id.clone()),
         run_id: Some(task.run_id.clone()),
         turn_id: task.event.turn_id.clone(),
-        prompt_transform: ansi_agent::PromptTransform::None,
+        prompt_transform,
         compaction_threshold_tokens: None,
         deadline_ms: None,
     });
     invocation.map_err(|error| execution_failed(error.to_string()))
+}
+
+fn agent_prompt_transform(agent: &AgentSpec) -> ansi_agent::PromptTransform {
+    let Some(context) = &agent.context else {
+        return ansi_agent::PromptTransform::None;
+    };
+    if let Some(max_content_chars) = context.trim_large_outputs {
+        return ansi_agent::PromptTransform::StructuralTrim { max_content_chars };
+    }
+    if let Some(max_tokens) = context.drop_oldest_tokens {
+        return ansi_agent::PromptTransform::DropOldest { max_tokens };
+    }
+    ansi_agent::PromptTransform::None
+}
+
+fn agent_bash_limits(agent: &AgentSpec) -> ansi_agent::BashLimits {
+    let mut limits = ansi_agent::BashLimits::default();
+    if let Some(timeout) = agent
+        .limits
+        .as_ref()
+        .and_then(|spec| spec.command_timeout_seconds)
+    {
+        limits.default_timeout_seconds = timeout;
+    }
+    if let Some(output) = agent.context.as_ref().and_then(|spec| spec.bash_output) {
+        limits.max_output_chars = output.max_chars;
+        limits.truncation = match output.truncation {
+            ansi_manifest::BashTruncationSpec::HeadTail => ansi_agent::BashTruncation::HeadTail,
+            ansi_manifest::BashTruncationSpec::Head => ansi_agent::BashTruncation::Head,
+            ansi_manifest::BashTruncationSpec::Tail => ansi_agent::BashTruncation::Tail,
+        };
+    }
+    limits
 }
 
 pub(in crate::host) fn agent_base_directory(agent: &AgentSpec, project_root: &Path) -> PathBuf {

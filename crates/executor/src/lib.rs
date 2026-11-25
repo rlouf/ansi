@@ -16,7 +16,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-pub use bash::bash;
+pub use bash::{BashLimits, BashTruncation, bash, bash_with_limits};
 pub use process::{CommandOutput, CommandRunner, SystemCommandRunner};
 
 /// Names a cooperative reason to stop work.
@@ -112,19 +112,60 @@ pub struct ShellContext {
 /// );
 /// ```
 pub fn bounded_output(text: &str, limit: usize) -> (String, bool) {
+    bounded_output_with_mode(text, limit, BashTruncation::HeadTail)
+}
+
+/// Bounds text according to the selected [`BashTruncation`] policy.
+///
+/// # Examples
+///
+/// ```
+/// use ansi_executor::{BashTruncation, bounded_output_with_mode};
+///
+/// assert_eq!(
+///     bounded_output_with_mode("012345", 4, BashTruncation::Head),
+///     ("0123\n... 2 characters truncated ...".to_owned(), true),
+/// );
+/// assert_eq!(
+///     bounded_output_with_mode("012345", 4, BashTruncation::Tail),
+///     ("... 2 characters truncated ...\n2345".to_owned(), true),
+/// );
+/// ```
+pub fn bounded_output_with_mode(text: &str, limit: usize, mode: BashTruncation) -> (String, bool) {
     let characters: Vec<char> = text.chars().collect();
     if characters.len() <= limit {
         return (text.to_owned(), false);
     }
-    let half = limit / 2;
-    let head: String = characters[..half].iter().collect();
-    let tail_start = characters.len().saturating_sub(half);
-    let tail: String = characters[tail_start..].iter().collect();
-    let omitted = characters.len() - head.chars().count() - tail.chars().count();
-    (
-        format!("{head}\n... {omitted} characters truncated ...\n{tail}"),
-        true,
-    )
+    match mode {
+        BashTruncation::HeadTail => {
+            let half = limit / 2;
+            let head: String = characters[..half].iter().collect();
+            let tail_start = characters.len().saturating_sub(half);
+            let tail: String = characters[tail_start..].iter().collect();
+            let omitted = characters.len() - head.chars().count() - tail.chars().count();
+            (
+                format!("{head}\n... {omitted} characters truncated ...\n{tail}"),
+                true,
+            )
+        }
+        BashTruncation::Head => {
+            let head: String = characters[..limit].iter().collect();
+            let omitted = characters.len() - limit;
+            (
+                format!("{head}\n... {omitted} characters truncated ..."),
+                true,
+            )
+        }
+        BashTruncation::Tail => {
+            let tail_start = characters.len().saturating_sub(limit);
+            let tail: String = characters[tail_start..].iter().collect();
+            let omitted = tail_start;
+            (
+                format!("... {omitted} characters truncated ...\n{tail}"),
+                true,
+            )
+        }
+    }
 }
 
 /// Builds the failed tool result every tool reports the same way.

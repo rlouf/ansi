@@ -138,7 +138,9 @@ actor's next refresh claims it.
 A claim becomes a run in `runtime/agent_execution.rs`. The actor spawns a
 worker thread carrying the task: the pinned project revision
 (`host/project_revision.rs`, compiled by the **manifest** crate from the
-project's declarations), the session's prior turns projected into a
+project's `agents/<slug>.md` files or `agents/<slug>/AGENT.md` directories,
+with optional `~/.ansi/agents/` fallback and `extends:` inheritance), the
+session's prior turns projected into a
 timeline (`host/timeline.rs`), and an event sink through which everything
 the run does is sent back to the actor to be journaled.
 

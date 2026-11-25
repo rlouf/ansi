@@ -248,3 +248,45 @@ fn opt_in_event_schemas_load_from_events_directory_and_affect_revision_id() {
     .expect("invalid schema");
     assert!(ProjectRevision::load(temporary.path()).is_err());
 }
+
+#[test]
+fn loads_directory_agents_resolves_extends_and_rejects_cycles_and_duplicates() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let agents = temporary.path().join("agents");
+    fs::create_dir(&agents).expect("agents directory");
+
+    // Base agent as a plain file.
+    fs::write(
+        agents.join("base.md"),
+        "---\ndescription: Base tuning.\ncontext:\n  keep_turns: 20\nlimits:\n  steps: 15\n---\nBase rule.\n",
+    )
+    .expect("base agent");
+
+    // Child agent as a directory (`agents/coder/AGENT.md`) extending `base`.
+    let coder_dir = agents.join("coder");
+    fs::create_dir(&coder_dir).expect("coder dir");
+    fs::write(
+        coder_dir.join("AGENT.md"),
+        "---\nextends: base\nlimits:\n  steps: 40\n---\nRepo rule.\n",
+    )
+    .expect("coder agent");
+
+    let revision = ProjectRevision::load(temporary.path()).expect("revision loads");
+    let coder = revision.agent("coder").expect("coder present");
+    assert_eq!(coder.extends, None);
+    assert_eq!(coder.effective_max_model_calls(), Some(40));
+    assert_eq!(coder.context.as_ref().and_then(|c| c.keep_turns), Some(20));
+    assert_eq!(coder.instructions, "Base rule.\n\nRepo rule.\n");
+
+    // Duplicate slug (`agents/coder.md` alongside `agents/coder/AGENT.md`) is rejected.
+    fs::write(agents.join("coder.md"), "---\n---\nDup.\n").expect("dup");
+    let dup_err = ProjectRevision::load(temporary.path()).unwrap_err();
+    assert!(dup_err.to_string().contains("duplicate slug"));
+    fs::remove_file(agents.join("coder.md")).unwrap();
+
+    // Cyclic extends (`a -> b -> a`) is rejected.
+    fs::write(agents.join("a.md"), "---\nextends: b\n---\nA.\n").unwrap();
+    fs::write(agents.join("b.md"), "---\nextends: a\n---\nB.\n").unwrap();
+    let cycle_err = ProjectRevision::load(temporary.path()).unwrap_err();
+    assert!(cycle_err.to_string().contains("cyclic"));
+}

@@ -1145,6 +1145,84 @@ fn declared_agents_run_with_their_own_instructions() {
 }
 
 #[test]
+fn directory_agent_extends_and_applies_grouped_model_knobs() {
+    let server = FakeServer::new(vec![assistant_stream("Extended.")]);
+    let workspace = Workspace::new(&server);
+    fs::create_dir_all(workspace.path().join("agents/base")).unwrap();
+    fs::write(
+        workspace.path().join("agents/base/AGENT.md"),
+        "---\nname: Base\ndescription: Base agent.\nmodel:\n  temperature: 0.7\nlimits:\n  steps: 4\n---\nBase rule.\n",
+    )
+    .unwrap();
+    fs::create_dir_all(workspace.path().join("agents/child")).unwrap();
+    fs::write(
+        workspace.path().join("agents/child/AGENT.md"),
+        "---\nname: Child\ndescription: Child agent.\nextends: base\n---\nChild rule.\n",
+    )
+    .unwrap();
+    let output = workspace
+        .command()
+        .args(["--ephemeral", "--agent", "child", "run"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "stderr: {}", stderr_of(&output));
+    let requests = server.finish(1);
+    let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("Base rule."), "{system}");
+    assert!(system.contains("Child rule."), "{system}");
+    assert_eq!(requests[0]["temperature"], json!(0.7));
+}
+
+#[test]
+fn global_default_agent_runs_by_default_and_raw_bypasses_it() {
+    let server = FakeServer::new(vec![
+        assistant_stream("From default."),
+        assistant_stream("From raw."),
+    ]);
+    let workspace = Workspace::new(&server);
+    let default_dir = workspace.home.path().join(".ansi/agents/default");
+    fs::create_dir_all(&default_dir).unwrap();
+    fs::write(
+        default_dir.join("AGENT.md"),
+        "---\nname: Default\ndescription: Global default agent.\nmodel:\n  temperature: 0.5\n---\nGLOBAL_DEFAULT_MARKER\n",
+    )
+    .unwrap();
+    let default_output = workspace
+        .command()
+        .args(["--ephemeral", "hello"])
+        .output()
+        .unwrap();
+    assert!(
+        default_output.status.success(),
+        "stderr: {}",
+        stderr_of(&default_output)
+    );
+    let raw_output = workspace
+        .command()
+        .args(["--ephemeral", "--raw", "hello"])
+        .output()
+        .unwrap();
+    assert!(
+        raw_output.status.success(),
+        "stderr: {}",
+        stderr_of(&raw_output)
+    );
+    let requests = server.finish(2);
+    let default_system = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        default_system.contains("GLOBAL_DEFAULT_MARKER"),
+        "{default_system}"
+    );
+    assert_eq!(requests[0]["temperature"], json!(0.5));
+    let raw_system = requests[1]["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        !raw_system.contains("GLOBAL_DEFAULT_MARKER"),
+        "{raw_system}"
+    );
+    assert_eq!(requests[1]["temperature"], json!(0.2));
+}
+
+#[test]
 fn explicit_model_profile_overrides_default_locally_and_through_the_daemon() {
     for shell in [false, true] {
         let server = FakeServer::new(vec![assistant_stream("Selected.")]);

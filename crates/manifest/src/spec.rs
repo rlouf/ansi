@@ -222,28 +222,226 @@ pub enum LandingPolicySpec {
     },
 }
 
-/// Selects a named model profile for an authored agent.
+/// Selects a model profile and optional sampling/reasoning parameters for an
+/// authored agent.
+///
+/// Serializes as a plain profile string when only `profile` is set, preserving
+/// compatibility with shorthand `model: <profile>` declarations and existing
+/// conformance vectors, and as an object whenever additional fields are set.
 ///
 /// # Examples
 ///
 /// ```
 /// let model = ansi_manifest::ModelSpec::new("fast-local");
-/// assert_eq!(model.profile(), "fast-local");
+/// assert_eq!(model.profile(), Some("fast-local"));
 /// ```
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(transparent)]
-pub struct ModelSpec(String);
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelSpec {
+    /// Names the configured model profile when specified.
+    pub profile: Option<String>,
+    /// Sampling temperature override (0.0..=2.0).
+    pub temperature: Option<f64>,
+    /// Reasoning/thinking budget override (e.g. `none`, `low`, `medium`, `high`).
+    pub thinking: Option<String>,
+    /// Maximum output tokens per model call.
+    pub max_tokens: Option<u64>,
+}
 
 impl ModelSpec {
-    /// Creates a named model profile reference.
+    /// Creates a named model profile reference with default tuning options.
     pub fn new(profile: impl Into<String>) -> Self {
-        Self(profile.into())
+        Self {
+            profile: Some(profile.into()),
+            temperature: None,
+            thinking: None,
+            max_tokens: None,
+        }
     }
 
-    /// Returns the authored profile name.
-    pub fn profile(&self) -> &str {
-        &self.0
+    /// Returns the authored profile name when set.
+    pub fn profile(&self) -> Option<&str> {
+        self.profile.as_deref()
     }
+
+    /// Returns whether every model field is absent.
+    pub fn is_empty(&self) -> bool {
+        self.profile.is_none()
+            && self.temperature.is_none()
+            && self.thinking.is_none()
+            && self.max_tokens.is_none()
+    }
+
+    /// Returns a copy with `profile` replaced while preserving other tuning options.
+    pub fn with_profile(&self, profile: impl Into<String>) -> Self {
+        Self {
+            profile: Some(profile.into()),
+            temperature: self.temperature,
+            thinking: self.thinking.clone(),
+            max_tokens: self.max_tokens,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ModelSpecObject {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u64>,
+}
+
+impl Serialize for ModelSpec {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(profile) = &self.profile
+            && self.temperature.is_none()
+            && self.thinking.is_none()
+            && self.max_tokens.is_none()
+        {
+            return serializer.serialize_str(profile);
+        }
+        ModelSpecObject {
+            profile: self.profile.clone(),
+            temperature: self.temperature,
+            thinking: self.thinking.clone(),
+            max_tokens: self.max_tokens,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelSpec {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ModelSpecVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ModelSpecVisitor {
+            type Value = ModelSpec;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a model profile name string or model configuration object")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(ModelSpec::new(value))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(ModelSpec::new(value))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut profile = None;
+                let mut temperature = None;
+                let mut thinking = None;
+                let mut max_tokens = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "profile" => {
+                            if profile.is_some() {
+                                return Err(A::Error::duplicate_field("profile"));
+                            }
+                            profile = map.next_value()?;
+                        }
+                        "temperature" => {
+                            if temperature.is_some() {
+                                return Err(A::Error::duplicate_field("temperature"));
+                            }
+                            temperature = map.next_value()?;
+                        }
+                        "thinking" => {
+                            if thinking.is_some() {
+                                return Err(A::Error::duplicate_field("thinking"));
+                            }
+                            thinking = map.next_value()?;
+                        }
+                        "max_tokens" => {
+                            if max_tokens.is_some() {
+                                return Err(A::Error::duplicate_field("max_tokens"));
+                            }
+                            max_tokens = map.next_value()?;
+                        }
+                        other => {
+                            return Err(A::Error::unknown_field(
+                                other,
+                                &["profile", "temperature", "thinking", "max_tokens"],
+                            ));
+                        }
+                    }
+                }
+                Ok(ModelSpec {
+                    profile,
+                    temperature,
+                    thinking,
+                    max_tokens,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(ModelSpecVisitor)
+    }
+}
+
+/// Selects how oversized Bash command output is truncated before entering context.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BashTruncationSpec {
+    /// Preserves equal head and tail portions (the default).
+    #[default]
+    HeadTail,
+    /// Preserves the leading characters.
+    Head,
+    /// Preserves the trailing characters.
+    Tail,
+}
+
+/// Configures how much of each Bash command's stdout/stderr enters context.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BashOutputSpec {
+    /// Truncation policy applied when output exceeds `max_chars`.
+    #[serde(default)]
+    pub truncation: BashTruncationSpec,
+    /// Maximum characters retained per stream (stdout / stderr).
+    pub max_chars: usize,
+}
+
+/// Configures prompt context windowing, compaction, and Bash output capture.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextSpec {
+    /// Maximum historical timeline items retained in prompt construction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_turns: Option<usize>,
+    /// Replaces historical tool outputs larger than this character count with stubs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_large_outputs: Option<usize>,
+    /// Drops the oldest historical exchanges until approximate tokens fit this budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_oldest_tokens: Option<usize>,
+    /// Overrides per-stream Bash output capture limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bash_output: Option<BashOutputSpec>,
+}
+
+/// Configures per-turn execution limits for an authored agent.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsSpec {
+    /// Bounds model calls per invocation (aliases top-level `max_model_calls`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u64>,
+    /// Default Bash command timeout in seconds (1.0..=600.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_timeout_seconds: Option<f64>,
+    /// Maximum pre-finish hook rejections allowed per turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_retries: Option<u64>,
 }
 
 /// Overrides the retry policy for one agent.
@@ -423,8 +621,27 @@ pub struct AgentSpec {
     /// Overrides the project's workspace landing policy when authored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing: Option<LandingPolicySpec>,
+    /// Inherits configuration and instructions from another agent slug when authored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extends: Option<String>,
+    /// Configures prompt context windowing, compaction, and Bash output capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextSpec>,
+    /// Configures per-turn step, timeout, and hook-retry limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<LimitsSpec>,
     /// Preserves non-core frontmatter for later validation.
     pub extensions: Map<String, Value>,
+}
+
+impl AgentSpec {
+    /// Returns the authored step budget from `limits.steps` or legacy `max_model_calls`.
+    pub fn effective_max_model_calls(&self) -> Option<u64> {
+        self.limits
+            .as_ref()
+            .and_then(|limits| limits.steps)
+            .or(self.max_model_calls)
+    }
 }
 
 /// Identifies one canonical capability declaration.

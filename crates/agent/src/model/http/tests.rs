@@ -55,6 +55,7 @@ fn input() -> ModelInput {
         selected_model: Some("unit-model".to_owned()),
         session_id: Some("session-retry".to_owned()),
         thinking: None,
+        temperature: None,
     }
 }
 

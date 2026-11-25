@@ -53,6 +53,9 @@ pub struct ModelInput {
     pub session_id: Option<String>,
     /// Carries the resolved reasoning option.
     pub thinking: Option<String>,
+    /// Carries an optional sampling temperature override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
 }
 
 /// Carries provider selection metadata beside a normalized model input.

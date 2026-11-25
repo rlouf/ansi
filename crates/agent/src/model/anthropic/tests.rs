@@ -43,6 +43,7 @@ fn base_input() -> ModelInput {
         selected_model: Some("claude-sonnet-4-5".to_owned()),
         session_id: Some("session-1".to_owned()),
         thinking: None,
+        temperature: None,
     }
 }
 
@@ -527,4 +528,21 @@ async fn http_gateway_streams_anthropic_messages_and_populates_telemetry() {
             && raw.contains("anthropic-version: 2023-06-01")
             && !raw.contains("authorization:")
     );
+}
+
+#[test]
+fn temperature_is_emitted_without_thinking_and_guarded_with_thinking() {
+    let mut input = base_input();
+    input.temperature = Some(0.1);
+    let body = anthropic_request(&input).expect("request without thinking");
+    assert_eq!(body["temperature"], json!(0.1));
+
+    input.thinking = Some("low".to_owned());
+    let err = anthropic_request(&input).expect_err("non-1.0 temperature with thinking must fail");
+    assert!(err.to_string().contains("temperature"));
+
+    input.temperature = Some(1.0);
+    let body = anthropic_request(&input).expect("temperature 1.0 allowed with thinking");
+    assert!(body.get("temperature").is_none());
+    assert!(body.get("thinking").is_some());
 }

@@ -21,17 +21,18 @@ mod spec;
 
 pub use error::{AgentSpecError, ManifestError, ManifestErrorKind, SpecErrorKind};
 pub use parse::{
-    SkillResource, SkillSpec, load_agent, parse_agent, parse_skill, render_prompt, validate_prompt,
+    SkillResource, SkillSpec, load_agent, merge_agent_specs, parse_agent, parse_skill,
+    render_prompt, validate_prompt,
 };
 pub use spec::{
-    AgentProject, AgentProjectInput, AgentSpec, AgentValidationContext, CapabilityId,
-    CapabilitySpec, ConnectorOperation, ConnectorSpec, DeliverySemantics,
-    EXECUTION_MANIFEST_SCHEMA, EXECUTION_MANIFEST_VERSION, EgressBinding, EventRegistry,
-    ExecutionManifest, ExecutionManifestId, ExecutorProviderSpec, ExecutorSpec,
-    ImplementationFingerprint, IngressBinding, JobsSpec, LandingPolicySpec, ModelSelectionSpec,
-    ModelSpec, PROJECT_MANIFEST_SCHEMA, PROJECT_MANIFEST_VERSION, ProjectManifest,
-    ProjectRevisionId, RetrySpec, ScheduleEntry, WritesSpec, agent_accepts_event, compile_project,
-    execution_manifest, parse_connector, project_manifest, restore_execution_manifest,
-    restore_project_manifest, scheduled_event_type, validate_agent, verify_execution_manifest,
-    verify_project_manifest,
+    AgentProject, AgentProjectInput, AgentSpec, AgentValidationContext, BashOutputSpec,
+    BashTruncationSpec, CapabilityId, CapabilitySpec, ConnectorOperation, ConnectorSpec,
+    ContextSpec, DeliverySemantics, EXECUTION_MANIFEST_SCHEMA, EXECUTION_MANIFEST_VERSION,
+    EgressBinding, EventRegistry, ExecutionManifest, ExecutionManifestId, ExecutorProviderSpec,
+    ExecutorSpec, ImplementationFingerprint, IngressBinding, JobsSpec, LandingPolicySpec,
+    LimitsSpec, ModelSelectionSpec, ModelSpec, PROJECT_MANIFEST_SCHEMA, PROJECT_MANIFEST_VERSION,
+    ProjectManifest, ProjectRevisionId, RetrySpec, ScheduleEntry, WritesSpec, agent_accepts_event,
+    compile_project, execution_manifest, parse_connector, project_manifest,
+    restore_execution_manifest, restore_project_manifest, scheduled_event_type, validate_agent,
+    verify_execution_manifest, verify_project_manifest,
 };

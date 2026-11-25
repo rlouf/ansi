@@ -3,17 +3,54 @@
 use std::path::Path;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::{CommandOutput, CommandRunner, bounded_output, error_result, object, string_param};
+use super::{
+    CommandOutput, CommandRunner, bounded_output_with_mode, error_result, object, string_param,
+};
 use crate::{AbortSignal, ExecutionError, ShellContext};
 
 const DEFAULT_TIMEOUT_SECONDS: f64 = 120.0;
 const MAX_TIMEOUT_SECONDS: f64 = 600.0;
 const MAX_OUTPUT_CHARS: usize = 12_000;
 
-/// Runs the `bash` tool: one command line with an optional timeout in
-/// seconds, returning the result object the model reads.
+/// Selects how oversized Bash output is truncated before returning to the model.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BashTruncation {
+    /// Preserves equal head and tail portions (default).
+    #[default]
+    HeadTail,
+    /// Preserves leading characters.
+    Head,
+    /// Preserves trailing characters.
+    Tail,
+}
+
+/// Configurable per-agent bounds for Bash command execution and output capture.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct BashLimits {
+    /// Default timeout in seconds when the tool call omits `timeout`.
+    pub default_timeout_seconds: f64,
+    /// Maximum characters retained per stream (stdout / stderr).
+    pub max_output_chars: usize,
+    /// Truncation mode applied when a stream exceeds `max_output_chars`.
+    pub truncation: BashTruncation,
+}
+
+impl Default for BashLimits {
+    fn default() -> Self {
+        Self {
+            default_timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
+            max_output_chars: MAX_OUTPUT_CHARS,
+            truncation: BashTruncation::HeadTail,
+        }
+    }
+}
+
+/// Runs the `bash` tool with default [`BashLimits`]: one command line with an
+/// optional timeout in seconds, returning the result object the model reads.
 ///
 /// Tool-level failures, a missing command, a non-zero exit, or a timeout,
 /// are reported inside the result so the model can react.
@@ -28,11 +65,34 @@ pub fn bash<C: CommandRunner + ?Sized>(
     commands: &mut C,
     abort: &dyn AbortSignal,
 ) -> Result<Map<String, Value>, ExecutionError> {
+    bash_with_limits(
+        params,
+        base_directory,
+        context,
+        commands,
+        abort,
+        &BashLimits::default(),
+    )
+}
+
+/// Runs the `bash` tool with explicit [`BashLimits`].
+///
+/// # Errors
+///
+/// Returns [`ExecutionError`] when the run was aborted.
+pub fn bash_with_limits<C: CommandRunner + ?Sized>(
+    params: &Map<String, Value>,
+    base_directory: &Path,
+    context: &ShellContext,
+    commands: &mut C,
+    abort: &dyn AbortSignal,
+    limits: &BashLimits,
+) -> Result<Map<String, Value>, ExecutionError> {
     let command = string_param(params, "command");
     if command.trim().is_empty() {
         return Ok(error_result("missing-command", "missing command"));
     }
-    let timeout = timeout_seconds(params.get("timeout"));
+    let timeout = timeout_seconds(params.get("timeout"), limits.default_timeout_seconds);
     let output = match commands.run_shell(
         &command,
         base_directory,
@@ -46,19 +106,27 @@ pub fn bash<C: CommandRunner + ?Sized>(
         }
         Err(error) => return Ok(error_result("bash-failed", error.to_string())),
     };
-    Ok(render_output(&command, timeout, output))
+    Ok(render_output(&command, timeout, output, limits))
 }
 
-fn timeout_seconds(value: Option<&Value>) -> f64 {
+fn timeout_seconds(value: Option<&Value>, default_seconds: f64) -> f64 {
+    let default = default_seconds.clamp(1.0, MAX_TIMEOUT_SECONDS);
     let Some(value) = value.and_then(Value::as_f64) else {
-        return DEFAULT_TIMEOUT_SECONDS;
+        return default;
     };
     value.clamp(1.0, MAX_TIMEOUT_SECONDS)
 }
 
-fn render_output(command: &str, timeout: f64, output: CommandOutput) -> Map<String, Value> {
-    let (stdout, stdout_truncated) = bounded_output(&output.stdout, MAX_OUTPUT_CHARS);
-    let (stderr, stderr_truncated) = bounded_output(&output.stderr, MAX_OUTPUT_CHARS);
+fn render_output(
+    command: &str,
+    timeout: f64,
+    output: CommandOutput,
+    limits: &BashLimits,
+) -> Map<String, Value> {
+    let (stdout, stdout_truncated) =
+        bounded_output_with_mode(&output.stdout, limits.max_output_chars, limits.truncation);
+    let (stderr, stderr_truncated) =
+        bounded_output_with_mode(&output.stderr, limits.max_output_chars, limits.truncation);
     let text = direct_output_text(
         command,
         output.status,

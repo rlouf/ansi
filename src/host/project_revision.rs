@@ -10,12 +10,13 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ansi_dispatch::{EventPattern, Route, SessionRule};
-use ansi_manifest::{AgentSpec, EventRegistry, load_agent, parse_agent};
+use ansi_manifest::{AgentSpec, EventRegistry, parse_agent};
 use ansi_substrate::{canonical_json, hash_bytes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub use ansi_worktree::ChildWorkspace;
+mod agents;
 mod executors;
 pub use executors::{ExecutorProfile, ExecutorReuse};
 use executors::{default_executor_profiles, load_executor_profiles};
@@ -201,88 +202,37 @@ impl ProjectRevision {
         Self::from_agents(project_root, agents)
     }
 
-    /// Loads the agents declared under `<project_root>/agents`.
+    /// Loads the agents declared under `<project_root>/agents`, supporting
+    /// both `<slug>.md` files and `<slug>/AGENT.md` directories and resolving
+    /// `extends:` chains against workspace agents and `~/.ansi/agents/`.
     pub(crate) fn load_agents(
         project_root: &Path,
     ) -> Result<BTreeMap<String, AgentSpec>, ProjectError> {
-        let agents_directory = project_root.join("agents");
-        let directory_metadata = fs::symlink_metadata(&agents_directory).map_err(|error| {
-            ProjectError::new(format!(
-                "cannot inspect agents directory '{}': {error}",
-                agents_directory.display()
-            ))
-        })?;
-        if directory_metadata.file_type().is_symlink() || !directory_metadata.is_dir() {
-            return Err(ProjectError::new(format!(
-                "agents path is not a directory: {}",
-                agents_directory.display()
-            )));
-        }
+        agents::load_workspace_agents(project_root)
+    }
 
-        let mut paths = Vec::new();
-        let entries = fs::read_dir(&agents_directory).map_err(|error| {
-            ProjectError::new(format!(
-                "cannot read agents directory '{}': {error}",
-                agents_directory.display()
-            ))
-        })?;
-        for entry in entries {
-            let entry = entry.map_err(|error| {
-                ProjectError::new(format!(
-                    "cannot read an entry in '{}': {error}",
-                    agents_directory.display()
-                ))
-            })?;
-            let path = entry.path();
-            let file_type = entry.file_type().map_err(|error| {
-                ProjectError::new(format!(
-                    "cannot inspect agent entry '{}': {error}",
-                    path.display()
-                ))
-            })?;
-            if file_type.is_symlink() {
-                return Err(ProjectError::new(format!(
-                    "agent entry is a symbolic link: {}",
-                    path.display()
-                )));
-            }
-            if file_type.is_file() && path.extension().is_some_and(|extension| extension == "md") {
-                paths.push(path);
-            }
-        }
-        paths.sort();
-        if paths.is_empty() {
-            return Err(ProjectError::new(format!(
-                "agents directory contains no Markdown agents: {}",
-                agents_directory.display()
-            )));
-        }
+    /// Loads workspace agents plus `slug` from `~/.ansi/agents/` when absent
+    /// from the workspace, resolving `extends:` chains across both.
+    pub(crate) fn load_agents_for_slug(
+        project_root: &Path,
+        slug: &str,
+    ) -> Result<Option<agents::LoadedAgentSelection>, ProjectError> {
+        agents::load_agents_including_global(project_root, slug)
+    }
 
-        let mut agents = BTreeMap::new();
-        for path in paths {
-            let agent = load_agent(&path).map_err(|error| {
-                ProjectError::new(format!("cannot load agent '{}': {error}", path.display()))
-            })?;
-            if let Some((key, _value)) = agent.extensions.iter().next() {
-                return Err(ProjectError::new(format!(
-                    "cannot load agent '{}': unknown frontmatter key {key:?}",
-                    path.display()
-                )));
-            }
-            let slug = agent.slug.clone();
-            if agents.insert(slug.clone(), agent).is_some() {
-                return Err(ProjectError::new(format!(
-                    "agents directory defines duplicate slug {slug:?}"
-                )));
-            }
+    /// Loads the optional user-global `~/.ansi/agents/default` agent when present.
+    pub(crate) fn load_default_global_agent() -> Result<Option<AgentSpec>, ProjectError> {
+        agents::load_default_global_agent()
+    }
+
+    /// Loads and validates optional user-global agents under `~/.ansi/agents/`.
+    #[cfg(feature = "tui")]
+    pub(crate) fn load_global_agents() -> Result<BTreeMap<String, AgentSpec>, ProjectError> {
+        let raw_global = agents::load_global_agents()?;
+        if raw_global.is_empty() {
+            return Ok(raw_global);
         }
-        if !agents.values().any(|agent| agent.enabled) {
-            return Err(ProjectError::new(format!(
-                "agents directory has no enabled agents: {}",
-                agents_directory.display()
-            )));
-        }
-        Ok(agents)
+        agents::resolve_extends_map(&raw_global, &raw_global)
     }
 
     /// Reads and verifies the active project document when it exists.
@@ -538,7 +488,7 @@ impl ProjectRevision {
                             "active project '{}' has agent {:?} with unavailable model {:?}: {error}",
                             path.display(),
                             agent.slug,
-                            model.profile()
+                            model.profile().unwrap_or("default")
                         ))
                     },
                 )?;

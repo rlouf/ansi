@@ -51,12 +51,19 @@ const SHELL_OBSERVATION_LIMIT: usize = 32_768;
 /// Selects which agent an interactive session runs as.
 #[derive(Clone, Debug)]
 pub enum InteractiveAgent {
-    /// The built-in agent, optionally with replaced instructions.
+    /// The default agent (`~/.ansi/agents/default` when present and no
+    /// instructions override is given, otherwise the built-in interactive agent).
     BuiltIn {
         /// Replaces the default instructions when set.
         instructions: Option<String>,
     },
-    /// An agent declared in the workspace's `agents` directory.
+    /// Always runs the pure built-in interactive agent, bypassing any
+    /// `~/.ansi/agents/default`.
+    Raw {
+        /// Replaces the default instructions when set.
+        instructions: Option<String>,
+    },
+    /// An agent declared in the workspace's `agents` directory or `~/.ansi/agents`.
     Declared(String),
 }
 
@@ -257,7 +264,7 @@ impl InteractiveHost {
         })?;
         let compile = |workspace: &Path| -> Result<(ProjectRevision, AgentSpec), InterpreterError> {
             match agent {
-                InteractiveAgent::BuiltIn { instructions } => {
+                InteractiveAgent::Raw { instructions } => {
                     let spec = built_in_agent(instructions.as_deref(), step_budget)?;
                     let spec = agent_with_model(spec, model.as_ref())?;
                     let mut agents = BTreeMap::new();
@@ -265,16 +272,31 @@ impl InteractiveHost {
                     let revision = ProjectRevision::from_agents(workspace, agents)?;
                     Ok((revision, spec))
                 }
+                InteractiveAgent::BuiltIn { instructions } => {
+                    let spec = if instructions.is_none()
+                        && let Some(default_agent) = ProjectRevision::load_default_global_agent()?
+                    {
+                        agent_with_step_budget(default_agent, step_budget)?
+                    } else {
+                        built_in_agent(instructions.as_deref(), step_budget)?
+                    };
+                    let spec = agent_with_model(spec, model.as_ref())?;
+                    let mut agents = BTreeMap::new();
+                    agents.insert(spec.slug.clone(), spec.clone());
+                    let revision = ProjectRevision::from_agents(workspace, agents)?;
+                    Ok((revision, spec))
+                }
                 InteractiveAgent::Declared(slug) => {
-                    let mut agents = ProjectRevision::load_agents(workspace)?;
-                    let Some(spec) = agents.remove(&slug) else {
+                    let Some(loaded) = ProjectRevision::load_agents_for_slug(workspace, &slug)?
+                    else {
                         return Err(SessionError::not_found(format!(
                             "agent {slug} is not declared in {}",
                             workspace.join("agents").display()
                         ))
                         .into());
                     };
-                    let spec = agent_with_model(spec, model.as_ref())?;
+                    let mut agents = loaded.agents;
+                    let spec = agent_with_model(loaded.selected, model.as_ref())?;
                     agents.insert(slug, spec.clone());
                     let revision = ProjectRevision::from_agents(workspace, agents)?;
                     Ok((revision, spec))
@@ -645,10 +667,46 @@ fn agent_with_model(
     agent: AgentSpec,
     model: Option<&ansi_manifest::ModelSpec>,
 ) -> Result<AgentSpec, InterpreterError> {
-    let Some(model) = model else {
+    let Some(profile) = model.and_then(ansi_manifest::ModelSpec::profile) else {
         return Ok(agent);
     };
-    let mut lines = agent.source.split_inclusive('\n');
+    let mut metadata = frontmatter_mapping(&agent.source)?;
+    let model_key = yaml_serde::Value::String("model".to_owned());
+    match metadata.get_mut(&model_key) {
+        Some(yaml_serde::Value::Mapping(mapping)) => {
+            mapping.insert(
+                yaml_serde::Value::String("profile".to_owned()),
+                yaml_serde::Value::String(profile.to_owned()),
+            );
+        }
+        _ => {
+            metadata.insert(model_key, yaml_serde::Value::String(profile.to_owned()));
+        }
+    }
+    rebuild_agent_with_frontmatter(&agent, &metadata, "cannot override the agent model")
+}
+
+fn agent_with_step_budget(
+    agent: AgentSpec,
+    step_budget: StepBudget,
+) -> Result<AgentSpec, InterpreterError> {
+    let StepBudget::Limited(limit) = step_budget else {
+        return Ok(agent);
+    };
+    let mut metadata = frontmatter_mapping(&agent.source)?;
+    let limits_key = yaml_serde::Value::String("limits".to_owned());
+    if let Some(yaml_serde::Value::Mapping(limits)) = metadata.get_mut(&limits_key) {
+        limits.remove(yaml_serde::Value::String("steps".to_owned()));
+    }
+    metadata.insert(
+        yaml_serde::Value::String("max_model_calls".to_owned()),
+        yaml_serde::Value::Number(yaml_serde::Number::from(limit.get())),
+    );
+    rebuild_agent_with_frontmatter(&agent, &metadata, "cannot apply step budget")
+}
+
+fn frontmatter_mapping(source: &str) -> Result<yaml_serde::Mapping, InterpreterError> {
+    let mut lines = source.split_inclusive('\n');
     let _delimiter = lines.next();
     let mut metadata = String::new();
     for line in lines {
@@ -657,17 +715,25 @@ fn agent_with_model(
         }
         metadata.push_str(line);
     }
-    let mut metadata: yaml_serde::Mapping = yaml_serde::from_str(&metadata)
+    let parsed: yaml_serde::Value = yaml_serde::from_str(&metadata)
         .map_err(|error| session_error(format!("cannot read agent metadata: {error}")))?;
-    metadata.insert(
-        yaml_serde::Value::String("model".to_owned()),
-        yaml_serde::Value::String(model.profile().to_owned()),
-    );
-    let metadata = yaml_serde::to_string(&metadata)
+    match parsed {
+        yaml_serde::Value::Null => Ok(yaml_serde::Mapping::new()),
+        yaml_serde::Value::Mapping(mapping) => Ok(mapping),
+        _ => Err(session_error("agent frontmatter must be a mapping")),
+    }
+}
+
+fn rebuild_agent_with_frontmatter(
+    agent: &AgentSpec,
+    metadata: &yaml_serde::Mapping,
+    context: &str,
+) -> Result<AgentSpec, InterpreterError> {
+    let metadata = yaml_serde::to_string(metadata)
         .map_err(|error| session_error(format!("cannot write agent metadata: {error}")))?;
     let source = format!("---\n{metadata}---\n{}", agent.instructions);
     parse_agent(&agent.slug, source.as_bytes())
-        .map_err(|error| session_error(format!("cannot override the agent model: {error}")))
+        .map_err(|error| session_error(format!("{context}: {error}")))
 }
 
 fn session_error(message: impl Into<String>) -> InterpreterError {

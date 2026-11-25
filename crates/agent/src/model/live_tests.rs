@@ -148,6 +148,7 @@ fn input() -> ModelInput {
         selected_model: Some("unit-model".to_owned()),
         session_id: Some("session-vector".to_owned()),
         thinking: None,
+        temperature: None,
     }
 }
 

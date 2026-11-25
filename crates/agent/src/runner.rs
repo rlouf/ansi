@@ -200,6 +200,8 @@ impl<'a> AgentRunner<'a> {
                 max_tokens: invocation.max_tokens,
                 selected_model: invocation.model_name.clone(),
                 thinking: invocation.thinking.clone(),
+                temperature: invocation.temperature,
+                timeline_tail_limit: invocation.timeline_tail_limit,
                 current_events,
                 content_components: Vec::new(),
                 transform: invocation.prompt_transform.clone(),

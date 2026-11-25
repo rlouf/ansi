@@ -82,6 +82,12 @@ pub struct AgentInvocation {
     pub model_api: Option<String>,
     /// Carries the resolved provider reasoning option.
     pub thinking: Option<String>,
+    /// Carries an optional sampling temperature override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    /// Overrides the default historical timeline tail limit when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline_tail_limit: Option<usize>,
     /// Associates model transport state with a session.
     pub model_session_id: Option<String>,
     /// Supplies the model-facing output budget.
@@ -134,6 +140,8 @@ impl Default for AgentInvocation {
             model_url: None,
             model_api: None,
             thinking: None,
+            temperature: None,
+            timeline_tail_limit: None,
             model_session_id: None,
             max_tokens: default_max_tokens(),
             tool_choice: default_tool_choice(),

@@ -67,6 +67,12 @@ pub struct PromptInput {
     /// Carries the resolved reasoning option.
     #[serde(default)]
     pub thinking: Option<String>,
+    /// Carries an optional sampling temperature override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    /// Overrides [`TIMELINE_TAIL_LIMIT`] when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline_tail_limit: Option<usize>,
     /// Carries proposals produced earlier in the same invocation.
     #[serde(default)]
     pub current_events: Vec<Map<String, Value>>,
@@ -91,6 +97,8 @@ impl Default for PromptInput {
             max_tokens: default_max_tokens(),
             selected_model: None,
             thinking: None,
+            temperature: None,
+            timeline_tail_limit: None,
             current_events: Vec::new(),
             content_components: Vec::new(),
             transform: PromptTransform::None,
@@ -198,6 +206,8 @@ pub fn build_prompt(
         max_tokens,
         selected_model,
         thinking,
+        temperature,
+        timeline_tail_limit,
         current_events,
         content_components,
         transform,
@@ -252,7 +262,8 @@ pub fn build_prompt(
         });
     }
     components.extend(content_components.clone());
-    let tail_start = timeline.len().saturating_sub(TIMELINE_TAIL_LIMIT);
+    let tail_limit = timeline_tail_limit.unwrap_or(TIMELINE_TAIL_LIMIT);
+    let tail_start = timeline.len().saturating_sub(tail_limit);
     let timeline = from_message_boundary(&timeline[tail_start..]);
     components.extend(project_timeline(&timeline, true)?);
     let mut objective_sections = vec![
@@ -324,6 +335,7 @@ pub fn build_prompt(
         selected_model: selected_model.clone(),
         session_id: None,
         thinking: thinking.clone(),
+        temperature: *temperature,
     };
     let request_payload = request_payload(&model_input);
     let payload_bytes = canonical_json(&Value::Object(request_payload.clone()))
@@ -336,15 +348,22 @@ pub fn build_prompt(
         })),
         links: component_object_ids.clone(),
     })?;
+    let mut derivation_params = object(json!({
+        "max_tokens": max_tokens,
+        "selected_model": selected_model,
+        "thinking": thinking,
+    }));
+    if let Some(temperature) = temperature {
+        derivation_params.insert("temperature".to_owned(), json!(temperature));
+    }
+    if let Some(tail_limit) = timeline_tail_limit {
+        derivation_params.insert("timeline_tail_limit".to_owned(), json!(tail_limit));
+    }
     trace.insert_derivation(Derivation {
         producer: "PromptBuilder".to_owned(),
         output_id: prompt_object_id.clone(),
         input_ids: component_object_ids.clone(),
-        params: object(json!({
-            "max_tokens": max_tokens,
-            "selected_model": selected_model,
-            "thinking": thinking,
-        })),
+        params: derivation_params,
     })?;
     Ok(PromptBuild {
         components,
@@ -394,11 +413,12 @@ fn request_payload(input: &ModelInput) -> Map<String, Value> {
         selected_model,
         session_id: _session_id,
         thinking,
+        temperature,
     } = input;
     let mut payload = object(json!({
         "model": selected_model.clone().unwrap_or_default(),
         "messages": messages,
-        "temperature": 0.2,
+        "temperature": temperature.unwrap_or(0.2),
         "max_tokens": max_tokens,
         "stream_options": {"include_usage": true},
     }));

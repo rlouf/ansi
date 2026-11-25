@@ -7,7 +7,7 @@ mod web;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use ansi_executor::{CommandRunner, ShellContext, SystemCommandRunner};
+use ansi_executor::{BashLimits, CommandRunner, ShellContext, SystemCommandRunner};
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -59,6 +59,7 @@ pub fn bash_capability() -> Capability {
 /// ```
 pub struct ShellExecutor<C = SystemCommandRunner> {
     commands: C,
+    limits: BashLimits,
 }
 
 impl Default for ShellExecutor<SystemCommandRunner> {
@@ -78,7 +79,16 @@ impl<C> ShellExecutor<C> {
     /// drop(executor);
     /// ```
     pub fn new(commands: C) -> Self {
-        ShellExecutor { commands }
+        ShellExecutor {
+            commands,
+            limits: BashLimits::default(),
+        }
+    }
+
+    /// Configures per-agent Bash execution and output capture limits.
+    pub fn with_limits(mut self, limits: BashLimits) -> Self {
+        self.limits = limits;
+        self
     }
 }
 
@@ -121,12 +131,13 @@ where
             environment: BTreeMap::new(),
             explicit_timeout: invocation.params.contains_key("timeout"),
         };
-        ansi_executor::bash(
+        ansi_executor::bash_with_limits(
             &invocation.params,
             &base_directory,
             &context,
             &mut self.commands,
             abort,
+            &self.limits,
         )
         .map_err(|error| AgentError::tool(error.to_string()))
     }

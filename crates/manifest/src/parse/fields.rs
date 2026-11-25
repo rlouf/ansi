@@ -8,8 +8,8 @@ use serde_json::{Map, Value};
 
 use crate::error::{AgentSpecError, SpecErrorKind};
 use crate::spec::{
-    EgressBinding, ExecutorSpec, IngressBinding, LandingPolicySpec, ModelSpec, RetrySpec,
-    ScheduleEntry, WritesSpec,
+    EgressBinding, ExecutorSpec, IngressBinding, LandingPolicySpec, RetrySpec, ScheduleEntry,
+    WritesSpec,
 };
 
 pub(super) fn take_name(
@@ -60,29 +60,6 @@ pub(super) fn take_session(values: &mut Map<String, Value>) -> Result<String, Ag
         }
         Some(Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_)) => {
             Err(invalid_field("session", "expected a string"))
-        }
-    }
-}
-
-pub(super) fn take_model(
-    values: &mut Map<String, Value>,
-) -> Result<Option<ModelSpec>, AgentSpecError> {
-    let value = values.remove("model");
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    if value == Value::Null {
-        return Ok(None);
-    }
-    match value {
-        Value::String(profile) => {
-            if profile.trim().is_empty() {
-                return Err(invalid_field("model", "must not be empty"));
-            }
-            Ok(Some(ModelSpec::new(profile)))
-        }
-        Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) | Value::Null => {
-            Err(invalid_field("model", "expected a profile name string"))
         }
     }
 }

@@ -215,6 +215,7 @@ pub(super) fn resolve_launch(
         agent,
         model,
         instructions,
+        raw,
         persistence,
         jsonl,
         shell_session,
@@ -250,6 +251,7 @@ pub(super) fn resolve_launch(
     };
     let agent = match agent {
         Some(slug) => InteractiveAgent::Declared(slug),
+        None if raw => InteractiveAgent::Raw { instructions },
         None => InteractiveAgent::BuiltIn { instructions },
     };
     let step_budget = match max_steps {

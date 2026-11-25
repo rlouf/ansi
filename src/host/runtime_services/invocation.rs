@@ -164,6 +164,10 @@ pub struct InvocationInputs {
     pub max_model_calls: usize,
     /// Supplies the model-facing output-token budget.
     pub max_tokens: u64,
+    /// Supplies an optional sampling temperature override.
+    pub temperature: Option<f64>,
+    /// Overrides the default historical timeline tail limit when set.
+    pub timeline_tail_limit: Option<usize>,
     /// Selects the model's tool behavior.
     pub tool_choice: Value,
     /// Stabilizes side-effect identities across retries.
@@ -481,6 +485,8 @@ impl InvocationProfile {
             model_session_id,
             max_model_calls,
             max_tokens,
+            temperature,
+            timeline_tail_limit,
             tool_choice,
             effect_scope,
             source_queue_item_id,
@@ -513,6 +519,8 @@ impl InvocationProfile {
             model_url: self.model_url,
             model_api: Some(self.model_api),
             thinking: self.thinking,
+            temperature,
+            timeline_tail_limit,
             model_session_id,
             max_tokens,
             tool_choice,

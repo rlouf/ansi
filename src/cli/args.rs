@@ -260,6 +260,13 @@ pub(super) struct CliSessionArgs {
         help = "Replace the built-in agent's instructions with the file's contents"
     )]
     pub(super) instructions: Option<PathBuf>,
+    #[arg(
+        long,
+        conflicts_with = "agent",
+        help_heading = "Agent behavior",
+        help = "Bypass any custom ~/.ansi/agents/default and run the built-in interactive agent"
+    )]
+    pub(super) raw: bool,
     #[command(flatten)]
     pub(super) persistence: PersistenceArgs,
     #[arg(

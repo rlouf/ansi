@@ -63,6 +63,7 @@ fn model_input(value: &Value) -> ModelInput {
             .get("thinking")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        temperature: value.get("temperature").and_then(Value::as_f64),
     }
 }
 
@@ -285,6 +286,7 @@ fn example_input(session_id: Option<&str>) -> ModelInput {
         selected_model: Some("unit-model".to_owned()),
         session_id: session_id.map(str::to_owned),
         thinking: None,
+        temperature: None,
     }
 }
 

@@ -115,6 +115,7 @@ fn reject_delegation_options(args: &CliSessionArgs, delegator: Delegator) -> Res
             if args.agent.is_some()
                 || args.model.is_some()
                 || args.instructions.is_some()
+                || args.raw
                 || args.max_steps.is_some()
             {
                 return Err(usage_error(

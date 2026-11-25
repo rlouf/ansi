@@ -814,6 +814,21 @@ pub(super) fn run_doctor(shared: SharedArgs, format: OutputFormat) -> Result<u8,
         );
     }
 
+    // 2b. Optional user-global agents (~/.ansi/agents).
+    match ProjectRevision::load_global_agents() {
+        Ok(global) if !global.is_empty() => {
+            push(
+                "global-agents",
+                "ok",
+                format!("{} global agent(s) in ~/.ansi/agents", global.len()),
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            push("global-agents", "error", error.to_string());
+        }
+    }
+
     // 3. Configured adapters (--describe handshake).
     if let Some(config) = &config {
         for adapter in &config.adapters {
