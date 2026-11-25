@@ -83,10 +83,10 @@ curl -fsSL https://raw.githubusercontent.com/ansi-ai/ansi/main/install.sh | sh
 ```
 
 The installer downloads the latest release, verifies its SHA-256 checksum,
-installs `ansi` to `~/.local/bin` without sudo, and configures zsh. No Rust
-installation is needed. Release binaries support macOS on Apple Silicon and
-Intel, and Linux on x86-64 with glibc. You need zsh, curl, tar, and either
-`sha256sum` or `shasum`.
+installs `ansi` to `~/.local/bin` without sudo, and configures `.zshrc`
+automatically when `$SHELL` is `zsh`. No Rust installation is needed. Release
+binaries support Apple Silicon macOS and Linux on x86-64 with glibc. You need
+`curl`, `tar`, and either `sha256sum` or `shasum`.
 
 To choose a release or installation root:
 
@@ -107,11 +107,15 @@ To build from a checkout instead:
 ```
 
 Source installation requires Cargo and Rust 1.91 or newer. It builds with the
-lockfile and respects `CARGO_INSTALL_ROOT`, then `CARGO_HOME`, then `~/.cargo`.
+lockfile, installs both `ansi` and `ansi-shell`, and respects
+`CARGO_INSTALL_ROOT`, then `CARGO_HOME`, then `~/.cargo`.
 
-Both modes require zsh as the target shell (`$SHELL`) and add an idempotent
-PATH/integration block to `${ZDOTDIR:-$HOME}/.zshrc`. Existing startup content
-is preserved, including a symlinked `.zshrc`. Failed downloads, checksum
+`install.sh` does not require `zsh`. When `$SHELL` is `zsh`, both modes add an
+idempotent PATH/integration block to `${ZDOTDIR:-$HOME}/.zshrc`, preserving
+existing startup content including a symlinked `.zshrc`. Pass `--no-shell-init`
+to skip editing shell startup files. On bash, fish, and other shells, the
+installer completes without modifying rc files and prints PATH and completion
+setup instructions (`ansi completions SHELL`). Failed downloads, checksum
 verification, or initializer checks leave startup configuration unchanged.
 An existing runtime is restarted with the new executable, preserving its
 workspace and database. A stopped runtime stays stopped.
@@ -154,9 +158,9 @@ survives setup. The bundled VM supports Apple Silicon macOS and Linux with KVM. 
 platforms can use `--ephemeral` for a temporary development run. This option
 does not automatically prepare a VM; a configured VM backend is still used.
 
-The installer configures PATH and Zsh completions using `ansi completions zsh`.
-Restart shells that loaded an older integration after upgrading.
-For other shells, use `ansi completions SHELL`.
+When `$SHELL` is `zsh`, the installer configures PATH and Zsh completions using
+`ansi completions zsh`. Restart shells that loaded an older integration after
+upgrading. For bash, fish, or other shells, use `ansi completions SHELL`.
 
 One-shot invocations print the final answer without a numbered prompt or turn
 summary. Commands and tool results keep the REPL's compact activity display;
@@ -235,14 +239,26 @@ url = "http://127.0.0.1:8080/v1/chat/completions"
 default = true
 
 [[models]]
+name = "claude"
+model = "claude-sonnet-4-6"
+api = "anthropic-messages"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[[models]]
 name = "codex"
 model = "gpt-5.1-codex"
 api = "codex-responses"
 ```
 
-`api` is `chat-completions` (the default) or `codex-responses`. A Codex profile
-reuses the Codex CLI login in `~/.codex/auth.json` and refreshes it when it
-expires; run `codex login` once.
+`api` is `chat-completions` (the default), `anthropic-messages`, or
+`codex-responses`. An `anthropic-messages` profile defaults to
+`https://api.anthropic.com/v1/messages` and reads `ANTHROPIC_API_KEY` unless
+overridden by `api_key_env` or `api_key`. For authenticated `chat-completions`,
+OpenAI-compatible, or Anthropic endpoints, configure `api_key_env` (the
+environment variable holding the credential), `api_key`, and optional
+`[models.headers]` entries. A Codex profile reuses the Codex CLI login in
+`~/.codex/auth.json` and refreshes it when it expires; run `codex login` once.
+Unknown keys in `[[models]]` are rejected when profiles load.
 
 Provider responses must finish normally. Truncated, token-limited, filtered,
 or cancelled responses fail the turn even when partial answer text arrived.
@@ -253,9 +269,11 @@ the final-answer phase as the completed answer.
 
 Every turn has one action tool, Bash: the model reads, searches, edits, and runs
 by writing shell commands. It runs `/bin/bash --noprofile --norc -c`, without
-your dotfiles, in the turn's directory, with bounded capture and a timeout. Web
-access uses shell commands; installed services use `call /tools/...`, rather than
-extra model tools. A workspace may declare its own agents as Markdown files with YAML
+your dotfiles, in the turn's directory, with bounded capture and a timeout. The
+VM has no direct network interface, so web search and external services are
+reached through `call /tools/...` (such as `call /tools/web/search` on Codex
+Responses profiles and installed plugins), rather than extra model tools. A
+workspace may declare its own agents as Markdown files with YAML
 frontmatter under `agents/`:
 
 ```markdown
@@ -369,11 +387,17 @@ ansi sessions show SESSION --last        # replay the last turn
 ansi sessions show SESSION --turn 2 --request
 ansi agents                              # agents declared in agents/
 ansi events --session SESSION --limit 20 # journal events, one JSON object per line
+ansi journal export [--output PATH]      # export a lossless, hash-chain-verified journal-v0 archive
+ansi journal import [PATH]               # import a journal-v0 archive across database base epochs
 ansi queue                               # queue items and their status
 ansi serve                               # run the workspace's agents: schedules fire, events route
 ansi status                              # is a runtime serving this database?
 ansi stop
 ```
+
+`ansi journal export [--output PATH]` and `ansi journal import [PATH]` provide
+lossless, hash-chain-verified `journal-v0` backup and migration across database
+base epochs.
 
 `ansi serve` owns the runtime for the shared database in the foreground and
 runs the workspace's declared agents on their schedules. Stop it with Ctrl-C or
@@ -405,19 +429,25 @@ ansi 'Read /help, then inspect this project'
 
 Every agent Bash command runs in a Linux VM: one-shot, interactive, and
 ephemeral sessions alike, with no host-shell fallback. ANSI prepares and
-caches the VM on first use and reuses the image after; on macOS it needs
-Homebrew for vfkit, and on Linux QEMU with KVM (see
+caches the VM on first use (newly prepared images include `git`) and reuses the
+image after; on macOS it uses `vfkit` (auto-resolved from `PATH` or Homebrew,
+overridable with `ANSI_VFKIT`), and on Linux QEMU with KVM (see
 [the Linux launcher notes](crates/shell/LINUX.md)). One VM serves every
-session in the runtime. Each session has its own persistent Bash that starts
-at `/`, where `/help`, `/self`, `/skills`, `/tools`, and `/agents` describe
-the environment, with the invoking workspace mounted read/write at
-`/workspace`; edits there change the host project. Shell variables and
-directory changes persist within a session, and after shell state is lost
-the replacement shell starts at `/` again. Bash state lasts until the runtime
-exits; closing a frontend leaves its session and its Bash alive, and
-`ansi stop` stops the runtime with its VM. Run `ansi restart` after upgrading
-an older runtime. [The backend notes](src/host/shell_backend/README.md) cover
-scope and overrides.
+session in the runtime. By default the VM scopes its host share to the invoking
+workspace's parent directory, sharing one VM across sibling projects and
+delegated worktrees without exposing `/` or unrelated home directories
+(`ANSI_SHELL_WORKSPACE_ROOT` overrides it). Each session has its own persistent
+Bash that starts at `/`, where `/help`, `/self`, `/skills`, `/tools`, and
+`/agents` describe the environment, with the invoking workspace mounted
+read/write at `/workspace`; edits there change the host project. Shell
+variables and directory changes persist within a session, and after shell state
+is lost the replacement shell starts at `/` again. Bash state lasts until the
+runtime exits; closing a frontend leaves its session and its Bash alive, and
+`ansi stop` stops the runtime with its VM. Set `ANSI_VM_CPUS` (default `1`,
+`1..=64`) and `ANSI_VM_MEMORY_MIB` (default `1024`, `256..=65536`) to configure
+VM resources. Run `ansi restart` after upgrading an older runtime or changing
+VM settings. [The backend notes](src/host/shell_backend/README.md) cover scope
+and overrides.
 
 ### Attaching to a session
 
