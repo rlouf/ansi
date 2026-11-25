@@ -170,7 +170,9 @@ composed per session by `host/environment` from the services in
 `host/services` and the mounted operations in `host/filesystem`: help, the
 session's own view, skills, optional read-only `/agent/bin` executables
 (`host/services/bins.rs`, mounted only when an agent or permitted skill
-supplies `bin/` helpers), mounted tools including MCP servers
+supplies `bin/` helpers), optional read-only `/agent/evidence` digests during
+`ansi learn` sessions (`host/services/evidence.rs`, driven by `host/learn/`
+and `cli/learn.rs` over `StagedWorkspace` + `WriteScope`), mounted tools including MCP servers
 (`host/mcp`) and installed plugins (`crates/plugin`, `host/plugins`),
 `/events/` (`host/services/events.rs`) for inspecting the triggering event and
 staging downstream events, waits, and cancellations atomically with workspace

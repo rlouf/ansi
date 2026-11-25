@@ -22,6 +22,7 @@ mod host_model;
 pub mod interactive;
 mod io_runtime;
 pub mod journal_read;
+pub mod learn;
 pub mod local_server;
 pub mod mcp;
 pub mod observation;
@@ -48,7 +49,7 @@ mod timeline;
 pub use backend::{Backend, BackendError, ProgressSource, RootClient, SubmittedTurn, TurnProgress};
 pub use builtin_agent::INTERACTIVE_AGENT;
 pub use codex_auth::{CodexAuthError, CredentialStore, codex_credentials};
-pub use environment::{namespace_actor, namespace_socket};
+pub use environment::{configure_session_evidence, namespace_actor, namespace_socket};
 pub use interactive::{
     FollowedTurn, InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext,
 };

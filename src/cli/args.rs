@@ -9,6 +9,7 @@ use clap_complete::Shell;
 use super::CliError;
 use super::acp::AcpArgs;
 use super::inspect::{EventsArgs, JournalArgs, SessionsArgs};
+use super::learn::LearnArgs;
 use super::ops::{AgentsArgs, BlameArgs};
 use super::serve::ServeArgs;
 
@@ -114,6 +115,12 @@ pub(super) enum Command {
     Blame(BlameArgs),
     #[command(about = "Check workspace config, agents, adapters, journal, and deliveries")]
     Doctor(JsonArgs),
+    #[command(
+        about = "Review recent sessions and evolve an agent inside a copy-on-write stage",
+        long_about = "Analyze unreviewed sessions in the runtime database for friction (failures, retries, truncations, delivery conflicts, corrections, recurring commands), stage the target agent via copy-on-write, and run a steerable session to build, test, and diff upgrades before landing.",
+        after_long_help = "Examples:\n  ansi learn\n  ansi learn --last\n  ansi learn --agent coder --apply\n  ansi learn --since 7d --dry-run\n  ansi learn --session tests --branch evolve-coder"
+    )]
+    Learn(LearnArgs),
     #[command(
         about = "Export or import the hash-chained journal as JSONL",
         after_long_help = "Examples:\n  ansi journal export > backup.jsonl\n  ansi journal export --output backup.jsonl\n  ansi --session-store new.sqlite journal import backup.jsonl\n  ansi --session-store new.sqlite journal import < backup.jsonl"

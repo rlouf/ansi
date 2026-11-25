@@ -1389,6 +1389,142 @@ fn pre_finish_hook_verifies_staged_writes_workspace_before_landing() {
 }
 
 #[test]
+fn ansi_learn_extracts_friction_stages_validates_lands_and_tracks_watermarks_and_discards() {
+    let server = FakeServer::new(vec![
+        // 1. Original coder session with a failing bash command.
+        tool_call_stream(
+            "call_fail",
+            "bash",
+            json!({"command": "echo 'boom' >&2; exit 1"}),
+        ),
+        assistant_stream("Hit a snag."),
+        // 2. First `ansi learn --agent coder --apply` session: inspects evidence,
+        //    creates an executable bin helper and tunes AGENT.md.
+        tool_call_stream(
+            "call_learn_1",
+            "bash",
+            json!({
+                "command": "mkdir -p agents/coder/bin && printf '#!/bin/sh\\necho LEARNED_HELPER\\n' > agents/coder/bin/check-helper && chmod +x agents/coder/bin/check-helper && check-helper || agents/coder/bin/check-helper"
+            }),
+        ),
+        assistant_stream("Added agents/coder/bin/check-helper based on session friction."),
+        // 3. Second `ansi learn --last` (non-interactive without --apply) proposes an edit
+        //    that gets discarded cleanly and recorded in the journal.
+        tool_call_stream(
+            "call_learn_discard",
+            "bash",
+            json!({
+                "command": "printf '\\nExtra unused note.\\n' >> agents/coder/AGENT.md"
+            }),
+        ),
+        assistant_stream("Proposed extra note for coder."),
+    ]);
+
+    let workspace = Workspace::new(&server);
+    let agent_dir = workspace.path().join("agents/coder");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::write(
+        agent_dir.join("AGENT.md"),
+        "---\nname: Coder\ndescription: Codes carefully.\n---\nInitial rule.\n",
+    )
+    .unwrap();
+
+    // Run a durable (non-ephemeral) session so friction lands in ansi.sqlite.
+    let run = workspace
+        .command()
+        .args(["--agent", "coder", "run failing check"])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "stderr: {}", stderr_of(&run));
+
+    // Dry-run extracts the tool failure deterministically.
+    let dry = workspace
+        .command()
+        .args(["learn", "--agent", "coder", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "stderr: {}", stderr_of(&dry));
+    let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["target_agent"], json!("coder"));
+    assert_eq!(dry_json["report"]["sessions"].as_array().unwrap().len(), 1);
+    assert!(
+        dry_json["report"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["kind"] == "tool_retry"),
+        "{dry_json}"
+    );
+
+    // Apply learned changes via CoW StagedWorkspace + stagefs Apply.
+    let apply = workspace
+        .command()
+        .args(["learn", "--agent", "coder", "--apply", "--json"])
+        .output()
+        .unwrap();
+    assert!(apply.status.success(), "stderr: {}", stderr_of(&apply));
+    let apply_json: Value = serde_json::from_slice(&apply.stdout).unwrap();
+    assert_eq!(apply_json["outcome"], json!("applied"));
+    assert!(
+        workspace
+            .path()
+            .join("agents/coder/bin/check-helper")
+            .is_file()
+    );
+
+    // Watermark advanced: another plain dry-run now sees 0 unreviewed sessions.
+    let after = workspace
+        .command()
+        .args(["learn", "--agent", "coder", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(after.status.success(), "stderr: {}", stderr_of(&after));
+    let after_json: Value = serde_json::from_slice(&after.stdout).unwrap();
+    assert!(
+        after_json["report"]["sessions"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{after_json}"
+    );
+
+    // Non-interactive `--last` without `--apply` discards the stage cleanly
+    // without touching AGENT.md, and preserves the discarded learn session in journal.
+    let discard = workspace
+        .command()
+        .args(["learn", "--last", "--agent", "coder", "--json"])
+        .output()
+        .unwrap();
+    assert!(discard.status.success(), "stderr: {}", stderr_of(&discard));
+    let discard_json: Value = serde_json::from_slice(&discard.stdout).unwrap();
+    assert_eq!(discard_json["outcome"], json!("discarded"));
+    assert!(
+        !fs::read_to_string(agent_dir.join("AGENT.md"))
+            .unwrap()
+            .contains("Extra unused note.")
+    );
+
+    // Next dry-run surfaces the prior discarded learn session from the journal.
+    let prior = workspace
+        .command()
+        .args(["learn", "--last", "--agent", "coder", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(prior.status.success(), "stderr: {}", stderr_of(&prior));
+    let prior_json: Value = serde_json::from_slice(&prior.stdout).unwrap();
+    assert!(
+        prior_json["report"]["prior_learn_sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["outcome"] == "discarded"),
+        "{prior_json}"
+    );
+
+    let _requests = server.finish(6);
+}
+
+#[test]
 fn explicit_model_profile_overrides_default_locally_and_through_the_daemon() {
     for shell in [false, true] {
         let server = FakeServer::new(vec![assistant_stream("Selected.")]);

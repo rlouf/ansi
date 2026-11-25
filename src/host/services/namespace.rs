@@ -51,9 +51,37 @@ pub(in crate::host) struct Actor {
     context: Arc<super::context::ContextView>,
     events: Arc<super::events::EventsView>,
     bins: Option<Arc<super::bins::BinDirectory>>,
+    evidence: Option<Arc<super::evidence::EvidenceDirectory>>,
 }
 
 impl Namespace {
+    /// Mounts or updates a session's optional read-only `/agent/evidence`
+    /// directory used by `ansi learn`. Leaves default sessions untouched.
+    pub(in crate::host) fn configure_evidence(
+        &self,
+        id: &str,
+        files: BTreeMap<String, Arc<[u8]>>,
+    ) -> io::Result<()> {
+        let mut actors = self.actors.lock().map_err(poison)?;
+        if files.is_empty() {
+            if let Some(dir) = actors.get(id).and_then(|actor| actor.evidence.as_ref()) {
+                dir.replace(BTreeMap::new())?;
+            }
+            return Ok(());
+        }
+        let actor = self.actor(&mut actors, id)?;
+        if let Some(dir) = &actor.evidence {
+            return dir.replace(files);
+        }
+        let dir = Arc::new(super::evidence::EvidenceDirectory::new(files));
+        self.server.mount(
+            &actor.binding,
+            "evidence",
+            ansi_ninep::Entry::Directory(dir.clone()),
+        )?;
+        actor.evidence = Some(dir);
+        Ok(())
+    }
     /// Mounts or updates a session's optional read-only `/agent/bin` directory.
     ///
     /// Leaves the actor untouched when `entries` is empty and no `bin` mount
@@ -285,6 +313,7 @@ impl Namespace {
                     context,
                     events,
                     bins: None,
+                    evidence: None,
                 },
             );
         }

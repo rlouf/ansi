@@ -44,7 +44,7 @@ impl InteractiveHost {
 
     /// Names or unnames the current session. The runtime refuses a name
     /// another session carries, whichever client asks first.
-    pub(super) fn rename(&mut self, name: Option<&str>) -> Result<(), InterpreterError> {
+    pub(crate) fn rename(&mut self, name: Option<&str>) -> Result<(), InterpreterError> {
         let name = match name {
             Some(name) => Some(validate_session_name(name)?),
             None => None,

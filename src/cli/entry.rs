@@ -12,6 +12,7 @@ use super::acp::run_acp;
 use super::args::{Cli, CliSessionArgs, Command, SharedArgs};
 use super::delegation::{delegates, run_cancel, run_delegation};
 use super::inspect::{run_agents, run_events, run_journal, run_queue, run_sessions};
+use super::learn::run_learn;
 use super::ops::{run_blame, run_doctor};
 use super::output::EventEncoding;
 use super::plugins::run_plugins;
@@ -60,6 +61,7 @@ pub fn run_coding_cli() -> ExitCode {
                 && env::var_os("ANSI_AGENT_EXECUTION").is_none()
         }
         Some(Command::Acp(_) | Command::Spawn(_) | Command::Serve(_) | Command::Restart) => true,
+        Some(Command::Learn(args)) => !args.dry_run,
         Some(
             Command::History(_)
             | Command::Attach(_)
@@ -240,6 +242,7 @@ fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
         Command::Events(args) => run_events(args, shared),
         Command::Blame(args) => run_blame(args, shared),
         Command::Doctor(args) => run_doctor(shared, OutputFormat::from_json_flag(args.json)),
+        Command::Learn(args) => run_learn(args, shared),
         Command::Journal(args) => run_journal(args, shared),
         Command::Queue(args) => run_queue(shared, OutputFormat::from_json_flag(args.json)),
     }

@@ -3,6 +3,7 @@
 pub(in crate::host) mod bins;
 pub(in crate::host) mod context;
 pub(in crate::host) mod events;
+pub(in crate::host) mod evidence;
 pub mod mcp;
 pub(in crate::host) mod namespace;
 mod tests;

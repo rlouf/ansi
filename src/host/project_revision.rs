@@ -19,6 +19,7 @@ pub use ansi_worktree::ChildWorkspace;
 mod agents;
 pub(crate) mod assets;
 mod executors;
+pub(crate) use agents::global_agents_dir as global_agents_root;
 pub use assets::{AgentAssets, AssetRef};
 pub use executors::{ExecutorProfile, ExecutorReuse};
 use executors::{default_executor_profiles, load_executor_profiles};
