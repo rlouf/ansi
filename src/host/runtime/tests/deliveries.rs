@@ -389,6 +389,7 @@ fn delegated_children_never_prepare_a_landing_stage() {
             child: Box::new(child),
         },
         timeline: Vec::new(),
+        context_state: ansi_agent::ContextState::default(),
         agent: revision.agent("writer").unwrap().clone(),
         agent_assets: Default::default(),
         event: Event {

@@ -18,7 +18,9 @@ use invocation::*;
 pub(super) use plugins::*;
 pub(super) use shell::*;
 pub(in crate::host) use sink::AgentEventSink;
-pub(super) use sink::{RuntimeAgentObserver, RuntimeDraftRecorder, RuntimeModelGateway};
+pub(super) use sink::{
+    RuntimeAgentObserver, RuntimeContextStateProvider, RuntimeDraftRecorder, RuntimeModelGateway,
+};
 pub(super) use workspace::*;
 
 /// Carries one claimed agent invocation outside the Dispatch actor.
@@ -28,6 +30,7 @@ pub(super) struct AgentTask {
     pub project_root: PathBuf,
     pub invocation: InvocationContext,
     pub timeline: Vec<Map<String, Value>>,
+    pub context_state: ansi_agent::ContextState,
     pub agent: AgentSpec,
     pub agent_assets: crate::host::project_revision::AgentAssets,
     pub event: Event,
@@ -197,6 +200,21 @@ impl AgentExecutor {
                 "cannot mount /events namespace: {error}"
             )));
         }
+        let context_meta = crate::host::services::context::ContextRunMeta {
+            run_id: Some(task.run_id.clone()),
+            turn_id: task.event.turn_id.clone(),
+        };
+        if let Err(error) = self.environment.begin_context(
+            &task.session_id,
+            task.context_state.clone(),
+            context_meta,
+        ) {
+            let _cleared = self.environment.clear_events(&task.session_id);
+            abort_if_staged(&mut prepared_stage, &error.to_string());
+            return Err(execution_failed(format!(
+                "cannot initialize /context namespace: {error}"
+            )));
+        }
         let prepared_bins = match PreparedBins::prepare(
             &self.environment,
             &task.session_id,
@@ -265,6 +283,8 @@ impl AgentExecutor {
             timeout: hook_timeout,
             path_prelude,
         };
+        let mut context_provider =
+            RuntimeContextStateProvider::new(&task.session_id, Arc::clone(&self.environment));
         let runner = ansi_agent::AgentRunner::new(
             &capabilities,
             &mut gateway,
@@ -274,7 +294,8 @@ impl AgentExecutor {
             &mut ids,
             cancellation,
             &clock,
-        );
+        )
+        .with_context_state_provider(&mut context_provider);
         let runner = if has_pre_finish {
             runner.with_pre_finish_check(&mut pre_finish, pre_finish_retries)
         } else {

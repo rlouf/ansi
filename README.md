@@ -47,32 +47,51 @@ sessions rename SESSION NAME` names any session. `ansi sessions show SESSION
 --turn N` replays a turn from the journal, and `--request` on it shows the exact
 request that turn sent.
 
-An agent can inspect its own working context through two read-only files:
+An agent can inspect and manage its own working context through `/context/` (or the `context` helper inside the VM):
 
 ```sh
-jq '{run_id, turn_id, prompt_object_id, tokens}' /context/current.json
-jq . /context/pins.json
+context status
+context pins
+context compact b3:... b3:... --summary "Checked test output; parser tests pass."
+context show b3:...
+context pin b3:... --reason "Keep API contract"
+context restore b3:...
 ```
 
 `current.json` describes the last prepared model call: provider-neutral messages
-and tools, addressed prompt components, history selection, and any configured
-prompt transformation. The history index refers to the timeline supplied to the
-builder; it is not a complete journal index. Token counts and context-window size
-are `null` when unknown; `max_output` is the configured output limit. Provider
-adapters may further translate this input into their wire format.
+and tools, addressed prompt components with per-component `estimated_tokens`,
+active `compactions`, history selection, and any configured prompt
+transformation. The history index refers to the timeline supplied to the
+builder; it is not a complete journal index. Provider-reported `tokens.input`
+and `context_window` are `null` before response; `tokens.estimated_input` sums
+the component estimates and `max_output` is the configured output limit.
+Provider adapters may further translate this input into their wire format.
 
-`pins.json` identifies the harness-required components of that same prompt:
+`pins.json` lists both harness-required pins (`created_by: "harness"`:
 instructions, tool definitions, the current request, and caller context when
-present. Pins cite component object IDs and state their creator, scope, authority,
-and reason. Reference material remains reference material even when pinned.
-These files report the existing selection policy; they do not enable pruning or
-user-authored pins.
+present) and agent-authored pins (`created_by: "agent"`). Pins cite component
+object IDs and state their creator, scope, authority, and reason. Reference
+material remains reference material even when pinned. Harness pins cannot be
+compacted or unpinned, and automatic transforms (`StructuralTrim`, `DropOldest`)
+never trim or evict pinned components.
 
-Both files report `not_prepared` before the first model call. Snapshots update
-before each call and remain stable for the lifetime of an open file. They are
-session-local, retained in memory while the host runs, and are not exposed under
-another agent's browsable session directory. After a call finishes, they continue
-to describe that last prepared call; reading them does not assemble a new prompt.
+`/context/ctl` accepts one JSON command per line (`compact`, `restore`, `pin`,
+`unpin`) and replies on the same open handle. Compactions replace completed,
+non-pinned components (including earlier completed steps of the current turn)
+with a derived `compacted_context` summary identified by its own `b3:...`
+`object_id` and linked to the originals via an `AgentCompaction:v1` substrate
+derivation, without ever mutating the underlying journal. Mutations take effect
+on the next model call in the same turn, persist across turns and restarts, and
+are inherited by forked sessions up to the fork cursor. `/context/objects/<id>`
+is a non-listable, session-confined directory for paging in immutable trace
+objects on demand without uncompacting. See `/context/help` and
+[the `context` helper contract](crates/shell/CONTEXT.md).
+
+`current.json` and `pins.json` report `not_prepared` before the first model
+call. Snapshots update before each call (and after accepted `/context/ctl`
+mutations) and remain stable for the lifetime of an open file. `/context/` is
+session-local and is never exposed under another agent's browsable session
+directory.
 
 ## Get started
 

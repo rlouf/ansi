@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-pub(in crate::host) const HELP: &str = "ANSI environment\n\n/workspace is your project in the VM and /tmp is private scratch space. Read /context/current.json for the last prepared model context and /context/pins.json for its harness-required components. Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /tools/help and tool help/schema files. Use call SERVICE JSON for tools. Read /events/help to inspect the triggering event and stage downstream events, waits, or cancellations. Read /agents/help to create and steer child sessions through files. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
+pub(in crate::host) const HELP: &str = "ANSI environment\n\n/workspace is your project in the VM and /tmp is private scratch space. Read /context/help (or run `context --help`) to inspect /context/current.json, /context/pins.json, and /context/objects/<id>, or manage working memory through /context/ctl (`compact`, `restore`, `pin`, `unpin`). Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /tools/help and tool help/schema files. Use call SERVICE JSON for tools. Read /events/help to inspect the triggering event and stage downstream events, waits, or cancellations. Read /agents/help to create and steer child sessions through files. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
 
 /// The version of the namespace's layout, `spec/namespace-v0.md`: what a
 /// client finds at the root and in a session, and what each file means. It
@@ -38,6 +38,7 @@ pub(in crate::host) struct Namespace {
     _directory: tempfile::TempDir,
     pub(in crate::host) actors: Mutex<BTreeMap<String, Actor>>,
     mounts: Mutex<Option<MountFactory>>,
+    context_backend: Mutex<Option<super::context::ContextBackend>>,
 }
 
 /// Names the entries every session's actor gets beside its help and tools,
@@ -166,6 +167,44 @@ impl Namespace {
         context.publish(prompt, invocation)
     }
 
+    /// Attaches the runtime actor mailbox and read-only journal pool to every
+    /// present and future session's `/context/` service.
+    pub(in crate::host) fn set_context_backend(
+        &self,
+        backend: super::context::ContextBackend,
+    ) -> io::Result<()> {
+        *self.context_backend.lock().map_err(poison)? = Some(backend.clone());
+        let actors = self.actors.lock().map_err(poison)?;
+        for actor in actors.values() {
+            actor.context.set_backend(backend.clone())?;
+        }
+        Ok(())
+    }
+
+    /// Loads durable context overlay state and active run metadata for a
+    /// session before its agent loop starts.
+    pub(in crate::host) fn begin_context(
+        &self,
+        id: &str,
+        state: ansi_agent::ContextState,
+        meta: super::context::ContextRunMeta,
+    ) -> io::Result<()> {
+        let context = {
+            let mut actors = self.actors.lock().map_err(poison)?;
+            Arc::clone(&self.actor(&mut actors, id)?.context)
+        };
+        context.begin_run(state, meta)
+    }
+
+    /// Reads the latest active context overlay for a session.
+    pub(in crate::host) fn context_state(&self, id: &str) -> io::Result<ansi_agent::ContextState> {
+        let context = {
+            let mut actors = self.actors.lock().map_err(poison)?;
+            Arc::clone(&self.actor(&mut actors, id)?.context)
+        };
+        context.context_state()
+    }
+
     pub(in crate::host) fn has_services(&self, id: &str) -> io::Result<bool> {
         Ok(self
             .actors
@@ -203,6 +242,7 @@ impl Namespace {
             _directory: directory,
             actors: Mutex::default(),
             mounts: Mutex::new(None),
+            context_backend: Mutex::new(None),
         });
         namespaces.insert(database, Arc::downgrade(&namespace));
         Ok(namespace)
@@ -279,7 +319,11 @@ impl Namespace {
         if !actors.contains_key(id) {
             let binding = format!("p-{}", uuid::Uuid::new_v4());
             self.server.add_actor(&binding, HELP)?;
-            let context = Arc::new(super::context::ContextView::default());
+            let context_backend = self.context_backend.lock().map_err(poison)?.clone();
+            let context = Arc::new(super::context::ContextView::new(
+                id.to_owned(),
+                context_backend,
+            ));
             self.server.mount(
                 &binding,
                 "context",

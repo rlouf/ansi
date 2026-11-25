@@ -10,6 +10,11 @@ pub(crate) const TOOL_CALL_COMPLETED: &str = "ansi.tool_call.completed";
 pub(crate) const TOOL_CALL_FAILED: &str = "ansi.tool_call.failed";
 pub(crate) const TURN_FAILED: &str = "ansi.turn.failed";
 
+pub(crate) const CONTEXT_COMPACTED: &str = "ansi.context.compacted";
+pub(crate) const CONTEXT_RESTORED: &str = "ansi.context.restored";
+pub(crate) const CONTEXT_PINNED: &str = "ansi.context.pinned";
+pub(crate) const CONTEXT_UNPINNED: &str = "ansi.context.unpinned";
+
 pub(crate) const SESSION_FORKED: &str = "ansi.session.forked";
 pub(crate) const SESSION_NAMED: &str = "ansi.session.named";
 pub(crate) const SHELL_BOUND: &str = "ansi.shell.bound";

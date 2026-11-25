@@ -15,6 +15,7 @@ mod agents;
 pub mod backend;
 mod builtin_agent;
 mod codex_auth;
+pub(in crate::host) mod context_state;
 mod documents;
 mod environment;
 pub(crate) mod event_types;

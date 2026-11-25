@@ -257,6 +257,8 @@ pub(in crate::host::runtime) fn build_agent_task(
         .to_owned();
     let retry_policy = retry_policy_for_agent(&agent.slug, &revision);
     let timeline = timeline::session_timeline(dispatch, &session_id, event.cursor)?;
+    let context_state =
+        crate::host::context_state::session_context_state(dispatch, &session_id, None)?;
     let invocation = InvocationContext::from_value(
         if event.event_type == ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED {
             event.payload.get("context")
@@ -290,6 +292,7 @@ pub(in crate::host::runtime) fn build_agent_task(
         project_root: revision.project_root().to_path_buf(),
         invocation,
         timeline,
+        context_state,
         agent,
         agent_assets,
         event,

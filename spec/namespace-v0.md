@@ -85,8 +85,11 @@ session's VM sees at `/`.
 | `help` | file | what the namespace offers, in prose for the model |
 | `now` | file | as at the root |
 | `self` | file | this namespace's actor name, `p-` and a UUID: the name that reaches it on the private socket |
-| `context/current.json` | file | the last model call prepared for this session: messages, tools, addressed prompt components, history selection; `not_prepared` before the first |
-| `context/pins.json` | file | which components of that call the harness requires, with creator, scope, authority, and reason |
+| `context/help` | file | how to inspect working context, page objects, and compact, restore, pin, or unpin components |
+| `context/current.json` | file | the last model call prepared for this session: messages, tools, addressed prompt components (with `estimated_tokens`), active `compactions`, history selection, and token summary; `not_prepared` before the first |
+| `context/pins.json` | file | active harness-required pins (`created_by: "harness"`) and agent-authored pins (`created_by: "agent"`), with scope, authority, and reason |
+| `context/ctl` | control | one JSON command per line (at most 64 KiB): `compact`, `restore`, `pin`, or `unpin`; refused lines fail with no partial effect (§4.5) |
+| `context/objects/{object}` | file | one immutable trace object belonging to this session's prompt history. The directory is not listable: a client asks for a `b3:...` id it holds |
 | `events/` | directory | triggering event, publishable schemas, and staged event/wait/cancel proposals (§4.4) |
 | `skills/help` | file | the skills the session's agent may use |
 | `tools/help` | file | the tool services mounted for the session |
@@ -155,6 +158,43 @@ workspace landing succeeds, at which point Dispatch commits them atomically.
 On turn failure, cancellation, write-scope violation, or landing conflict,
 staged proposals are dropped. Delegated child sessions are refused writes to
 `publish` and `wait`.
+
+### 4.5 The context directory
+
+Every session's namespace serves `context/` strictly within that session (never
+under another session's directory or the root `sessions/{session}/`) so an agent
+can inspect and manage its own working memory without mutating the underlying
+`journal-v0` history.
+
+`context/ctl` accepts one JSON object per line (at most 64 KiB) with no unknown
+fields and replies with one JSON document on the same open handle:
+
+- `{"op":"compact","components":["b3:…",…],"summary":"…"}` replaces one or more
+  completed, non-pinned components with a derived `compacted_context` component
+  (`representation: "summary"`, `AgentCompaction:v1` derivation, summary at most
+  16 KiB). Harness-pinned components, agent-pinned components, in-flight tool
+  calls, and sets that split an assistant `tool_calls` message from its matching
+  `tool_result` components are refused (compacting a single `tool_result` alone
+  preserves `role: "tool"` and `tool_call_id`). Chained compactions over earlier
+  `compacted_context` summaries are supported. Replies
+  `{"ok":true,"op":"compact","object_id":"b3:…","replaced":["b3:…",…]}`.
+- `{"op":"restore","object_id":"b3:…"}` uncompacts an active compaction by its
+  derived `b3:…` `object_id` (chained compactions MUST be restored tip-first).
+  Replies `{"ok":true,"op":"restore","object_id":"b3:…","restored":["b3:…",…]}`.
+- `{"op":"pin","object_id":"b3:…","reason"?:STRING}` pins a component (optional
+  reason at most 512 chars) so automatic transforms (`StructuralTrim`,
+  `DropOldest`) never trim or drop it. Replies
+  `{"ok":true,"op":"pin","object_id":"b3:…"}`.
+- `{"op":"unpin","object_id":"b3:…"}` removes an agent-authored pin; harness
+  pins (`created_by: "harness"`) are refused. Replies
+  `{"ok":true,"op":"unpin","object_id":"b3:…"}`.
+
+Accepted mutations are committed durably through the runtime actor before
+replying, take effect on the next model call in the same turn, persist across
+subsequent turns and restarts, and are inherited by forked sessions up to
+`parent_cursor`. `context/objects/` is not listable and MUST serve only `b3:…`
+object IDs belonging to that session's own trace history (including fork
+ancestors up to `parent_cursor`).
 
 ## 5. Conformance
 

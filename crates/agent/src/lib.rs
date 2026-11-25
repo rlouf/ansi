@@ -36,8 +36,15 @@ pub use model::{
     ModelRetryPolicy, ModelStreamTimeout, ModelTransportTimeouts, Observation,
     codex_request_headers,
 };
-pub use prompt::TIMELINE_TAIL_LIMIT;
-pub use prompt::{PromptBuild, PromptComponent, PromptInput, PromptTransform, build_prompt};
+pub use prompt::{
+    AGENT_COMPACTION_PRODUCER, ContextCompaction, ContextErrorKind, ContextPin, ContextState,
+    ContextStateProvider, ContextValidationError, HarnessPinInfo, MAX_COMPACTION_SUMMARY_BYTES,
+    MAX_PIN_REASON_CHARS, PreparedCompaction, PromptBuild, PromptComponent, PromptInput,
+    PromptTransform, TIMELINE_TAIL_LIMIT, build_prompt, component_match_key,
+    estimated_component_tokens, harness_pin_info, is_harness_pinned, matching_agent_pin,
+    prepare_compaction, resolve_pinned_object_ids, validate_b3_object_id, validate_pin,
+    validate_restore, validate_unpin,
+};
 pub use result::{AgentRunResult, RunStopReason, StepName};
 pub use runner::AgentRunner;
 pub use tools::{ShellExecutor, WebSearchClient, WebSearchConfig, bash_capability, bounded_output};

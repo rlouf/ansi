@@ -322,6 +322,7 @@ impl Runtime {
             Lanes::server(),
         )?;
         runtime.mount_agents(&environment, database_path.as_ref())?;
+        runtime.configure_context(&environment, database_path.as_ref())?;
         Ok(runtime)
     }
 
@@ -345,6 +346,7 @@ impl Runtime {
             Lanes::interactive_only(),
         )?;
         runtime.mount_agents(&environment, database_path.as_ref())?;
+        runtime.configure_context(&environment, database_path.as_ref())?;
         Ok(runtime)
     }
 
@@ -362,6 +364,26 @@ impl Runtime {
                 vec![("agents".to_owned(), directories.mount(session))]
             }))
             .map_err(|error| RuntimeError::new(format!("cannot mount /agents: {error}")))
+    }
+
+    /// Connects every session's `/context/` control and object views to this
+    /// runtime's actor mailbox (for durable writes) and read-only journal pool.
+    fn configure_context(
+        &self,
+        environment: &crate::host::environment::Environment,
+        database: &Path,
+    ) -> Result<(), RuntimeError> {
+        let backend = crate::host::services::context::ContextBackend {
+            sink: AgentEventSink {
+                sender: self.sender.clone(),
+            },
+            readers: Arc::new(crate::host::journal_read::SharedReaders::new(
+                database.to_path_buf(),
+            )),
+        };
+        environment
+            .set_context_backend(backend)
+            .map_err(|error| RuntimeError::new(format!("cannot configure /context: {error}")))
     }
 
     /// The directories of this runtime's sessions, as `/agents` shows them:
@@ -460,7 +482,7 @@ impl Runtime {
     }
 
     #[cfg(test)]
-    fn start_without_agents_for_test(
+    pub(in crate::host) fn start_without_agents_for_test(
         database_path: impl AsRef<Path>,
         revision: ProjectRevision,
     ) -> Result<Self, RuntimeError> {
@@ -471,6 +493,13 @@ impl Runtime {
             EgressSetup::None,
             Lanes::server(),
         )
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn event_sink_for_test(&self) -> AgentEventSink {
+        AgentEventSink {
+            sender: self.sender.clone(),
+        }
     }
 
     #[cfg(test)]

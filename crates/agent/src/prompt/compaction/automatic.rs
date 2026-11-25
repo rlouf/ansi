@@ -1,15 +1,20 @@
-//! Prompt transforms: structural trimming and dropping the oldest history
-//! so a long conversation still fits the model's window.
+//! Deterministic fallback prompt transforms (`StructuralTrim` and `DropOldest`)
+//! that bound prompt size while respecting harness and agent pins and tool-pair
+//! integrity.
 
 use std::collections::HashSet;
 
-use ansi_substrate::{canonical_json, hash_bytes};
+use ansi_substrate::hash_bytes;
 use serde_json::{Map, Value, json};
 
 use crate::error::AgentError;
 
-use super::values::{compact_json, event_text, object};
-use super::{PromptComponent, PromptTransform};
+use super::super::PromptComponent;
+use super::super::values::{event_text, object};
+use super::{
+    PromptTransform, assistant_call_ids, estimated_component_tokens, estimated_prompt_tokens,
+    is_pinned, is_result_for_calls,
+};
 
 pub(super) fn transform_producer(transform: &PromptTransform) -> Option<&'static str> {
     match transform {
@@ -18,26 +23,30 @@ pub(super) fn transform_producer(transform: &PromptTransform) -> Option<&'static
     }
 }
 
-pub(super) fn apply_transform(
+pub(super) fn apply_automatic_transform(
     components: Vec<PromptComponent>,
     transform: &PromptTransform,
+    pinned_ids: &HashSet<String>,
 ) -> Result<Vec<PromptComponent>, AgentError> {
     match transform {
         PromptTransform::None => Ok(components),
         PromptTransform::StructuralTrim { max_content_chars } => {
-            apply_structural_trim(components, *max_content_chars)
+            apply_structural_trim(components, *max_content_chars, pinned_ids)
         }
-        PromptTransform::DropOldest { max_tokens } => apply_drop_oldest(components, *max_tokens),
+        PromptTransform::DropOldest { max_tokens } => {
+            apply_drop_oldest(components, *max_tokens, pinned_ids)
+        }
     }
 }
 
 fn apply_structural_trim(
     components: Vec<PromptComponent>,
     max_content_chars: usize,
+    pinned_ids: &HashSet<String>,
 ) -> Result<Vec<PromptComponent>, AgentError> {
     let mut transformed = Vec::with_capacity(components.len());
     for component in components {
-        if should_structurally_trim(&component, max_content_chars) {
+        if should_structurally_trim(&component, max_content_chars, pinned_ids) {
             transformed.push(trimmed_component(component)?);
         } else {
             transformed.push(component);
@@ -46,7 +55,14 @@ fn apply_structural_trim(
     Ok(transformed)
 }
 
-fn should_structurally_trim(component: &PromptComponent, max_content_chars: usize) -> bool {
+fn should_structurally_trim(
+    component: &PromptComponent,
+    max_content_chars: usize,
+    pinned_ids: &HashSet<String>,
+) -> bool {
+    if is_pinned(component, pinned_ids) {
+        return false;
+    }
     if component.data.get("historical") != Some(&Value::Bool(true)) {
         return false;
     }
@@ -180,18 +196,23 @@ fn render_stub(component: &PromptComponent, source_object_id: &str) -> Result<St
 fn apply_drop_oldest(
     mut components: Vec<PromptComponent>,
     max_tokens: usize,
+    pinned_ids: &HashSet<String>,
 ) -> Result<Vec<PromptComponent>, AgentError> {
     while estimated_prompt_tokens(&components)? > max_tokens {
-        let Some(index) = oldest_historical_message(&components) else {
+        let Some(index) = oldest_droppable_historical_message(&components, pinned_ids) else {
             break;
         };
-        let call_ids = component_tool_call_ids(&components[index]);
+        let call_ids: HashSet<String> = assistant_call_ids(&components[index])
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let call_id_refs: HashSet<&str> = call_ids.iter().map(String::as_str).collect();
         let mut remaining = Vec::with_capacity(components.len() - 1);
         for (candidate_index, component) in components.into_iter().enumerate() {
             if candidate_index == index {
                 continue;
             }
-            if candidate_index > index && is_result_for_calls(&component, &call_ids) {
+            if candidate_index > index && is_result_for_calls(&component, &call_id_refs) {
                 continue;
             }
             remaining.push(component);
@@ -199,31 +220,6 @@ fn apply_drop_oldest(
         components = remaining;
     }
     Ok(components)
-}
-
-fn estimated_prompt_tokens(components: &[PromptComponent]) -> Result<usize, AgentError> {
-    let mut total = 0;
-    for component in components {
-        total += estimated_component_tokens(component)?;
-    }
-    Ok(total)
-}
-
-fn estimated_component_tokens(component: &PromptComponent) -> Result<usize, AgentError> {
-    let text = if let Some(message) = &component.message {
-        match message.get("content").and_then(Value::as_str) {
-            Some(content) => content.to_owned(),
-            None => compact_json(&Value::Object(message.clone()))?,
-        }
-    } else {
-        let bytes = canonical_json(&Value::Object(component.data.clone()))
-            .map_err(|error| AgentError::prompt(error.to_string()))?;
-        String::from_utf8(bytes).map_err(|error| AgentError::prompt(error.to_string()))?
-    };
-    if text.is_empty() {
-        return Ok(0);
-    }
-    Ok(text.chars().count().div_ceil(4).max(1))
 }
 
 fn component_message_content(component: &PromptComponent) -> &str {
@@ -235,51 +231,35 @@ fn component_message_content(component: &PromptComponent) -> &str {
         .unwrap_or("")
 }
 
-fn oldest_historical_message(components: &[PromptComponent]) -> Option<usize> {
+fn oldest_droppable_historical_message(
+    components: &[PromptComponent],
+    pinned_ids: &HashSet<String>,
+) -> Option<usize> {
+    let mut active_call_ids: HashSet<&str> = HashSet::new();
+    for component in components {
+        active_call_ids.extend(assistant_call_ids(component));
+    }
     for (index, component) in components.iter().enumerate() {
-        if component.data.get("historical") == Some(&Value::Bool(true))
-            && component.message.is_some()
+        if component.data.get("historical") != Some(&Value::Bool(true))
+            || component.message.is_none()
+            || is_pinned(component, pinned_ids)
         {
-            return Some(index);
+            continue;
         }
+        // Never drop a tool result independently while its parent assistant call remains.
+        if is_result_for_calls(component, &active_call_ids) {
+            continue;
+        }
+        // Never drop an assistant tool-call message if any matching tool result is pinned.
+        let call_ids: HashSet<&str> = assistant_call_ids(component).into_iter().collect();
+        if !call_ids.is_empty()
+            && components[index + 1..].iter().any(|candidate| {
+                is_result_for_calls(candidate, &call_ids) && is_pinned(candidate, pinned_ids)
+            })
+        {
+            continue;
+        }
+        return Some(index);
     }
     None
-}
-
-fn component_tool_call_ids(component: &PromptComponent) -> HashSet<String> {
-    let mut call_ids = HashSet::new();
-    let Some(calls) = component
-        .message
-        .as_ref()
-        .and_then(|message| message.get("tool_calls"))
-        .and_then(Value::as_array)
-    else {
-        return call_ids;
-    };
-    for call in calls {
-        let Some(id) = call.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        if !id.is_empty() {
-            call_ids.insert(id.to_owned());
-        }
-    }
-    call_ids
-}
-
-fn is_result_for_calls(component: &PromptComponent, call_ids: &HashSet<String>) -> bool {
-    if call_ids.is_empty() {
-        return false;
-    }
-    let Some(message) = &component.message else {
-        return false;
-    };
-    if message.get("role").and_then(Value::as_str) != Some("tool") {
-        return false;
-    }
-    let call_id = message
-        .get("tool_call_id")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    call_ids.contains(call_id)
 }

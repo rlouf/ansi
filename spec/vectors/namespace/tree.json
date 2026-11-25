@@ -276,8 +276,20 @@
       "directory"
     ],
     [
+      "context/ctl",
+      "control"
+    ],
+    [
       "context/current.json",
       "file"
+    ],
+    [
+      "context/help",
+      "file"
+    ],
+    [
+      "context/objects",
+      "directory"
     ],
     [
       "context/pins.json",

@@ -34,6 +34,31 @@ impl Environment {
         self.namespace.publish_context(id, prompt, invocation)
     }
 
+    /// Connects session `/context/` views to the runtime actor mailbox and
+    /// read-only journal reader pool.
+    pub(crate) fn set_context_backend(
+        &self,
+        backend: super::services::context::ContextBackend,
+    ) -> io::Result<()> {
+        self.namespace.set_context_backend(backend)
+    }
+
+    /// Loads durable context overlay state and active run metadata into a
+    /// session's `/context/` namespace before a run starts.
+    pub(crate) fn begin_context(
+        &self,
+        id: &str,
+        state: ansi_agent::ContextState,
+        meta: super::services::context::ContextRunMeta,
+    ) -> io::Result<()> {
+        self.namespace.begin_context(id, state, meta)
+    }
+
+    /// Reads the latest active compactions and agent pins for a session.
+    pub(crate) fn context_state(&self, id: &str) -> io::Result<ansi_agent::ContextState> {
+        self.namespace.context_state(id)
+    }
+
     /// Configures the triggering event and publishable schemas for the session's
     /// `/events/` directory and clears prior staged proposals.
     pub(crate) fn begin_events(

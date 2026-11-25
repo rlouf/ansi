@@ -196,6 +196,31 @@ impl ansi_agent::AgentObserver for RuntimeAgentObserver {
     }
 }
 
+pub(in crate::host::runtime) struct RuntimeContextStateProvider {
+    session_id: String,
+    environment: Arc<crate::host::environment::Environment>,
+}
+
+impl RuntimeContextStateProvider {
+    pub(in crate::host::runtime) fn new(
+        session_id: &str,
+        environment: Arc<crate::host::environment::Environment>,
+    ) -> Self {
+        Self {
+            session_id: session_id.to_owned(),
+            environment,
+        }
+    }
+}
+
+impl ansi_agent::ContextStateProvider for RuntimeContextStateProvider {
+    fn context_state(&mut self) -> Result<ansi_agent::ContextState, ansi_agent::AgentError> {
+        self.environment
+            .context_state(&self.session_id)
+            .map_err(|error| ansi_agent::AgentError::prompt(error.to_string()))
+    }
+}
+
 pub(in crate::host::runtime) struct RuntimeModelGateway {
     pub(super) gateway: ansi_agent::HttpModelGateway,
     pub(super) sink: Option<AgentEventSink>,

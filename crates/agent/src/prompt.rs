@@ -10,14 +10,22 @@ use crate::invocation::PromptEnvironment;
 use crate::model::ModelInput;
 use crate::trace::{AddressedDerivation, AddressedObject, TraceBatch};
 
+mod compaction;
 mod system;
 mod timeline;
-mod transform;
 mod values;
+
+pub use compaction::{
+    AGENT_COMPACTION_PRODUCER, ContextCompaction, ContextErrorKind, ContextPin, ContextState,
+    ContextStateProvider, ContextValidationError, HarnessPinInfo, MAX_COMPACTION_SUMMARY_BYTES,
+    MAX_PIN_REASON_CHARS, PreparedCompaction, PromptTransform, component_match_key,
+    estimated_component_tokens, harness_pin_info, is_harness_pinned, matching_agent_pin,
+    prepare_compaction, resolve_pinned_object_ids, validate_b3_object_id, validate_pin,
+    validate_restore, validate_unpin,
+};
 
 use system::render_system_prompt;
 use timeline::{component_messages, from_message_boundary, project_timeline};
-use transform::{apply_transform, transform_producer};
 use values::object;
 
 const TOOL_PROTOCOL: &str = "Tool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.";
@@ -25,7 +33,6 @@ const GREP_POLICY: &str =
     "Use `grep` to locate occurrences before reading files when the target text/symbol is known.";
 /// Bounds the historical timeline considered for each model call.
 pub const TIMELINE_TAIL_LIMIT: usize = 50;
-const DEFAULT_STRUCTURAL_TRIM_CHARS: usize = 120_000;
 
 fn default_tool_choice() -> Value {
     Value::String("auto".to_owned())
@@ -82,6 +89,9 @@ pub struct PromptInput {
     /// Selects an authored deterministic compaction policy.
     #[serde(default)]
     pub transform: PromptTransform,
+    /// Carries active agent-authored compactions and pins.
+    #[serde(default, skip_serializing_if = "ContextState::is_empty")]
+    pub context_state: ContextState,
 }
 
 impl Default for PromptInput {
@@ -102,32 +112,9 @@ impl Default for PromptInput {
             current_events: Vec::new(),
             content_components: Vec::new(),
             transform: PromptTransform::None,
+            context_state: ContextState::default(),
         }
     }
-}
-
-/// Selects one deterministic prompt compaction strategy.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum PromptTransform {
-    /// Preserves every projected component.
-    #[default]
-    None,
-    /// Replaces large historical read and grep results with trace-linked stubs.
-    StructuralTrim {
-        /// Trims content whose character count exceeds this boundary.
-        #[serde(default = "default_structural_trim_chars")]
-        max_content_chars: usize,
-    },
-    /// Removes the oldest historical exchanges until the estimate fits.
-    DropOldest {
-        /// Bounds the deterministic approximate input-token count.
-        max_tokens: usize,
-    },
-}
-
-fn default_structural_trim_chars() -> usize {
-    DEFAULT_STRUCTURAL_TRIM_CHARS
 }
 
 /// Carries one prompt component before or after trace addressing.
@@ -211,6 +198,7 @@ pub fn build_prompt(
         current_events,
         content_components,
         transform,
+        context_state,
     } = input;
     let system_content =
         render_system_prompt(system.as_deref(), tools, &environment.calendar_date)?;
@@ -301,25 +289,7 @@ pub fn build_prompt(
         let object_id = insert_component(&mut trace, component)?;
         component.object_id = Some(object_id.clone());
     }
-    let producer = transform_producer(transform);
-    let mut components = apply_transform(components, transform)?;
-    for component in &mut components {
-        if component.object_id.is_some() {
-            continue;
-        }
-        let object_id = insert_component(&mut trace, component)?;
-        component.object_id = Some(object_id.clone());
-        if let Some(producer) = producer
-            && !component.links.is_empty()
-        {
-            trace.insert_derivation(Derivation {
-                producer: producer.to_owned(),
-                output_id: object_id,
-                input_ids: component.links.clone(),
-                params: Map::new(),
-            })?;
-        }
-    }
+    let components = compaction::apply(components, context_state, transform, &mut trace)?;
     let mut component_object_ids = Vec::new();
     for component in &components {
         if let Some(object_id) = &component.object_id {
@@ -376,7 +346,7 @@ pub fn build_prompt(
     })
 }
 
-fn insert_component(
+pub(super) fn insert_component(
     trace: &mut TraceBatch,
     component: &PromptComponent,
 ) -> Result<String, AgentError> {

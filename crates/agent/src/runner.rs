@@ -9,7 +9,7 @@ use crate::error::{AgentError, AgentRunAborted, AgentRunError};
 use crate::hooks::{PRE_FINISH_REJECTED_EVENT, PreFinishCheck, PreFinishDecision};
 use crate::invocation::AgentInvocation;
 use crate::model::{AbortReason, AbortSignal, AgentObserver, Clock, ModelGateway, ModelRequest};
-use crate::prompt::{PromptBuild, PromptInput, build_prompt};
+use crate::prompt::{ContextState, ContextStateProvider, PromptBuild, PromptInput, build_prompt};
 use crate::result::{AgentRunResult, RunStopReason, StepName};
 use crate::trace::{PromptTrace, TraceBatch};
 
@@ -41,6 +41,7 @@ pub struct AgentRunner<'a> {
     abort: &'a dyn AbortSignal,
     clock: &'a dyn Clock,
     pre_finish: Option<(&'a mut dyn PreFinishCheck, usize)>,
+    context_state: Option<&'a mut dyn ContextStateProvider>,
 }
 
 impl<'a> AgentRunner<'a> {
@@ -66,6 +67,7 @@ impl<'a> AgentRunner<'a> {
             abort,
             clock,
             pre_finish: None,
+            context_state: None,
         }
     }
 
@@ -77,6 +79,17 @@ impl<'a> AgentRunner<'a> {
         max_retries: usize,
     ) -> Self {
         self.pre_finish = Some((check, max_retries));
+        self
+    }
+
+    /// Attaches an optional context-state provider consulted before every model
+    /// call so agent-driven compactions and pins take effect immediately on the
+    /// next step of the same turn.
+    pub fn with_context_state_provider(
+        mut self,
+        provider: &'a mut dyn ContextStateProvider,
+    ) -> Self {
+        self.context_state = Some(provider);
         self
     }
 
@@ -202,6 +215,10 @@ impl<'a> AgentRunner<'a> {
     ) -> Result<RunLoopControl, AgentRunError> {
         result.steps.push(StepName::BuildPrompt);
         let current_events = current_event_views(&result.events, &state.projection);
+        let context_state = match self.context_state.as_mut() {
+            Some(provider) => provider.context_state()?,
+            None => ContextState::default(),
+        };
         let prompt = build_prompt(
             &PromptInput {
                 objective: invocation.objective.clone(),
@@ -219,6 +236,7 @@ impl<'a> AgentRunner<'a> {
                 current_events,
                 content_components: Vec::new(),
                 transform: invocation.prompt_transform.clone(),
+                context_state,
             },
             &invocation.environment,
         )?;

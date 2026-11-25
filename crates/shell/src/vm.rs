@@ -256,6 +256,7 @@ impl SessionPaths {
         create_private_directory(&self.runtime)?;
         copy_private_executable(&inputs.executor, &self.executor)?;
         fs::write(self.runtime.join("call"), include_str!("call.sh"))?;
+        fs::write(self.runtime.join("context"), include_str!("context.sh"))?;
         fs::write(self.runtime.join("toolset.sh"), include_str!("toolset.sh"))?;
         fs::write(&self.user_data, cloud_init_user_data(inputs.agent_uid))?;
         write_meta_data(&self.root, &self.meta_data, "agent-vm")

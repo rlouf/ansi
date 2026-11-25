@@ -42,6 +42,7 @@ fi
 ln -s bash "$destination/bin/sh"
 ln -s ast-grep "$destination/bin/sg"
 install -m 0755 /run/agent-runtime/call "$destination/bin/call"
+install -m 0755 /run/agent-runtime/context "$destination/bin/context"
 
 for name in help now context self skills tools agents; do
     ln -s "agent/$name" "$destination/$name"
