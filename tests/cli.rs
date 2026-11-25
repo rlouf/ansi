@@ -2664,16 +2664,13 @@ for line in sys.stdin:
     for line in log.lines() {
         let frame: Value = serde_json::from_str(line).unwrap();
         if frame["type"] == "open" {
-            assert_eq!(
-                frame["workspace"],
-                project
-                    .canonicalize()
-                    .unwrap()
-                    .strip_prefix("/")
-                    .unwrap()
-                    .to_str()
-                    .unwrap()
-            );
+            let canonical_project = project.canonicalize().unwrap();
+            let expected_workspace = canonical_project
+                .strip_prefix(canonical_project.parent().unwrap())
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert_eq!(frame["workspace"], expected_workspace);
             opened += 1;
         }
         if frame["type"] == "exec" {

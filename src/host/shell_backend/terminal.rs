@@ -4,7 +4,6 @@ use super::ownership::Event;
 use super::{ShellBackend, expect};
 use ansi_shell_protocol::{Request as WireRequest, ResponseKind};
 use std::io;
-use std::sync::Arc;
 use std::time::Duration;
 
 pub(in crate::host) struct Input {
@@ -51,17 +50,7 @@ impl ShellBackend {
         initial: Input,
         connection: &mut impl Connection,
     ) -> io::Result<()> {
-        let (controller, session) = {
-            let state = self.state.lock().map_err(super::poison)?;
-            let state = state
-                .as_ref()
-                .ok_or_else(|| io::Error::other("VM is not running"))?;
-            let session = state
-                .sessions
-                .get(binding)
-                .ok_or_else(|| io::Error::other("session has no running Bash"))?;
-            (Arc::clone(&state.controller), Arc::clone(session))
-        };
+        let (controller, session) = self.attached_session(binding)?;
         let ownership = &session.ownership;
         let frontend = format!("frontend-{}", uuid::Uuid::new_v4());
         let lease = ownership.claim(&frontend)?;

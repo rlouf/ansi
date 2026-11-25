@@ -74,12 +74,16 @@ fi
                         FIXTURE_ARCHIVE=str(self.archive),
                         FIXTURE_CHECKSUM=self.checksum)
         self.env.pop("MINIMAL_VM_IMAGE", None)
+        self.env.pop("ANSI_VFKIT", None)
 
-    def run_setup(self, **overrides):
+    def run_setup(self, unset=(), **overrides):
+        env = dict(self.env, **overrides)
+        for key in unset:
+            env.pop(key, None)
         return subprocess.run(["/bin/bash", str(SCRIPT), str(self.cache),
                                str(self.bin), str(self.root / "no-source"),
                                str(self.root / "config")],
-                              env=dict(self.env, **overrides), capture_output=True, text=True)
+                              env=env, capture_output=True, text=True)
 
     def test_prepares_once_and_reuses_cache(self):
         first = self.run_setup()
@@ -92,14 +96,62 @@ fi
         self.assertEqual(len((self.root / "config").read_text().splitlines()), 3)
         self.assertEqual(list(self.cache.glob("setup.*")), [])
 
-    def test_legacy_image_reuse_is_platform_specific(self):
+    def test_legacy_prepared_image_is_not_reused(self):
         original = self.cache / "debian-13.prepared.raw"
-        original.write_text("disk")
+        original.write_text("legacy")
         result = self.run_setup()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.root / "log").read_text(), "prepare\n" if self.platform == "Darwin" else "download\ndownload\nprepare\n")
-        self.assertEqual(original.read_text(), "disk")
+        self.assertEqual((self.root / "log").read_text(), "download\ndownload\nprepare\n")
+        self.assertEqual(original.read_text(), "legacy")
         self.assertEqual((self.cache / self.prepared).read_text(), "prepared")
+
+    def test_darwin_vfkit_override_and_path_discovery(self):
+        if self.platform != "Darwin":
+            return
+        controller = self.bin / "ansi-shell"
+        controller.write_text(self.controller.read_text())
+        controller.chmod(0o700)
+        brew = self.bin / "brew"
+        brew.write_text("#!/bin/sh\necho brew-should-not-run >&2\nexit 99\n")
+        brew.chmod(0o700)
+        custom_vfkit = self.root / "custom-vfkit"
+        custom_vfkit.write_text("#!/bin/sh\nexit 0\n")
+        custom_vfkit.chmod(0o700)
+
+        missing = self.run_setup(
+            unset=("ANSI_SHELL_CONTROLLER",),
+            ANSI_VFKIT=str(self.root / "missing-vfkit"),
+        )
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("ANSI_VFKIT", missing.stderr)
+        self.assertNotIn("brew-should-not-run", missing.stderr)
+        self.assertFalse((self.root / "log").exists())
+
+        non_exec = self.root / "non-exec-vfkit"
+        non_exec.write_text("#!/bin/sh\n")
+        non_exec.chmod(0o600)
+        not_executable = self.run_setup(
+            unset=("ANSI_SHELL_CONTROLLER",),
+            ANSI_VFKIT=str(non_exec),
+        )
+        self.assertNotEqual(not_executable.returncode, 0)
+        self.assertIn("ANSI_VFKIT", not_executable.stderr)
+        self.assertNotIn("brew-should-not-run", not_executable.stderr)
+
+        valid = self.run_setup(
+            unset=("ANSI_SHELL_CONTROLLER",),
+            ANSI_VFKIT=str(custom_vfkit),
+        )
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+        self.assertNotIn("brew-should-not-run", valid.stderr)
+        self.assertEqual((self.cache / self.prepared).read_text(), "prepared")
+
+        path_vfkit = self.bin / "vfkit"
+        path_vfkit.write_text("#!/bin/sh\nexit 0\n")
+        path_vfkit.chmod(0o700)
+        via_path = self.run_setup(unset=("ANSI_SHELL_CONTROLLER",))
+        self.assertEqual(via_path.returncode, 0, via_path.stderr)
+        self.assertNotIn("brew-should-not-run", via_path.stderr)
 
     def test_bad_checksum_never_prepares(self):
         result = self.run_setup(FIXTURE_CHECKSUM="0" * 128)

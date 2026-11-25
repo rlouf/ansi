@@ -40,8 +40,9 @@ network device and no host environment.
 The shell root is assembled from a curated `/bin` and the shared libraries
 those binaries require. It does not expose the VM's Debian filesystem.
 `src/toolset.sh` selects the commands: Bash, common file/text/archive utilities,
-`jq`, `rg`, `fd`, `ast-grep`, and `call`. Add commands there to extend the toolset;
-VM startup fails if a selected executable or linked library is missing.
+`git` (when present in the image), `jq`, `rg`, `fd`, `ast-grep`, and `call`. Add
+commands there to extend the toolset; VM startup fails if a required executable
+or linked library is missing.
 `/usr/bin` and `/usr/local/bin` alias the same curated `/bin` for shebang
 compatibility. The generated root is mounted read-only; workspace scripts can
 still execute, and each session keeps private writable scratch directories.
@@ -98,16 +99,19 @@ client's later requests.
 
 The controller creates an owner-only temporary directory, clones the base
 disk, copies the guest executor into a read-only runtime share, supplies
-cloud-init configuration, and starts vfkit with 1 vCPU and 1 GiB RAM. The
-guest creates a locked, non-sudo `agent` user matching the workspace-root
+cloud-init configuration, and starts vfkit (resolved from `ANSI_VFKIT`, `PATH`,
+or `/opt/homebrew/bin/vfkit`) with 1 vCPU and 1 GiB RAM by default
+(`ANSI_VM_CPUS` accepts `1`–`64`, `ANSI_VM_MEMORY_MIB` accepts `256`–`65536`).
+The guest creates a locked, non-sudo `agent` user matching the workspace-root
 owner's numeric UID, mounts the workspace root at a private path and the 9P
 namespace through its own vsock channel, and only then starts the executor
 with an empty environment, `no_new_privs`, and every capability set cleared.
 Opening another session does not boot another VM.
 
 `ansi-shell prepare-image SOURCE DESTINATION` derives the runtime base from
-the verified official Debian image, installing Bubblewrap and masking the
-network wait that otherwise costs two minutes per boot in a networkless VM.
+the verified official Debian image, installing Bubblewrap, `git`, and the
+curated search utilities while masking the network wait that otherwise costs
+two minutes per boot in a networkless VM.
 
 ## Executor protocol v1
 

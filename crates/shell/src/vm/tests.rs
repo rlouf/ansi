@@ -244,8 +244,11 @@ fn qemu_guest_uses_serial_channels_and_preserves_mount_boundaries() {
     assert!(
         preparation.contains("f8ac830881339d1edee6b2652f54798c0f4da5a827f2db38a08ee31117783ce8")
     );
+    assert!(preparation.contains("git"));
+    assert!(preparation.contains("git --version"));
     assert!(preparation.contains("unzip socat"));
     assert!(preparation.contains("rw preparation /run/image-preparation"));
+    assert!(include_str!("../toolset.sh").contains("install_command git"));
 }
 
 #[test]
@@ -324,13 +327,14 @@ fn preparation_uses_one_temporary_network_and_no_agent_devices() {
     let root = TestDirectory::create();
     let inputs = valid_preparation_inputs(root.path());
     let preparation = PreparationPaths::create(&inputs).unwrap();
-    let arguments = preparation_vfkit_arguments(&preparation);
+    let arguments = preparation_vfkit_arguments(&preparation, VmResources::default());
     let data = preparation_user_data_for(Backend::Vfkit, "aarch64");
 
     assert!(data.contains("systemctl mask systemd-networkd-wait-online.service"));
     assert!(data.contains("apt-get update"));
-    assert!(data.contains("apt-get install --yes --no-install-recommends bubblewrap"));
+    assert!(data.contains("apt-get install --yes --no-install-recommends bubblewrap git"));
     assert!(data.contains("/usr/bin/bwrap --version"));
+    assert!(data.contains("git --version"));
     assert!(data.contains("apt-get clean"));
     assert!(data.contains("find /var/lib/apt/lists -mindepth 1 -delete"));
     assert!(data.contains("mount -t virtiofs preparation /run/image-preparation"));
@@ -461,4 +465,154 @@ fn vm_inputs_refuse_a_root_controller() {
     )
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn resolve_vfkit_prefers_override_then_path_then_fallback() {
+    let root = TestDirectory::create();
+    let make_exec = |name: &str| {
+        let path = root.path().join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, b"#!/bin/sh\n").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+        path.canonicalize().unwrap()
+    };
+    let override_bin = make_exec("override/vfkit");
+    let path_bin = make_exec("path-dir/vfkit");
+    let fallback_bin = make_exec("fallback/vfkit");
+    let non_exec = root.path().join("non-exec/vfkit");
+    fs::create_dir_all(non_exec.parent().unwrap()).unwrap();
+    fs::write(&non_exec, b"not executable").unwrap();
+    let mut perms = fs::metadata(&non_exec).unwrap().permissions();
+    perms.set_mode(0o644);
+    fs::set_permissions(&non_exec, perms).unwrap();
+
+    let path_env =
+        env::join_paths([non_exec.parent().unwrap(), path_bin.parent().unwrap()]).unwrap();
+
+    assert_eq!(
+        resolve_vfkit_with_fallback(
+            Some(override_bin.as_os_str()),
+            Some(path_env.as_os_str()),
+            &fallback_bin
+        )
+        .unwrap(),
+        override_bin
+    );
+    assert_eq!(
+        resolve_vfkit_from(Some(override_bin.as_os_str()), Some(path_env.as_os_str())).unwrap(),
+        override_bin
+    );
+
+    assert_eq!(
+        resolve_vfkit_with_fallback(None, Some(path_env.as_os_str()), &fallback_bin).unwrap(),
+        path_bin
+    );
+    assert_eq!(
+        resolve_vfkit_from(None, Some(path_env.as_os_str())).unwrap(),
+        path_bin
+    );
+
+    let empty_dir = root.path().join("empty");
+    fs::create_dir(&empty_dir).unwrap();
+    assert_eq!(
+        resolve_vfkit_with_fallback(None, Some(empty_dir.as_os_str()), &fallback_bin).unwrap(),
+        fallback_bin
+    );
+
+    let missing = root.path().join("missing-vfkit");
+    assert_eq!(
+        resolve_vfkit_with_fallback(
+            Some(missing.as_os_str()),
+            Some(path_env.as_os_str()),
+            &fallback_bin
+        )
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(
+        resolve_vfkit_with_fallback(
+            Some(non_exec.as_os_str()),
+            Some(path_env.as_os_str()),
+            &fallback_bin
+        )
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        resolve_vfkit_with_fallback(
+            Some(OsStr::new("")),
+            Some(path_env.as_os_str()),
+            &fallback_bin
+        )
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        resolve_vfkit_with_fallback(None, Some(empty_dir.as_os_str()), &missing)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn vm_resources_validate_bounds_and_apply_to_vfkit_arguments() {
+    assert_eq!(
+        VmResources::from_values(None, None).unwrap(),
+        VmResources {
+            cpus: 1,
+            memory_mib: 1024,
+        }
+    );
+    assert_eq!(
+        VmResources::from_values(Some(OsStr::new("1")), Some(OsStr::new("256"))).unwrap(),
+        VmResources {
+            cpus: 1,
+            memory_mib: 256,
+        }
+    );
+    assert_eq!(
+        VmResources::from_values(Some(OsStr::new("64")), Some(OsStr::new("65536"))).unwrap(),
+        VmResources {
+            cpus: 64,
+            memory_mib: 65536,
+        }
+    );
+    for invalid_cpus in ["", "0", "65", "-1", "two", " 2"] {
+        let error = VmResources::from_values(Some(OsStr::new(invalid_cpus)), None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{invalid_cpus}");
+    }
+    for invalid_memory in ["", "0", "255", "65537", "-1024", "1G"] {
+        let error = VmResources::from_values(None, Some(OsStr::new(invalid_memory))).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::InvalidInput,
+            "{invalid_memory}"
+        );
+    }
+
+    let root = TestDirectory::create();
+    let mut inputs = valid_inputs(root.path());
+    inputs.resources = VmResources {
+        cpus: 4,
+        memory_mib: 2048,
+    };
+    let session = SessionPaths::create(&inputs).unwrap();
+    let arguments = vfkit_arguments(&inputs, &session);
+    assert_eq!(&arguments[..4], ["--cpus", "4", "--memory", "2048"]);
+    session.remove().unwrap();
+
+    let prep_inputs = valid_preparation_inputs(root.path());
+    let preparation = PreparationPaths::create(&prep_inputs).unwrap();
+    let prep_arguments = preparation_vfkit_arguments(&preparation, inputs.resources);
+    assert_eq!(&prep_arguments[..4], ["--cpus", "4", "--memory", "2048"]);
+    preparation.remove().unwrap();
 }

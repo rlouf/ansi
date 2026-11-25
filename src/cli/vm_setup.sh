@@ -24,7 +24,11 @@ case "$platform:$(uname -m)" in
 esac
 if [ -z "${ANSI_SHELL_CONTROLLER:-}" ]; then
     if [ "$platform" = Darwin ]; then
-        [ -x /opt/homebrew/bin/vfkit ] || install_formula vfkit
+        if [ -n "${ANSI_VFKIT:-}" ]; then
+            [ -f "$ANSI_VFKIT" ] && [ -x "$ANSI_VFKIT" ] || fail "ANSI_VFKIT is not an executable file: $ANSI_VFKIT"
+        elif ! command -v vfkit >/dev/null; then
+            install_formula vfkit
+        fi
     else
         command -v "qemu-system-$(uname -m)" >/dev/null || fail 'Install QEMU (qemu-system-x86 or qemu-system-arm) first'
         command -v cloud-localds >/dev/null || fail 'Install cloud-image-utils (cloud-localds) first'
@@ -65,27 +69,22 @@ if [ -n "${MINIMAL_VM_IMAGE:-}" ]; then
 elif [ ! -f "$image" ]; then
     temporary=$(mktemp -d "$cache/setup.XXXXXX")
     trap 'rm -rf "$temporary"' EXIT
-    if [ "$platform" = Darwin ] && [ -f "$cache/debian-13.prepared.raw" ]; then
-        progress 'updating the cached VM image with command-line tools'
-        source_image=$cache/debian-13.prepared.raw
+    progress 'downloading the Debian VM image (first run only)'
+    base=https://cloud.debian.org/images/cloud/trixie/latest
+    archive=debian-13-generic-$architecture.tar.xz
+    curl --fail --location --retry 3 "$base/$archive" -o "$temporary/$archive" >&2
+    curl --fail --location --retry 3 "$base/SHA512SUMS" -o "$temporary/SHA512SUMS" >&2
+    checksum=$(awk -v archive="$archive" '$2 == archive || $2 == "*" archive {print $1}' "$temporary/SHA512SUMS")
+    [ "${#checksum}" = 128 ] || fail 'Debian did not provide the expected image checksum'
+    progress 'verifying and unpacking the image'
+    if [ "$platform" = Darwin ]; then
+        (cd "$temporary"; printf '%s  %s\n' "$checksum" "$archive" | shasum -a 512 -c -) >&2
     else
-        progress 'downloading the Debian VM image (first run only)'
-        base=https://cloud.debian.org/images/cloud/trixie/latest
-        archive=debian-13-generic-$architecture.tar.xz
-        curl --fail --location --retry 3 "$base/$archive" -o "$temporary/$archive" >&2
-        curl --fail --location --retry 3 "$base/SHA512SUMS" -o "$temporary/SHA512SUMS" >&2
-        checksum=$(awk -v archive="$archive" '$2 == archive || $2 == "*" archive {print $1}' "$temporary/SHA512SUMS")
-        [ "${#checksum}" = 128 ] || fail 'Debian did not provide the expected image checksum'
-        progress 'verifying and unpacking the image'
-        if [ "$platform" = Darwin ]; then
-            (cd "$temporary"; printf '%s  %s\n' "$checksum" "$archive" | shasum -a 512 -c -) >&2
-        else
-            (cd "$temporary"; printf '%s  %s\n' "$checksum" "$archive" | sha512sum -c -) >&2
-        fi
-        tar -xJf "$temporary/$archive" -C "$temporary" disk.raw
-        mv "$temporary/disk.raw" "$temporary/debian.raw"
-        source_image=$temporary/debian.raw
+        (cd "$temporary"; printf '%s  %s\n' "$checksum" "$archive" | sha512sum -c -) >&2
     fi
+    tar -xJf "$temporary/$archive" -C "$temporary" disk.raw
+    mv "$temporary/disk.raw" "$temporary/debian.raw"
+    source_image=$temporary/debian.raw
     progress 'preparing the VM image (first run only)'
     "$controller" prepare-image "$source_image" "$image" >&2
 fi

@@ -36,6 +36,9 @@ for name in bash env cat ls cp mv rm mkdir rmdir touch chmod ln readlink realpat
 done
 install_command fd /usr/bin/fdfind
 install_command ast-grep /usr/local/bin/ast-grep
+if command -v git >/dev/null 2>&1; then
+    install_command git "$(type -P git)"
+fi
 ln -s bash "$destination/bin/sh"
 ln -s ast-grep "$destination/bin/sg"
 install -m 0755 /run/agent-runtime/call "$destination/bin/call"
