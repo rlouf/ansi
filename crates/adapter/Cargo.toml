@@ -12,6 +12,7 @@ ansi-journal = { path = "../journal" }
 ansi-manifest = { path = "../manifest" }
 ansi-substrate = { path = "../substrate" }
 base64 = "0.22"
+httparse = "1"
 jsonschema.workspace = true
 serde.workspace = true
 serde_json.workspace = true

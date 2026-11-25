@@ -2,10 +2,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use chrono::{TimeDelta, Utc};
 use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
 use serde_json::json;
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc2822;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -339,9 +338,7 @@ fn parses_retry_after_seconds_millis_http_date_and_clamps_backoff() {
     );
 
     let mut date_headers = HeaderMap::new();
-    let future = (OffsetDateTime::now_utc() + time::Duration::seconds(10))
-        .format(&Rfc2822)
-        .expect("rfc2822");
+    let future = (Utc::now() + TimeDelta::seconds(10)).to_rfc2822();
     date_headers.insert(
         RETRY_AFTER,
         HeaderValue::from_str(&future).expect("header value"),

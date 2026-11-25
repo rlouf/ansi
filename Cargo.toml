@@ -31,10 +31,10 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rustix = "1"
 tokio = "1"
 blake3 = { version = "1.8.6", features = ["mmap"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 jsonschema = { version = "0.33", default-features = false }
 minijinja = { version = "2", default-features = false, features = ["builtins", "macros", "serde"] }
 num-bigint = "0.4"
-proptest = "1"
 rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"] }
 rustpython-format = { version = "0.4", default-features = false, features = ["num-bigint"] }
 serde = { version = "1.0.219", features = ["derive"] }
@@ -44,7 +44,6 @@ serde = { version = "1.0.219", features = ["derive"] }
 # JSON the same way.
 serde_json = { version = "1.0.140", features = ["arbitrary_precision", "preserve_order"] }
 tempfile = "3"
-time = { version = "0.3", features = ["formatting", "parsing"] }
 yaml_serde = "0.10"
 
 [dependencies]
@@ -63,18 +62,17 @@ ansi-worktree = { path = "crates/worktree" }
 async-trait.workspace = true
 base64 = "0.22"
 blake3.workspace = true
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+chrono.workspace = true
 chrono-tz = "0.10"
 clap = { version = "4", features = ["derive", "env", "string"], optional = true }
 clap_complete = { version = "4", optional = true }
 croner = "3"
-fs2 = "0.4"
 jsonschema.workspace = true
 nix = { workspace = true, features = ["fs", "poll", "process", "signal", "socket", "term", "user"] }
 nu-ansi-term = { version = "0.50", optional = true }
 reedline = { version = "0.49", features = ["external_printer"], optional = true }
 oauth2 = { version = "5", default-features = false }
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["json"] }
 rmcp = { version = "3.2.0", default-features = false, features = ["auth", "client", "reqwest", "transport-streamable-http-client-reqwest"] }
 rusqlite.workspace = true
 rustix = { workspace = true, features = ["fs", "process", "stdio", "termios"] }
@@ -84,7 +82,6 @@ shell-words = { version = "1", optional = true }
 signal-hook = { version = "0.3", optional = true }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
-ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 unicode-width = { version = "0.2", optional = true }
 uuid = { version = "1", features = ["v4"] }
 yaml_serde.workspace = true

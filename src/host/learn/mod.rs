@@ -3,6 +3,7 @@
 //! [`ansi_worktree::StagedWorkspace`] + [`ansi_worktree::WriteScope`],
 //! static validation, and per-`(workspace, agent)` cursor watermarks.
 
+pub mod error;
 pub mod friction;
 pub mod stage;
 pub mod validate;
@@ -12,10 +13,12 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub use error::LearnError;
 pub use friction::{
     EvidenceBundle, FrictionItem, FrictionKind, FrictionReport, LearnFilter, PriorLearnSession,
     SessionDigest, extract_friction, parse_since_duration, write_evidence_bundle,
@@ -51,14 +54,18 @@ impl LearnWatermarkStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when the file exists but cannot be read or parsed.
-    pub fn load(database: &Path) -> Result<Self, String> {
+    /// Returns [`LearnError`] when the file exists but cannot be read or parsed.
+    pub fn load(database: &Path) -> Result<Self, LearnError> {
         let path = Self::path_for(database);
         match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|error| format!("cannot parse {}: {error}", path.display())),
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
+                LearnError::json(format!("cannot parse {}", path.display()), error)
+            }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(format!("cannot read {}: {error}", path.display())),
+            Err(error) => Err(LearnError::io(
+                format!("cannot read {}", path.display()),
+                error,
+            )),
         }
     }
 
@@ -81,21 +88,30 @@ impl LearnWatermarkStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when the file cannot be written.
-    pub fn save(&self, database: &Path) -> Result<(), String> {
+    /// Returns [`LearnError`] when the file cannot be written.
+    pub fn save(&self, database: &Path) -> Result<(), LearnError> {
         let path = Self::path_for(database);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-        }
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|error| {
+            LearnError::io(format!("cannot create {}", parent.display()), error)
+        })?;
         let mut bytes = serde_json::to_vec_pretty(self)
-            .map_err(|error| format!("cannot encode learn watermarks: {error}"))?;
+            .map_err(|error| LearnError::json("cannot encode learn watermarks", error))?;
         bytes.push(b'\n');
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, &bytes)
-            .map_err(|error| format!("cannot write {}: {error}", tmp.display()))?;
-        fs::rename(&tmp, &path)
-            .map_err(|error| format!("cannot replace {}: {error}", path.display()))?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
+            LearnError::io(
+                format!("cannot create temporary watermark in {}", parent.display()),
+                error,
+            )
+        })?;
+        tmp.write_all(&bytes)
+            .map_err(|error| LearnError::io(format!("cannot write {}", path.display()), error))?;
+        tmp.as_file()
+            .sync_all()
+            .map_err(|error| LearnError::io(format!("cannot sync {}", path.display()), error))?;
+        tmp.persist(&path).map_err(|error| {
+            LearnError::io(format!("cannot replace {}", path.display()), error.error)
+        })?;
         Ok(())
     }
 }

@@ -17,8 +17,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ansi_agent::CodexCredentials;
 use base64::Engine as _;
-use fs2::FileExt as _;
 use serde::Deserialize;
+
+use crate::host::io_runtime::io_runtime;
 
 const OAUTH_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -88,26 +89,15 @@ struct CachedLogin {
 pub struct CredentialStore {
     path: PathBuf,
     token_url: String,
-    agent: ureq::Agent,
     cached: Option<CachedLogin>,
 }
 
 impl CredentialStore {
     /// Creates a store over one Codex CLI login file.
     pub fn new(path: PathBuf) -> Self {
-        let config = ureq::config::Config::builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .timeout_resolve(Some(REFRESH_TIMEOUT))
-            .timeout_connect(Some(REFRESH_TIMEOUT))
-            .timeout_send_request(Some(REFRESH_TIMEOUT))
-            .timeout_send_body(Some(REFRESH_TIMEOUT))
-            .timeout_recv_body(Some(REFRESH_TIMEOUT))
-            .build();
         Self {
             path,
             token_url: OAUTH_TOKEN_URL.to_owned(),
-            agent: ureq::Agent::new_with_config(config),
             cached: None,
         }
     }
@@ -145,10 +135,11 @@ impl CredentialStore {
         let mut lock_path = self.path.as_os_str().to_os_string();
         lock_path.push(".lock");
         let lock = open_lock(Path::new(&lock_path))?;
-        lock.lock_exclusive()
+        lock.lock()
             .map_err(|error| invalid_login(&self.path, error))?;
         let result = self.load_locked();
-        fs2::FileExt::unlock(&lock).map_err(|error| invalid_login(&self.path, error))?;
+        lock.unlock()
+            .map_err(|error| invalid_login(&self.path, error))?;
         result
     }
 
@@ -193,22 +184,7 @@ impl CredentialStore {
             "grant_type": "refresh_token",
             "refresh_token": refresh_token,
         });
-        let response = self
-            .agent
-            .post(&self.token_url)
-            .send_json(&body)
-            .map_err(|error| CodexAuthError::Refresh {
-                message: error.to_string(),
-            })?;
-        let status = response.status().as_u16();
-        let document: serde_json::Value = response
-            .into_body()
-            .with_config()
-            .limit(REFRESH_RESPONSE_LIMIT)
-            .read_json()
-            .map_err(|error| CodexAuthError::Refresh {
-                message: error.to_string(),
-            })?;
+        let (status, document) = post_refresh_json(&self.token_url, &body)?;
         if !(200..300).contains(&status) {
             let message = document
                 .get("error")
@@ -237,6 +213,72 @@ impl CredentialStore {
             id_token: response.id_token,
             account_id: None,
         })
+    }
+}
+
+fn post_refresh_json(
+    url: &str,
+    body: &serde_json::Value,
+) -> Result<(u16, serde_json::Value), CodexAuthError> {
+    let url = url.to_owned();
+    let body = body.clone();
+    let run = move || -> Result<(u16, serde_json::Value), CodexAuthError> {
+        let runtime = io_runtime().map_err(|error| CodexAuthError::Refresh {
+            message: error.to_string(),
+        })?;
+        runtime.block_on(async move {
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(REFRESH_TIMEOUT)
+                .timeout(REFRESH_TIMEOUT)
+                .build()
+                .map_err(|error| CodexAuthError::Refresh {
+                    message: error.to_string(),
+                })?;
+            let mut response = client
+                .post(&url)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|error| CodexAuthError::Refresh {
+                    message: error.to_string(),
+                })?;
+            let status = response.status().as_u16();
+            let mut bytes = Vec::new();
+            while let Some(chunk) =
+                response
+                    .chunk()
+                    .await
+                    .map_err(|error| CodexAuthError::Refresh {
+                        message: error.to_string(),
+                    })?
+            {
+                let next_len = bytes.len().saturating_add(chunk.len()) as u64;
+                if next_len > REFRESH_RESPONSE_LIMIT {
+                    return Err(CodexAuthError::Refresh {
+                        message: format!(
+                            "OAuth response exceeded {REFRESH_RESPONSE_LIMIT} byte limit"
+                        ),
+                    });
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let document = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                serde_json::Value::String(String::from_utf8_lossy(&bytes).trim().to_owned())
+            });
+            Ok((status, document))
+        })
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|scope| {
+            scope.spawn(run).join().unwrap_or_else(|_| {
+                Err(CodexAuthError::Refresh {
+                    message: String::from("OAuth refresh worker panicked"),
+                })
+            })
+        })
+    } else {
+        run()
     }
 }
 

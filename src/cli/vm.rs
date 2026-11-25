@@ -43,9 +43,9 @@ pub(super) fn launch(arguments: &[OsString]) -> Result<u8, CliError> {
         .read(true)
         .write(true)
         .open(cache.join("setup.lock"))?;
-    if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
+    if lock.try_lock().is_err() {
         eprintln!("ansi · waiting for VM setup");
-        fs2::FileExt::lock_exclusive(&lock)?;
+        lock.lock()?;
     }
     let output = tempfile::NamedTempFile::new_in(&cache)?;
     let status = Command::new("/bin/bash")
@@ -81,7 +81,7 @@ pub(super) fn launch(arguments: &[OsString]) -> Result<u8, CliError> {
         .env("MINIMAL_VM_EXECUTOR", executor)
         .env("MINIMAL_VM_IMAGE", image);
     command.args(&arguments[1..]);
-    fs2::FileExt::unlock(&lock)?;
+    lock.unlock()?;
     drop(lock);
     drop(output);
     Err(command.exec().into())

@@ -20,3 +20,5 @@ pub const DELIVERY_MERGED: &str = "runtime.delivery.merged";
 pub const DELIVERY_CONFLICTED: &str = "runtime.delivery.conflicted";
 /// A staged workspace delivery was aborted after failure, cancellation, or crash recovery.
 pub const DELIVERY_ABORTED: &str = "runtime.delivery.aborted";
+/// An outbound connector effect was planned for delivery.
+pub const EFFECT_PLANNED: &str = "runtime.effect.planned";

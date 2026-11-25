@@ -146,14 +146,14 @@ impl JournalIndex {
                             .or_insert(child);
                     }
                 }
-                "ansi.job.result" => {
+                crate::host::event_types::JOB_RESULT => {
                     if let Some(queue) = event.payload.get("queue_item_id").and_then(Value::as_str)
                     {
                         self.results
                             .insert(queue.to_owned(), Value::Object(event.payload));
                     }
                 }
-                "ansi.job.joined" => {
+                crate::host::event_types::JOB_JOINED => {
                     if let Some(queue) = event.payload.get("queue_item_id").and_then(Value::as_str)
                     {
                         self.joined.insert(queue.to_owned());

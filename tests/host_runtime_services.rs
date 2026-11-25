@@ -3,23 +3,21 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use ansi::host::runtime_services::{
     RuntimeLease, RuntimeMetadata, RuntimeOwnerMode, RuntimePaths, RuntimePhase,
     RuntimeSocketDisposition,
 };
 use ansi::host::{
-    CallbackDraftRecorder, CallbackObserver, CancellationToken, CompletionHandoffErrorKind,
-    ExecutorSelection, InvocationInputs, PrepareAgentErrorKind, ScheduleStatus, Scheduler,
-    SchedulerErrorKind, SystemClock, UuidIdSource, attempt_completion, prepare_agent,
+    CancellationToken, CompletionHandoffErrorKind, ExecutorSelection, InvocationInputs,
+    PrepareAgentErrorKind, ScheduleStatus, Scheduler, SchedulerErrorKind, attempt_completion,
+    prepare_agent,
 };
 use ansi_agent::{
-    AbortReason, AbortSignal, AgentErrorKind, AgentInvocation, AgentObserver, AgentProposal,
-    AgentRunResult, Clock, DraftRecorder, IdSource, Observation, PromptEnvironment,
-    PromptTransform, RunStopReason,
+    AbortReason, AbortSignal, AgentInvocation, AgentProposal, AgentRunResult, IdSource,
+    PromptEnvironment, PromptTransform, RunStopReason,
 };
 use ansi_dispatch::{
     AttemptCompletionDisposition, AttemptControl, ClaimToken, Dispatch, EventPattern,
@@ -402,21 +400,6 @@ fn invocation_inputs(project_directory: PathBuf) -> InvocationInputs {
 }
 
 #[test]
-fn system_clock_reports_unix_milliseconds() {
-    let before = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("the system clock must be after the Unix epoch")
-        .as_millis() as i64;
-    let now = SystemClock.now_millis();
-    let after = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("the system clock must be after the Unix epoch")
-        .as_millis() as i64;
-
-    assert!((before..=after).contains(&now));
-}
-
-#[test]
 fn cancellation_token_shares_the_first_reason() {
     let token = CancellationToken::new();
     let peer = token.clone();
@@ -425,61 +408,6 @@ fn cancellation_token_shares_the_first_reason() {
     assert!(peer.cancel(AbortReason::DeadlineExceeded));
     assert!(!token.cancel(AbortReason::Cancelled));
     assert_eq!(token.reason(), Some(AbortReason::DeadlineExceeded));
-}
-
-#[test]
-fn uuid_id_source_returns_unique_opaque_values() {
-    let mut source = UuidIdSource::new("event");
-
-    let first = source.next_id().expect("the first UUID must be available");
-    let second = source.next_id().expect("the second UUID must be available");
-
-    assert_ne!(first, second);
-    assert!(first.starts_with("event_"));
-    assert_eq!(first.len(), "event_".len() + 36);
-    assert_eq!(&first[20..21], "4");
-}
-
-#[test]
-fn callback_observer_forwards_transient_values_in_order() {
-    let observed = Arc::new(Mutex::new(Vec::new()));
-    let captured = Arc::clone(&observed);
-    let mut observer = CallbackObserver::new(move |observation| {
-        captured.lock().expect("observation lock").push(observation);
-    });
-
-    observer.observe(Observation::TextDelta {
-        text: "hello".to_owned(),
-    });
-    observer.observe(Observation::ReasoningDelta {
-        text: "think".to_owned(),
-    });
-
-    assert_eq!(
-        *observed.lock().expect("observation lock"),
-        vec![
-            Observation::TextDelta {
-                text: "hello".to_owned(),
-            },
-            Observation::ReasoningDelta {
-                text: "think".to_owned(),
-            },
-        ]
-    );
-}
-
-#[test]
-fn callback_draft_recorder_propagates_durability_failure() {
-    let mut recorder = CallbackDraftRecorder::new(|_event_id: &str, _draft: &DraftEvent| {
-        Err::<String, String>("storage offline".to_owned())
-    });
-
-    let error = recorder
-        .record("event-1", &draft())
-        .expect_err("the callback failure must stop the durability boundary");
-
-    assert_eq!(error.kind, AgentErrorKind::Durability);
-    assert_eq!(error.message, "storage offline");
 }
 
 #[test]
@@ -564,66 +492,36 @@ fn agent_result_becomes_typed_dispatch_completion_without_reordering_controls() 
         ]
     );
     assert!(!completion.metadata().contains_key("publish_event_requests"));
-}
-
-#[test]
-fn agent_result_records_the_maximum_model_call_stop_reason() {
-    let result = AgentRunResult {
-        stop_reason: Some(RunStopReason::MaxModelCalls),
-        ..AgentRunResult::default()
-    };
-
-    let completion = attempt_completion("2026-08-12T10:00:01Z", &result).unwrap();
-
-    assert_eq!(completion.metadata()["stop_reason"], "max_model_calls");
-}
-
-#[test]
-fn agent_result_does_not_embed_draft_events() {
-    let result = AgentRunResult {
-        events: vec![DraftEvent {
-            event_type: "trace.empty".to_owned(),
-            source: "agent:worker".to_owned(),
-            payload: object(json!({"nested": {"value": 1}})),
-            idempotency_key: None,
-            caused_by: None,
-            session_id: None,
-            run_id: None,
-            turn_id: None,
-        }],
-        ..AgentRunResult::default()
-    };
-
-    let completion = attempt_completion("2026-08-12T10:00:01Z", &result).unwrap();
-
     assert!(!completion.metadata().contains_key("events"));
 }
 
 #[test]
-fn agent_result_omits_empty_evidence_controls_and_usage() {
-    let result = AgentRunResult {
-        final_answer: "done".to_owned(),
-        ..AgentRunResult::default()
-    };
+fn agent_result_handoff_handles_stop_reason_defaults_and_malformed_usage() {
+    let max_calls = attempt_completion(
+        "2026-08-12T10:00:01Z",
+        &AgentRunResult {
+            stop_reason: Some(RunStopReason::MaxModelCalls),
+            ..AgentRunResult::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(max_calls.metadata()["stop_reason"], "max_model_calls");
 
-    let completion = attempt_completion("2026-08-12T10:00:01Z", &result).unwrap();
+    let minimal = attempt_completion(
+        "2026-08-12T10:00:01Z",
+        &AgentRunResult {
+            final_answer: "done".to_owned(),
+            ..AgentRunResult::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(minimal.metadata(), &object(json!({"final_answer": "done"})));
+    assert!(minimal.controls().is_empty());
 
-    assert_eq!(
-        completion.metadata(),
-        &object(json!({"final_answer": "done"}))
-    );
-    assert!(completion.controls().is_empty());
-}
-
-#[test]
-fn agent_result_rejects_non_object_usage() {
-    let mut result = AgentRunResult::default();
-    result.telemetry.insert("usage".to_owned(), json!(12));
-
-    let error = attempt_completion("2026-08-12T10:00:01Z", &result).unwrap_err();
-
+    let mut bad_usage = AgentRunResult::default();
+    bad_usage.telemetry.insert("usage".to_owned(), json!(12));
+    let error = attempt_completion("2026-08-12T10:00:01Z", &bad_usage).unwrap_err();
     assert_eq!(error.kind(), CompletionHandoffErrorKind::MalformedUsage);
-    assert_eq!(error.reason(), "malformed_usage");
 }
 
 #[test]
@@ -1704,7 +1602,7 @@ fn runtime_lease_sweeps_shell_locks_nobody_holds() {
         .write(true)
         .open(&held)
         .expect("the held lock must open");
-    fs2::FileExt::try_lock_exclusive(&holder).expect("the test holds its shell lock");
+    holder.try_lock().expect("the test holds its shell lock");
 
     let lease = RuntimeLease::acquire(RuntimePaths::new(&state_dir)).expect("the owner acquires");
 

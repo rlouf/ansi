@@ -2,9 +2,8 @@
 //! One place decides how loosely typed JSON becomes runner values.
 
 use ansi_substrate::{Domain, derive};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Map, Value};
-use time::format_description::well_known::Rfc3339;
-use time::{OffsetDateTime, UtcOffset};
 
 use super::tool_results::tool_error;
 
@@ -45,7 +44,7 @@ pub(super) fn normalize_control_time(
             &format!("{field} must be an ISO 8601 date-time with a UTC offset"),
         ));
     }
-    let parsed = match OffsetDateTime::parse(&value, &Rfc3339) {
+    let parsed = match DateTime::parse_from_rfc3339(&value) {
         Ok(parsed) => parsed,
         Err(_error) => {
             return Err(tool_error(
@@ -54,14 +53,8 @@ pub(super) fn normalize_control_time(
             ));
         }
     };
-    let utc = parsed.to_offset(UtcOffset::UTC);
-    let formatted = utc
-        .format(&Rfc3339)
-        .map_err(|error| tool_error(code, &error.to_string()))?;
-    let formatted = match formatted.strip_suffix('Z') {
-        Some(prefix) => format!("{prefix}+00:00"),
-        None => formatted,
-    };
+    let utc = parsed.with_timezone(&Utc);
+    let formatted = utc.to_rfc3339_opts(SecondsFormat::AutoSi, false);
     Ok(Some(formatted))
 }
 

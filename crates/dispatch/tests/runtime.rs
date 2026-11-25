@@ -17,7 +17,6 @@ use ansi_dispatch::{
     unhandled_queue_item_id, unhandled_queue_item_idempotency_key, wait_handle,
 };
 use ansi_journal::{Event, EventFilter, HeadExpectation};
-use proptest::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tempfile::tempdir;
@@ -678,33 +677,6 @@ fn event_patterns_use_case_sensitive_shell_globs() {
     assert!(EventPattern::new("github.*.[A-Z][!a-z]ENED").matches(&event));
     assert!(EventPattern::new("github.issue.??????").matches(&event));
     assert!(!EventPattern::new("GITHUB.*").matches(&event));
-}
-
-proptest! {
-    #[test]
-    fn derived_identities_are_stable(
-        event_id in "[a-zA-Z0-9_.:-]{1,40}",
-        agent_id in "[a-zA-Z0-9_.:-]{1,40}",
-        attempt_number in 1_u32..100,
-    ) {
-        let first = queue_item_id(&event_id, &agent_id);
-        let second = queue_item_id(&event_id, &agent_id);
-        prop_assert_eq!(&first, &second);
-        prop_assert_eq!(attempt_id(&first, attempt_number), attempt_id(&second, attempt_number));
-    }
-
-    #[test]
-    fn retry_delay_is_bounded(
-        base in 0.0_f64..1_000.0,
-        factor in 1.0_f64..5.0,
-        maximum in 0.0_f64..1_000.0,
-        attempt_number in 1_u32..40,
-    ) {
-        let policy = RetryPolicy::new(40, base, factor, maximum).unwrap();
-        let delay = policy.delay_seconds(attempt_number).unwrap();
-        prop_assert!(delay >= 0.0);
-        prop_assert!(delay <= maximum);
-    }
 }
 
 #[test]

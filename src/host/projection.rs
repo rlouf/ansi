@@ -25,16 +25,17 @@ use crate::interpreter::{
 mod tools;
 pub(crate) use tools::{command_finished, recorded_output, tool_finished, tool_started};
 
+use crate::host::event_types;
 /// The agent runner's model-call event.
-pub(crate) const MODEL_CALL_EVENT: &str = "ansi.model_call.completed";
+pub(crate) const MODEL_CALL_EVENT: &str = event_types::MODEL_CALL_COMPLETED;
 /// The agent runner's accepted-tool-call event.
-pub(crate) const TOOL_STARTED_EVENT: &str = "ansi.tool_call.started";
+pub(crate) const TOOL_STARTED_EVENT: &str = event_types::TOOL_CALL_STARTED;
 /// The agent runner's successful tool-result event.
-pub(crate) const TOOL_COMPLETED_EVENT: &str = "ansi.tool_call.completed";
+pub(crate) const TOOL_COMPLETED_EVENT: &str = event_types::TOOL_CALL_COMPLETED;
 /// The agent runner's failed tool-result event.
-pub(crate) const TOOL_FAILED_EVENT: &str = "ansi.tool_call.failed";
+pub(crate) const TOOL_FAILED_EVENT: &str = event_types::TOOL_CALL_FAILED;
 /// The agent runner's aborted-turn event.
-pub(crate) const TURN_FAILED_EVENT: &str = "ansi.turn.failed";
+pub(crate) const TURN_FAILED_EVENT: &str = event_types::TURN_FAILED;
 
 /// Reads one dispatch database as transcripts.
 pub struct Projection<'a> {

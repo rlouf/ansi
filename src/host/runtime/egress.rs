@@ -2,16 +2,16 @@
 
 use super::{
     ActorState, Arc, AssertUnwindSafe, BTreeMap, CancellationToken, ClaimToken, Dispatch, Effect,
-    EffectDeliverySemantics, EgressDeliveryClaim, Event, EventFilter, Map, PathBuf,
-    ProjectRevision, ProjectRevisionStore, RetryPolicy, RuntimeCommand, RuntimeError,
-    RuntimeEventIdentity, Value, current_time_ms, effect_key, mpsc, next_event_id, panic,
-    runtime_identity, thread,
+    EffectDeliverySemantics, EgressDeliveryClaim, Event, EventFilter, Map, ProjectRevision,
+    ProjectRevisionStore, RetryPolicy, RuntimeCommand, RuntimeError, RuntimeEventIdentity, Value,
+    current_time_ms, effect_key, mpsc, next_event_id, panic, runtime_identity, thread,
 };
 
 const EGRESS_WORKER_NAME: &str = "native-egress";
 const EGRESS_HEARTBEAT_MS: i64 = 15_000;
 const EGRESS_LEASE_MS: u64 = 60_000;
 pub(super) const EGRESS_CAPACITY: usize = 4;
+
 /// Describes one connector operation for the internal egress lane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct EgressTarget {
@@ -20,7 +20,6 @@ pub(super) struct EgressTarget {
     semantics: EffectDeliverySemantics,
 }
 
-#[allow(dead_code)]
 impl EgressTarget {
     pub(super) fn new(
         connector_id: impl Into<String>,
@@ -56,35 +55,20 @@ impl EgressTarget {
 
 /// Carries one claimed connector delivery outside the Dispatch actor.
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub(super) struct EgressTask {
-    /// Identifies the retry-stable external effect.
     pub(super) effect_key: String,
-    /// Identifies the project revision that selected this connector.
-    pub(super) project_revision_id: String,
-    /// Supplies the project directory for the selected revision.
-    pub(super) project_root: PathBuf,
-    /// Identifies the connector child.
     pub(super) connector_id: String,
-    /// Names the connector method.
     pub(super) operation: String,
-    /// Carries the published event payload.
     pub(super) payload: Map<String, Value>,
-    /// Carries the authored connector options.
     pub(super) options: Map<String, Value>,
-    /// Carries the stable connector idempotency key.
     pub(super) idempotency_key: String,
-    /// Selects the durable retry contract.
     pub(super) semantics: EffectDeliverySemantics,
 }
 
 /// Reports the terminal result of one connector call.
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub(super) enum EgressExecution {
-    /// Carries a connector result object.
     Completed(Map<String, Value>),
-    /// Carries a retry-safe connector failure message.
     Failed(String),
 }
 
@@ -385,10 +369,13 @@ fn planned_egress_effect(
     payload.insert("status".to_owned(), Value::String("planned".to_owned()));
     Event {
         id: identity.id().to_owned(),
-        event_type: "runtime.effect.planned".to_owned(),
+        event_type: ansi_dispatch::event_types::EFFECT_PLANNED.to_owned(),
         source: "ansi".to_owned(),
         payload,
-        idempotency_key: Some(format!("runtime.effect.planned:{effect_key}")),
+        idempotency_key: Some(format!(
+            "{}:{effect_key}",
+            ansi_dispatch::event_types::EFFECT_PLANNED
+        )),
         caused_by: Some(source.id.clone()),
         session_id: source.session_id.clone(),
         run_id: source.run_id.clone(),
@@ -528,19 +515,15 @@ fn build_egress_task(
             .ok_or_else(|| RuntimeError::new(format!("egress effect lacks {field}")))
     };
     let project_revision_id = value("project_revision")?;
-    let revision = if project_revision_id == active_revision.revision_id() {
-        active_revision.clone()
-    } else {
-        archive.load(&project_revision_id)?.ok_or_else(|| {
-            RuntimeError::new(format!(
-                "the egress project revision is unavailable: {project_revision_id}"
-            ))
-        })?
-    };
+    if project_revision_id != active_revision.revision_id()
+        && archive.load(&project_revision_id)?.is_none()
+    {
+        return Err(RuntimeError::new(format!(
+            "the egress project revision is unavailable: {project_revision_id}"
+        )));
+    }
     Ok(EgressTask {
         effect_key: effect.key().to_owned(),
-        project_revision_id,
-        project_root: revision.project_root().to_path_buf(),
         connector_id: value("connector_id")?,
         operation: value("connector_operation")?,
         payload: object("payload")?,

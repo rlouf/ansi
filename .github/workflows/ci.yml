@@ -10,14 +10,12 @@ on:
     branches: [main]
     paths-ignore:
       - ARCHITECTURE.md
-      - PLAN.md
       - README.md
       - verification/tla/**
       - videos/**
   pull_request:
     paths-ignore:
       - ARCHITECTURE.md
-      - PLAN.md
       - README.md
       - verification/tla/**
       - videos/**

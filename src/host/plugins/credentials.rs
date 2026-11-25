@@ -15,7 +15,6 @@ use std::sync::{Arc, Mutex};
 
 use ansi_plugin::{ErrorCode, OAuthProvider, PluginError, PluginManifest};
 use async_trait::async_trait;
-use fs2::FileExt;
 use rmcp::transport::auth::{
     AuthError, AuthorizationManager, CredentialRefreshGuard, CredentialStore as RmcpStore,
     OAuthClientConfig, StoredCredentials,
@@ -444,7 +443,7 @@ impl RmcpStore for FileCredentialStore {
                 .mode(0o600)
                 .open(&lock)
                 .map_err(|error| AuthError::CredentialStoreError(error.to_string()))?;
-            file.lock_exclusive()
+            file.lock()
                 .map_err(|error| AuthError::CredentialStoreError(error.to_string()))?;
             Ok(file)
         })
@@ -458,7 +457,7 @@ struct HeldLock(File);
 
 impl Drop for HeldLock {
     fn drop(&mut self) {
-        let _unlocked = FileExt::unlock(&self.0);
+        let _unlocked = self.0.unlock();
     }
 }
 

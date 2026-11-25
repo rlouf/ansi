@@ -17,6 +17,7 @@ mod builtin_agent;
 mod codex_auth;
 mod documents;
 mod environment;
+pub(crate) mod event_types;
 pub mod filesystem;
 mod host_model;
 pub mod interactive;

@@ -17,12 +17,12 @@ pub(in crate::host::runtime) fn recover_interrupted_children(
     let mut effect_runs = BTreeSet::new();
     for event in &events {
         if let Some(token) = event.payload.get("executor").and_then(Value::as_str) {
-            if event.event_type == "ansi.job.executor_started" {
+            if event.event_type == crate::host::event_types::JOB_EXECUTOR_STARTED {
                 executors.insert(token.to_owned(), event.clone());
                 if let Some(run) = &event.run_id {
                     effect_runs.insert(run.clone());
                 }
-            } else if event.event_type == "ansi.job.executor_closed" {
+            } else if event.event_type == crate::host::event_types::JOB_EXECUTOR_CLOSED {
                 executors.remove(token);
             }
         }
@@ -257,7 +257,8 @@ pub(super) fn recover_session_cancellations(
     events: &[Event],
 ) -> Result<(), RuntimeError> {
     for event in events {
-        if event.event_type != "ansi.job.cancelled" && event.event_type != "ansi.job.run_cancelled"
+        if event.event_type != crate::host::event_types::JOB_CANCELLED
+            && event.event_type != crate::host::event_types::JOB_RUN_CANCELLED
         {
             continue;
         }
@@ -266,7 +267,7 @@ pub(super) fn recover_session_cancellations(
         };
         let Some(cutoff) = event.cursor else { continue };
         let mut sessions = BTreeSet::new();
-        if event.event_type == "ansi.job.cancelled" {
+        if event.event_type == crate::host::event_types::JOB_CANCELLED {
             sessions.insert(session.clone());
         } else {
             for delegation in delegations {
