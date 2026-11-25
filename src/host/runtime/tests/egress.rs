@@ -227,8 +227,11 @@ for raw in sys.stdin:
             "body": json.dumps(ack),
         }})
     elif op == "deliver":
-        with open(DELIVERED, "w") as handle:
+        import os
+        tmp = DELIVERED + ".tmp"
+        with open(tmp, "w") as handle:
             json.dump(msg, handle)
+        os.replace(tmp, DELIVERED)
         send({{
             "op": "result",
             "effect_key": msg["effect_key"],
