@@ -7,7 +7,7 @@ use clap::{Args, Parser, Subcommand};
 use clap_complete::Shell;
 
 use super::CliError;
-use super::inspect::{EventsArgs, SessionsArgs};
+use super::inspect::{EventsArgs, JournalArgs, SessionsArgs};
 use super::serve::ServeArgs;
 
 #[derive(Debug, Parser)]
@@ -103,6 +103,11 @@ pub(super) enum Command {
     Agents(JsonArgs),
     #[command(about = "List journal events, newest last")]
     Events(EventsArgs),
+    #[command(
+        about = "Export or import the hash-chained journal as JSONL",
+        after_long_help = "Examples:\n  ansi journal export > backup.jsonl\n  ansi journal export --output backup.jsonl\n  ansi --session-store new.sqlite journal import backup.jsonl\n  ansi --session-store new.sqlite journal import < backup.jsonl"
+    )]
+    Journal(JournalArgs),
     #[command(about = "List queue items and their status")]
     Queue(JsonArgs),
     #[command(

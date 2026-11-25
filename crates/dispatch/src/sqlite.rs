@@ -8,6 +8,8 @@ pub use coordination::QueueLane;
 mod effects;
 mod error;
 pub use error::DispatchError;
+mod export;
+pub use export::{JOURNAL_EXPORT_FORMAT, JournalExportRecord};
 mod journal;
 mod projection;
 mod resources;

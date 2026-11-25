@@ -5,8 +5,9 @@
 //! projection the REPL uses, so what `ansi sessions show` prints is what the
 //! person saw in the REPL.
 
-use std::io::{self, Write as _};
-use std::path::Path;
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Write as _};
+use std::path::{Path, PathBuf};
 
 use ansi_dispatch::{Dispatch, QueueItem};
 use ansi_journal::EventFilter;
@@ -118,6 +119,43 @@ pub(super) struct EventsArgs {
         help = "Limit the number of events"
     )]
     pub(super) limit: usize,
+}
+
+/// `ansi journal`: export or import the hash-chained journal.
+#[derive(Debug, Args)]
+pub(super) struct JournalArgs {
+    #[command(subcommand)]
+    pub(super) command: JournalCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub(super) enum JournalCommand {
+    #[command(about = "Export the verified journal-v0 chain as JSONL")]
+    Export(JournalExportArgs),
+    #[command(about = "Import a verified journal-v0 JSONL stream into an empty database")]
+    Import(JournalImportArgs),
+}
+
+/// `ansi journal export`: write verified journal-v0 JSONL to stdout or a file.
+#[derive(Debug, Args)]
+pub(super) struct JournalExportArgs {
+    #[arg(
+        short = 'o',
+        long,
+        value_name = "PATH",
+        help = "Write the JSONL export to this file instead of stdout"
+    )]
+    pub(super) output: Option<PathBuf>,
+}
+
+/// `ansi journal import`: load a verified journal-v0 JSONL stream into an empty database.
+#[derive(Debug, Args)]
+pub(super) struct JournalImportArgs {
+    #[arg(
+        value_name = "PATH",
+        help = "JSONL file to import; omit or pass `-` to read from stdin"
+    )]
+    pub(super) input: Option<PathBuf>,
 }
 
 pub(super) fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8, CliError> {
@@ -374,6 +412,99 @@ pub(super) fn run_events(args: EventsArgs, shared: SharedArgs) -> Result<u8, Cli
             serde_json::to_string(&event).map_err(io_error)?
         )?;
     }
+    Ok(0)
+}
+
+pub(super) fn run_journal(args: JournalArgs, shared: SharedArgs) -> Result<u8, CliError> {
+    let database = shared.database()?;
+    match args.command {
+        JournalCommand::Export(export) => export_journal(&database, export.output.as_deref()),
+        JournalCommand::Import(import) => import_journal(&database, import.input.as_deref()),
+    }
+}
+
+fn export_journal(database: &Path, output: Option<&Path>) -> Result<u8, CliError> {
+    let dispatch = open_dispatch(database)?;
+    match output {
+        Some(path) => {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
+                io_error(format!("could not create {}: {error}", path.display()))
+            })?;
+            {
+                let mut writer = BufWriter::new(temp.as_file_mut());
+                dispatch
+                    .export_journal(&mut writer)
+                    .map_err(session_backend_error)?;
+                writer.flush()?;
+            }
+            temp.persist(path).map_err(|error| {
+                io_error(format!(
+                    "could not write {}: {}",
+                    path.display(),
+                    error.error
+                ))
+            })?;
+        }
+        None => {
+            let stdout = io::stdout();
+            let mut writer = BufWriter::new(stdout.lock());
+            dispatch
+                .export_journal(&mut writer)
+                .map_err(session_backend_error)?;
+            writer.flush()?;
+        }
+    }
+    Ok(0)
+}
+
+fn import_journal(database: &Path, input: Option<&Path>) -> Result<u8, CliError> {
+    let paths = crate::host::runtime_services::RuntimePaths::for_database(database)?;
+    if super::serve::lease_is_held(&paths).map_err(session_backend_error)? {
+        return Err(session_backend_error(format!(
+            "cannot import into {}: a runtime is actively serving this database; run `ansi stop` first",
+            database.display()
+        )));
+    }
+    let from_file = input.filter(|path| path.as_os_str() != "-");
+    let file = match from_file {
+        Some(path) => Some(
+            File::open(path)
+                .map_err(|error| io_error(format!("could not open {}: {error}", path.display())))?,
+        ),
+        None => None,
+    };
+    if let Some(parent) = database.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            io_error(format!(
+                "could not create directory {}: {error}",
+                parent.display()
+            ))
+        })?;
+    }
+    let mut dispatch = Dispatch::open(database).map_err(session_backend_error)?;
+    let count = match file {
+        Some(file) => {
+            let mut reader = BufReader::new(file);
+            dispatch
+                .import_journal(&mut reader)
+                .map_err(session_backend_error)?
+        }
+        None => {
+            let stdin = io::stdin();
+            let mut reader = BufReader::new(stdin.lock());
+            dispatch
+                .import_journal(&mut reader)
+                .map_err(session_backend_error)?
+        }
+    };
+    let noun = if count == 1 { "entry" } else { "entries" };
+    eprintln!("imported {count} journal {noun}");
     Ok(0)
 }
 
