@@ -4,8 +4,6 @@ This is the second chapter. The [README](README.md) is the first: it shows
 what ansi does. This one follows a single prompt through the code and names
 each crate and module at the moment it enters the story. Read it top to
 bottom once; afterwards the module headers should carry you on their own.
-Where the story still has to stop and explain an exception, [PLAN.md](PLAN.md)
-says what was done about it and what remains.
 
 ## A person types
 

@@ -6,9 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ansi_journal::Event;
+use chrono::{DateTime, Datelike, Timelike};
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Map, Value};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::attempts::load_attempts;
 use super::journal::{
@@ -450,17 +450,17 @@ fn attempt_session_time(attempt: &Attempt) -> i64 {
         .as_deref()
         .filter(|timestamp| !timestamp.is_empty())
         .unwrap_or(&attempt.started_at);
-    let Ok(timestamp) = OffsetDateTime::parse(timestamp, &Rfc3339) else {
+    let Ok(timestamp) = DateTime::parse_from_rfc3339(timestamp) else {
         return 0;
     };
-    i64::try_from(timestamp.unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
+    timestamp.timestamp_millis()
 }
 
 fn format_session_timestamp(timestamp_ms: i64) -> Result<String, DispatchError> {
-    let timestamp = OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp_ms) * 1_000_000)
-        .map_err(|_error| corrupt_projection("sessions", "updated_at"))?;
+    let timestamp = DateTime::from_timestamp_millis(timestamp_ms)
+        .ok_or_else(|| corrupt_projection("sessions", "updated_at"))?;
     let year = timestamp.year();
-    let month = u8::from(timestamp.month());
+    let month = timestamp.month();
     let day = timestamp.day();
     let hour = timestamp.hour();
     let minute = timestamp.minute();

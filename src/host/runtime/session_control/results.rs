@@ -10,7 +10,7 @@ pub(super) fn history_notices(
     let mut paths = BTreeSet::new();
     for event in dispatch.list_events(&EventFilter {
         session_id: Some(root.to_owned()),
-        event_type: Some("ansi.job.history_notice".to_owned()),
+        event_type: Some(crate::host::event_types::JOB_HISTORY_NOTICE.to_owned()),
         ..EventFilter::default()
     })? {
         if let Some(path) = event.payload.get("path").and_then(Value::as_str) {
@@ -78,13 +78,13 @@ pub(in crate::host::runtime) fn record_child_results(
                     let mut status = status;
                     if events
                         .iter()
-                        .any(|event| event.event_type == "ansi.job.blocked")
+                        .any(|event| event.event_type == crate::host::event_types::JOB_BLOCKED)
                     {
                         status = "blocked";
                     }
                     if events
                         .iter()
-                        .any(|event| event.event_type == "ansi.job.interrupted")
+                        .any(|event| event.event_type == crate::host::event_types::JOB_INTERRUPTED)
                     {
                         status = "interrupted";
                     }

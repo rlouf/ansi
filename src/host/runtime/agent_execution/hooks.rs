@@ -162,18 +162,18 @@ impl CommandHooks for VmCommandHooks {
             ("ANSI_COMMAND", command),
         ];
         for script in &self.pre_command {
-            let output = run_hook_in_vm(
-                &self.environment,
-                &self.session,
-                &self.workspace,
+            let output = run_hook_in_vm(HookInvocation {
+                environment: &self.environment,
+                session: &self.session,
+                workspace: &self.workspace,
                 script,
-                command.as_bytes(),
-                &env,
-                self.path_prelude.as_deref(),
-                false,
-                self.timeout,
+                stdin: command.as_bytes(),
+                env: &env,
+                path_prelude: self.path_prelude.as_deref(),
+                chdir_workspace: false,
+                timeout: self.timeout,
                 abort,
-            )?;
+            })?;
             if output.timed_out {
                 return Ok(PreCommandDecision::Block {
                     reason: format!(
@@ -224,18 +224,18 @@ impl CommandHooks for VmCommandHooks {
             ("ANSI_EXIT_CODE", exit_code.as_str()),
         ];
         for script in &self.post_command {
-            let hook_out = run_hook_in_vm(
-                &self.environment,
-                &self.session,
-                &self.workspace,
+            let hook_out = run_hook_in_vm(HookInvocation {
+                environment: &self.environment,
+                session: &self.session,
+                workspace: &self.workspace,
                 script,
-                current.as_bytes(),
-                &env,
-                self.path_prelude.as_deref(),
-                false,
-                self.timeout,
+                stdin: current.as_bytes(),
+                env: &env,
+                path_prelude: self.path_prelude.as_deref(),
+                chdir_workspace: false,
+                timeout: self.timeout,
                 abort,
-            )?;
+            })?;
             if hook_out.timed_out {
                 current.push_str(&format!(
                     "\n[post-command hook timed out after {}s]",
@@ -292,18 +292,18 @@ impl PreFinishCheck for VmPreFinishCheck {
             ("ANSI_SESSION", self.session.as_str()),
         ];
         for script in &self.scripts {
-            let output = run_hook_in_vm(
-                &self.environment,
-                &self.session,
-                &self.workspace,
+            let output = run_hook_in_vm(HookInvocation {
+                environment: &self.environment,
+                session: &self.session,
+                workspace: &self.workspace,
                 script,
-                proposed_answer.as_bytes(),
-                &env,
-                self.path_prelude.as_deref(),
-                true,
-                self.timeout,
+                stdin: proposed_answer.as_bytes(),
+                env: &env,
+                path_prelude: self.path_prelude.as_deref(),
+                chdir_workspace: true,
+                timeout: self.timeout,
                 abort,
-            )?;
+            })?;
             if output.timed_out {
                 return Ok(PreFinishDecision::Reject {
                     feedback: format!(
@@ -326,28 +326,36 @@ pub(super) fn hook_timeout(default_bash_timeout_seconds: f64) -> Duration {
     Duration::from_secs_f64(default_bash_timeout_seconds.clamp(1.0, MAX_HOOK_TIMEOUT_SECONDS))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_hook_in_vm(
-    environment: &Environment,
-    session: &str,
-    workspace: &Path,
-    script: &[u8],
-    stdin: &[u8],
-    env: &[(&str, &str)],
-    path_prelude: Option<&str>,
+struct HookInvocation<'a> {
+    environment: &'a Environment,
+    session: &'a str,
+    workspace: &'a Path,
+    script: &'a [u8],
+    stdin: &'a [u8],
+    env: &'a [(&'a str, &'a str)],
+    path_prelude: Option<&'a str>,
     chdir_workspace: bool,
     timeout: Duration,
-    abort: &dyn AbortSignal,
-) -> Result<CommandOutput, AgentError> {
-    let wrapped = build_hook_wrapper(script, stdin, env, path_prelude, workspace, chdir_workspace);
+    abort: &'a dyn AbortSignal,
+}
+
+fn run_hook_in_vm(call: HookInvocation<'_>) -> Result<CommandOutput, AgentError> {
+    let wrapped = build_hook_wrapper(
+        call.script,
+        call.stdin,
+        call.env,
+        call.path_prelude,
+        call.workspace,
+        call.chdir_workspace,
+    );
     let mut noop_started = || Ok(());
-    environment
+    call.environment
         .run(
-            session,
-            workspace,
+            call.session,
+            call.workspace,
             &wrapped,
-            timeout,
-            abort,
+            call.timeout,
+            call.abort,
             &mut noop_started,
         )
         .map_err(|error| AgentError::tool(format!("hook execution failed: {error}")))

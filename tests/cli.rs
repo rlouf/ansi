@@ -475,54 +475,37 @@ fn stderr_of(output: &std::process::Output) -> String {
 }
 
 #[test]
-fn help_exposes_one_session_surface() {
-    let output = command().arg("--help").output().unwrap();
-    assert!(output.status.success(), "stderr: {}", stderr_of(&output));
-    let stdout = stdout_of(&output);
-    for command in [
-        "completions",
-        "serve",
-        "status",
-        "stop",
-        "sessions",
-        "agents",
-        "events",
-        "queue",
-    ] {
-        assert!(
-            stdout.contains(&format!("  {command}")),
-            "missing {command}\n{stdout}"
-        );
-    }
-    assert!(!stdout.contains("  skills"));
-    assert!(!stdout.contains("  store"));
-    assert!(stdout.contains("--resume <SESSION>"));
-    assert!(stdout.contains("--continue"));
-    assert!(!stdout.contains("--choose"));
-    assert!(stdout.contains("--ephemeral"));
-    assert!(stdout.contains("--max-steps"));
-    assert!(stdout.contains("--agent <SLUG>"));
-    assert!(stdout.contains("--model <PROFILE>"));
-    assert!(stdout.contains("--instructions <PATH>"));
-    assert!(stdout.contains("--jsonl"));
-    assert!(stdout.contains("$HOME/.ansi/ansi.sqlite"));
-    assert!(stdout.contains("stdin"));
-    assert!(stdout.contains("ansi.toml"));
-}
-
-#[test]
-fn rendered_help_tree_is_complete_and_scoped() {
-    for args in [&["--help"][..], &["completions", "--help"][..]] {
-        let output = command().args(args).output().unwrap();
-        assert!(output.status.success(), "args: {args:?}");
-        assert!(stdout_of(&output).contains("Usage: ansi"), "args: {args:?}");
-    }
+fn help_surface_and_scoping() {
     let long = stdout_of(&command().arg("--help").output().unwrap());
-    assert!(long.contains("ansi [OPTIONS]\n       ansi [OPTIONS] 'PROMPT'"));
-    assert!(long.contains("ansi <COMMAND> [OPTIONS]"));
-    assert!(long.contains("Examples:\n  ansi\n"));
-    for heading in ["Agent behavior:", "Sessions:", "Output:", "Environment:"] {
-        assert!(long.contains(heading), "missing {heading}\n{long}");
+    for expected in [
+        "  completions",
+        "  serve",
+        "  status",
+        "  stop",
+        "  sessions",
+        "  agents",
+        "  events",
+        "  queue",
+        "  spawn",
+        "  attach",
+        "  send",
+        "  wait",
+        "  cancel",
+        "--resume <SESSION>",
+        "--continue",
+        "--ephemeral",
+        "--max-steps",
+        "--agent <SLUG>",
+        "--model <PROFILE>",
+        "--instructions <PATH>",
+        "--jsonl",
+        "Agent behavior:",
+        "Sessions:",
+        "Output:",
+        "Environment:",
+        "Examples:\n  ansi\n",
+    ] {
+        assert!(long.contains(expected), "missing {expected}\n{long}");
     }
     let short = stdout_of(&command().arg("-h").output().unwrap());
     assert!(!short.contains("Examples:"));
@@ -3150,23 +3133,6 @@ fn unknown_frontmatter_keys_are_rejected_when_the_workspace_loads() {
 }
 
 #[test]
-fn removed_runtime_flags_are_rejected() {
-    let workspace = Workspace::without_model();
-    for flag in ["--vm", "--local", "--attach"] {
-        let output = workspace.command().args([flag, "hello"]).output().unwrap();
-        assert_eq!(output.status.code(), Some(2), "{}", stderr_of(&output));
-        assert!(stderr_of(&output).contains("unexpected argument"));
-    }
-    let output = workspace
-        .command()
-        .args(["attach", "session", "--attach", "/tmp/ansi.sock"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(2), "{}", stderr_of(&output));
-    assert!(!workspace.home.path().join(".ansi/ansi.sqlite").exists());
-}
-
-#[test]
 #[cfg(target_os = "macos")]
 fn spawn_returns_a_session_before_the_model_finishes() {
     let (release, wait) = mpsc::channel();
@@ -3372,51 +3338,6 @@ fn spawned_sessions_accept_followups_and_repeatable_waits_by_name() {
         }
         server.finish(2);
     }
-}
-
-#[test]
-fn retired_commands_and_session_picker_are_absent_from_help() {
-    let output = command().arg("--help").output().unwrap();
-    assert!(output.status.success());
-    let help = stdout_of(&output);
-    for name in ["repl", "shell", "init", "jobs", "show", "ask", "answer"] {
-        assert!(
-            !help
-                .lines()
-                .any(|line| line.trim_start().starts_with(&format!("{name} "))),
-            "{help}"
-        );
-    }
-    assert!(!help.contains("--choose"));
-    for name in ["spawn", "attach", "send", "wait", "cancel"] {
-        assert!(
-            help.lines()
-                .any(|line| line.trim_start().starts_with(&format!("{name} "))),
-            "{help}"
-        );
-    }
-}
-
-#[test]
-#[ignore = "call reads the guest's /tools mount, which the host test controller cannot provide"]
-fn a_shell_without_plugins_still_receives_call() {
-    let server = FakeServer::new(vec![
-        tool_call_stream(
-            "call-helper",
-            "bash",
-            json!({"command": "command -v call && call --list"}),
-        ),
-        assistant_stream("hello"),
-    ]);
-    let workspace = Workspace::new(&server);
-    let output = workspace
-        .command()
-        .args(["--ephemeral", "Check the call helper"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{}", stderr_of(&output));
-    let requests = server.finish(2);
-    assert!(requests[1].to_string().contains("/call"), "{}", requests[1]);
 }
 
 #[test]

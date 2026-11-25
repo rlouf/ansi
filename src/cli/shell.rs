@@ -408,7 +408,7 @@ pub(super) fn shell_turn_lock(
         .truncate(false)
         .write(true)
         .open(directory.join(format!("shell-{key}.lock")))?;
-    fs2::FileExt::try_lock_exclusive(&lock).map_err(|error| {
+    lock.try_lock().map_err(|error| {
         usage_error(format!("shell session is already running a turn: {error}"))
     })?;
     Ok(Some(lock))

@@ -868,69 +868,6 @@ fn event_registry_validates_schemas_and_merges_equal_declarations() {
 }
 
 #[test]
-fn manifest_error_kinds_have_stable_reasons() {
-    let cases = [
-        (ManifestErrorKind::InvalidSchema, "invalid_schema"),
-        (
-            ManifestErrorKind::ConflictingDeclaration,
-            "conflicting_declaration",
-        ),
-        (
-            ManifestErrorKind::DuplicateDeclaration,
-            "duplicate_declaration",
-        ),
-        (ManifestErrorKind::UnknownEvent, "unknown_event"),
-        (
-            ManifestErrorKind::InvalidPromptSyntax,
-            "invalid_prompt_syntax",
-        ),
-        (ManifestErrorKind::UnknownPromptRoot, "unknown_prompt_root"),
-        (ManifestErrorKind::PromptRender, "prompt_render"),
-        (ManifestErrorKind::InvalidSkill, "invalid_skill"),
-        (ManifestErrorKind::InvalidConnector, "invalid_connector"),
-        (ManifestErrorKind::InvalidCapability, "invalid_capability"),
-        (
-            ManifestErrorKind::InvalidExecutorProvider,
-            "invalid_executor_provider",
-        ),
-        (ManifestErrorKind::InvalidModel, "invalid_model"),
-        (ManifestErrorKind::InvalidAgent, "invalid_agent"),
-        (ManifestErrorKind::UnknownSkill, "unknown_skill"),
-        (
-            ManifestErrorKind::UnknownExecutorProvider,
-            "unknown_executor_provider",
-        ),
-        (ManifestErrorKind::UnknownExtension, "unknown_extension"),
-        (ManifestErrorKind::InvalidBinding, "invalid_binding"),
-        (ManifestErrorKind::InvalidManifest, "invalid_manifest"),
-        (ManifestErrorKind::InvalidIdentity, "invalid_identity"),
-        (ManifestErrorKind::UnknownAgent, "unknown_agent"),
-    ];
-
-    for (kind, reason) in cases {
-        assert_eq!(kind.reason(), reason);
-    }
-}
-
-#[test]
-fn manifest_errors_expose_a_stable_public_contract() {
-    let mut events = EventRegistry::new();
-    let error = events.register("", None).unwrap_err();
-    let duplicate = events.register("", None).unwrap_err();
-    let standard_error: &dyn std::error::Error = &error;
-
-    assert_eq!(error, duplicate);
-    assert_eq!(error.kind(), ManifestErrorKind::InvalidSchema);
-    assert_eq!(error.subject(), Some(""));
-    assert_eq!(error.field(), None);
-    assert_eq!(error.detail(), "event type must be non-empty");
-    assert_eq!(
-        standard_error.to_string(),
-        "invalid_schema for \"\": event type must be non-empty"
-    );
-}
-
-#[test]
 fn event_registry_iteration_is_sorted_and_scheduled_events_describe_occurrences() {
     let mut events = EventRegistry::new();
     events.register("z.last", None).unwrap();

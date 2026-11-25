@@ -6,9 +6,9 @@
 use std::str::FromStr;
 
 use ansi_journal::Event;
+use chrono::DateTime;
 use rusqlite::{Connection, params};
 use serde_json::Value;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::dispatch::{DeferredPublicationStatus, WaitStatus};
 use crate::identity::{QueueItemId, RunId, SessionId};
@@ -250,9 +250,8 @@ fn lifecycle_timestamp_ms(
     value: &str,
 ) -> Result<i64, DispatchError> {
     let timestamp =
-        OffsetDateTime::parse(value, &Rfc3339).map_err(|_error| invalid_lifecycle(event, field))?;
-    i64::try_from(timestamp.unix_timestamp_nanos().div_euclid(1_000_000))
-        .map_err(|_error| invalid_lifecycle(event, field))
+        DateTime::parse_from_rfc3339(value).map_err(|_error| invalid_lifecycle(event, field))?;
+    Ok(timestamp.timestamp_millis())
 }
 
 fn wait_status_str(status: WaitStatus) -> &'static str {

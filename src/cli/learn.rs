@@ -93,7 +93,8 @@ pub(super) fn run_learn(args: LearnArgs, shared: SharedArgs) -> Result<u8, CliEr
 
     let since_ms = match &args.since {
         Some(raw) => {
-            let duration = parse_since_duration(raw).map_err(usage_error)?;
+            let duration =
+                parse_since_duration(raw).map_err(|error| usage_error(error.to_string()))?;
             Some(since_cutoff_ms(duration))
         }
         None => None,
@@ -286,17 +287,19 @@ pub(super) fn run_learn(args: LearnArgs, shared: SharedArgs) -> Result<u8, CliEr
             return finish_landing(
                 stage,
                 &mut host,
-                &target,
-                &report,
-                &diff,
-                &validation,
-                args.branch.as_deref(),
-                args.json,
-                short_id,
                 &mut watermarks,
-                workspace_filter.as_deref(),
-                watermark_agent_key,
-                &database,
+                LandingContext {
+                    target: &target,
+                    report: &report,
+                    diff: &diff,
+                    validation: &validation,
+                    branch: args.branch.as_deref(),
+                    as_json: args.json,
+                    short_id,
+                    workspace_filter: workspace_filter.as_deref(),
+                    watermark_agent_key,
+                    database: &database,
+                },
             );
         }
 
@@ -323,17 +326,19 @@ pub(super) fn run_learn(args: LearnArgs, shared: SharedArgs) -> Result<u8, CliEr
                 return finish_landing(
                     stage,
                     &mut host,
-                    &target,
-                    &report,
-                    &diff,
-                    &validation,
-                    None,
-                    false,
-                    short_id,
                     &mut watermarks,
-                    workspace_filter.as_deref(),
-                    watermark_agent_key,
-                    &database,
+                    LandingContext {
+                        target: &target,
+                        report: &report,
+                        diff: &diff,
+                        validation: &validation,
+                        branch: None,
+                        as_json: false,
+                        short_id,
+                        workspace_filter: workspace_filter.as_deref(),
+                        watermark_agent_key,
+                        database: &database,
+                    },
                 );
             }
             Some(steering) => {
@@ -384,22 +389,37 @@ fn run_learn_turn(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct LandingContext<'a> {
+    target: &'a LearnTarget,
+    report: &'a FrictionReport,
+    diff: &'a LearnDiff,
+    validation: &'a ValidationReport,
+    branch: Option<&'a str>,
+    as_json: bool,
+    short_id: &'a str,
+    workspace_filter: Option<&'a Path>,
+    watermark_agent_key: &'a str,
+    database: &'a Path,
+}
+
 fn finish_landing(
     stage: LearnStage,
     host: &mut InteractiveHost,
-    target: &LearnTarget,
-    report: &FrictionReport,
-    diff: &LearnDiff,
-    validation: &ValidationReport,
-    branch: Option<&str>,
-    as_json: bool,
-    short_id: &str,
     watermarks: &mut LearnWatermarkStore,
-    workspace_filter: Option<&Path>,
-    watermark_agent_key: &str,
-    database: &Path,
+    ctx: LandingContext<'_>,
 ) -> Result<u8, CliError> {
+    let LandingContext {
+        target,
+        report,
+        diff,
+        validation,
+        branch,
+        as_json,
+        short_id,
+        workspace_filter,
+        watermark_agent_key,
+        database,
+    } = ctx;
     let landing = match branch {
         Some(branch_name) => {
             let base_branch = current_git_branch(&target.root).unwrap_or_else(|| "main".to_owned());

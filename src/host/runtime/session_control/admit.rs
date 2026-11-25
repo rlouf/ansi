@@ -11,7 +11,7 @@ pub(super) fn retained_tree_limits(
 ) -> Result<crate::host::runtime_services::TreeLimits, RuntimeError> {
     let events = dispatch.list_events(&EventFilter {
         session_id: Some(root.to_owned()),
-        event_type: Some("ansi.job.limits".to_owned()),
+        event_type: Some(crate::host::event_types::JOB_LIMITS.to_owned()),
         ..EventFilter::default()
     })?;
     if let Some(event) = events.first() {
@@ -108,7 +108,7 @@ pub(super) fn admit_child(
         }
     }
     for event in dispatch.list_events(&EventFilter {
-        event_type: Some("ansi.job.preparing".to_owned()),
+        event_type: Some(crate::host::event_types::JOB_PREPARING.to_owned()),
         session_id: Some(parent.to_owned()),
         ..EventFilter::default()
     })? {

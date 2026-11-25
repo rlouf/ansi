@@ -183,7 +183,7 @@ impl InteractiveHost {
         };
         if events
             .iter()
-            .any(|event| event.event_type == "ansi.job.blocked")
+            .any(|event| event.event_type == crate::host::event_types::JOB_BLOCKED)
         {
             outcome = TurnOutcome::Blocked;
             emit(InterpreterEvent::Error(
@@ -192,7 +192,7 @@ impl InteractiveHost {
         }
         if events
             .iter()
-            .any(|event| event.event_type == "ansi.job.interrupted")
+            .any(|event| event.event_type == crate::host::event_types::JOB_INTERRUPTED)
         {
             outcome = TurnOutcome::Failed;
             emit(InterpreterEvent::Error(

@@ -36,6 +36,405 @@ enum ProtocolEnd {
     Shutdown,
 }
 
+async fn send_request_error(
+    responses: &mpsc::Sender<CommandResponse>,
+    id: Option<String>,
+    session: Option<String>,
+    code: ErrorCode,
+    message: impl Into<String>,
+) -> io::Result<()> {
+    send_response(
+        responses,
+        CommandResponse::request_error(id, session, code, message),
+    )
+    .await
+}
+
+struct OpenRequest {
+    id: String,
+    session: String,
+    actor: String,
+    workspace: String,
+}
+
+async fn handle_open<F>(
+    req: OpenRequest,
+    workspace_root: &Path,
+    actor_root: &Path,
+    command_factory: &F,
+    limits: ProtocolLimits,
+    responses: &mpsc::Sender<CommandResponse>,
+    sessions: &mut Sessions,
+) -> io::Result<()>
+where
+    F: Fn(&Path, &Path) -> io::Result<Command>,
+{
+    let OpenRequest {
+        id,
+        session,
+        actor,
+        workspace,
+    } = req;
+    let session = match SessionId::parse(&session) {
+        Ok(session) => session,
+        Err(error) => {
+            return send_request_error(
+                responses,
+                Some(id),
+                Some(session),
+                ErrorCode::InvalidRequest,
+                error,
+            )
+            .await;
+        }
+    };
+    let actor = match ActorId::parse(&actor) {
+        Ok(actor) => actor,
+        Err(error) => {
+            return send_request_error(
+                responses,
+                Some(id),
+                Some(session.0),
+                ErrorCode::InvalidRequest,
+                error,
+            )
+            .await;
+        }
+    };
+    let workspace = match WorkspaceName::parse(&workspace) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            return send_request_error(
+                responses,
+                Some(id),
+                Some(session.0),
+                ErrorCode::InvalidRequest,
+                error,
+            )
+            .await;
+        }
+    };
+    if sessions.entries.contains_key(&session) {
+        return send_request_error(
+            responses,
+            Some(id),
+            Some(session.0),
+            ErrorCode::SessionAlreadyOpen,
+            "session is already open",
+        )
+        .await;
+    }
+    let workspace = match select_workspace(workspace_root, &workspace) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            return send_request_error(
+                responses,
+                Some(id),
+                Some(session.0),
+                ErrorCode::WorkspaceUnavailable,
+                error,
+            )
+            .await;
+        }
+    };
+    let actor = match select_actor(actor_root, &actor) {
+        Ok(actor) => actor,
+        Err(error) => {
+            return send_request_error(
+                responses,
+                Some(id),
+                Some(session.0),
+                ErrorCode::ActorUnavailable,
+                error,
+            )
+            .await;
+        }
+    };
+    if sessions.entries.len() >= limits.max_sessions {
+        return send_request_error(
+            responses,
+            Some(id),
+            Some(session.0),
+            ErrorCode::CapacityExceeded,
+            "maximum open sessions reached",
+        )
+        .await;
+    }
+    let command = match command_factory(&workspace, &actor) {
+        Ok(command) => command,
+        Err(error) => {
+            return send_request_error(
+                responses,
+                Some(id),
+                Some(session.0),
+                ErrorCode::SandboxStartFailed,
+                error.to_string(),
+            )
+            .await;
+        }
+    };
+    let mut shell = match PersistentShell::spawn(command).await {
+        Ok(shell) => shell,
+        Err(error) => {
+            return send_request_error(
+                responses,
+                Some(id),
+                Some(session.0),
+                ErrorCode::SandboxStartFailed,
+                error.to_string(),
+            )
+            .await;
+        }
+    };
+    if let Err(error) = shell.execute(":", SESSION_START_TIMEOUT).await {
+        let _shutdown = shell.shutdown().await;
+        return send_request_error(
+            responses,
+            Some(id),
+            Some(session.0),
+            ErrorCode::SandboxStartFailed,
+            format!("sandbox failed to start: {error}"),
+        )
+        .await;
+    }
+    let (requests, request_receiver) = mpsc::channel(limits.session_queue_capacity + 1);
+    let (abort, abort_receiver) = oneshot::channel();
+    let worker_session = session.clone();
+    let worker_responses = responses.clone();
+    let completed_session = session.clone();
+    let worker_completion = sessions.completion_sender.clone();
+    let task = tokio::spawn(async move {
+        let result = run_session(
+            worker_session,
+            shell,
+            request_receiver,
+            abort_receiver,
+            worker_responses,
+        )
+        .await;
+        let _result = worker_completion.send(completed_session);
+        result
+    });
+    sessions.entries.insert(
+        session.clone(),
+        SessionEntry {
+            requests,
+            abort: Some(abort),
+            task,
+            state: SessionState::Active,
+        },
+    );
+    send_response(
+        responses,
+        CommandResponse::success(ResponseKind::Opened, id, &session),
+    )
+    .await
+}
+
+async fn handle_exec(
+    id: String,
+    session: String,
+    command: String,
+    timeout_ms: Option<u64>,
+    generation: u64,
+    responses: &mpsc::Sender<CommandResponse>,
+    sessions: &Sessions,
+) -> io::Result<()> {
+    let session = match SessionId::parse(&session) {
+        Ok(session) => session,
+        Err(error) => {
+            return send_request_error(
+                responses,
+                Some(id),
+                Some(session),
+                ErrorCode::InvalidRequest,
+                error,
+            )
+            .await;
+        }
+    };
+    let deadline = match request_timeout(timeout_ms) {
+        Ok(deadline) => deadline,
+        Err(error) => {
+            return send_request_error(
+                responses,
+                Some(id),
+                Some(session.0),
+                ErrorCode::InvalidRequest,
+                error,
+            )
+            .await;
+        }
+    };
+    let Some(entry) = sessions.entries.get(&session) else {
+        return send_request_error(
+            responses,
+            Some(id),
+            Some(session.0),
+            ErrorCode::SessionNotOpen,
+            "session is not open",
+        )
+        .await;
+    };
+    if !matches!(entry.state, SessionState::Active) {
+        return send_request_error(
+            responses,
+            Some(id),
+            Some(session.0),
+            ErrorCode::SessionClosing,
+            "session is closing",
+        )
+        .await;
+    }
+    if entry.requests.capacity() <= 1 {
+        return send_request_error(
+            responses,
+            Some(id),
+            Some(session.0),
+            ErrorCode::CapacityExceeded,
+            "session command queue is full",
+        )
+        .await;
+    }
+    entry
+        .requests
+        .try_send(SessionRequest::Execute {
+            id,
+            command,
+            deadline,
+            generation,
+        })
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!("session worker rejected command: {error}"),
+            )
+        })
+}
+
+async fn handle_close(
+    id: String,
+    session: String,
+    responses: &mpsc::Sender<CommandResponse>,
+    sessions: &mut Sessions,
+) -> io::Result<()> {
+    let session = match SessionId::parse(&session) {
+        Ok(session) => session,
+        Err(error) => {
+            return send_request_error(
+                responses,
+                Some(id),
+                Some(session),
+                ErrorCode::InvalidRequest,
+                error,
+            )
+            .await;
+        }
+    };
+    let Some(entry) = sessions.entries.get_mut(&session) else {
+        return send_request_error(
+            responses,
+            Some(id),
+            Some(session.0),
+            ErrorCode::SessionNotOpen,
+            "session is not open",
+        )
+        .await;
+    };
+    if !matches!(entry.state, SessionState::Active) {
+        return send_request_error(
+            responses,
+            Some(id),
+            Some(session.0),
+            ErrorCode::SessionClosing,
+            "session is already closing",
+        )
+        .await;
+    }
+    entry
+        .requests
+        .try_send(SessionRequest::Close { id: Some(id) })
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!("session worker rejected close: {error}"),
+            )
+        })?;
+    entry.state = SessionState::Closing;
+    Ok(())
+}
+
+async fn handle_abort(
+    id: String,
+    session: String,
+    responses: &mpsc::Sender<CommandResponse>,
+    sessions: &mut Sessions,
+) -> io::Result<()> {
+    let session = match SessionId::parse(&session) {
+        Ok(session) => session,
+        Err(error) => {
+            return send_request_error(
+                responses,
+                Some(id),
+                Some(session),
+                ErrorCode::InvalidRequest,
+                error,
+            )
+            .await;
+        }
+    };
+    let Some(entry) = sessions.entries.get_mut(&session) else {
+        return send_request_error(
+            responses,
+            Some(id),
+            Some(session.0),
+            ErrorCode::SessionNotOpen,
+            "session is not open",
+        )
+        .await;
+    };
+    if !matches!(entry.state, SessionState::Active) {
+        return send_request_error(
+            responses,
+            Some(id),
+            Some(session.0),
+            ErrorCode::SessionClosing,
+            "session is already closing",
+        )
+        .await;
+    }
+    let Some(abort) = entry.abort.take() else {
+        send_request_error(
+            responses,
+            Some(id),
+            Some(session.0),
+            ErrorCode::Internal,
+            "session abort channel is unavailable",
+        )
+        .await?;
+        return Err(io::Error::other("active session has no abort sender"));
+    };
+    match abort.send(()) {
+        Ok(()) => {
+            entry.state = SessionState::Aborting { id };
+            Ok(())
+        }
+        Err(()) => {
+            send_request_error(
+                responses,
+                Some(id),
+                Some(session.0),
+                ErrorCode::Internal,
+                "session could not be aborted",
+            )
+            .await?;
+            Err(io::Error::other(
+                "session worker exited before receiving abort",
+            ))
+        }
+    }
+}
+
 async fn run_requests<R, F>(
     input: &mut R,
     workspace_root: &Path,
@@ -79,35 +478,25 @@ where
         let line = match line {
             InputLine::Text(line) => line,
             InputLine::Invalid(error) => {
-                send_response(
-                    responses,
-                    CommandResponse::request_error(None, None, ErrorCode::InvalidRequest, error),
-                )
-                .await?;
+                send_request_error(responses, None, None, ErrorCode::InvalidRequest, error).await?;
                 continue;
             }
         };
         let request = match parse_request(&line) {
             Ok(request) => request,
             Err(error) => {
-                send_response(
-                    responses,
-                    CommandResponse::request_error(None, None, ErrorCode::InvalidRequest, error),
-                )
-                .await?;
+                send_request_error(responses, None, None, ErrorCode::InvalidRequest, error).await?;
                 continue;
             }
         };
         match request {
             CommandRequest::Hello { version: _ } => {
-                send_response(
+                send_request_error(
                     responses,
-                    CommandResponse::request_error(
-                        None,
-                        None,
-                        ErrorCode::InvalidRequest,
-                        "hello can be sent only once",
-                    ),
+                    None,
+                    None,
+                    ErrorCode::InvalidRequest,
+                    "hello can be sent only once",
                 )
                 .await?;
                 return Ok(ProtocolEnd::ProtocolError);
@@ -118,189 +507,19 @@ where
                 actor,
                 workspace,
             } => {
-                let session = match SessionId::parse(&session) {
-                    Ok(session) => session,
-                    Err(error) => {
-                        send_response(
-                            responses,
-                            CommandResponse::request_error(
-                                Some(id),
-                                Some(session),
-                                ErrorCode::InvalidRequest,
-                                error,
-                            ),
-                        )
-                        .await?;
-                        continue;
-                    }
-                };
-                let actor = match ActorId::parse(&actor) {
-                    Ok(actor) => actor,
-                    Err(error) => {
-                        send_response(
-                            responses,
-                            CommandResponse::request_error(
-                                Some(id),
-                                Some(session.0.clone()),
-                                ErrorCode::InvalidRequest,
-                                error,
-                            ),
-                        )
-                        .await?;
-                        continue;
-                    }
-                };
-                let workspace = match WorkspaceName::parse(&workspace) {
-                    Ok(workspace) => workspace,
-                    Err(error) => {
-                        send_response(
-                            responses,
-                            CommandResponse::request_error(
-                                Some(id),
-                                Some(session.0.clone()),
-                                ErrorCode::InvalidRequest,
-                                error,
-                            ),
-                        )
-                        .await?;
-                        continue;
-                    }
-                };
-                if sessions.entries.contains_key(&session) {
-                    send_response(
-                        responses,
-                        CommandResponse::request_error(
-                            Some(id),
-                            Some(session.0.clone()),
-                            ErrorCode::SessionAlreadyOpen,
-                            "session is already open",
-                        ),
-                    )
-                    .await?;
-                    continue;
-                }
-                let workspace = match select_workspace(workspace_root, &workspace) {
-                    Ok(workspace) => workspace,
-                    Err(error) => {
-                        send_response(
-                            responses,
-                            CommandResponse::request_error(
-                                Some(id),
-                                Some(session.0.clone()),
-                                ErrorCode::WorkspaceUnavailable,
-                                error,
-                            ),
-                        )
-                        .await?;
-                        continue;
-                    }
-                };
-                let actor = match select_actor(actor_root, &actor) {
-                    Ok(actor) => actor,
-                    Err(error) => {
-                        send_response(
-                            responses,
-                            CommandResponse::request_error(
-                                Some(id),
-                                Some(session.0.clone()),
-                                ErrorCode::ActorUnavailable,
-                                error,
-                            ),
-                        )
-                        .await?;
-                        continue;
-                    }
-                };
-                if sessions.entries.len() >= limits.max_sessions {
-                    send_response(
-                        responses,
-                        CommandResponse::request_error(
-                            Some(id),
-                            Some(session.0.clone()),
-                            ErrorCode::CapacityExceeded,
-                            "maximum open sessions reached",
-                        ),
-                    )
-                    .await?;
-                    continue;
-                }
-                let command = match command_factory(&workspace, &actor) {
-                    Ok(command) => command,
-                    Err(error) => {
-                        send_response(
-                            responses,
-                            CommandResponse::request_error(
-                                Some(id),
-                                Some(session.0.clone()),
-                                ErrorCode::SandboxStartFailed,
-                                error.to_string(),
-                            ),
-                        )
-                        .await?;
-                        continue;
-                    }
-                };
-                let mut shell = match PersistentShell::spawn(command).await {
-                    Ok(shell) => shell,
-                    Err(error) => {
-                        send_response(
-                            responses,
-                            CommandResponse::request_error(
-                                Some(id),
-                                Some(session.0.clone()),
-                                ErrorCode::SandboxStartFailed,
-                                error.to_string(),
-                            ),
-                        )
-                        .await?;
-                        continue;
-                    }
-                };
-                if let Err(error) = shell.execute(":", SESSION_START_TIMEOUT).await {
-                    let _shutdown = shell.shutdown().await;
-                    send_response(
-                        responses,
-                        CommandResponse::request_error(
-                            Some(id),
-                            Some(session.0.clone()),
-                            ErrorCode::SandboxStartFailed,
-                            format!("sandbox failed to start: {error}"),
-                        ),
-                    )
-                    .await?;
-                    continue;
-                }
-                let channel_capacity = limits.session_queue_capacity + 1;
-                let (requests, request_receiver) = mpsc::channel(channel_capacity);
-                let (abort, abort_receiver) = oneshot::channel();
-                let worker_session = session.clone();
-                let worker_responses = responses.clone();
-                let completed_session = session.clone();
-                let worker_completion = sessions.completion_sender.clone();
-                let task = tokio::spawn(async move {
-                    let result = run_session(
-                        worker_session,
-                        shell,
-                        request_receiver,
-                        abort_receiver,
-                        worker_responses,
-                    )
-                    .await;
-                    let _result = worker_completion.send(completed_session);
-                    result
-                });
-                sessions.entries.insert(
-                    session.clone(),
-                    SessionEntry {
-                        requests,
-                        abort: Some(abort),
-                        task,
-                        state: SessionState::Active,
+                handle_open(
+                    OpenRequest {
+                        id,
+                        session,
+                        actor,
+                        workspace,
                     },
-                );
-                send_response(
+                    workspace_root,
+                    actor_root,
+                    command_factory,
+                    limits,
                     responses,
-                    CommandResponse::success(ResponseKind::Opened, id, &session),
+                    sessions,
                 )
                 .await?;
             }
@@ -311,94 +530,10 @@ where
                 timeout_ms,
                 generation,
             } => {
-                let session = match SessionId::parse(&session) {
-                    Ok(session) => session,
-                    Err(error) => {
-                        send_response(
-                            responses,
-                            CommandResponse::request_error(
-                                Some(id),
-                                Some(session),
-                                ErrorCode::InvalidRequest,
-                                error,
-                            ),
-                        )
-                        .await?;
-                        continue;
-                    }
-                };
-                let deadline = match request_timeout(timeout_ms) {
-                    Ok(deadline) => deadline,
-                    Err(error) => {
-                        send_response(
-                            responses,
-                            CommandResponse::request_error(
-                                Some(id),
-                                Some(session.0.clone()),
-                                ErrorCode::InvalidRequest,
-                                error,
-                            ),
-                        )
-                        .await?;
-                        continue;
-                    }
-                };
-                let Some(entry) = sessions.entries.get(&session) else {
-                    send_response(
-                        responses,
-                        CommandResponse::request_error(
-                            Some(id),
-                            Some(session.0.clone()),
-                            ErrorCode::SessionNotOpen,
-                            "session is not open",
-                        ),
-                    )
-                    .await?;
-                    continue;
-                };
-                match &entry.state {
-                    SessionState::Active => {}
-                    SessionState::Closing | SessionState::Aborting { id: _ } => {
-                        send_response(
-                            responses,
-                            CommandResponse::request_error(
-                                Some(id),
-                                Some(session.0.clone()),
-                                ErrorCode::SessionClosing,
-                                "session is closing",
-                            ),
-                        )
-                        .await?;
-                        continue;
-                    }
-                }
-                if entry.requests.capacity() <= 1 {
-                    send_response(
-                        responses,
-                        CommandResponse::request_error(
-                            Some(id),
-                            Some(session.0.clone()),
-                            ErrorCode::CapacityExceeded,
-                            "session command queue is full",
-                        ),
-                    )
-                    .await?;
-                    continue;
-                }
-                entry
-                    .requests
-                    .try_send(SessionRequest::Execute {
-                        id,
-                        command,
-                        deadline,
-                        generation,
-                    })
-                    .map_err(|error| {
-                        io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            format!("session worker rejected command: {error}"),
-                        )
-                    })?;
+                handle_exec(
+                    id, session, command, timeout_ms, generation, responses, sessions,
+                )
+                .await?;
             }
             CommandRequest::Terminal {
                 id,
@@ -427,152 +562,21 @@ where
                     None => Some("session is not open".into()),
                 };
                 if let Some(error) = error {
-                    send_response(
+                    send_request_error(
                         responses,
-                        CommandResponse::request_error(
-                            Some(id),
-                            Some(session.0),
-                            ErrorCode::InvalidRequest,
-                            error,
-                        ),
+                        Some(id),
+                        Some(session.0),
+                        ErrorCode::InvalidRequest,
+                        error,
                     )
                     .await?;
                 }
             }
             CommandRequest::Close { id, session } => {
-                let session = match SessionId::parse(&session) {
-                    Ok(session) => session,
-                    Err(error) => {
-                        send_response(
-                            responses,
-                            CommandResponse::request_error(
-                                Some(id),
-                                Some(session),
-                                ErrorCode::InvalidRequest,
-                                error,
-                            ),
-                        )
-                        .await?;
-                        continue;
-                    }
-                };
-                let Some(entry) = sessions.entries.get_mut(&session) else {
-                    send_response(
-                        responses,
-                        CommandResponse::request_error(
-                            Some(id),
-                            Some(session.0.clone()),
-                            ErrorCode::SessionNotOpen,
-                            "session is not open",
-                        ),
-                    )
-                    .await?;
-                    continue;
-                };
-                match &entry.state {
-                    SessionState::Active => {}
-                    SessionState::Closing | SessionState::Aborting { id: _ } => {
-                        send_response(
-                            responses,
-                            CommandResponse::request_error(
-                                Some(id),
-                                Some(session.0.clone()),
-                                ErrorCode::SessionClosing,
-                                "session is already closing",
-                            ),
-                        )
-                        .await?;
-                        continue;
-                    }
-                }
-                entry
-                    .requests
-                    .try_send(SessionRequest::Close { id: Some(id) })
-                    .map_err(|error| {
-                        io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            format!("session worker rejected close: {error}"),
-                        )
-                    })?;
-                entry.state = SessionState::Closing;
+                handle_close(id, session, responses, sessions).await?;
             }
             CommandRequest::Abort { id, session } => {
-                let session = match SessionId::parse(&session) {
-                    Ok(session) => session,
-                    Err(error) => {
-                        send_response(
-                            responses,
-                            CommandResponse::request_error(
-                                Some(id),
-                                Some(session),
-                                ErrorCode::InvalidRequest,
-                                error,
-                            ),
-                        )
-                        .await?;
-                        continue;
-                    }
-                };
-                let Some(entry) = sessions.entries.get_mut(&session) else {
-                    send_response(
-                        responses,
-                        CommandResponse::request_error(
-                            Some(id),
-                            Some(session.0.clone()),
-                            ErrorCode::SessionNotOpen,
-                            "session is not open",
-                        ),
-                    )
-                    .await?;
-                    continue;
-                };
-                match &entry.state {
-                    SessionState::Active => {}
-                    SessionState::Closing | SessionState::Aborting { id: _ } => {
-                        send_response(
-                            responses,
-                            CommandResponse::request_error(
-                                Some(id),
-                                Some(session.0.clone()),
-                                ErrorCode::SessionClosing,
-                                "session is already closing",
-                            ),
-                        )
-                        .await?;
-                        continue;
-                    }
-                }
-                let Some(abort) = entry.abort.take() else {
-                    send_response(
-                        responses,
-                        CommandResponse::request_error(
-                            Some(id),
-                            Some(session.0.clone()),
-                            ErrorCode::Internal,
-                            "session abort channel is unavailable",
-                        ),
-                    )
-                    .await?;
-                    return Err(io::Error::other("active session has no abort sender"));
-                };
-                match abort.send(()) {
-                    Ok(()) => entry.state = SessionState::Aborting { id },
-                    Err(()) => {
-                        send_response(
-                            responses,
-                            CommandResponse::request_error(
-                                Some(id),
-                                Some(session.0.clone()),
-                                ErrorCode::Internal,
-                                "session could not be aborted",
-                            ),
-                        )
-                        .await?;
-                        return Err(io::Error::other(
-                            "session worker exited before receiving abort",
-                        ));
-                    }
-                }
+                handle_abort(id, session, responses, sessions).await?;
             }
             CommandRequest::Shutdown => return Ok(ProtocolEnd::Shutdown),
         }

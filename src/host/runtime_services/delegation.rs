@@ -96,17 +96,17 @@ pub(crate) fn child_questions(
         let Some(id) = event.payload.get("question_id").and_then(Value::as_str) else {
             continue;
         };
-        if event.event_type == "ansi.job.question" {
+        if event.event_type == crate::host::event_types::JOB_QUESTION {
             questions.insert(id.to_owned(), Value::Object(event.payload));
-        } else if event.event_type == "ansi.job.answer" {
+        } else if event.event_type == crate::host::event_types::JOB_ANSWER {
             if let Some(question) = questions.get_mut(id) {
                 question["answer"] = Value::Object(event.payload);
             }
-        } else if event.event_type == "ansi.job.input_claimed"
+        } else if event.event_type == crate::host::event_types::JOB_INPUT_CLAIMED
             && let Some(question) = questions.get_mut(id)
         {
             question["owner"] = Value::Object(event.payload);
-        } else if event.event_type == "ansi.job.question_closed"
+        } else if event.event_type == crate::host::event_types::JOB_QUESTION_CLOSED
             && let Some(question) = questions.get_mut(id)
         {
             question["closed"] = Value::Bool(true);
@@ -234,12 +234,12 @@ pub(crate) fn session_status(
         let events = projection.run_events(&run)?;
         if events
             .iter()
-            .any(|event| event.event_type == "ansi.job.interrupted")
+            .any(|event| event.event_type == crate::host::event_types::JOB_INTERRUPTED)
         {
             result["status"] = Value::String("interrupted".to_owned());
         } else if events
             .iter()
-            .any(|event| event.event_type == "ansi.job.blocked")
+            .any(|event| event.event_type == crate::host::event_types::JOB_BLOCKED)
         {
             result["status"] = Value::String("blocked".to_owned());
         }
@@ -258,7 +258,7 @@ pub(crate) fn session_status(
     }
     result["trace"] = Value::String(format!("ansi sessions show {session} --json"));
     for event in projection.session_events(session)? {
-        if event.event_type == "ansi.job.result"
+        if event.event_type == crate::host::event_types::JOB_RESULT
             && event.payload.get("queue_item_id") == result.get("queue_item_id")
         {
             result["result"] = Value::Object(event.payload);
@@ -273,10 +273,12 @@ pub(crate) fn incomplete_delegations(
 ) -> Result<Vec<Value>, DispatchError> {
     let mut setups = BTreeMap::new();
     for event in dispatch.list_events(&EventFilter {
-        event_type_prefix: Some("ansi.job.".to_owned()),
+        event_type_prefix: Some(crate::host::event_types::JOB_PREFIX.to_owned()),
         ..EventFilter::default()
     })? {
-        if event.event_type != "ansi.job.preparing" && event.event_type != "ansi.job.setup_failed" {
+        if event.event_type != crate::host::event_types::JOB_PREPARING
+            && event.event_type != crate::host::event_types::JOB_SETUP_FAILED
+        {
             continue;
         }
         let Some(id) = event

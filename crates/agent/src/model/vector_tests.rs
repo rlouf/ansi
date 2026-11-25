@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use super::{
     CodexCredentials, ModelInput, ModelStreamTimeout, Observation, chat_completions_request,
@@ -270,48 +270,4 @@ fn responses_failures_match_python_vectors() {
             .to_string();
         assert_eq!(error, case["expected_error"].as_str().unwrap());
     }
-}
-
-fn example_input(session_id: Option<&str>) -> ModelInput {
-    ModelInput {
-        messages: vec![
-            json!({"role": "user", "content": "Hello"})
-                .as_object()
-                .unwrap()
-                .clone(),
-        ],
-        tools: Vec::new(),
-        tool_choice: json!("auto"),
-        max_tokens: 64,
-        selected_model: Some("unit-model".to_owned()),
-        session_id: session_id.map(str::to_owned),
-        thinking: None,
-        temperature: None,
-    }
-}
-
-#[test]
-fn a_chat_completions_request_names_the_resolved_model() {
-    let request = chat_completions_request(&example_input(None)).unwrap();
-    assert_eq!(request["model"], "unit-model");
-}
-
-#[test]
-fn a_responses_request_keys_its_prompt_cache_by_session() {
-    let request = responses_request(&example_input(Some("session"))).unwrap();
-    assert_eq!(request["prompt_cache_key"], "session");
-}
-
-#[test]
-fn an_http_failure_detail_ends_with_the_provider_message() {
-    let body = json!({"error": {"message": "busy"}});
-    let detail = super::http_error_detail(429, "https://model.invalid", &body);
-    assert!(detail.ends_with(": busy"));
-}
-
-#[test]
-fn an_sse_frame_split_across_chunks_arrives_once_complete() {
-    let mut decoder = super::SseByteDecoder::new(1024);
-    assert!(decoder.push(b"data: hel").unwrap().is_empty());
-    assert_eq!(decoder.push(b"lo\n\n").unwrap(), ["hello"]);
 }

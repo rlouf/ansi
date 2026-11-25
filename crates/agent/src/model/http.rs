@@ -8,11 +8,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, TimeDelta, Utc};
 use futures_util::StreamExt;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value};
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc2822;
 
 use super::anthropic::{AnthropicStreamDecoder, anthropic_request};
 use super::chat_completions::{ChatStreamDecoder, chat_completions_request};
@@ -470,12 +469,12 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     if let Some(seconds) = parse_nonnegative_number(raw) {
         return Some(Duration::from_secs_f64(seconds));
     }
-    let target = OffsetDateTime::parse(raw, &Rfc2822).ok()?;
-    let delta = target - OffsetDateTime::now_utc();
-    if delta.is_negative() {
+    let target = DateTime::parse_from_rfc2822(raw).ok()?.with_timezone(&Utc);
+    let delta = target.signed_duration_since(Utc::now());
+    if delta < TimeDelta::zero() {
         Some(Duration::ZERO)
     } else {
-        delta.try_into().ok()
+        delta.to_std().ok()
     }
 }
 

@@ -781,23 +781,23 @@ fn translate_tool(tool: &Value) -> Value {
 
 fn translate_tool_choice(choice: &Value) -> Value {
     let tool = |name: &str| json!({"type": "tool", "name": name});
+    let auto = || json!({"type": "auto"});
     match choice {
         Value::String(m) if m == "none" => json!({"type": "none"}),
         Value::String(m) if m == "required" => json!({"type": "any"}),
         Value::Object(map) => match str_field(map, "type") {
             "function" => map
                 .get("function")
-                .and_then(Value::as_object)
                 .and_then(|f| f.get("name"))
                 .and_then(Value::as_str)
-                .map_or_else(|| json!({"type": "auto"}), tool),
+                .map_or_else(auto, tool),
             k @ ("auto" | "any" | "none") => json!({"type": k}),
             "tool" => map
                 .get("name")
                 .and_then(Value::as_str)
-                .map_or_else(|| json!({"type": "auto"}), tool),
-            _ => json!({"type": "auto"}),
+                .map_or_else(auto, tool),
+            _ => auto(),
         },
-        _ => json!({"type": "auto"}),
+        _ => auto(),
     }
 }

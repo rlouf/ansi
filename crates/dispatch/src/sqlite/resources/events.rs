@@ -4,8 +4,8 @@
 //! Writers and replay agree on these payloads because they are shaped only here.
 
 use ansi_journal::Event;
+use chrono::{DateTime, Datelike, Timelike};
 use serde_json::{Map, Value};
-use time::OffsetDateTime;
 
 use crate::dispatch::{DeferredPublication, RuntimeEventIdentity, Wait};
 use crate::identity::{queue_item_id, queue_item_idempotency_key};
@@ -139,10 +139,10 @@ pub(super) fn wait_cancelled_event(
 }
 
 fn format_wait_deadline(deadline_ms: i64) -> Result<String, DispatchError> {
-    let timestamp = OffsetDateTime::from_unix_timestamp_nanos(i128::from(deadline_ms) * 1_000_000)
-        .map_err(|_error| corrupt_projection("waits", "deadline_ms"))?;
+    let timestamp = DateTime::from_timestamp_millis(deadline_ms)
+        .ok_or_else(|| corrupt_projection("waits", "deadline_ms"))?;
     let year = timestamp.year();
-    let month = u8::from(timestamp.month());
+    let month = timestamp.month();
     let day = timestamp.day();
     let hour = timestamp.hour();
     let minute = timestamp.minute();

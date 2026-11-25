@@ -10,17 +10,15 @@ use ansi_journal::{Event, EventFilter};
 use serde_json::{Map, Value};
 
 use crate::host::RuntimeError;
+use crate::host::event_types::{self, ANSI_EVENT_PREFIX, JOB_JOINED, RUNTIME_EVENT_PREFIX};
 
 const USER_MESSAGE_EVENT: &str = ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED;
 /// Marks the first event of a forked session; its payload names the parent.
-pub(crate) const FORK_EVENT: &str = "ansi.session.forked";
+pub(crate) const FORK_EVENT: &str = event_types::SESSION_FORKED;
 /// The fact that names a session, or clears its name with a null payload.
-pub(crate) const NAME_EVENT: &str = "ansi.session.named";
-pub(crate) const SHELL_BINDING_EVENT: &str = "ansi.shell.bound";
-pub(crate) const SHELL_COMMAND_EVENT: &str = "ansi.shell.command";
-const AGENT_EVENT_PREFIX: &str = "ansi.";
-const ANSI_EVENT_PREFIX: &str = "ansi.";
-const RUNTIME_EVENT_PREFIX: &str = "runtime.";
+pub(crate) const NAME_EVENT: &str = event_types::SESSION_NAMED;
+pub(crate) const SHELL_BINDING_EVENT: &str = event_types::SHELL_BOUND;
+pub(crate) const SHELL_COMMAND_EVENT: &str = event_types::SHELL_COMMAND;
 
 /// Returns the normalized timeline of every event on a session before `before`.
 ///
@@ -46,7 +44,7 @@ pub(crate) fn session_timeline(
         if !precedes {
             continue;
         }
-        if event.event_type == "ansi.job.joined" {
+        if event.event_type == JOB_JOINED {
             if let Some(entry) = timeline_entry(&event) {
                 joins.push(entry);
             }
@@ -101,9 +99,7 @@ pub(crate) fn timeline_entry(event: &Event) -> Option<Map<String, Value>> {
     if event.event_type.starts_with(RUNTIME_EVENT_PREFIX) {
         return None;
     }
-    if event.event_type.starts_with(AGENT_EVENT_PREFIX)
-        || event.event_type.starts_with(ANSI_EVENT_PREFIX)
-    {
+    if event.event_type.starts_with(ANSI_EVENT_PREFIX) {
         let timeline_type = event.payload.get("_timeline_type")?.as_str()?;
         let mut entry = event.payload.clone();
         entry.insert("type".to_owned(), Value::String(timeline_type.to_owned()));

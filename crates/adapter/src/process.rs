@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,21 @@ impl PendingState {
     }
 }
 
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct SupervisorContext {
+    config: AdapterConfig,
+    spec: ConnectorSpec,
+    ingress: Arc<dyn IngressSink>,
+    policy: SupervisionPolicy,
+    shared: Arc<Mutex<PendingState>>,
+    stopping: Arc<AtomicBool>,
+}
+
 /// Manages one external adapter child process with automatic crash recovery.
 pub(crate) struct ManagedAdapter {
     spec: ConnectorSpec,
@@ -85,28 +100,24 @@ impl ManagedAdapter {
         let initial_child = spawn_child(&config)?;
         let (initial_tx, initial_rx) = mpsc::channel();
         {
-            let mut guard = shared.lock().expect("adapter shared state");
+            let mut guard = lock_unpoisoned(&shared);
             guard.outbound = Some(initial_tx);
         }
 
-        let thread_shared = Arc::clone(&shared);
-        let thread_stopping = Arc::clone(&stopping);
-        let thread_spec = spec.clone();
         let adapter_id = spec.id.clone();
+        let context = SupervisorContext {
+            config,
+            spec: spec.clone(),
+            ingress,
+            policy,
+            shared: Arc::clone(&shared),
+            stopping: Arc::clone(&stopping),
+        };
 
         let handle = thread::Builder::new()
             .name(format!("ansi-adapter-{adapter_id}"))
             .spawn(move || {
-                supervise_loop(
-                    config,
-                    thread_spec,
-                    ingress,
-                    policy,
-                    thread_shared,
-                    thread_stopping,
-                    initial_child,
-                    initial_rx,
-                );
+                supervise_loop(context, initial_child, initial_rx);
             })
             .map_err(|error| {
                 AdapterError::new(
@@ -147,7 +158,7 @@ impl ManagedAdapter {
             semantics: request.semantics,
         };
         {
-            let mut guard = self.shared.lock().expect("adapter shared state");
+            let mut guard = lock_unpoisoned(&self.shared);
             let Some(outbound) = guard.outbound.clone() else {
                 return Err(format!("adapter {:?} is currently offline", self.spec.id));
             };
@@ -160,7 +171,7 @@ impl ManagedAdapter {
 
         loop {
             if is_cancelled() {
-                let mut guard = self.shared.lock().expect("adapter shared state");
+                let mut guard = lock_unpoisoned(&self.shared);
                 guard.deliveries.remove(&effect_key);
                 return Err("delivery cancelled".to_owned());
             }
@@ -203,7 +214,7 @@ impl ManagedAdapter {
             body_b64: BASE64.encode(body),
         };
         {
-            let mut guard = self.shared.lock().expect("adapter shared state");
+            let mut guard = lock_unpoisoned(&self.shared);
             let Some(outbound) = guard.outbound.clone() else {
                 return Err((
                     502,
@@ -223,7 +234,7 @@ impl ManagedAdapter {
         match rx.recv_timeout(timeout) {
             Ok(reply) => reply,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let mut guard = self.shared.lock().expect("adapter shared state");
+                let mut guard = lock_unpoisoned(&self.shared);
                 guard.http.remove(&req_id);
                 Err((
                     504,
@@ -241,16 +252,14 @@ impl ManagedAdapter {
     }
 
     pub(crate) fn shutdown(&self) {
-        if self.stopping.swap(true, Ordering::SeqCst) {
-            // Already stopping; still wait for supervisor thread if present.
-        }
+        self.stopping.store(true, Ordering::SeqCst);
         {
-            let mut guard = self.shared.lock().expect("adapter shared state");
+            let mut guard = lock_unpoisoned(&self.shared);
             if let Some(outbound) = guard.outbound.take() {
                 let _ = outbound.send(HostMessage::Shutdown);
             }
         }
-        if let Some(handle) = self.supervisor.lock().expect("supervisor join").take() {
+        if let Some(handle) = lock_unpoisoned(&self.supervisor).take() {
             let _ = handle.join();
         }
     }
@@ -278,17 +287,19 @@ fn spawn_child(config: &AdapterConfig) -> Result<Child, AdapterError> {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn supervise_loop(
-    config: AdapterConfig,
-    spec: ConnectorSpec,
-    ingress: Arc<dyn IngressSink>,
-    policy: SupervisionPolicy,
-    shared: Arc<Mutex<PendingState>>,
-    stopping: Arc<AtomicBool>,
+    context: SupervisorContext,
     initial_child: Child,
     initial_rx: mpsc::Receiver<HostMessage>,
 ) {
+    let SupervisorContext {
+        config,
+        spec,
+        ingress,
+        policy,
+        shared,
+        stopping,
+    } = context;
     let mut backoff = policy.initial_backoff;
     let mut next_run: Option<(Child, mpsc::Receiver<HostMessage>)> =
         Some((initial_child, initial_rx));
@@ -301,13 +312,11 @@ fn supervise_loop(
                     return;
                 }
                 match spawn_child(&config) {
-                    Ok(child) => {
+                    Ok(mut child) => {
                         let (tx, rx) = mpsc::channel();
-                        let mut guard = shared.lock().expect("adapter shared state");
+                        let mut guard = lock_unpoisoned(&shared);
                         if stopping.load(Ordering::SeqCst) {
-                            let _ = child.id();
                             drop(guard);
-                            let mut child = child;
                             let _ = child.kill();
                             let _ = child.wait();
                             return;
@@ -390,7 +399,7 @@ fn supervise_loop(
 
         // Fail any pending deliveries/HTTP requests left open by the exiting process.
         {
-            let mut guard = shared.lock().expect("adapter shared state");
+            let mut guard = lock_unpoisoned(&shared);
             guard.fail_all(&format!("adapter {:?} exited", spec.id));
         }
 
@@ -427,13 +436,9 @@ fn read_stdout_loop<R: Read>(
     let mut raw = Vec::new();
     loop {
         raw.clear();
-        let read = match read_bounded_line(&mut reader, &mut raw) {
-            Ok(0) => break,
-            Ok(count) => count,
-            Err(_) => break,
-        };
-        if read == 0 {
-            break;
+        match read_bounded_line(&mut reader, &mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
         }
         let Ok(text) = std::str::from_utf8(&raw) else {
             continue;
@@ -509,11 +514,7 @@ fn handle_adapter_message(
                 }
                 Err(error) => HostMessage::Error { req, error },
             };
-            let outbound = shared
-                .lock()
-                .expect("adapter shared state")
-                .outbound
-                .clone();
+            let outbound = lock_unpoisoned(shared).outbound.clone();
             if let Some(outbound) = outbound {
                 let _ = outbound.send(reply);
             }
@@ -538,11 +539,7 @@ fn handle_adapter_message(
                 headers,
                 body,
             });
-            let waiter = shared
-                .lock()
-                .expect("adapter shared state")
-                .http
-                .remove(&req);
+            let waiter = lock_unpoisoned(shared).http.remove(&req);
             if let Some(tx) = waiter {
                 let _ = tx.send(reply);
             }
@@ -563,11 +560,7 @@ fn handle_adapter_message(
                     Err(error.unwrap_or_else(|| "adapter delivery failed".to_owned()))
                 }
             };
-            let waiter = shared
-                .lock()
-                .expect("adapter shared state")
-                .deliveries
-                .remove(&effect_key);
+            let waiter = lock_unpoisoned(shared).deliveries.remove(&effect_key);
             if let Some(tx) = waiter {
                 let _ = tx.send(outcome);
             }

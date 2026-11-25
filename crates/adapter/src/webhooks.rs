@@ -4,8 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -17,6 +16,9 @@ use crate::process::ManagedAdapter;
 use crate::{AdapterError, AdapterErrorKind, WebhookConfig};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HEADERS: usize = 64;
+const MIN_READ_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(crate) struct WebhookServer {
     local_addr: SocketAddr,
@@ -35,6 +37,7 @@ impl WebhookServer {
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .thread_name("ansi-webhooks-io")
             .enable_all()
             .build()
             .map_err(|error| {
@@ -108,10 +111,20 @@ impl WebhookServer {
     }
 
     pub(crate) fn shutdown(&self) {
-        if let Some(tx) = self.shutdown_tx.lock().expect("webhook shutdown").take() {
+        let tx = self
+            .shutdown_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(tx) = tx {
             let _ = tx.send(());
         }
-        if let Some(handle) = self.thread.lock().expect("webhook thread").take() {
+        let handle = self
+            .thread
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(handle) = handle {
             let _ = handle.join();
         }
     }
@@ -142,13 +155,31 @@ async fn handle_connection(
     timeout: Duration,
     adapters: Arc<BTreeMap<String, Arc<ManagedAdapter>>>,
 ) -> std::io::Result<()> {
-    let parsed = match read_http_request(&mut stream, max_body_bytes).await {
-        Ok(request) => request,
-        Err((status, message)) => {
-            return write_http_response(&mut stream, status, &BTreeMap::new(), message.as_bytes())
+    let read_timeout = timeout.clamp(MIN_READ_TIMEOUT, MAX_READ_TIMEOUT);
+    let parsed =
+        match tokio::time::timeout(read_timeout, read_http_request(&mut stream, max_body_bytes))
+            .await
+        {
+            Ok(Ok(request)) => request,
+            Ok(Err((status, message))) => {
+                return write_http_response(
+                    &mut stream,
+                    status,
+                    &BTreeMap::new(),
+                    message.as_bytes(),
+                )
                 .await;
-        }
-    };
+            }
+            Err(_) => {
+                return write_http_response(
+                    &mut stream,
+                    408,
+                    &BTreeMap::new(),
+                    b"request read timed out",
+                )
+                .await;
+            }
+        };
 
     let (raw_path, query) = match parsed.target.split_once('?') {
         Some((path, query)) => (path, Some(query.to_owned())),
@@ -220,12 +251,34 @@ async fn read_http_request(
 ) -> Result<ParsedRequest, (u16, String)> {
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 4096];
-    let header_end = loop {
-        if let Some(pos) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-            break pos;
-        }
-        if buffer.len() >= MAX_HEADER_BYTES {
-            return Err((431, "request headers too large".to_owned()));
+
+    let (method, target, headers, content_length, body_start) = loop {
+        let mut parsed_headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+        let mut request = httparse::Request::new(&mut parsed_headers);
+        match request.parse(&buffer) {
+            Ok(httparse::Status::Complete(body_start)) => {
+                let method = request
+                    .method
+                    .ok_or_else(|| (400, "missing HTTP method".to_owned()))?
+                    .to_owned();
+                let target = request
+                    .path
+                    .ok_or_else(|| (400, "missing HTTP request target".to_owned()))?
+                    .to_owned();
+                let (headers, content_length) = collect_headers(request.headers, max_body_bytes)?;
+                break (method, target, headers, content_length, body_start);
+            }
+            Ok(httparse::Status::Partial) => {
+                if buffer.len() >= MAX_HEADER_BYTES {
+                    return Err((431, "request headers too large".to_owned()));
+                }
+            }
+            Err(httparse::Error::TooManyHeaders) => {
+                return Err((431, "too many HTTP headers".to_owned()));
+            }
+            Err(error) => {
+                return Err((400, format!("malformed HTTP request: {error}")));
+            }
         }
         let count = stream
             .read(&mut chunk)
@@ -237,48 +290,6 @@ async fn read_http_request(
         buffer.extend_from_slice(&chunk[..count]);
     };
 
-    let header_text = std::str::from_utf8(&buffer[..header_end])
-        .map_err(|_| (400, "headers must be valid UTF-8".to_owned()))?;
-    let mut lines = header_text.split("\r\n");
-    let request_line = lines
-        .next()
-        .ok_or_else(|| (400, "missing HTTP request line".to_owned()))?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or_else(|| (400, "missing HTTP method".to_owned()))?
-        .to_owned();
-    let target = parts
-        .next()
-        .ok_or_else(|| (400, "missing HTTP request target".to_owned()))?
-        .to_owned();
-
-    let mut headers = BTreeMap::new();
-    let mut content_length: usize = 0;
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let Some((name, value)) = line.split_once(':') else {
-            return Err((400, "malformed HTTP header".to_owned()));
-        };
-        let key = name.trim().to_ascii_lowercase();
-        let value = value.trim().to_owned();
-        if key == "content-length" {
-            content_length = value
-                .parse::<usize>()
-                .map_err(|_| (400, "invalid Content-Length".to_owned()))?;
-            if content_length > max_body_bytes {
-                return Err((413, "payload too large".to_owned()));
-            }
-        }
-        if key == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
-            return Err((501, "chunked transfer encoding is not supported".to_owned()));
-        }
-        headers.insert(key, value);
-    }
-
-    let body_start = header_end + 4;
     let mut body = buffer[body_start..].to_vec();
     if body.len() > max_body_bytes {
         return Err((413, "payload too large".to_owned()));
@@ -304,6 +315,48 @@ async fn read_http_request(
         headers,
         body,
     })
+}
+
+fn collect_headers(
+    raw_headers: &[httparse::Header<'_>],
+    max_body_bytes: usize,
+) -> Result<(BTreeMap<String, String>, usize), (u16, String)> {
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut content_length: Option<usize> = None;
+
+    for header in raw_headers {
+        let key = header.name.trim().to_ascii_lowercase();
+        let value = std::str::from_utf8(header.value)
+            .map_err(|_| (400, "header values must be valid UTF-8".to_owned()))?
+            .trim()
+            .to_owned();
+        if key == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
+            return Err((501, "chunked transfer encoding is not supported".to_owned()));
+        }
+        if key == "content-length" {
+            let parsed = value
+                .parse::<usize>()
+                .map_err(|_| (400, "invalid Content-Length".to_owned()))?;
+            if let Some(previous) = content_length
+                && previous != parsed
+            {
+                return Err((400, "conflicting Content-Length headers".to_owned()));
+            }
+            if parsed > max_body_bytes {
+                return Err((413, "payload too large".to_owned()));
+            }
+            content_length = Some(parsed);
+        }
+        headers
+            .entry(key)
+            .and_modify(|existing| {
+                existing.push_str(", ");
+                existing.push_str(&value);
+            })
+            .or_insert(value);
+    }
+
+    Ok((headers, content_length.unwrap_or(0)))
 }
 
 async fn write_http_response(
@@ -341,6 +394,7 @@ fn status_reason(status: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",

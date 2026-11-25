@@ -6,8 +6,8 @@
 use std::collections::HashSet;
 
 use ansi_journal::Event;
+use chrono::{DateTime, FixedOffset};
 use serde_json::{Map, Value};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::dispatch::{
     Attempt, AttemptCompletion, AttemptControl, QueueItem, RuntimeEventIdentity,
@@ -135,7 +135,7 @@ pub(super) fn started_attempt_event(
 
 pub(super) fn completion_controls(
     completion: &AttemptCompletion,
-) -> Result<(OffsetDateTime, Vec<AttemptControl>), DispatchError> {
+) -> Result<(DateTime<FixedOffset>, Vec<AttemptControl>), DispatchError> {
     let completed_at = parse_completion_timestamp(&completion.finished_at, "finished_at")?;
     validate_optional_completion_string(&completion.metadata, "final_answer")?;
     validate_optional_completion_array(&completion.metadata, "tool_calls")?;
@@ -354,8 +354,8 @@ fn validate_completion_control_string(
 fn parse_completion_timestamp(
     value: &str,
     field: &'static str,
-) -> Result<OffsetDateTime, DispatchError> {
-    OffsetDateTime::parse(value, &Rfc3339).map_err(|_error| invalid_completion(field))
+) -> Result<DateTime<FixedOffset>, DispatchError> {
+    DateTime::parse_from_rfc3339(value).map_err(|_error| invalid_completion(field))
 }
 
 fn invalid_completion(field: &'static str) -> DispatchError {
@@ -406,7 +406,7 @@ pub(super) fn completed_attempt_event(
 pub(super) fn completion_control_event(
     identity: &RuntimeEventIdentity,
     control: &AttemptControl,
-    completed_at: OffsetDateTime,
+    completed_at: DateTime<FixedOffset>,
     input: &Event,
     queue_item: &QueueItem,
     attempt: &Attempt,
