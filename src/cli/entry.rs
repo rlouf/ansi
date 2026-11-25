@@ -10,7 +10,7 @@ use clap_complete::Shell;
 
 use super::args::{Cli, CliSessionArgs, Command, SharedArgs};
 use super::delegation::{delegates, run_cancel, run_delegation};
-use super::inspect::{run_agents, run_events, run_queue, run_sessions};
+use super::inspect::{run_agents, run_events, run_journal, run_queue, run_sessions};
 use super::output::EventEncoding;
 use super::plugins::run_plugins;
 use super::serve::{run_restart, run_serve, run_status, run_stop};
@@ -71,6 +71,7 @@ pub fn run_coding_cli() -> ExitCode {
             | Command::Sessions(_)
             | Command::Agents(_)
             | Command::Events(_)
+            | Command::Journal(_)
             | Command::Queue(_)
             | Command::Plugins(_),
         ) => false,
@@ -233,6 +234,7 @@ fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
         }
         Command::Agents(args) => run_agents(shared, OutputFormat::from_json_flag(args.json)),
         Command::Events(args) => run_events(args, shared),
+        Command::Journal(args) => run_journal(args, shared),
         Command::Queue(args) => run_queue(shared, OutputFormat::from_json_flag(args.json)),
     }
 }
