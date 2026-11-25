@@ -14,7 +14,9 @@ RFC 2119. [README.md](README.md) says what counts as a compatible change.
 
 An adapter is any executable command configured in `ansi.toml` under
 `[[adapters]]` (for example via `pip`/`uvx`, `npm`/`npx`, `cargo install`, or a
-standalone binary).
+standalone binary). See [`examples/adapters/README.md`](../examples/adapters/README.md)
+for zero-dependency Python, TypeScript, and POSIX shell examples and packaging
+templates.
 
 Before launching an adapter for live traffic, the host invokes the command with
 one extra argument:
