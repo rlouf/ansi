@@ -135,14 +135,18 @@ impl<W: Write> HumanTurnPresenter<W> {
     }
 
     /// Keeps the visible completed tail when a shell caller reaches its final answer.
-    pub(super) fn retain_completed_activity(&mut self) -> io::Result<()> {
+    /// Returns whether any completed activity rows were retained.
+    pub(super) fn retain_completed_activity(&mut self) -> io::Result<bool> {
         let Some(digest) = &mut self.digest else {
-            return self.renderer.flush();
+            self.renderer.flush()?;
+            return Ok(false);
         };
         let lines = digest
             .activities
             .take_completed_rows(self.renderer.visible_activity_rows());
-        self.renderer.retain_activity_stack(&lines)
+        let had_activity = !lines.is_empty();
+        self.renderer.retain_activity_stack(&lines)?;
+        Ok(had_activity)
     }
 
     /// Aligns terminal answers with tool results while preserving stdout for pipelines.

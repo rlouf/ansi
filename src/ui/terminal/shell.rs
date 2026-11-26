@@ -167,7 +167,7 @@ impl<T: Write, W: Write> ShellOutput<T, W> {
 
     /// Delivers the answer and closes the narration for the turn.
     pub(crate) fn finish_turn(&mut self, completion: TurnOutcome) -> io::Result<()> {
-        self.trace.retain_completed_activity()?;
+        let _had_activity = self.trace.retain_completed_activity()?;
         let needs_separator = match (completion, self.answer) {
             (TurnOutcome::Succeeded, AnswerPlacement::Stream) => {
                 !self.assistant.is_empty() && !self.assistant.ends_with('\n')
@@ -203,8 +203,12 @@ impl<T: Write, W: Write> ShellOutput<T, W> {
 
     /// Prints a plain one-shot answer while retaining tool activity without a turn summary.
     pub(crate) fn finish_one_shot(&mut self, completion: TurnOutcome) -> io::Result<()> {
-        self.trace.retain_completed_activity()?;
+        let had_activity = self.trace.retain_completed_activity()?;
         self.trace.flush()?;
+        let has_answer = completion == TurnOutcome::Succeeded && !self.assistant.is_empty();
+        if self.answer == AnswerPlacement::Inline && had_activity && has_answer {
+            self.trace.blank_line()?;
+        }
         if completion == TurnOutcome::Succeeded {
             self.writer.write_all(self.assistant.as_bytes())?;
             if !self.assistant.is_empty() && !self.assistant.ends_with('\n') {
@@ -212,7 +216,11 @@ impl<T: Write, W: Write> ShellOutput<T, W> {
             }
         }
         self.assistant.clear();
-        self.writer.flush()
+        self.writer.flush()?;
+        if self.answer == AnswerPlacement::Inline && has_answer {
+            self.trace.blank_line()?;
+        }
+        Ok(())
     }
 
     /// Flushes both streams.

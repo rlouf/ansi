@@ -30,6 +30,73 @@ fn one_shot_keeps_tool_rows_and_prints_a_plain_answer_without_a_summary() {
 }
 
 #[test]
+fn one_shot_inline_separates_activity_answer_and_next_prompt() {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct SharedTerminal(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedTerminal {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let combined = SharedTerminal::default();
+    let mut output = ShellOutput::new(
+        combined.clone(),
+        combined.clone(),
+        1,
+        crate::ui::OutputStyle::Ansi,
+        AnswerPlacement::Inline,
+    );
+    output.begin_submission(1).unwrap();
+    for event in completed_command("cargo test", crate::interpreter::CommandOutcome::Succeeded) {
+        output.render(&event).unwrap();
+    }
+    output
+        .render(&InterpreterEvent::AssistantText("All tests pass.".into()))
+        .unwrap();
+    output.finish_one_shot(TurnOutcome::Succeeded).unwrap();
+
+    let rendered = screen(&combined.0.lock().unwrap());
+    assert!(
+        rendered.contains("✓ ran · $ cargo test\n\nAll tests pass."),
+        "expected blank line between actions and answer:\n{rendered:?}"
+    );
+    assert!(
+        combined.0.lock().unwrap().ends_with(b"All tests pass.\n\n"),
+        "expected trailing blank line before next prompt:\n{:?}",
+        String::from_utf8_lossy(&combined.0.lock().unwrap())
+    );
+
+    // Without tool activity, there is no leading blank line before the answer,
+    // while the trailing blank line before the next prompt is still present.
+    let combined_no_activity = SharedTerminal::default();
+    let mut plain = ShellOutput::new(
+        combined_no_activity.clone(),
+        combined_no_activity.clone(),
+        1,
+        crate::ui::OutputStyle::Ansi,
+        AnswerPlacement::Inline,
+    );
+    plain.begin_submission(1).unwrap();
+    plain
+        .render(&InterpreterEvent::AssistantText("Hello.".into()))
+        .unwrap();
+    plain.finish_one_shot(TurnOutcome::Succeeded).unwrap();
+    assert_eq!(
+        combined_no_activity.0.lock().unwrap().as_slice(),
+        b"Hello.\n\n"
+    );
+}
+
+#[test]
 fn one_shot_discards_an_unfinished_answer_on_failure() {
     let mut output = ShellOutput::new(
         Vec::new(),
